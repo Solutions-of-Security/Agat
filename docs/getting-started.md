@@ -180,7 +180,7 @@ python3 workers/agat_worker.py
 
 1. Опубликуйте coordinator как `https://agat.internal.example`.
 2. Разрешите машине исходящий TCP/443 к этому адресу.
-3. Скопируйте `workers/agat_worker.py`, `workers/web_tools.py` и `workers/telemetry.py` в одну директорию; для LangGraph/OTel также скопируйте `workers/requirements.txt` и установите его.
+3. Из одной версии Agat скопируйте в общий каталог все файлы `workers/*.py`, кроме `test_*.py`. Точка входа импортирует соседние модули даже при выключенных функциях. Проверьте комплект командой `python3 -B agat_worker.py --help` из каталога установки. Для LangGraph или OpenTelemetry установите зависимости из `workers/requirements.txt` в окружение того же интерпретатора.
 4. Передайте enrollment token через защищённый secret channel.
 5. Запустите worker с `AGAT_COORDINATOR_URL=https://agat.internal.example`.
 
@@ -190,14 +190,18 @@ python3 workers/agat_worker.py
 
 ```bash
 sudo useradd --system --home-dir /var/lib/agat --shell /usr/sbin/nologin agat
-sudo install -d -o agat -g agat /opt/agat /var/lib/agat /etc/agat
-sudo install -o agat -g agat -m 0755 workers/agat_worker.py /opt/agat/agat_worker.py
-sudo install -o agat -g agat -m 0644 workers/web_tools.py /opt/agat/web_tools.py
-sudo install -o agat -g agat -m 0644 workers/telemetry.py /opt/agat/telemetry.py
+sudo install -d -o root -g root -m 0755 /opt/agat
+sudo install -d -o root -g root -m 0750 /etc/agat
+sudo install -d -o agat -g agat -m 0700 /var/lib/agat
+for module in workers/*.py; do
+  case "$module" in workers/test_*.py) continue ;; esac
+  sudo install -o root -g root -m 0644 "$module" /opt/agat/
+done
+sudo -u agat /usr/bin/python3 -B /opt/agat/agat_worker.py --help
 sudo install -m 0644 workers/agat-worker.service /etc/systemd/system/agat-worker.service
 ```
 
-Если пользователь `agat` уже существует, пропустите первую команду.
+Если пользователь `agat` уже существует, пропустите первую команду. Продолжайте установку, только если справка открылась без ошибок импорта. Сервис запускается через `/usr/bin/python3`. Если вы установили зависимости в виртуальное окружение, укажите путь к его интерпретатору и в проверке, и в `ExecStart` службы.
 
 Файл `/etc/agat/worker.env`:
 
