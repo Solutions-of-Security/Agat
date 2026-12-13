@@ -35,6 +35,7 @@ export interface ScenarioPreflight {
   checkedAt: string;
   processId: string | null;
   version: number | null;
+  dataPolicy?: "sensitive-v1";
   saved: boolean;
   queueable: boolean;
   runnableNow: boolean;

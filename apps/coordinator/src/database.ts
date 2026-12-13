@@ -10589,12 +10589,19 @@ export class AgatStore {
       && parseJson<string[]>(projectRow.allowed_regions_json, []).includes(String(node.row.region))
       && (schedulerMode !== "auto" || acceptsAutomaticWork(node.metrics)));
     const embeddingModels = [...new Set(knowledge.map((row) => String(row.embedding_model)))];
+    const protectedEmbeddings = new Set(knowledge.filter(row => this.dataPolicies.collectionProtected(String(row.id)))
+      .map(row => String(row.embedding_model)));
     const projectTools = this.mcpLeaseTools(project);
     const router = this.getModelRouterPolicy();
     for (const { processId: owner, graph: candidate } of graphs) {
       const target: Record<string, string> = owner ? { processId: owner } : {};
       try { normalizeProcessGraph(candidate, new Set([...this.knownAgentIds(project), ...previewAgents.map((agent) => String(agent.id))])); }
       catch (error) { add(`graph:${owner}`, "graph", "queue", error instanceof Error ? error.message : "Схема неполна.", "processes", { ...target, tab: "schema" }, "Исправить схему"); }
+      if (candidate.dataPolicy) {
+        if (!this.getDataPolicySettings().enabled) add(`data_disabled:${owner}`, "runtime", "queue", "Новые защищённые запуски приостановлены до настройки допусков и испытаний классификатора.", "models", {}, "Включить после испытаний");
+        try { this.dataPolicies.assertCollections(ids, project); }
+        catch { add(`data_knowledge:${owner}`, "embeddings", "queue", "Выбранные знания требуют защищённой индексации и полного разбора.", "knowledge", {}, "Подготовить знания"); }
+      }
       for (const node of candidate.nodes) {
         const stepTarget = { ...target, tab: "schema", nodeId: node.id };
         for (const credentialId of [node.config.credentialId, node.config.compensation?.credentialId].filter((id): id is string => Boolean(id))) {
@@ -10624,23 +10631,8 @@ export class AgatStore {
         }
         const runtimeNodes = nodes.filter((item) => item.runtimes.has(snapshot.runtime)
           && (snapshot.runtime !== "langgraph" || item.runtimeProfiles.has(snapshot.runtimeConfig.profile))
-          && !(item.row.trust_kind === "hardware_attested" && projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName))));
+          && !(item.row.trust_kind === "hardware_attested" && (ids.length > 0 || projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName)))));
         if (!runtimeNodes.length) add(`agent_runtime:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет свободного online worker для ${snapshot.runtime}/${snapshot.runtimeConfig.profile}.`, "nodes", { runtime: snapshot.runtime, profile: snapshot.runtimeConfig.profile }, "Подключить совместимый worker");
-        if (candidate.dataPolicy) {
-          if (!this.getDataPolicySettings().enabled) add(`data_disabled:${owner}`, "runtime", "queue", "Новые защищённые запуски приостановлены до настройки допусков и испытаний классификатора.", "models", {}, "Включить после испытаний");
-          if (snapshot.runtime !== "single") add(`data_runtime:${owner}:${node.id}`, "runtime", "queue", "Защищённый процесс требует single runtime.", "agents", { agentId: snapshot.id }, "Настроить агента");
-          const classifying = node.type === "data_classification";
-          const eligible = runtimeNodes.some(item => {
-            if (parseJson<Record<string, string>>(item.row.labels_json, {}).dataPolicy !== "sensitive-v1") return false;
-            return (snapshot.model ? [snapshot.model] : item.models).some(model => {
-              const policy = this.dataPolicies.model(String(item.row.id), model);
-              return classifying ? this.dataPolicies.internal(String(item.row.id), model) : policy && policy.zone !== "unclassified";
-            });
-          });
-          if (!eligible) add(`data_model:${owner}:${node.id}`, "model", "run", classifying ? "Нужен внутренний классификатор со всеми пятью допусками." : "Нет допущенной модели ответа.", "models", {}, "Настроить допуски");
-          try { this.dataPolicies.assertCollections(selectedIds, project); }
-          catch { add(`data_knowledge:${owner}`, "embeddings", "queue", "Выбранные знания требуют защищённой индексации и полного разбора.", "knowledge", {}, "Подготовить знания"); }
-        }
         const requiredModels = pinnedAgentModels(snapshot);
         const modelNodes = runtimeNodes.filter((item) => !item.models.length || requiredModels.every((model) => item.models.includes(model)));
         if (runtimeNodes.length && !modelNodes.length) {
@@ -10648,9 +10640,30 @@ export class AgatStore {
           const missing = requiredModels.filter((model) => !closest.models.includes(model));
           add(`agent_model:${owner}:${node.id}`, "model", "run", `«${node.name}»: на одном worker нужны все модели агента и команды: ${requiredModels.join(", ")}. На «${closest.row.name}» не хватает: ${missing.join(", ")}.`, "models", { model: missing[0]!, nodeId: String(closest.row.id) }, "Настроить модели команды");
         }
-        const retrievalNodes = candidate.dataPolicy && node.type === "agent" ? modelNodes : modelNodes.filter((item) => embeddingModels.every((model) => parseJson<string[]>(item.row.embedding_models_json, []).includes(model)
-          && (!candidate.dataPolicy || this.dataPolicies.internal(String(item.row.id), model))));
-        if (modelNodes.length && !retrievalNodes.length) add(`embedding_worker:${owner}:${node.id}`, "embeddings", "run", `«${node.name}»: worker должен поддерживать embeddings выбранных знаний: ${embeddingModels.join(", ")}.`, "nodes", { embeddingModel: embeddingModels[0] ?? "" }, "Подключить embeddings на worker агента");
+        let admittedNodes = modelNodes;
+        if (candidate.dataPolicy) {
+          if (snapshot.runtime !== "single") add(`data_runtime:${owner}:${node.id}`, "runtime", "queue", "Защищённый процесс требует single runtime.", "agents", { agentId: snapshot.id }, "Настроить агента");
+          const classifying = node.type === "data_classification";
+          // A single worker has to pass every gate, including router constraints.
+          admittedNodes = modelNodes.flatMap(item => {
+            if (parseJson<Record<string, string>>(item.row.labels_json, {}).dataPolicy !== "sensitive-v1") return [];
+            const models = item.models.filter(model => {
+              if (snapshot.model && snapshot.model !== model) return false;
+              if (classifying) return this.dataPolicies.internal(String(item.row.id), model);
+              const policy = this.dataPolicies.model(String(item.row.id), model);
+              return policy?.zone === "internal" || policy?.zone === "cloud";
+            });
+            return models.length ? [{ ...item, models }] : [];
+          });
+          if (!admittedNodes.length) add(`data_model:${owner}:${node.id}`, "model", "run", classifying ? "Нужен внутренний классификатор со всеми пятью допусками." : "Нет допущенной модели ответа.", "models", {}, "Настроить допуски");
+        }
+        const retrievalNodes = candidate.dataPolicy && node.type === "agent" ? admittedNodes : admittedNodes.filter(item => {
+          if (protectedEmbeddings.size && parseJson<Record<string, string>>(item.row.labels_json, {}).dataPolicy !== "sensitive-v1") return false;
+          const embeddings = parseJson<string[]>(item.row.embedding_models_json, []);
+          return embeddingModels.every(model => embeddings.includes(model)
+            && (!protectedEmbeddings.has(model) || this.dataPolicies.internal(String(item.row.id), model)));
+        });
+        if (admittedNodes.length && !retrievalNodes.length) add(`embedding_worker:${owner}:${node.id}`, "embeddings", "run", `«${node.name}»: worker должен поддерживать embeddings выбранных знаний: ${embeddingModels.join(", ")}.`, "nodes", { embeddingModel: embeddingModels[0] ?? "" }, "Подключить embeddings на worker агента");
         const usesTools = projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName));
         const routedNode = router.enabled
           ? retrievalNodes.find((item) => this.routeAgentStage({ attempt: 0 }, snapshot, String(item.row.id), router, retrievalNodes, usesTools))
@@ -10700,7 +10713,8 @@ export class AgatStore {
     const verification = evidence ? { instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
     const queueable = processId !== null && !blockers.some((item) => item.blocks === "queue");
-    return { checkedAt: nowIso(), processId, version, saved: processId !== null, queueable, runnableNow: queueable && blockers.length === 0,
+    return { checkedAt: nowIso(), processId, version, ...(graph.dataPolicy ? { dataPolicy: graph.dataPolicy } : {}),
+      saved: processId !== null, queueable, runnableNow: queueable && blockers.length === 0,
       scenarioVerified: verification !== null, verification, fingerprint, blockers, notices: [...new Set(notices)],
       ...(context.deployment ? { deployment: context.deployment } : {}) };
   }
@@ -10829,6 +10843,9 @@ export class AgatStore {
         .get(processId, version) as Row | undefined;
       if (!versionRow) throw new Error("Опубликованная версия процесса не найдена");
       const graph = parseJson<ProcessGraph>(versionRow.graph_json, { nodes: [], edges: [] });
+      if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined)) {
+        throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
+      }
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
         if (options.runtime === "embedded") throw new Error("Защищённый процесс v1 запускается отдельно, без subprocess");

@@ -194,6 +194,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
   const draftOnly = !process?.publishedVersion;
   const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
+  const protectedStart = preflight.result?.dataPolicy === "sensitive-v1" && preflight.result.version === pinnedVersion;
   useEffect(() => { if (error) preflight.refresh(); }, [error]);
 
   useEffect(() => {
@@ -225,8 +226,10 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
       knowledgeCollectionIds: selectedCollections,
       version: pinnedVersion,
-      inputIsPublic: data.get("inputIsPublic") === "on",
-      dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
+      ...(protectedStart ? {
+        inputIsPublic: data.get("inputIsPublic") === "on",
+        dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
+      } : {}),
       startMode,
     });
   }
@@ -245,12 +248,12 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={setInputFiles} />
-        {process?.draftGraph.dataPolicy ? <fieldset className="data-policy-fields">
+        <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
           <legend>Публичность и чувствительность</legend>
-          <label><input name="inputIsPublic" type="checkbox" /> Подтверждаю: текст запроса общедоступен</label>
+          <label><input name="inputIsPublic" type="checkbox" /> Подтверждаю, что запрос и содержимое файлов общедоступны</label>
           <p>Облако доступно только после проверки всего контекста и публичности используемых документов. Отметки ниже усиливают ограничения.</p>
           <div className="data-policy-categories">{DATA_CATEGORIES.map(category => <label key={category}><input type="checkbox" name="dataCategories" value={category} />{DATA_CATEGORY_LABELS[category]}</label>)}</div>
-        </fieldset> : null}
+        </fieldset>
         {draftOnly ? <p className="process-field-help">Шаблон сохранён в стартовом шаге. Запуск станет доступен после подготовки и публикации процесса.</p> : null}
         <label className="field">
           <span>Приоритет · {priority}</span>

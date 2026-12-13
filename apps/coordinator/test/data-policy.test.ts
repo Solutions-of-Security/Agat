@@ -171,6 +171,52 @@ for (const missing of DATA_CATEGORIES) test(`deployment missing ${missing} canno
   assert.ok(f.store.leaseNext(limited));
 });
 
+test("preflight reflects the pinned policy even after the draft changes", () => {
+  const f = fixture();
+  const graph = f.process.draftGraph as ProcessGraph;
+  const plain: ProcessGraph = {
+    nodes: graph.nodes.filter(node => node.type !== "data_classification"),
+    edges: [{ id: "go", source: "start", target: "respond", branch: "default" }, graph.edges[2]!],
+  };
+  const id = String(f.store.createProcess({ name: "Mixed versions", graph: plain }).id);
+  f.store.publishProcess(id);
+  f.store.updateProcess(id, { name: "Mixed versions", graph });
+  assert.equal(f.store.preflightProcess(id, { version: 1 })!.dataPolicy, undefined);
+  const input = { input: "fixture", version: 1 };
+  assert.throws(() => f.store.startProcess(id, { ...input, dataCategories: ["medical"] }), /sensitive-v1/);
+  assert.throws(() => f.store.startProcess(id, { ...input, inputIsPublic: false }), /sensitive-v1/);
+  f.store.publishProcess(id);
+  assert.equal(f.store.preflightProcess(id, { version: 1 })!.dataPolicy, undefined);
+  assert.equal(f.store.preflightProcess(id, { version: 2 })!.dataPolicy, "sensitive-v1");
+  assert.ok(f.store.startProcess(id, input));
+});
+
+test("preflight requires classification and protected embeddings on the same worker", () => {
+  const f = fixture({ pin: "cloud-answer" });
+  const id = String(f.store.createKnowledgeCollection({ name: "Knowledge", embeddingModel: "embed", chunkSize: 400, chunkOverlap: 40, topK: 3 }).id);
+  f.store.protectKnowledgeCollection(id, "default", "designer");
+  f.store.ingestKnowledgeDocument(id, { name: "Source", content: "Example context", mediaType: "text/plain" });
+  const job = f.store.leaseKnowledgeEmbedding(f.inside)!;
+  f.store.completeKnowledgeEmbedding(f.inside, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+  const preflight = () => f.store.preflightProcess(String(f.process.id), { version: 1, knowledgeCollectionIds: [id] })!;
+  assert.equal(preflight().runnableNow, true);
+  const second = f.node("second", ["classifier"], "internal", []);
+  f.store.setModelDataPolicy(second, { endpoint: "http://second.invalid/v1", model: "embed", zone: "internal", allowedCategories: [...DATA_CATEGORIES] }, "admin");
+  f.store.setModelDataPolicy(f.inside, { endpoint: "http://internal.invalid/v1", model: "embed", zone: "unclassified", allowedCategories: [] }, "admin");
+  const result = preflight();
+  assert.equal(result.runnableNow, false);
+  assert.equal(result.queueable, true);
+  assert.ok(result.blockers.some(item => item.code.startsWith("embedding_worker:")));
+});
+
+test("policy readiness lists each graph-level blocker once", () => {
+  const f = fixture();
+  f.store.setDataPolicySettings(false, "admin");
+  const result = f.store.preflightProcess(String(f.process.id), { version: 1 })!;
+  assert.equal(result.queueable, false);
+  assert.equal(result.blockers.filter(item => item.code.startsWith("data_disabled:")).length, 1);
+});
+
 test("publication is bound to content and metadata versions; old indexes require internal reindexing", () => {
   const f = fixture({ pin: "cloud-answer" });
   const collection = f.store.createKnowledgeCollection({ name: "Public", embeddingModel: "embed", chunkSize: 400, chunkOverlap: 40, topK: 3 });

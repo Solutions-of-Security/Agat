@@ -7,7 +7,6 @@ import type {
   NodeModelProfile,
 } from "../types";
 import { ModelDataPolicies } from "./ModelDataPolicies";
-import type { AgatRole } from "../types";
 import { Icon } from "./Icon";
 import { useRecoveryTarget, useRecoveryFocus } from "../hooks/useRecoveryTarget";
 
@@ -31,7 +30,7 @@ interface ModelInventory {
 }
 
 interface ModelsPageProps {
-  roles: AgatRole[];
+  canManageDataPolicy: boolean;
   onChanged: () => Promise<void>;
   models: string[];
   nodes: ComputeNode[];
@@ -166,7 +165,7 @@ function ModelRouterPolicyCard({
   );
 }
 
-export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePolicy, roles, onChanged }: ModelsPageProps) {
+export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePolicy, canManageDataPolicy, onChanged }: ModelsPageProps) {
   const recovery = useRecoveryTarget();
   useRecoveryFocus(recovery.get("model") ? `model-${recovery.get("model")}` : recovery.get("section") === "policy" ? "model-router-policy" : null, nodes);
   const recoveryNode = nodes.find((node) => node.id === recovery.get("nodeId"));
@@ -220,7 +219,7 @@ export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePol
         onSave={onSavePolicy}
       /></section>
 
-      <ModelDataPolicies nodes={nodes} canManage={roles.includes("admin")} onChanged={onChanged} />
+      <ModelDataPolicies nodes={nodes} canManage={canManageDataPolicy} onChanged={onChanged} />
 
       {inventory.length === 0 ? (
         <section className="large-empty-state">

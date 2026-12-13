@@ -744,7 +744,8 @@ export default function App() {
                 modelRouter={overview.modelRouter}
                 busy={busy}
                 onSavePolicy={saveModelRouter}
-                roles={user?.roles ?? []}
+                canManageDataPolicy={Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local"
+                  || (user.globalProjectAccess && user.scopes?.includes("admin"))))}
                 onChanged={refresh}
               />
             </Suspense>

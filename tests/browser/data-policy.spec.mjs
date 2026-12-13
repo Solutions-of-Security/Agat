@@ -41,8 +41,8 @@ test("deployment permissions, document publication and protected start are expli
   await page.getByRole("button", { name: "Запустить процесс", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Запустить процесс", exact: true });
   await dialog.getByPlaceholder("Задача, исходные данные, ограничения и критерии результата").fill("Объясни радугу");
-  await expect(dialog.getByLabel("Подтверждаю: текст запроса общедоступен")).not.toBeChecked();
-  await dialog.getByLabel("Подтверждаю: текст запроса общедоступен").check();
+  await expect(dialog.getByLabel("Подтверждаю, что запрос и содержимое файлов общедоступны")).not.toBeChecked();
+  await dialog.getByLabel("Подтверждаю, что запрос и содержимое файлов общедоступны").check();
   await dialog.getByLabel("Медицинские", { exact: true }).check();
   await dialog.getByLabel("Способ запуска").selectOption("queue");
   await expect(dialog.getByRole("button", { name: "Поставить в очередь", exact: true })).toBeEnabled();
@@ -78,4 +78,45 @@ test("deployment permissions, document publication and protected start are expli
   await page.screenshot({ path: testInfo.outputPath("protected-routed-fixture.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test("plain starts omit policy fields and protection in an unpublished draft blocks the editor", async ({ page, request }, testInfo) => {
+  const suffix = testInfo.project.name;
+  const agent = await (await request.post("/api/v1/agents", { data: {
+    name: `Pinned ${suffix}`, role: "Ответ", systemPrompt: "Ответь кратко.", model: "smoke-model",
+  } })).json();
+  const template = await (await request.post("/api/v1/processes", { data: {
+    name: `Шаблон ${suffix}`, catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
+    templateBindings: { classifier: agent.id, responder: agent.id },
+  } })).json();
+  const graph = template.draftGraph;
+  const plain = {
+    nodes: graph.nodes.filter(node => node.type !== "data_classification"),
+    edges: [{ id: "go", source: "start", target: "respond", branch: "default" }, graph.edges[2]],
+  };
+  const process = await (await request.post("/api/v1/processes", { data: { name: `Версии ${suffix}`, graph: plain } })).json();
+  expect((await request.post(`/api/v1/processes/${process.id}/publish`)).ok()).toBe(true);
+  await page.goto(`/#processes?processId=${process.id}`);
+  await expect(page.getByLabel("Название процесса", { exact: true })).toHaveValue(process.name);
+  await page.getByRole("button", { name: "Запустить процесс", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Запустить процесс", exact: true });
+  await expect(dialog.getByLabel("Медицинские", { exact: true })).toBeHidden();
+  await dialog.getByPlaceholder("Задача, исходные данные, ограничения и критерии результата").fill("Открытый пример");
+  await dialog.getByLabel("Способ запуска").selectOption("queue");
+  const sent = page.waitForResponse(response => response.url().endsWith(`/processes/${process.id}/start`));
+  await dialog.getByRole("button", { name: "Поставить в очередь", exact: true }).click();
+  const response = await sent;
+  expect(response.ok(), await response.text()).toBe(true);
+  const payload = response.request().postDataJSON();
+  expect(payload.version).toBe(1);
+  expect(payload).not.toHaveProperty("inputIsPublic");
+  expect(payload).not.toHaveProperty("dataCategories");
+
+  const changed = await request.patch(`/api/v1/processes/${process.id}`, { data: { name: process.name, graph } });
+  expect(changed.ok(), await changed.text()).toBe(true);
+
+  await page.goto(`/#processes?processId=${process.id}`);
+  await page.reload();
+  await expect(page.getByLabel("Название процесса", { exact: true })).toHaveValue(process.name);
+  await expect(page.getByRole("button", { name: "Запустить процесс", exact: true })).toBeDisabled();
 });
