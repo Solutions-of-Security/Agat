@@ -58,7 +58,10 @@
     "qualify:internal-report": "node scripts/qualify-internal-report.mjs",
     "qualify:decision-shadow": "node --import tsx scripts/qualify-decision-shadow.ts",
     "test:qualification": "node --test scripts/test/internal-report-qualification.test.mjs",
-    "auth:local": "node --import tsx apps/coordinator/src/local-auth-cli.ts"
+    "auth:local": "node --import tsx apps/coordinator/src/local-auth-cli.ts",
+    "agat": "node apps/coordinator/dist/cli.js",
+    "agat:dev": "node --import tsx apps/coordinator/src/cli.ts",
+    "mcp": "node apps/coordinator/dist/cli.js mcp"
   },
   "engines": {
     "node": ">=22.13"

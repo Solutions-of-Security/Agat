@@ -22,11 +22,19 @@ Node token возвращается один раз при регистраци�
 
 ## Dashboard
 
+Ролевой каталог программного доступа описан в [руководстве CLI, MCP и API](./programmatic-access.md).
+CLI и MCP используют только публичные dashboard routes с теми же проверками
+identity, scope и проекта, что и прямой HTTP-запрос.
+
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/health` | Liveness и версия |
 | `GET` | `/auth/config` | Публичная конфигурация OIDC adapter |
 | `GET` | `/auth/me` | Профиль, роли и доступные проекты |
+| `GET` | `/capabilities` | Операции, разрешённые текущему principal в активном проекте |
+| `GET` | `/openapi.json` | OpenAPI 3.1 по разрешённым именованным операциям |
+| `GET` | `/runs` | До 100 запусков активного проекта |
+| `GET` | `/approvals` | Ожидающие согласования активного проекта |
 | `GET` | `/projects` | Проекты пользователя и активный project ID |
 | `POST` | `/projects` | Создать проект (`admin`) |
 | `GET` | `/fleet` | HA-cell, project policy/queues, replicas, releases, rollouts и SIEM backlog |

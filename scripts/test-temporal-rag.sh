@@ -27,5 +27,19 @@ if [[ "${ready}" != true ]]; then
   docker logs --tail 30 "${temporal_container}" >&2
   exit 1
 fi
+
+test_files=(apps/coordinator/test/temporal-*.integration.test.ts)
+if [[ "${AGAT_TEST_TEMPORAL_FIXTURE_ONLY:-false}" == true ]]; then
+  if [[ "${AGAT_TEST_TEMPORAL_STATE_STORE:-sqlite}" == postgresql ]]; then
+    test_files=(apps/coordinator/test/temporal-rag.integration.test.ts)
+  else
+    test_files=()
+    for test_file in apps/coordinator/test/temporal-*.integration.test.ts; do
+      if [[ "${test_file}" != */temporal-real-rag.integration.test.ts ]]; then
+        test_files+=("${test_file}")
+      fi
+    done
+  fi
+fi
 AGAT_TEST_TEMPORAL_ADDRESS="127.0.0.1:${temporal_port}" \
-  node --import tsx --test "$@" apps/coordinator/test/temporal-*.integration.test.ts
+  node --import tsx --test "$@" "${test_files[@]}"
