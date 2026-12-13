@@ -6,6 +6,9 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # The workflow bundle loads internal modules from the matching SDK.
+      temporal-sdk:
+        patterns: ["@temporalio/*"]
       development:
         dependency-type: development
         update-types: [minor, patch]
@@ -14,6 +17,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # The Python SDK pins the API, and the exporter constrains the SDK.
+      opentelemetry:
+        patterns: ["opentelemetry-*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

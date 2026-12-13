@@ -175,6 +175,25 @@ describe("scheduler", () => {
     assert.deepEqual(node.agentRuntimeProfiles, ["tool_loop_v1", "specialist_team_v1"]);
   });
 
+  for (const enabled of [true, false]) it(`requires the collection embedding model for direct runs with router=${enabled}`, () => {
+    const store = createStore();
+    store.updateModelRouterPolicy({ enabled });
+    const collection = String(store.createKnowledgeCollection({ name: "Documents", embeddingModel: "vectors" }).id);
+    const worker = (name: string, embeddingModels: string[], maxConcurrency: number) =>
+      store.registerNode({ enrollmentToken: "test", name, models: ["text"], platform: "test", embeddingModels, maxConcurrency }).id;
+    const wrong = worker("other-embedding-model", ["unrelated"], 4);
+    const ready = worker("ready", ["vectors"], 1);
+    store.ingestKnowledgeDocument(collection, { name: "Source", content: "Fixture text", mediaType: "text/plain" });
+    const batch = store.leaseKnowledgeEmbedding(ready)!;
+    store.completeKnowledgeEmbedding(ready, batch.leaseId, batch.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+    const run = store.createRun({ name: "Question", input: "Use the source", approvalRequired: false,
+      agentIds: ["collector"], knowledgeCollectionIds: [collection] });
+    assert.equal(store.leaseNext(wrong)?.run.id, undefined);
+    const lease = store.leaseNext(ready);
+    assert.equal(lease?.run.id, run.id);
+    if (enabled) assert.equal(lease?.routing?.alternativesConsidered, 1);
+  });
+
   it("keeps the model endpoint on partial heartbeats until explicitly changed", () => {
     const store = createStore();
     const endpoint = "http://worker.invalid/v1";
