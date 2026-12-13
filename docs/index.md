@@ -106,6 +106,7 @@
 
 ## Разработка и проверки
 
+- [Ревью Agat от 13 декабря 2026 года, ветки и результаты проверок](./maintenance/agat-review-2026-12-13.md)
 - [Участие и подготовка окружения](./CONTRIBUTING.md)
 - [Интеграционные проверки Keycloak, RAG и MLX](./integration-ci.md)
 - [Поддержка](./SUPPORT.md) и [правила общения](./CODE_OF_CONDUCT.md)
