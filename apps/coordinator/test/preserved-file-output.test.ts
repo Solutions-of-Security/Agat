@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkedRun, traceArtifacts } from "./helpers/process-results.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -157,19 +158,19 @@ test("prepared file results survive coordinator recovery and replay, and are sav
       assert.equal(store.listProcessInstances().length, 0);
     }
     const instance = store.startProcess(String(definition.id), body, "default", undefined, prepared)!;
-    assert.equal(store.getRunTrace(String(instance.runId))!.artifacts.length, 0);
+    assert.equal(traceArtifacts(store.getRunTrace(String(instance.runId))).length, 0);
     store.close(); store = new AgatStore(path.join(root, "state.db"), options);
-    const run = store.getRun(String(instance.runId))!;
+    const run = checkedRun(store.getRun(String(instance.runId)));
     store.decideApproval(run.stages.find(stage => stage.kind === "approval")!.id, true);
-    const archive = store.getRunTrace(String(instance.runId))!.artifacts.find(artifact => artifact.kind === "sanitized_archive")!;
+    const archive = traceArtifacts(store.getRunTrace(String(instance.runId))).find(artifact => artifact.kind === "sanitized_archive")!;
     assert.equal(archive.name, "sanitized-files.zip");
     assert.deepEqual(fs.readFileSync(path.join(options.artifactsDir, archive.relativePath)), decode(prepared.artifact.contentBase64));
     const replay = store.replayProcessInstance(String(instance.id), { mode: "safe" })!;
     assert.equal(store.getRun(String(replay.runId))!.status, "waiting_approval");
-    store.decideApproval(store.getRun(String(replay.runId))!.stages.find(stage => stage.kind === "approval")!.id, true);
-    assert.ok(store.getRunTrace(String(replay.runId))!.artifacts.some(artifact => artifact.kind === "sanitized_archive"));
+    store.decideApproval(checkedRun(store.getRun(String(replay.runId))).stages.find(stage => stage.kind === "approval")!.id, true);
+    assert.ok(traceArtifacts(store.getRunTrace(String(replay.runId))).some(artifact => artifact.kind === "sanitized_archive"));
     const rejected = store.startProcess(String(definition.id), body, "default", undefined, prepared)!;
-    store.decideApproval(store.getRun(String(rejected.runId))!.stages.find(stage => stage.kind === "approval")!.id, false);
-    assert.equal(store.getRunTrace(String(rejected.runId))!.artifacts.length, 0);
+    store.decideApproval(checkedRun(store.getRun(String(rejected.runId))).stages.find(stage => stage.kind === "approval")!.id, false);
+    assert.equal(traceArtifacts(store.getRunTrace(String(rejected.runId))).length, 0);
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
