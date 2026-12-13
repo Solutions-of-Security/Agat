@@ -20,13 +20,22 @@ mobile workers need separate configuration and validation. The version number
 does not establish production readiness. [Release notes](./releases/1.7.0.md)
 and the [roadmap](./roadmap.md) are currently in Russian.
 
+## Try the latest changes on `main`
+
+- [Clean text and files locally](./data-sanitization.md). Scanned PDFs support offline OCR in English and Russian. Check the result against the original before sharing a file.
+- [Start processes from the CLI or an MCP client](./programmatic-access.md). Each request uses the caller’s project and permissions.
+- [Control which models may handle a request](./request-data-routing/README.md). The optional `sensitive-v1` policy checks the prompt, files and retrieved context. It is off by default. Test on synthetic examples before enabling it. See the [validation results and limits](./request-data-routing/validation.md).
+
+Back up existing data before upgrading. PostgreSQL requires [schema version 37](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
+
 ## Quick start
 
 Install Git, **Node.js 24**, **Python 3.10+** and [Ollama](https://ollama.com/download).
 Keep Ollama running. Memory requirements depend on the model and context size.
+The commands below use `main`. To reproduce the 1.7.0 preview, replace `--branch main` with `--branch v1.7.0`.
 
 ```bash
-git clone --branch v1.7.0 https://github.com/Solutions-of-Security/Agat.git
+git clone --branch main https://github.com/Solutions-of-Security/Agat.git
 cd Agat
 npm ci
 npm run build

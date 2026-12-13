@@ -130,7 +130,9 @@ GitHub Actions использует Node.js 24 и Python 3.13.
 Интеграционные проверки запускаются отдельно. Необходимые сервисы и настройки
 указаны в соответствующих руководствах.
 
-CI выполняет четыре PostgreSQL/S3 suites и браузерный сценарий в отдельных jobs.
+GitHub Actions отдельно проверяет интерфейс в браузере, роли в Keycloak, четыре сценария
+PostgreSQL и S3, а также Temporal с SQLite и PostgreSQL. Итоговая проверка `required`
+учитывает результаты всех этих заданий и основных тестов.
 `npm run test:browser` проверяет desktop/mobile Chromium с временной SQLite и dry-run worker;
 он не оценивает качество LLM. Подготовка браузера: `npx playwright install chromium`.
 
