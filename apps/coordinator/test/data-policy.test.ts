@@ -116,6 +116,35 @@ test("unknown, malformed and missing public declarations require all five permis
   assert.equal(f.store.leaseNext(f.cloud), null);
 });
 
+for (const mode of ["safe", "live"] as const) test(`${mode} process replay keeps declarations and classifies the context again`, () => {
+  const f = fixture({ pin: "internal-answer" });
+  const original = f.start("Recheck this public fixture", { dataCategories: ["commercial"] });
+  f.classify(original);
+  const answer = f.store.leaseNext(f.inside)!;
+  f.store.completeLease(f.inside, answer.leaseId, "Example");
+  const replay = f.store.replayProcessInstance(String(original.id), { mode })!;
+  assert.notEqual(replay.runId, original.runId);
+  const state = f.store.dataPolicies.get(String(replay.runId))!;
+  assert.deepEqual(state.declared, ["commercial"]);
+  assert.equal(state.inputPublic, true);
+  assert.equal(state.verdict, null);
+  assert.equal(state.contextSha256, null);
+  assert.equal(f.store.leaseNext(f.cloud), null);
+  f.classify(replay, { categories: ["medical"], uncertain: false });
+  const repeated = f.store.leaseNext(f.inside)!;
+  assert.deepEqual(repeated.dataPolicy?.verdict?.categories, ["commercial", "medical"]);
+  assert.equal(repeated.dataPolicy?.verdict?.cloudAllowed, false);
+});
+
+test("replay fails closed when a protected source is missing its declarations", () => {
+  const f = fixture();
+  const original = f.start("fixture", { dataCategories: ["personal"] });
+  f.store.cancelProcessInstance(String(original.id));
+  const db = (f.store as unknown as { db: SyncDatabase }).db;
+  db.prepare("DELETE FROM request_data_runs WHERE run_id = ?").run(String(original.runId));
+  assert.throws(() => f.store.replayProcessInstance(String(original.id), { mode: "safe" }), /исходных отметок/);
+});
+
 test("sensitivity in responder instructions is classified before routing", () => {
   const f = fixture({ prompt: "Внутренний план: password=synthetic-only", pin: "cloud-answer" }); const instance = f.start();
   const prepared = f.classify(instance); assert.ok(prepared.messages[0]!.content.includes("synthetic-only"));

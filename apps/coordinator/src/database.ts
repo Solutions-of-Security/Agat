@@ -10854,6 +10854,9 @@ export class AgatStore {
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
         if (options.runtime === "embedded") throw new Error("Защищённый процесс v1 запускается отдельно, без subprocess");
+        if (options.replayOfInstanceId && input.dataCategories === undefined) {
+          throw new Error("Нет исходных отметок защиты данных для повторного запуска");
+        }
         normalizeProcessGraph(graph, this.knownAgentIds(project));
         if (input.startNodeId) throw new Error("Нельзя пропустить классификацию данных");
         this.dataPolicies.assertCollections(knowledgeCollectionIds, project);
@@ -11008,10 +11011,11 @@ export class AgatStore {
       const source = this.db.prepare(`
         SELECT pi.id, pi.process_id, pi.process_version, pi.status, pi.sanitization_files_json IS NOT NULL AS has_prepared_files,
                r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
-               r.knowledge_collection_ids_json
+               r.knowledge_collection_ids_json, policy.input_public, policy.declared_json
         FROM process_instances pi
         JOIN runs r ON r.id = pi.run_id
         JOIN processes p ON p.id = pi.process_id
+        LEFT JOIN request_data_runs policy ON policy.run_id = r.id AND policy.project_id = p.project_id
         WHERE pi.id = ? AND p.project_id = ?
       `).get(instanceId, project) as Row | undefined;
       if (!source) return null;
@@ -11022,8 +11026,12 @@ export class AgatStore {
         String(source.process_id),
         {
           input: String(source.run_input),
-          inputIsPublic: this.dataPolicies.get(String(source.run_id))?.inputPublic,
-          dataCategories: this.dataPolicies.get(String(source.run_id))?.declared,
+          // Only the user's declarations carry over. Rebuild and classify the
+          // actual context for the new attempt, even when replay mode is safe.
+          ...(typeof source.declared_json === "string" ? {
+            inputIsPublic: source.input_public === 1,
+            dataCategories: JSON.parse(source.declared_json),
+          } : {}),
           priority: clampInteger(input.priority, 0, 100, Number(source.priority)),
           resultDestination: normalizeResultDestination(source.result_destination),
           artifactPath: String(source.artifact_path ?? ""),

@@ -752,7 +752,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const process = first.createProcess({ name: project, catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
           templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }, project);
         first.publishProcess(String(process.id), project);
-        const instance = first.startProcess(String(process.id), { input: "password=SYNTHETIC_ONLY", inputIsPublic: true, knowledgeCollectionIds: [collectionId] }, project)!;
+        const instance = first.startProcess(String(process.id), { input: "password=SYNTHETIC_ONLY", inputIsPublic: true, dataCategories: ["commercial"], knowledgeCollectionIds: [collectionId] }, project)!;
         const classify = first.leaseNext(node.id)!; assert.ok(classify?.dataPolicy);
         first.searchKnowledge(node.id, classify.leaseId, { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] });
         const prepared = first.prepareDataContext(node.id, classify.leaseId);
@@ -761,10 +761,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         second = store(`data-restarted-${suffix}`, artifacts);
         const answer = second.leaseNext(node.id)!; assert.equal(answer.dataPolicy?.contextSha256, prepared.contextSha256);
         assert.equal(answer.dataPolicy?.verdict?.cloudAllowed, false);
-        assert.deepEqual(answer.dataPolicy?.verdict?.categories, ["secret"]);
+        assert.deepEqual(answer.dataPolicy?.verdict?.categories, ["commercial", "secret"]);
         assert.equal(second.authorizeDataCall(node.id, answer.leaseId, { kind: "model", model, endpoint, contextSha256: prepared.contextSha256 }).allowed, true);
         second.completeLease(node.id, answer.leaseId, "Synthetic response");
         assert.equal(second.getProcessInstance(String(instance.id), project)!.status, "completed");
+        const replay = first.replayProcessInstance(String(instance.id), { mode: "safe" }, project)!;
+        const replayState = second.dataPolicies.get(String(replay.runId))!;
+        assert.equal(replayState.inputPublic, true);
+        assert.deepEqual(replayState.declared, ["commercial"]);
+        assert.equal(replayState.verdict, null);
+        second.cancelProcessInstance(String(replay.id), project);
         first.heartbeatNode(node.id, {}, { ...capabilities, endpoint: "http://other.invalid/v1" });
         first.heartbeatNode(node.id, {}, { ...capabilities, endpoint });
         assert.equal(second.dataPolicies.model(node.id, model), null);
