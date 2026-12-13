@@ -106,6 +106,29 @@ class PrivateLogRetentionTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
         self.assertTrue(all(process.poll() is not None for process in self.processes))
 
+    def test_stuck_model_is_still_reported_at_the_deadline(self):
+        busy = {'models': [{'name': 'embeddinggemma:latest'}]}
+        with patch.object(launcher.shared.time, 'monotonic', side_effect=[0, 0, 5]), \
+             patch.object(launcher.shared.time, 'sleep') as sleep, \
+             patch.object(launcher, 'request', return_value=busy) as query:
+            self.assertEqual(launcher.shared.observe_unload(1234, query), busy)
+        self.assertEqual(query.call_count, 2)
+        sleep.assert_called_once_with(.1)
+
+    def test_accepted_unload_may_still_be_pending_on_first_poll(self):
+        pending = []
+        def delayed(port, path, body=None, timeout=5):
+            if path == '/api/generate' and body.get('keep_alive') == 0:
+                pending.append({'name': body['model']})
+            if path == '/api/ps' and pending:
+                return {'models': [pending.pop()]}
+            return self.request(port, path, body, timeout)
+        with patch.object(launcher, 'request', side_effect=delayed):
+            self.assert_retained_failure()
+        self.assertEqual(pending, [])
+        report = json.loads((self.directory / 'launcher.json').read_text())
+        self.assertEqual(report['modelsAfterUnload'], {'models': []})
+
     def test_late_directory_allocation_failure_does_not_discard_process_logs_or_report(self):
         original = Path.mkdir
         def mkdir(path, *args, **kwargs):

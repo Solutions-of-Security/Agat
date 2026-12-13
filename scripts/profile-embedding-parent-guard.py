@@ -215,7 +215,7 @@ def main():
                 assert result['metadataAfter']['model'] == result['metadataBefore']['model']
                 assert result['metadataAfter']['version'] == result['metadataBefore']['version']
                 owned.request(port, '/api/generate', {'model': model.MODEL, 'stream': False, 'keep_alive': 0})
-                result['modelsAfterUnload'] = owned.request(port, '/api/ps')
+                result['modelsAfterUnload'] = owned.observe_unload(port, owned.request)
                 assert result['modelsAfterUnload']['models'] == []
             except Exception as error:
                 result['failure'] = f'{type(error).__name__}: {error}'
