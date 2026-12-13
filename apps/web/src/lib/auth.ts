@@ -77,12 +77,28 @@ export async function accessToken(): Promise<string | null> {
   return keycloak.token ?? null;
 }
 
+// localStorage is shared across tabs. Use its last selection only to seed
+// a new tab, then keep reads and writes bound to that tab's own selection.
+let selectedProject: string | undefined;
 export function activeProjectId(): string {
-  return window.localStorage.getItem(PROJECT_KEY)?.trim().toLowerCase() || "default";
+  if (selectedProject) return selectedProject;
+  try {
+    selectedProject = (window.sessionStorage.getItem(PROJECT_KEY)
+      ?? window.localStorage.getItem(PROJECT_KEY))?.trim().toLowerCase() || "default";
+  } catch {
+    selectedProject = "default";
+  }
+  return selectedProject;
 }
 
 export function setActiveProjectId(projectId: string): void {
-  window.localStorage.setItem(PROJECT_KEY, projectId);
+  selectedProject = projectId;
+  try {
+    window.sessionStorage.setItem(PROJECT_KEY, projectId);
+    window.localStorage.setItem(PROJECT_KEY, projectId);
+  } catch {
+    // The in-memory selection remains valid with storage disabled.
+  }
 }
 
 export async function logout(): Promise<void> {
