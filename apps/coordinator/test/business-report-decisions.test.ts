@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { AgatStore } from "../src/database.js";
+import { AgatStore, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 import { loadConfig } from "../src/config.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { BusinessReportDecisionError, normalizeBusinessReportDecision, normalizeDecisionHistoryCursor } from "../src/business-report-decisions.js";
@@ -132,7 +132,7 @@ test("schema 34 layout upgrades without changing report bytes and decision retri
     // process snapshot and rendering receipt; no decisions existed in v34.
     store.db.exec("DROP TABLE business_report_rework_tasks; DROP TABLE business_report_decisions; PRAGMA user_version = 34;");
     store.close(); store = new AgatStore(databasePath, options);
-    assert.equal(Number(store.db.prepare("PRAGMA user_version").get()!.user_version), 35);
+    assert.equal(Number(store.db.prepare("PRAGMA user_version").get()!.user_version), POSTGRES_SCHEMA_VERSION);
     assert.deepEqual(readFileSync(store.getArtifactDownload(artifactId)!.filePath), original);
     const body = { requestId: randomUUID(), expectedSha256: report.canonical.sha256, expectedRevision: 0, decision: "rework_requested", reason: "Persist this correction request" };
     const recorded = store.recordBusinessReportDecision(artifactId, body, "default", "persisted-operator")!;

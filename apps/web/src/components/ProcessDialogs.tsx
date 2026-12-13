@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
-import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
+import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
+import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
 import { api } from "../lib/api";
 import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
 import { Icon } from "./Icon";
@@ -190,8 +191,15 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [startMode, setStartMode] = useState<"queue" | "now">("now");
   const [pinnedVersion, setPinnedVersion] = useState<number | undefined>();
   const [inputReady, setInputReady] = useState(false);
+  const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
+  const [publicConfirmed, setPublicConfirmed] = useState(false);
+  const changeFiles = useCallback((files: ProcessInputFile[]) => {
+    setInputFiles(files);
+    setPublicConfirmed(false);
+  }, []);
   const draftOnly = !process?.publishedVersion;
   const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
+  const protectedStart = preflight.result?.dataPolicy === "sensitive-v1" && preflight.result.version === pinnedVersion;
   useEffect(() => { if (error) preflight.refresh(); }, [error]);
 
   useEffect(() => {
@@ -205,6 +213,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       setSelectedCollections(process?.draftGraph.requiredKnowledgeCollectionIds ?? []);
       setStartMode("now");
       setPinnedVersion(process?.publishedVersion);
+      changeFiles([]);
       dialog.showModal();
     }
     if (!open && dialog.open) dialog.close();
@@ -216,11 +225,16 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
     const data = new FormData(event.currentTarget);
     onSubmit({
       input: String(data.get("input") ?? ""),
+      ...(inputFiles.length ? { files: inputFiles } : {}),
       priority,
       resultDestination,
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
       knowledgeCollectionIds: selectedCollections,
       version: pinnedVersion,
+      ...(protectedStart ? {
+        inputIsPublic: data.get("inputIsPublic") === "on",
+        dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
+      } : {}),
       startMode,
     });
   }
@@ -238,7 +252,15 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
           </button>
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
-          open={open} busy={busy} onReadyChange={setInputReady} />
+          open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
+          onTextChange={() => setPublicConfirmed(false)} />
+        <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
+          <legend>Публичность и чувствительность</legend>
+          <label><input name="inputIsPublic" type="checkbox" checked={publicConfirmed} disabled={busy || !inputReady}
+            onChange={event => setPublicConfirmed(event.target.checked)} /> Подтверждаю, что запрос и содержимое файлов общедоступны</label>
+          <p>Облако доступно только после проверки всего контекста и публичности используемых документов. Отметки ниже усиливают ограничения.</p>
+          <div className="data-policy-categories">{DATA_CATEGORIES.map(category => <label key={category}><input type="checkbox" name="dataCategories" value={category} />{DATA_CATEGORY_LABELS[category]}</label>)}</div>
+        </fieldset>
         {draftOnly ? <p className="process-field-help">Шаблон сохранён в стартовом шаге. Запуск станет доступен после подготовки и публикации процесса.</p> : null}
         <label className="field">
           <span>Приоритет · {priority}</span>

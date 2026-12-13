@@ -1,0 +1,50 @@
+name: Decision runtime on MLX
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/decision-mlx.yml
+      - decision_runtime/**
+      - docs/qualification/local-decisions/calibration/criteria.example.v1.json
+      - docs/qualification/local-decisions/calibration/smoke.v1.json
+      - docs/qualification/local-decisions/development.v1.json
+      - docs/qualification/local-decisions/request.example.json
+      - scripts/test-decision-mlx.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: decision-mlx-main
+  cancel-in-progress: true
+
+jobs:
+  mlx:
+    name: MLX integration (Metal)
+    if: >-
+      github.repository == 'Solutions-of-Security/Agat' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch' || vars.AGAT_MLX_CI_ENABLED == 'true')
+    # Restrict the group to this workflow at refs/heads/main in organization settings.
+    runs-on:
+      group: agat-mlx
+      labels: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: arm64
+      - name: Verify pinned model and run all real GPU tests
+        shell: bash
+        run: |
+          venv="$(mktemp -d "$RUNNER_TEMP/agat-mlx-venv.XXXXXXXX")"
+          trap 'rm -rf -- "$venv"' EXIT
+          python3 -m venv "$venv"
+          source "$venv/bin/activate"
+          python3 -m pip install --only-binary=:all: --requirement decision_runtime/requirements-mlx.txt
+          bash scripts/test-decision-mlx.sh

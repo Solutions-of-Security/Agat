@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-11",
+  "timezone": "Europe/Minsk",
+  "baseUrl": "http://127.0.0.1:8788",
+  "formats": [
+    "txt",
+    "md",
+    "json",
+    "csv",
+    "tsv",
+    "docx",
+    "pdf"
+  ],
+  "checks": {
+    "focusedCoordinator": {
+      "passed": 46,
+      "failed": 0
+    },
+    "web": {
+      "passed": 66,
+      "failed": 0
+    },
+    "isolatedBrowserRuns": 12,
+    "liveBrowserDownloads": 2,
+    "liveProcessCases": 5,
+    "pdfPagesVisuallyInspected": 2,
+    "docxPagesVisuallyInspected": 1,
+    "allApplicationTypechecks": true
+  },
+  "broaderChecks": {
+    "coordinator": {
+      "passed": 360,
+      "failed": 2,
+      "skipped": 28,
+      "failures": [
+        "decision-rag-workflow.test.ts: workflow_validation_failed",
+        "knowledge-retrieval-workflow.test.ts: Both sources must be indexed before injecting query failure"
+      ]
+    },
+    "documentationLinks": "21 missing private evidence targets outside the changed documentation"
+  },
+  "runs": [
+    {
+      "scenario": "personal",
+      "runId": "7b10e780-f741-4342-b680-f5589cfa534a",
+      "status": "completed",
+      "artifact": {
+        "id": "d73a9615-f461-4248-99b3-17a2ce03236c",
+        "name": "document_001.txt",
+        "mediaType": "text/plain; charset=utf-8",
+        "sizeBytes": 354
+      },
+      "artifactSha256": "1c7a4f669809b4e6f019824713c6574e1204d391849b99d34946ee3e5e792927"
+    },
+    {
+      "scenario": "commercial",
+      "runId": "56589fb7-adff-4f23-95c1-b7b3d992d8f6",
+      "status": "completed",
+      "artifact": {
+        "id": "1dc643bc-fce7-486f-b428-a7ef9f34b950",
+        "name": "document_001.txt",
+        "mediaType": "text/plain; charset=utf-8",
+        "sizeBytes": 352
+      },
+      "artifactSha256": "9a05aee2f3dcadd386db797928ef70fdd2fbd5049d9f6ff7fe5ceb51a5f171ac"
+    },
+    {
+      "scenario": "docx",
+      "runId": "20ce3e5b-42be-4023-9fdb-04385210f2a6",
+      "status": "completed",
+      "artifact": {
+        "id": "b72a7aeb-994c-4cba-aa0b-d6141e4d3dac",
+        "name": "document_001.docx",
+        "mediaType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "sizeBytes": 36553
+      },
+      "artifactSha256": "41d794818e7415cdde196185a79635e3c31b6a3c8ff2f77cfe81847ceddfe6a5"
+    },
+    {
+      "scenario": "pdf",
+      "runId": "ae5868b2-05bb-498f-8433-eaef66d630c1",
+      "status": "completed",
+      "artifact": {
+        "id": "2576e70c-7d83-4bb7-bd36-0018c9fcd1da",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 84310
+      },
+      "artifactSha256": "e020a2d0fe7121ef1e2d7249f20d56ea262f87d3a3362cc4a37a06a45fdcf5f3"
+    },
+    {
+      "scenario": "batch",
+      "runId": "0ce8c903-dac9-4c5b-ae47-5d27535ed50a",
+      "status": "completed",
+      "artifact": {
+        "id": "47825a67-4b1b-4e39-bd52-30eb4def3115",
+        "name": "sanitized-files.zip",
+        "mediaType": "application/zip",
+        "sizeBytes": 101161
+      },
+      "artifactSha256": "46d60c0c5893448393589e6478f27b56a71dc7fa349852719191d6a8bd35f49f"
+    }
+  ],
+  "pdfOutput": "Flattened PDF: preserved page sizes and visual layout, no searchable text layer; no source metadata, annotations, scripts or attachments",
+  "docxOutput": "Paragraphs, formatting, tables and headers/footers retained; properties, comments, deleted text, content control tags and external links removed"
+}

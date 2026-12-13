@@ -89,11 +89,15 @@ export default function App() {
   const [a2aCreateRequest, setA2ACreateRequest] = useState(0);
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
-  const refreshTimer = useRef<number | null>(null);
+  const refreshSequence = useRef(0);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++refreshSequence.current;
+    const projectId = activeProjectId();
+    const stale = () => signal?.aborted || sequence !== refreshSequence.current || projectId !== activeProjectId();
     try {
       const next = await api.overview(signal);
+      if (stale()) return;
       setOverview(next);
       setError(null);
       setSelectedRunId((current) => {
@@ -101,15 +105,13 @@ export default function App() {
         return next.runs.find((run) => run.status === "running")?.id ?? next.runs[0]?.id ?? null;
       });
     } catch (requestError) {
-      if (requestError instanceof DOMException && requestError.name === "AbortError") return;
+      if (stale() || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
       setError(requestError instanceof Error ? requestError.message : "Координатор недоступен");
     }
   }, []);
 
   useEffect(() => {
     const controller = new AbortController();
-    let unsubscribe: () => void = () => undefined;
-    let interval: number | null = null;
 
     void (async () => {
       try {
@@ -122,30 +124,35 @@ export default function App() {
         if (controller.signal.aborted) return;
         setUser(nextUser);
         await refresh(controller.signal);
-        if (controller.signal.aborted) return;
-        unsubscribe = subscribeToEvents(() => {
-          if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
-          refreshTimer.current = window.setTimeout(() => void refresh(), 120);
-        });
-        interval = window.setInterval(() => void refresh(), 15_000);
       } catch (requestError) {
         if (requestError instanceof DOMException && requestError.name === "AbortError") return;
         setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить профиль и проекты");
       }
     })();
 
-    return () => {
-      controller.abort();
-      unsubscribe();
-      if (interval !== null) window.clearInterval(interval);
-      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
-    };
+    return () => controller.abort();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!user) return;
+    let refreshTimer: number | undefined;
+    const unsubscribe = subscribeToEvents(() => {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => void refresh(), 120);
+    });
+    const interval = window.setInterval(() => void refresh(), 15_000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(interval);
+      window.clearTimeout(refreshTimer);
+    };
+  }, [currentProjectId, user, refresh]);
 
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setActiveProjectId(projectId);
     setCurrentProjectId(projectId);
+    setError(null);
     setSelectedRunId(null);
     setCreatedProcessId(null);
     setSelectedApprovalId(null);
@@ -737,6 +744,9 @@ export default function App() {
                 modelRouter={overview.modelRouter}
                 busy={busy}
                 onSavePolicy={saveModelRouter}
+                canManageDataPolicy={Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local"
+                  || (user.globalProjectAccess && user.scopes?.includes("admin"))))}
+                onChanged={refresh}
               />
             </Suspense>
           ) : null}

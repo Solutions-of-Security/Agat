@@ -61,18 +61,18 @@ def validate_timeout(timeout: float, *, endpoint_name: str = "Embedding") -> Non
 
 def request_embedding_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                                cancelled: threading.Event | None, max_response_bytes: int,
-                               max_error_bytes: int) -> bytes:
+                               max_error_bytes: int, allow_redirects: bool = True) -> bytes:
     return _request_response(url, payload, headers, timeout=timeout, cancelled=cancelled,
                              max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
-                             endpoint_name="Embedding")
+                             endpoint_name="Embedding", allow_redirects=allow_redirects)
 
 
 def request_model_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                            cancelled: threading.Event | None, max_response_bytes: int,
-                           max_error_bytes: int) -> bytes:
+                           max_error_bytes: int, allow_redirects: bool = True) -> bytes:
     return _request_response(url, payload, headers, timeout=timeout, cancelled=cancelled,
                              max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
-                             endpoint_name="Model")
+                             endpoint_name="Model", allow_redirects=allow_redirects)
 
 
 def request_knowledge_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
@@ -93,7 +93,7 @@ def request_coordinator_response(url: str, payload: dict, headers: dict[str, str
 
 def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                       cancelled: threading.Event | None, max_response_bytes: int,
-                      max_error_bytes: int, endpoint_name: str) -> bytes:
+                      max_error_bytes: int, endpoint_name: str, allow_redirects: bool = True) -> bytes:
     """Bound DNS, connect, redirects and response reads without orphaning a thread.
 
     Only the helper's private pipes are discarded on cancellation. No request is
@@ -112,7 +112,7 @@ def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeo
     # Credentials and source text stay off the command line and filesystem.
     pending = json.dumps({"url": url, "payload": payload, "headers": headers,
                           "timeout": timeout, "maxResponseBytes": max_response_bytes,
-                          "maxErrorBytes": max_error_bytes, "endpointName": endpoint_name}, ensure_ascii=False).encode("utf-8")
+                          "maxErrorBytes": max_error_bytes, "endpointName": endpoint_name, "allowRedirects": allow_redirects}, ensure_ascii=False).encode("utf-8")
     check_deadline()
     with subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve()), *parent_watch_arguments()],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -144,13 +144,19 @@ def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeo
                 process.communicate()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("Protected model redirects are forbidden")
+
+
 def _fetch(request: dict) -> bytes:
     endpoint_name = request.get("endpointName", "Embedding")
     http_request = urllib.request.Request(request["url"],
         data=json.dumps(request["payload"], ensure_ascii=False).encode("utf-8"),
         headers=request["headers"], method="POST")
     try:
-        with urllib.request.urlopen(http_request, timeout=request["timeout"]) as response:
+        open_request = urllib.request.urlopen if request.get("allowRedirects", True) else urllib.request.build_opener(_NoRedirect()).open
+        with open_request(http_request, timeout=request["timeout"]) as response:
             body = response.read(request["maxResponseBytes"] + 1)
         if len(body) > request["maxResponseBytes"]:
             raise RuntimeError(f"{endpoint_name} endpoint response exceeds {request['maxResponseBytes']} bytes")

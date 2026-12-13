@@ -134,6 +134,20 @@ describe("scheduler", () => {
     assert.ok(store.leaseNext(availableNode));
   });
 
+  it("does not let a high-ranked but overloaded node block auto scheduling", () => {
+    const store = createStore();
+    const busy = addNode(store, "busy", 4);
+    const ready = addNode(store, "ready", 1);
+    store.updateScheduler("auto");
+    store.heartbeatNode(busy, { cpuPercent: 99 });
+    store.heartbeatNode(ready, { cpuPercent: 10 });
+    store.createRun({ name: "Any available worker", input: "Input", approvalRequired: false, agentIds: ["collector"] });
+    assert.equal(store.leaseNext(busy), null);
+    const lease = store.leaseNext(ready);
+    assert.ok(lease);
+    assert.equal(lease.routing?.alternativesConsidered, 1);
+  });
+
   it("refreshes worker models and limits through heartbeat capabilities", () => {
     const store = createStore();
     const nodeId = addNode(store, "refreshable-node", 1, ["old-model"]);
@@ -159,6 +173,39 @@ describe("scheduler", () => {
     assert.deepEqual(node.labels, { runtime: "kubernetes" });
     assert.deepEqual(node.agentRuntimes, ["single", "langgraph"]);
     assert.deepEqual(node.agentRuntimeProfiles, ["tool_loop_v1", "specialist_team_v1"]);
+  });
+
+  for (const enabled of [true, false]) it(`requires the collection embedding model for direct runs with router=${enabled}`, () => {
+    const store = createStore();
+    store.updateModelRouterPolicy({ enabled });
+    const collection = String(store.createKnowledgeCollection({ name: "Documents", embeddingModel: "vectors" }).id);
+    const worker = (name: string, embeddingModels: string[], maxConcurrency: number) =>
+      store.registerNode({ enrollmentToken: "test", name, models: ["text"], platform: "test", embeddingModels, maxConcurrency }).id;
+    const wrong = worker("other-embedding-model", ["unrelated"], 4);
+    const ready = worker("ready", ["vectors"], 1);
+    store.ingestKnowledgeDocument(collection, { name: "Source", content: "Fixture text", mediaType: "text/plain" });
+    const batch = store.leaseKnowledgeEmbedding(ready)!;
+    store.completeKnowledgeEmbedding(ready, batch.leaseId, batch.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+    const run = store.createRun({ name: "Question", input: "Use the source", approvalRequired: false,
+      agentIds: ["collector"], knowledgeCollectionIds: [collection] });
+    assert.equal(store.leaseNext(wrong)?.run.id, undefined);
+    const lease = store.leaseNext(ready);
+    assert.equal(lease?.run.id, run.id);
+    if (enabled) assert.equal(lease?.routing?.alternativesConsidered, 1);
+  });
+
+  it("keeps the model endpoint on partial heartbeats until explicitly changed", () => {
+    const store = createStore();
+    const endpoint = "http://worker.invalid/v1";
+    const { id } = store.registerNode({
+      enrollmentToken: "fixture", name: "partial-heartbeat", platform: "test", endpoint, models: ["old"],
+    });
+    const current = () => store.getOverview().nodes.find(node => node.id === id)!;
+    store.heartbeatNode(id, {}, { models: ["new"] });
+    assert.deepEqual(current().models, ["new"]);
+    assert.equal(current().endpoint, endpoint);
+    store.heartbeatNode(id, {}, { models: ["new"], endpoint: "" });
+    assert.equal(current().endpoint, "");
   });
 
   it("removes only stale nodes that belonged to deleted managed worker pools", () => {
@@ -339,6 +386,7 @@ describe("scheduler", () => {
         { name: "Model B", modelOverrides: { [String(agent.id)]: "model-b" } },
       ],
     });
+    assert.ok(replay);
     assert.equal(replay.runs.length, 2);
     const sourceManifestAfterReplay = (store.getRunTrace(source.id)!.manifest as {
       manifestSha256: string;
@@ -850,6 +898,7 @@ describe("scheduler", () => {
       pinnedVersions,
     );
     const replay = store.replayRun(run.id, { variants: [{ name: "Team replay" }] });
+    assert.ok(replay);
     assert.equal(replay.runs.length, 1);
     const replayLease = store.leaseNext(completeNode);
     assert.ok(replayLease);

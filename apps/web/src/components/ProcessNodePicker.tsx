@@ -54,6 +54,14 @@ export const processNodeTools: ProcessNodeTool[] = [
     keywords: ["template", "set", "map", "json"],
   },
   {
+    type: "data_sanitization",
+    label: "Санитизация данных",
+    description: "Обезличить вход процесса или результат шага",
+    category: "data",
+    icon: "shield",
+    keywords: ["санитизация", "обезличить", "деперсонализация", "декоммерциализация", "sanitize", "privacy"],
+  },
+  {
     type: "wait",
     label: "Ожидание",
     description: "Продолжить процесс через заданное время",

@@ -1,4 +1,5 @@
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
+import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -137,14 +138,15 @@ export function provideAdminToken(token: string | null): void {
   resolve?.(normalized || null);
 }
 
-async function authorizedFetch(path: string, init?: RequestInit, retryAuth = true): Promise<Response> {
+async function authorizedFetch(path: string, init?: RequestInit, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
   const token = localAuthEnabled() ? null : window.localStorage.getItem(TOKEN_KEY);
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
   const bearer = await accessToken();
   if (bearer) headers.set("authorization", `Bearer ${bearer}`);
   else if (token) headers.set("x-agat-admin-token", token);
-  headers.set("x-agat-project-id", activeProjectId());
+  if (projectId !== activeProjectId()) throw new DOMException("Активный проект изменился", "AbortError");
+  headers.set("x-agat-project-id", projectId);
   if (localAuthEnabled() && csrfToken() && !["GET", "HEAD"].includes(init?.method ?? "GET")) headers.set("x-agat-csrf-token", csrfToken()!);
 
   const response = await fetch(`${API_ROOT}${path}`, { ...init, credentials: "same-origin", headers });
@@ -152,7 +154,7 @@ async function authorizedFetch(path: string, init?: RequestInit, retryAuth = tru
   if (response.status === 401 && retryAuth && !oidcEnabled() && !localAuthEnabled()) {
     window.localStorage.removeItem(TOKEN_KEY);
     const entered = await requestAdminToken();
-    if (entered) return authorizedFetch(path, init, false);
+    if (entered) return authorizedFetch(path, init, false, projectId);
   }
   return response;
 }
@@ -283,6 +285,9 @@ export const api = {
       body: JSON.stringify({ model }),
     }),
   knowledge: (signal?: AbortSignal) => request<KnowledgeSnapshot>("/knowledge", { signal }),
+  sanitizeData: (payload: SanitizationRequest, signal?: AbortSignal) => request<SanitizationResult>("/data/sanitize", {
+    method: "POST", body: JSON.stringify(payload), signal,
+  }),
   createKnowledgeCollection: (payload: CreateKnowledgeCollectionRequest) =>
     request<KnowledgeCollection>("/knowledge/collections", {
       method: "POST",
@@ -514,6 +519,15 @@ export const api = {
     request<{ mode: SchedulerMode }>("/settings/scheduler", {
       method: "PATCH",
       body: JSON.stringify({ mode }),
+    }),
+  dataPolicySettings: () => request<{ enabled: boolean }>("/settings/data-policy"),
+  setDataPolicySettings: (enabled: boolean) => request<{ enabled: boolean }>("/settings/data-policy", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  setModelDataPolicy: (nodeId: string, input: { model: string; endpoint: string; zone: string; allowedCategories: string[] }) =>
+    request(`/nodes/${encodeURIComponent(nodeId)}/model-data-policy`, { method: "PUT", body: JSON.stringify(input) }),
+  protectKnowledgeCollection: (id: string) => request(`/knowledge/collections/${encodeURIComponent(id)}/data-protection`, { method: "PUT" }),
+  setDocumentPublication: (id: string, isPublic: boolean, revisionSha256?: string) =>
+    request(`/knowledge/documents/${encodeURIComponent(id)}/publication`, {
+      method: "PUT", body: JSON.stringify({ isPublic, revisionSha256: isPublic ? revisionSha256 : undefined }),
     }),
   setModelRouter: (policy: Partial<ModelRouterPolicy>) =>
     request<ModelRouterPolicy>("/settings/model-router", {

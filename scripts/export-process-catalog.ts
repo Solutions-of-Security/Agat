@@ -7,13 +7,13 @@ import { getProcessTemplateCatalog } from "../apps/coordinator/src/process-catal
 const root = fileURLToPath(new URL("../", import.meta.url));
 const catalog = getProcessTemplateCatalog();
 const lines = [
-  "# Каталог процессов с LLM-агентами",
+  "# Каталог процессов Агат",
   "",
   "Сгенерировано из `apps/coordinator/src/process-catalog.ts`. Не редактировать вручную: `npm run docs:processes`.",
   "",
   `Версия каталога: ${catalog.version}. Категорий: ${catalog.categories.length}. Шаблонов: ${catalog.templates.length}.`,
   "",
-  "Шаблоны создают **черновики подготовки и согласования материала**. Назначение агента не подтверждает его квалификацию или наличие источников. Приёмка бизнес-результата и готовность интеграции проверяются отдельно. Общие требования: [requirements.md](./requirements.md); анализ: [analysis.md](./analysis.md); создание: [README.md](./README.md).",
+  "Каталог содержит специализированные исполняемые процессы и **шаблоны подготовки и согласования материала**. Назначение агента не подтверждает его квалификацию или наличие источников. Приёмка бизнес-результата и готовность интеграции проверяются отдельно. Общие требования: [requirements.md](./requirements.md); анализ: [analysis.md](./analysis.md); создание: [README.md](./README.md).",
   "",
 ];
 for (const category of catalog.categories) {
@@ -26,10 +26,12 @@ for (const category of catalog.categories) {
       template.description, "", `**Ответственный:** ${template.ownerRole}. Конкретный сотрудник назначается при адаптации.`, "",
       `**Триггер:** ${template.trigger}.`, "", "**Вход:**", "", ...template.inputs.map((item) => `- ${item}`), "",
       `**Результат:** ${template.outcome}`, "", `**Граница шаблона:** ${template.boundary}`, "",
-      "**Участники:**", "", ...template.roles.map((role) => `- ${role.id} — ${role.name}: ${role.responsibility}`), "",
-      "**Этапы:**", "", ...template.stages.map((stage, index) => `${index + 1}. **${stage.name}** (роль ${stage.roleId}). ${stage.instruction}`),
-      `${template.stages.length + 1}. Решение ответственного: принять сохранение материала или отклонить.`,
-      `${template.stages.length + 2}. Сохранение Markdown-артефакта и завершение.`, "",
+      "**Участники:**", "", ...(template.roles.length ? template.roles.map((role) => `- ${role.id} — ${role.name}: ${role.responsibility}`) : ["- Локальная обработка без агента и модели; результат принимает ответственный человек."]), "",
+      "**Этапы:**", "", ...template.stages.map((stage, index) => `${index + 1}. **${stage.name}** (${stage.roleId ? `роль ${stage.roleId}` : "локально, без модели"}). ${stage.instruction}`),
+      ...(template.graph.dataPolicy ? [`${template.stages.length + 1}. Завершение с сохранением ответа и решения о маршруте.`] : [
+        `${template.stages.length + 1}. Решение ответственного: принять сохранение материала или отклонить.`,
+        `${template.stages.length + 2}. Сохранение ${template.roles.length ? "Markdown-артефакта" : "очищенной текстовой копии"} и завершение.`,
+      ]), "",
       "**Требования процесса:**", "", ...template.requirements.map((item) => `- ${item}`), "",
       "**Приёмка:**", "", ...template.acceptance.map((item, index) => `- ${template.id}/AC-${index + 1}: ${item}`), "",
       "**Исключения:**", "", ...template.exceptions.map((item) => `- ${item}`), "",

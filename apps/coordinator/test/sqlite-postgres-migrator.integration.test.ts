@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import pg from "pg";
 
 import { AgatStore } from "../src/database.js";
+import { DATA_CATEGORIES } from "../src/data-policy.js";
 import { migrateSqliteToPostgres } from "../src/sqlite-postgres-migrator.js";
 import { getInternalReportPack } from "../src/process-packs.js";
 import { pdfFile, acceptFixtureExtraction } from "./knowledge-file-fixtures.js";
@@ -36,6 +37,7 @@ describe("SQLite to PostgreSQL migration integration", {
     const scheduledKey = `agat-scheduled-v1:${"d".repeat(64)}`;
     let scheduledReceipt: ReturnType<AgatStore["startScheduledProcess"]> = null;
     let packProcessId = "";
+    let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
     let extractionRevision = "";
     let officeSourceId = "", officeExportId = "", officeSha256 = "", reportDecisionId = "", reportReworkId = "";
@@ -90,6 +92,37 @@ describe("SQLite to PostgreSQL migration integration", {
         { name: "evidence.txt", mediaType: "text/plain", content: "artifact bytes" },
       ]);
       assert.equal(source.getRun(run.id)?.status, "completed");
+
+      // Migrate populated policy tables, including a queued answer with a frozen
+      // context. An empty table digest would not cover the decision or its binding.
+      source.setDataPolicySettings(true, "fixture");
+      const model = "policy-model", endpoint = "http://local.invalid/v1";
+      routeNodeId = source.registerNode({ name: "policy-worker", platform: "test", enrollmentToken: "test", endpoint,
+        models: [model], embeddingModels: [model], labels: { dataPolicy: "sensitive-v1" } }).id;
+      source.setModelDataPolicy(routeNodeId, { model, endpoint, zone: "internal", allowedCategories: [...DATA_CATEGORIES] }, "fixture");
+      const collectionId = String(source.createKnowledgeCollection({ name: "Protected sources", embeddingModel: model }).id);
+      source.protectKnowledgeCollection(collectionId, "default", "fixture");
+      protectedDocumentId = String(source.ingestKnowledgeDocument(collectionId, {
+        name: "Fixture source", mediaType: "text/plain", content: "Synthetic migration reference",
+      }).id);
+      const job = source.leaseKnowledgeEmbedding(routeNodeId)!;
+      assert.ok(job.dataPolicy);
+      source.completeKnowledgeEmbedding(routeNodeId, job.leaseId, job.chunks.map(c => ({ chunkId: c.id, embedding: [1, 0] })));
+      const revision = source.dataPolicies.publication(protectedDocumentId, "default").revisionSha256!;
+      source.setDocumentPublication(protectedDocumentId, "default", true, "fixture", revision);
+      const agent = source.createAgent({ name: "Policy", role: "classifier", systemPrompt: "Read the source", model });
+      const requestId = String(source.createProcess({ name: "Request", catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
+        templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }).id);
+      source.publishProcess(requestId);
+      requestRunId = String(source.startProcess(requestId, { input: "Synthetic request", dataCategories: ["commercial"],
+        inputIsPublic: true, knowledgeCollectionIds: [collectionId] })!.runId);
+      const classification = source.leaseNext(routeNodeId)!;
+      assert.equal(classification.dataPolicy?.phase, "classify");
+      source.searchKnowledge(routeNodeId, classification.leaseId, {
+        queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 1 }],
+      });
+      contextSha256 = source.prepareDataContext(routeNodeId, classification.leaseId).contextSha256;
+      source.completeLease(routeNodeId, classification.leaseId, JSON.stringify({ categories: [], uncertain: false, contextSha256 }));
 
       const process = source.createProcess({
         name: "Self-reference migration",
@@ -152,6 +185,20 @@ describe("SQLite to PostgreSQL migration integration", {
       const client = new pg.Client({ connectionString: systemUrl, ssl: false });
       await client.connect();
       try {
+        const policy = await client.query(`SELECT r.context_sha256, r.verdict_json, r.messages_json, p.zone, k.enabled, d.is_public
+          FROM request_data_runs r JOIN model_data_policies p ON p.node_id = $2
+          JOIN knowledge_documents doc ON doc.id = $3 JOIN knowledge_collection_data_policies k ON doc.collection_id = k.collection_id
+          JOIN knowledge_document_publications d ON d.document_id = doc.id WHERE r.run_id = $1`,
+          [requestRunId, routeNodeId, protectedDocumentId]);
+        assert.equal(policy.rowCount, 1);
+        const route = policy.rows[0];
+        assert.equal(route.context_sha256, contextSha256);
+        assert.match(route.messages_json, /Synthetic migration reference/);
+        assert.equal(JSON.parse(route.verdict_json).cloudAllowed, false);
+        assert.deepEqual(JSON.parse(route.verdict_json).categories, ["commercial"]);
+        assert.equal(route.zone, "internal");
+        assert.equal(route.enabled, 1);
+        assert.equal(route.is_public, 1);
         const rows = await client.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM artifacts WHERE content_blob IS NOT NULL");
         assert.equal(Number(rows.rows[0]?.count ?? 0) >= 3, true);
         const tokens = await client.query<{ count: string }>(`

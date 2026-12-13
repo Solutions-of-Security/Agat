@@ -5,6 +5,10 @@ import { DatabaseSync } from "node:sqlite";
 import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
+import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
+import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from "./data-policy-store.js";
+import { sanitizeProcessData } from "./process-sanitization.js";
+import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { SyncDatabase } from "./sync-database.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -35,6 +39,7 @@ import {
 import { exportProcessBpmn as serializeProcessBpmn, importProcessBpmn as parseProcessBpmn } from "./process-bpmn.js";
 import { diffProcessDocuments } from "./process-versioning.js";
 import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process-catalog.js";
+import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
@@ -269,8 +274,13 @@ function quotePostgresIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-export const POSTGRES_SCHEMA_VERSION = 35;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-report-decisions-v35";
+export const POSTGRES_SCHEMA_VERSION = 37;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-request-data-routing-v37";
+
+// Prepared file bytes belong only to the sanitization, approval and replay paths.
+const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
+  pi.status, pi.current_node_id, pi.loop_counts_json, pi.transition_count, pi.error, pi.runtime, pi.workflow_id,
+  pi.replay_of_instance_id, pi.replay_mode, pi.compensation_error, pi.created_at, pi.updated_at, pi.started_at, pi.completed_at`;
 
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
@@ -492,6 +502,11 @@ function parseAgentSnapshot(value: unknown): AgentExecutionSnapshot | null {
   }
 }
 
+function processAgentForNode(agent: Row, node: ProcessGraphNode): Row {
+  return node.config.outputContract ? { ...agent,
+    system_prompt: businessOutputSystemPrompt(String(agent.system_prompt), node.config.outputContract) } : agent;
+}
+
 function pinnedAgentModels(snapshot: AgentExecutionSnapshot): string[] {
   return [...new Set([
     snapshot.model,
@@ -624,6 +639,17 @@ interface StoredModelBenchmark {
   tokensPerSecond: number;
   joulesPer1kTokens: number | null;
   lastObservedAt: string;
+}
+
+function acceptsAutomaticWork(metrics: WorkerMetrics): boolean {
+  return (metrics.cpuPercent ?? 0) < 90 && (metrics.memoryPercent ?? 0) < 92
+    && !(metrics.onBattery && (metrics.batteryPercent ?? 100) < 30);
+}
+
+function supportsQueryEmbeddings(node: Row, collections: Row[]): boolean {
+  if (!collections.length) return true;
+  const models = parseJson<string[]>(node.embedding_models_json, []);
+  return collections.every(collection => models.includes(String(collection.embedding_model)));
 }
 
 interface RoutingNode {
@@ -1084,6 +1110,7 @@ export interface StoreOptions {
 
 export class AgatStore {
   readonly db: SyncDatabase;
+  get dataPolicies(): DataPolicyStore { return new DataPolicyStore(this.db); }
   readonly stateStoreDriver: "sqlite" | "postgresql";
   private readonly leaseTtlSeconds: number;
   private readonly decisionShadowEnabled: boolean;
@@ -1630,6 +1657,7 @@ export class AgatStore {
         status TEXT NOT NULL DEFAULT 'queued',
         current_node_id TEXT,
         last_output TEXT,
+        sanitization_files_json TEXT,
         loop_counts_json TEXT NOT NULL DEFAULT '{}',
         transition_count INTEGER NOT NULL DEFAULT 0,
         runtime TEXT NOT NULL DEFAULT 'database',
@@ -2057,6 +2085,8 @@ export class AgatStore {
         hits_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      ${DATA_POLICY_SCHEMA}
 
       CREATE TABLE IF NOT EXISTS memory_entries (
         id TEXT PRIMARY KEY,
@@ -2500,6 +2530,9 @@ export class AgatStore {
       this.db.exec("ALTER TABLE process_scheduled_start_receipts ADD COLUMN cancel_requested_at TEXT;");
     }
     const processInstanceColumns = this.db.prepare("PRAGMA table_info(process_instances)").all() as Row[];
+    if (!processInstanceColumns.some(column => column.name === "sanitization_files_json")) {
+      this.db.exec("ALTER TABLE process_instances ADD COLUMN sanitization_files_json TEXT;");
+    }
     if (!processInstanceColumns.some((column) => column.name === "runtime")) {
       this.db.exec("ALTER TABLE process_instances ADD COLUMN runtime TEXT NOT NULL DEFAULT 'database';");
     }
@@ -3060,7 +3093,7 @@ export class AgatStore {
         BEGIN SELECT RAISE(ABORT, 'Report history is append-only'); END;
       `);
     }
-    this.db.exec("PRAGMA user_version = 35;");
+    this.db.exec(`PRAGMA user_version = ${POSTGRES_SCHEMA_VERSION};`);
     if (this.stateStoreDriver === "postgresql") {
       const manifestSha256 = this.postgresSchemaManifestSha256();
       this.db.prepare(`
@@ -3397,6 +3430,9 @@ export class AgatStore {
       a2a_push_deliveries: "project_id = agat_current_project()",
       a2a_remotes: "project_id = agat_current_project()",
       a2a_outbound_tasks: "project_id = agat_current_project()",
+      request_data_runs: "project_id = agat_current_project()",
+      knowledge_collection_data_policies: "project_id = agat_current_project()",
+      knowledge_document_publications: "project_id = agat_current_project()",
       knowledge_collections: "project_id = agat_current_project()",
       knowledge_embedding_jobs: "project_id = agat_current_project()",
       knowledge_retrievals: "project_id = agat_current_project()",
@@ -3470,7 +3506,7 @@ export class AgatStore {
     const tenantRole = quotePostgresIdentifier(this.postgresTenantRole);
     const runtimeRole = quotePostgresIdentifier(this.postgresRuntimeRole);
     const isolated = [...new Set(projectTables)].sort().map(quotePostgresIdentifier).join(", ");
-    const readOnly = ["settings", "nodes", "model_benchmarks"].map(quotePostgresIdentifier).join(", ");
+    const readOnly = ["settings", "nodes", "model_benchmarks", "model_data_policies"].map(quotePostgresIdentifier).join(", ");
     this.db.exec(`
       REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${schema} FROM PUBLIC, ${runtimeRole}, ${tenantRole};
       REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${schema} FROM PUBLIC, ${runtimeRole}, ${tenantRole};
@@ -6500,7 +6536,7 @@ export class AgatStore {
           const maxFiles = Math.max(1, Math.min(8, Number(row.max_files)));
           const maxFileBytes = Math.max(1_024, Math.min(2_000_000, Number(row.max_file_bytes)));
           const candidates = this.db.prepare(`
-            SELECT * FROM artifacts
+            SELECT id, name, media_type, size_bytes, sha256 FROM artifacts
             WHERE run_id = ? AND kind = 'agent_artifact'
             ORDER BY created_at ASC, name ASC LIMIT ?
           `).all(String(row.run_id), maxFiles) as Row[];
@@ -8621,6 +8657,7 @@ export class AgatStore {
     this.cleanupExpiredMemory();
     const rows = this.db.prepare(`
       SELECT c.*,
+        (SELECT enabled FROM knowledge_collection_data_policies WHERE collection_id = c.id AND project_id = c.project_id) AS data_protected,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS document_count,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'ready') AS ready_documents,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunk_count,
@@ -8637,6 +8674,7 @@ export class AgatStore {
       return Number.isFinite(age) && age <= 90_000;
     });
     const collections = rows.map((row) => ({
+      dataProtected: row.data_protected === 1,
       id: String(row.id),
       name: String(row.name),
       description: String(row.description),
@@ -8680,9 +8718,9 @@ export class AgatStore {
       SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
         d.status, d.error, d.parse_error, d.original_sha256, d.pages_json,
         d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision,
-        d.chunk_count, d.embedded_count, d.created_at, d.updated_at, c.name AS collection_name, c.embedding_model
-      FROM knowledge_documents d
-      JOIN knowledge_collections c ON c.id = d.collection_id
+        d.chunk_count, d.embedded_count, d.created_at, d.updated_at, c.name AS collection_name, c.embedding_model,
+        ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE c.project_id = ?
       ORDER BY d.created_at DESC
       LIMIT 500
@@ -8747,11 +8785,13 @@ export class AgatStore {
     if (this.knowledgeCollectionUsedByActiveRun(project, collectionId)) {
       throw new Error("Нельзя удалить collection, пока её использует активный запуск");
     }
+    const protectedCollection = this.dataPolicies.collectionProtected(collectionId);
     const result = this.db.prepare("DELETE FROM knowledge_collections WHERE id = ? AND project_id = ?")
       .run(collectionId, project);
     if (result.changes === 1) {
       this.addEvent(null, null, null, "warn", "knowledge.collection.deleted", `Удалена коллекция «${String(row.name)}»`, {
         projectId: project,
+        dataPolicy: protectedCollection ? "sensitive-v1" : null,
         collectionId,
       });
     }
@@ -8782,12 +8822,16 @@ export class AgatStore {
     let pages: KnowledgePageLocation[] = [];
     let parseError: string | null = null;
     let extraction: KnowledgeExtractionReport | null = null;
-    try { ({ content, pages, extraction } = await parseKnowledgeFile(file.bytes, file.mediaType)); }
+    let complete = false;
+    try {
+      const extracted = await parseKnowledgeFile(file.bytes, file.mediaType);
+      ({ content, pages, extraction, complete } = extracted);
+    }
     catch (error) {
       if (error instanceof KnowledgeParserBusyError) throw error;
       parseError = `Ошибка разбора: ${error instanceof Error ? error.message : "неизвестный формат"}`;
     }
-    const document = this.persistKnowledgeDocument(collectionId, { ...file, content, pages, parseError, extraction }, projectId);
+    const document = this.persistKnowledgeDocument(collectionId, { ...file, content, pages, parseError, extraction, complete }, projectId);
     return document.upload ? document : { ...document, upload: { disposition: "created", requestedName: file.name } };
   }
 
@@ -8813,8 +8857,12 @@ export class AgatStore {
     let pages: KnowledgePageLocation[] = [];
     let parseError: string | null = null;
     let extraction: KnowledgeExtractionReport | null = extractionReport("provided-text.v1", content);
+    let complete = false;
     if (typeof row.original_base64 === "string") {
-      try { ({ content, pages, extraction } = await parseKnowledgeFile(Buffer.from(row.original_base64, "base64"), String(row.media_type))); }
+      try {
+        const extracted = await parseKnowledgeFile(Buffer.from(row.original_base64, "base64"), String(row.media_type));
+        ({ content, pages, extraction, complete } = extracted);
+      }
       catch (error) {
         if (error instanceof KnowledgeParserBusyError) throw error;
         content = "";
@@ -8824,15 +8872,15 @@ export class AgatStore {
     }
     return this.persistKnowledgeDocument(String(row.collection_id), {
       name: String(row.name), sourceUri: String(row.source_uri), mediaType: String(row.media_type),
-      content, pages, parseError, extraction,
+      content, pages, parseError, extraction, complete,
       originalBase64: typeof row.original_base64 === "string" ? row.original_base64 : null,
       originalSha256: typeof row.original_sha256 === "string" ? row.original_sha256 : null,
     }, projectId, { id: documentId, updatedAt: String(row.updated_at), extractionRevision: typeof row.extraction_revision === "string" ? row.extraction_revision : null });
   }
 
   private knowledgeDocumentRow(documentId: string, projectId: string): Row | undefined {
-    return this.db.prepare(`SELECT d.*, c.name AS collection_name, c.embedding_model
-      FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id
+    return this.db.prepare(`SELECT d.*, c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE d.id = ? AND c.project_id = ?`).get(documentId, projectId) as Row | undefined;
   }
 
@@ -8840,7 +8888,8 @@ export class AgatStore {
     return this.db.prepare(`SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
       d.status, d.error, d.parse_error, d.original_sha256, d.pages_json, d.chunk_count, d.embedded_count,
       d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision, d.created_at, d.updated_at,
-      c.name AS collection_name, c.embedding_model FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id
+      c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE d.id = ? AND c.project_id = ?${lock && this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF d" : ""}`).get(documentId, projectId) as Row | undefined;
   }
 
@@ -8867,19 +8916,26 @@ export class AgatStore {
     name: string; sourceUri: string; mediaType: string; content: string;
     pages: KnowledgePageLocation[]; parseError: string | null;
     originalBase64: string | null; originalSha256: string | null;
-    extraction: KnowledgeExtractionReport | null;
+    extraction: KnowledgeExtractionReport | null; complete?: boolean;
   }, projectId: string, previous?: { id: string; updatedAt: string; extractionRevision: string | null }): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const documentId = previous?.id ?? randomUUID();
     const timestamp = nowIso();
     const extractionRevision = randomUUID();
-    const requiresReview = !document.parseError && Boolean(document.extraction?.reviewRequired);
+    let requiresReview = false;
     let duplicate: Record<string, unknown> | null = null;
     try {
       this.transaction(() => {
         const collection = this.db.prepare(`SELECT * FROM knowledge_collections WHERE id = ? AND project_id = ?${this.stateStoreDriver === "postgresql" ? " FOR NO KEY UPDATE" : ""}`)
           .get(collectionId, project) as Row | undefined;
         if (!collection) throw new Error("Knowledge collection не найдена");
+        // Activation acquires this same collection lock. Check coverage after
+        // asynchronous parsing, while a new protection policy cannot race the write.
+        if (!document.parseError && document.originalBase64 !== null && document.complete !== true
+          && this.dataPolicies.collectionProtected(collectionId)) {
+          document.parseError = "Неполный разбор: нужен текст без изображений, пропущенных страниц или вложенных частей";
+        }
+        requiresReview = !document.parseError && Boolean(document.extraction?.reviewRequired);
         if (!previous && document.originalSha256) {
           // The collection write lock serializes cold uploads across replicas.
           // Recheck after parsing: another request may have stored these bytes.
@@ -9167,11 +9223,7 @@ export class AgatStore {
       `).get() as Row).count);
       const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
       if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
-      if (schedulerMode === "auto") {
-        const metrics = parseJson<WorkerMetrics>(node.metrics_json, {});
-        if ((metrics.cpuPercent ?? 0) >= 90 || (metrics.memoryPercent ?? 0) >= 92) return null;
-        if (metrics.onBattery && (metrics.batteryPercent ?? 100) < 30) return null;
-      }
+      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
       const jobs = this.db.prepare(`
         SELECT j.*, c.name AS collection_name, c.embedding_model,
           d.name AS document_name, p.allowed_regions_json, p.max_running_tasks
@@ -9195,6 +9247,9 @@ export class AgatStore {
       `).all(this.region, this.residencyDomain) as Row[];
       const job = jobs.find((candidate) =>
         embeddingModels.includes(String(candidate.embedding_model))
+        && (!this.dataPolicies.collectionProtected(String(candidate.collection_id)) ||
+          (parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy === "sensitive-v1"
+            && this.dataPolicies.internal(nodeId, String(candidate.embedding_model))))
         && parseJson<string[]>(candidate.allowed_regions_json, []).includes(String(node.region))
         && this.workerEligibleForRollout(node, String(candidate.project_id))
       );
@@ -9234,6 +9289,9 @@ export class AgatStore {
         leaseId,
         expiresAt,
         projectId: String(job.project_id),
+        ...(this.dataPolicies.collectionProtected(String(job.collection_id)) ? { dataPolicy: {
+          version: 1 as const, endpoint: modelEndpoint(String(node.endpoint)), model: String(job.embedding_model),
+        } } : {}),
         collection: {
           id: String(job.collection_id),
           name: String(job.collection_name),
@@ -9285,6 +9343,7 @@ export class AgatStore {
       `).get(nodeId, leaseId) as Row | undefined;
       const leaseExpiresAt = unexpiredLeaseDeadline(job);
       if (!job || leaseExpiresAt === null) throw new Error("Активная embedding-аренда не найдена");
+      if (this.dataPolicies.collectionProtected(String(job.collection_id)) && !this.dataPolicies.internal(nodeId, String(job.embedding_model))) throw new Error("Допуск embedding-модели отозван");
       const expected = this.db.prepare(`
         SELECT id FROM knowledge_chunks
         WHERE document_id = ? AND embedding_json IS NULL
@@ -9359,6 +9418,7 @@ export class AgatStore {
       `).get(nodeId, leaseId) as Row | undefined;
       const leaseExpiresAt = unexpiredLeaseDeadline(job);
       if (!job || leaseExpiresAt === null) throw new Error("Активная embedding-аренда не найдена");
+      if (this.dataPolicies.collectionProtected(String(job.collection_id))) errorMessage = "Ошибка защищённой индексации";
       const failures = Number(job.failures) + 1;
       const retrying = failures < Number(job.max_failures);
       const timestamp = nowIso();
@@ -9398,6 +9458,11 @@ export class AgatStore {
         AND s.lease_expires_at > ?
     `).get(nodeId, leaseId, nowIso()) as Row | undefined;
     if (!stage) throw new Error("Активная stage-аренда не найдена");
+    if (this.dataPolicies.get(String(stage.run_id))) {
+      const activity = this.db.prepare("SELECT activity_json FROM stages WHERE id = ?").get(String(stage.id)) as Row;
+      if (parseJson<Record<string, unknown>>(activity.activity_json, {}).dataPhase !== "classify") throw new Error("Повторный retrieval после классификации запрещён");
+      if (this.dataPolicies.get(String(stage.run_id))?.preparedLeaseId === leaseId) throw new Error("Контекст уже подготовлен; нужен новый шаг классификации");
+    }
     if (!Array.isArray(request.queries) || request.queries.length < 1 || request.queries.length > 8) {
       throw new Error("Retrieval должен содержать от 1 до 8 embedding queries");
     }
@@ -9415,6 +9480,7 @@ export class AgatStore {
       if (collectionIds.length === 0 || collectionIds.some((id) => !allowedIds.has(id))) {
         throw new Error("Retrieval запросил коллекцию вне snapshot запуска");
       }
+      if (collectionIds.some(id => this.dataPolicies.collectionProtected(id)) && !this.dataPolicies.internal(nodeId, embeddingModel)) throw new Error("Защищённый retrieval требует внутреннего embedding-допуска");
       const vector = normalizeEmbeddingVector(rawQuery.vector);
       const topK = clampInteger(rawQuery.topK, 1, 20, 6);
       const placeholders = collectionIds.map(() => "?").join(",");
@@ -9710,6 +9776,7 @@ export class AgatStore {
 
   private knowledgeDocumentDto(row: Row): Record<string, unknown> {
     return {
+      publication: this.dataPolicies.publicationFor(row),
       id: String(row.id),
       collectionId: String(row.collection_id),
       collectionName: typeof row.collection_name === "string" ? row.collection_name : null,
@@ -9842,7 +9909,7 @@ export class AgatStore {
 
   updateProcess(processId: string, input: UpdateProcessInput, projectId = "default"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const existing = this.db.prepare("SELECT id, is_template FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
+    const existing = this.db.prepare("SELECT id, is_template, draft_graph_json FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
     if (!existing) return null;
     const identity = normalizeProcessIdentity(input.name, input.description);
     const duplicate = this.db
@@ -9850,6 +9917,7 @@ export class AgatStore {
       .get(identity.name, processId, project) as Row | undefined;
     if (duplicate) throw new Error("Процесс с таким названием уже существует");
     const graph = normalizeProcessDraftGraph(input.graph, this.knownAgentIds(project));
+    if (parseJson<ProcessGraph>(existing.draft_graph_json, { nodes: [], edges: [] }).dataPolicy && !graph.dataPolicy) throw new Error("Нельзя удалить политику данных из защищённого процесса");
     const timestamp = nowIso();
     this.db
       .prepare(`
@@ -10531,14 +10599,21 @@ export class AgatStore {
     const nodes = this.availableRoutingNodes(verifiedNodeIds).filter((node) => String(node.row.credential_state ?? "active") === "active"
       && (verifiedNodeIds ? verifiedNodeIds.has(String(node.row.id)) : this.workerEligibleForRollout(node.row, project))
       && parseJson<string[]>(projectRow.allowed_regions_json, []).includes(String(node.row.region))
-      && (schedulerMode !== "auto" || ((node.metrics.cpuPercent ?? 0) < 90 && (node.metrics.memoryPercent ?? 0) < 92 && !(node.metrics.onBattery && (node.metrics.batteryPercent ?? 100) < 30))));
+      && (schedulerMode !== "auto" || acceptsAutomaticWork(node.metrics)));
     const embeddingModels = [...new Set(knowledge.map((row) => String(row.embedding_model)))];
+    const protectedEmbeddings = new Set(knowledge.filter(row => this.dataPolicies.collectionProtected(String(row.id)))
+      .map(row => String(row.embedding_model)));
     const projectTools = this.mcpLeaseTools(project);
     const router = this.getModelRouterPolicy();
     for (const { processId: owner, graph: candidate } of graphs) {
       const target: Record<string, string> = owner ? { processId: owner } : {};
       try { normalizeProcessGraph(candidate, new Set([...this.knownAgentIds(project), ...previewAgents.map((agent) => String(agent.id))])); }
       catch (error) { add(`graph:${owner}`, "graph", "queue", error instanceof Error ? error.message : "Схема неполна.", "processes", { ...target, tab: "schema" }, "Исправить схему"); }
+      if (candidate.dataPolicy) {
+        if (!this.getDataPolicySettings().enabled) add(`data_disabled:${owner}`, "runtime", "queue", "Новые защищённые запуски приостановлены до настройки допусков и испытаний классификатора.", "models", {}, "Включить после испытаний");
+        try { this.dataPolicies.assertCollections(ids, project); }
+        catch { add(`data_knowledge:${owner}`, "embeddings", "queue", "Выбранные знания требуют защищённой индексации и полного разбора.", "knowledge", {}, "Подготовить знания"); }
+      }
       for (const node of candidate.nodes) {
         const stepTarget = { ...target, tab: "schema", nodeId: node.id };
         for (const credentialId of [node.config.credentialId, node.config.compensation?.credentialId].filter((id): id is string => Boolean(id))) {
@@ -10547,7 +10622,7 @@ export class AgatStore {
           if (!credential || parseJson<{ kind: string }>(credential.scope_json, { kind: "project" }).kind !== "project") add(`http_scope:${owner}:${node.id}:${credentialId}`, "scopes", "queue", `«${node.name}»: HTTP credentials недоступны или имеют неподходящий scope.`, "processes", stepTarget, "Исправить credentials шага");
         }
         if (node.type === "http" && !nodes.some((item) => item.row.trust_kind !== "hardware_attested")) add(`http_worker:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет доступного worker для HTTP-запроса.`, "nodes", {}, "Подключить worker");
-        if (node.type !== "agent") continue;
+        if (node.type !== "agent" && node.type !== "data_classification") continue;
         const shadowConfig = node.config.decisionShadow;
         if (shadowConfig) {
           hasShadow = true;
@@ -10558,8 +10633,7 @@ export class AgatStore {
         if (!agent) { add(`agent_missing:${owner}:${node.id}`, "team", "queue", `«${node.name}»: назначьте агента проекта.`, "processes", stepTarget, "Назначить агента этому шагу"); continue; }
         let snapshot: AgentExecutionSnapshot;
         try {
-          const effectiveAgent = node.config.outputContract ? { ...agent,
-            system_prompt: businessOutputSystemPrompt(String(agent.system_prompt), node.config.outputContract) } : agent;
+          const effectiveAgent = processAgentForNode(agent, node);
           snapshot = previewAgent ? agentSnapshot(effectiveAgent, "process_queue") : this.captureAgentSnapshot(effectiveAgent, "process_queue", project);
           this.validateSpecialistTeamConfig(snapshot.runtimeConfig, project, snapshot.id);
           snapshots.push(snapshot);
@@ -10568,7 +10642,7 @@ export class AgatStore {
         }
         const runtimeNodes = nodes.filter((item) => item.runtimes.has(snapshot.runtime)
           && (snapshot.runtime !== "langgraph" || item.runtimeProfiles.has(snapshot.runtimeConfig.profile))
-          && !(item.row.trust_kind === "hardware_attested" && projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName))));
+          && !(item.row.trust_kind === "hardware_attested" && (ids.length > 0 || projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName)))));
         if (!runtimeNodes.length) add(`agent_runtime:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет свободного online worker для ${snapshot.runtime}/${snapshot.runtimeConfig.profile}.`, "nodes", { runtime: snapshot.runtime, profile: snapshot.runtimeConfig.profile }, "Подключить совместимый worker");
         const requiredModels = pinnedAgentModels(snapshot);
         const modelNodes = runtimeNodes.filter((item) => !item.models.length || requiredModels.every((model) => item.models.includes(model)));
@@ -10577,8 +10651,30 @@ export class AgatStore {
           const missing = requiredModels.filter((model) => !closest.models.includes(model));
           add(`agent_model:${owner}:${node.id}`, "model", "run", `«${node.name}»: на одном worker нужны все модели агента и команды: ${requiredModels.join(", ")}. На «${closest.row.name}» не хватает: ${missing.join(", ")}.`, "models", { model: missing[0]!, nodeId: String(closest.row.id) }, "Настроить модели команды");
         }
-        const retrievalNodes = modelNodes.filter((item) => embeddingModels.every((model) => parseJson<string[]>(item.row.embedding_models_json, []).includes(model)));
-        if (modelNodes.length && !retrievalNodes.length) add(`embedding_worker:${owner}:${node.id}`, "embeddings", "run", `«${node.name}»: worker должен поддерживать embeddings выбранных знаний: ${embeddingModels.join(", ")}.`, "nodes", { embeddingModel: embeddingModels[0] ?? "" }, "Подключить embeddings на worker агента");
+        let admittedNodes = modelNodes;
+        if (candidate.dataPolicy) {
+          if (snapshot.runtime !== "single") add(`data_runtime:${owner}:${node.id}`, "runtime", "queue", "Защищённый процесс требует single runtime.", "agents", { agentId: snapshot.id }, "Настроить агента");
+          const classifying = node.type === "data_classification";
+          // A single worker has to pass every gate, including router constraints.
+          admittedNodes = modelNodes.flatMap(item => {
+            if (parseJson<Record<string, string>>(item.row.labels_json, {}).dataPolicy !== "sensitive-v1") return [];
+            const models = item.models.filter(model => {
+              if (snapshot.model && snapshot.model !== model) return false;
+              if (classifying) return this.dataPolicies.internal(String(item.row.id), model);
+              const policy = this.dataPolicies.model(String(item.row.id), model);
+              return policy?.zone === "internal" || policy?.zone === "cloud";
+            });
+            return models.length ? [{ ...item, models }] : [];
+          });
+          if (!admittedNodes.length) add(`data_model:${owner}:${node.id}`, "model", "run", classifying ? "Нужен внутренний классификатор со всеми пятью допусками." : "Нет допущенной модели ответа.", "models", {}, "Настроить допуски");
+        }
+        const retrievalNodes = candidate.dataPolicy && node.type === "agent" ? admittedNodes : admittedNodes.filter(item => {
+          if (protectedEmbeddings.size && parseJson<Record<string, string>>(item.row.labels_json, {}).dataPolicy !== "sensitive-v1") return false;
+          const embeddings = parseJson<string[]>(item.row.embedding_models_json, []);
+          return embeddingModels.every(model => embeddings.includes(model)
+            && (!protectedEmbeddings.has(model) || this.dataPolicies.internal(String(item.row.id), model)));
+        });
+        if (admittedNodes.length && !retrievalNodes.length) add(`embedding_worker:${owner}:${node.id}`, "embeddings", "run", `«${node.name}»: worker должен поддерживать embeddings выбранных знаний: ${embeddingModels.join(", ")}.`, "nodes", { embeddingModel: embeddingModels[0] ?? "" }, "Подключить embeddings на worker агента");
         const usesTools = projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName));
         const routedNode = router.enabled
           ? retrievalNodes.find((item) => this.routeAgentStage({ attempt: 0 }, snapshot, String(item.row.id), router, retrievalNodes, usesTools))
@@ -10628,7 +10724,8 @@ export class AgatStore {
     const verification = evidence ? { instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
     const queueable = processId !== null && !blockers.some((item) => item.blocks === "queue");
-    return { checkedAt: nowIso(), processId, version, saved: processId !== null, queueable, runnableNow: queueable && blockers.length === 0,
+    return { checkedAt: nowIso(), processId, version, ...(graph.dataPolicy ? { dataPolicy: graph.dataPolicy } : {}),
+      saved: processId !== null, queueable, runnableNow: queueable && blockers.length === 0,
       scenarioVerified: verification !== null, verification, fingerprint, blockers, notices: [...new Set(notices)],
       ...(context.deployment ? { deployment: context.deployment } : {}) };
   }
@@ -10708,7 +10805,7 @@ export class AgatStore {
     });
   }
 
-  startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext): Record<string, unknown> | null {
+  startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext, files?: PreparedSanitizationFiles): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!processInput) throw new Error("Входные данные процесса обязательны");
@@ -10719,11 +10816,11 @@ export class AgatStore {
       if (!process) return null;
       const version = input.version === undefined ? Number(process.publishedVersion) : input.version;
       const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
-      if (graph?.allowPartialStart === false && input.startNodeId) throw new Error("Этот процесс требует полного прохождения с согласованием. Запустите его со стартового шага.");
+      if (graph?.allowPartialStart === false && input.startNodeId) throw new Error(graph.dataPolicy ? "Нельзя пропустить классификацию данных. Запустите процесс со стартового шага." : "Этот процесс требует полного прохождения с согласованием. Запустите его со стартового шага.");
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcess(processId, { version, knowledgeCollectionIds }, project, context)!;
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version });
+      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version });
       return instance;
     });
@@ -10740,6 +10837,7 @@ export class AgatStore {
       replayOfInstanceId?: string | null;
       replayMode?: "safe" | "live";
       parentRunId?: string;
+      files?: PreparedSanitizationFiles;
     },
   ): Record<string, unknown> | null {
       if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
@@ -10756,6 +10854,36 @@ export class AgatStore {
         .get(processId, version) as Row | undefined;
       if (!versionRow) throw new Error("Опубликованная версия процесса не найдена");
       const graph = parseJson<ProcessGraph>(versionRow.graph_json, { nodes: [], edges: [] });
+      if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined)) {
+        throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
+      }
+      let protectedTarget: AgentExecutionSnapshot | undefined;
+      if (graph.dataPolicy) {
+        if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
+        if (options.runtime === "embedded") throw new Error("Защищённый процесс v1 запускается отдельно, без subprocess");
+        if (options.replayOfInstanceId && input.dataCategories === undefined) {
+          throw new Error("Нет исходных отметок защиты данных для повторного запуска");
+        }
+        normalizeProcessGraph(graph, this.knownAgentIds(project));
+        if (input.startNodeId) throw new Error("Нельзя пропустить классификацию данных");
+        this.dataPolicies.assertCollections(knowledgeCollectionIds, project);
+        for (const node of graph.nodes.filter(n => n.type === "agent" || n.type === "data_classification")) {
+          const agent = this.effectiveAgentRow(node.config.agentId!, project);
+          if (!agent) throw new Error("Агент защищённого процесса не найден");
+          const snapshot = this.captureAgentSnapshot(processAgentForNode(agent, node), "process_queue", project);
+          if (snapshot.runtime !== "single") throw new Error("Защищённый процесс поддерживает только single runtime");
+          if (node.type === "agent") protectedTarget = snapshot;
+        }
+        if (!protectedTarget) throw new Error("У защищённого процесса нет модели ответа");
+      }
+      if (options.files) {
+        const sanitizer = fileSanitizationNode(graph);
+        if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
+          || options.files.inputSha256 !== fileInputSha256(processInput)
+          || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
+          throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
+        }
+      }
       const inputContract = graph.nodes.find((node) => node.type === "start")?.config.inputContract;
       const inputReceipt = inputContract === undefined ? null : (() => {
         normalizeBusinessInputContract(inputContract);
@@ -10807,9 +10935,9 @@ export class AgatStore {
           INSERT INTO process_instances(
             id, process_id, process_version, run_id, graph_json, status,
             loop_counts_json, transition_count, runtime, workflow_id,
-            replay_of_instance_id, replay_mode,
+            replay_of_instance_id, replay_mode, sanitization_files_json,
             created_at, updated_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, 'queued', '{}', 0, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, 'queued', '{}', 0, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           instanceId,
@@ -10823,10 +10951,12 @@ export class AgatStore {
             : null,
           options.replayOfInstanceId ?? null,
           options.replayMode ?? "live",
+          options.files ? JSON.stringify(options.files) : null,
           timestamp,
           timestamp,
           timestamp,
         );
+      if (protectedTarget) this.dataPolicies.initialize(runId, project, input, protectedTarget);
       this.addEvent(runId, null, null, "info", "run.created", "Экземпляр процесса добавлен в очередь", {
         processId,
         processInstanceId: instanceId,
@@ -10886,11 +11016,13 @@ export class AgatStore {
     if (mode !== "safe" && mode !== "live") throw new Error("Неизвестный режим replay процесса");
     return this.transaction(() => {
       const source = this.db.prepare(`
-        SELECT pi.*, r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
-               r.knowledge_collection_ids_json
+        SELECT pi.id, pi.process_id, pi.process_version, pi.status, pi.sanitization_files_json IS NOT NULL AS has_prepared_files,
+               r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
+               r.knowledge_collection_ids_json, policy.input_public, policy.declared_json
         FROM process_instances pi
         JOIN runs r ON r.id = pi.run_id
         JOIN processes p ON p.id = pi.process_id
+        LEFT JOIN request_data_runs policy ON policy.run_id = r.id AND policy.project_id = p.project_id
         WHERE pi.id = ? AND p.project_id = ?
       `).get(instanceId, project) as Row | undefined;
       if (!source) return null;
@@ -10901,6 +11033,12 @@ export class AgatStore {
         String(source.process_id),
         {
           input: String(source.run_input),
+          // Only the user's declarations carry over. Rebuild and classify the
+          // actual context for the new attempt, even when replay mode is safe.
+          ...(typeof source.declared_json === "string" ? {
+            inputIsPublic: source.input_public === 1,
+            dataCategories: JSON.parse(source.declared_json),
+          } : {}),
           priority: clampInteger(input.priority, 0, 100, Number(source.priority)),
           resultDestination: normalizeResultDestination(source.result_destination),
           artifactPath: String(source.artifact_path ?? ""),
@@ -10916,6 +11054,7 @@ export class AgatStore {
           runtime: this.temporalProcesses ? "temporal" : "database",
           replayOfInstanceId: instanceId,
           replayMode: mode,
+          files: this.preparedProcessFiles(source),
         },
       );
       if (replay) {
@@ -10930,13 +11069,22 @@ export class AgatStore {
     });
   }
 
-  testProcessNode(input: TestProcessNodeInput, projectId = "default"): TestProcessNodeResult {
+  testProcessNode(input: TestProcessNodeInput, projectId = "default", processId?: string): TestProcessNodeResult {
+    const process = processId ? this.getProcess(processId, projectId) : null;
+    if (input.node?.type === "data_classification" || (input.node?.type !== "data_sanitization" && (process?.draftGraph as ProcessGraph | undefined)?.dataPolicy)) {
+      throw new Error("Для проверки защищённого шага запустите весь процесс с классификацией");
+    }
     const project = this.requireProject(projectId);
     const testInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!testInput) throw new Error("Тестовые входные данные обязательны");
     if (testInput.length > 100_000) throw new Error("Тестовые входные данные: максимум 100000 символов");
     const node = normalizeProcessDraftGraph({ nodes: [input.node], edges: [] }, this.knownAgentIds(project)).nodes[0];
     if (!node) throw new Error("Шаг для тестирования не найден");
+
+    if (node.type === "data_sanitization") {
+      return { kind: "evaluated", runId: null, status: "completed", branch: "default",
+        output: sanitizeProcessData(node.config.sanitization, testInput, testInput).output };
+    }
 
     if (node.type === "agent") {
       if (!node.config.agentId) throw new Error("Для тестового шага выберите агента");
@@ -11080,7 +11228,7 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const rows = this.db
       .prepare(`
-        SELECT pi.*, p.name AS process_name, r.name AS run_name, r.input AS run_input
+        SELECT ${PROCESS_INSTANCE_FIELDS}, p.name AS process_name, r.name AS run_name, r.input AS run_input
         FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         JOIN runs r ON r.id = pi.run_id
@@ -11142,7 +11290,7 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const row = this.db
       .prepare(`
-        SELECT pi.*, p.name AS process_name, r.name AS run_name, r.input AS run_input
+        SELECT ${PROCESS_INSTANCE_FIELDS}, p.name AS process_name, r.name AS run_name, r.input AS run_input
         FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         JOIN runs r ON r.id = pi.run_id
@@ -11219,7 +11367,7 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
       const instance = this.db.prepare(`
-        SELECT pi.* FROM process_instances pi
+        SELECT pi.id, pi.run_id, pi.status FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         WHERE pi.id = ? AND p.project_id = ?
       `).get(instanceId, project) as Row | undefined;
@@ -11613,12 +11761,17 @@ export class AgatStore {
   }
 
   registerNode(registration: WorkerRegistration): { id: string; token: string; attestationExpiresAt?: string } {
+    return this.transaction(() => this.registerNodeLocked(registration));
+  }
+
+  private registerNodeLocked(registration: WorkerRegistration) {
     const name = registration.name.trim();
     if (!name) throw new Error("Имя узла обязательно");
 
     const token = createToken();
     const tokenHash = hashToken(token);
-    const existing = this.db.prepare("SELECT id, trust_kind, rollout_ring FROM nodes WHERE name = ?").get(name) as Row | undefined;
+    const existing = this.db.prepare(`SELECT id, endpoint, trust_kind, rollout_ring FROM nodes WHERE name = ?
+      ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}`).get(name) as Row | undefined;
     if (existing?.trust_kind === "hardware_attested") {
       throw new Error("Hardware-attested edge-узел нельзя перерегистрировать shared enrollment token");
     }
@@ -11734,6 +11887,7 @@ export class AgatStore {
         timestamp,
         timestamp,
       );
+    if (existing && existing.endpoint !== (registration.endpoint ?? "")) this.dataPolicies.invalidateNode(id);
     this.pruneNodeBenchmarks(id, models);
 
     this.addEvent(null, null, id, "info", "node.registered", `Узел ${name} зарегистрирован`, {
@@ -11924,8 +12078,15 @@ export class AgatStore {
   }
 
   heartbeatNode(nodeId: string, metrics: WorkerMetrics, capabilities?: WorkerCapabilities): void {
+    if (!capabilities) return this.updateNodeHeartbeat(nodeId, metrics);
+    // Endpoint updates and permission invalidation must succeed or roll back together.
+    this.transaction(() => this.updateNodeHeartbeat(nodeId, metrics, capabilities));
+  }
+
+  private updateNodeHeartbeat(nodeId: string, metrics: WorkerMetrics, capabilities?: WorkerCapabilities): void {
     const timestamp = nowIso();
-    const credential = this.db.prepare("SELECT credential_state FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
+    const credential = this.db.prepare(`SELECT credential_state FROM nodes WHERE id = ?
+      ${capabilities && this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}`).get(nodeId) as Row | undefined;
     if (!credential) throw new Error("Узел не найден");
     if (String(credential.credential_state ?? "active") !== "active") {
       this.db.prepare(`
@@ -11936,7 +12097,7 @@ export class AgatStore {
     if (capabilities) {
       const models = [...new Set(capabilities.models.map((model) => model.trim()).filter(Boolean))];
       const current = this.db.prepare(`
-        SELECT model_profiles_json, vram_mb, embedding_models_json, agent_runtime_profiles_json,
+        SELECT endpoint, model_profiles_json, vram_mb, embedding_models_json, agent_runtime_profiles_json,
           labels_json, trust_kind, attestation_provider, platform, region, residency_domain,
           release_id, release_digest, release_key_id, release_signature, release_verified
         FROM nodes WHERE id = ?
@@ -11983,7 +12144,7 @@ export class AgatStore {
           UPDATE nodes SET
             status = 'online',
             metrics_json = ?,
-            endpoint = ?,
+            endpoint = COALESCE(?, endpoint),
             models_json = ?,
             model_profiles_json = ?,
             labels_json = ?,
@@ -12005,7 +12166,7 @@ export class AgatStore {
         `)
         .run(
           JSON.stringify(metrics ?? {}),
-          capabilities.endpoint ?? "",
+          capabilities.endpoint ?? null,
           JSON.stringify(models),
           JSON.stringify(modelProfiles),
           JSON.stringify(labels),
@@ -12025,6 +12186,7 @@ export class AgatStore {
           timestamp,
           nodeId,
         );
+      if (capabilities.endpoint !== undefined && current?.endpoint !== capabilities.endpoint) this.dataPolicies.invalidateNode(nodeId);
       this.pruneNodeBenchmarks(nodeId, models);
       return;
     }
@@ -12074,8 +12236,27 @@ export class AgatStore {
     nodes: RoutingNode[],
     requiresTools: boolean,
   ): ModelRoutingDecision | null {
+    const protectedState = candidate.run_id ? this.dataPolicies.get(String(candidate.run_id)) : null;
+    const classifying = parseJson<Record<string, unknown>>(candidate.activity_json, {}).dataPhase === "classify";
+    const protectedEmbeddingModels = parseJson<string[]>(candidate.knowledge_collection_ids_json, [])
+      .filter(id => this.dataPolicies.collectionProtected(id))
+      .map(id => String(this.db.prepare("SELECT embedding_model FROM knowledge_collections WHERE id = ?").get(id)?.embedding_model));
     const options: RoutingOption[] = [];
     for (const node of nodes) {
+      if (!protectedState && protectedEmbeddingModels.length && (parseJson<Record<string, string>>(node.row.labels_json, {}).dataPolicy !== "sensitive-v1"
+        || protectedEmbeddingModels.some(model => !parseJson<string[]>(node.row.embedding_models_json, []).includes(model) || !this.dataPolicies.internal(String(node.row.id), model)))) continue;
+      if (protectedState) {
+        const labels = parseJson<Record<string, string>>(node.row.labels_json, {});
+        if (labels.dataPolicy !== "sensitive-v1" || snapshot.runtime !== "single") continue;
+        if (classifying) {
+          const ids = parseJson<string[]>(candidate.knowledge_collection_ids_json, []);
+          const embeddingModels = parseJson<string[]>(node.row.embedding_models_json, []);
+          if (ids.some(id => {
+            const collection = this.db.prepare("SELECT embedding_model FROM knowledge_collections WHERE id = ?").get(id) as Row | undefined;
+            return !collection || !embeddingModels.includes(String(collection.embedding_model)) || !this.dataPolicies.internal(String(node.row.id), String(collection.embedding_model));
+          })) continue;
+        }
+      }
       if (!node.runtimes.has(snapshot.runtime)) continue;
       if (snapshot.runtime === "langgraph" && !node.runtimeProfiles.has(snapshot.runtimeConfig.profile)) continue;
       const pinnedModels = pinnedAgentModels(snapshot);
@@ -12090,20 +12271,21 @@ export class AgatStore {
         ? (node.models.length === 0 || node.models.includes(snapshot.model) ? [snapshot.model] : [])
         : (node.models.length > 0 ? node.models : [null]);
       for (const model of modelNames) {
+        if (protectedState && !this.dataPolicies.allowed(String(node.row.id), model, protectedState, classifying)) continue;
         const profile = model === null
           ? null
           : node.modelProfiles.find((candidateProfile) => candidateProfile.name === model) ?? null;
-        if (!profile && !policy.allowUnknownProfiles) continue;
+        if (policy.enabled && !profile && !policy.allowUnknownProfiles) continue;
         const capabilities = profile?.capabilities ?? [];
         const toolsKnown = capabilities.length > 0;
         const supportsTools = capabilities.some((capability) =>
           ["tools", "tool", "tool-calling", "function-calling", "function_calling"].includes(capability));
         if (requiresTools && ((toolsKnown && !supportsTools) || (!toolsKnown && !policy.allowUnknownProfiles))) continue;
-        if (policy.minContextTokens > 0) {
+        if (policy.enabled && policy.minContextTokens > 0) {
           if (profile?.contextWindow === undefined && !policy.allowUnknownProfiles) continue;
           if (profile?.contextWindow !== undefined && profile.contextWindow < policy.minContextTokens) continue;
         }
-        if (policy.minQualityScore > 0) {
+        if (policy.enabled && policy.minQualityScore > 0) {
           if (profile?.qualityScore === undefined && !policy.allowUnknownProfiles) continue;
           if (profile?.qualityScore !== undefined && profile.qualityScore < policy.minQualityScore) continue;
         }
@@ -12160,7 +12342,7 @@ export class AgatStore {
         || String(left.node.row.name).localeCompare(String(right.node.row.name))
         || String(left.node.row.id).localeCompare(String(right.node.row.id));
     };
-    options.sort(compare);
+    if (policy.enabled) options.sort(compare);
 
     const previous = Number(candidate.attempt) > 0
       ? parseJson<ModelRoutingDecision | null>(candidate.routing_json, null)
@@ -12190,7 +12372,13 @@ export class AgatStore {
     if (selected.uncertain) reasons.push("Часть capabilities неизвестна; разрешён compatibility fallback");
     if (previous && alternatives.length > 0) reasons.push("После неуспешной попытки выбрана следующая альтернатива");
 
+    const verdict = protectedState ? this.dataPolicies.effectiveVerdict(protectedState) : null;
     return {
+      ...(protectedState ? { dataPolicy: { version: 1 as const, phase: classifying ? "classify" as const : "answer" as const,
+        categories: verdict?.categories ?? [], uncertain: classifying || verdict?.uncertain === true,
+        cloudAllowed: !classifying && verdict?.cloudAllowed === true, contextSha256: protectedState.contextSha256,
+        endpoint: modelEndpoint(String(selected.node.row.endpoint)), reasons: classifying ? ["internal_classification_required"] : verdict?.reasons ?? [],
+      } } : {}),
       schemaVersion: 1,
       selectedAt: nowIso(),
       strategy: policy.strategy,
@@ -12220,6 +12408,101 @@ export class AgatStore {
         profileKnown: selected.profile !== null,
       },
     };
+  }
+
+  getDataPolicySettings(): { enabled: boolean } {
+    return { enabled: this.getSetting("protected_requests_enabled") === "true" };
+  }
+
+  setDataPolicySettings(enabled: boolean, actor: string): { enabled: boolean } {
+    if (typeof enabled !== "boolean") throw new Error("enabled должен быть boolean");
+    return this.transaction(() => {
+      this.db.prepare(`INSERT INTO settings(key, value, updated_at) VALUES ('protected_requests_enabled', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(enabled), nowIso());
+      this.addEvent(null, null, null, "info", "data.policy.activation", "Изменён приём защищённых запросов", { enabled, actor });
+      return this.getDataPolicySettings();
+    });
+  }
+
+  setModelDataPolicy(nodeId: string, input: Parameters<DataPolicyStore["setModel"]>[1], actor: string) {
+    return this.transaction(() => {
+      if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM nodes WHERE id = ? FOR UPDATE").get(nodeId);
+      const policy = this.dataPolicies.setModel(nodeId, input, actor);
+      this.addEvent(null, null, nodeId, "info", "data.model.policy", "Изменён допуск модели", {
+        model: policy.model, zone: policy.zone, categories: policy.allowedCategories, actor,
+      });
+      return policy;
+    });
+  }
+
+  protectKnowledgeCollection(id: string, projectId: string, actor: string) {
+    return this.transaction(() => {
+      // Lease admission locks the same project row. This prevents an unprotected
+      // indexing lease from racing activation between the running-job check and reset.
+      if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE").get(projectId);
+      if (this.stateStoreDriver === "postgresql") {
+        this.db.prepare("SELECT id FROM knowledge_collections WHERE id = ? AND project_id = ? FOR NO KEY UPDATE").get(id, projectId);
+      }
+      if (this.knowledgeCollectionUsedByActiveRun(projectId, id)) throw new Error("Коллекция используется активным запуском");
+      this.dataPolicies.protectCollection(id, projectId, actor);
+      this.addEvent(null, null, null, "info", "data.collection.protected", "Включена защищённая индексация", { projectId, collectionId: id, actor });
+      return { protected: true };
+    });
+  }
+
+  setDocumentPublication(id: string, projectId: string, isPublic: boolean, actor: string, revisionSha256?: string) {
+    return this.transaction(() => {
+      this.dataPolicies.publishDocument(id, projectId, isPublic, actor, revisionSha256);
+      this.addEvent(null, null, null, "info", "data.document.publication", "Изменена публичность документа", { projectId, documentId: id, isPublic, actor });
+      return this.dataPolicies.publication(id, projectId);
+    });
+  }
+
+  prepareDataContext(nodeId: string, leaseId: string) {
+    return this.transaction(() => this.dataPolicies.prepare(nodeId, leaseId));
+  }
+
+  authorizeDataCall(nodeId: string, leaseId: string, input: { model: string; endpoint: string; kind: "model" | "embedding"; contextSha256?: string }) {
+    return this.transaction(() => {
+      if (!input || !["model", "embedding"].includes(input.kind)) throw new Error("Неверный тип защищённого вызова");
+      const node = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
+      if (!node || node.status !== "online" || node.credential_state !== "active"
+        || parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy !== "sensitive-v1"
+        || modelEndpoint(input.endpoint) !== modelEndpoint(node.endpoint)) throw new Error("Endpoint или допуск worker изменился");
+      const stage = this.db.prepare(`SELECT s.*, r.knowledge_collection_ids_json FROM stages s JOIN runs r ON r.id = s.run_id
+        WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running' AND s.lease_expires_at > ?`)
+        .get(nodeId, leaseId, nowIso()) as Row | undefined;
+      if (!stage && input.kind === "embedding") {
+        const job = this.db.prepare(`SELECT j.collection_id, c.embedding_model FROM knowledge_embedding_jobs j
+          JOIN knowledge_collections c ON c.id = j.collection_id WHERE j.node_id = ? AND j.lease_id = ?
+          AND j.status = 'running' AND j.lease_expires_at > ?`).get(nodeId, leaseId, nowIso()) as Row | undefined;
+        if (!job || !this.dataPolicies.collectionProtected(String(job.collection_id)) || job.embedding_model !== input.model
+          || !this.dataPolicies.internal(nodeId, input.model)) throw new Error("Внутренний embedding-вызов не разрешён");
+        return { allowed: true };
+      }
+      if (!stage) throw new Error("Активная защищённая аренда не найдена");
+      const state = this.dataPolicies.get(String(stage.run_id));
+      if (!state && input.kind === "embedding") {
+        const ids = parseJson<string[]>(stage.knowledge_collection_ids_json, []);
+        const protectedIds = ids.filter(id => this.dataPolicies.collectionProtected(id));
+        if (!protectedIds.some(id => this.db.prepare("SELECT embedding_model FROM knowledge_collections WHERE id = ?").get(id)?.embedding_model === input.model)
+          || !this.dataPolicies.internal(nodeId, input.model)) throw new Error("Query embeddings требуют внутреннего допуска");
+        return { allowed: true };
+      }
+      if (!state) throw new Error("Защищённый контекст отсутствует");
+      const classifying = parseJson<Record<string, unknown>>(stage.activity_json, {}).dataPhase === "classify";
+      if (input.kind === "embedding") {
+        const ids = parseJson<string[]>(stage.knowledge_collection_ids_json, []);
+        const compatible = ids.some(id => this.db.prepare("SELECT embedding_model FROM knowledge_collections WHERE id = ?").get(id)?.embedding_model === input.model);
+        if (!classifying || !compatible || !this.dataPolicies.internal(nodeId, input.model)) throw new Error("Query embeddings разрешены только при внутренней подготовке");
+      } else {
+        const selected = parseJson<ModelRoutingDecision | null>(stage.routing_json, null)?.selectedModel;
+        if (selected !== input.model || !this.dataPolicies.allowed(nodeId, input.model, state, classifying)
+          || !state.contextSha256 || input.contextSha256 !== state.contextSha256
+          || (classifying && state.preparedLeaseId !== leaseId)) throw new Error("Модель или контекст не прошли проверку допуска");
+      }
+      return { allowed: true };
+    });
   }
 
   leaseNext(nodeId: string, workerVersion = "unknown"): LeasePayload | null {
@@ -12255,11 +12538,7 @@ export class AgatStore {
       const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
       if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
 
-      if (schedulerMode === "auto") {
-        const metrics = parseJson<WorkerMetrics>(node.metrics_json, {});
-        if ((metrics.cpuPercent ?? 0) >= 90 || (metrics.memoryPercent ?? 0) >= 92) return null;
-        if (metrics.onBattery && (metrics.batteryPercent ?? 100) < 30) return null;
-      }
+      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
 
       const models = new Set(parseJson<string[]>(node.models_json, []));
       const agentRuntimes = new Set(
@@ -12292,6 +12571,7 @@ export class AgatStore {
             r.name AS run_name,
             r.input AS run_input,
             pi.graph_json AS process_graph_json,
+            protected.run_id AS protected_run_id,
             r.project_id,
             r.result_destination,
             r.artifact_path
@@ -12308,6 +12588,7 @@ export class AgatStore {
           LEFT JOIN process_instances pi ON pi.run_id = r.id
           JOIN agents a ON a.id = s.agent_id
           JOIN projects p ON p.id = r.project_id
+          LEFT JOIN request_data_runs protected ON protected.run_id = r.id
           WHERE s.status = 'queued'
             AND s.stage_kind IN ('agent', 'http', 'compensation')
             AND (s.available_at IS NULL OR s.available_at <= ?)
@@ -12337,29 +12618,52 @@ export class AgatStore {
         .all(nowIso(), this.region, this.residencyDomain) as Row[];
 
       const modelRouterPolicy = this.getModelRouterPolicy();
-      const routingNodes = modelRouterPolicy.enabled ? this.availableRoutingNodes() : [];
+      const routingNodes = modelRouterPolicy.enabled || candidates.some(row => row.protected_run_id) ? this.availableRoutingNodes().filter(item =>
+        String(item.row.credential_state ?? "active") === "active"
+        && (schedulerMode !== "auto" || acceptsAutomaticWork(item.metrics))) : [];
+      // A preferred node that cannot accept the stage would prevent every
+      // other worker from claiming it. Check rollout once per project per poll.
+      const eligibleByProject = new Map<string, RoutingNode[]>();
       let selectedRouting: ModelRoutingDecision | null = null;
       let selectedMcpTools: McpLeaseTool[] = [];
       const hardwareAttestedEdge = node.trust_kind === "hardware_attested";
       const nodeRegion = String(node.region ?? this.region);
       const candidate = candidates.find((row) => {
+        const protectedState = row.protected_run_id ? this.dataPolicies.get(String(row.run_id)) : null;
+        const dataPhase = parseJson<Record<string, unknown>>(row.activity_json, {}).dataPhase;
+        if (protectedState) {
+          this.dataPolicies.block(String(row.run_id), dataPhase === "classify"
+            ? "Ожидание внутреннего классификатора и embeddings со всеми пятью допусками"
+            : this.dataPolicies.effectiveVerdict(protectedState)?.cloudAllowed
+              ? "Ожидание доступной модели с подтверждённым допуском для публичного контекста"
+              : "Ожидание модели, допущенной ко всем категориям запроса; облачный fallback запрещён");
+          if (parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy !== "sensitive-v1") return false;
+          try { this.dataPolicies.assertCollections(parseJson<string[]>(row.knowledge_collection_ids_json, []), String(row.project_id)); }
+          catch { this.dataPolicies.block(String(row.run_id), "Защищённые источники не готовы или изменились"); return false; }
+        }
+        const protectedCollections = parseJson<string[]>(row.knowledge_collection_ids_json, []).filter(id => this.dataPolicies.collectionProtected(id));
+        const needsQuery = !protectedState || dataPhase !== "answer";
+        if (protectedCollections.length && needsQuery) {
+          const embeddings = parseJson<string[]>(node.embedding_models_json, []);
+          if (parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy !== "sensitive-v1" || protectedCollections.some(id => {
+            const model = String(this.db.prepare("SELECT embedding_model FROM knowledge_collections WHERE id = ?").get(id)?.embedding_model);
+            return !embeddings.includes(model) || !this.dataPolicies.internal(nodeId, model);
+          })) return false;
+        }
         if (!parseJson<string[]>(row.allowed_regions_json, []).includes(nodeRegion)) return false;
         const ids = row.stage_kind === "agent" ? normalizeKnowledgeCollectionIds(parseJson<unknown>(row.knowledge_collection_ids_json, [])) : [];
+        if (hardwareAttestedEdge && (row.stage_kind !== "agent" || ids.length > 0)) return false;
         const knowledge = this.scenarioKnowledge(String(row.project_id), ids);
         if (knowledge.some(collection => Number(collection.extraction_review) > 0)) return false;
         if (!this.workerEligibleForRollout(node, String(row.project_id))) return false;
         if (row.process_graph_json) {
           const graph = parseJson<ProcessGraph>(row.process_graph_json, { nodes: [], edges: [] });
           if (this.scenarioTools(graph.requiredTools ?? [], String(row.project_id), true).blockers.length) return false;
-          if (row.stage_kind === "agent") {
-            const embeddings = parseJson<string[]>(node.embedding_models_json, []);
-            if (knowledge.length !== ids.length || knowledge.some((collection) => !Number(collection.documents) || !Number(collection.chunks)
-              || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks)
-              || !embeddings.includes(String(collection.embedding_model)))) return false;
-          }
+          if (needsQuery && knowledge.some(collection => !Number(collection.documents) || !Number(collection.chunks)
+            || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks))) return false;
         }
-        if (hardwareAttestedEdge && row.stage_kind !== "agent") return false;
         if (row.stage_kind !== "agent") return true;
+        if (needsQuery && (knowledge.length !== ids.length || !supportsQueryEmbeddings(node, knowledge))) return false;
         const snapshot = parseAgentSnapshot(row.agent_snapshot_json)
           ?? agentSnapshot({
             id: row.agent_id,
@@ -12371,21 +12675,36 @@ export class AgatStore {
             runtime_config_json: row.runtime_config_json,
           }, "migration_backfill");
         const requestedModel = snapshot.model;
+        if (protectedState && requestedModel && !routingNodes.some(item => item.models.includes(requestedModel)
+          && this.dataPolicies.allowed(String(item.row.id), requestedModel, protectedState, dataPhase === "classify"))) {
+          this.dataPolicies.block(String(row.run_id), `Закреплённая модель «${requestedModel}»: нет развёртывания с требуемыми допусками`);
+        }
         const requestedRuntime = snapshot.runtime;
         const requiredModels = pinnedAgentModels(snapshot);
         const modelCompatible = models.size === 0 || requiredModels.every((model) => models.has(model));
         const profileCompatible = requestedRuntime !== "langgraph"
           || agentRuntimeProfiles.has(snapshot.runtimeConfig.profile);
         if (!modelCompatible || !agentRuntimes.has(requestedRuntime) || !profileCompatible) return false;
-        selectedMcpTools = this.processMcpTools(String(row.project_id), row.process_graph_json);
+        selectedMcpTools = protectedState ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json);
         if (hardwareAttestedEdge && selectedMcpTools.length > 0) return false;
-        if (!modelRouterPolicy.enabled) return true;
+        if (!modelRouterPolicy.enabled && !protectedState) return true;
+        const project = String(row.project_id);
+        let eligible = eligibleByProject.get(project);
+        if (!eligible) {
+          eligible = routingNodes.filter(item => item.row.id === nodeId || this.workerEligibleForRollout(item.row, project));
+          eligibleByProject.set(project, eligible);
+        }
+        const compatible = eligible.filter(item => {
+          if (item.row.trust_kind === "hardware_attested" && (ids.length > 0 || selectedMcpTools.length > 0)) return false;
+          if (!modelRouterPolicy.enabled && item.row.id !== nodeId) return false;
+          return !needsQuery || supportsQueryEmbeddings(item.row, knowledge);
+        });
         const routing = this.routeAgentStage(
           row,
           snapshot,
           nodeId,
           modelRouterPolicy,
-          routingNodes,
+          compatible,
           selectedMcpTools.length > 0,
         );
         if (!routing) return false;
@@ -12393,7 +12712,12 @@ export class AgatStore {
         return true;
       });
       if (!candidate) return null;
+      const sanitization = this.processSanitizationState(String(candidate.run_id));
+      if (sanitization) candidate.run_input = sanitization.sanitizedInput;
       const routingDecision = selectedRouting as ModelRoutingDecision | null;
+      const protectedState = candidate.protected_run_id ? this.dataPolicies.get(String(candidate.run_id)) : null;
+      const dataPhase = parseJson<Record<string, unknown>>(candidate.activity_json, {}).dataPhase === "classify" ? "classify" : "answer";
+      if (protectedState) this.dataPolicies.block(String(candidate.run_id), null);
       const candidateSnapshot = parseAgentSnapshot(candidate.agent_snapshot_json)
         ?? agentSnapshot({
           id: candidate.agent_id,
@@ -12404,15 +12728,22 @@ export class AgatStore {
           runtime: candidate.agent_runtime,
           runtime_config_json: candidate.runtime_config_json,
         }, "migration_backfill");
-      if (candidate.stage_kind !== "agent") selectedMcpTools = [];
+      if (candidate.stage_kind !== "agent" || protectedState) selectedMcpTools = [];
       else if (selectedMcpTools.length === 0) selectedMcpTools = this.processMcpTools(String(candidate.project_id), candidate.process_graph_json);
       const selectedModel = routingDecision?.selectedModel ?? candidateSnapshot.model;
-      const knowledge = this.leaseKnowledgeContext(
+      let knowledge = this.leaseKnowledgeContext(
         String(candidate.project_id),
         candidateSnapshot.id,
         parseJson<unknown>(candidate.knowledge_collection_ids_json, []),
       );
 
+      if (knowledge.groups.some(group => group.collectionIds.some(id => this.dataPolicies.collectionProtected(id)))) knowledge.embeddingProtection = { version: 1, endpoint: modelEndpoint(String(node.endpoint)), models: knowledge.groups.filter(group => group.collectionIds.some(id => this.dataPolicies.collectionProtected(id))).map(group => group.embeddingModel) };
+      if (protectedState) knowledge = dataPhase === "classify" ? { ...knowledge, memory: [] } : { groups: [], memory: [] };
+      const dataPolicy: ProtectedLease | undefined = protectedState ? {
+        version: 1, phase: dataPhase, endpoint: modelEndpoint(String(node.endpoint)), model: selectedModel!,
+        ...(dataPhase === "answer" ? { messages: protectedState.messages, contextSha256: protectedState.contextSha256!,
+          verdict: this.dataPolicies.effectiveVerdict(protectedState)! } : {}),
+      } : undefined;
       const leaseId = randomUUID();
       const timestamp = nowIso();
       const expiresAt = futureIso(this.leaseTtlSeconds);
@@ -12462,7 +12793,7 @@ export class AgatStore {
           "info",
           "routing.selected",
           `Model Router выбрал ${selectedModel ?? "fallback worker model"} на ${String(node.name)}`,
-          routingDecision as unknown as Record<string, unknown>,
+          protectedState ? { model: selectedModel, ...routingDecision.dataPolicy } : routingDecision as unknown as Record<string, unknown>,
         );
       }
 
@@ -12475,7 +12806,7 @@ export class AgatStore {
           ORDER BY s.position
         `)
         .all(String(candidate.run_id), Number(candidate.position)) as Row[];
-      const contextSnapshot = context.map((row) => ({
+      const contextSnapshot = (protectedState || sanitization ? [] : context).map((row) => ({
         agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
         output: String(row.output ?? ""),
       }));
@@ -12603,7 +12934,7 @@ export class AgatStore {
         stageId: String(candidate.stage_id),
         traceId: String(candidate.trace_id),
         parentSpanId: String(candidate.root_span_id),
-        agentName: candidateSnapshot.name,
+        agentName: protectedState ? "protected-agent" : candidateSnapshot.name,
         agentId: candidateSnapshot.id,
         model: selectedModel,
         runtime: candidateSnapshot.runtime,
@@ -12675,6 +13006,7 @@ export class AgatStore {
         routing: routingDecision,
         mcpTools: selectedMcpTools,
         knowledge,
+        ...(dataPolicy ? { dataPolicy } : {}),
         ...(activity ? { activity } : {}),
         ...(decisionShadow ? { decisionShadow } : {}),
       };
@@ -12898,6 +13230,12 @@ export class AgatStore {
       assertUnexpiredStageLease(stage);
       if (output.length > 900_000) throw new Error("Результат этапа превышает лимит 900000 символов");
       const shadowActivity = parseJson<Record<string, unknown>>(stage.activity_json, {});
+      if (shadowActivity.dataPhase === "classify") {
+        const verdict = this.dataPolicies.completeClassification(String(stage.run_id), leaseId, output);
+        output = JSON.stringify(verdict);
+        workerArtifacts = [];
+        this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "data.classified", "Контекст проверен", { ...verdict, contextSha256: this.dataPolicies.get(String(stage.run_id))!.contextSha256 });
+      }
       if (shadowActivity.decisionShadowLease && !shadowActivity.decisionShadowObservation) {
         shadowActivity.decisionShadowObservation = unavailableDecision("missing_result");
         const history = recordAssignmentObservation(assignmentHistory(shadowActivity.decisionShadowAssignmentHistory),
@@ -12921,7 +13259,7 @@ export class AgatStore {
       const timestamp = nowIso();
 
       const contractInstance = this.db.prepare(`
-        SELECT pi.*, r.project_id FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.run_id = ?
+        SELECT pi.id, pi.graph_json FROM process_instances pi WHERE pi.run_id = ?
       `).get(String(stage.run_id)) as Row | undefined;
       const contractNode = contractInstance
         ? parseJson<ProcessGraph>(contractInstance.graph_json, { nodes: [], edges: [] }).nodes
@@ -13008,7 +13346,7 @@ export class AgatStore {
       }
 
       const processInstance = this.db
-        .prepare("SELECT * FROM process_instances WHERE run_id = ?")
+        .prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       if (processInstance) {
         const graph = parseJson<ProcessGraph>(processInstance.graph_json, { nodes: [], edges: [] });
@@ -13017,7 +13355,7 @@ export class AgatStore {
         this.db
           .prepare("UPDATE process_instances SET last_output = ?, updated_at = ? WHERE id = ?")
           .run(output, timestamp, String(processInstance.id));
-        if (!processNode || !["agent", "http"].includes(processNode.type)) {
+        if (!processNode || !["agent", "data_classification", "http"].includes(processNode.type)) {
           this.failProcessInstance(
             String(processInstance.id),
             String(stage.run_id),
@@ -13044,9 +13382,6 @@ export class AgatStore {
         }
         const processCompleted = this.advanceProcessToken(String(processInstance.id), tokenId, nextEdge.target, output);
         this.syncProcessAggregateStatus(String(processInstance.id));
-        if (processCompleted && normalizeResultDestination(stage.result_destination) === "artifacts") {
-          this.persistFinalResultArtifact(stage, output);
-        }
         const parentLink = this.db.prepare(`
           SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?
         `).get(String(processInstance.id)) as Row | undefined;
@@ -13123,6 +13458,7 @@ export class AgatStore {
       // A prior owner must not clear a replacement lease while this request waits.
       assertUnexpiredStageLease(stage);
       failedRunId = String(stage.run_id);
+      if (this.dataPolicies.get(failedRunId)) errorMessage = "Защищённый этап не выполнен; содержимое ошибки скрыто";
       const processInstance = this.db.prepare("SELECT id FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       this.expireWaitingMcpCallsForLease(leaseId, "Worker завершил lease с ошибкой");
@@ -13208,7 +13544,7 @@ export class AgatStore {
         `)
         .get(stageId, project) as Row | undefined;
       if (!stage) throw new Error("Запрос подтверждения не найден");
-      const processInstance = this.db.prepare("SELECT * FROM process_instances WHERE run_id = ?")
+      const processInstance = this.db.prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       const timestamp = nowIso();
       if (approved) {
@@ -13581,10 +13917,10 @@ export class AgatStore {
     runId: string,
     input: ReplayRunInput,
     projectId = "default",
-  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } {
+  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } | null {
     const project = this.requireProject(projectId);
     const source = this.db.prepare("SELECT * FROM runs WHERE id = ? AND project_id = ?").get(runId, project) as Row | undefined;
-    if (!source) throw new Error("Запуск не найден");
+    if (!source) return null;
     if (!["completed", "failed", "cancelled"].includes(String(source.status))) {
       throw new Error("Replay доступен только для завершённого запуска");
     }
@@ -14194,9 +14530,35 @@ export class AgatStore {
     });
   }
 
+  // The PostgreSQL bridge serializes BYTEA as base64. Keep each response
+  // below its 1 MiB minimum buffer, even for a batch of large artifacts.
+  private postgresArtifactPayload(row: Row, projectId: string): Buffer {
+    const chunkSize = 512 * 1024;
+    const size = Number(row.size_bytes);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Некорректный размер артефакта");
+    const read = this.db.prepare(`
+      SELECT substr(a.content_blob, ?, ?) AS chunk FROM artifacts a JOIN runs r ON r.id = a.run_id
+      WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 'postgresql'
+        AND a.storage_state = 'ready' AND a.sha256 = ? AND a.size_bytes = ?
+    `);
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
+    do {
+      const chunk = read.get(offset + 1, chunkSize, String(row.id), projectId, String(row.sha256), size)?.chunk;
+      if (!(chunk instanceof Uint8Array) || chunk.byteLength !== Math.min(chunkSize, size - offset)) {
+        throw new Error("PostgreSQL artifact payload отсутствует или изменился");
+      }
+      chunks.push(chunk);
+      offset += chunk.byteLength;
+    } while (offset < size);
+    return Buffer.concat(chunks);
+  }
+
   getArtifactDownload(artifactId: string, projectId = "default"): { artifact: Record<string, unknown>; filePath: string } | null {
     const row = this.db.prepare(`
-      SELECT a.* FROM artifacts a JOIN runs r ON r.id = a.run_id
+      SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")},
+             a.object_bucket, a.object_key, a.object_version_id, r.project_id AS run_project_id
+      FROM artifacts a JOIN runs r ON r.id = a.run_id
       WHERE a.id = ? AND r.project_id = ?
     `).get(artifactId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || row.storage_state !== "ready") return null;
@@ -14247,8 +14609,7 @@ export class AgatStore {
     }
     let bytes: Buffer;
     if (storageBackend === "postgresql") {
-      if (!(row.content_blob instanceof Uint8Array)) throw new Error("PostgreSQL artifact payload отсутствует");
-      bytes = Buffer.from(row.content_blob);
+      bytes = this.postgresArtifactPayload(row, String(row.run_project_id));
     } else if (storageBackend === "s3") {
       if (!this.artifactObjectStore) throw new Error("S3 Artifact Store недоступен");
       if (row.object_bucket !== this.artifactObjectBucket || typeof row.object_key !== "string") {
@@ -14347,7 +14708,8 @@ export class AgatStore {
     if (this.artifactStoreDriver !== "s3" || !this.artifactObjectStore) throw new Error("S3 Artifact Store не настроен");
     const boundedLimit = clampInteger(limit, 1, 200, 20);
     const rows = this.db.prepare(`
-      SELECT a.*, r.project_id, r.residency_domain FROM artifacts a
+      SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
+             r.project_id, r.residency_domain FROM artifacts a
       JOIN runs r ON r.id = a.run_id
       WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL
       ORDER BY a.created_at, a.id LIMIT ?
@@ -14355,8 +14717,7 @@ export class AgatStore {
     let migrated = 0;
     let bytes = 0;
     for (const row of rows) {
-      if (!(row.content_blob instanceof Uint8Array)) throw new Error(`Artifact ${row.id} content_blob отсутствует`);
-      const payload = Buffer.from(row.content_blob);
+      const payload = this.postgresArtifactPayload(row, String(row.project_id));
       const sha256 = String(row.sha256);
       if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
         throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);
@@ -15150,7 +15511,7 @@ export class AgatStore {
 
   private durableProcessState(instanceId: string, projectId: string): DurableProcessState | null {
     const row = this.db.prepare(`
-      SELECT pi.*, p.project_id
+      SELECT pi.id, pi.graph_json, pi.current_node_id, pi.run_id, pi.status, pi.transition_count, pi.updated_at
       FROM process_instances pi
       JOIN processes p ON p.id = pi.process_id
       WHERE pi.id = ? AND p.project_id = ?
@@ -15404,6 +15765,7 @@ export class AgatStore {
       .get(String(run.id)) as Row | undefined;
 
     return {
+      dataPolicy: this.dataPolicies.summary(String(run.id)),
       id: run.id,
       name: run.name,
       input: run.input,
@@ -15548,6 +15910,7 @@ export class AgatStore {
         SELECT graph_json FROM process_versions WHERE process_id = ? AND version = ?
       `).get(targetId, version) as Row | undefined;
       if (!versionRow) throw new Error(`Шаг ${node.name}: версия subprocess ${version} не найдена`);
+      if (parseJson<ProcessGraph>(versionRow.graph_json, { nodes: [], edges: [] }).dataPolicy) throw new Error("Защищённый процесс v1 запускается отдельно, без subprocess");
       node.config.subprocessVersion = version;
     }
 
@@ -15737,13 +16100,47 @@ export class AgatStore {
     return this.advanceProcessToken(instanceId, tokenId, initialNodeId, lastOutput);
   }
 
+  private processSanitizationState(runId: string): { sanitizedInput: string } | null {
+    const stage = this.db.prepare(`SELECT activity_json FROM stages
+      WHERE run_id = ? AND stage_kind = 'data_sanitization' AND status = 'completed'
+      ORDER BY position DESC LIMIT 1`).get(runId) as Row | undefined;
+    if (!stage) return null;
+    const activity = parseJson<{ sanitizedInput?: unknown }>(stage.activity_json, {});
+    // Missing metadata must never restore the original input on recovery.
+    return { sanitizedInput: typeof activity.sanitizedInput === "string" ? activity.sanitizedInput : "" };
+  }
+
+  private preparedProcessFiles(instance: Row): PreparedSanitizationFiles | undefined {
+    if (!instance.has_prepared_files) return undefined;
+    // Base64 can exceed the PostgreSQL response budget even for one file.
+    // substr counts Unicode characters, not UTF-16 code units. Leave headroom
+    // for UTF-8 and JSON escaping when the bridge encodes the selected text.
+    const characters = this.db instanceof PostgresDatabaseSync
+      ? Math.floor(this.db.responseBytes / 8) : 4 * 1024 * 1024;
+    const read = this.db.prepare("SELECT substr(sanitization_files_json, ?, ?) AS part FROM process_instances WHERE id = ?");
+    const pieces: string[] = [];
+    for (let start = 1; ; start += characters) {
+      const part = read.get(start, characters, String(instance.id))?.part;
+      if (typeof part !== "string") throw new Error("Подготовленные файлы процесса недоступны");
+      pieces.push(part);
+      if (part.length < characters) break;
+    }
+    const files = JSON.parse(pieces.join("")) as PreparedSanitizationFiles;
+    if (!files?.artifact?.contentBase64) throw new Error("Подготовленные файлы процесса повреждены");
+    return files;
+  }
+
   private advanceProcessToken(
     instanceId: string,
     tokenId: string,
     initialNodeId: string,
     lastOutput: string | null,
   ): boolean {
-    const instance = this.db.prepare("SELECT * FROM process_instances WHERE id = ?").get(instanceId) as Row | undefined;
+    const instance = this.db.prepare(`
+      SELECT id, run_id, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
+             sanitization_files_json IS NOT NULL AS has_prepared_files
+      FROM process_instances WHERE id = ?
+    `).get(instanceId) as Row | undefined;
     if (!instance) throw new Error("Экземпляр процесса не найден");
     const token = this.db.prepare("SELECT * FROM process_tokens WHERE id = ? AND instance_id = ?")
       .get(tokenId, instanceId) as Row | undefined;
@@ -15752,9 +16149,9 @@ export class AgatStore {
     const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
     const loopCounts = parseJson<Record<string, number>>(instance.loop_counts_json, {});
     const runId = String(instance.run_id);
-    const run = this.db.prepare("SELECT input, artifact_path FROM runs WHERE id = ?").get(runId) as Row;
+    const run = this.db.prepare("SELECT input, artifact_path, result_destination FROM runs WHERE id = ?").get(runId) as Row;
     const expressionContext = () => ({
-      input: String(run.input),
+      input: this.processSanitizationState(runId)?.sanitizedInput ?? String(run.input),
       lastOutput,
       loopCounts,
     });
@@ -15790,9 +16187,30 @@ export class AgatStore {
         transitionCount,
       });
 
-      if (node.type === "agent") {
-        this.queueProcessAgent(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount);
+      if (node.type === "agent" || node.type === "data_classification") {
+        // A null stage input means "use the run input" and is part of the
+        // trace contract. Only materialize a fallback after sanitization.
+        const stageInput = lastOutput ?? this.processSanitizationState(runId)?.sanitizedInput ?? null;
+        this.queueProcessAgent(instanceId, tokenId, runId, node, stageInput, loopCounts, transitionCount);
         return false;
+      }
+      if (node.type === "data_sanitization") {
+        try {
+          const files = this.preparedProcessFiles(instance);
+          if (files && (files.nodeId !== node.id || files.inputSha256 !== fileInputSha256(String(run.input)) || files.settingsSha256 !== fileSettingsSha256(node.config.sanitization))) {
+            throw new SanitizationInputError("Подготовленные файлы не соответствуют шагу санитизации");
+          }
+          const result = files ?? sanitizeProcessData(node.config.sanitization, expressionContext().input, lastOutput);
+          this.recordInternalStage(runId, tokenId, node, "data_sanitization", null, result.output, undefined,
+            { sanitizedInput: result.sanitizedInput, sanitization: files ? { ...result.report, fileCount: files.artifact.fileCount,
+              outputName: files.artifact.name, outputMediaType: files.artifact.mediaType } : result.report });
+          lastOutput = result.output;
+        } catch (error) {
+          const message = error instanceof SanitizationInputError ? error.message : "Не удалось выполнить санитизацию данных";
+          this.recordInternalStage(runId, tokenId, node, "data_sanitization", null, "", message);
+          this.failProcessInstance(instanceId, runId, message);
+          return false;
+        }
       }
       if (node.type === "http") {
         const replay = this.safeReplayNodeOutput(instance, runId, node.id);
@@ -15847,39 +16265,49 @@ export class AgatStore {
         });
       }
       if (node.type === "artifact") {
-        const name = safeArtifactName(renderProcessTemplate(node.config.artifactName ?? "artifact.txt", expressionContext()));
-        let content = renderProcessTemplate(node.config.artifactContent ?? "", expressionContext());
-        let renderingMetadata: Record<string, unknown> | null = null;
-        if (node.config.reportFormat) {
-          try {
-            normalizeBusinessReportFormat(node.config.reportFormat);
-            const projectId = String((this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row).project_id);
-            const { sources, context } = this.businessOutputContext(runId, projectId);
-            const rendered = renderValidatedBusinessReport(content, sources, context);
-            content = rendered.content;
-            renderingMetadata = rendered.receipt;
-            this.addEvent(runId, null, null, "info", "business.report.rendered", "Подготовлен Markdown из проверенного JSON", rendered.receipt);
-          } catch (error) {
-            const known = error instanceof BusinessReportRenderingError;
-            this.addEvent(runId, null, null, "warn", "business.report.rejected", "Сохранение отчёта остановлено проверкой", {
-              format: node.config.reportFormat, code: known ? error.code : "renderer_unavailable", reasons: known ? error.reasons : [],
-            });
-            this.failProcessInstance(instanceId, runId, known ? error.message
-              : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников.");
-            return false;
+        const files = this.preparedProcessFiles(instance);
+        if (files) {
+          if (!this.processSanitizationState(runId) || lastOutput !== files.output) throw new Error("Нельзя сохранить файлы без проверенного очищенного результата");
+          const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, lastOutput ?? "");
+          const position = String(Number(stage.position) + 1).padStart(2, "0");
+          this.persistArtifact(stage, files.artifact.name, files.artifact.fileCount > 1 ? "sanitized_archive" : "sanitized_file", files.artifact.mediaType,
+            Buffer.from(files.artifact.contentBase64, "base64"), path.posix.join("artifacts", `${position}-${files.artifact.name}`));
+          this.addEvent(runId, String(stage.id), null, "info", "process.files.completed", "Очищенные файлы сохранены в исходных форматах", { fileCount: files.artifact.fileCount, name: files.artifact.name });
+        } else {
+          const name = safeArtifactName(renderProcessTemplate(node.config.artifactName ?? "artifact.txt", expressionContext()));
+          let content = renderProcessTemplate(node.config.artifactContent ?? "", expressionContext());
+          let renderingMetadata: Record<string, unknown> | null = null;
+          if (node.config.reportFormat) {
+            try {
+              normalizeBusinessReportFormat(node.config.reportFormat);
+              const projectId = String((this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row).project_id);
+              const { sources, context } = this.businessOutputContext(runId, projectId);
+              const rendered = renderValidatedBusinessReport(content, sources, context);
+              content = rendered.content;
+              renderingMetadata = rendered.receipt;
+              this.addEvent(runId, null, null, "info", "business.report.rendered", "Подготовлен Markdown из проверенного JSON", rendered.receipt);
+            } catch (error) {
+              const known = error instanceof BusinessReportRenderingError;
+              this.addEvent(runId, null, null, "warn", "business.report.rejected", "Сохранение отчёта остановлено проверкой", {
+                format: node.config.reportFormat, code: known ? error.code : "renderer_unavailable", reasons: known ? error.reasons : [],
+              });
+              this.failProcessInstance(instanceId, runId, known ? error.message
+                : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников.");
+              return false;
+            }
           }
+          const mediaType = node.config.artifactMediaType && /^[\w.+-]+\/[\w.+-]+(?:;\s*charset=[\w-]+)?$/i.test(node.config.artifactMediaType)
+            ? node.config.artifactMediaType
+            : "text/plain; charset=utf-8";
+          const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, node.config.reportFormat ? content : lastOutput ?? "");
+          const position = String(Number(stage.position) + 1).padStart(2, "0");
+          this.persistArtifact(stage, name, "process_artifact", mediaType, content, path.posix.join("artifacts", `${position}-${name}`), renderingMetadata);
+          this.addEvent(runId, String(stage.id), null, "info", "process.artifact.completed", `Артефакт «${name}» сохранён`, {
+            processInstanceId: instanceId,
+            processNodeId: node.id,
+            sizeBytes: Buffer.byteLength(content, "utf8"),
+          });
         }
-        const mediaType = node.config.artifactMediaType && /^[\w.+-]+\/[\w.+-]+(?:;\s*charset=[\w-]+)?$/i.test(node.config.artifactMediaType)
-          ? node.config.artifactMediaType
-          : "text/plain; charset=utf-8";
-        const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, node.config.reportFormat ? content : lastOutput ?? "");
-        const position = String(Number(stage.position) + 1).padStart(2, "0");
-        this.persistArtifact(stage, name, "process_artifact", mediaType, content, path.posix.join("artifacts", `${position}-${name}`), renderingMetadata);
-        this.addEvent(runId, String(stage.id), null, "info", "process.artifact.completed", `Артефакт «${name}» сохранён`, {
-          processInstanceId: instanceId,
-          processNodeId: node.id,
-          sizeBytes: Buffer.byteLength(content, "utf8"),
-        });
       }
       if (node.type === "parallel_fork") {
         const branches = outgoingEdges(graph, node.id);
@@ -16016,6 +16444,11 @@ export class AgatStore {
         this.db
           .prepare("UPDATE runs SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?")
           .run(timestamp, timestamp, runId);
+        if (normalizeResultDestination(run.result_destination) === "artifacts") {
+          const finalStage = this.db.prepare(`SELECT s.*, r.artifact_path FROM stages s JOIN runs r ON r.id = s.run_id
+            WHERE s.run_id = ? AND s.status = 'completed' ORDER BY s.position DESC LIMIT 1`).get(runId) as Row | undefined;
+          if (finalStage) this.persistFinalResultArtifact(finalStage, lastOutput ?? "");
+        }
         this.addEvent(runId, null, null, "info", "process.instance.completed", "Процесс завершён", {
           processInstanceId: instanceId,
           processNodeId: node.id,
@@ -16105,8 +16538,8 @@ export class AgatStore {
     const requiresApproval = node.config.approvalRequired === true;
     const status = requiresApproval ? "waiting_approval" : "queued";
     const stageId = randomUUID();
-    const effectiveAgent = node.config.outputContract ? { ...agentRow,
-      system_prompt: businessOutputSystemPrompt(String(agentRow.system_prompt), node.config.outputContract) } : agentRow;
+    const protectedRun = this.dataPolicies.get(runId);
+    const effectiveAgent = processAgentForNode(agentRow, node);
     this.db
       .prepare(`
         INSERT INTO stages(
@@ -16124,8 +16557,10 @@ export class AgatStore {
         node.id,
         tokenId,
         lastOutput,
-        JSON.stringify(this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp)),
+        JSON.stringify(node.type === "agent" && protectedRun ? protectedRun.target
+          : this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp)),
         JSON.stringify({
+          ...(protectedRun ? { dataPhase: node.type === "data_classification" ? "classify" : "answer" } : {}),
           ...(requiresApproval && node.config.approvalForm ? { form: node.config.approvalForm } : {}),
           ...(node.config.outputContract ? { businessOutputContract: businessOutputContractDescriptor(node.config.outputContract) } : {}),
           ...this.replayDecisionShadow(instanceId, runId, node, stageId, lastOutput),
@@ -16170,9 +16605,11 @@ export class AgatStore {
     runId: string,
     tokenId: string,
     node: ProcessGraphNode,
-    kind: "transform" | "artifact" | "http" | "subprocess",
+    kind: "transform" | "artifact" | "http" | "subprocess" | "data_sanitization",
     input: string | null,
     output: string,
+    failure?: string,
+    activity?: Record<string, unknown>,
   ): Row {
     const position = this.nextStagePosition(runId);
     const timestamp = nowIso();
@@ -16180,14 +16617,17 @@ export class AgatStore {
     this.db.prepare(`
       INSERT INTO stages(
         id, run_id, agent_id, position, status, output, requires_approval,
-        process_node_id, process_token_id, stage_kind, stage_input, created_at, updated_at, started_at, completed_at
-      ) VALUES (?, ?, '__agat_system__', ?, 'completed', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(stageId, runId, position, output, node.id, tokenId, kind, input, timestamp, timestamp, timestamp, timestamp);
-    this.addEvent(runId, stageId, null, "info", "stage.completed", `Шаг «${node.name}» завершён`, {
+        process_node_id, process_token_id, stage_kind, stage_input, created_at, updated_at, started_at, completed_at, activity_json
+      ) VALUES (?, ?, '__agat_system__', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(stageId, runId, position, failure ? "failed" : "completed", output, node.id, tokenId, kind, input,
+      timestamp, timestamp, timestamp, timestamp, failure ? JSON.stringify({ error: failure }) : activity ? JSON.stringify(activity) : null);
+    this.addEvent(runId, stageId, null, failure ? "error" : "info", failure ? "stage.failed" : "stage.completed", `Шаг «${node.name}»: ${failure ? "ошибка" : "завершён"}`, {
       kind: "output",
       processNodeId: node.id,
       stageKind: kind,
       outputCharacters: output.length,
+      ...(failure ? { error: failure } : {}),
+      ...(activity?.sanitization ? { sanitization: activity.sanitization } : {}),
     });
     return {
       id: stageId,
@@ -16284,7 +16724,7 @@ export class AgatStore {
     if (!compensation) return;
     const run = this.db.prepare("SELECT input FROM runs WHERE id = ?").get(String(stage.run_id)) as Row;
     const context = {
-      input: String(run.input),
+      input: this.processSanitizationState(String(stage.run_id))?.sanitizedInput ?? String(run.input),
       lastOutput: output,
       loopCounts: parseJson<Record<string, number>>(instance.loop_counts_json, {}),
     };
@@ -16918,7 +17358,8 @@ export class AgatStore {
       "result.md",
       "result",
       "text/markdown; charset=utf-8",
-      appendKnowledgeSources(output, this.getRunKnowledgeSources(String(stage.run_id), String(project.project_id)) ?? []),
+      this.processSanitizationState(String(stage.run_id)) ? output
+        : appendKnowledgeSources(output, this.getRunKnowledgeSources(String(stage.run_id), String(project.project_id)) ?? []),
       "result.md",
     );
   }
@@ -17152,6 +17593,7 @@ export class AgatStore {
       endpoint: row.endpoint,
       models,
       modelProfiles,
+      modelDataPolicies: [...new Set([...models, ...parseJson<string[]>(row.embedding_models_json, [])])].map(model => this.dataPolicies.model(String(row.id), model)).filter(Boolean),
       labels: parseJson<Record<string, string>>(row.labels_json, {}),
       agentRuntimes: normalizeAgentRuntimes(
         parseJson<unknown>(row.agent_runtimes_json, ["single"]),
@@ -17326,13 +17768,23 @@ export class AgatStore {
     message: string,
     data: Record<string, unknown> | null,
   ): EventRecord {
+    // Route and redact the event without reading the prompt or the stored context.
+    const run = runId ? this.db.prepare(`SELECT r.project_id, p.run_id AS protected_run_id
+      FROM runs r LEFT JOIN request_data_runs p ON p.run_id = r.id WHERE r.id = ?`).get(runId) : undefined;
+    if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
+      message = `Защищённая обработка: ${type}`;
+      const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
+      data = Object.fromEntries(Object.entries(data ?? {}).filter(([key, value]) => allowed.has(key)
+        && (typeof value === "number" || typeof value === "boolean" ||
+          (typeof value === "string" && /^[a-zA-Z0-9_.:/-]{0,160}$/.test(value)) ||
+          (Array.isArray(value) && value.every(v => typeof v === "string" && /^[a-z_]{1,80}$/.test(v))))));
+    }
     const actor = identityAudit(currentLocalIdentity());
     const initiator = runId ? this.runIdentityGuard?.runAudit(runId) : undefined;
     if (actor || initiator) data = { ...data, ...(actor ? { identityActor: actor } : {}), ...(initiator ? { initiator } : {}) };
     const createdAt = nowIso();
     let projectId = "global";
     if (runId) {
-      const run = this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row | undefined;
       if (typeof run?.project_id === "string") projectId = run.project_id;
     } else if (typeof data?.projectId === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(data.projectId)) {
       projectId = data.projectId;

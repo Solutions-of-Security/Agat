@@ -34,6 +34,10 @@ jobs:
           python-version: "3.13"
       - run: npm ci
       - run: python -m pip install --requirement workers/requirements.txt
+      - name: WASI runner contract
+        run: |
+          python -m pip install --require-hashes --requirement sandbox/requirements.txt
+          python -m unittest discover -s sandbox -p 'test_*.py'
       - run: npm run typecheck
       - name: Documentation links, catalog and checker tests
         run: npm run docs:check
@@ -127,7 +131,18 @@ jobs:
         with:
           python-version: "3.13"
       - name: Run against disposable integration services
+        if: ${{ !startsWith(matrix.suite, 'temporal-') }}
         run: npm run fleet:test-${{ matrix.suite }}
+      - name: Require the Temporal integration cases to run
+        if: startsWith(matrix.suite, 'temporal-')
+        env:
+          AGAT_TEST_TEMPORAL_FIXTURE_ONLY: "true"
+          AGAT_CI_MIN_PASSED_TESTS: ${{ matrix.suite == 'temporal-rag' && 26 || 16 }}
+          AGAT_CI_TEMPORAL_SUITE: ${{ matrix.suite }}
+        run: |
+          npm run "fleet:test-${AGAT_CI_TEMPORAL_SUITE}" -- \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=./scripts/ci/require-test-results.mjs --test-reporter-destination=stderr
       - name: Docker registry diagnostics after integration failure
         if: ${{ failure() }}
         run: |
@@ -136,9 +151,30 @@ jobs:
             https://mirror.gcr.io/v2/library/postgres/manifests/17.6-alpine
           sudo journalctl --no-pager -u docker.service -n 60
 
+  keycloak:
+    name: Keycloak CLI, MCP and API roles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Require the complete Keycloak matrix
+        shell: bash
+        run: |
+          npm run test:keycloak --workspace @agat/coordinator | tee "$RUNNER_TEMP/keycloak.tap"
+          grep -Fx '# tests 19' "$RUNNER_TEMP/keycloak.tap"
+          grep -Fx '# pass 19' "$RUNNER_TEMP/keycloak.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/keycloak.tap"
+
   required:
     if: ${{ always() }}
-    needs: [test, browser, integration]
+    needs: [test, browser, integration, keycloak]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -147,7 +183,9 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           BROWSER_RESULT: ${{ needs.browser.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
+          KEYCLOAK_RESULT: ${{ needs.keycloak.result }}
         run: |
           test "$TEST_RESULT" = success
           test "$BROWSER_RESULT" = success
           test "$INTEGRATION_RESULT" = success
+          test "$KEYCLOAK_RESULT" = success

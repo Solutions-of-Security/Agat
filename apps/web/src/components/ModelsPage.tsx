@@ -6,6 +6,7 @@ import type {
   ModelRouterPolicy,
   NodeModelProfile,
 } from "../types";
+import { ModelDataPolicies } from "./ModelDataPolicies";
 import { Icon } from "./Icon";
 import { useRecoveryTarget, useRecoveryFocus } from "../hooks/useRecoveryTarget";
 
@@ -29,6 +30,8 @@ interface ModelInventory {
 }
 
 interface ModelsPageProps {
+  canManageDataPolicy: boolean;
+  onChanged: () => Promise<void>;
   models: string[];
   nodes: ComputeNode[];
   agents: Agent[];
@@ -162,7 +165,7 @@ function ModelRouterPolicyCard({
   );
 }
 
-export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePolicy }: ModelsPageProps) {
+export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePolicy, canManageDataPolicy, onChanged }: ModelsPageProps) {
   const recovery = useRecoveryTarget();
   useRecoveryFocus(recovery.get("model") ? `model-${recovery.get("model")}` : recovery.get("section") === "policy" ? "model-router-policy" : null, nodes);
   const recoveryNode = nodes.find((node) => node.id === recovery.get("nodeId"));
@@ -199,7 +202,7 @@ export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePol
   return (
     <main className="main-column section-page" id="models">
       <div className="page-title page-title--section">
-        <div><h1>Локальные модели</h1><p>Hardware profiles, пассивные benchmarks и explainable routing по реальным workers</p></div>
+        <div><h1>Модели</h1><p>Hardware profiles, пассивные benchmarks и explainable routing по реальным workers</p></div>
       </div>
 
       <div className="live-source live-source--models">
@@ -215,6 +218,8 @@ export function ModelsPage({ models, nodes, agents, modelRouter, busy, onSavePol
         busy={busy}
         onSave={onSavePolicy}
       /></section>
+
+      <ModelDataPolicies nodes={nodes} canManage={canManageDataPolicy} onChanged={onChanged} />
 
       {inventory.length === 0 ? (
         <section className="large-empty-state">

@@ -16,6 +16,7 @@ import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTab
 import { Icon } from "./Icon";
 import { ProcessFormBuilder } from "./ProcessFormBuilder";
 import { DecisionShadowEditor } from "./DecisionShadowEditor";
+import { ProcessSanitizationEditor } from "./ProcessSanitizationEditor";
 
 const operatorLabels: Record<ProcessConditionOperator, string> = {
   always: "Всегда",
@@ -75,9 +76,11 @@ interface ProcessInspectorProps {
 
 function nodeTypeLabel(node: ProcessGraphNode): string {
   if (node.type === "start") return "Старт процесса";
+  if (node.type === "data_classification") return "Классификация данных";
   if (node.type === "agent") return "ИИ-агент";
   if (node.type === "http") return "Интеграция · HTTP";
   if (node.type === "transform") return "Данные · преобразование";
+  if (node.type === "data_sanitization") return "Данные · санитизация";
   if (node.type === "wait") return "Управление потоком · ожидание";
   if (node.type === "approval") return "Согласование с человеком";
   if (node.type === "artifact") return "Результат · артефакт";
@@ -152,7 +155,7 @@ function ParametersTab({
         </label>
       ) : null}
 
-      {node.type === "agent" ? (
+      {node.type === "agent" || node.type === "data_classification" ? (
         <>
           <label className="field">
             <span>Агент</span>
@@ -295,6 +298,9 @@ function ParametersTab({
           ) : null}
         </>
       ) : null}
+
+      {node.type === "data_sanitization" ? <ProcessSanitizationEditor value={node.config.sanitization}
+        onChange={sanitization => updateConfig({ ...node.config, sanitization })} /> : null}
 
       {node.type === "transform" ? (
         <>

@@ -125,5 +125,41 @@ class EmbeddingCancellationTests(unittest.TestCase):
         client.knowledge_fail.assert_called_once_with("lease", "RuntimeError: controlled model error")
 
 
+class EmbeddingCompletionTests(unittest.TestCase):
+    def complete_batch(self, vectors: list[list[float]], *, dry_run: bool = False) -> Mock:
+        client = Mock(spec=CoordinatorClient)
+        client.knowledge_complete.return_value = {"completed": True, "remainingChunks": 0}
+        client.knowledge_fail.return_value = {"retrying": True}
+        model = Mock(spec=LocalModelClient)
+        model.embed.return_value = vectors
+        model.dry_run_embedding.side_effect = vectors
+        lease = {"leaseId": "batch-lease", "collection": {"embeddingModel": "local"},
+                 "document": {"name": "Synthetic"}, "chunks": [
+                     {"id": "first-chunk", "content": "First source"},
+                     {"id": "second-chunk", "content": "Second source"},
+                 ]}
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            execute_knowledge_lease(client, model, lease, dry_run=dry_run)
+        return client
+
+    def test_completion_preserves_each_chunk_vector_pair(self) -> None:
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                client = self.complete_batch([[1.0, 0.0], [0.0, 1.0]], dry_run=dry_run)
+                client.knowledge_complete.assert_called_once_with("batch-lease", [
+                    {"chunkId": "first-chunk", "embedding": [1.0, 0.0]},
+                    {"chunkId": "second-chunk", "embedding": [0.0, 1.0]},
+                ])
+                client.knowledge_fail.assert_not_called()
+
+    def test_missing_or_extra_vectors_never_publish_a_partial_batch(self) -> None:
+        for vectors in ([], [[1.0, 0.0]], [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]):
+            with self.subTest(vector_count=len(vectors)):
+                client = self.complete_batch(vectors)
+                client.knowledge_complete.assert_not_called()
+                client.knowledge_fail.assert_called_once_with(
+                    "batch-lease", "RuntimeError: Embedding endpoint returned an incomplete batch")
+
+
 if __name__ == "__main__":
     unittest.main()

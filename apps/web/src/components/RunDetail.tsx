@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 
+import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api } from "../lib/api";
 import { knowledgeReport } from "../knowledge";
+import { sanitizedFileDownload, sanitizationWarnings, type SanitizedFileDownload } from "../sanitizedFileDownloads";
 import { KnowledgeLinkedOutput, KnowledgeSources } from "./KnowledgeSources";
 import type {
   AgatEvent,
@@ -250,9 +252,12 @@ interface InputOutputPanelProps {
   run: Run;
   sources: KnowledgeSource[];
   sourcesReady: boolean;
+  fileOutput: SanitizedFileDownload | null;
+  downloadingId: string | null;
+  onDownloadFile: (artifact: Artifact) => void;
 }
 
-function InputOutputPanel({ run, sources, sourcesReady }: InputOutputPanelProps) {
+function InputOutputPanel({ run, sources, sourcesReady, fileOutput, downloadingId, onDownloadFile }: InputOutputPanelProps) {
   const result = finalOutput(run);
   return (
     <div className="io-panel">
@@ -273,15 +278,19 @@ function InputOutputPanel({ run, sources, sourcesReady }: InputOutputPanelProps)
       <div className="io-download">
         <div>
           <strong>Финальный результат</strong>
-          <small>{result ? "Доступен как Markdown-файл независимо от выбранного хранилища." : "Появится после первого завершённого этапа."}</small>
+          <small>{fileOutput ? (fileOutput.artifact ? `Очищенные файлы в исходных форматах: ${fileOutput.fileCount}.` : "Очищенные файлы появятся после согласования.")
+            : result ? "Доступен как Markdown-файл независимо от выбранного хранилища." : "Появится после первого завершённого этапа."}</small>
         </div>
         <button
           className="button button--secondary"
           type="button"
-          disabled={!result || !sourcesReady}
-          onClick={() => result && triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md")}
+          disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !result || !sourcesReady}
+          onClick={() => {
+            if (fileOutput?.artifact) onDownloadFile(fileOutput.artifact);
+            else if (!fileOutput && result) triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md");
+          }}
         >
-          <Icon name="save" size={16} />Скачать result.md
+          <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл") : "Скачать result.md"}
         </button>
       </div>
     </div>
@@ -561,6 +570,7 @@ export function RunDetail({
     });
     return () => controller.abort();
   }, [runId, runUpdatedAt, officeEligible, officeRetry]);
+  const requiresFileArtifact = Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
   const [sourceState, setSourceState] = useState<{ runId: string; sources: KnowledgeSource[]; error: string | null } | null>(null);
   const [sourceLoading, setSourceLoading] = useState(true);
   const [sourceRetry, setSourceRetry] = useState(0);
@@ -588,7 +598,7 @@ export function RunDetail({
   }, [runId]);
 
   useEffect(() => {
-    if (!runId || !technicalOpen) return;
+    if (!runId || (!technicalOpen && !requiresFileArtifact)) return;
     const controller = new AbortController();
     setTraceLoading(true);
     api.runTrace(runId, controller.signal)
@@ -604,7 +614,7 @@ export function RunDetail({
         if (!controller.signal.aborted) setTraceLoading(false);
       });
     return () => controller.abort();
-  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry]);
+  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact]);
 
   if (!run) {
     return <section className="run-detail empty-state" id="active-run">Выберите запуск, чтобы увидеть цепочку агентов.</section>;
@@ -619,7 +629,9 @@ export function RunDetail({
   const sources = sourceState?.runId === run.id ? sourceState.sources : [];
   const sourcesReady = sourceState?.runId === run.id && !sourceState.error && !sourceLoading;
   const fallbackEvents = events.filter((event) => event.runId === run.id);
-  const traceEvents = trace?.events ?? fallbackEvents;
+  const traceEvents = trace?.run.id === run.id ? trace.events : fallbackEvents;
+  const fileOutput = sanitizedFileDownload(trace?.run.id === run.id ? trace.artifacts : [], traceEvents);
+  const sanitationNotices = sanitizationWarnings(traceEvents);
   const detailTabs: readonly TabDefinition<DetailTab>[] = [
     { id: "trace", label: <><Icon name="terminal" size={15} />Ход и логи <span>{traceEvents.length}</span></> },
     { id: "io", label: <><Icon name="list" size={15} />Вход и результат</> },
@@ -754,6 +766,9 @@ export function RunDetail({
         </div>
       </div>
 
+      {detailedRun.dataPolicy ? <RequestDataSummary policy={detailedRun.dataPolicy}
+        routing={[...detailedRun.stages].reverse().find(stage => stage.routing?.dataPolicy)?.routing} /> : null}
+
       <section className={`run-summary run-summary--${detailedRun.status}`} aria-label="Текущее состояние запуска">
         <div className="run-summary__state">
           <span className="run-summary__icon"><Icon name={statusIcon} size={25} /></span>
@@ -849,12 +864,15 @@ export function RunDetail({
             <p>{result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа"}</p>
           </div>
           {result ? (
-            <button className="button button--secondary" type="button" disabled={!sourcesReady} onClick={() => triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md")}>
-              <Icon name="save" size={16} />Скачать
+            <button className="button button--secondary" type="button" disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}
+              onClick={() => fileOutput?.artifact ? void downloadArtifact(fileOutput.artifact) : !fileOutput && triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md")}>
+              <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл") : "Скачать"}
             </button>
           ) : null}
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
+        {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
+        {sanitationNotices.length ? <div className="run-result__notice" role="note">{sanitationNotices.map(notice => <p key={notice}>{notice}</p>)}</div> : null}
         {reportArtifact ? <div className="report-export" role="group" aria-label="Экспорт сохранённого отчёта">
           <p><strong>{reportArtifact.name}</strong><span>DOCX и PDF сохраняют содержание этого файла и ссылки на источники.</span></p>
           <div>{(["docx", "pdf"] as const).map(format => <button key={format} className="button button--secondary" type="button" disabled={Boolean(currentOfficeAction?.busy)}
@@ -911,7 +929,8 @@ export function RunDetail({
                 onExport={exportTrace}
               />
             </TabPanel>
-            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} sourcesReady={sourcesReady} /></TabPanel>
+            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} sourcesReady={sourcesReady}
+              fileOutput={fileOutput} downloadingId={downloadingId} onDownloadFile={artifact => void downloadArtifact(artifact)} /></TabPanel>
             <TabPanel active={activeTab === "artifacts"} idPrefix="run-detail" tabId="artifacts">
               <ArtifactsPanel
                 run={detailedRun}

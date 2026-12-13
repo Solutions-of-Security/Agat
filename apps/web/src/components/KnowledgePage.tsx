@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent 
 
 import { knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import { KnowledgeDocumentPreview } from "./KnowledgeDocumentPreview";
+import { DataSanitizationPanel } from "./DataSanitizationPanel";
 import { api } from "../lib/api";
 import type {
   Agent,
@@ -66,11 +67,13 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
   const [snapshotProjectId, setSnapshotProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [publicationPending, setPublicationPending] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{ projectId: string; message: string } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [ingestCollectionId, setIngestCollectionId] = useState<string | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [sanitizationOpen, setSanitizationOpen] = useState(false);
   const [documentContent, setDocumentContent] = useState("");
   const [documentName, setDocumentName] = useState("");
   const [documentBase64, setDocumentBase64] = useState<string | null>(null);
@@ -204,6 +207,23 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
     }), () => setMemoryOpen(false));
   }
 
+  async function protectCollection(id: string, name: string, documentCount: number) {
+    if (documentCount > 0) {
+      const decision = await requestAction({
+        title: "Включить защищённую индексацию?",
+        description: "Вернуться к обычной индексации в этой коллекции нельзя.",
+        subject: name,
+        subjectLabel: "Коллекция",
+        impact: "Старые векторы будут удалены. Поиск станет доступен после повторной индексации на внутренней модели.",
+        recovery: "Тексты попадут в очередь автоматически. Загруженные файлы нужно заново разобрать и проверить.",
+        confirmLabel: "Включить и переиндексировать",
+        tone: "warning",
+      });
+      if (!decision.confirmed) return;
+    }
+    await mutate(() => api.protectKnowledgeCollection(id));
+  }
+
   async function removeCollection(id: string, name: string) {
     const decision = await requestAction({
       title: "Удалить коллекцию знаний?",
@@ -275,6 +295,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           <p>Project-scoped RAG, управляемая память и provenance каждого найденного фрагмента</p>
         </div>
         <div className="knowledge-page__actions">
+          {canSaveMemory ? <button className="button button--secondary" type="button" aria-expanded={sanitizationOpen} onClick={() => setSanitizationOpen(value => !value)}>
+            Обезличить данные
+          </button> : null}
           <button className="button button--secondary" type="button" disabled={busy || !canExport} onClick={() => void exportKnowledge()}>
             <Icon name="save" size={16} />Экспорт
           </button>
@@ -286,6 +309,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           </button>
         </div>
       </div>
+
+      {sanitizationOpen && canSaveMemory ? <DataSanitizationPanel key={projectId} collections={data.collections} canManage={canManage}
+        onChanged={async () => { await Promise.all([refreshDetailed(), onChanged()]); }} onClose={() => setSanitizationOpen(false)} /> : null}
 
       <div className="live-source knowledge-locality">
         <span><i />LOCAL ONLY</span>
@@ -365,6 +391,12 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                     <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeCollection(collection.id, collection.name)} aria-label={`Удалить коллекцию ${collection.name}`}><Icon name="trash" size={16} /></button>
                   </div>
                 </header>
+                <div className="data-policy-notice">
+                  {collection.dataProtected ? <strong>Защищённая индексация · только внутренние модели со всеми допусками</strong> : <>
+                    <p>Для процесса «Обработка запросов» нужна внутренняя индексация. Выключить её для этой коллекции будет нельзя.</p>
+                    <button type="button" className="button button--secondary" disabled={!canManage || busy} onClick={() => void protectCollection(collection.id, collection.name, collection.documentCount)}>Включить защищённую индексацию</button>
+                  </>}
+                </div>
                 <div className="knowledge-collection__meta">
                   <span><small>MODEL</small><code>{collection.embeddingModel}</code></span>
                   <span><small>CHUNK</small><strong>{collection.chunkSize} / {collection.chunkOverlap}</strong></span>
@@ -391,7 +423,14 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                   {documents.length === 0 ? <p>Документов пока нет.</p> : documents.map((document) => (
                     <div className="knowledge-document" key={document.id}>
                       <span className={`knowledge-document__status is-${document.status}`}><i />{documentStatusCopy[document.status]}</span>
-                      <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}</div>
+                      <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}
+                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy || (!document.publication?.isPublic && !document.publication?.revisionSha256)} onChange={event => {
+                          const isPublic = event.target.checked;
+                          setPublicationPending(current => ({ ...current, [document.id]: isPublic }));
+                          void mutate(() => api.setDocumentPublication(document.id, isPublic, document.publication?.revisionSha256)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
+                        }} />Подтверждаю публичность этой версии документа</label>
+                        {document.publication?.updatedBy ? <small>Отметил: {document.publication.updatedBy} · {formatDate(document.publication.updatedAt!)}</small> : null}
+                      </div>
                       <span>{document.embeddedCount}/{document.chunkCount} chunks</span>
                       <time>{formatDate(document.updatedAt)}</time>
                       <button className="button button--secondary" type="button" disabled={!canManage || busy} onClick={() => void mutate(() => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>

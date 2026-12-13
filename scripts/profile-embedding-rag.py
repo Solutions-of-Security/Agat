@@ -46,8 +46,8 @@ def command(args):
     return subprocess.check_output(args, cwd=ROOT, timeout=10, text=True).strip()
 
 
-def request(port, path, body=None):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+def request(port, path, body=None, timeout=5):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
         conn.request('GET' if body is None else 'POST', path, body=None if body is None else json.dumps(body),
                      headers={'Content-Type': 'application/json'})
@@ -57,6 +57,24 @@ def request(port, path, body=None):
         return json.loads(raw)
     finally:
         conn.close()
+
+
+def observe_unload(port, query, *, timeout=5):
+    """Return the last real /api/ps sample, including any models left at timeout."""
+    # Ollama acknowledges keep_alive=0 before the runner necessarily disappears.
+    require(timeout > 0, 'A positive unload timeout is required')
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    while True:
+        sample = query(port, '/api/ps', timeout=min(5, remaining))
+        require(isinstance(sample.get('models'), list), 'Invalid model inventory')
+        remaining = deadline - time.monotonic()
+        if not sample['models'] or remaining <= 0:
+            return sample
+        time.sleep(min(.1, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return sample
 
 
 def inventory(parent):
@@ -189,7 +207,7 @@ def main():
                 require(node.returncode == 0, 'Workflow CLI failed')
                 for name in MODELS:
                     request(port, '/api/generate', {'model': name, 'stream': False, 'keep_alive': 0})
-                unloaded = request(port, '/api/ps')
+                unloaded = observe_unload(port, request)
                 require(unloaded.get('models') == [], 'Owned models failed to unload')
             except Exception as error:
                 failure = {'type': type(error).__name__, 'reason': str(error)[:300]}

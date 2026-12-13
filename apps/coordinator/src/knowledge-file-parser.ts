@@ -11,6 +11,7 @@ export interface ExtractedKnowledgeFile {
   content: string;
   pages: KnowledgePageLocation[];
   extraction: KnowledgeExtractionReport;
+  complete: boolean;
 }
 
 // Called in a bounded worker thread. No URLs, relationships or embedded objects
@@ -18,25 +19,29 @@ export interface ExtractedKnowledgeFile {
 export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string): Promise<ExtractedKnowledgeFile> {
   if (mediaType === KNOWLEDGE_CSV_MEDIA_TYPE || mediaType === KNOWLEDGE_XLSX_MEDIA_TYPE) {
     const result = mediaType === KNOWLEDGE_CSV_MEDIA_TYPE ? extractCsv(bytes) : extractXlsx(bytes);
-    return { ...result, extraction: extractionReport(mediaType === KNOWLEDGE_CSV_MEDIA_TYPE ? "csv-values.v1" : "xlsx-values.v1", result.content) };
+    return { ...result, complete: true, extraction: extractionReport(mediaType === KNOWLEDGE_CSV_MEDIA_TYPE ? "csv-values.v1" : "xlsx-values.v1", result.content) };
   }
   if (!["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(mediaType)) {
     throw new Error("Неподдерживаемый формат документа");
   }
   if (mediaType === "application/pdf") {
     if (Buffer.from(bytes.subarray(0, 5)).toString() !== "%PDF-") throw new Error("Некорректная сигнатура PDF");
-    const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const { getDocument, OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const task = getDocument({ data: bytes, useSystemFonts: false, disableFontFace: true,
       stopAtErrors: true, verbosity: 0 });
     try {
       const pdf = await task.promise;
       if (pdf.numPages > 500) throw new Error("PDF содержит больше 500 страниц");
       let content = "";
+      let complete = true;
       const pages: KnowledgePageLocation[] = [];
       for (let number = 1; number <= pdf.numPages; number += 1) {
         const page = await pdf.getPage(number);
         const text = await page.getTextContent();
         const value = text.items.map((item) => "str" in item ? item.str + (item.hasEOL ? "\n" : " ") : "").join("").trim();
+        const operators = await page.getOperatorList();
+        if (!value || operators.fnArray.some(op => [OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject,
+          OPS.paintInlineImageXObjectGroup, OPS.paintImageXObjectRepeat, OPS.paintImageMaskXObjectGroup, OPS.paintImageMaskXObjectRepeat].includes(op))) complete = false;
         if (number > 1) content += "\n\n";
         const start = content.length;
         content += value;
@@ -47,7 +52,7 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
       if (!content.trim()) throw new Error("PDF не содержит извлекаемого текста. Для сканов нужен OCR; загрузите документ с текстовым слоем");
       return { content, pages, extraction: extractionReport("pdf-text-layer.v1", content, {
         totalPages: pdf.numPages, emptyPages: pages.filter(page => page.charEnd === page.charStart).map(page => page.pageNumber),
-      }) };
+      }), complete };
     } catch (error) {
       if (error instanceof Error && error.name === "PasswordException") throw new Error("PDF защищён паролем. Загрузите копию без пароля");
       throw error;
@@ -57,6 +62,7 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
   }
 
   if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error("Некорректная сигнатура DOCX");
+  let complete = true;
   const omittedParts: string[] = [];
   let entries = 0;
   let mainParts = 0;
@@ -66,6 +72,7 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
       if (file.name.length > 180 || omittedParts.length >= 100) throw new Error("DOCX содержит слишком много дополнительных текстовых частей");
       omittedParts.push(file.name);
     }
+    if (/^word\/(?:header|footer|footnotes|endnotes|comments|glossary|media\/|embeddings\/|charts\/|diagrams\/)/.test(file.name)) complete = false;
     if (file.name !== "word/document.xml") return false;
     if (++mainParts !== 1) throw new Error("DOCX содержит повтор word/document.xml");
     if (file.originalSize > MAX_XML_BYTES) throw new Error("Текстовая часть DOCX превышает 8 МиБ");
@@ -96,6 +103,7 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
     if (["fldSimple", "fldChar", "instrText"].includes(tag.local)) features.add("fields");
     if (tag.local === "tbl") features.add("table_layout_not_preserved");
     if (tag.local === "document") documentFound = true;
+    if (["drawing", "object", "pict", "altChunk", "instrText", "delText"].includes(tag.local)) complete = false;
     if (tag.local === "t") inText = true;
     if (tag.local === "tab") append("\t");
     if (tag.local === "br" || tag.local === "cr") append("\n");
@@ -112,5 +120,5 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
   // DOCX has no reliable page numbers without a layout engine. Cite chunks.
   return { content: content.trim(), pages: [], extraction: extractionReport("docx-main-document.v1", content.trim(), {
     omittedParts: omittedParts.sort(), features: [...features].sort(),
-  }) };
+  }), complete };
 }

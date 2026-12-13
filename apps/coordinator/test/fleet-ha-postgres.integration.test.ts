@@ -19,6 +19,8 @@ import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../sr
 import type { ProcessGraph } from "../src/types.js";
 import { interceptCallerAccountingCommit, interceptEmbeddingCommit, interceptRetrievalCommit, interceptScheduledStartCommit } from "./postgres-commit-proxy.js";
 import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js";
+import { buildPreservedFileStart } from "../src/preserved-file-output.js";
+import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
@@ -303,6 +305,28 @@ async function stageMaintenanceFixture(replicas: number) {
   }
 }
 
+// Stop dependants first, but never leave a database client or a listening
+// socket behind when an earlier shutdown times out. One leaked worker used
+// to exhaust the role's connection budget across subsequent test cases.
+async function releaseResources(...steps: Array<() => unknown>) {
+  const errors: unknown[] = [];
+  for (const release of steps) {
+    try { await release(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Embedding fixture cleanup failed");
+}
+
+async function closeWorkerFixture(
+  fixture: Awaited<ReturnType<typeof embeddingLeaseFixture>>, collection: string, model: http.Server,
+  ...stops: Array<() => unknown>
+) {
+  await releaseResources(...stops,
+    () => { model.closeAllConnections(); return new Promise<void>(resolve => model.close(() => resolve())); },
+    () => fixture.first.deleteKnowledgeCollection(collection, fixture.project),
+    () => fixture.close(),
+  );
+}
+
 async function embeddingLeaseFixture(replicas = 1, options: { content?: string; chunkSize?: number; chunkOverlap?: number } = {}) {
   const suffix = randomUUID().slice(0, 8), project = `embedding-lease-${suffix}`;
   const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-embedding-lease-"));
@@ -375,8 +399,12 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
     return { first, writer, children, pending, artifacts, project, worker, other, collection, document, lease, jobId, results,
       post, waitForLock, job, doc, indexed, events, assertReady, recover, health, maintenanceAfter,
       close: async () => {
-        await writer.query("ROLLBACK").catch(() => {}); await Promise.all(children.map(child => child.stop())); await Promise.allSettled(pending);
-        first.markWorkerPoolOffline(project); first.deleteKnowledgeCollection(collection, project); await writer.end(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+        await releaseResources(
+          () => writer.query("ROLLBACK"), ...children.map(child => () => child.stop()),
+          () => Promise.allSettled(pending), () => first.markWorkerPoolOffline(project),
+          () => first.deleteKnowledgeCollection(collection, project), () => writer.end(),
+          () => first.close(), () => fs.rmSync(artifacts, { recursive: true, force: true }),
+        );
       } };
   } catch (error) {
     await writer.query("ROLLBACK").catch(() => {}); await Promise.all(children.map(child => child.stop()));
@@ -387,6 +415,17 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("releases the remaining resources in order after a worker drain fails", async () => {
+    const released: string[] = [];
+    const timeout = new Error("worker timeout");
+    await assert.rejects(releaseResources(
+      async () => { released.push("worker"); throw timeout; },
+      () => released.push("server"),
+      async () => { released.push("database"); },
+    ), (error: unknown) => error instanceof AggregateError && error.errors[0] === timeout);
+    assert.deepEqual(released, ["worker", "server", "database"]);
   });
 
   it("serializes report pack installs and extraction reviews across real coordinator replicas with tenant RLS", async () => {
@@ -673,6 +712,89 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       runWithPostgresSystemScope(() => { for (const id of workers) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(id); first.close(); });
       fs.rmSync(artifacts, { recursive: true, force: true });
     }
+  });
+
+  it("persists protected routing through restart and enforces tenant policies on request data tables", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const suffix = randomUUID().slice(0, 8), project = `data-${suffix}`;
+      const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-data-policy-"));
+      const first = store(`data-first-${suffix}`, artifacts);
+      let second = store(`data-second-${suffix}`, artifacts);
+      const previousEnabled = first.getDataPolicySettings().enabled;
+      const categories = ["personal", "commercial", "medical", "important", "secret"];
+      try {
+        first.setDataPolicySettings(true, "test-admin");
+        first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+        const model = `model-${suffix}`, endpoint = "http://internal.invalid/v1";
+        const node = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", endpoint, models: [model], embeddingModels: [model],
+          agentRuntimes: ["single"], labels: { dataPolicy: "sensitive-v1" }, region: cellRegion, residencyDomain: cellResidencyDomain });
+        first.setModelDataPolicy(node.id, { model, endpoint, zone: "internal", allowedCategories: categories }, "test-admin");
+        const capabilities = { models: [model], labels: { dataPolicy: "sensitive-v1" } };
+        assert.throws(() => second.heartbeatNode(node.id, {}, {
+          ...capabilities, endpoint: "http://other.invalid/v1", region: "wrong-region",
+        }), /regional residency/);
+        second.heartbeatNode(node.id, {}, capabilities);
+        assert.equal(first.dataPolicies.internal(node.id, model), true);
+        const collection = first.createKnowledgeCollection({ name: project, embeddingModel: model }, project);
+        const collectionId = String(collection.id);
+        const document = first.ingestKnowledgeDocument(collectionId, { name: "Synthetic source", content: "Радуга возникает при преломлении света.", mediaType: "text/plain" }, project);
+        let indexing = first.leaseKnowledgeEmbedding(node.id)!;
+        first.completeKnowledgeEmbedding(node.id, indexing.leaseId, indexing.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+        first.protectKnowledgeCollection(collectionId, project, "test-admin");
+        assert.throws(() => first.dataPolicies.assertCollections([collectionId], project));
+        indexing = first.leaseKnowledgeEmbedding(node.id)!;
+        assert.ok(indexing.dataPolicy);
+        assert.equal(first.authorizeDataCall(node.id, indexing.leaseId, { kind: "embedding", model, endpoint }).allowed, true);
+        first.completeKnowledgeEmbedding(node.id, indexing.leaseId, indexing.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+        const revision = (document.publication as { revisionSha256: string }).revisionSha256;
+        assert.throws(() => first.setDocumentPublication(String(document.id), project, true, "test-admin", "0".repeat(64)), /изменился/);
+        assert.equal(first.dataPolicies.publication(String(document.id), project).isPublic, false);
+        first.setDocumentPublication(String(document.id), project, true, "test-admin", revision);
+        const documents = first.getKnowledgeSnapshot(project).documents as { id: string; publication: { isPublic: boolean; revisionSha256: string } }[];
+        const published = documents.find(item => item.id === document.id)!.publication;
+        assert.equal(published.isPublic, true);
+        assert.equal(published.revisionSha256, revision);
+        first.dataPolicies.assertCollections([collectionId], project);
+        const agent = first.createAgent({ name: project, role: "answer", systemPrompt: "Ответь на вопрос", model }, project);
+        const process = first.createProcess({ name: project, catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
+          templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }, project);
+        first.publishProcess(String(process.id), project);
+        const instance = first.startProcess(String(process.id), { input: "password=SYNTHETIC_ONLY", inputIsPublic: true, dataCategories: ["commercial"], knowledgeCollectionIds: [collectionId] }, project)!;
+        const classify = first.leaseNext(node.id)!; assert.ok(classify?.dataPolicy);
+        first.searchKnowledge(node.id, classify.leaseId, { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] });
+        const prepared = first.prepareDataContext(node.id, classify.leaseId);
+        first.completeLease(node.id, classify.leaseId, JSON.stringify({ contextSha256: prepared.contextSha256, categories: [], uncertain: false }));
+        second.close();
+        second = store(`data-restarted-${suffix}`, artifacts);
+        const answer = second.leaseNext(node.id)!; assert.equal(answer.dataPolicy?.contextSha256, prepared.contextSha256);
+        assert.equal(answer.dataPolicy?.verdict?.cloudAllowed, false);
+        assert.deepEqual(answer.dataPolicy?.verdict?.categories, ["commercial", "secret"]);
+        assert.equal(second.authorizeDataCall(node.id, answer.leaseId, { kind: "model", model, endpoint, contextSha256: prepared.contextSha256 }).allowed, true);
+        second.completeLease(node.id, answer.leaseId, "Synthetic response");
+        assert.equal(second.getProcessInstance(String(instance.id), project)!.status, "completed");
+        const replay = first.replayProcessInstance(String(instance.id), { mode: "safe" }, project)!;
+        const replayState = second.dataPolicies.get(String(replay.runId))!;
+        assert.equal(replayState.inputPublic, true);
+        assert.deepEqual(replayState.declared, ["commercial"]);
+        assert.equal(replayState.verdict, null);
+        second.cancelProcessInstance(String(replay.id), project);
+        first.heartbeatNode(node.id, {}, { ...capabilities, endpoint: "http://other.invalid/v1" });
+        first.heartbeatNode(node.id, {}, { ...capabilities, endpoint });
+        assert.equal(second.dataPolicies.model(node.id, model), null);
+        // Restore the grant so the tenant denial below covers a real row.
+        first.setModelDataPolicy(node.id, { model, endpoint, zone: "internal", allowedCategories: categories }, "test-admin");
+        runWithPostgresSystemScope(() => {
+          enterPostgresTenantScope("default");
+          assert.equal(second.db.prepare("SELECT run_id FROM request_data_runs WHERE run_id = ?").get(String(instance.runId)), undefined);
+          assert.equal(second.db.prepare("SELECT collection_id FROM knowledge_collection_data_policies WHERE collection_id = ?").get(collectionId), undefined);
+          assert.equal(second.db.prepare("SELECT document_id FROM knowledge_document_publications WHERE document_id = ?").get(String(document.id)), undefined);
+          assert.throws(() => second.db.prepare("UPDATE model_data_policies SET zone = 'cloud' WHERE node_id = ?").run(node.id));
+        });
+      } finally {
+        first.setDataPolicySettings(previousEnabled, "test-admin");
+        second.close(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    });
   });
 
   it("backfills scheduled workflow ownership from the schema 28 column layout with project isolation", async () => {
@@ -1627,14 +1749,11 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       finally {
         releaseSecond();
-        const errors: unknown[] = [];
-        const cleanup = [() => worker?.stop(), () => successor?.stop(), () => child?.stop(),
-          () => { model.closeAllConnections(); return new Promise<void>(resolve => model.close(() => resolve())); },
-          () => f.first.deleteKnowledgeCollection(collection, f.project), () => f.close()];
-        for (const release of cleanup) { try { await release(); } catch (error) { errors.push(error); } }
-        if (errors.length) {
-          context.diagnostic(`Idle worker cleanup errors: ${errors.map(error => String(error)).join("; ")}`);
-          if (!testFailed) throw new AggregateError(errors, "Idle worker cleanup failed");
+        try {
+          await closeWorkerFixture(f, collection, model, () => worker?.stop(), () => successor?.stop(), () => child?.stop());
+        } catch (error) {
+          context.diagnostic(`Idle worker cleanup errors: ${error instanceof AggregateError ? error.errors.join("; ") : String(error)}`);
+          if (!testFailed) throw error;
         }
       }
     });
@@ -1754,9 +1873,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       finally {
         for (const timer of trickles) clearInterval(timer);
         for (const response of heldResponses) { if (!response.destroyed) response.end("e".repeat(12 * 1024)); }
-        await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => worker?.stop(), () => child?.stop());
       }
     });
   });
@@ -1910,9 +2027,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}\n${successor?.diagnostic() ?? "Successor did not start"}`); throw error; }
       finally {
-        releaseModel(); await worker?.stop(); await successor?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, releaseModel, () => worker?.stop(), () => successor?.stop(), () => child?.stop());
       }
     });
   });
@@ -2011,9 +2126,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         if (!disconnected) for (const helper of worker?.helpers() ?? []) {
           try { process.kill(helper.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
         }
-        firstResponse?.destroy(); await worker?.stop(); await successor?.stop(); await child?.stop();
-        model.closeAllConnections(); await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => firstResponse?.destroy(),
+          () => worker?.stop(), () => successor?.stop(), () => child?.stop());
       }
     });
   });
@@ -2110,9 +2224,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}`); throw error; }
       finally {
-        releaseModel(); await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, releaseModel, () => worker?.stop(), () => child?.stop());
       }
     });
   });
@@ -2242,9 +2354,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}`); throw error; }
       finally {
-        await proxy.close(); await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => proxy.close(), () => worker?.stop(), () => child?.stop());
       }
     });
   });
@@ -3740,6 +3850,49 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         runWithPostgresSystemScope(() => { first.close(); second.close(); });
         fs.rmSync(artifacts, { recursive: true, force: true });
       }
+    });
+  });
+
+  it("keeps large sanitized files out of process queries and recovers exact bytes on approval and replay", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const project = `sanitize-${randomUUID().slice(0, 8)}`;
+      const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-sanitation-"));
+      const options = storeOptions(project, artifacts);
+      const db = new AgatStore(":postgresql:", { ...options, postgres: { ...options.postgres!, responseBytes: 1_048_576 } });
+      try {
+        db.createProject({ id: project, name: project, homeRegion: cellRegion,
+          allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+        const graph = getProcessTemplateCatalog().templates.find(template => template.id === "depersonalization")!.graph;
+        const sanitizer = graph.nodes.find(node => node.type === "data_sanitization")!;
+        const definition = db.createProcess({ name: project, graph }, project);
+        db.publishProcess(String(definition.id), project);
+        const source = "Код 📋 и адрес example@example.org";
+        const prepared = await buildPreservedFileStart({
+          files: [{ name: "sample.txt", contentBase64: Buffer.from(source).toString("base64") }],
+          text: "", nodeId: sanitizer.id, config: sanitizer.config.sanitization!,
+        });
+        // Model a rendered document bigger than the response budget after base64 encoding.
+        const payload = Buffer.alloc(800_000, "1234567");
+        prepared.files.artifact.contentBase64 = payload.toString("base64");
+        const instance = db.startProcess(String(definition.id), { input: prepared.input, resultDestination: "artifacts" },
+          project, undefined, prepared.files)!;
+        const list = db.listProcessInstances(100, project);
+        assert.equal(list.length, 1);
+        assert.equal(JSON.stringify(list).includes("contentBase64"), false);
+        assert.equal(db.getProcessInstance(String(instance.id), "default"), null);
+        const approve = (runId: string) => {
+          assert.equal(db.listRunArtifacts(runId).length, 0);
+          const approval = db.getRun(runId, project)!.stages.find(stage => stage.kind === "approval")!;
+          db.decideApproval(approval.id, true, project);
+          const artifact = db.listRunArtifacts(runId).find(item => item.kind === "sanitized_file")!;
+          const download = db.getArtifactDownload(String(artifact.id), project)!;
+          assert.ok(fs.readFileSync(download.filePath).equals(payload));
+        };
+        approve(String(instance.runId));
+        const replay = db.replayProcessInstance(String(instance.id), { mode: "safe" }, project)!;
+        approve(String(replay.runId));
+        assert.equal(db.listProcessInstances(100, project).length, 2);
+      } finally { db.close(); fs.rmSync(artifacts, { recursive: true, force: true }); }
     });
   });
 

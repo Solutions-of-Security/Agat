@@ -38,9 +38,12 @@ export function processReadiness(graph: ProcessGraph, agents: Pick<Agent, "id">[
     if (!node.name.trim()) add("name", "задайте название шага.");
     if (starts.length === 1 && !reached.has(node.id)) add("unreachable", "соедините шаг с основным потоком.");
     if (node.type !== "end" && !outgoing.get(node.id)?.length) add("next", "подключите следующий шаг.");
-    if (node.type === "agent" && !agentIds.has(node.config.agentId ?? "")) add("agent", "выберите существующего агента.");
+    if ((node.type === "agent" || node.type === "data_classification") && !agentIds.has(node.config.agentId ?? "")) add("agent", "выберите существующего агента.");
     if (node.type === "http" && !node.config.url?.trim()) add("url", "укажите URL запроса.");
     if (node.type === "transform" && !node.config.template?.trim()) add("template", "задайте шаблон преобразования.");
+    if (node.type === "data_sanitization" && node.config.sanitization?.personal === false && node.config.sanitization.commercial === false) {
+      add("sanitization", "выберите деперсонализацию или декоммерциализацию.");
+    }
     if (node.type === "signal" && !node.config.signalName?.trim()) add("signal", "укажите имя ожидаемого события.");
     if (node.type === "subprocess" && !node.config.subprocessProcessId) add("subprocess", "выберите вложенный процесс.");
     if (node.type === "parallel_join" && !node.config.forkId) add("fork", "выберите начало параллельных веток.");

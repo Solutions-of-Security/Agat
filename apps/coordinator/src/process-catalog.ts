@@ -33,7 +33,7 @@ export interface ProcessTemplate {
   acceptance: string[];
   exceptions: string[];
   roles: ProcessTemplateRole[];
-  stages: Array<{ id: string; name: string; roleId: string; instruction: string }>;
+  stages: Array<{ id: string; name: string; roleId?: string; instruction: string }>;
   graph: ProcessGraph;
 }
 
@@ -142,7 +142,108 @@ function buildTemplate(spec: TemplateSpec): ProcessTemplate {
   };
 }
 
+function requestProcessingTemplate(): ProcessTemplate {
+  return {
+    id: "request-processing", version: 1, categoryId: "operations", name: "Обработка запросов",
+    description: "Внутренняя проверка текста и базы знаний → выбор допущенной модели → ответ.",
+    priority: "P0", roadmapId: "DATA-001", ownerRole: "Владелец данных и администратор моделей",
+    trigger: "Текстовый запрос пользователя с выбранными коллекциями знаний",
+    inputs: ["Текст запроса", "Подтверждение публичности текста и дополнительные категории", "Защищённые коллекции знаний (необязательно)"],
+    inputExample: "Объясни, как образуется радуга. Используй выбранные публичные источники.",
+    outcome: "Ответ, категории данных и проверяемое решение о маршруте модели.",
+    boundary: "Облако разрешено только для подтверждённого публичного контекста без чувствительных данных. Инструменты и память отключены.",
+    requirements: ["Классификация и embeddings — внутри, с допуском ко всем пяти категориям.", "Выбор модели контролируется coordinator, включая повторные попытки.", "Ответ использует точный проверенный контекст."],
+    acceptance: ["Чувствительные данные не передаются облачной модели.", "Публичный контекст может обрабатываться в облаке.", "Нет допуска — запрос ожидает в очереди с причиной."],
+    exceptions: ["Неопределённость классификации — внутренний маршрут со всеми допусками.", "Неполные документы или ошибка RAG — обработка не продолжается с урезанным контекстом."],
+    roles: [
+      { id: "classifier", name: "Внутренний классификатор", responsibility: "Проверяет все сообщения; работает только на внутренних моделях со всеми допусками." },
+      { id: "responder", name: "Исполнитель запроса", responsibility: "Формирует ответ по неизменяемому проверенному контексту." },
+    ],
+    stages: [
+      { id: "classify", name: "Подготовка и классификация", roleId: "classifier", instruction: "Внутренний RAG и обязательная проверка пяти категорий." },
+      { id: "respond", name: "Ответ", roleId: "responder", instruction: "Одиночный ответ без tools по проверенному контексту." },
+    ],
+    graph: {
+      dataPolicy: "sensitive-v1", allowPartialStart: false, mcpToolAllowlist: [],
+      nodes: [
+        { id: "start", type: "start", name: "Запрос", position: { x: 0, y: 120 }, config: {} },
+        { id: "classify", type: "data_classification", name: "Подготовка и классификация", position: { x: 280, y: 120 }, config: {} },
+        { id: "respond", type: "agent", name: "Ответ", position: { x: 560, y: 120 }, config: {} },
+        { id: "end", type: "end", name: "Готово", position: { x: 840, y: 120 }, config: {} },
+      ],
+      edges: [
+        { id: "start-classify", source: "start", target: "classify", branch: "default" },
+        { id: "classify-respond", source: "classify", target: "respond", branch: "default" },
+        { id: "respond-end", source: "respond", target: "end", branch: "default" },
+      ],
+    },
+  };
+}
+
+function dataSanitizationTemplate(mode: "personal" | "commercial"): ProcessTemplate {
+  const personal = mode === "personal";
+  const id = personal ? "depersonalization" : "decommercialization";
+  const name = personal ? "Деперсонализация данных" : "Декоммерциализация данных";
+  const subject = personal ? "персональные сведения" : "коммерческие сведения";
+  const preserved = personal ? "Организации, проекты и суммы" : "Имена людей и личные контакты";
+  const boundary = `Обрабатываются ${subject} и обнаруженные секреты. ${preserved} могут остаться в результате. Нужна ручная проверка; исходный ввод остаётся в истории запуска. Согласование разрешает сохранить копию, но не отправить её или объявить публичной.`;
+  const nodes: ProcessGraphNode[] = [
+    { id: "start", type: "start", name: "Исходный текст", position: { x: 0, y: 120 }, config: {} },
+    {
+      id: "sanitize", type: "data_sanitization", name, position: { x: 280, y: 120 },
+      config: { sanitization: { source: "input", format: "text", personal, commercial: !personal, personalDictionary: "", commercialDictionary: "" } },
+    },
+    {
+      id: "approval", type: "approval", name: "Проверить очищенный текст", position: { x: 560, y: 120 },
+      config: { approvalMessage: `Проверьте очищенный текст и отчёт замен в шаге санитизации: не осталось ли прямых идентификаторов, известных вариантов написания и косвенных признаков. При пропусках отклоните результат, дополните словарь и запустите новую версию. ${boundary}` },
+    },
+    {
+      id: "artifact", type: "artifact", name: "Сохранить очищенную копию", position: { x: 840, y: 120 },
+      config: { artifactName: `${id}.txt`, artifactMediaType: "text/plain; charset=utf-8", artifactContent: "{{ lastOutput }}" },
+    },
+    { id: "end", type: "end", name: "Готово", position: { x: 1120, y: 120 }, config: {} },
+  ];
+  return {
+    id, version: 5, categoryId: "documents", name, priority: "P0", roadmapId: personal ? "DATA-003" : "DATA-002",
+    description: personal
+      ? "Заменить персональные данные нейтральными маркерами, проверить результат и сохранить очищенную копию без обращения к модели."
+      : "Заменить названия компаний, реквизиты и коммерческие показатели нейтральными маркерами, проверить и сохранить копию без обращения к модели.",
+    ownerRole: personal ? "Владелец персональных данных" : "Владелец коммерческих данных",
+    trigger: "Подготовка текста и файлов к передаче или повторному использованию",
+    inputs: ["Текст и/или файлы TXT, MD, CSV, TSV, JSON, PDF, DOCX (вместе до 100 000 символов)", personal ? "Словарь имён и вариантов написания в настройках шага (необязательно)" : "Словарь организаций, брендов и вариантов написания в настройках шага (необязательно)"],
+    inputExample: personal
+      ? "Контакт: Иванов Иван Иванович, ivanov@example.org, +7 (999) 123-45-67. Компания: ООО «Пример». Цена: 150000 руб."
+      : "Компания: ООО «Пример». ИНН: 7707083893. Договор № TEST-2026. Цена: 150000 руб. Контакт: Иванов Иван Иванович, ivanov@example.org.",
+    outcome: "Проверенная человеком очищенная копия: текст, файл в исходном формате или ZIP нескольких файлов; отчёт замен в истории шага.",
+    boundary,
+    requirements: [
+      "Обработка выполняется локально в coordinator без агента, модели, RAG или внешнего запроса.",
+      personal ? "Включена деперсонализация; декоммерциализация выключена." : "Включена декоммерциализация; деперсонализация выключена.",
+      "Пароли, ключи и токены заменяются в любом режиме. Известные варианты сущностей дополняются словарём.",
+      "Очищенный текст проверяется человеком до сохранения артефакта; исходные значения не включаются в отчёт замен.",
+    ],
+    acceptance: [
+      personal ? "Распознанные ФИО, email, телефоны и чувствительные персональные поля заменены согласованными маркерами." : "Распознанные организации, реквизиты, договоры и коммерческие суммы заменены согласованными маркерами.",
+      `${preserved} не удаляются этим режимом автоматически; при необходимости включается второй режим.`,
+      "До согласования и при отказе нет итогового артефакта. После принятия файл сохраняется в исходном формате, несколько файлов выдаются одним ZIP.",
+      "Ошибка формата, превышение лимита или остаточные совпадения останавливают процесс без выдачи неочищенного результата.",
+    ],
+    exceptions: [
+      "Автоматические правила не гарантируют полной анонимности: косвенные признаки, редкие имена и коммерческие секреты в свободном тексте проверяются человеком.",
+      "Формат загруженных JSON, CSV и TSV определяется автоматически. Для вставленного текста формат выбирается в шаге санитизации.",
+      "DOCX сохраняет таблицы, форматирование и колонтитулы. PDF сохраняет вёрстку, поиск и выделение; сканы распознаются локальным OCR на русском и английском. Неуверенное распознавание останавливает запуск, результат проверяется человеком.",
+      "Санитизация не удаляет исходный ввод из истории и не изменяет правила доступа или публичность данных.",
+    ],
+    roles: [],
+    stages: [{ id: "sanitize", name, instruction: `Локально заменить ${subject} и обнаруженные секреты. Использовать выбранный формат и словарь, проверить остаточные совпадения и записать количества замен без исходных значений.` }],
+    graph: { nodes, edges: nodes.slice(1).map((target, index) => ({ id: `edge-${index + 1}`, source: nodes[index]!.id, target: target.id, branch: "default" })) },
+  };
+}
+
 const templates = [
+  requestProcessingTemplate(),
+  dataSanitizationTemplate("commercial"),
+  dataSanitizationTemplate("personal"),
   buildTemplate({
     id: "research-to-report", categoryId: "knowledge", name: "Исследование → проверенный отчёт", priority: "P0", roadmapId: "SP-102",
     description: "Сопоставить внутренние материалы, отделить факты от гипотез и подготовить отчёт с источниками.",
@@ -368,7 +469,7 @@ const templates = [
 
 /** Return independent data so callers cannot mutate the built-in source of truth. */
 export function getProcessTemplateCatalog(): ProcessTemplateCatalog {
-  return structuredClone({ version: 1, categories, templates });
+  return structuredClone({ version: 8, categories, templates });
 }
 
 export function instantiateCatalogTemplate(
@@ -396,6 +497,7 @@ export function instantiateCatalogTemplate(
   const template = structuredClone(source);
   const graph = structuredClone(source.graph);
   for (const stage of source.stages) {
+    if (!stage.roleId) continue;
     const agentId = assignments.get(stage.roleId);
     if (agentId) graph.nodes.find((node) => node.id === stage.id)!.config.agentId = agentId;
   }

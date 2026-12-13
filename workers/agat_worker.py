@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
+from data_policy import authorize_call, execute_protected, protected_context
 from embedding_http import HttpResponseError, request_coordinator_response, request_knowledge_response, request_model_response, request_embedding_response, validate_timeout as validate_embedding_timeout
 from embedding_transport import validate_idle_timeout as validate_embedding_idle_timeout
 from local_decisions import LocalDecisionClient, PROFILE as DECISION_SHADOW_PROFILE, unavailable as decision_unavailable, validate_decision_url
@@ -610,15 +611,18 @@ class LocalModelClient:
             raise RuntimeError("Embedding model is required")
         if not inputs or len(inputs) > 32 or any(not isinstance(item, str) or not item for item in inputs):
             raise RuntimeError("Embedding request must contain 1 to 32 non-empty strings")
+        protected = authorize_call(self, model, "embedding")
         payload = {"model": model, "input": inputs}
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        with self.telemetry.model_span(model, self.base_url):
-            self.telemetry.inject(headers)
-            raw = (self.embedding_request or request_embedding_response)(f"{self.base_url}/embeddings", payload, headers,
+        with (WorkerTelemetry(enabled=False) if protected else self.telemetry).model_span(model, self.base_url):
+            if not protected:
+                self.telemetry.inject(headers)
+            raw = (request_embedding_response if protected else self.embedding_request or request_embedding_response)(f"{self.base_url}/embeddings", payload, headers,
                 timeout=self.embedding_timeout, cancelled=cancelled,
-                max_response_bytes=MAX_EMBEDDING_RESPONSE_BYTES, max_error_bytes=MAX_EMBEDDING_ERROR_BYTES)
+                max_response_bytes=MAX_EMBEDDING_RESPONSE_BYTES, max_error_bytes=MAX_EMBEDDING_ERROR_BYTES,
+                **({"allow_redirects": False} if protected else {}))
             result = json.loads(raw.decode("utf-8"))
 
         raw_data = result.get("data") if isinstance(result, dict) else None
@@ -706,11 +710,14 @@ class LocalModelClient:
                     or not isinstance(top_k, int)
                 ):
                     raise RuntimeError("Knowledge lease contains invalid retrieval parameters")
-                vector = (
-                    self.dry_run_embedding(query_text)
-                    if dry_run
-                    else self.embed(embedding_model, [query_text], cancelled=cancelled)[0]
-                )
+                protection = knowledge.get("embeddingProtection")
+                if isinstance(protection, dict) and embedding_model in protection.get("models", []) and not getattr(self._tool_context, "data_guard", None):
+                    if dry_run:
+                        raise RuntimeError("Dry-run cannot query protected knowledge")
+                    with protected_context(self, {"leaseId": lease["leaseId"], "dataPolicy": {**protection, "model": embedding_model}}):
+                        vector = self.embed(embedding_model, [query_text], cancelled=cancelled)[0]
+                else:
+                    vector = self.dry_run_embedding(query_text) if dry_run else self.embed(embedding_model, [query_text], cancelled=cancelled)[0]
                 queries.append(
                     {
                         "embeddingModel": embedding_model,
@@ -795,6 +802,8 @@ class LocalModelClient:
         tool_observer: ToolObserver | None,
         knowledge_context: str | None,
     ) -> str:
+        if lease.get("dataPolicy"):
+            raise RuntimeError("Protected requests require the protected execution path")
         agent = lease["agent"]
         run = lease["run"]
         context = lease.get("context", [])
@@ -1855,6 +1864,9 @@ class LocalModelClient:
         *,
         with_tools: bool,
     ) -> dict[str, Any]:
+        protected = authorize_call(self, model, "model", messages)
+        if protected and with_tools:
+            raise RuntimeError("Tools are forbidden for protected inference")
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -1873,14 +1885,16 @@ class LocalModelClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        with self.telemetry.model_span(model, self.base_url) as model_span:
-            self.telemetry.inject(headers)
+        with (WorkerTelemetry(enabled=False) if protected else self.telemetry).model_span(model, self.base_url) as model_span:
+            if not protected:
+                self.telemetry.inject(headers)
             model_started_at = time.monotonic()
             try:
                 response = request_model_response(
                     f"{self.base_url}/chat/completions", payload, headers,
                     timeout=MODEL_HTTP_TIMEOUT, cancelled=_PRIMARY_CANCELLED.get(),
                     max_response_bytes=MAX_MODEL_RESPONSE_BYTES, max_error_bytes=MAX_MODEL_ERROR_BYTES,
+                    **({"allow_redirects": False} if protected else {}),
                 )
                 result = json.loads(response.decode("utf-8"))
             except HttpResponseError as error:
@@ -2227,6 +2241,7 @@ def worker_labels(config: WorkerConfig) -> dict[str, str]:
         labels["tools"] = "web_search+web_fetch+mcp_gateway"
     else:
         labels["tools"] = "mcp_gateway"
+    labels["dataPolicy"] = "sensitive-v1"
     labels["toolSchemaVersion"] = TOOL_SCHEMA_VERSION
     labels.pop("decisionShadow", None)
     labels.pop("decisionCallerAccounting", None)
@@ -2710,7 +2725,7 @@ def execute_knowledge_lease(
         daemon=True,
     )
     renew_thread.start()
-    document_name = str(document.get("name") or "document")
+    document_name = "protected document" if lease.get("dataPolicy") else str(document.get("name") or "document")
     print(
         f"[{lease_id[:8]}] embedding {document_name} · {embedding_model} · {len(chunks)} chunks",
         flush=True,
@@ -2730,11 +2745,16 @@ def execute_knowledge_lease(
             contents.append(chunk["content"])
         if cancelled.is_set():
             return
-        vectors = (
-            [model_client.dry_run_embedding(content) for content in contents]
-            if dry_run
-            else model_client.embed(embedding_model, contents, cancelled=cancelled)
-        )
+        if lease.get("dataPolicy"):
+            if dry_run:
+                raise RuntimeError("Dry-run cannot certify protected embeddings")
+            with protected_context(model_client, lease):
+                vectors = model_client.embed(embedding_model, contents, cancelled=cancelled)
+        else:
+            vectors = (
+                [model_client.dry_run_embedding(content) for content in contents]
+                if dry_run else model_client.embed(embedding_model, contents, cancelled=cancelled)
+            )
         # A definitive renewal rejection makes both completion and failure
         # obsolete. The coordinator still fences races after this local check.
         if cancelled.is_set():
@@ -2745,8 +2765,8 @@ def execute_knowledge_lease(
         result = client.knowledge_complete(
             lease_id,
             [
-                {"chunkId": chunk_id, "embedding": vector}
-                for chunk_id, vector in zip(chunk_ids, vectors, strict=True)
+                {"chunkId": chunk_id, "embedding": vectors[index]}
+                for index, chunk_id in enumerate(chunk_ids)
             ],
         )
         print(
@@ -2757,7 +2777,7 @@ def execute_knowledge_lease(
         if cancelled.is_set():
             print(f"[{lease_id[:8]}] embedding lease lost; error discarded", flush=True)
             return
-        message = f"{type(error).__name__}: {error}"
+        message = "Protected execution failed" if lease.get("dataPolicy") else f"{type(error).__name__}: {error}"
         print(f"[{lease_id[:8]}] embedding failed: {message}", file=sys.stderr, flush=True)
         try:
             client.knowledge_fail(lease_id, message)
@@ -2789,7 +2809,7 @@ def execute_lease(
         else "none",
     )
     try:
-        with active_telemetry.lease_span(lease):
+        with (WorkerTelemetry(enabled=False) if lease.get("dataPolicy") else active_telemetry).lease_span(lease):
             with use_execution_metrics(metrics):
                 _execute_lease_body(
                     client,
@@ -2826,7 +2846,7 @@ def _execute_lease_body(
     )
     raw_specialists = lease["agent"].get("specialists")
     specialist_count = len(raw_specialists) if isinstance(raw_specialists, list) else 0
-    print(f"[{lease_id[:8]}] {run_name} · {agent_name}", flush=True)
+    print(f"[{lease_id[:8]}] protected request" if lease.get("dataPolicy") else f"[{lease_id[:8]}] {run_name} · {agent_name}", flush=True)
     model_name = lease["agent"].get("model") or fallback_model
     model_started = False
     renew_stop = threading.Event()
@@ -2850,7 +2870,15 @@ def _execute_lease_body(
             },
         )
         activity = lease.get("activity")
-        if isinstance(activity, dict) and activity.get("kind") == "http":
+        if lease.get("dataPolicy"):
+            if dry_run:
+                raise RuntimeError("Dry-run cannot certify protected inference")
+            token = _PRIMARY_CANCELLED.set(cancelled)
+            try:
+                output = execute_protected(client, model_client, lease, cancelled)
+            finally:
+                _PRIMARY_CANCELLED.reset(token)
+        elif isinstance(activity, dict) and activity.get("kind") == "http":
             request_data = activity.get("request")
             if not isinstance(request_data, dict):
                 raise RuntimeError("HTTP activity request is missing")
@@ -2982,7 +3010,7 @@ def _execute_lease_body(
                 },
             )
         shadow = lease.get("decisionShadow")
-        if isinstance(shadow, dict):
+        if isinstance(shadow, dict) and not lease.get("dataPolicy"):
             try:
                 if dry_run:
                     observation = decision_unavailable("dry_run")
@@ -3004,7 +3032,7 @@ def _execute_lease_body(
         client.complete(lease_id, output, metrics=metrics.payload())
         print(f"[{lease_id[:8]}] completed", flush=True)
     except Exception as error:  # noqa: BLE001 - task failures must be reported upstream.
-        message = f"{type(error).__name__}: {error}"
+        message = "Protected execution failed" if lease.get("dataPolicy") else f"{type(error).__name__}: {error}"
         print(f"[{lease_id[:8]}] failed: {message}", file=sys.stderr, flush=True)
         if model_started:
             try:

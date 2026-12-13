@@ -27,7 +27,7 @@
 - [Process Builder 1.2](./process-builder-1.2.md)
 - [Durable runtime процессов](./durable-runtime.md)
 - [Golden eval и prompt registry](./golden-eval-prompt-registry.md)
-- [Каталог процессов с LLM-агентами: категории, требования и шаблоны](./llm-processes/README.md)
+- [Каталог процессов: категории, требования и шаблоны](./llm-processes/README.md)
 
 ## Модели, знания и интеграции
 
@@ -39,15 +39,19 @@
 - [Генеративный baseline Qwen3 8B и сравнение с локальными logits-моделями](./qualification/local-decisions/baselines/README.md)
 - [Model Router и hardware benchmarks](./model-router.md)
 - [Local RAG, provenance и управляемая память](./local-rag-and-memory.md)
+- [Обработка запросов с контролем данных](./request-data-routing/README.md)
+- [Деперсонализация и декоммерциализация данных](./data-sanitization.md)
 - [Web-доступ локальных агентов](./web-access.md)
 - [MCP gateway и risk policy](./mcp-gateway.md)
 - [A2A interoperability 1.4](./a2a-adapter.md)
 - [HTTP API](./api.md)
+- [Вызов Agat через CLI, входящий MCP и API](./programmatic-access.md)
 
 ## Архитектура и эксплуатация
 
 - [Архитектура и модель выполнения](./architecture.md)
 - [ADR 023 Профили развёртывания и контракты новых входов](./adr-023-deployment-identity-and-integration-contracts.md)
+- [ADR-024. CLI и входящий MCP поверх ролевого API](./adr-024-programmatic-access.md)
 - [Приёмка FB-001](./status/fb-001-validation-2026-10-30.md)
 - [Индивидуальный вход и RBAC на SQLite](./local-identities.md)
 - [Приёмка FB-002](./status/fb-002-validation-2026-10-30.md)
@@ -102,7 +106,9 @@
 
 ## Разработка и проверки
 
+- [Ревью Agat от 13 декабря 2026 года, ветки и результаты проверок](./maintenance/agat-review-2026-12-13.md)
 - [Участие и подготовка окружения](./CONTRIBUTING.md)
+- [Интеграционные проверки Keycloak, RAG и MLX](./integration-ci.md)
 - [Поддержка](./SUPPORT.md) и [правила общения](./CODE_OF_CONDUCT.md)
 - [Публикация GitHub и релизов](./github-publication.md)
 
@@ -124,13 +130,16 @@ GitHub Actions использует Node.js 24 и Python 3.13.
 Интеграционные проверки запускаются отдельно. Необходимые сервисы и настройки
 указаны в соответствующих руководствах.
 
-CI выполняет четыре PostgreSQL/S3 suites и браузерный сценарий в отдельных jobs.
+GitHub Actions отдельно проверяет интерфейс в браузере, роли в Keycloak, четыре сценария
+PostgreSQL и S3, а также Temporal с SQLite и PostgreSQL. Итоговая проверка `required`
+учитывает результаты всех этих заданий и основных тестов.
 `npm run test:browser` проверяет desktop/mobile Chromium с временной SQLite и dry-run worker;
 он не оценивает качество LLM. Подготовка браузера: `npx playwright install chromium`.
 
 | Проверка | Команда | Руководство |
 | --- | --- | --- |
 | Ollama и локальный RAG | `npm run test:ollama-rag` | [Local RAG](./local-rag-and-memory.md) |
+| Защищённый ответ и повторный поиск | `npm run test:ollama-routing` | [Проверка маршрутов](./request-data-routing/validation.md) |
 | PostgreSQL и несколько coordinator | `npm run fleet:test-ha-postgres` | [Fleet и HA](./fleet-ha-1.7.md) |
 | Миграция SQLite → PostgreSQL | `npm run fleet:test-state-migration` | [Миграция данных](./sqlite-postgresql-migration.md) |
 | PostgreSQL failover и восстановление | `npm run fleet:test-postgres-dr` | [Устойчивость PostgreSQL](./managed-postgresql-resilience.md) |

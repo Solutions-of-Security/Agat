@@ -18,15 +18,23 @@
 
 Node token возвращается один раз при регистрации и хранится worker локально. В базе хранится только SHA-256 hash.
 
-После регистрации worker передаёт в heartbeat текущие `models`, `modelProfiles`, VRAM, `endpoint`, `maxConcurrency`, `labels`, `agentRuntimes` и `agentRuntimeProfiles`. Поэтому изменение списка моделей или установленного runtime/profile не требует новой регистрации или повторной передачи enrollment token.
+После регистрации worker передаёт в heartbeat текущие `models`, `modelProfiles`, VRAM, `endpoint`, `maxConcurrency`, `labels`, `agentRuntimes` и `agentRuntimeProfiles`. Поэтому изменение списка моделей или установленного runtime/profile не требует новой регистрации или повторной передачи enrollment token. Если в `capabilities` отсутствует `endpoint`, координатор сохраняет прежний адрес. Для явного удаления адреса передайте пустую строку.
 
 ## Dashboard
+
+Ролевой каталог программного доступа описан в [руководстве CLI, MCP и API](./programmatic-access.md).
+CLI и MCP используют только публичные dashboard routes с теми же проверками
+identity, scope и проекта, что и прямой HTTP-запрос.
 
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/health` | Liveness и версия |
 | `GET` | `/auth/config` | Публичная конфигурация OIDC adapter |
 | `GET` | `/auth/me` | Профиль, роли и доступные проекты |
+| `GET` | `/capabilities` | Операции, разрешённые текущему principal в активном проекте |
+| `GET` | `/openapi.json` | OpenAPI 3.1 по разрешённым именованным операциям |
+| `GET` | `/runs` | До 100 запусков активного проекта |
+| `GET` | `/approvals` | Ожидающие согласования активного проекта |
 | `GET` | `/projects` | Проекты пользователя и активный project ID |
 | `POST` | `/projects` | Создать проект (`admin`) |
 | `GET` | `/fleet` | HA-cell, project policy/queues, replicas, releases, rollouts и SIEM backlog |
@@ -37,6 +45,7 @@ Node token возвращается один раз при регистраци�
 | `PATCH` | `/fleet/nodes/:id/ring` | Назначить worker rollout ring (`admin`) |
 | `GET` | `/overview` | Runs, stages, nodes, approvals, события и счётчики |
 | `GET` | `/agents` | Каталог агентов |
+| `POST` | `/data/sanitize` | Обезличенные копии текста и файлов, ZIP и отчёт без исходных значений (`admin/designer/operator`); [формат и ограничения](./data-sanitization.md#http-api) |
 | `GET` | `/credentials` | Metadata credentials без secret values (`admin/designer`) |
 | `POST` | `/credentials` | Создать зашифрованные credentials (`admin/designer`) |
 | `PATCH/DELETE` | `/credentials/:id` | Обновить/удалить credentials (`admin/designer`) |
@@ -280,6 +289,41 @@ Staged rollout имеет независимый revision для project/region/
 
 ## Процессы
 
+Ручной запуск `POST /api/v1/processes/{id}/start` принимает `input` (текст) и/или
+`files`: массив объектов `{ "name": "source.txt", "contentBase64": "..." }`.
+Файлы могут быть единственным входом. Поддерживаются TXT, MD, CSV, TSV, JSON,
+PDF и DOCX: до 20 файлов и 5 МиБ исходных байтов; тело JSON — до 8 МиБ.
+После извлечения общий вход ограничен 100 000 символами без обрезки.
+Повреждённые файлы и неполное извлечение отклоняются до создания запуска.
+Сервер сохраняет подготовленный текст; бинарные оригиналы не становятся
+вложениями или документами базы знаний. Правила объединения описаны в
+[руководстве](./data-sanitization.md#текст-и-файлы-во-входе-запуска).
+
+Для цепочки `start → data_sanitization(input) → approval → artifact → end`
+файлы обрабатываются отдельно с общим словарём. После согласования создаётся
+артефакт `sanitized_file` с исходным расширением либо `sanitized_archive`
+(`sanitized-files.zip`) для нескольких файлов. Скачивание — обычным
+`GET /api/v1/artifacts/{id}/download`; до согласования артефакта нет.
+JSON/CSV/TSV сохраняют структуру, DOCX — форматирование и таблицы, PDF — вид
+страниц с поиском и выделением очищенного текста. Сканы и смешанные PDF распознаются локальным OCR (русский/английский), включая
+страницы со старым текстовым слоем. Низкое качество OCR и неподдерживаемые элементы
+DOCX отклоняются до создания запуска. Оценка OCR и необходимость сверки со сканом
+передаются в `sanitization.warnings` и показываются в блоке результата. Подготовленные очищенные байты не возвращаются в DTO
+экземпляра или trace; они сохраняются для восстановления и replay.
+Файловый вход несовместим с `startNodeId` для такой цепочки.
+OCR — до 20 страниц за запуск и до 20 страниц в PDF, требующем OCR.
+Подготовка ограничена 120 секундами, очищенный набор — 25 МиБ, один PDF — 20 МиБ.
+Для PostgreSQL выполните [миграцию схемы v37](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
+
+```json
+{
+  "version": 1,
+  "startMode": "now",
+  "files": [{ "name": "source.txt", "contentBase64": "dXNlckBleGFtcGxlLm9yZw==" }],
+  "resultDestination": "artifacts"
+}
+```
+
 Встроенный каталог: `GET /api/v1/process-templates`. Для копирования в новый draft передайте в `POST /api/v1/processes` поля `catalogTemplateId`, обязательный `catalogTemplateVersion` и необязательный `templateBindings` (ID роли → ID доступного агента). Эти поля несовместимы с `graph`/`templateId`; источник проверяется сервером, а неназначенные роли блокируют публикацию. Контракты, примеры и границы: [каталог процессов с LLM-агентами](./llm-processes/README.md#создать-через-api).
 
 Schedule принимает bounded input и явный вид `interval`, `cron` или `calendar`. Для interval минимальное значение — 60 секунд, максимальное — один год:
@@ -387,7 +431,48 @@ Content-Type: application/json
 
 Экземпляр возвращает `processId`, `processVersion`, связанный `runId`, `currentNode`, `activeNodes`, `pendingSignals`, `compensations`, счётчики `loopCounts`, replay metadata, `runtime` (`database|temporal|embedded`) и `workflowId`. Для agent/HTTP/compensation lease поле `stage.processNodeId` показывает исходный шаг визуального graph.
 
-Помимо узлов примера поддерживаются `http`, `transform`, `wait`, `approval`, `artifact`, `parallel_fork`, `parallel_join`, `signal` и `subprocess`. Шаблоны используют только `{{input}}`, `{{lastOutput}}`, `{{json.path}}` и `{{loop.nodeId}}`; произвольный JavaScript не выполняется.
+Помимо узлов примера поддерживаются `http`, `transform`, `data_sanitization`, `wait`, `approval`, `artifact`, `parallel_fork`, `parallel_join`, `signal` и `subprocess`. Шаблоны используют только `{{input}}`, `{{lastOutput}}`, `{{json.path}}` и `{{loop.nodeId}}`; произвольный JavaScript не выполняется.
+
+`data_sanitization.config.sanitization` задаёт `source: "input" | "last_output"`,
+`format: "text" | "json" | "csv" | "tsv"`, флаги `personal`, `commercial` и строки
+`personalDictionary`, `commercialDictionary` (сущности по строкам, варианты через `|`).
+Шаг локально очищает данные, передаёт результат дальше и очищает вход для шаблонов;
+после него история этапов не добавляется в контекст агентов. При ошибке процесс
+останавливается. Полная конфигурация, ограничения, сохранение исходной истории
+и примеры размещения описаны в [руководстве по санитизации](./data-sanitization.md#санитизация-в-процессах).
+
+### Защищённая маршрутизация
+
+Для опубликованной версии с `dataPolicy: "sensitive-v1"` предварительная проверка
+`POST /processes/{id}/preflight` возвращает имя политики вместе с версией. Запуск
+принимает `inputIsPublic` (по умолчанию `false`) и `dataCategories` (массив кодов
+`personal`, `commercial`, `medical`, `important`, `secret`). Для обычной версии
+поля политики отклоняются. Пример и требования к моделям приведены в
+[инструкции по обработке запросов](./request-data-routing/README.md).
+
+| Метод | Путь относительно `/api/v1` | Действие |
+| --- | --- | --- |
+| `GET` | `/settings/data-policy` | Текущее значение `enabled` для новых запусков |
+| `PUT` | `/settings/data-policy` | Администратор установки меняет `enabled` |
+| `PUT` | `/nodes/{id}/model-data-policy` | Администратор задаёт `model`, `endpoint`, `zone` и `allowedCategories`. Зоны — `internal`, `cloud` и `unclassified`. Допуски категорий есть только у внутренних моделей |
+| `PUT` | `/knowledge/collections/{id}/data-protection` | `admin` или `designer` включает защищённую индексацию со сбросом прежних векторов |
+| `PUT` | `/knowledge/documents/{id}/publication` | `admin` или `designer` подтверждает публичность с `isPublic` и `revisionSha256` либо отзывает отметку |
+| `POST` | `/leases/{id}/data/prepare` | Воркер классификации получает проверяемые сообщения и `contextSha256` для действующей аренды |
+| `POST` | `/leases/{id}/data/authorize` | Воркер сверяет `kind` (`model` или `embedding`), `model`, `endpoint` и хеш контекста для вызова модели. Вызывать провайдера можно только после получения `allowed: true` |
+
+При локальной авторизации глобальные изменения требуют роли `admin`, всех проектов
+и полномочия `admin`. Для защиты коллекции и отметки документа требуется
+`design` в текущем проекте. Решение для запуска возвращается в `dataPolicy`
+ответа `GET /runs/{id}`.
+
+Проверьте документ через `GET /knowledge/documents/{id}`. Для подтверждения
+передайте в `PUT /knowledge/documents/{id}/publication` поле `isPublic` со значением
+`true` и скопируйте `publication.revisionSha256` из проверенного ответа в поле
+`revisionSha256`. Тот же хеш доступен в `documents[].publication` ответа
+`GET /knowledge`. Он учитывает документ, содержимое, метаданные и версию разбора.
+Без корректного хеша сервер вернёт `400`. Если версия изменилась, ответ `409`
+означает, что нужно заново просмотреть документ. Для отзыва достаточно
+`{"isPublic":false}`.
 
 ### Формы человеческого шага
 

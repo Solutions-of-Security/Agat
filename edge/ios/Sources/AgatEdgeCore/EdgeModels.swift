@@ -12,8 +12,20 @@ public struct EdgeConfiguration: Codable, Equatable, Sendable {
     public let nodeName: String
     public let modelName: String
 
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            coordinatorURL: values.decode(URL.self, forKey: .coordinatorURL),
+            nodeName: values.decode(String.self, forKey: .nodeName),
+            modelName: values.decode(String.self, forKey: .modelName)
+        )
+    }
+
     public init(coordinatorURL: URL, nodeName: String, modelName: String) throws {
-        guard let scheme = coordinatorURL.scheme?.lowercased(), let host = coordinatorURL.host?.lowercased(),
+        // API paths are root-relative, so a configured base path would be ignored.
+        let path = coordinatorURL.path(percentEncoded: true)
+        guard let scheme = coordinatorURL.scheme?.lowercased(), let host = coordinatorURL.host?.lowercased(), !host.isEmpty,
+              path.isEmpty || path == "/", coordinatorURL.port.map({ (1...65535).contains($0) }) ?? true,
               coordinatorURL.user == nil, coordinatorURL.password == nil,
               coordinatorURL.query == nil, coordinatorURL.fragment == nil else {
             throw EdgeConfigurationError.invalidCoordinatorURL
@@ -80,11 +92,20 @@ public struct EdgeLease: Codable, Equatable, Sendable {
         public let output: String
     }
 
+    public struct Knowledge: Codable, Equatable, Sendable {
+        public struct MemoryEntry: Codable, Equatable, Sendable {
+            public let content: String
+        }
+
+        public let memory: [MemoryEntry]
+    }
+
     public let leaseId: String
     public let expiresAt: Date
     public let run: Run
     public let agent: Agent
     public let context: [ContextEntry]
+    public let knowledge: Knowledge?
     public let mcpTools: [OpaqueTool]
     public let activity: OpaqueActivity?
 }
