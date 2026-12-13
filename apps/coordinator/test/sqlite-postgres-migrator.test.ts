@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { readFileSync } from "node:fs";
+import { POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 
 import {
   canonicalMigrationRow,
@@ -17,6 +19,17 @@ function table(name: string, dependencies: string[] = []) {
 }
 
 describe("SQLite to PostgreSQL migration contract", () => {
+  it("keeps the operator's SQLite version check and PostgreSQL admission contract current", () => {
+    const guide = (name: string) => readFileSync(new URL(`../../../docs/${name}.md`, import.meta.url), "utf8");
+    const sqlite = guide("sqlite-postgresql-migration");
+    const postgres = guide("postgresql-migration-job-runtime-role");
+    assert.ok(sqlite.includes(`PRAGMA user_version = ${POSTGRES_SCHEMA_VERSION}`));
+    assert.ok(postgres.includes(POSTGRES_SCHEMA_CONTRACT));
+    for (const text of [sqlite, postgres]) {
+      assert.ok(text.includes(`schema v${POSTGRES_SCHEMA_VERSION}`));
+    }
+  });
+
   it("canonicalizes integer and binary representations across drivers", () => {
     const columns = [
       { name: "id", type: "BIGINT", primaryKeyPosition: 1 },
