@@ -122,6 +122,39 @@ test("sensitivity in responder instructions is classified before routing", () =>
   assert.equal(f.store.leaseNext(f.cloud), null);
 });
 
+test("the checked prompt includes the response contract when the graph requests one", () => {
+  const f = fixture({ pin: "internal-answer" });
+  const graph = structuredClone(f.process.draftGraph as ProcessGraph);
+  graph.nodes.find(node => node.type === "agent")!.config.outputContract = "business-report.v1";
+  const id = String(f.process.id);
+  f.store.updateProcess(id, { name: "Report", graph });
+  f.store.publishProcess(id);
+  const prepared = f.classify(f.start());
+  assert.match(prepared.messages[0]!.content, /Контракт бизнес-результата business-report\.v1/);
+  const answer = f.store.leaseNext(f.inside)!;
+  assert.deepEqual(answer.dataPolicy?.messages, prepared.messages);
+  assert.equal(answer.agent.systemPrompt, prepared.messages[0]!.content);
+});
+
+for (const operation of ["register", "heartbeat"] as const) {
+  test(`a rejected ${operation} leaves the endpoint and deployment permissions intact`, () => {
+    const f = fixture();
+    const changed = { models: ["classifier"], endpoint: "http://second.invalid/v1", region: "another-region",
+      labels: { dataPolicy: "sensitive-v1" } };
+    const update = (region?: string) => {
+      const capabilities = { ...changed, region };
+      if (operation === "register") f.store.registerNode({ ...capabilities, name: "internal", enrollmentToken: "test", platform: "test" });
+      else f.store.heartbeatNode(f.inside, {}, capabilities);
+    };
+    assert.throws(() => update(changed.region));
+    assert.equal(f.store.dataPolicies.internal(f.inside, "classifier"), true);
+    update();
+    assert.equal(f.store.dataPolicies.model(f.inside, "classifier"), null);
+    f.store.heartbeatNode(f.inside, {}, { ...changed, endpoint: "http://internal.invalid/v1", region: undefined });
+    assert.equal(f.store.dataPolicies.model(f.inside, "classifier"), null);
+  });
+}
+
 test("revocation and endpoint changes invalidate already leased calls; heartbeat cannot grant trust", () => {
   const f = fixture({ pin: "cloud-answer" }); const instance = f.start(); const prepared = f.classify(instance);
   const lease = f.store.leaseNext(f.cloud)!;

@@ -502,6 +502,11 @@ function parseAgentSnapshot(value: unknown): AgentExecutionSnapshot | null {
   }
 }
 
+function processAgentForNode(agent: Row, node: ProcessGraphNode): Row {
+  return node.config.outputContract ? { ...agent,
+    system_prompt: businessOutputSystemPrompt(String(agent.system_prompt), node.config.outputContract) } : agent;
+}
+
 function pinnedAgentModels(snapshot: AgentExecutionSnapshot): string[] {
   return [...new Set([
     snapshot.model,
@@ -10621,8 +10626,7 @@ export class AgatStore {
         if (!agent) { add(`agent_missing:${owner}:${node.id}`, "team", "queue", `«${node.name}»: назначьте агента проекта.`, "processes", stepTarget, "Назначить агента этому шагу"); continue; }
         let snapshot: AgentExecutionSnapshot;
         try {
-          const effectiveAgent = node.config.outputContract ? { ...agent,
-            system_prompt: businessOutputSystemPrompt(String(agent.system_prompt), node.config.outputContract) } : agent;
+          const effectiveAgent = processAgentForNode(agent, node);
           snapshot = previewAgent ? agentSnapshot(effectiveAgent, "process_queue") : this.captureAgentSnapshot(effectiveAgent, "process_queue", project);
           this.validateSpecialistTeamConfig(snapshot.runtimeConfig, project, snapshot.id);
           snapshots.push(snapshot);
@@ -10846,6 +10850,7 @@ export class AgatStore {
       if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined)) {
         throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
       }
+      let protectedTarget: AgentExecutionSnapshot | undefined;
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
         if (options.runtime === "embedded") throw new Error("Защищённый процесс v1 запускается отдельно, без subprocess");
@@ -10853,9 +10858,13 @@ export class AgatStore {
         if (input.startNodeId) throw new Error("Нельзя пропустить классификацию данных");
         this.dataPolicies.assertCollections(knowledgeCollectionIds, project);
         for (const node of graph.nodes.filter(n => n.type === "agent" || n.type === "data_classification")) {
-          const snapshot = this.captureAgentSnapshot(this.effectiveAgentRow(node.config.agentId!, project)!, "process_queue", project);
+          const agent = this.effectiveAgentRow(node.config.agentId!, project);
+          if (!agent) throw new Error("Агент защищённого процесса не найден");
+          const snapshot = this.captureAgentSnapshot(processAgentForNode(agent, node), "process_queue", project);
           if (snapshot.runtime !== "single") throw new Error("Защищённый процесс поддерживает только single runtime");
+          if (node.type === "agent") protectedTarget = snapshot;
         }
+        if (!protectedTarget) throw new Error("У защищённого процесса нет модели ответа");
       }
       if (options.files) {
         const sanitizer = fileSanitizationNode(graph);
@@ -10937,10 +10946,7 @@ export class AgatStore {
           timestamp,
           timestamp,
         );
-      if (graph.dataPolicy) {
-        const target = graph.nodes.find(n => n.type === "agent")!;
-        this.dataPolicies.initialize(runId, project, input, this.captureAgentSnapshot(this.effectiveAgentRow(target.config.agentId!, project)!, "process_queue", project));
-      }
+      if (protectedTarget) this.dataPolicies.initialize(runId, project, input, protectedTarget);
       this.addEvent(runId, null, null, "info", "run.created", "Экземпляр процесса добавлен в очередь", {
         processId,
         processInstanceId: instanceId,
@@ -11740,17 +11746,21 @@ export class AgatStore {
   }
 
   registerNode(registration: WorkerRegistration): { id: string; token: string; attestationExpiresAt?: string } {
+    return this.transaction(() => this.registerNodeLocked(registration));
+  }
+
+  private registerNodeLocked(registration: WorkerRegistration) {
     const name = registration.name.trim();
     if (!name) throw new Error("Имя узла обязательно");
 
     const token = createToken();
     const tokenHash = hashToken(token);
-    const existing = this.db.prepare("SELECT id, endpoint, trust_kind, rollout_ring FROM nodes WHERE name = ?").get(name) as Row | undefined;
+    const existing = this.db.prepare(`SELECT id, endpoint, trust_kind, rollout_ring FROM nodes WHERE name = ?
+      ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}`).get(name) as Row | undefined;
     if (existing?.trust_kind === "hardware_attested") {
       throw new Error("Hardware-attested edge-узел нельзя перерегистрировать shared enrollment token");
     }
     const id = existing ? String(existing.id) : randomUUID();
-    if (existing && existing.endpoint !== (registration.endpoint ?? "")) this.dataPolicies.invalidateNode(id);
     const timestamp = nowIso();
     const maxConcurrency = clampInteger(registration.maxConcurrency, 1, 32, 1);
     const models = [...new Set(registration.models.map((model) => model.trim()).filter(Boolean))];
@@ -11862,6 +11872,7 @@ export class AgatStore {
         timestamp,
         timestamp,
       );
+    if (existing && existing.endpoint !== (registration.endpoint ?? "")) this.dataPolicies.invalidateNode(id);
     this.pruneNodeBenchmarks(id, models);
 
     this.addEvent(null, null, id, "info", "node.registered", `Узел ${name} зарегистрирован`, {
@@ -12052,8 +12063,15 @@ export class AgatStore {
   }
 
   heartbeatNode(nodeId: string, metrics: WorkerMetrics, capabilities?: WorkerCapabilities): void {
+    if (!capabilities) return this.updateNodeHeartbeat(nodeId, metrics);
+    // Endpoint updates and permission invalidation must succeed or roll back together.
+    this.transaction(() => this.updateNodeHeartbeat(nodeId, metrics, capabilities));
+  }
+
+  private updateNodeHeartbeat(nodeId: string, metrics: WorkerMetrics, capabilities?: WorkerCapabilities): void {
     const timestamp = nowIso();
-    const credential = this.db.prepare("SELECT credential_state FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
+    const credential = this.db.prepare(`SELECT credential_state FROM nodes WHERE id = ?
+      ${capabilities && this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}`).get(nodeId) as Row | undefined;
     if (!credential) throw new Error("Узел не найден");
     if (String(credential.credential_state ?? "active") !== "active") {
       this.db.prepare(`
@@ -12069,7 +12087,6 @@ export class AgatStore {
           release_id, release_digest, release_key_id, release_signature, release_verified
         FROM nodes WHERE id = ?
       `).get(nodeId) as Row | undefined;
-      if (capabilities.endpoint !== undefined && current?.endpoint !== capabilities.endpoint) this.dataPolicies.invalidateNode(nodeId);
       const modelProfiles = capabilities.modelProfiles === undefined
         ? normalizeModelProfiles(parseJson<unknown>(current?.model_profiles_json, []), models)
         : normalizeModelProfiles(capabilities.modelProfiles, models);
@@ -12154,6 +12171,7 @@ export class AgatStore {
           timestamp,
           nodeId,
         );
+      if (capabilities.endpoint !== undefined && current?.endpoint !== capabilities.endpoint) this.dataPolicies.invalidateNode(nodeId);
       this.pruneNodeBenchmarks(nodeId, models);
       return;
     }
@@ -12393,6 +12411,7 @@ export class AgatStore {
 
   setModelDataPolicy(nodeId: string, input: Parameters<DataPolicyStore["setModel"]>[1], actor: string) {
     return this.transaction(() => {
+      if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM nodes WHERE id = ? FOR UPDATE").get(nodeId);
       const policy = this.dataPolicies.setModel(nodeId, input, actor);
       this.addEvent(null, null, nodeId, "info", "data.model.policy", "Изменён допуск модели", {
         model: policy.model, zone: policy.zone, categories: policy.allowedCategories, actor,
@@ -16509,8 +16528,7 @@ export class AgatStore {
     const status = requiresApproval ? "waiting_approval" : "queued";
     const stageId = randomUUID();
     const protectedRun = this.dataPolicies.get(runId);
-    const effectiveAgent = node.config.outputContract ? { ...agentRow,
-      system_prompt: businessOutputSystemPrompt(String(agentRow.system_prompt), node.config.outputContract) } : agentRow;
+    const effectiveAgent = processAgentForNode(agentRow, node);
     this.db
       .prepare(`
         INSERT INTO stages(

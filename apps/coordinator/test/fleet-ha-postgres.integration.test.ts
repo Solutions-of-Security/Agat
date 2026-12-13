@@ -719,7 +719,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const suffix = randomUUID().slice(0, 8), project = `data-${suffix}`;
       const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-data-policy-"));
       const first = store(`data-first-${suffix}`, artifacts);
-      const second = store(`data-second-${suffix}`, artifacts);
+      let second = store(`data-second-${suffix}`, artifacts);
       const previousEnabled = first.getDataPolicySettings().enabled;
       const categories = ["personal", "commercial", "medical", "important", "secret"];
       try {
@@ -729,6 +729,12 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const node = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", endpoint, models: [model], embeddingModels: [model],
           agentRuntimes: ["single"], labels: { dataPolicy: "sensitive-v1" }, region: cellRegion, residencyDomain: cellResidencyDomain });
         first.setModelDataPolicy(node.id, { model, endpoint, zone: "internal", allowedCategories: categories }, "test-admin");
+        const capabilities = { models: [model], labels: { dataPolicy: "sensitive-v1" } };
+        assert.throws(() => second.heartbeatNode(node.id, {}, {
+          ...capabilities, endpoint: "http://other.invalid/v1", region: "wrong-region",
+        }), /regional residency/);
+        second.heartbeatNode(node.id, {}, capabilities);
+        assert.equal(first.dataPolicies.internal(node.id, model), true);
         const collection = first.createKnowledgeCollection({ name: project, embeddingModel: model }, project);
         const collectionId = String(collection.id);
         const document = first.ingestKnowledgeDocument(collectionId, { name: "Synthetic source", content: "Радуга возникает при преломлении света.", mediaType: "text/plain" }, project);
@@ -751,12 +757,19 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         first.searchKnowledge(node.id, classify.leaseId, { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] });
         const prepared = first.prepareDataContext(node.id, classify.leaseId);
         first.completeLease(node.id, classify.leaseId, JSON.stringify({ contextSha256: prepared.contextSha256, categories: [], uncertain: false }));
+        second.close();
+        second = store(`data-restarted-${suffix}`, artifacts);
         const answer = second.leaseNext(node.id)!; assert.equal(answer.dataPolicy?.contextSha256, prepared.contextSha256);
         assert.equal(answer.dataPolicy?.verdict?.cloudAllowed, false);
         assert.deepEqual(answer.dataPolicy?.verdict?.categories, ["secret"]);
         assert.equal(second.authorizeDataCall(node.id, answer.leaseId, { kind: "model", model, endpoint, contextSha256: prepared.contextSha256 }).allowed, true);
         second.completeLease(node.id, answer.leaseId, "Synthetic response");
         assert.equal(second.getProcessInstance(String(instance.id), project)!.status, "completed");
+        first.heartbeatNode(node.id, {}, { ...capabilities, endpoint: "http://other.invalid/v1" });
+        first.heartbeatNode(node.id, {}, { ...capabilities, endpoint });
+        assert.equal(second.dataPolicies.model(node.id, model), null);
+        // Restore the grant so the tenant denial below covers a real row.
+        first.setModelDataPolicy(node.id, { model, endpoint, zone: "internal", allowedCategories: categories }, "test-admin");
         runWithPostgresSystemScope(() => {
           enterPostgresTenantScope("default");
           assert.equal(second.db.prepare("SELECT run_id FROM request_data_runs WHERE run_id = ?").get(String(instance.runId)), undefined);
