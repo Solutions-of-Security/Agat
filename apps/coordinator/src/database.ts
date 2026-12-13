@@ -12013,7 +12013,7 @@ export class AgatStore {
           UPDATE nodes SET
             status = 'online',
             metrics_json = ?,
-            endpoint = ?,
+            endpoint = COALESCE(?, endpoint),
             models_json = ?,
             model_profiles_json = ?,
             labels_json = ?,
@@ -12035,7 +12035,7 @@ export class AgatStore {
         `)
         .run(
           JSON.stringify(metrics ?? {}),
-          capabilities.endpoint ?? "",
+          capabilities.endpoint ?? null,
           JSON.stringify(models),
           JSON.stringify(modelProfiles),
           JSON.stringify(labels),

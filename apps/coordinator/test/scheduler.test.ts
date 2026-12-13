@@ -175,6 +175,20 @@ describe("scheduler", () => {
     assert.deepEqual(node.agentRuntimeProfiles, ["tool_loop_v1", "specialist_team_v1"]);
   });
 
+  it("keeps the model endpoint on partial heartbeats until explicitly changed", () => {
+    const store = createStore();
+    const endpoint = "http://worker.invalid/v1";
+    const { id } = store.registerNode({
+      enrollmentToken: "fixture", name: "partial-heartbeat", platform: "test", endpoint, models: ["old"],
+    });
+    const current = () => store.getOverview().nodes.find(node => node.id === id)!;
+    store.heartbeatNode(id, {}, { models: ["new"] });
+    assert.deepEqual(current().models, ["new"]);
+    assert.equal(current().endpoint, endpoint);
+    store.heartbeatNode(id, {}, { models: ["new"], endpoint: "" });
+    assert.equal(current().endpoint, "");
+  });
+
   it("removes only stale nodes that belonged to deleted managed worker pools", () => {
     const store = createStore();
     store.registerNode({

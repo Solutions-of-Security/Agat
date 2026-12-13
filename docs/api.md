@@ -18,7 +18,7 @@
 
 Node token возвращается один раз при регистрации и хранится worker локально. В базе хранится только SHA-256 hash.
 
-После регистрации worker передаёт в heartbeat текущие `models`, `modelProfiles`, VRAM, `endpoint`, `maxConcurrency`, `labels`, `agentRuntimes` и `agentRuntimeProfiles`. Поэтому изменение списка моделей или установленного runtime/profile не требует новой регистрации или повторной передачи enrollment token.
+После регистрации worker передаёт в heartbeat текущие `models`, `modelProfiles`, VRAM, `endpoint`, `maxConcurrency`, `labels`, `agentRuntimes` и `agentRuntimeProfiles`. Поэтому изменение списка моделей или установленного runtime/profile не требует новой регистрации или повторной передачи enrollment token. Если в `capabilities` отсутствует `endpoint`, координатор сохраняет прежний адрес. Для явного удаления адреса передайте пустую строку.
 
 ## Dashboard
 
