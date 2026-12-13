@@ -43,11 +43,13 @@
 - [MCP gateway и risk policy](./mcp-gateway.md)
 - [A2A interoperability 1.4](./a2a-adapter.md)
 - [HTTP API](./api.md)
+- [Вызов Agat через CLI, входящий MCP и API](./programmatic-access.md)
 
 ## Архитектура и эксплуатация
 
 - [Архитектура и модель выполнения](./architecture.md)
 - [ADR 023 Профили развёртывания и контракты новых входов](./adr-023-deployment-identity-and-integration-contracts.md)
+- [ADR-024. CLI и входящий MCP поверх ролевого API](./adr-024-programmatic-access.md)
 - [Приёмка FB-001](./status/fb-001-validation-2026-10-30.md)
 - [Индивидуальный вход и RBAC на SQLite](./local-identities.md)
 - [Приёмка FB-002](./status/fb-002-validation-2026-10-30.md)
@@ -103,6 +105,7 @@
 ## Разработка и проверки
 
 - [Участие и подготовка окружения](./CONTRIBUTING.md)
+- [Интеграционные проверки Keycloak, RAG и MLX](./integration-ci.md)
 - [Поддержка](./SUPPORT.md) и [правила общения](./CODE_OF_CONDUCT.md)
 - [Публикация GitHub и релизов](./github-publication.md)
 

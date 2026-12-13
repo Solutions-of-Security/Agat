@@ -286,9 +286,11 @@ export class LocalIdentityProvider {
     }
     return session.auth;
   }
-  authorizeOperation(request: IncomingMessage, context: AuthContext, allowedRoles: AgatRole[]): void {
+  authorizeOperation(request: Pick<IncomingMessage, "method" | "url">, context: AuthContext, allowedRoles: readonly AgatRole[]): void {
     if (![...context.roles].some(role => allowedRoles.includes(role))) throw new AuthenticationError(403, "Недостаточно прав для операции");
     const path = new URL(request.url ?? "/", "http://local.invalid").pathname;
+    // Discovery describes the credential's existing grants even when it lacks the read scope.
+    if (request.method === "GET" && (path === "/api/v1/capabilities" || path === "/api/v1/openapi.json")) return;
     const write = !["GET", "HEAD"].includes(request.method ?? "");
     const review = /\/evals\/items\/[^/]+\/reviews$|\/review-extraction$/.test(path);
     const humanDecision = write && (review || /\/approvals\/|\/mcp\/tool-calls\/[^/]+\/decision$|\/artifacts\/[^/]+\/decisions$/.test(path));

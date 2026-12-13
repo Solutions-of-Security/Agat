@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { AgatApiClient, AgatApiError } from "../src/api-client.js";
+import { OPERATIONS } from "../src/operations.js";
+
+test("API client pins requests and credentials to the configured origin and supports reverse-proxy prefixes", async () => {
+  for (const url of ["http://127.0.0.1:8787", "https://agat.example/prefix/"]) {
+    const requests: Array<{ url: string; headers: Headers; redirect: string | undefined }> = [];
+    const client = new AgatApiClient({ url, accessToken: "synthetic-token", projectId: "alpha", fetcher: async (input, init) => {
+      requests.push({ url: String(input), headers: new Headers(init?.headers), redirect: init?.redirect });
+      return Response.json({ agents: [] });
+    } });
+    await client.request("GET", "/agents");
+    const base = new URL(url);
+    assert.equal(requests[0]?.url, `${base.origin}${base.pathname.replace(/\/+$/, "")}/api/v1/agents`);
+    assert.equal(requests[0]?.headers.get("authorization"), "Bearer synthetic-token");
+    assert.equal(requests[0]?.headers.get("x-agat-project-id"), "alpha");
+    assert.equal(requests[0]?.redirect, "error");
+    for (const invalid of ["//evil.example", "https://evil.example/api/v1/agents", "/internal/tick", "/workers/register", "/leases/lease/result",
+      "/agents/../internal/tick", "/agents/%2e%2e/internal/tick", "/agents/%252e%252e/internal/tick", "/agents\\..\\internal", "/agents#secret"]) {
+      await assert.rejects(() => client.request("POST", invalid), (error: unknown) => error instanceof AgatApiError && error.code === "USAGE");
+    }
+    assert.equal(requests.length, 1);
+  }
+  for (const url of ["http://agat.example", "ftp://agat.example", "https://user:password@agat.example", "https://agat.example?token=secret"]) {
+    assert.throws(() => new AgatApiClient({ url }), (error: unknown) => error instanceof AgatApiError && error.code === "CONFIG");
+  }
+});
+
+test("API client rereads token files and rejects mixed credentials or empty files", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agat-client-test-")); t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = path.join(dir, "token");
+  const seen: string[] = [];
+  const client = new AgatApiClient({ accessTokenFile: filename, fetcher: async (_input, init) => {
+    seen.push(new Headers(init?.headers).get("authorization")!); return Response.json({ agents: [] });
+  } });
+  await writeFile(filename, "first-token\n", { mode: 0o600 }); await client.request("GET", "/agents");
+  await writeFile(filename, "second-token\n"); await client.request("GET", "/agents");
+  assert.deepEqual(seen, ["Bearer first-token", "Bearer second-token"]);
+  await writeFile(filename, "\n");
+  await assert.rejects(() => client.request("GET", "/agents"), /empty/);
+  assert.throws(() => new AgatApiClient({ accessToken: "one", adminToken: "two" }), /cannot be combined/);
+});
+
+test("API client bounds responses, preserves auth failures and never retries a mutation on an unknown outcome", async () => {
+  await assert.rejects(() => new AgatApiClient({ maxResponseBytes: 2, fetcher: async () => Response.json({ large: "payload" }) }).request("GET", "/agents"),
+    (error: unknown) => error instanceof AgatApiError && error.code === "RESPONSE_TOO_LARGE");
+  await assert.rejects(() => new AgatApiClient({ fetcher: async () => new Response("gateway error", { status: 502 }) }).request("GET", "/agents"),
+    (error: unknown) => error instanceof AgatApiError && error.code === "INVALID_RESPONSE");
+  await assert.rejects(() => new AgatApiClient({ fetcher: async () => Response.json({ error: "Expired" }, { status: 401 }) }).request("GET", "/agents"),
+    (error: unknown) => error instanceof AgatApiError && error.status === 401 && error.code === "UNAUTHENTICATED");
+  let mutations = 0;
+  const client = new AgatApiClient({ fetcher: async (_input, init) => {
+    if (init?.method === "GET") return Response.json({ schemaVersion: 1, projectId: "default", operations: OPERATIONS });
+    mutations += 1; throw new Error("Sensitive URL and Authorization: secret-token");
+  } });
+  await assert.rejects(() => client.call("runs.create", { body: { name: "Task", input: "Test", agentIds: ["agent"] } }),
+    (error: unknown) => error instanceof AgatApiError && error.code === "TRANSPORT" && !error.message.includes("secret-token"));
+  assert.equal(mutations, 1);
+  await assert.rejects(() => client.call("runs.create", { body: { name: "Task", input: "Test" } }), /Invalid operation arguments/);
+  assert.equal(mutations, 1);
+  await assert.rejects(() => new AgatApiClient({ fetcher: async () => Response.json({ schemaVersion: 1, projectId: "default", operations: [null] }) }).capabilities(),
+    (error: unknown) => error instanceof AgatApiError && error.code === "INVALID_RESPONSE");
+});
