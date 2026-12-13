@@ -136,6 +136,30 @@ for (const mode of ["safe", "live"] as const) test(`${mode} process replay keeps
   assert.equal(repeated.dataPolicy?.verdict?.cloudAllowed, false);
 });
 
+test("reading a knowledge snapshot does not issue extra policy queries per document or collection", () => {
+  const f = fixture();
+  const db = (f.store as unknown as { db: SyncDatabase }).db;
+  const add = (i: number) => {
+    const id = String(f.store.createKnowledgeCollection({ name: "Source " + i, embeddingModel: "embed" }).id);
+    f.store.protectKnowledgeCollection(id, "default", "designer");
+    return f.store.ingestKnowledgeDocument(id, { name: "Text " + i, content: "Synthetic " + i, mediaType: "text/plain" });
+  };
+  const original = db.prepare.bind(db);
+  let queries = 0;
+  db.prepare = (sql) => { queries++; return original(sql); };
+  add(0);
+  queries = 0;
+  f.store.getKnowledgeSnapshot();
+  const initial = queries;
+  for (let i = 1; i < 6; i++) add(i);
+  queries = 0;
+  const snapshot = f.store.getKnowledgeSnapshot();
+  assert.equal(queries, initial);
+  const documents = snapshot.documents as { publication: { revisionSha256: string } }[];
+  assert.equal(documents.length, 6);
+  assert.equal(new Set(documents.map(doc => doc.publication.revisionSha256)).size, 6);
+});
+
 test("replay fails closed when a protected source is missing its declarations", () => {
   const f = fixture();
   const original = f.start("fixture", { dataCategories: ["personal"] });
@@ -215,7 +239,8 @@ for (const field of ["content", "name", "sourceUri"] as const) test(`RAG sensiti
   assert.equal(f.store.leaseKnowledgeEmbedding(f.cloud), null);
   const job = f.store.leaseKnowledgeEmbedding(f.inside)!; assert.ok(job.dataPolicy);
   f.store.completeKnowledgeEmbedding(f.inside, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
-  f.store.setDocumentPublication(String(document.id), "default", true, "designer");
+  f.store.setDocumentPublication(String(document.id), "default", true, "designer",
+    (document.publication as { revisionSha256: string }).revisionSha256);
   const instance = f.start(undefined, { knowledgeCollectionIds: [id] });
   f.classify(instance, undefined, lease => f.store.searchKnowledge(f.inside, lease.leaseId, { queries: [{ collectionIds: [id], embeddingModel: "embed", vector: [1, 0], topK: 3 }] }));
   assert.equal(f.store.leaseNext(f.cloud), null);
@@ -299,20 +324,24 @@ test("publication is bound to content and metadata versions; old indexes require
   assert.throws(() => f.start(undefined, { knowledgeCollectionIds: [id] }));
   job = f.store.leaseKnowledgeEmbedding(f.inside)!; assert.ok(job.dataPolicy);
   f.store.completeKnowledgeEmbedding(f.inside, job.leaseId, job.chunks.map(c => ({ chunkId: c.id, embedding: [1, 0] })));
-  f.store.setDocumentPublication(String(doc.id), "default", true, "owner");
+  const reviewed = (doc.publication as { revisionSha256: string }).revisionSha256;
+  f.store.setDocumentPublication(String(doc.id), "default", true, "owner", reviewed);
   const instance = f.start(undefined, { knowledgeCollectionIds: [id] });
   const prepared = f.classify(instance, undefined, lease => f.store.searchKnowledge(f.inside, lease.leaseId, { queries: [{ collectionIds: [id], embeddingModel: "embed", vector: [1, 0], topK: 3 }] }));
   const answer = f.store.leaseNext(f.cloud)!; assert.ok(answer);
   assert.equal(answer.dataPolicy?.contextSha256, prepared.contextSha256);
   f.store.setDocumentPublication(String(doc.id), "default", false, "owner");
   assert.throws(() => f.store.authorizeDataCall(f.cloud, answer.leaseId, { kind: "model", model: "cloud-answer", endpoint: "http://cloud.invalid/v1", contextSha256: prepared.contextSha256 }));
-  f.store.setDocumentPublication(String(doc.id), "default", true, "owner");
+  f.store.setDocumentPublication(String(doc.id), "default", true, "owner", reviewed);
   const db = (f.store as unknown as { db: SyncDatabase }).db;
   db.prepare("UPDATE knowledge_documents SET name = ? WHERE id = ?").run("Changed name", String(doc.id));
   const policy = new DataPolicyStore(db);
   assert.equal(policy.publication(String(doc.id), "default").isPublic, false);
   assert.equal(policy.summary(String(instance.runId))!.verdict!.cloudAllowed, false);
-  f.store.setDocumentPublication(String(doc.id), "default", true, "owner");
+  assert.throws(() => f.store.setDocumentPublication(String(doc.id), "default", true, "owner", reviewed), /изменился/);
+  const changed = policy.publication(String(doc.id), "default");
+  assert.equal(changed.updatedAt, null);
+  f.store.setDocumentPublication(String(doc.id), "default", true, "owner", changed.revisionSha256!);
   db.prepare("UPDATE knowledge_documents SET content_sha256 = ? WHERE id = ?").run("new-content-version", String(doc.id));
   assert.equal(policy.publication(String(doc.id), "default").isPublic, false);
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMIN_ROLES, APPROVE_ROLES, DESIGN_ROLES, EXECUTE_ROLES, EXPORT_ROLES, READ_ROLES, hasAllowedRole } from "./access-policy.js";
 import { availableOperations, invocationOpenApi } from "./operations.js";
-import { DataPolicyTargetNotFound } from "./data-policy-store.js";
+import { DataPolicyTargetNotFound, DocumentPublicationConflict } from "./data-policy-store.js";
 import { getProcessTemplateCatalog } from "./process-catalog.js";
 import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
 import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
@@ -2652,8 +2652,8 @@ export function createCoordinatorServer(
       const publicationDocumentId = routeParam(pathname, /^\/api\/v1\/knowledge\/documents\/([^/]+)\/publication$/);
       if (request.method === "PUT" && publicationDocumentId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<{ isPublic: boolean }>(request);
-        json(response, 200, store.setDocumentPublication(publicationDocumentId, auth.projectId, body.isPublic, auth.username));
+        const body = await readJson<{ isPublic: boolean; revisionSha256?: string }>(request);
+        json(response, 200, store.setDocumentPublication(publicationDocumentId, auth.projectId, body?.isPublic, auth.username, body?.revisionSha256));
         return;
       }
       const dataPrepareId = routeParam(pathname, /^\/api\/v1\/leases\/([^/]+)\/data\/prepare$/);
@@ -3154,6 +3154,7 @@ export function createCoordinatorServer(
       }
       const status = error instanceof HttpError
         || error instanceof DataPolicyTargetNotFound
+        || error instanceof DocumentPublicationConflict
         || error instanceof KnowledgeParserBusyError
         || error instanceof BusinessReportOfficeError
         || error instanceof BusinessReportDecisionError

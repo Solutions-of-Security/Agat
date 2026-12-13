@@ -46,8 +46,22 @@ test("only admins grant deployment trust; document marks require project admin/d
     const invalid = await fetch(`${base}/settings/data-policy`, { method: "PUT", headers: headers("admin"), body: "null" });
     assert.deepEqual([...missing, invalid.status], [404, 404, 404, 400]);
     assert.equal(store.dataPolicies.collectionProtected(String(collection.id)), false);
-    const publication = await fetch(`${base}/knowledge/documents/${doc.id}/publication`, { method: "PUT", headers: headers("designer"), body: JSON.stringify({ isPublic: true }) });
+    const publish = (body: unknown) => fetch(`${base}/knowledge/documents/${doc.id}/publication`, {
+      method: "PUT", headers: headers("designer"), body: JSON.stringify(body),
+    });
+    const previous = (doc.publication as { revisionSha256: string }).revisionSha256;
+    const current = (await store.reindexKnowledgeDocument(String(doc.id)))!;
+    const revisionSha256 = (current.publication as { revisionSha256: string }).revisionSha256;
+    const missingVersion = await publish({ isPublic: true });
+    const stale = await publish({ isPublic: true, revisionSha256: previous });
+    assert.deepEqual([missingVersion.status, stale.status], [400, 409]);
+    assert.equal(store.dataPolicies.publication(String(doc.id), "default").isPublic, false);
+    assert.match(revisionSha256, /^[a-f0-9]{64}$/);
+    assert.notEqual(previous, revisionSha256);
+    const publication = await publish({ isPublic: true, revisionSha256 });
     assert.equal(publication.status, 200); assert.equal((await publication.json() as { isPublic: boolean }).isPublic, true);
+    assert.equal((await publish({ isPublic: false })).status, 200);
+    assert.equal(store.dataPolicies.publication(String(doc.id), "default").isPublic, false);
     const policy = { model: "model", endpoint: "http://internal.invalid/v1", zone: "internal", allowedCategories: ["personal"] };
     assert.equal((await fetch(`${base}/nodes/${node.id}/model-data-policy`, { method: "PUT", headers: headers("designer"), body: JSON.stringify(policy) })).status, 403);
     assert.equal((await fetch(`${base}/nodes/${node.id}/model-data-policy`, { method: "PUT", headers: headers("admin"), body: JSON.stringify(policy) })).status, 200);

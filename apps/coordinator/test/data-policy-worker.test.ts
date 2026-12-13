@@ -30,7 +30,9 @@ test("file-only machine starts reach a cloud worker only after confirmed interna
   await api.request("PUT", `/knowledge/collections/${collectionId}/data-protection`, {});
   const doc = store.ingestKnowledgeDocument(collectionId, { name: "Public source", content: "Synthetic document body.", mediaType: "text/plain" });
   await internal.execute();
-  await api.request("PUT", `/knowledge/documents/${doc.id}/publication`, { isPublic: true });
+  await api.request("PUT", `/knowledge/documents/${doc.id}/publication`, {
+    isPublic: true, revisionSha256: (doc.publication as { revisionSha256: string }).revisionSha256,
+  });
 
   const withKnowledge = { inputIsPublic: true, knowledgeCollectionIds: [collectionId] };
   const grounded = await start("Public sample", withKnowledge);

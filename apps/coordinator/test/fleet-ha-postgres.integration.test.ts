@@ -746,7 +746,14 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.ok(indexing.dataPolicy);
         assert.equal(first.authorizeDataCall(node.id, indexing.leaseId, { kind: "embedding", model, endpoint }).allowed, true);
         first.completeKnowledgeEmbedding(node.id, indexing.leaseId, indexing.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
-        first.setDocumentPublication(String(document.id), project, true, "test-admin");
+        const revision = (document.publication as { revisionSha256: string }).revisionSha256;
+        assert.throws(() => first.setDocumentPublication(String(document.id), project, true, "test-admin", "0".repeat(64)), /изменился/);
+        assert.equal(first.dataPolicies.publication(String(document.id), project).isPublic, false);
+        first.setDocumentPublication(String(document.id), project, true, "test-admin", revision);
+        const documents = first.getKnowledgeSnapshot(project).documents as { id: string; publication: { isPublic: boolean; revisionSha256: string } }[];
+        const published = documents.find(item => item.id === document.id)!.publication;
+        assert.equal(published.isPublic, true);
+        assert.equal(published.revisionSha256, revision);
         first.dataPolicies.assertCollections([collectionId], project);
         const agent = first.createAgent({ name: project, role: "answer", systemPrompt: "Ответь на вопрос", model }, project);
         const process = first.createProcess({ name: project, catalogTemplateId: "request-processing", catalogTemplateVersion: 1,

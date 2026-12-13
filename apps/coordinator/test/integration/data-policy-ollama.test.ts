@@ -45,7 +45,9 @@ test("local Ollama classifies and answers protected files with RAG and fresh rep
     const before = calls.length;
     await internal.execute();
     assert.deepEqual(calls.slice(before).map(call => call.path), ["/internal/v1/embeddings"]);
-    await api.request("PUT", `/knowledge/documents/${doc.id}/publication`, { isPublic: true });
+    await api.request("PUT", `/knowledge/documents/${doc.id}/publication`, {
+      isPublic: true, revisionSha256: (doc.publication as { revisionSha256: string }).revisionSha256,
+    });
     return { inputIsPublic: true, knowledgeCollectionIds: [id] };
   }
 

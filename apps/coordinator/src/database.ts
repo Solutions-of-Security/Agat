@@ -6,7 +6,7 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
-import { DataPolicyStore } from "./data-policy-store.js";
+import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from "./data-policy-store.js";
 import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, type PostgresDatabaseOptions } from "./postgres-database.js";
@@ -8657,6 +8657,7 @@ export class AgatStore {
     this.cleanupExpiredMemory();
     const rows = this.db.prepare(`
       SELECT c.*,
+        (SELECT enabled FROM knowledge_collection_data_policies WHERE collection_id = c.id AND project_id = c.project_id) AS data_protected,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS document_count,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'ready') AS ready_documents,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunk_count,
@@ -8673,7 +8674,7 @@ export class AgatStore {
       return Number.isFinite(age) && age <= 90_000;
     });
     const collections = rows.map((row) => ({
-      dataProtected: this.dataPolicies.collectionProtected(String(row.id)),
+      dataProtected: row.data_protected === 1,
       id: String(row.id),
       name: String(row.name),
       description: String(row.description),
@@ -8717,9 +8718,9 @@ export class AgatStore {
       SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
         d.status, d.error, d.parse_error, d.original_sha256, d.pages_json,
         d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision,
-        d.chunk_count, d.embedded_count, d.created_at, d.updated_at, c.name AS collection_name, c.embedding_model
-      FROM knowledge_documents d
-      JOIN knowledge_collections c ON c.id = d.collection_id
+        d.chunk_count, d.embedded_count, d.created_at, d.updated_at, c.name AS collection_name, c.embedding_model,
+        ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE c.project_id = ?
       ORDER BY d.created_at DESC
       LIMIT 500
@@ -8878,8 +8879,8 @@ export class AgatStore {
   }
 
   private knowledgeDocumentRow(documentId: string, projectId: string): Row | undefined {
-    return this.db.prepare(`SELECT d.*, c.name AS collection_name, c.embedding_model
-      FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id
+    return this.db.prepare(`SELECT d.*, c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE d.id = ? AND c.project_id = ?`).get(documentId, projectId) as Row | undefined;
   }
 
@@ -8887,7 +8888,8 @@ export class AgatStore {
     return this.db.prepare(`SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
       d.status, d.error, d.parse_error, d.original_sha256, d.pages_json, d.chunk_count, d.embedded_count,
       d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision, d.created_at, d.updated_at,
-      c.name AS collection_name, c.embedding_model FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id
+      c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
+      ${DOCUMENTS_WITH_PUBLICATION}
       WHERE d.id = ? AND c.project_id = ?${lock && this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF d" : ""}`).get(documentId, projectId) as Row | undefined;
   }
 
@@ -9773,9 +9775,8 @@ export class AgatStore {
   }
 
   private knowledgeDocumentDto(row: Row): Record<string, unknown> {
-    const project = this.db.prepare("SELECT project_id FROM knowledge_collections WHERE id = ?").get(String(row.collection_id)) as Row;
     return {
-      publication: this.dataPolicies.publication(String(row.id), String(project.project_id)),
+      publication: this.dataPolicies.publicationFor(row),
       id: String(row.id),
       collectionId: String(row.collection_id),
       collectionName: typeof row.collection_name === "string" ? row.collection_name : null,
@@ -12449,9 +12450,9 @@ export class AgatStore {
     });
   }
 
-  setDocumentPublication(id: string, projectId: string, isPublic: boolean, actor: string) {
+  setDocumentPublication(id: string, projectId: string, isPublic: boolean, actor: string, revisionSha256?: string) {
     return this.transaction(() => {
-      this.dataPolicies.publishDocument(id, projectId, isPublic, actor);
+      this.dataPolicies.publishDocument(id, projectId, isPublic, actor, revisionSha256);
       this.addEvent(null, null, null, "info", "data.document.publication", "Изменена публичность документа", { projectId, documentId: id, isPublic, actor });
       return this.dataPolicies.publication(id, projectId);
     });

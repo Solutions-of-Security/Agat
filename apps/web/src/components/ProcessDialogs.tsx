@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
 import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
 import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
@@ -192,6 +192,11 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [pinnedVersion, setPinnedVersion] = useState<number | undefined>();
   const [inputReady, setInputReady] = useState(false);
   const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
+  const [publicConfirmed, setPublicConfirmed] = useState(false);
+  const changeFiles = useCallback((files: ProcessInputFile[]) => {
+    setInputFiles(files);
+    setPublicConfirmed(false);
+  }, []);
   const draftOnly = !process?.publishedVersion;
   const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
   const protectedStart = preflight.result?.dataPolicy === "sensitive-v1" && preflight.result.version === pinnedVersion;
@@ -208,7 +213,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       setSelectedCollections(process?.draftGraph.requiredKnowledgeCollectionIds ?? []);
       setStartMode("now");
       setPinnedVersion(process?.publishedVersion);
-      setInputFiles([]);
+      changeFiles([]);
       dialog.showModal();
     }
     if (!open && dialog.open) dialog.close();
@@ -247,10 +252,12 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
           </button>
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
-          open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={setInputFiles} />
+          open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
+          onTextChange={() => setPublicConfirmed(false)} />
         <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
           <legend>Публичность и чувствительность</legend>
-          <label><input name="inputIsPublic" type="checkbox" /> Подтверждаю, что запрос и содержимое файлов общедоступны</label>
+          <label><input name="inputIsPublic" type="checkbox" checked={publicConfirmed} disabled={busy || !inputReady}
+            onChange={event => setPublicConfirmed(event.target.checked)} /> Подтверждаю, что запрос и содержимое файлов общедоступны</label>
           <p>Облако доступно только после проверки всего контекста и публичности используемых документов. Отметки ниже усиливают ограничения.</p>
           <div className="data-policy-categories">{DATA_CATEGORIES.map(category => <label key={category}><input type="checkbox" name="dataCategories" value={category} />{DATA_CATEGORY_LABELS[category]}</label>)}</div>
         </fieldset>

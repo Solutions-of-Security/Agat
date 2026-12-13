@@ -4,13 +4,14 @@ import { api } from "../lib/api";
 import { PROCESS_INPUT_FILE_ACCEPT, readProcessInputFiles } from "../processInputFiles";
 import type { ProcessInputFile } from "../types";
 
-export function ProcessInputField({ processId, version, open, busy, onReadyChange, onFilesChange }: {
+export function ProcessInputField({ processId, version, open, busy, onReadyChange, onFilesChange, onTextChange }: {
   processId: string | null;
   version: number | "draft";
   open: boolean;
   busy: boolean;
   onReadyChange: (ready: boolean) => void;
   onFilesChange: (files: ProcessInputFile[]) => void;
+  onTextChange?: () => void;
 }) {
   const fileId = useId();
   const filePicker = useRef<HTMLInputElement>(null);
@@ -92,7 +93,7 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
           maxLength={100_000}
           placeholder="Задача, исходные данные, ограничения и критерии результата"
           value={input}
-          onChange={(event) => setInput(event.target.value)}
+          onChange={(event) => { setInput(event.target.value); onTextChange?.(); }}
           disabled={busy || loading || Boolean(error)}
           aria-describedby="process-input-help"
         />

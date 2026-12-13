@@ -108,7 +108,8 @@ describe("SQLite to PostgreSQL migration integration", {
       const job = source.leaseKnowledgeEmbedding(routeNodeId)!;
       assert.ok(job.dataPolicy);
       source.completeKnowledgeEmbedding(routeNodeId, job.leaseId, job.chunks.map(c => ({ chunkId: c.id, embedding: [1, 0] })));
-      source.setDocumentPublication(protectedDocumentId, "default", true, "fixture");
+      const revision = source.dataPolicies.publication(protectedDocumentId, "default").revisionSha256!;
+      source.setDocumentPublication(protectedDocumentId, "default", true, "fixture", revision);
       const agent = source.createAgent({ name: "Policy", role: "classifier", systemPrompt: "Read the source", model });
       const requestId = String(source.createProcess({ name: "Request", catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
         templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }).id);

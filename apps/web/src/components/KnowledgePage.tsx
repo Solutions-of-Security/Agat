@@ -207,6 +207,23 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
     }), () => setMemoryOpen(false));
   }
 
+  async function protectCollection(id: string, name: string, documentCount: number) {
+    if (documentCount > 0) {
+      const decision = await requestAction({
+        title: "Включить защищённую индексацию?",
+        description: "Вернуться к обычной индексации в этой коллекции нельзя.",
+        subject: name,
+        subjectLabel: "Коллекция",
+        impact: "Старые векторы будут удалены. Поиск станет доступен после повторной индексации на внутренней модели.",
+        recovery: "Тексты попадут в очередь автоматически. Загруженные файлы нужно заново разобрать и проверить.",
+        confirmLabel: "Включить и переиндексировать",
+        tone: "warning",
+      });
+      if (!decision.confirmed) return;
+    }
+    await mutate(() => api.protectKnowledgeCollection(id));
+  }
+
   async function removeCollection(id: string, name: string) {
     const decision = await requestAction({
       title: "Удалить коллекцию знаний?",
@@ -376,8 +393,8 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                 </header>
                 <div className="data-policy-notice">
                   {collection.dataProtected ? <strong>Защищённая индексация · только внутренние модели со всеми допусками</strong> : <>
-                    <p>Для процесса «Обработка запросов» включите внутреннюю переиндексацию. Старые векторы будут пересозданы.</p>
-                    <button type="button" className="button button--secondary" disabled={!canManage || busy} onClick={() => void mutate(() => api.protectKnowledgeCollection(collection.id))}>Включить защищённую индексацию</button>
+                    <p>Для процесса «Обработка запросов» нужна внутренняя индексация. Выключить её для этой коллекции будет нельзя.</p>
+                    <button type="button" className="button button--secondary" disabled={!canManage || busy} onClick={() => void protectCollection(collection.id, collection.name, collection.documentCount)}>Включить защищённую индексацию</button>
                   </>}
                 </div>
                 <div className="knowledge-collection__meta">
@@ -407,10 +424,10 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                     <div className="knowledge-document" key={document.id}>
                       <span className={`knowledge-document__status is-${document.status}`}><i />{documentStatusCopy[document.status]}</span>
                       <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}
-                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy} onChange={event => {
+                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy || (!document.publication?.isPublic && !document.publication?.revisionSha256)} onChange={event => {
                           const isPublic = event.target.checked;
                           setPublicationPending(current => ({ ...current, [document.id]: isPublic }));
-                          void mutate(() => api.setDocumentPublication(document.id, isPublic)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
+                          void mutate(() => api.setDocumentPublication(document.id, isPublic, document.publication?.revisionSha256)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
                         }} />Подтверждаю публичность этой версии документа</label>
                         {document.publication?.updatedBy ? <small>Отметил: {document.publication.updatedBy} · {formatDate(document.publication.updatedAt!)}</small> : null}
                       </div>

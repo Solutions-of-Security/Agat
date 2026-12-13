@@ -525,7 +525,10 @@ export const api = {
   setModelDataPolicy: (nodeId: string, input: { model: string; endpoint: string; zone: string; allowedCategories: string[] }) =>
     request(`/nodes/${encodeURIComponent(nodeId)}/model-data-policy`, { method: "PUT", body: JSON.stringify(input) }),
   protectKnowledgeCollection: (id: string) => request(`/knowledge/collections/${encodeURIComponent(id)}/data-protection`, { method: "PUT" }),
-  setDocumentPublication: (id: string, isPublic: boolean) => request(`/knowledge/documents/${encodeURIComponent(id)}/publication`, { method: "PUT", body: JSON.stringify({ isPublic }) }),
+  setDocumentPublication: (id: string, isPublic: boolean, revisionSha256?: string) =>
+    request(`/knowledge/documents/${encodeURIComponent(id)}/publication`, {
+      method: "PUT", body: JSON.stringify({ isPublic, revisionSha256: isPublic ? revisionSha256 : undefined }),
+    }),
   setModelRouter: (policy: Partial<ModelRouterPolicy>) =>
     request<ModelRouterPolicy>("/settings/model-router", {
       method: "PATCH",

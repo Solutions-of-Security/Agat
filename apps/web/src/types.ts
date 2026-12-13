@@ -433,7 +433,7 @@ export interface KnowledgeCollection {
 }
 
 export interface KnowledgeDocument {
-  publication?: { isPublic: boolean; updatedBy: string | null; updatedAt: string | null };
+  publication?: { revisionSha256: string; isPublic: boolean; updatedBy: string | null; updatedAt: string | null };
   id: string;
   collectionId: string;
   collectionName: string | null;

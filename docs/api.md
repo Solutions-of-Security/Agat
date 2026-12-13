@@ -456,7 +456,7 @@ Content-Type: application/json
 | `PUT` | `/settings/data-policy` | Администратор установки меняет `enabled` |
 | `PUT` | `/nodes/{id}/model-data-policy` | Администратор задаёт `model`, `endpoint`, `zone` и `allowedCategories`. Зоны — `internal`, `cloud` и `unclassified`. Допуски категорий есть только у внутренних моделей |
 | `PUT` | `/knowledge/collections/{id}/data-protection` | `admin` или `designer` включает защищённую индексацию со сбросом прежних векторов |
-| `PUT` | `/knowledge/documents/{id}/publication` | `admin` или `designer` устанавливает `isPublic` для текущей версии документа |
+| `PUT` | `/knowledge/documents/{id}/publication` | `admin` или `designer` подтверждает публичность с `isPublic` и `revisionSha256` либо отзывает отметку |
 | `POST` | `/leases/{id}/data/prepare` | Воркер классификации получает проверяемые сообщения и `contextSha256` для действующей аренды |
 | `POST` | `/leases/{id}/data/authorize` | Воркер сверяет `kind` (`model` или `embedding`), `model`, `endpoint` и хеш контекста для вызова модели. Вызывать провайдера можно только после получения `allowed: true` |
 
@@ -464,6 +464,15 @@ Content-Type: application/json
 и полномочия `admin`. Для защиты коллекции и отметки документа требуется
 `design` в текущем проекте. Решение для запуска возвращается в `dataPolicy`
 ответа `GET /runs/{id}`.
+
+Проверьте документ через `GET /knowledge/documents/{id}`. Для подтверждения
+передайте в `PUT /knowledge/documents/{id}/publication` поле `isPublic` со значением
+`true` и скопируйте `publication.revisionSha256` из проверенного ответа в поле
+`revisionSha256`. Тот же хеш доступен в `documents[].publication` ответа
+`GET /knowledge`. Он учитывает документ, содержимое, метаданные и версию разбора.
+Без корректного хеша сервер вернёт `400`. Если версия изменилась, ответ `409`
+означает, что нужно заново просмотреть документ. Для отзыва достаточно
+`{"isPublic":false}`.
 
 ### Формы человеческого шага
 

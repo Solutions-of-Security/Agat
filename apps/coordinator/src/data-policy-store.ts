@@ -14,6 +14,19 @@ export interface RequestDataState {
   blockReason: string | null;
 }
 
+// Use the same document and publication snapshot for both the list and detail
+// views. Only select the policy fields needed to compute the displayed mark.
+export const PUBLICATION_COLUMNS = `p.content_sha256 AS published_content_sha256,
+  p.metadata_sha256 AS published_metadata_sha256, p.is_public AS published,
+  p.updated_by AS publication_actor, p.updated_at AS publication_time`;
+export const DOCUMENTS_WITH_PUBLICATION = `FROM knowledge_documents d
+  JOIN knowledge_collections c ON c.id = d.collection_id
+  LEFT JOIN knowledge_document_publications p ON p.document_id = d.id AND p.project_id = c.project_id`;
+
+export class DocumentPublicationConflict extends Error {
+  readonly status = 409;
+}
+
 export class DataPolicyTargetNotFound extends Error {
   readonly status = 404;
 }
@@ -82,22 +95,44 @@ export class DataPolicyStore {
         .run(randomUUID(), projectId, id, String(document.id), timestamp, timestamp);
     }
   }
-  private document(id: string, projectId: string): Row | undefined {
-    return this.db.prepare(`SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.original_sha256, d.content_sha256
-      FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id
-      WHERE d.id = ? AND c.project_id = ?`).get(id, projectId);
+  private document(id: string, projectId: string, lock = false): Row | undefined {
+    return this.db.prepare(`SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.original_sha256,
+      d.content_sha256, d.extraction_revision, ${PUBLICATION_COLUMNS} ${DOCUMENTS_WITH_PUBLICATION}
+      WHERE d.id = ? AND c.project_id = ?${lock && this.db.dialect === "postgresql" ? " FOR UPDATE OF d" : ""}`).get(id, projectId);
   }
-  private metadataHash(document: Row): string { return hash([document.name, document.source_uri, document.media_type, document.original_sha256 ?? null]); }
-  publication(id: string, projectId: string): { isPublic: boolean; updatedBy: string | null; updatedAt: string | null } {
+  private metadataHash(document: Row): string {
+    return hash([document.name, document.source_uri, document.media_type, document.original_sha256 ?? null, document.extraction_revision ?? null]);
+  }
+  private revision(document: Row): string {
+    return hash([document.id, document.content_sha256, this.metadataHash(document)]);
+  }
+  publicationFor(document: Row) {
+    const current = document.published_content_sha256 === document.content_sha256
+      && document.published_metadata_sha256 === this.metadataHash(document);
+    return {
+      revisionSha256: this.revision(document),
+      isPublic: current && document.published === 1,
+      updatedBy: current ? String(document.publication_actor) : null,
+      updatedAt: current ? String(document.publication_time) : null,
+    };
+  }
+  publication(id: string, projectId: string) {
     const document = this.document(id, projectId);
-    const row = this.db.prepare("SELECT * FROM knowledge_document_publications WHERE document_id = ? AND project_id = ?").get(id, projectId);
-    return { isPublic: !!(document && row?.is_public === 1 && row.content_sha256 === document.content_sha256
-      && row.metadata_sha256 === this.metadataHash(document)), updatedBy: row ? String(row.updated_by) : null, updatedAt: row ? String(row.updated_at) : null };
+    return document ? this.publicationFor(document)
+      : { revisionSha256: null, isPublic: false, updatedBy: null, updatedAt: null };
   }
-  publishDocument(id: string, projectId: string, isPublic: boolean, actor: string): void {
+  publishDocument(id: string, projectId: string, isPublic: boolean, actor: string, revisionSha256?: string): void {
     if (typeof isPublic !== "boolean") throw new Error("isPublic должен быть boolean");
-    const document = this.document(id, projectId);
+    const document = this.document(id, projectId, true);
     if (!document) throw new DataPolicyTargetNotFound("Документ не найден");
+    if (isPublic) {
+      if (typeof revisionSha256 !== "string" || !/^[a-f0-9]{64}$/.test(revisionSha256)) {
+        throw new Error("Для подтверждения публичности укажите revisionSha256 проверенной версии документа");
+      }
+      if (revisionSha256 !== this.revision(document)) {
+        throw new DocumentPublicationConflict("Документ изменился. Обновите страницу и проверьте новую версию перед подтверждением.");
+      }
+    }
     this.db.prepare(`INSERT INTO knowledge_document_publications(document_id, project_id, content_sha256, metadata_sha256, is_public, updated_by, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET content_sha256 = excluded.content_sha256,
       metadata_sha256 = excluded.metadata_sha256, is_public = excluded.is_public, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
@@ -137,7 +172,7 @@ export class DataPolicyStore {
     return state.sources.every(source => {
       const document = this.document(source.id, String(row.project_id));
       return document && document.content_sha256 === source.hash && this.metadataHash(document) === source.metadataHash
-        && this.publication(source.id, String(row.project_id)).isPublic;
+        && this.publicationFor(document).isPublic;
     });
   }
   effectiveVerdict(state: RequestDataState): DataVerdict | null {
