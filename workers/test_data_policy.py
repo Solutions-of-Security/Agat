@@ -63,6 +63,26 @@ class ProtectedWorkerTests(unittest.TestCase):
                     self.client._chat("different-model", MESSAGES, with_tools=False)
             http.assert_not_called()
 
+    def test_ambiguous_classifier_output_is_never_authenticated_as_public(self):
+        self.coordinator.request.side_effect = lambda method, path, body: {
+            "messages": MESSAGES, "contextSha256": context_sha256(MESSAGES),
+        } if path.endswith("prepare") else {"allowed": True}
+        for raw in (r'{"categories":["medical"],"categ\u006fries":[],"uncertain":false}',
+                    '{"categories":[],"uncertain":true,"uncertain":false}',
+                    '{"categories":[],"uncertain":false,"unexpected":true}'):
+            response = json.dumps({"choices": [{"message": {"content": raw}}]}).encode()
+            with self.subTest(raw=raw), patch.object(self.client, "retrieve_knowledge"), \
+                    patch.object(agat_worker, "request_model_response", return_value=response) as http:
+                result = json.loads(execute_protected(self.coordinator, self.client, lease("classify"), threading.Event()))
+                self.assertTrue(result["uncertain"])
+                self.assertEqual(http.call_count, 2)
+
+    def test_protected_model_calls_omit_trace_headers(self):
+        with patch.object(self.client.telemetry, "inject") as inject, \
+                patch.object(agat_worker, "request_model_response", return_value=self.response):
+            execute_protected(self.coordinator, self.client, lease(), threading.Event())
+        inject.assert_not_called()
+
     def test_classifier_exhaustion_becomes_unknown_without_exporting_provider_text(self):
         self.coordinator.request.side_effect = lambda method, path, body: {"messages": MESSAGES, "contextSha256": context_sha256(MESSAGES)} if path.endswith("prepare") else {"allowed": True}
         with patch.object(self.client, "retrieve_knowledge"), patch.object(agat_worker, "request_model_response", side_effect=RuntimeError("password=do-not-log")) as http:

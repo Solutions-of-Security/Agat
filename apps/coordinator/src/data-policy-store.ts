@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { SyncDatabase } from "./sync-database.js";
 import type { AgentExecutionSnapshot, KnowledgeSearchHit, StartProcessInput } from "./types.js";
-import { DATA_CATEGORIES, classifyVerdict, contextSha256, dataCategories, modelDataAllowed, modelEndpoint,
+import { DATA_CATEGORIES, classifyVerdict, contextSha256, dataCategories, modelDataAllowed, modelEndpoint, parseClassifierReply,
   requiredDataCategories, type DataCategory, type DataVerdict, type ModelDataPolicy, type PreparedMessage } from "./data-policy.js";
 
 type Row = Record<string, unknown>;
@@ -183,9 +183,8 @@ export class DataPolicyStore {
   completeClassification(runId: string, leaseId: string, output: string): DataVerdict {
     const state = this.get(runId);
     if (!state?.contextSha256 || state.preparedLeaseId !== leaseId) throw new Error("Контекст классификации не подготовлен этой арендой");
-    let raw: Record<string, unknown> = {};
-    try { raw = JSON.parse(output); } catch { /* malformed classifier output is unknown, never public */ }
-    const verdict = classifyVerdict(raw?.contextSha256 === state.contextSha256 ? raw : null, state.messages, state.declared,
+    const reply = parseClassifierReply(output, state.contextSha256);
+    const verdict = classifyVerdict(reply, state.messages, state.declared,
       state.inputPublic && this.sourcesPublic(state));
     this.db.prepare("UPDATE request_data_runs SET verdict_json = ?, block_reason = NULL WHERE run_id = ?").run(JSON.stringify(verdict), runId);
     return verdict;

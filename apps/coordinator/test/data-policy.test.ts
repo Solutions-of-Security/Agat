@@ -50,6 +50,24 @@ function fixture(options: { pin?: string; prompt?: string; router?: boolean } = 
   return { store, inside, cloud, process, start, classify, node };
 }
 
+test("duplicate or unexpected classifier fields cannot authorize a cloud response", () => {
+  for (const fields of [
+    String.raw`"categories":["medical"],"categ\u006fries":[],"uncertain":false`,
+    '"categories":[],"uncertain":true,"uncertain":false',
+    '"categories":[],"uncertain":false,"extra":true',
+  ]) {
+    const f = fixture();
+    f.start();
+    const lease = f.store.leaseNext(f.inside)!;
+    const prepared = f.store.prepareDataContext(f.inside, lease.leaseId);
+    f.store.completeLease(f.inside, lease.leaseId, `{${fields},"contextSha256":"${prepared.contextSha256}"}`);
+    assert.equal(f.store.leaseNext(f.cloud), null);
+    const answer = f.store.leaseNext(f.inside);
+    assert.equal(answer?.dataPolicy?.verdict?.uncertain, true);
+    assert.equal(answer?.dataPolicy?.verdict?.cloudAllowed, false);
+  }
+});
+
 test("every independent category and combination requires every permission", () => {
   for (let mask = 1; mask < 32; mask++) {
     const categories = DATA_CATEGORIES.filter((_, i) => mask & (1 << i));

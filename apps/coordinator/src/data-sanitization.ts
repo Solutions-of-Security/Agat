@@ -1,4 +1,5 @@
 import { strToU8, zipSync } from "fflate";
+import { retainedAllJsonFields } from "./json-fields.js";
 import { extractKnowledgeFile } from "./knowledge-file-parser.js";
 import { KNOWLEDGE_DOCX_MEDIA_TYPE } from "./knowledge-files.js";
 
@@ -276,12 +277,7 @@ function parseDocumentJson(text: string): unknown {
     });
   } catch { fail("Некорректный JSON в файле"); }
 
-  // In valid JSON every colon outside a quoted string introduces one field.
-  // A mismatch means JSON.parse silently overwrote a key, including escaped aliases.
-  for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|:/gu)) {
-    if (token[0] === ":") retainedKeys--;
-  }
-  if (retainedKeys !== 0) fail("В файле есть повторяющиеся ключи JSON");
+  if (!retainedAllJsonFields(text, retainedKeys)) fail("В файле есть повторяющиеся ключи JSON");
   return parsed;
 }
 

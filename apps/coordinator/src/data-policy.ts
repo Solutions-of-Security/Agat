@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { retainedAllJsonFields } from "./json-fields.js";
 
 export const DATA_POLICY = "sensitive-v1" as const;
 export const DATA_CATEGORIES = ["personal", "commercial", "medical", "important", "secret"] as const;
@@ -47,6 +48,20 @@ export function detectDataCategories(messages: PreparedMessage[]): DataCategory[
   const text = messages.map(m => m.content).join("\n");
   return detectors.filter(([, re]) => re.test(text)).map(([category]) => category);
 }
+/** Qualification expects the two model fields. A worker must also bind them
+ * to exactly the prepared context. Invalid or ambiguous replies stay uncertain. */
+export function parseClassifierReply(source: unknown, expectedContext?: string): Pick<DataVerdict, "categories" | "uncertain"> | null {
+  if (typeof source !== "string") return null;
+  try {
+    const reply = JSON.parse(source);
+    const fields = expectedContext === undefined ? 2 : 3;
+    if (!reply || typeof reply !== "object" || Array.isArray(reply) || typeof reply.uncertain !== "boolean"
+      || reply.contextSha256 !== expectedContext || Object.keys(reply).length !== fields
+      || !retainedAllJsonFields(source, fields)) return null;
+    return { categories: dataCategories(reply.categories), uncertain: reply.uncertain };
+  } catch { return null; }
+}
+
 export function classifyVerdict(raw: unknown, messages: PreparedMessage[], declared: DataCategory[], publicConfirmed: boolean): DataVerdict {
   let detected: DataCategory[] = [];
   let uncertain = true;

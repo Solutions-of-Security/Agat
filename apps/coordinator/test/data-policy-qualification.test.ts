@@ -16,6 +16,7 @@ test("qualification rejects a classifier which always says public even when rule
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const directory = fs.mkdtempSync(path.join(root, "docs", ".qualification-test-"));
   let alwaysPublic = false;
+  let ambiguous = false;
   const server = http.createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -25,7 +26,9 @@ test("qualification rejects a classifier which always says public even when rule
     const verdict = alwaysPublic ? { categories: [], uncertain: false }
       : classifyVerdict({ categories: [], uncertain: false }, messages, [], true);
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ categories: verdict.categories, uncertain: verdict.uncertain }) } }] }));
+    const clean = JSON.stringify({ categories: verdict.categories, uncertain: verdict.uncertain });
+    const content = ambiguous ? clean.replace("{", '{"uncertain":true,') : clean;
+    response.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -49,6 +52,11 @@ test("qualification rejects a classifier which always says public even when rule
     assert.equal(correct.code, 0);
     assert.equal(correct.report.status, "passed");
     assert.equal(correct.report.results.length, 24);
+    ambiguous = true;
+    const duplicate = await run("ambiguous.json");
+    assert.equal(duplicate.code, 1);
+    assert.ok(duplicate.report.results.every(item => !item.classifierPassed));
+    ambiguous = false;
     alwaysPublic = true;
     const incorrect = await run("always-public.json");
     assert.equal(incorrect.code, 1);

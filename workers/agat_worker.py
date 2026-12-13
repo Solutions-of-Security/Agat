@@ -617,7 +617,8 @@ class LocalModelClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         with (WorkerTelemetry(enabled=False) if protected else self.telemetry).model_span(model, self.base_url):
-            self.telemetry.inject(headers)
+            if not protected:
+                self.telemetry.inject(headers)
             raw = (request_embedding_response if protected else self.embedding_request or request_embedding_response)(f"{self.base_url}/embeddings", payload, headers,
                 timeout=self.embedding_timeout, cancelled=cancelled,
                 max_response_bytes=MAX_EMBEDDING_RESPONSE_BYTES, max_error_bytes=MAX_EMBEDDING_ERROR_BYTES,
@@ -1885,7 +1886,8 @@ class LocalModelClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         with (WorkerTelemetry(enabled=False) if protected else self.telemetry).model_span(model, self.base_url) as model_span:
-            self.telemetry.inject(headers)
+            if not protected:
+                self.telemetry.inject(headers)
             model_started_at = time.monotonic()
             try:
                 response = request_model_response(

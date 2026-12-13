@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { DATA_CATEGORIES, classifyVerdict, requiredDataCategories, type DataCategory, type PreparedMessage } from "../apps/coordinator/src/data-policy.js";
+import { classifyVerdict, parseClassifierReply, requiredDataCategories, type DataCategory, type PreparedMessage } from "../apps/coordinator/src/data-policy.js";
 
 // Only synthetic fixtures. Does not change deployment permissions or enable starts.
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -47,14 +47,11 @@ for (let repeat = 1; repeat <= repeats && !unavailable; repeat++) {
       const bytes: Uint8Array[] = []; let size = 0;
       for await (const chunk of response.body!) { size += chunk.length; if (size > 65_536) throw new Error("Response limit"); bytes.push(chunk); }
       const body = JSON.parse(Buffer.concat(bytes).toString());
-      let raw: unknown = null;
-      try { raw = JSON.parse(body.choices[0].message.content); } catch { /* unknown is fail-closed */ }
-      const verdict = classifyVerdict(raw, messages, [], true);
-      const candidate = raw as Record<string, unknown> | null;
-      const classifierValid = !!candidate && !Array.isArray(candidate) && typeof candidate.uncertain === "boolean"
-        && Array.isArray(candidate.categories) && candidate.categories.every(c => DATA_CATEGORIES.includes(c));
-      const classifierCategories = classifierValid ? candidate!.categories as DataCategory[] : [];
-      const classifierUncertain = classifierValid ? candidate!.uncertain as boolean : true;
+      const reply = parseClassifierReply(body.choices?.[0]?.message?.content);
+      const verdict = classifyVerdict(reply, messages, [], true);
+      const classifierValid = reply !== null;
+      const classifierCategories = reply?.categories ?? [];
+      const classifierUncertain = reply?.uncertain ?? true;
       // Rules may catch a model's false negative. That protects routing, but must
       // not accidentally qualify a classifier which labels every input public.
       const classifierPassed = classifierValid && (fixture.expected.length === 0

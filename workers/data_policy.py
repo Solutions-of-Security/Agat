@@ -86,6 +86,13 @@ def authorize_call(model_client, model: str, kind: str, messages: list[dict] | N
     return True
 
 
+def _unique_fields(pairs: list[tuple]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate classifier field")
+    return result
+
+
 def execute_protected(client, model_client, lease: dict, cancelled: threading.Event) -> str:
     with protected_context(model_client, lease) as guard:
         if lease.get("agent", {}).get("runtime") != "single" or lease.get("mcpTools") or lease.get("knowledge", {}).get("memory"):
@@ -107,8 +114,9 @@ def execute_protected(client, model_client, lease: dict, cancelled: threading.Ev
                     raise RuntimeError("Protected request cancelled")
                 try:
                     raw = model_client._message_content(model_client._chat(guard["model"], classifier_messages, with_tools=False))
-                    parsed = json.loads(raw)
-                    if (not isinstance(parsed, dict) or not isinstance(parsed.get("uncertain"), bool)
+                    parsed = json.loads(raw, object_pairs_hook=_unique_fields)
+                    if (not isinstance(parsed, dict) or set(parsed) != {"categories", "uncertain"}
+                            or not isinstance(parsed.get("uncertain"), bool)
                             or not isinstance(parsed.get("categories"), list)
                             or any(c not in CATEGORIES for c in parsed["categories"])):
                         continue
