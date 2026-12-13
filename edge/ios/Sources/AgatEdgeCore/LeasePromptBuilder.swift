@@ -16,6 +16,9 @@ public enum LeasePromptBuilder {
         for item in lease.context {
             prompt += "\(item.agentName): \(item.output)\n"
         }
+        for item in lease.knowledge?.memory ?? [] {
+            prompt += "memory: \(item.content)\n"
+        }
         prompt += "<|user|>\n\(lease.run.input)\n<|assistant|>\n"
         guard prompt.utf8.count <= maximumUTF8Bytes else { throw LeasePromptError.tooLarge }
         return prompt

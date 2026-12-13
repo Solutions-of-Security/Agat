@@ -7,8 +7,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
-from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
+from wasmtime import Config, Engine, ExitTrap, Linker, Module, Store, WasiConfig
 
 
 def required_path(name: str) -> Path:
@@ -35,8 +36,6 @@ def main() -> None:
 
     max_output = max(1, min(4 * 1024 * 1024, int(os.environ.get("AGAT_MAX_OUTPUT_BYTES", "1048576"))))
     fuel = max(1_000_000, int(os.environ.get("AGAT_WASM_FUEL", "100000000")))
-    stdout_path = Path("/tmp/agat-tool-stdout.json")
-    stderr_path = Path("/tmp/agat-tool-stderr.txt")
 
     config = Config()
     config.consume_fuel = True
@@ -50,20 +49,26 @@ def main() -> None:
         ("AGAT_TOOL_INPUT_B64", base64.b64encode(input_bytes).decode("ascii")),
         ("AGAT_TOOL_CREDENTIAL_B64", base64.b64encode(credential_bytes).decode("ascii")),
     ]
-    wasi.stdout_file = str(stdout_path)
-    wasi.stderr_file = str(stderr_path)
-    store = Store(engine)
-    store.set_wasi(wasi)
-    store.set_fuel(fuel)
-    instance = linker.instantiate(store, module)
-    start = instance.exports(store).get("_start")
-    if start is None:
-        raise RuntimeError("WASI module does not export _start")
-    start(store)
-
-    output = bounded_bytes(stdout_path, max_output)
+    with tempfile.TemporaryDirectory(prefix="agat-wasi-") as directory:
+        stdout_path = Path(directory) / "stdout.json"
+        wasi.stdout_file = str(stdout_path)
+        wasi.stderr_file = str(Path(directory) / "stderr.txt")
+        with Store(engine) as store:
+            store.set_wasi(wasi)
+            store.set_fuel(fuel)
+            instance = linker.instantiate(store, module)
+            start = instance.exports(store).get("_start")
+            if start is None:
+                raise RuntimeError("WASI module does not export _start")
+            try:
+                start(store)
+            except ExitTrap as exit_status:
+                # WASI programs may return from _start or explicitly call proc_exit(0).
+                if exit_status.code != 0:
+                    raise
+        output = bounded_bytes(stdout_path, max_output)
     result = json.loads(output)
-    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > max_output:
         raise RuntimeError("tool output is too large")
     sys.stdout.buffer.write(encoded)
