@@ -116,6 +116,9 @@ test("local bearer discovery and direct calls enforce credential scopes as well 
   assert.ok(names.has("runs.list"));
   assert.equal(names.has("runs.create"), false);
   assert.equal(names.has("agents.create"), false);
+  const sanitization = { files: [{ name: "source.txt", content: "person@example.org" }] };
+  await assert.rejects(() => client.request("POST", "/data/sanitize", sanitization), (error: unknown) =>
+    error instanceof AgatApiError && error.status === 403);
   assert.deepEqual(await client.call("runs.list"), { runs: [] });
   await assert.rejects(() => client.request("POST", "/agents", { name: "Denied" }), (error: unknown) =>
     error instanceof AgatApiError && error.status === 403);
@@ -133,6 +136,8 @@ test("local bearer discovery and direct calls enforce credential scopes as well 
   assert.ok(runNames.has("runs.create"));
   assert.ok(runNames.has("instances.cancel"));
   assert.ok(runNames.has("knowledge.save-memory"));
+  const sanitized = await runner.request("POST", "/data/sanitize", sanitization) as { files: { content: string }[] };
+  assert.doesNotMatch(sanitized.files[0]!.content, /person@example.org/);
   assert.equal(runNames.has("runs.list"), false);
   const job = await runner.call("runs.create", { body: { name: "Allowed", input: "Run", agentIds: [String(agent.id)] } }) as { id: string };
   assert.equal(store.getRun(job.id, "alpha")?.input, "Run");

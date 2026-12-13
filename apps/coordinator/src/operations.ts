@@ -39,8 +39,19 @@ const runBody = {
   required: ["name", "input", "agentIds"],
 };
 const startBody = {
-  properties: { input: text, version: { type: "integer", minimum: 1 }, priority: { type: "integer", minimum: 0, maximum: 100 },
-    knowledgeCollectionIds: strings, startMode: { enum: ["queue", "now"] } }, required: ["input"],
+  properties: {
+    input: { ...text, maxLength: 100_000 },
+    files: { type: "array", maxItems: 20, description: "Up to 5 MiB total before base64 encoding",
+      items: { type: "object", properties: {
+        name: { ...text, minLength: 1, maxLength: 200 }, contentBase64: { ...text, minLength: 1 },
+      }, required: ["name", "contentBase64"] } },
+    version: { type: "integer", minimum: 1 }, priority: { type: "integer", minimum: 0, maximum: 100 },
+    knowledgeCollectionIds: strings, startMode: { enum: ["queue", "now"] },
+  },
+  anyOf: [
+    { required: ["input"], properties: { input: { type: "string", minLength: 1 } } },
+    { required: ["files"], properties: { files: { type: "array", minItems: 1 } } },
+  ],
 };
 const decisionBody = {
   properties: { decision: { enum: ["approve", "reject"] }, reason: text, comment: text, formData: { type: "object" } },

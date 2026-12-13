@@ -60,6 +60,11 @@ test("CLI executes tasks and processes with caller identity, JSON input and acti
   assert.equal(JSON.parse(read.stdout).id, runId);
   const started = await command(["processes", "start", f.processId, "--data", '{"input":"CLI review"}', ...connection]);
   assert.equal(started.code, 0, started.stderr); assert.equal(JSON.parse(started.stdout).status, "waiting_approval");
+  const fileBody = path.join(dir, "start.json");
+  await writeFile(fileBody, JSON.stringify({ files: [{ name: "source.txt", contentBase64: Buffer.from("CLI document").toString("base64") }] }));
+  const fileStart = await command(["processes", "start", f.processId, "--data", `@${fileBody}`, ...connection]);
+  assert.equal(fileStart.code, 0, fileStart.stderr);
+  assert.equal(f.store.getRun(JSON.parse(fileStart.stdout).runId, "alpha")?.input, "CLI document");
   await writeFile(tokenFile, f.token("viewer"));
   const denied = await command(["run", "--agent", f.agentId, "--input", "Denied", ...connection]);
   assert.equal(denied.code, 4, denied.stderr); assert.equal(denied.stdout, ""); assert.equal(JSON.parse(denied.stderr).error.status, 403);
@@ -104,6 +109,10 @@ for (const modern of [false, true]) {
     const read = await client.callTool({ name: "agat_runs_get", arguments: { id: runId } }); assert.equal(data(read).id, runId);
     const started = await client.callTool({ name: "agat_processes_start", arguments: { id: f.processId, body: { input: "MCP review" } } });
     assert.equal(data(started).status, "waiting_approval");
+    const fileStart = await client.callTool({ name: "agat_processes_start", arguments: { id: f.processId,
+      body: { files: [{ name: "source.txt", contentBase64: Buffer.from("MCP document").toString("base64") }] } } });
+    assert.equal(fileStart.isError, undefined);
+    assert.equal(f.store.getRun(String(data(fileStart).runId), "alpha")?.input, "MCP document");
     const approvalId = (f.store.getOverview("alpha").approvals as Array<{ stageId: string; runId: string }>)
       .find((item) => item.runId === data(started).runId)!.stageId;
     const approval = await client.callTool({ name: "agat_approvals_decide", arguments: { id: approvalId, body: { decision: "approve" } } });

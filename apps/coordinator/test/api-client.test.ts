@@ -30,6 +30,14 @@ test("API client pins requests and credentials to the configured origin and supp
   }
 });
 
+test("process starts reject empty and malformed file arguments before discovery", async () => {
+  const client = new AgatApiClient({ fetcher: async () => { throw new Error("Unexpected request"); } });
+  for (const body of [{}, { files: [] }, { files: [{ name: "a.txt" }] }, { input: "ok", files: [null] }]) {
+    await assert.rejects(client.call("processes.start", { id: "process", body }),
+      (error: unknown) => error instanceof AgatApiError && error.code === "USAGE");
+  }
+});
+
 test("API client redacts credentials before clipping errors, including a token across the display boundary", async () => {
   const secret = "synthetic-value-at-display-limit";
   for (const credentials of [{ accessToken: secret }, { adminToken: secret }]) {
