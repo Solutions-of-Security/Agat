@@ -639,6 +639,12 @@ function acceptsAutomaticWork(metrics: WorkerMetrics): boolean {
     && !(metrics.onBattery && (metrics.batteryPercent ?? 100) < 30);
 }
 
+function supportsQueryEmbeddings(node: Row, collections: Row[]): boolean {
+  if (!collections.length) return true;
+  const models = parseJson<string[]>(node.embedding_models_json, []);
+  return collections.every(collection => models.includes(String(collection.embedding_model)));
+}
+
 interface RoutingNode {
   row: Row;
   models: string[];
@@ -12383,14 +12389,11 @@ export class AgatStore {
         if (row.process_graph_json) {
           const graph = parseJson<ProcessGraph>(row.process_graph_json, { nodes: [], edges: [] });
           if (this.scenarioTools(graph.requiredTools ?? [], String(row.project_id), true).blockers.length) return false;
-          if (row.stage_kind === "agent") {
-            const embeddings = parseJson<string[]>(node.embedding_models_json, []);
-            if (knowledge.length !== ids.length || knowledge.some((collection) => !Number(collection.documents) || !Number(collection.chunks)
-              || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks)
-              || !embeddings.includes(String(collection.embedding_model)))) return false;
-          }
+          if (knowledge.some(collection => !Number(collection.documents) || !Number(collection.chunks)
+            || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks))) return false;
         }
         if (row.stage_kind !== "agent") return true;
+        if (knowledge.length !== ids.length || !supportsQueryEmbeddings(node, knowledge)) return false;
         const snapshot = parseAgentSnapshot(row.agent_snapshot_json)
           ?? agentSnapshot({
             id: row.agent_id,
@@ -12419,9 +12422,7 @@ export class AgatStore {
         }
         const compatible = eligible.filter(item => {
           if (item.row.trust_kind === "hardware_attested" && (ids.length > 0 || selectedMcpTools.length > 0)) return false;
-          if (!row.process_graph_json || !knowledge.length) return true;
-          const embeddings = parseJson<string[]>(item.row.embedding_models_json, []);
-          return knowledge.every(collection => embeddings.includes(String(collection.embedding_model)));
+          return supportsQueryEmbeddings(item.row, knowledge);
         });
         const routing = this.routeAgentStage(
           row,

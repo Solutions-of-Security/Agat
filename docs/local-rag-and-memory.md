@@ -110,7 +110,7 @@ python3 workers/agat_worker.py
 
 На macOS/Linux helper также завершается после потери родительского worker, включая SIGKILL: закрывается его model HTTP, но не подтверждается результат и не освобождается durable lease. Повторная работа выдаётся coordinator после обычного истечения аренды. При SIGTERM живой worker выполняет graceful drain. [Проверки принудительной остановки и границы гарантии](./qualification/local-decisions/performance/embedding-parent-exit.md).
 
-Несколько имён задаются через запятую. Worker сообщает их при регистрации и heartbeat; coordinator выдаёт embedding job только узлу, который объявил точную модель collection. Пустой `AGAT_EMBEDDING_MODELS` безопасно отключает индексацию на этом worker.
+Несколько имён задаются через запятую. Worker сообщает их при регистрации и heartbeat; coordinator выдаёт embedding job только узлу, который объявил точную модель collection. Для обычной задачи и шага процесса с поиском узел должен объявить все embedding-модели выбранных коллекций. Это условие действует и при отключённом маршрутизаторе. Пустой `AGAT_EMBEDDING_MODELS` исключает узел из индексации и поиска. Задачи без коллекций ему по-прежнему доступны.
 
 Docker Compose передаёт `AGAT_EMBEDDING_MODELS`, а Kubernetes — это же значение базовому worker и `AGAT_LOCAL_WORKER_EMBEDDING_MODELS` управляемым worker-пулам. Модель должна быть установлена до загрузки документа.
 
