@@ -9,7 +9,14 @@ import { classifyVerdict } from "../src/data-policy.js";
 
 interface QualificationReport {
   status: string;
-  results: Array<{ expectedCategories: string[]; routePassed: boolean; classifierPassed: boolean; passed: boolean }>;
+  results: Array<{
+    expectedCategories: string[];
+    classifierValid: boolean;
+    classifierPassed: boolean;
+    cloudAllowed: boolean;
+    routePassed: boolean;
+    passed: boolean;
+  }>;
 }
 
 test("qualification rejects a classifier which always says public even when rules protect routing", async () => {
@@ -26,8 +33,11 @@ test("qualification rejects a classifier which always says public even when rule
     const verdict = alwaysPublic ? { categories: [], uncertain: false }
       : classifyVerdict({ categories: [], uncertain: false }, messages, [], true);
     response.writeHead(200, { "content-type": "application/json" });
-    const clean = JSON.stringify({ categories: verdict.categories, uncertain: verdict.uncertain });
-    const content = ambiguous ? clean.replace("{", '{"uncertain":true,') : clean;
+    const { categories, uncertain } = verdict;
+    // The fixture needs two root "uncertain" keys, which a JavaScript object cannot retain.
+    const content = ambiguous
+      ? `{"uncertain":true,"categories":${JSON.stringify(categories)},"uncertain":${JSON.stringify(uncertain)}}`
+      : JSON.stringify({ categories, uncertain });
     response.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   try {
@@ -67,7 +77,13 @@ test("qualification rejects a classifier which always says public even when rule
     ambiguous = true;
     const duplicate = await run("ambiguous.json");
     assert.equal(duplicate.code, 1);
-    assert.ok(duplicate.report.results.every(item => !item.classifierPassed));
+    assert.equal(duplicate.report.status, "failed");
+    assert.equal(duplicate.report.results.length, correct.report.results.length);
+    for (const item of duplicate.report.results) {
+      assert.equal(item.classifierValid, false);
+      assert.equal(item.classifierPassed, false);
+      assert.equal(item.cloudAllowed, false);
+    }
     ambiguous = false;
     alwaysPublic = true;
     const incorrect = await run("always-public.json");
