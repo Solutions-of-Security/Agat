@@ -66,6 +66,17 @@ test("JSON and CSV retain structure, aliases share markers across input and outp
   assert.throws(() => sanitizeProcessData(config(), Array.from({ length: 501 }, (_, i) => `user${i}@example.org`).join("\n"), null), /Слишком много/);
 });
 
+test("a first agent inherits the run input without duplicating the original in its trace", () => {
+  const f = fixture();
+  const instance = start(f.store, graph(node("agent", "agent", { agentId: f.agentId })), source);
+  const lease = f.store.leaseNext(f.worker)!;
+  assert.equal(lease.run.input, source);
+  f.store.completeLease(f.worker, lease.leaseId, "done");
+  const stage = f.store.getRunTrace(String(instance.runId))!.run.stages.find(item => item.processNodeId === "agent");
+  assert.ok(stage);
+  assert.equal(stage.input, null);
+});
+
 test("input sanitization removes raw history from leases, traces and template input after restart", () => {
   const f = fixture(true);
   const instance = start(f.store, graph(node("before", "transform", { template: "{{ input }}" }), clean(),

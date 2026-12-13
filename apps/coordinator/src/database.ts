@@ -15878,7 +15878,10 @@ export class AgatStore {
       });
 
       if (node.type === "agent") {
-        this.queueProcessAgent(instanceId, tokenId, runId, node, lastOutput ?? expressionContext().input, loopCounts, transitionCount);
+        // A null stage input means "use the run input" and is part of the
+        // trace contract. Only materialize a fallback after sanitization.
+        const stageInput = lastOutput ?? this.processSanitizationState(runId)?.sanitizedInput ?? null;
+        this.queueProcessAgent(instanceId, tokenId, runId, node, stageInput, loopCounts, transitionCount);
         return false;
       }
       if (node.type === "data_sanitization") {
