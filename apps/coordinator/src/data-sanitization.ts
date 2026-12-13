@@ -255,6 +255,36 @@ function csvRows(text: string, fixedDelimiter?: string): { rows: string[][]; del
   return { rows, delimiter };
 }
 
+// Node 22+ exposes the original numeric spelling to JSON.parse revivers.
+// Only values produced by rawJSON qualify, never user objects with a "rawJSON" field.
+const sourceJson = JSON as typeof JSON & {
+  rawJSON(source: string): unknown;
+  isRawJSON(value: unknown): value is { readonly rawJSON: string };
+};
+
+function parseDocumentJson(text: string): unknown {
+  let parsed: unknown;
+  let retainedKeys = 0;
+  try {
+    parsed = JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
+      if (typeof value === "number") {
+        if (!context?.source) throw new Error("Missing JSON number source");
+        return sourceJson.rawJSON(context.source);
+      }
+      if (value && typeof value === "object" && !Array.isArray(value)) retainedKeys += Object.keys(value).length;
+      return value;
+    });
+  } catch { fail("Некорректный JSON в файле"); }
+
+  // In valid JSON every colon outside a quoted string introduces one field.
+  // A mismatch means JSON.parse silently overwrote a key, including escaped aliases.
+  for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|:/gu)) {
+    if (token[0] === ":") retainedKeys--;
+  }
+  if (retainedKeys !== 0) fail("В файле есть повторяющиеся ключи JSON");
+  return parsed;
+}
+
 function prepareText(name: string, outputName: string, text: string, extension: string, options: Options, warnings: string[]): PreparedFile {
   const leaves: Leaf[] = [];
   const leaf = (value: string, kind?: SanitizationKind) => { const item = { text: value.normalize("NFC"), kind }; leaves.push(item); return item; };
@@ -262,13 +292,13 @@ function prepareText(name: string, outputName: string, text: string, extension: 
   let mediaType = extension === "md" ? "text/markdown" : "text/plain";
   if (extension === "json") {
     mediaType = "application/json";
-    let parsed: unknown;
-    try { parsed = JSON.parse(text); } catch { fail("Некорректный JSON в файле"); }
+    const parsed = parseDocumentJson(text);
     type Render = (replace: (value: Leaf) => string) => unknown;
     function walk(value: unknown, kind?: SanitizationKind, depth = 0): Render {
       if (depth > 40) fail("JSON вложен глубже 40 уровней");
       if (Array.isArray(value)) { const children = value.map(v => walk(v, kind, depth + 1)); return replace => children.map(child => child(replace)); }
-      if (value && typeof value === "object") {
+      const number = sourceJson.isRawJSON(value);
+      if (!number && value && typeof value === "object") {
         const pairs = Object.entries(value).map(([key, child]) => {
           const childKind = fieldKind(key, options);
           return { key: leaf(key), child: walk(child, childKind === "person" && kind === "organization" ? kind : childKind ?? kind, depth + 1) };
@@ -281,7 +311,7 @@ function prepareText(name: string, outputName: string, text: string, extension: 
       }
       if (typeof value === "string" || (kind && value !== null && value !== undefined)) {
         if (typeof value !== "string") warnings.push("Чувствительные числовые или логические поля заменены строковыми маркерами.");
-        const item = leaf(String(value), kind); return replace => replace(item);
+        const item = leaf(number ? value.rawJSON : String(value), kind); return replace => replace(item);
       }
       return () => value;
     }
@@ -293,7 +323,9 @@ function prepareText(name: string, outputName: string, text: string, extension: 
     const cells = rows.map((row, rowIndex) => row.map((value, columnIndex) => leaf(value, rowIndex ? fieldKind(rows[0]![columnIndex]!, options) : undefined)));
     render = replace => cells.map(row => row.map(item => {
       let value = replace(item);
-      if (/^[ \t]*[=+@]|^[ \t]*-\D/u.test(value)) value = "'" + value;
+      const candidate = value.trim();
+      if (/^[=+@]/u.test(candidate) || (candidate.startsWith("-")
+        && !/^-(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$/u.test(candidate))) value = "'" + value;
       return /["\r\n]/.test(value) || value.includes(delimiter) ? `"${value.replace(/"/g, '""')}"` : value;
     }).join(delimiter)).join("\r\n") + "\r\n";
   } else {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { sanitizeData, SanitizationInputError } from "../src/data-sanitization.js";
+import { sanitizeData, sanitizeProcessTexts, SanitizationInputError } from "../src/data-sanitization.js";
 import { docxFile, pdfFile } from "./knowledge-file-fixtures.js";
 
 const textFile = (content: string, name = "source.txt") => ({ name, content });
@@ -51,6 +51,36 @@ test("JSON traversal preserves structure and ordinary values while masking typed
   assert.deepEqual(output.details, input.details);
   assert.doesNotMatch(result.files[0]!.content, /John Smith|Example Company|never-save-this/);
   assert.ok(result.files[0]!.warnings.some(value => /строковыми/.test(value)));
+});
+
+test("JSON keeps exact public numbers and distinguishes adjacent large identifiers across batch and process outputs", async () => {
+  const text = '{"observations":[9007199254740993,0.12345678901234567890,-0,1e400,1.00E-08],"employeeId":[9007199254740992,9007199254740993],"rawJSON":"123"}';
+  const batch = await sanitizeData({ files: [textFile(text, "data.json")] });
+  const process = sanitizeProcessTexts([{ text, format: "json" }], {});
+  for (const output of [batch.files[0]!.content, process.contents[0]!]) {
+    assert.match(output.replace(/\s+/g, ""), /\[9007199254740993,0\.12345678901234567890,-0,1e400,1\.00E-08\]/);
+    assert.deepEqual(JSON.parse(output).employeeId, ["PERSONAL_ID_001", "PERSONAL_ID_002"]);
+    assert.equal(JSON.parse(output).rawJSON, "123");
+  }
+});
+
+test("JSON duplicate keys fail before data loss, including escaped keys and nested objects", async () => {
+  for (const text of ['{"note":"old","note":"new"}', '[{"id":1,"\\u0069d":2}]', '{"x":{"nested":1},"x":{}}']) {
+    await assert.rejects(sanitizeData({ files: [textFile(text, "data.json")] }), /повторяющиеся ключи JSON/);
+    assert.throws(() => sanitizeProcessTexts([{ text, format: "json" }], {}), /повторяющиеся ключи JSON/);
+  }
+  const input = [{ note: 'Quote ": and slash \\ and colon :' }, { note: "another value", "a:b": true }];
+  const result = sanitizeProcessTexts([{ text: JSON.stringify(input), format: "json" }], {});
+  assert.deepEqual(JSON.parse(result.contents[0]!), input);
+});
+
+test("CSV and TSV quote expressions starting with a negative number but retain signed measurements", async () => {
+  for (const format of ["csv", "tsv"] as const) {
+    const text = 'reading\n-1+2\n-0.125\n-2E-4\n" \t-2*3"\n"\n=1+1"\n';
+    const [output] = sanitizeProcessTexts([{ text, format }], {}).contents;
+    assert.equal(output, "reading\r\n'-1+2\r\n-0.125\r\n-2E-4\r\n" +
+      (format === "tsv" ? "\"' \t-2*3\"" : "' \t-2*3") + "\r\n\"'\n=1+1\"\r\n");
+  }
 });
 
 test("CSV detects separators outside quotes, handles multiline fields, and neutralizes executable cells", async () => {
