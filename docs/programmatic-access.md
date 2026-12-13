@@ -99,13 +99,13 @@ node apps/coordinator/dist/cli.js call runs.create --data @operation.json
 
 Для команд вида `processes start PROCESS_ID --data …` CLI сам оборачивает JSON
 в `body`, а ID — в `id`. `--data @file.json` читает JSON из файла, `--data -`
-читает stdin. `--input @file.txt` читает текст задачи. Команда `run` требует
+читает stdin. `--input @file.txt` читает текст задачи. Для именованных команд передавайте объект JSON. Явный `null` считается ошибкой аргументов. Команда `run` требует
 явных `--agent` и `--input`; несколько `--agent` задают цепочку.
 
 JSON dashboard API, для которого нет именованной команды, доступен через `api`:
 
 ```bash
-node apps/coordinator/dist/cli.js api GET /settings/data-policy
+node apps/coordinator/dist/cli.js api GET /deployment
 node apps/coordinator/dist/cli.js api POST /knowledge/collections --data @collection.json
 node apps/coordinator/dist/cli.js api GET /openapi.json
 ```
@@ -113,7 +113,7 @@ node apps/coordinator/dist/cli.js api GET /openapi.json
 Путь задаётся относительно `/api/v1`; допускается и полный путь с этим
 префиксом. Произвольные URL, custom headers, worker/enrollment/internal API
 недоступны. Бинарные загрузки, BPMN XML и SSE используйте через обычный HTTP API;
-команда `api` работает с JSON. Ответ клиента ограничен 8 МиБ.
+команда `api` работает с JSON. Доступны в том числе `/deployment`, решения и экспорт отчётов через `/artifacts/:id/…` и задачи `/report-rework-tasks/:id`. Ответ клиента ограничен 8 МиБ.
 
 Успешный JSON выводится в stdout; ошибки в формате `{"error":…}` — в stderr.
 Коды выхода: `0` — успех, `2` — аргументы/конфигурация, `3` — аутентификация,

@@ -64,6 +64,11 @@ test("machine API rejects invalid identity and cross-project reads, starts, canc
   assert.equal((await f.api(operator, `/processes/${f.foreignProcessId}/start`, "POST", { input: "Test" })).status, 404);
   assert.notEqual(f.store.getRun(f.foreignRunId, "beta")?.status, "cancelled");
   const client = new AgatApiClient({ url: f.url, projectId: "alpha", accessToken: operator });
+  for (const path of ["/artifacts/missing/decisions?beforeRevision=1", "/report-rework-tasks/missing"]) {
+    await assert.rejects(client.request("GET", path), (error: unknown) => error instanceof AgatApiError && error.status === 404);
+  }
+  await assert.rejects(client.request("GET", "/artifacts/missing/download"), (error: unknown) =>
+    error instanceof AgatApiError && error.code === "USAGE");
   const instance = await client.call("processes.start", { id: f.processId, body: { input: "Review me" } }) as { id: string; status: string };
   assert.equal(instance.status, "waiting_approval");
   const pending = await client.call("approvals.list") as { approvals: Array<{ stageId: string }> };
@@ -126,6 +131,8 @@ test("local bearer discovery and direct calls enforce credential scopes as well 
   const runner = new AgatApiClient({ url, projectId: "alpha", accessToken: executeOnly.token });
   const runNames = new Set((await runner.capabilities()).operations.map(({ name }) => name));
   assert.ok(runNames.has("runs.create"));
+  assert.ok(runNames.has("instances.cancel"));
+  assert.ok(runNames.has("knowledge.save-memory"));
   assert.equal(runNames.has("runs.list"), false);
   const job = await runner.call("runs.create", { body: { name: "Allowed", input: "Run", agentIds: [String(agent.id)] } }) as { id: string };
   assert.equal(store.getRun(job.id, "alpha")?.input, "Run");

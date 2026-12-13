@@ -30,6 +30,29 @@ test("API client pins requests and credentials to the configured origin and supp
   }
 });
 
+test("API client redacts credentials before clipping errors, including a token across the display boundary", async () => {
+  const secret = "synthetic-value-at-display-limit";
+  for (const credentials of [{ accessToken: secret }, { adminToken: secret }]) {
+    const client = new AgatApiClient({ ...credentials, fetcher: async () =>
+      Response.json({ error: "x".repeat(1_990) + secret + " detail" }, { status: 403 }) });
+    await assert.rejects(client.request("GET", "/agents"), (error: unknown) => {
+      assert.ok(error instanceof AgatApiError);
+      assert.equal(error.code, "FORBIDDEN");
+      assert.ok(error.message.length <= 2_000);
+      assert.ok(error.message.endsWith("[redacted]"));
+      return true;
+    });
+  }
+});
+
+test("HTTP auth status is retained with non-JSON gateway responses", async () => {
+  for (const [status, code] of [[401, "UNAUTHENTICATED"], [403, "FORBIDDEN"]] as const) {
+    const client = new AgatApiClient({ fetcher: async () => new Response("not JSON", { status }) });
+    await assert.rejects(client.request("GET", "/overview"), (error: unknown) =>
+      error instanceof AgatApiError && error.code === code && error.status === status && !error.message.includes("not JSON"));
+  }
+});
+
 test("API client rereads token files and rejects mixed credentials or empty files", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agat-client-test-")); t.after(() => rm(dir, { recursive: true, force: true }));
   const filename = path.join(dir, "token");

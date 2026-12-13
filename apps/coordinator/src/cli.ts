@@ -116,14 +116,14 @@ export async function runCli(args: string[], env: NodeJS.ProcessEnv = process.en
         input: await inputText(values.input) } });
     } else if (command === "call") {
       if (!action || positionals.length !== 2) throw new AgatApiError("USAGE", "Use: agat call OPERATION [--data JSON]");
-      result = await client.call(action, payload ?? {});
+      result = await client.call(action, payload);
     } else {
       const item = OPERATIONS.find((operation) => operation.name === `${command}.${action}`);
       if (!item || extra.length) throw new AgatApiError("USAGE", "Unknown command; run agat --help or agat capabilities");
       const needsId = item.inputSchema.required.includes("id");
       const needsBody = item.inputSchema.required.includes("body");
       if (needsId !== Boolean(id) || !needsBody && payload !== undefined) throw new AgatApiError("USAGE", "Unexpected or missing command arguments");
-      result = await client.call(item.name, { ...(needsId ? { id } : {}), ...(needsBody ? { body: payload ?? {} } : {}) });
+      result = await client.call(item.name, { ...(needsId ? { id } : {}), ...(needsBody ? { body: payload === undefined ? {} : payload } : {}) });
     }
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;

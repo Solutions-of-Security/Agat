@@ -80,9 +80,10 @@ export class AgatApiClient {
     let decoded: string;
     try { decoded = decodeURIComponent(apiPath.split("?", 1)[0]!); }
     catch { throw new AgatApiError("USAGE", "Invalid API path encoding"); }
+    const reportPath = /^\/(?:artifacts\/[^/]+\/(?:decisions|export|eval-candidate|eval-dataset)|report-rework-tasks\/[^/]+)$/.test(decoded);
     if (!apiPath.startsWith("/") || apiPath.startsWith("//") || /[\\#\x00-\x20\x7f]/.test(apiPath)
       || decoded.includes("\\") || decoded.includes("%") || decoded.split("/").some((part) => part === "." || part === "..")
-      || !/^\/(?:auth\/(?:me|config)|capabilities|openapi\.json|health|projects|overview|agents|runs|processes|process-templates|process-instances|process-packs|approvals|knowledge|fleet|credentials|mcp|a2a|local-workers|settings|evals|local-decisions|nodes|data)(?:\/|\?|$)/.test(apiPath)) {
+      || (!reportPath && !/^\/(?:auth\/(?:me|config)|capabilities|openapi\.json|health|deployment|projects|overview|agents|runs|processes|process-templates|process-instances|process-packs|approvals|knowledge|fleet|credentials|mcp|a2a|local-workers|settings|evals|local-decisions|nodes|data)(?:\/|\?|$)/.test(apiPath))) {
       throw new AgatApiError("USAGE", "Use a dashboard API path relative to /api/v1");
     }
     if (method === "GET" && body !== undefined) throw new AgatApiError("USAGE", "GET requests cannot have a body");
@@ -117,11 +118,19 @@ export class AgatApiClient {
       }
       let payload: unknown;
       try { payload = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-      catch { throw new AgatApiError("INVALID_RESPONSE", "Agat returned a non-JSON response", response.status); }
+      catch {
+        // Reverse proxies can reject credentials before the JSON API sees a request.
+        if (response.status !== 401 && response.status !== 403) {
+          throw new AgatApiError("INVALID_RESPONSE", "Agat returned a non-JSON response", response.status);
+        }
+      }
       if (!response.ok) {
         const detail = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
-        let message = typeof detail.error === "string" ? detail.error.slice(0, 2_000) : `Agat returned HTTP ${response.status}`;
-        for (const secret of [token, admin]) if (secret) message = message.replaceAll(secret, "[redacted]");
+        let message = typeof detail.error === "string" ? detail.error : `Agat returned HTTP ${response.status}`;
+        // Include enough lookahead to redact a credential that straddles the display limit.
+        const secret = token || admin;
+        if (secret) message = message.slice(0, 2_000 + secret.length).replaceAll(secret, "[redacted]");
+        message = message.slice(0, 2_000);
         throw new AgatApiError(response.status === 401 ? "UNAUTHENTICATED" : response.status === 403 ? "FORBIDDEN" : "HTTP_ERROR", message, response.status);
       }
       return payload;

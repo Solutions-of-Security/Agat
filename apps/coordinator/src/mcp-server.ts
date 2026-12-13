@@ -7,7 +7,7 @@ const apiTool: Tool = {
   name: "agat_api", description: "Call any JSON dashboard API relative to /api/v1 using the configured identity and project. "
     + "Use this for operations not covered by named tools. Backend role checks apply to each method and path. Worker/internal APIs and custom headers are unavailable.",
   inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST", "PATCH", "PUT", "DELETE"] },
-    path: { type: "string", pattern: "^/", description: "Dashboard path relative to /api/v1, for example /settings/data-policy" },
+    path: { type: "string", pattern: "^/", description: "Dashboard path relative to /api/v1, for example /deployment" },
     body: { type: "object" } }, required: ["method", "path"], additionalProperties: false },
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 };

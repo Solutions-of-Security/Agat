@@ -41,6 +41,16 @@ test("CLI executes tasks and processes with caller identity, JSON input and acti
   assert.equal(JSON.parse(list.stdout).agents.some((agent: { id: string }) => agent.id === f.agentId), true);
   assert.equal(list.stdout.includes("Private beta"), false);
   const a2a = await command(["api", "GET", "/a2a", ...connection]); assert.equal(a2a.code, 0, a2a.stderr);
+  const deployment = await command(["api", "GET", "/deployment", ...connection]);
+  assert.equal(deployment.code, 0, deployment.stderr);
+  assert.equal(JSON.parse(deployment.stdout).profile, "lite");
+  for (const args of [["runs", "replay", "absent"], ["call", "agents.list"]]) {
+    const invalid = await command([...args, "--data", "null", ...connection]);
+    assert.equal(invalid.code, 2, invalid.stderr);
+    assert.equal(JSON.parse(invalid.stderr).error.code, "USAGE");
+  }
+  const absent = await command(["runs", "replay", f.foreignRunId, "--data", "{}", ...connection]);
+  assert.equal(absent.code, 5, absent.stderr);
   const inputFile = path.join(dir, "input.txt"); await writeFile(inputFile, "Task from a file");
   const created = await command(["run", "--agent", f.agentId, "--input", `@${inputFile}`, "--name", "CLI test", ...connection]);
   assert.equal(created.code, 0, created.stderr);
