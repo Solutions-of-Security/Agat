@@ -263,7 +263,8 @@ npm run typecheck
 npm test
 npm run build
 python3 workers/agat_worker.py --help
-python3 -m py_compile workers/agat_worker.py workers/web_tools.py workers/telemetry.py
+python3 -m compileall -q workers
+python3 -m unittest discover -s scripts/test -p 'test_worker_distribution.py'
 PYTHONPATH=workers python3 -m unittest discover -s workers -p 'test_*.py' -v
 ```
 
