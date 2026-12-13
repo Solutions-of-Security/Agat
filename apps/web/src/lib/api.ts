@@ -138,14 +138,15 @@ export function provideAdminToken(token: string | null): void {
   resolve?.(normalized || null);
 }
 
-async function authorizedFetch(path: string, init?: RequestInit, retryAuth = true): Promise<Response> {
+async function authorizedFetch(path: string, init?: RequestInit, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
   const token = localAuthEnabled() ? null : window.localStorage.getItem(TOKEN_KEY);
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
   const bearer = await accessToken();
   if (bearer) headers.set("authorization", `Bearer ${bearer}`);
   else if (token) headers.set("x-agat-admin-token", token);
-  headers.set("x-agat-project-id", activeProjectId());
+  if (projectId !== activeProjectId()) throw new DOMException("Активный проект изменился", "AbortError");
+  headers.set("x-agat-project-id", projectId);
   if (localAuthEnabled() && csrfToken() && !["GET", "HEAD"].includes(init?.method ?? "GET")) headers.set("x-agat-csrf-token", csrfToken()!);
 
   const response = await fetch(`${API_ROOT}${path}`, { ...init, credentials: "same-origin", headers });
@@ -153,7 +154,7 @@ async function authorizedFetch(path: string, init?: RequestInit, retryAuth = tru
   if (response.status === 401 && retryAuth && !oidcEnabled() && !localAuthEnabled()) {
     window.localStorage.removeItem(TOKEN_KEY);
     const entered = await requestAdminToken();
-    if (entered) return authorizedFetch(path, init, false);
+    if (entered) return authorizedFetch(path, init, false, projectId);
   }
   return response;
 }

@@ -23,7 +23,7 @@ cleanup() {
     printf 'Disposable DR topology сохранена с prefix %s\n' "${prefix}" >&2
     return
   fi
-  docker rm --force "${primary}" "${standby}" "${pitr}" >/dev/null 2>&1 || true
+  docker rm --force --volumes "${primary}" "${standby}" "${pitr}" >/dev/null 2>&1 || true
   docker network rm "${network}" >/dev/null 2>&1 || true
   docker volume rm "${archive_volume}" "${backup_volume}" "${standby_volume}" "${pitr_volume}" >/dev/null 2>&1 || true
 }

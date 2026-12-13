@@ -6507,7 +6507,7 @@ export class AgatStore {
           const maxFiles = Math.max(1, Math.min(8, Number(row.max_files)));
           const maxFileBytes = Math.max(1_024, Math.min(2_000_000, Number(row.max_file_bytes)));
           const candidates = this.db.prepare(`
-            SELECT * FROM artifacts
+            SELECT id, name, media_type, size_bytes, sha256 FROM artifacts
             WHERE run_id = ? AND kind = 'agent_artifact'
             ORDER BY created_at ASC, name ASC LIMIT ?
           `).all(String(row.run_id), maxFiles) as Row[];
@@ -13603,10 +13603,10 @@ export class AgatStore {
     runId: string,
     input: ReplayRunInput,
     projectId = "default",
-  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } {
+  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } | null {
     const project = this.requireProject(projectId);
     const source = this.db.prepare("SELECT * FROM runs WHERE id = ? AND project_id = ?").get(runId, project) as Row | undefined;
-    if (!source) throw new Error("Запуск не найден");
+    if (!source) return null;
     if (!["completed", "failed", "cancelled"].includes(String(source.status))) {
       throw new Error("Replay доступен только для завершённого запуска");
     }
@@ -14216,9 +14216,35 @@ export class AgatStore {
     });
   }
 
+  // The PostgreSQL bridge serializes BYTEA as base64. Keep each response
+  // below its 1 MiB minimum buffer, even for a batch of large artifacts.
+  private postgresArtifactPayload(row: Row, projectId: string): Buffer {
+    const chunkSize = 512 * 1024;
+    const size = Number(row.size_bytes);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Некорректный размер артефакта");
+    const read = this.db.prepare(`
+      SELECT substr(a.content_blob, ?, ?) AS chunk FROM artifacts a JOIN runs r ON r.id = a.run_id
+      WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 'postgresql'
+        AND a.storage_state = 'ready' AND a.sha256 = ? AND a.size_bytes = ?
+    `);
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
+    do {
+      const chunk = read.get(offset + 1, chunkSize, String(row.id), projectId, String(row.sha256), size)?.chunk;
+      if (!(chunk instanceof Uint8Array) || chunk.byteLength !== Math.min(chunkSize, size - offset)) {
+        throw new Error("PostgreSQL artifact payload отсутствует или изменился");
+      }
+      chunks.push(chunk);
+      offset += chunk.byteLength;
+    } while (offset < size);
+    return Buffer.concat(chunks);
+  }
+
   getArtifactDownload(artifactId: string, projectId = "default"): { artifact: Record<string, unknown>; filePath: string } | null {
     const row = this.db.prepare(`
-      SELECT a.* FROM artifacts a JOIN runs r ON r.id = a.run_id
+      SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")},
+             a.object_bucket, a.object_key, a.object_version_id, r.project_id AS run_project_id
+      FROM artifacts a JOIN runs r ON r.id = a.run_id
       WHERE a.id = ? AND r.project_id = ?
     `).get(artifactId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || row.storage_state !== "ready") return null;
@@ -14269,8 +14295,7 @@ export class AgatStore {
     }
     let bytes: Buffer;
     if (storageBackend === "postgresql") {
-      if (!(row.content_blob instanceof Uint8Array)) throw new Error("PostgreSQL artifact payload отсутствует");
-      bytes = Buffer.from(row.content_blob);
+      bytes = this.postgresArtifactPayload(row, String(row.run_project_id));
     } else if (storageBackend === "s3") {
       if (!this.artifactObjectStore) throw new Error("S3 Artifact Store недоступен");
       if (row.object_bucket !== this.artifactObjectBucket || typeof row.object_key !== "string") {
@@ -14369,7 +14394,8 @@ export class AgatStore {
     if (this.artifactStoreDriver !== "s3" || !this.artifactObjectStore) throw new Error("S3 Artifact Store не настроен");
     const boundedLimit = clampInteger(limit, 1, 200, 20);
     const rows = this.db.prepare(`
-      SELECT a.*, r.project_id, r.residency_domain FROM artifacts a
+      SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
+             r.project_id, r.residency_domain FROM artifacts a
       JOIN runs r ON r.id = a.run_id
       WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL
       ORDER BY a.created_at, a.id LIMIT ?
@@ -14377,8 +14403,7 @@ export class AgatStore {
     let migrated = 0;
     let bytes = 0;
     for (const row of rows) {
-      if (!(row.content_blob instanceof Uint8Array)) throw new Error(`Artifact ${row.id} content_blob отсутствует`);
-      const payload = Buffer.from(row.content_blob);
+      const payload = this.postgresArtifactPayload(row, String(row.project_id));
       const sha256 = String(row.sha256);
       if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
         throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);

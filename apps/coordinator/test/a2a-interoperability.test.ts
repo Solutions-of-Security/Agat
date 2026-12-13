@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync } from "node:crypto";
+import { createHash, createSign, generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
 import os from "node:os";
@@ -137,10 +137,12 @@ describe("A2A 1.4 interoperability", () => {
     }]);
 
     const completed = store.getA2ATask(endpoint.id, task.id, 1, true) as {
-      artifacts: Array<{ parts: Array<{ raw?: string; mediaType: string }> }>;
+      artifacts: Array<{ parts: Array<{ raw?: string; mediaType: string }>; metadata?: { sha256: string; bytes: number } }>;
     };
     const binary = completed.artifacts.find((artifact) => artifact.parts[0]?.mediaType === "image/png");
     assert.equal(binary?.parts[0]?.raw, outputBytes.toString("base64"));
+    assert.equal(binary?.metadata?.sha256, createHash("sha256").update(outputBytes).digest("hex"));
+    assert.equal(binary?.metadata?.bytes, outputBytes.length);
   });
 
   it("keeps push credentials encrypted and advances a durable retry outbox by task state", () => {
