@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkedRun, traceArtifacts } from "./helpers/process-results.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -59,7 +60,7 @@ test("HTTP file-only and mixed starts sanitize uploaded contents and preserve au
     const url = `http://127.0.0.1:${address.port}/api/v1/processes/${definition.id}/start`;
     const headers = { "content-type": "application/json", "x-agat-admin-token": "input-files-test-only" };
     const source = "Иванов Иван Иванович; user@example.org; ООО «Пример»; цена: 150 руб.";
-    const request = (body: unknown, extra = headers) => fetch(url, { method: "POST", headers: extra, body: JSON.stringify(body) });
+    const request = (body: unknown, extra: Record<string, string> = headers) => fetch(url, { method: "POST", headers: extra, body: JSON.stringify(body) });
     assert.equal((await request({ files: [file("test.txt", source)], version: 1 }, { "content-type": "application/json" })).status, 401);
     assert.equal((await request({ files: [file("test.txt", source)], version: 1 }, { ...headers, "x-agat-project-id": "other" })).status, 404);
     assert.equal((await request({ files: [file("test.exe", source)], version: 1 })).status, 400);
@@ -68,14 +69,14 @@ test("HTTP file-only and mixed starts sanitize uploaded contents and preserve au
       const response = await request({ input, files: [file("Иванов-Пример.txt", source)], version: 1, startMode: "now", resultDestination: "artifacts" });
       assert.equal(response.status, 201, await response.clone().text());
       const instance = await response.json() as { id: string; runId: string };
-      const run = store.getRun(instance.runId)!;
+      const run = checkedRun(store.getRun(instance.runId));
       assert.equal(run.status, "waiting_approval");
       assert.doesNotMatch(run.stages[0]!.output!, /Иванов|user@|Пример|150/);
       if (input) assert.match(run.stages[0]!.output!, /12 документов/);
-      assert.equal(store.getRunTrace(instance.runId)!.artifacts.filter(item => item.kind === "result").length, 0);
+      assert.equal(traceArtifacts(store.getRunTrace(instance.runId)).filter(item => item.kind === "result").length, 0);
       store.decideApproval(run.stages.find(stage => stage.kind === "approval")!.id, true);
       assert.equal(store.getRun(instance.runId)!.status, "completed");
-      const artifact = store.getRunTrace(instance.runId)!.artifacts.find(item => item.kind === "sanitized_file")!;
+      const artifact = traceArtifacts(store.getRunTrace(instance.runId)).find(item => item.kind === "sanitized_file")!;
       assert.equal(artifact.name, "document_001.txt");
       const content = fs.readFileSync(path.join(root, artifact.relativePath), "utf8");
       assert.ok(run.stages[0]!.output!.includes(content));

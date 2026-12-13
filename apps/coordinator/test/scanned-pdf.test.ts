@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkedRun, traceArtifacts } from "./helpers/process-results.js";
 import test from "node:test";
 import { createCanvas } from "@napi-rs/canvas";
 import { PDFDocument } from "pdf-lib";
@@ -78,14 +79,14 @@ test("HTTP accepts scans into human review and rejects unreadable pages without 
     });
     const accepted = await request(await scannedPdfFixture()); assert.equal(accepted.status, 201, await accepted.clone().text());
     const instance = await accepted.json() as { runId: string };
-    const run = store.getRun(instance.runId)!; assert.equal(run.status, "waiting_approval");
+    const run = checkedRun(store.getRun(instance.runId)); assert.equal(run.status, "waiting_approval");
     clean(run.stages.find(stage => stage.kind === "data_sanitization")!.output!);
     assert.match(run.input, /Иванов Иван Иванович/);
-    assert.equal(store.getRunTrace(instance.runId)!.artifacts.length, 0);
+    assert.equal(traceArtifacts(store.getRunTrace(instance.runId)).length, 0);
     const rejected = await request(await scannedPdfFixture({ unreadable: true }));
     assert.equal(rejected.status, 400); assert.match(await rejected.text(), /OCR|распознать/);
     assert.equal(store.listProcessInstances().length, 1);
     store.decideApproval(run.stages.find(stage => stage.kind === "approval")!.id, false);
-    assert.equal(store.getRunTrace(instance.runId)!.artifacts.length, 0);
+    assert.equal(traceArtifacts(store.getRunTrace(instance.runId)).length, 0);
   } finally { server.closeAllConnections(); if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); store.close(); }
 });
