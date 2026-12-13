@@ -143,6 +143,9 @@ def main():
     # Sampling uses its own short-lived ps child; those are excluded from the
     # helper inventory. Embedding helpers are observed at Popen return inside
     # their embed call; primary HTTP helpers are outside embedding resource totals.
+    # Heartbeats discover optional runtimes. Profiling their cold imports can
+    # exhaust the first lease deadline before any worker request is sent.
+    agat_worker.supported_agent_runtimes()
     before = len(os.listdir('/dev/fd'))
     sampler = threading.Thread(target=sample, name='embedding-rag-rss')
     began = time.monotonic_ns()

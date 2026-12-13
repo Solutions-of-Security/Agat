@@ -37,6 +37,9 @@ function database(instanceId: string, artifactsDir: string, artifactStoreDriver:
       tenantUrl,
       roleMode: "runtime",
       applicationName: instanceId,
+      // The application allows a worker artifact whose base64 representation
+      // is larger than the smallest PostgreSQL response buffer.
+      responseBytes: 1_048_576,
       poolMax: 2,
       connectTimeoutMs: 5_000,
       idleTimeoutMs: 5_000,
@@ -71,7 +74,7 @@ function database(instanceId: string, artifactsDir: string, artifactStoreDriver:
   });
 }
 
-function createArtifact(store: AgatStore, suffix: string): { projectId: string; runId: string; artifactId: string; content: string } {
+function createArtifact(store: AgatStore, suffix: string, content = `content-${suffix}-${randomUUID()}`): { projectId: string; runId: string; artifactId: string; content: string } {
   const projectId = `artifact-${suffix}`;
   store.createProject({
     id: projectId,
@@ -98,7 +101,6 @@ function createArtifact(store: AgatStore, suffix: string): { projectId: string; 
   }, projectId);
   const lease = store.leaseNext(node.id);
   assert.ok(lease);
-  const content = `content-${suffix}-${randomUUID()}`;
   store.completeLease(node.id, lease.leaseId, "completed", [
     { name: "evidence.txt", mediaType: "text/plain", content },
   ]);
@@ -129,11 +131,15 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
     bytea.updateModelRouterPolicy({ enabled: false });
     let legacy: ReturnType<typeof createArtifact>;
     try {
-      legacy = createArtifact(bytea, randomUUID().slice(0, 8));
-      const metadata = runWithPostgresSystemScope(() => bytea.db.prepare("SELECT storage_backend, content_blob FROM artifacts WHERE id = ?")
+      legacy = createArtifact(bytea, randomUUID().slice(0, 8), "Ж".repeat(399_999) + "!!");
+      const metadata = runWithPostgresSystemScope(() => bytea.db.prepare("SELECT storage_backend, length(content_blob) AS bytes FROM artifacts WHERE id = ?")
         .get(legacy.artifactId));
       assert.equal(metadata?.storage_backend, "postgresql");
-      assert.ok(metadata?.content_blob instanceof Uint8Array);
+      assert.equal(Number(metadata?.bytes), 800_000);
+      assert.equal(bytea.getArtifactDownload(legacy.artifactId, "default"), null);
+      const download = bytea.getArtifactDownload(legacy.artifactId, legacy.projectId);
+      assert.ok(download);
+      assert.equal(fs.readFileSync(download.filePath, "utf8"), legacy.content);
     } finally {
       runWithPostgresSystemScope(() => bytea.close());
     }

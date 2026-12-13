@@ -11,7 +11,7 @@ system_password="system-region-loss-test"
 tenant_password="tenant-region-loss-test"
 
 cleanup() {
-  docker rm --force "${postgres_container}" >/dev/null 2>&1 || true
+  docker rm --force --volumes "${postgres_container}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
