@@ -127,6 +127,9 @@ def main() -> int:
                 active_requests[thread_id]["status"] = frame.f_locals["status"]
 
     config = agat_worker.parse_args()
+    # Heartbeats discover optional runtimes. Profiling their cold imports can
+    # exhaust the first lease deadline before any worker request is sent.
+    agat_worker.supported_agent_runtimes()
     try:
         sys.setprofile(observe)
         threading.setprofile(observe)

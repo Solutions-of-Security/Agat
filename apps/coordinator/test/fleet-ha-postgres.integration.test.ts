@@ -303,6 +303,28 @@ async function stageMaintenanceFixture(replicas: number) {
   }
 }
 
+// Stop dependants first, but never leave a database client or a listening
+// socket behind when an earlier shutdown times out. One leaked worker used
+// to exhaust the role's connection budget across subsequent test cases.
+async function releaseResources(...steps: Array<() => unknown>) {
+  const errors: unknown[] = [];
+  for (const release of steps) {
+    try { await release(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Embedding fixture cleanup failed");
+}
+
+async function closeWorkerFixture(
+  fixture: Awaited<ReturnType<typeof embeddingLeaseFixture>>, collection: string, model: http.Server,
+  ...stops: Array<() => unknown>
+) {
+  await releaseResources(...stops,
+    () => { model.closeAllConnections(); return new Promise<void>(resolve => model.close(() => resolve())); },
+    () => fixture.first.deleteKnowledgeCollection(collection, fixture.project),
+    () => fixture.close(),
+  );
+}
+
 async function embeddingLeaseFixture(replicas = 1, options: { content?: string; chunkSize?: number; chunkOverlap?: number } = {}) {
   const suffix = randomUUID().slice(0, 8), project = `embedding-lease-${suffix}`;
   const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-embedding-lease-"));
@@ -375,8 +397,12 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
     return { first, writer, children, pending, artifacts, project, worker, other, collection, document, lease, jobId, results,
       post, waitForLock, job, doc, indexed, events, assertReady, recover, health, maintenanceAfter,
       close: async () => {
-        await writer.query("ROLLBACK").catch(() => {}); await Promise.all(children.map(child => child.stop())); await Promise.allSettled(pending);
-        first.markWorkerPoolOffline(project); first.deleteKnowledgeCollection(collection, project); await writer.end(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+        await releaseResources(
+          () => writer.query("ROLLBACK"), ...children.map(child => () => child.stop()),
+          () => Promise.allSettled(pending), () => first.markWorkerPoolOffline(project),
+          () => first.deleteKnowledgeCollection(collection, project), () => writer.end(),
+          () => first.close(), () => fs.rmSync(artifacts, { recursive: true, force: true }),
+        );
       } };
   } catch (error) {
     await writer.query("ROLLBACK").catch(() => {}); await Promise.all(children.map(child => child.stop()));
@@ -387,6 +413,17 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("releases the remaining resources in order after a worker drain fails", async () => {
+    const released: string[] = [];
+    const timeout = new Error("worker timeout");
+    await assert.rejects(releaseResources(
+      async () => { released.push("worker"); throw timeout; },
+      () => released.push("server"),
+      async () => { released.push("database"); },
+    ), (error: unknown) => error instanceof AggregateError && error.errors[0] === timeout);
+    assert.deepEqual(released, ["worker", "server", "database"]);
   });
 
   it("serializes report pack installs and extraction reviews across real coordinator replicas with tenant RLS", async () => {
@@ -1627,14 +1664,11 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       finally {
         releaseSecond();
-        const errors: unknown[] = [];
-        const cleanup = [() => worker?.stop(), () => successor?.stop(), () => child?.stop(),
-          () => { model.closeAllConnections(); return new Promise<void>(resolve => model.close(() => resolve())); },
-          () => f.first.deleteKnowledgeCollection(collection, f.project), () => f.close()];
-        for (const release of cleanup) { try { await release(); } catch (error) { errors.push(error); } }
-        if (errors.length) {
-          context.diagnostic(`Idle worker cleanup errors: ${errors.map(error => String(error)).join("; ")}`);
-          if (!testFailed) throw new AggregateError(errors, "Idle worker cleanup failed");
+        try {
+          await closeWorkerFixture(f, collection, model, () => worker?.stop(), () => successor?.stop(), () => child?.stop());
+        } catch (error) {
+          context.diagnostic(`Idle worker cleanup errors: ${error instanceof AggregateError ? error.errors.join("; ") : String(error)}`);
+          if (!testFailed) throw error;
         }
       }
     });
@@ -1754,9 +1788,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       finally {
         for (const timer of trickles) clearInterval(timer);
         for (const response of heldResponses) { if (!response.destroyed) response.end("e".repeat(12 * 1024)); }
-        await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => worker?.stop(), () => child?.stop());
       }
     });
   });
@@ -1910,9 +1942,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}\n${successor?.diagnostic() ?? "Successor did not start"}`); throw error; }
       finally {
-        releaseModel(); await worker?.stop(); await successor?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, releaseModel, () => worker?.stop(), () => successor?.stop(), () => child?.stop());
       }
     });
   });
@@ -2011,9 +2041,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         if (!disconnected) for (const helper of worker?.helpers() ?? []) {
           try { process.kill(helper.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
         }
-        firstResponse?.destroy(); await worker?.stop(); await successor?.stop(); await child?.stop();
-        model.closeAllConnections(); await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => firstResponse?.destroy(),
+          () => worker?.stop(), () => successor?.stop(), () => child?.stop());
       }
     });
   });
@@ -2110,9 +2139,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}`); throw error; }
       finally {
-        releaseModel(); await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, releaseModel, () => worker?.stop(), () => child?.stop());
       }
     });
   });
@@ -2242,9 +2269,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await child.stop(), { code: 0, signal: null });
       } catch (error) { context.diagnostic(`${child?.diagnostic() ?? "Main did not start"}\n${worker?.diagnostic() ?? "Worker did not start"}`); throw error; }
       finally {
-        await proxy.close(); await worker?.stop(); await child?.stop(); model.closeAllConnections();
-        await new Promise<void>(resolve => model.close(() => resolve()));
-        f.first.deleteKnowledgeCollection(collection, f.project); await f.close();
+        await closeWorkerFixture(f, collection, model, () => proxy.close(), () => worker?.stop(), () => child?.stop());
       }
     });
   });
