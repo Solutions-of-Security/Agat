@@ -151,6 +151,11 @@ test("prepared file results survive coordinator recovery and replay, and are sav
     const files = [file("source.txt", source), file("source.md", source)];
     const body = await prepareProcessStartInput({ files, version: 1, resultDestination: "artifacts" });
     const prepared = await preparePreservedFileOutput({ ...input(files), processInput: body.input });
+    for (const mismatch of [{ nodeId: "other" }, { settingsSha256: "different" }, { inputSha256: "different" }]) {
+      assert.throws(() => store.startProcess(String(definition.id), body, "default", undefined, { ...prepared, ...mismatch }),
+        /Подготовленные файлы не соответствуют/);
+      assert.equal(store.listProcessInstances().length, 0);
+    }
     const instance = store.startProcess(String(definition.id), body, "default", undefined, prepared)!;
     assert.equal(store.getRunTrace(String(instance.runId))!.artifacts.length, 0);
     store.close(); store = new AgatStore(path.join(root, "state.db"), options);

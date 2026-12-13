@@ -37,7 +37,7 @@ import {
 import { exportProcessBpmn as serializeProcessBpmn, importProcessBpmn as parseProcessBpmn } from "./process-bpmn.js";
 import { diffProcessDocuments } from "./process-versioning.js";
 import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process-catalog.js";
-import { fileInputSha256, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
+import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
@@ -10730,7 +10730,6 @@ export class AgatStore {
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcess(processId, { version, knowledgeCollectionIds }, project, context)!;
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      if (files && (files.inputSha256 !== fileInputSha256(processInput) || input.startNodeId)) throw new Error("Подготовленные файлы не соответствуют входу процесса");
       const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version });
       return instance;
@@ -10765,6 +10764,14 @@ export class AgatStore {
         .get(processId, version) as Row | undefined;
       if (!versionRow) throw new Error("Опубликованная версия процесса не найдена");
       const graph = parseJson<ProcessGraph>(versionRow.graph_json, { nodes: [], edges: [] });
+      if (options.files) {
+        const sanitizer = fileSanitizationNode(graph);
+        if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
+          || options.files.inputSha256 !== fileInputSha256(processInput)
+          || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
+          throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
+        }
+      }
       const inputContract = graph.nodes.find((node) => node.type === "start")?.config.inputContract;
       const inputReceipt = inputContract === undefined ? null : (() => {
         normalizeBusinessInputContract(inputContract);

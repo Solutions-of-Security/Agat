@@ -43,7 +43,7 @@ test("invalid types, unsupported files, corrupt encodings and all input limits f
   await assert.rejects(prepareProcessStartInput({ files: [file("blank.txt", " \n ")] }), /не содержит текста/);
 });
 
-test("HTTP file-only and mixed starts sanitize uploaded contents and preserve auth, project scope and approval", async () => {
+test("HTTP file-only and mixed starts sanitize uploaded contents and preserve auth, project scope and approval", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agat-input-files-"));
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: root });
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "input-files-test-only",
@@ -81,6 +81,24 @@ test("HTTP file-only and mixed starts sanitize uploaded contents and preserve au
       assert.ok(run.stages[0]!.output!.includes(content));
       assert.doesNotMatch(content, /Иванов|user@|Пример|150|Объём/);
     }
+
+    // Publish a different configuration after file preparation and immediately
+    // before the transactional start, without depending on OCR timings.
+    const start = store.startProcess.bind(store);
+    t.mock.method(store, "startProcess", (...args: Parameters<typeof start>) => {
+      const changed = structuredClone(graph);
+      changed.nodes.find(node => node.type === "data_sanitization")!.config.sanitization!.commercial = false;
+      store.updateProcess(String(definition.id), { name: "File input", graph: changed });
+      store.publishProcess(String(definition.id));
+      return start(...args);
+    }, { times: 1 });
+    const response = await request({ files: [file("source.txt", source)], resultDestination: "artifacts" });
+    assert.equal(response.status, 201, await response.clone().text());
+    const instance = await response.json() as { processVersion: number; runId: string };
+    assert.equal(store.getProcess(String(definition.id))!.publishedVersion, 2);
+    assert.equal(instance.processVersion, 1);
+    assert.equal(store.getRun(instance.runId)!.status, "waiting_approval");
+    assert.equal((await request({ version: null, input: source })).status, 400);
   } finally {
     server.closeAllConnections();
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));

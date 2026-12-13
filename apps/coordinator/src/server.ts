@@ -2192,18 +2192,24 @@ export function createCoordinatorServer(
         const definition = store.getProcess(startProcessId, auth.projectId);
         if (!definition) throw new HttpError(404, "Процесс не найден");
         const raw = await readJson<StartProcessFileInput>(request, PROCESS_INPUT_JSON_LIMIT_BYTES);
+        if (raw?.version !== undefined && (!Number.isSafeInteger(raw.version) || raw.version < 1)) {
+          throw new HttpError(400, "Версия процесса должна быть положительным целым числом");
+        }
+        // Parsing or OCR may outlive a concurrent publication. Bind the
+        // transaction to the same version that selected the file processor.
         const version = raw?.version ?? Number(definition.publishedVersion);
         const document = store.getProcessVersion(startProcessId, version, auth.projectId);
         const sanitizer = document ? fileSanitizationNode(document.graph as import("./types.js").ProcessGraph) : null;
-        if (sanitizer && raw.files?.length && raw.startNodeId) throw new HttpError(400, "Очистка файлов требует полного запуска со стартового шага");
+        if (sanitizer && raw?.files?.length && raw.startNodeId) throw new HttpError(400, "Очистка файлов требует полного запуска со стартового шага");
         let body: Awaited<ReturnType<typeof prepareProcessStartInput>>;
         let files: PreparedSanitizationFiles | undefined;
-        if (sanitizer && raw.files?.length) {
+        if (sanitizer && raw?.files?.length) {
           const { settings, input } = validateProcessStartInput(raw);
           const prepared = await preparePreservedFileStart({ files: raw.files, text: input, nodeId: sanitizer.id, config: sanitizer.config.sanitization! });
           body = { ...settings, input: prepared.input }; files = prepared.files;
         } else body = await prepareProcessStartInput(raw);
-        const instance = store.startProcess(startProcessId, body, auth.projectId, scenarioContext(auth.projectId), files);
+        if (raw.files?.length) requestAuthorizationGuards.get(request)?.();
+        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, scenarioContext(auth.projectId), files);
         if (!instance) throw new HttpError(404, "Процесс не найден");
         const instanceId = String(instance.id);
         try {
