@@ -62,7 +62,15 @@ class WorkerProbeTrackingTests(unittest.TestCase):
         thread.start()
         url = f"http://127.0.0.1:{server.server_port}"
 
+        discovery_profiles = []
+
+        def discover_runtimes():
+            discovery_profiles.append(sys.getprofile())
+            return ["single"]
+
         def loop(_config):
+            self.assertIsNotNone(sys.getprofile())
+            self.assertEqual(discovery_profiles, [None], "Discover optional dependencies before profiling the worker")
             with ExitStack() as stack:
                 pool = stack.enter_context(EmbeddingSessionPool(2)) if mode == "session" else None
                 client = agat_worker.LocalModelClient(f"{url}/v1", "", embedding_request=pool.request if pool else None)
@@ -82,6 +90,7 @@ class WorkerProbeTrackingTests(unittest.TestCase):
 
         try:
             with tempfile.TemporaryDirectory(dir=ROOT / "docs", prefix="embedding-probe-tracking-") as directory, \
+                    patch.object(agat_worker, "supported_agent_runtimes", side_effect=discover_runtimes), \
                     patch.object(agat_worker, "worker_loop", side_effect=loop), redirect_stdout(io.StringIO()) as output, \
                     patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
                 if kind == "rag":

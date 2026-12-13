@@ -106,6 +106,9 @@ def main():
             control_errors.append(type(error).__name__)
             emit('control_error', {'error': type(error).__name__})
 
+    # Heartbeats discover optional runtimes. Profiling their cold imports can
+    # exhaust the first lease deadline before any worker request is sent.
+    agat_worker.supported_agent_runtimes()
     before = len(os.listdir('/dev/fd'))
     controller = threading.Thread(target=control, name='embedding-probe-control', daemon=True)
     began, exit_code, failure = time.monotonic_ns(), None, None
