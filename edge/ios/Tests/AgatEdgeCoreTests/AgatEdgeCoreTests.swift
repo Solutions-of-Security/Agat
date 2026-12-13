@@ -50,6 +50,27 @@ final class AgatEdgeCoreTests: XCTestCase {
         XCTAssertNoThrow(try EdgeConfiguration(coordinatorURL: url, nodeName: "iphone", modelName: "edge"))
     }
 
+    func testLeaseMemoryIsIncludedInContextAndCountsAgainstThePromptLimit() throws {
+        let data = Data("""
+        {
+          "leaseId": "lease", "expiresAt": "2026-12-12T21:30:00Z",
+          "run": {"id": "run", "name": "task", "input": "Summarize"},
+          "agent": {"id": "agent", "name": "Editor", "runtime": "single", "systemPrompt": "Review"},
+          "context": [{"agentName": "Collector", "output": "Outline"}],
+          "mcpTools": [],
+          "knowledge": {"groups": [], "memory": [{"id": "memo", "content": "Пиши кратко"}]}
+        }
+        """.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let lease = try decoder.decode(EdgeLease.self, from: data)
+        let expected = "<|system|>\nReview\n<|context|>\nCollector: Outline\nmemory: Пиши кратко\n<|user|>\nSummarize\n<|assistant|>\n"
+        XCTAssertEqual(try LeasePromptBuilder.build(lease), expected)
+        XCTAssertThrowsError(try LeasePromptBuilder.build(lease, maximumUTF8Bytes: expected.utf8.count - 1)) { error in
+            XCTAssertEqual(error as? LeasePromptError, .tooLarge)
+        }
+    }
+
     func testAttestationBindingIsStableAndFullyBound() {
         let challenge = EnrollmentChallenge(
             schemaVersion: 1,

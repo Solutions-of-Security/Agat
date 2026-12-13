@@ -11,6 +11,10 @@
 
 Native edge принимает только обычный agent stage с runtime `single/tool_loop_v1`, concurrency не выше четырёх и без MCP tools, HTTP activity или embedding job. Фактические клиенты публикуют concurrency `1`. Coordinator применяет эти ограничения независимо от заявленных клиентом capabilities, поэтому device credential не превращается в общий worker credential с доступом к secrets или side effects.
 
+Запуски с выбранными коллекциями знаний требуют поиска по векторам.
+Координатор исключает мобильные узлы из выбора для таких задач. Записи памяти
+проекта или агента, уже переданные в задании, доступны и без поиска.
+
 PWA не получает background inference. На iOS время запуска `BGProcessingTask` выбирает ОС, а не приложение; Apple прямо описывает background tasks как планируемую системой возможность, а не постоянный сервис. На Android foreground service требует видимое уведомление, явный пользовательский старт и соблюдение актуальных ограничений запуска. Источники: [Apple Background Tasks](https://developer.apple.com/documentation/backgroundtasks/choosing-background-strategies-for-your-app), [BGProcessingTaskRequest](https://developer.apple.com/documentation/backgroundtasks/bgprocessingtaskrequest), [Android foreground service changes](https://developer.android.com/develop/background-work/services/fgs/changes).
 
 В адресе координатора укажите схему, хост и при необходимости порт от 1 до 65535.

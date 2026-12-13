@@ -626,6 +626,11 @@ interface StoredModelBenchmark {
   lastObservedAt: string;
 }
 
+function acceptsAutomaticWork(metrics: WorkerMetrics): boolean {
+  return (metrics.cpuPercent ?? 0) < 90 && (metrics.memoryPercent ?? 0) < 92
+    && !(metrics.onBattery && (metrics.batteryPercent ?? 100) < 30);
+}
+
 interface RoutingNode {
   row: Row;
   models: string[];
@@ -9167,11 +9172,7 @@ export class AgatStore {
       `).get() as Row).count);
       const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
       if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
-      if (schedulerMode === "auto") {
-        const metrics = parseJson<WorkerMetrics>(node.metrics_json, {});
-        if ((metrics.cpuPercent ?? 0) >= 90 || (metrics.memoryPercent ?? 0) >= 92) return null;
-        if (metrics.onBattery && (metrics.batteryPercent ?? 100) < 30) return null;
-      }
+      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
       const jobs = this.db.prepare(`
         SELECT j.*, c.name AS collection_name, c.embedding_model,
           d.name AS document_name, p.allowed_regions_json, p.max_running_tasks
@@ -10531,7 +10532,7 @@ export class AgatStore {
     const nodes = this.availableRoutingNodes(verifiedNodeIds).filter((node) => String(node.row.credential_state ?? "active") === "active"
       && (verifiedNodeIds ? verifiedNodeIds.has(String(node.row.id)) : this.workerEligibleForRollout(node.row, project))
       && parseJson<string[]>(projectRow.allowed_regions_json, []).includes(String(node.row.region))
-      && (schedulerMode !== "auto" || ((node.metrics.cpuPercent ?? 0) < 90 && (node.metrics.memoryPercent ?? 0) < 92 && !(node.metrics.onBattery && (node.metrics.batteryPercent ?? 100) < 30))));
+      && (schedulerMode !== "auto" || acceptsAutomaticWork(node.metrics)));
     const embeddingModels = [...new Set(knowledge.map((row) => String(row.embedding_model)))];
     const projectTools = this.mcpLeaseTools(project);
     const router = this.getModelRouterPolicy();
@@ -12255,11 +12256,7 @@ export class AgatStore {
       const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
       if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
 
-      if (schedulerMode === "auto") {
-        const metrics = parseJson<WorkerMetrics>(node.metrics_json, {});
-        if ((metrics.cpuPercent ?? 0) >= 90 || (metrics.memoryPercent ?? 0) >= 92) return null;
-        if (metrics.onBattery && (metrics.batteryPercent ?? 100) < 30) return null;
-      }
+      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
 
       const models = new Set(parseJson<string[]>(node.models_json, []));
       const agentRuntimes = new Set(
@@ -12337,7 +12334,12 @@ export class AgatStore {
         .all(nowIso(), this.region, this.residencyDomain) as Row[];
 
       const modelRouterPolicy = this.getModelRouterPolicy();
-      const routingNodes = modelRouterPolicy.enabled ? this.availableRoutingNodes() : [];
+      const routingNodes = modelRouterPolicy.enabled ? this.availableRoutingNodes().filter(item =>
+        String(item.row.credential_state ?? "active") === "active"
+        && (schedulerMode !== "auto" || acceptsAutomaticWork(item.metrics))) : [];
+      // A preferred node that cannot accept the stage would prevent every
+      // other worker from claiming it. Check rollout once per project per poll.
+      const eligibleByProject = new Map<string, RoutingNode[]>();
       let selectedRouting: ModelRoutingDecision | null = null;
       let selectedMcpTools: McpLeaseTool[] = [];
       const hardwareAttestedEdge = node.trust_kind === "hardware_attested";
@@ -12345,6 +12347,7 @@ export class AgatStore {
       const candidate = candidates.find((row) => {
         if (!parseJson<string[]>(row.allowed_regions_json, []).includes(nodeRegion)) return false;
         const ids = row.stage_kind === "agent" ? normalizeKnowledgeCollectionIds(parseJson<unknown>(row.knowledge_collection_ids_json, [])) : [];
+        if (hardwareAttestedEdge && (row.stage_kind !== "agent" || ids.length > 0)) return false;
         const knowledge = this.scenarioKnowledge(String(row.project_id), ids);
         if (knowledge.some(collection => Number(collection.extraction_review) > 0)) return false;
         if (!this.workerEligibleForRollout(node, String(row.project_id))) return false;
@@ -12358,7 +12361,6 @@ export class AgatStore {
               || !embeddings.includes(String(collection.embedding_model)))) return false;
           }
         }
-        if (hardwareAttestedEdge && row.stage_kind !== "agent") return false;
         if (row.stage_kind !== "agent") return true;
         const snapshot = parseAgentSnapshot(row.agent_snapshot_json)
           ?? agentSnapshot({
@@ -12380,12 +12382,24 @@ export class AgatStore {
         selectedMcpTools = this.processMcpTools(String(row.project_id), row.process_graph_json);
         if (hardwareAttestedEdge && selectedMcpTools.length > 0) return false;
         if (!modelRouterPolicy.enabled) return true;
+        const project = String(row.project_id);
+        let eligible = eligibleByProject.get(project);
+        if (!eligible) {
+          eligible = routingNodes.filter(item => item.row.id === nodeId || this.workerEligibleForRollout(item.row, project));
+          eligibleByProject.set(project, eligible);
+        }
+        const compatible = eligible.filter(item => {
+          if (item.row.trust_kind === "hardware_attested" && (ids.length > 0 || selectedMcpTools.length > 0)) return false;
+          if (!row.process_graph_json || !knowledge.length) return true;
+          const embeddings = parseJson<string[]>(item.row.embedding_models_json, []);
+          return knowledge.every(collection => embeddings.includes(String(collection.embedding_model)));
+        });
         const routing = this.routeAgentStage(
           row,
           snapshot,
           nodeId,
           modelRouterPolicy,
-          routingNodes,
+          compatible,
           selectedMcpTools.length > 0,
         );
         if (!routing) return false;

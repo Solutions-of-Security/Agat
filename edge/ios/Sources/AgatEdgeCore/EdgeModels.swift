@@ -92,11 +92,20 @@ public struct EdgeLease: Codable, Equatable, Sendable {
         public let output: String
     }
 
+    public struct Knowledge: Codable, Equatable, Sendable {
+        public struct MemoryEntry: Codable, Equatable, Sendable {
+            public let content: String
+        }
+
+        public let memory: [MemoryEntry]
+    }
+
     public let leaseId: String
     public let expiresAt: Date
     public let run: Run
     public let agent: Agent
     public let context: [ContextEntry]
+    public let knowledge: Knowledge?
     public let mcpTools: [OpaqueTool]
     public let activity: OpaqueActivity?
 }
