@@ -275,6 +275,11 @@ function quotePostgresIdentifier(value: string): string {
 export const POSTGRES_SCHEMA_VERSION = 36;
 export const POSTGRES_SCHEMA_CONTRACT = "agat-preserved-sanitization-files-v36";
 
+// Prepared file bytes belong only to the sanitization, approval and replay paths.
+const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
+  pi.status, pi.current_node_id, pi.loop_counts_json, pi.transition_count, pi.error, pi.runtime, pi.workflow_id,
+  pi.replay_of_instance_id, pi.replay_mode, pi.compensation_error, pi.created_at, pi.updated_at, pi.started_at, pi.completed_at`;
+
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
 
@@ -10903,7 +10908,8 @@ export class AgatStore {
     if (mode !== "safe" && mode !== "live") throw new Error("Неизвестный режим replay процесса");
     return this.transaction(() => {
       const source = this.db.prepare(`
-        SELECT pi.*, r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
+        SELECT pi.id, pi.process_id, pi.process_version, pi.status, pi.sanitization_files_json IS NOT NULL AS has_prepared_files,
+               r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
                r.knowledge_collection_ids_json
         FROM process_instances pi
         JOIN runs r ON r.id = pi.run_id
@@ -10933,7 +10939,7 @@ export class AgatStore {
           runtime: this.temporalProcesses ? "temporal" : "database",
           replayOfInstanceId: instanceId,
           replayMode: mode,
-          files: parseJson<PreparedSanitizationFiles | undefined>(source.sanitization_files_json, undefined),
+          files: this.preparedProcessFiles(source),
         },
       );
       if (replay) {
@@ -11103,7 +11109,7 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const rows = this.db
       .prepare(`
-        SELECT pi.*, p.name AS process_name, r.name AS run_name, r.input AS run_input
+        SELECT ${PROCESS_INSTANCE_FIELDS}, p.name AS process_name, r.name AS run_name, r.input AS run_input
         FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         JOIN runs r ON r.id = pi.run_id
@@ -11165,7 +11171,7 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const row = this.db
       .prepare(`
-        SELECT pi.*, p.name AS process_name, r.name AS run_name, r.input AS run_input
+        SELECT ${PROCESS_INSTANCE_FIELDS}, p.name AS process_name, r.name AS run_name, r.input AS run_input
         FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         JOIN runs r ON r.id = pi.run_id
@@ -11242,7 +11248,7 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
       const instance = this.db.prepare(`
-        SELECT pi.* FROM process_instances pi
+        SELECT pi.id, pi.run_id, pi.status FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         WHERE pi.id = ? AND p.project_id = ?
       `).get(instanceId, project) as Row | undefined;
@@ -12946,7 +12952,7 @@ export class AgatStore {
       const timestamp = nowIso();
 
       const contractInstance = this.db.prepare(`
-        SELECT pi.*, r.project_id FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.run_id = ?
+        SELECT pi.id, pi.graph_json FROM process_instances pi WHERE pi.run_id = ?
       `).get(String(stage.run_id)) as Row | undefined;
       const contractNode = contractInstance
         ? parseJson<ProcessGraph>(contractInstance.graph_json, { nodes: [], edges: [] }).nodes
@@ -13033,7 +13039,7 @@ export class AgatStore {
       }
 
       const processInstance = this.db
-        .prepare("SELECT * FROM process_instances WHERE run_id = ?")
+        .prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       if (processInstance) {
         const graph = parseJson<ProcessGraph>(processInstance.graph_json, { nodes: [], edges: [] });
@@ -13230,7 +13236,7 @@ export class AgatStore {
         `)
         .get(stageId, project) as Row | undefined;
       if (!stage) throw new Error("Запрос подтверждения не найден");
-      const processInstance = this.db.prepare("SELECT * FROM process_instances WHERE run_id = ?")
+      const processInstance = this.db.prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       const timestamp = nowIso();
       if (approved) {
@@ -15197,7 +15203,7 @@ export class AgatStore {
 
   private durableProcessState(instanceId: string, projectId: string): DurableProcessState | null {
     const row = this.db.prepare(`
-      SELECT pi.*, p.project_id
+      SELECT pi.id, pi.graph_json, pi.current_node_id, pi.run_id, pi.status, pi.transition_count, pi.updated_at
       FROM process_instances pi
       JOIN processes p ON p.id = pi.process_id
       WHERE pi.id = ? AND p.project_id = ?
@@ -15794,13 +15800,37 @@ export class AgatStore {
     return { sanitizedInput: typeof activity.sanitizedInput === "string" ? activity.sanitizedInput : "" };
   }
 
+  private preparedProcessFiles(instance: Row): PreparedSanitizationFiles | undefined {
+    if (!instance.has_prepared_files) return undefined;
+    // Base64 can exceed the PostgreSQL response budget even for one file.
+    // substr counts Unicode characters, not UTF-16 code units. Leave headroom
+    // for UTF-8 and JSON escaping when the bridge encodes the selected text.
+    const characters = this.db instanceof PostgresDatabaseSync
+      ? Math.floor(this.db.responseBytes / 8) : 4 * 1024 * 1024;
+    const read = this.db.prepare("SELECT substr(sanitization_files_json, ?, ?) AS part FROM process_instances WHERE id = ?");
+    const pieces: string[] = [];
+    for (let start = 1; ; start += characters) {
+      const part = read.get(start, characters, String(instance.id))?.part;
+      if (typeof part !== "string") throw new Error("Подготовленные файлы процесса недоступны");
+      pieces.push(part);
+      if (part.length < characters) break;
+    }
+    const files = JSON.parse(pieces.join("")) as PreparedSanitizationFiles;
+    if (!files?.artifact?.contentBase64) throw new Error("Подготовленные файлы процесса повреждены");
+    return files;
+  }
+
   private advanceProcessToken(
     instanceId: string,
     tokenId: string,
     initialNodeId: string,
     lastOutput: string | null,
   ): boolean {
-    const instance = this.db.prepare("SELECT * FROM process_instances WHERE id = ?").get(instanceId) as Row | undefined;
+    const instance = this.db.prepare(`
+      SELECT id, run_id, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
+             sanitization_files_json IS NOT NULL AS has_prepared_files
+      FROM process_instances WHERE id = ?
+    `).get(instanceId) as Row | undefined;
     if (!instance) throw new Error("Экземпляр процесса не найден");
     const token = this.db.prepare("SELECT * FROM process_tokens WHERE id = ? AND instance_id = ?")
       .get(tokenId, instanceId) as Row | undefined;
@@ -15853,7 +15883,7 @@ export class AgatStore {
       }
       if (node.type === "data_sanitization") {
         try {
-          const files = parseJson<PreparedSanitizationFiles | null>(instance.sanitization_files_json, null);
+          const files = this.preparedProcessFiles(instance);
           if (files && (files.nodeId !== node.id || files.inputSha256 !== fileInputSha256(String(run.input)) || files.settingsSha256 !== fileSettingsSha256(node.config.sanitization))) {
             throw new SanitizationInputError("Подготовленные файлы не соответствуют шагу санитизации");
           }
@@ -15922,7 +15952,7 @@ export class AgatStore {
         });
       }
       if (node.type === "artifact") {
-        const files = parseJson<PreparedSanitizationFiles | null>(instance.sanitization_files_json, null);
+        const files = this.preparedProcessFiles(instance);
         if (files) {
           if (!this.processSanitizationState(runId) || lastOutput !== files.output) throw new Error("Нельзя сохранить файлы без проверенного очищенного результата");
           const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, lastOutput ?? "");

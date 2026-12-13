@@ -136,12 +136,14 @@ class PostgresStatement implements SyncStatement {
 export class PostgresDatabaseSync implements SyncDatabase {
   readonly dialect = "postgresql" as const;
   private readonly worker: Worker;
+  readonly responseBytes: number;
   private readonly responseBuffer: PostgresResponseBuffer;
   private readonly waitTimeoutMs: number;
   private closed = false;
 
   constructor(options: PostgresDatabaseOptions) {
-    this.responseBuffer = new PostgresResponseBuffer(Math.max(1_048_576, options.responseBytes ?? DEFAULT_RESPONSE_BYTES));
+    this.responseBytes = Math.max(1_048_576, options.responseBytes ?? DEFAULT_RESPONSE_BYTES);
+    this.responseBuffer = new PostgresResponseBuffer(this.responseBytes);
     this.waitTimeoutMs = Math.max(
       5_000,
       options.connectTimeoutMs + options.statementTimeoutMs + 5_000,

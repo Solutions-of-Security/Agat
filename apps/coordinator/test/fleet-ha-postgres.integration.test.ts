@@ -19,6 +19,8 @@ import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../sr
 import type { ProcessGraph } from "../src/types.js";
 import { interceptCallerAccountingCommit, interceptEmbeddingCommit, interceptRetrievalCommit, interceptScheduledStartCommit } from "./postgres-commit-proxy.js";
 import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js";
+import { buildPreservedFileStart } from "../src/preserved-file-output.js";
+import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
@@ -3740,6 +3742,49 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         runWithPostgresSystemScope(() => { first.close(); second.close(); });
         fs.rmSync(artifacts, { recursive: true, force: true });
       }
+    });
+  });
+
+  it("keeps large sanitized files out of process queries and recovers exact bytes on approval and replay", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const project = `sanitize-${randomUUID().slice(0, 8)}`;
+      const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-sanitation-"));
+      const options = storeOptions(project, artifacts);
+      const db = new AgatStore(":postgresql:", { ...options, postgres: { ...options.postgres!, responseBytes: 1_048_576 } });
+      try {
+        db.createProject({ id: project, name: project, homeRegion: cellRegion,
+          allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+        const graph = getProcessTemplateCatalog().templates.find(template => template.id === "depersonalization")!.graph;
+        const sanitizer = graph.nodes.find(node => node.type === "data_sanitization")!;
+        const definition = db.createProcess({ name: project, graph }, project);
+        db.publishProcess(String(definition.id), project);
+        const source = "Код 📋 и адрес example@example.org";
+        const prepared = await buildPreservedFileStart({
+          files: [{ name: "sample.txt", contentBase64: Buffer.from(source).toString("base64") }],
+          text: "", nodeId: sanitizer.id, config: sanitizer.config.sanitization!,
+        });
+        // Model a rendered document bigger than the response budget after base64 encoding.
+        const payload = Buffer.alloc(800_000, "1234567");
+        prepared.files.artifact.contentBase64 = payload.toString("base64");
+        const instance = db.startProcess(String(definition.id), { input: prepared.input, resultDestination: "artifacts" },
+          project, undefined, prepared.files)!;
+        const list = db.listProcessInstances(100, project);
+        assert.equal(list.length, 1);
+        assert.equal(JSON.stringify(list).includes("contentBase64"), false);
+        assert.equal(db.getProcessInstance(String(instance.id), "default"), null);
+        const approve = (runId: string) => {
+          assert.equal(db.listRunArtifacts(runId).length, 0);
+          const approval = db.getRun(runId, project)!.stages.find(stage => stage.kind === "approval")!;
+          db.decideApproval(approval.id, true, project);
+          const artifact = db.listRunArtifacts(runId).find(item => item.kind === "sanitized_file")!;
+          const download = db.getArtifactDownload(String(artifact.id), project)!;
+          assert.ok(fs.readFileSync(download.filePath).equals(payload));
+        };
+        approve(String(instance.runId));
+        const replay = db.replayProcessInstance(String(instance.id), { mode: "safe" }, project)!;
+        approve(String(replay.runId));
+        assert.equal(db.listProcessInstances(100, project).length, 2);
+      } finally { db.close(); fs.rmSync(artifacts, { recursive: true, force: true }); }
     });
   });
 
