@@ -24,7 +24,7 @@ cleanup() {
     docker logs --tail 80 "${minio_container}" >&2 || true
     docker logs --tail 40 "${postgres_container}" >&2 || true
   fi
-  docker rm --force "${postgres_container}" "${minio_container}" >/dev/null 2>&1 || true
+  docker rm --force --volumes "${postgres_container}" "${minio_container}" >/dev/null 2>&1 || true
   docker volume rm "${minio_volume}" >/dev/null 2>&1 || true
   docker network rm "${network}" >/dev/null 2>&1 || true
 }
