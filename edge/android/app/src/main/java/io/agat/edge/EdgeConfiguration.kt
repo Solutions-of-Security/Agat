@@ -23,6 +23,7 @@ data class EdgeConfiguration(
         require(scheme == "https" || (scheme == "http" && uri.host.lowercase() in LOOPBACK_HOSTS)) {
             "Coordinator должен использовать HTTPS; HTTP разрешён только для loopback/emulator"
         }
+        require(uri.port == -1 || uri.port in 1..65535) { "Недопустимый порт coordinator" }
         require(uri.userInfo == null && uri.fragment == null && uri.query == null) { "Некорректный URL coordinator" }
         require(nodeName.isNotBlank() && nodeName.length <= 120 && !nodeName.contains(Regex("[\\r\\n\\u0000]"))) {
             "Некорректное имя узла"

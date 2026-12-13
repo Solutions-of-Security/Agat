@@ -13,6 +13,12 @@ Native edge принимает только обычный agent stage с runtim
 
 PWA не получает background inference. На iOS время запуска `BGProcessingTask` выбирает ОС, а не приложение; Apple прямо описывает background tasks как планируемую системой возможность, а не постоянный сервис. На Android foreground service требует видимое уведомление, явный пользовательский старт и соблюдение актуальных ограничений запуска. Источники: [Apple Background Tasks](https://developer.apple.com/documentation/backgroundtasks/choosing-background-strategies-for-your-app), [BGProcessingTaskRequest](https://developer.apple.com/documentation/backgroundtasks/bgprocessingtaskrequest), [Android foreground service changes](https://developer.android.com/develop/background-work/services/fgs/changes).
 
+В адресе координатора укажите схему, хост и при необходимости порт от 1 до 65535.
+Например, `https://coordinator.example:8787`. Клиенты используют абсолютные
+пути API, поэтому адрес с префиксом пути, параметрами запроса, фрагментом или
+встроенными учётными данными отклоняется. Проверка выполняется при настройке
+и при загрузке сохранённых параметров.
+
 ## Enrollment и trust
 
 Native enrollment выключен по умолчанию. При включении coordinator требует HTTPS attestation broker, его bearer secret и точные application IDs обеих платформ.

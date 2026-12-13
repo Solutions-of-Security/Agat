@@ -21,6 +21,35 @@ final class AgatEdgeCoreTests: XCTestCase {
         XCTAssertEqual(local.nodeName, "iphone")
     }
 
+    func testStoredConfigurationUsesTheSameValidationAsEnrollment() throws {
+        func decode(url: String = "https://coordinator.example", node: String = "iphone", model: String = "edge-model") throws -> EdgeConfiguration {
+            let data = try JSONEncoder().encode(["coordinatorURL": url, "nodeName": node, "modelName": model])
+            return try JSONDecoder().decode(EdgeConfiguration.self, from: data)
+        }
+
+        XCTAssertThrowsError(try decode(url: "http://coordinator.example")) { error in
+            XCTAssertEqual(error as? EdgeConfigurationError, .insecureCoordinatorURL)
+        }
+        XCTAssertThrowsError(try decode(url: "https://coordinator.example?query=value"))
+        XCTAssertThrowsError(try decode(node: "   "))
+        XCTAssertThrowsError(try decode(model: "bad\nname"))
+        let local = try decode(url: "http://127.0.0.1:8787/", node: " iphone ", model: " local ")
+        XCTAssertEqual(local.nodeName, "iphone")
+        XCTAssertEqual(local.modelName, "local")
+        XCTAssertEqual(try JSONDecoder().decode(EdgeConfiguration.self, from: JSONEncoder().encode(local)), local)
+    }
+
+    func testCoordinatorIsAnOriginWithAUsablePort() throws {
+        for raw in ["https://coordinator.example/base", "https://coordinator.example:0", "https://coordinator.example:65536"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertThrowsError(try EdgeConfiguration(coordinatorURL: url, nodeName: "iphone", modelName: "edge")) { error in
+                XCTAssertEqual(error as? EdgeConfigurationError, .invalidCoordinatorURL)
+            }
+        }
+        let url = try XCTUnwrap(URL(string: "https://coordinator.example:65535/"))
+        XCTAssertNoThrow(try EdgeConfiguration(coordinatorURL: url, nodeName: "iphone", modelName: "edge"))
+    }
+
     func testAttestationBindingIsStableAndFullyBound() {
         let challenge = EnrollmentChallenge(
             schemaVersion: 1,
