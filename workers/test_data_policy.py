@@ -99,7 +99,8 @@ class ProtectedWorkerTests(unittest.TestCase):
         with patch.object(self.client, "retrieve_knowledge"), patch.object(agat_worker, "request_model_response", side_effect=[invalid, valid]) as http:
             result = json.loads(execute_protected(self.coordinator, self.client, lease("classify"), threading.Event()))
         self.assertEqual(result["categories"], ["personal", "medical"])
-        self.assertEqual(json.loads(http.call_args.args[1]["messages"][1]["content"]), MESSAGES)
+        self.assertEqual(http.call_args.args[1]["messages"][1]["content"],
+                         json.dumps(MESSAGES, ensure_ascii=False, separators=(",", ":")))
         self.assertFalse(http.call_args.kwargs["allow_redirects"])
 
     def test_incomplete_rag_fails_before_classification(self):

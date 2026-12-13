@@ -43,7 +43,7 @@ test("qualification rejects a classifier which always says public even when rule
       const env = { ...process.env }; delete env.AGAT_CLASSIFIER_API_KEY;
       execFile(process.execPath, ["--import", "tsx", "scripts/qualify-data-policy.ts", "--endpoint", endpoint,
         "--model", "SYNTHETIC_TEST_PROVIDER", "--repeats", "2", "--output", output], { cwd: root, env, timeout: 30_000 }, (error, _stdout, stderr) => {
-        if (error && error.code !== 1) { reject(new Error(`Qualification harness failed: ${stderr}`)); return; }
+        if (error && (error.code !== 1 || stderr)) { reject(new Error(`Qualification harness failed: ${stderr}`)); return; }
         try { resolve({ code: error ? 1 : 0, report: JSON.parse(fs.readFileSync(output, "utf8")) }); }
         catch (failure) { reject(failure); }
       });
@@ -52,6 +52,18 @@ test("qualification rejects a classifier which always says public even when rule
     assert.equal(correct.code, 0);
     assert.equal(correct.report.status, "passed");
     assert.equal(correct.report.results.length, 24);
+    const original = fs.readFileSync(path.join(directory, "correct.json"));
+    await assert.rejects(run("correct.json"), /Use a new qualification report/);
+    assert.deepEqual(fs.readFileSync(path.join(directory, "correct.json")), original);
+    const prompt = path.join(directory, "reserved.prompt.txt");
+    fs.writeFileSync(prompt, "existing");
+    await assert.rejects(run("reserved.json"), /Use a new qualification report/);
+    assert.equal(fs.readFileSync(prompt, "utf8"), "existing");
+    const real = path.join(directory, "real");
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, path.join(directory, "linked"), "dir");
+    await assert.rejects(run("linked/attempt.json"), /Use real directories/);
+    assert.deepEqual(fs.readdirSync(real), []);
     ambiguous = true;
     const duplicate = await run("ambiguous.json");
     assert.equal(duplicate.code, 1);

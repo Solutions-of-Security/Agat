@@ -19,6 +19,20 @@ const repeats = process.argv.includes("--repeats") ? Number(argument("--repeats"
 if (!Number.isInteger(repeats) || repeats < 2 || repeats > 20) throw new Error("Repeats must be 2–20");
 const output = path.resolve(root, process.argv.includes("--output") ? argument("--output")! : "docs/request-data-routing/qualification.json");
 if (!output.startsWith(path.join(root, "docs") + path.sep)) throw new Error("Qualification results belong in /docs");
+if (!output.endsWith(".json")) throw new Error("Use a .json report name");
+const promptPath = output.slice(0, -5) + ".prompt.txt";
+// Check before contacting a model. Never reuse earlier evidence or traverse a
+// linked directory, including when the report's parent does not yet exist.
+let parent = root;
+for (const name of path.relative(root, path.dirname(output)).split(path.sep)) {
+  parent = path.join(parent, name);
+  const info = fs.lstatSync(parent, { throwIfNoEntry: false });
+  if (info && !info.isDirectory()) throw new Error("Use real directories under /docs");
+  if (!info) fs.mkdirSync(parent, { mode: 0o700 });
+}
+if ([output, promptPath].some(file => fs.lstatSync(file, { throwIfNoEntry: false }))) {
+  throw new Error("Use a new qualification report and prompt path");
+}
 const classifierPrompt = execFileSync("python3", ["-c", "import sys; sys.path.insert(0,'workers'); from data_policy import CLASSIFIER_PROMPT; print(CLASSIFIER_PROMPT,end='')"], { cwd: root, encoding: "utf8", timeout: 10_000 });
 const fixtures: Array<{ id: string; text: string; expected: DataCategory[]; system?: string }> = [
   { id: "public-question", text: "Объясни, почему небо голубое.", expected: [] },
@@ -70,9 +84,8 @@ for (let repeat = 1; repeat <= repeats && !unavailable; repeat++) {
 }
 const passed = !unavailable && results.length === repeats * fixtures.length && results.every(r => r.passed);
 const report = { status: unavailable ? "blocked" : passed ? "passed" : "failed", generatedAt: new Date().toISOString(), endpoint: endpoint.href, model, repeats,
-  promptSha256: createHash("sha256").update(classifierPrompt).digest("hex"), promptSnapshot: path.basename(output).replace(/\.json$/, "") + ".prompt.txt", syntheticOnly: true, results };
-fs.mkdirSync(path.dirname(output), { recursive: true });
-fs.writeFileSync(path.join(path.dirname(output), report.promptSnapshot), classifierPrompt);
-fs.writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
+  promptSha256: createHash("sha256").update(classifierPrompt).digest("hex"), promptSnapshot: path.basename(promptPath), syntheticOnly: true, results };
+fs.writeFileSync(promptPath, classifierPrompt, { flag: "wx", mode: 0o600 });
+fs.writeFileSync(output, JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 console.log(`${report.status}: ${results.filter(r => r.passed).length}/${repeats * fixtures.length}; ${path.relative(root, output)}`);
 process.exitCode = passed ? 0 : 1;

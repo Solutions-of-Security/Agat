@@ -27,6 +27,11 @@ test("file-only machine starts reach a cloud worker only after confirmed interna
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = JSON.parse(Buffer.concat(chunks).toString());
     calls.push({ path: request.url!, body });
+    if (body.model === "embed") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: body.input.map((_: string, index: number) => ({ index, embedding: [1, 0] })) }));
+      return;
+    }
     const content = body.model === "classifier" ? '{"categories":[],"uncertain":false}' : "Synthetic answer";
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }));
@@ -48,17 +53,23 @@ test("file-only machine starts reach a cloud worker only after confirmed interna
     .filter(([key]) => !/^(?:AGAT_|OTEL_|(?:https?|all)_proxy$)/i.test(key)));
   async function node(zone: "internal" | "cloud", model: string) {
     const endpoint = `${providerUrl}/${zone}/v1`;
+    const embeddingModels = zone === "internal" ? ["embed"] : [];
     const credentials = store.registerNode({ enrollmentToken: "fixture", name: zone, platform: "test", endpoint,
-      models: [model], agentRuntimes: ["single"], labels: { dataPolicy: "sensitive-v1" } });
+      models: [model], embeddingModels, agentRuntimes: ["single"], labels: { dataPolicy: "sensitive-v1" } });
     await api.request("PUT", `/nodes/${credentials.id}/model-data-policy`, {
       model, endpoint, zone, allowedCategories: zone === "internal" ? DATA_CATEGORIES : [],
     });
+    for (const name of embeddingModels) {
+      await api.request("PUT", `/nodes/${credentials.id}/model-data-policy`, {
+        model: name, endpoint, zone, allowedCategories: DATA_CATEGORIES,
+      });
+    }
     const file = path.join(directory, zone + ".json");
     await writeFile(file, JSON.stringify(credentials), { mode: 0o600 });
     return { id: credentials.id, async execute() {
       const { stdout, stderr } = await runWorker("python3", ["workers/agat_worker.py", "--coordinator", url,
         "--credentials", file, "--model-url", endpoint, "--name", zone, "--models", model,
-        "--model-discovery", "off", "--no-web", "--once"], { cwd: root, env, timeout: 15_000 });
+        "--embedding-models", embeddingModels.join(","), "--model-discovery", "off", "--no-web", "--once"], { cwd: root, env, timeout: 15_000 });
       assert.doesNotMatch(stdout + stderr, /confidential-note|Public sample/);
     } };
   }
@@ -86,10 +97,28 @@ test("file-only machine starts reach a cloud worker only after confirmed interna
   assert.deepEqual(calls[1]!.body.messages, JSON.parse(calls[0]!.body.messages[1]!.content));
   assert.match(calls[1]!.body.messages[1]!.content, /Public sample/);
 
-  const second = await start("confidential-note", { inputIsPublic: true, dataCategories: ["commercial"] });
+  const collection = store.createKnowledgeCollection({ name: "Knowledge", embeddingModel: "embed", chunkSize: 400, chunkOverlap: 40, topK: 3 });
+  const collectionId = String(collection.id);
+  await api.request("PUT", `/knowledge/collections/${collectionId}/data-protection`, {});
+  const doc = store.ingestKnowledgeDocument(collectionId, { name: "Public source", content: "Synthetic document body.", mediaType: "text/plain" });
+  await internal.execute();
+  await api.request("PUT", `/knowledge/documents/${doc.id}/publication`, { isPublic: true });
+
+  const withKnowledge = { inputIsPublic: true, knowledgeCollectionIds: [collectionId] };
+  const grounded = await start("Public sample", withKnowledge);
+  await internal.execute();
+  assert.equal(store.dataPolicies.get(grounded.runId)?.verdict?.cloudAllowed, true);
+  await cloud.execute();
+  assert.equal(store.getProcessInstance(grounded.id)?.status, "completed");
+  assert.deepEqual(calls.slice(2).map(call => call.path), [
+    "/internal/v1/embeddings", "/internal/v1/embeddings", "/internal/v1/chat/completions", "/cloud/v1/chat/completions",
+  ]);
+  assert.deepEqual(calls[5]!.body.messages, JSON.parse(calls[4]!.body.messages[1]!.content));
+  assert.match(calls[5]!.body.messages[1]!.content, /Synthetic document body/);
+
+  const second = await start("confidential-note", { ...withKnowledge, dataCategories: ["commercial"] });
   await internal.execute();
   assert.equal(store.dataPolicies.get(second.runId)?.verdict?.cloudAllowed, false);
   assert.equal(store.leaseNext(cloud.id), null);
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2]!.path, "/internal/v1/chat/completions");
+  assert.deepEqual(calls.slice(6).map(call => call.path), ["/internal/v1/embeddings", "/internal/v1/chat/completions"]);
 });

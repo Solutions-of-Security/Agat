@@ -106,7 +106,7 @@ def execute_protected(client, model_client, lease: dict, cancelled: threading.Ev
             guard["contextSha256"] = prepared["contextSha256"]
             classifier_messages = [
                 {"role": "system", "content": CLASSIFIER_PROMPT},
-                {"role": "user", "content": json.dumps(prepared["messages"], ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(prepared["messages"], ensure_ascii=False, separators=(",", ":"))},
             ]
             classification = {"categories": [], "uncertain": True}
             for _ in range(2):
