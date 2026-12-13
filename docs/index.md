@@ -136,6 +136,7 @@ CI выполняет четыре PostgreSQL/S3 suites и браузерный 
 | Проверка | Команда | Руководство |
 | --- | --- | --- |
 | Ollama и локальный RAG | `npm run test:ollama-rag` | [Local RAG](./local-rag-and-memory.md) |
+| Защищённый ответ и повторный поиск | `npm run test:ollama-routing` | [Проверка маршрутов](./request-data-routing/validation.md) |
 | PostgreSQL и несколько coordinator | `npm run fleet:test-ha-postgres` | [Fleet и HA](./fleet-ha-1.7.md) |
 | Миграция SQLite → PostgreSQL | `npm run fleet:test-state-migration` | [Миграция данных](./sqlite-postgresql-migration.md) |
 | PostgreSQL failover и восстановление | `npm run fleet:test-postgres-dr` | [Устойчивость PostgreSQL](./managed-postgresql-resilience.md) |

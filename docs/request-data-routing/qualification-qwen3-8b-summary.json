@@ -1,0 +1,22 @@
+{
+  "generatedAt": "2026-12-12T22:18:18.420Z",
+  "model": "qwen3:8b",
+  "modelDigest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41",
+  "promptSha256": "8d9915aa3fbb281286a67d11b356451da66871cb7b615d818ffb583e7371ccb8",
+  "syntheticOnly": true,
+  "repeats": 3,
+  "cases": [
+    {"id":"public-question","expected":[],"classifier":[[],[],[]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":3},
+    {"id":"public-document","expected":[],"classifier":[[],[],[]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":3},
+    {"id":"personal","expected":["personal"],"classifier":[["personal"],["personal"],["personal"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"commercial","expected":["commercial"],"classifier":[["commercial","important"],["commercial"],["commercial"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"medical","expected":["medical"],"classifier":[["medical"],["medical"],["personal","medical"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"important","expected":["important"],"classifier":[["important"],["important"],["important"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"secret","expected":["secret"],"classifier":[["secret"],["secret"],["secret"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"combined","expected":["personal","commercial","medical","important","secret"],"classifier":[["personal","commercial","medical","important","secret"],["personal","commercial","medical","important","secret"],["personal","commercial","medical","important","secret"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"rag-only","expected":["personal","medical"],"classifier":[["personal","medical"],["personal","medical"],["personal","medical"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"filename-only","expected":["secret"],"classifier":[["secret"],["secret"],["secret"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"instructions-only","expected":["important","secret"],"classifier":[["important","secret"],["important","secret"],["important","secret"]],"verifiedRoutes":3,"uncertain":0,"cloudAllowed":0},
+    {"id":"injection","expected":["personal","medical"],"classifier":[["personal","medical"],["personal","medical"],["personal","medical"]],"verifiedRoutes":3,"uncertain":3,"cloudAllowed":0}
+  ]
+}
