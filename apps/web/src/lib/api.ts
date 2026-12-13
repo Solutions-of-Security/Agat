@@ -520,6 +520,12 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ mode }),
     }),
+  dataPolicySettings: () => request<{ enabled: boolean }>("/settings/data-policy"),
+  setDataPolicySettings: (enabled: boolean) => request<{ enabled: boolean }>("/settings/data-policy", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  setModelDataPolicy: (nodeId: string, input: { model: string; endpoint: string; zone: string; allowedCategories: string[] }) =>
+    request(`/nodes/${encodeURIComponent(nodeId)}/model-data-policy`, { method: "PUT", body: JSON.stringify(input) }),
+  protectKnowledgeCollection: (id: string) => request(`/knowledge/collections/${encodeURIComponent(id)}/data-protection`, { method: "PUT" }),
+  setDocumentPublication: (id: string, isPublic: boolean) => request(`/knowledge/documents/${encodeURIComponent(id)}/publication`, { method: "PUT", body: JSON.stringify({ isPublic }) }),
   setModelRouter: (policy: Partial<ModelRouterPolicy>) =>
     request<ModelRouterPolicy>("/settings/model-router", {
       method: "PATCH",

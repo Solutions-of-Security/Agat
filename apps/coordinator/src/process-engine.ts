@@ -15,6 +15,7 @@ import { normalizeProcessSanitization } from "./process-sanitization.js";
 
 const NODE_TYPES = new Set<ProcessNodeType>([
   "start",
+  "data_classification",
   "data_sanitization",
   "agent",
   "http",
@@ -152,7 +153,7 @@ function normalizeNode(raw: unknown, knownAgentIds: Set<string>, strict: boolean
     config: {},
   };
 
-  if (normalized.type === "agent") {
+  if (normalized.type === "agent" || normalized.type === "data_classification") {
     const agentId = strict
       ? requiredText(config.agentId, `Шаг ${normalized.name || id}: агент`, 100)
       : optionalText(config.agentId, `Шаг ${normalized.name || id}: агент`, 100);
@@ -488,8 +489,40 @@ function normalizeGraphShape(raw: unknown, knownAgentIds: Set<string>, strict: b
     || graph.requiredTools.some((tool) => typeof tool !== "string" || !/^[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(tool) || tool.length > 200))) {
     throw new Error("requiredTools должен содержать до 100 MCP public names namespace__tool");
   }
-  const requirements: Pick<ProcessGraph, "requiredTools" | "requiredKnowledgeCollectionIds" | "mcpToolAllowlist" | "allowPartialStart"> =
+  const requirements: Pick<ProcessGraph, "requiredTools" | "requiredKnowledgeCollectionIds" | "mcpToolAllowlist" | "allowPartialStart" | "dataPolicy"> =
     graph.requiredTools === undefined ? {} : { requiredTools: [...new Set(graph.requiredTools as string[])].sort() };
+  if (graph.dataPolicy !== undefined && graph.dataPolicy !== "sensitive-v1") throw new Error("Неизвестная политика данных");
+  if (graph.dataPolicy === "sensitive-v1" || nodes.some(node => node.type === "data_classification")) {
+    if (graph.dataPolicy !== "sensitive-v1") throw new Error("Классификация требует политики sensitive-v1");
+    requirements.dataPolicy = "sensitive-v1";
+    if (graph.allowPartialStart !== false || !Array.isArray(graph.mcpToolAllowlist) || graph.mcpToolAllowlist.length) {
+      throw new Error("Защищённый процесс запрещает частичный запуск и внешние инструменты");
+    }
+    if (strict) {
+      const order = ["start", "data_classification", "agent", "end"];
+      if (edges.length !== nodes.length - 1 || order.some(type => nodes.filter(n => n.type === type).length !== 1)
+        || nodes.some(n => ![...order, "data_sanitization"].includes(n.type))) {
+        throw new Error("Защищённый процесс: старт → санитизация входа (необязательно) → классификация → ответ → санитизация выхода (необязательно) → завершение");
+      }
+      const visited = new Set<string>();
+      let current = nodes.find(n => n.type === "start");
+      let phase = 0;
+      while (current && !visited.has(current.id)) {
+        visited.add(current.id);
+        if (current.type === "data_sanitization") {
+          if ((phase !== 1 && phase !== 3) || current.config.sanitization?.source !== (phase === 1 ? "input" : "last_output")) {
+            throw new Error("Санитизация входа допустима до классификации, выхода — после ответа");
+          }
+        } else if (current.type !== order[phase++]) throw new Error("Нельзя обойти классификацию данных");
+        const next = edges.filter(edge => edge.source === current!.id);
+        if (current.type === "end") break;
+        if (next.length !== 1 || next[0]!.branch !== "default") throw new Error("Нельзя обойти классификацию данных");
+        current = nodes.find(n => n.id === next[0]!.target);
+      }
+      if (phase !== 4 || visited.size !== nodes.length) throw new Error("Нельзя обойти классификацию данных");
+      if (nodes.some(n => n.config.compensation || n.config.decisionShadow || n.config.approvalRequired || n.config.inputTemplate)) throw new Error("Защищённый контекст формируется только шагом классификации");
+    }
+  }
   if (graph.allowPartialStart !== undefined) {
     if (typeof graph.allowPartialStart !== "boolean") throw new Error("allowPartialStart должен быть boolean");
     requirements.allowPartialStart = graph.allowPartialStart;

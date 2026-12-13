@@ -76,6 +76,7 @@ interface ProcessInspectorProps {
 
 function nodeTypeLabel(node: ProcessGraphNode): string {
   if (node.type === "start") return "Старт процесса";
+  if (node.type === "data_classification") return "Классификация данных";
   if (node.type === "agent") return "ИИ-агент";
   if (node.type === "http") return "Интеграция · HTTP";
   if (node.type === "transform") return "Данные · преобразование";
@@ -154,7 +155,7 @@ function ParametersTab({
         </label>
       ) : null}
 
-      {node.type === "agent" ? (
+      {node.type === "agent" || node.type === "data_classification" ? (
         <>
           <label className="field">
             <span>Агент</span>

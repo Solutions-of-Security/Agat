@@ -18,7 +18,7 @@ test("catalog HTTP route and create endpoint preserve admin checks, project isol
     assert.equal(response.status, 200);
     const catalog = await response.json() as { categories: unknown[]; templates: unknown[] };
     assert.equal(catalog.categories.length, 7);
-    assert.equal(catalog.templates.length, 15);
+    assert.equal(catalog.templates.length, 16);
     const body = { name: "HTTP catalog copy", catalogTemplateId: "research-to-report", catalogTemplateVersion: 1 };
     const denied = await fetch(`${base}/processes`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     assert.equal(denied.status, 401);

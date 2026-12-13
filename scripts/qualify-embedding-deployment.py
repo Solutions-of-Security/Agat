@@ -42,7 +42,7 @@ files = ['.env.example', 'docker-compose.yml', 'scripts/k8s-up.sh',
          'deploy/k8s/docker-desktop/worker-deployment.yaml',
          'apps/coordinator/src/local-workers.ts']
 modules = ['agat_worker.py', 'web_tools.py', 'telemetry.py', 'local_decisions.py',
-           'embedding_http.py', 'embedding_transport.py']
+           'embedding_http.py', 'embedding_transport.py', 'data_policy.py']
 files.extend('workers/' + name for name in modules)
 source_hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
 example = dict(line.split('=', 1) for line in (root / '.env.example').read_text().splitlines()

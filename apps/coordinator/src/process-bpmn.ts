@@ -111,7 +111,7 @@ export function exportProcessBpmn(input: {
   }).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="${BPMN_NS}" xmlns:bpmndi="${BPMNDI_NS}" xmlns:dc="${DC_NS}" xmlns:di="${DI_NS}" xmlns:agat="${AGAT_NS}" id="${bpmnId("Definitions", input.processId)}" targetNamespace="${AGAT_NS}">
-  <bpmn:process id="${processElementId}" name="${xmlEscape(input.name)}" isExecutable="true" agat:version="${input.version}"${(["requiredTools", "requiredKnowledgeCollectionIds", "mcpToolAllowlist"] as const).filter((key) => input.graph[key] !== undefined).map((key) => ` agat:${key}="${xmlEscape(JSON.stringify(input.graph[key]))}"`).join("")}${input.graph.allowPartialStart === undefined ? "" : ` agat:allowPartialStart="${input.graph.allowPartialStart}"`}>
+  <bpmn:process id="${processElementId}" name="${xmlEscape(input.name)}" isExecutable="true" agat:version="${input.version}"${input.graph.dataPolicy ? ` agat:dataPolicy="${input.graph.dataPolicy}"` : ""}${(["requiredTools", "requiredKnowledgeCollectionIds", "mcpToolAllowlist"] as const).filter((key) => input.graph[key] !== undefined).map((key) => ` agat:${key}="${xmlEscape(JSON.stringify(input.graph[key]))}"`).join("")}${input.graph.allowPartialStart === undefined ? "" : ` agat:allowPartialStart="${input.graph.allowPartialStart}"`}>
 ${nodes}
 ${edges}
   </bpmn:process>
@@ -141,7 +141,7 @@ const SUPPORTED_TAGS = new Set([
 function inferredType(tag: string, attrs: Record<string, string>, elementBody: string): ProcessNodeType {
   const explicit = attrs["agat:type"];
   const supported: ProcessNodeType[] = [
-    "start", "data_sanitization", "agent", "http", "transform", "wait", "approval", "artifact", "condition", "loop",
+    "start", "data_classification", "data_sanitization", "agent", "http", "transform", "wait", "approval", "artifact", "condition", "loop",
     "parallel_fork", "parallel_join", "signal", "subprocess", "end",
   ];
   if (supported.includes(explicit as ProcessNodeType)) return explicit as ProcessNodeType;
@@ -313,7 +313,11 @@ export function importProcessBpmn(xml: string): { name: string; graph: ProcessGr
   if (requiredTools !== undefined && (!Array.isArray(requiredTools) || requiredTools.length > 100 || requiredTools.some((tool) => typeof tool !== "string" || tool.length > 200 || !/^[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/.test(tool)))) {
     throw new Error("BPMN содержит некорректные agat:requiredTools");
   }
-  const requirements: Pick<ProcessGraph, "requiredKnowledgeCollectionIds" | "mcpToolAllowlist" | "allowPartialStart"> = {};
+  const requirements: Pick<ProcessGraph, "requiredKnowledgeCollectionIds" | "mcpToolAllowlist" | "allowPartialStart" | "dataPolicy"> = {};
+  if (processAttributes["agat:dataPolicy"] !== undefined) {
+    if (processAttributes["agat:dataPolicy"] !== "sensitive-v1") throw new Error("Неизвестная политика данных BPMN");
+    requirements.dataPolicy = "sensitive-v1";
+  }
   if (processAttributes["agat:allowPartialStart"] !== undefined) {
     const value = processAttributes["agat:allowPartialStart"];
     if (value !== "true" && value !== "false") throw new Error("BPMN содержит некорректный agat:allowPartialStart");

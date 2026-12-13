@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 
+import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api } from "../lib/api";
 import { knowledgeReport } from "../knowledge";
@@ -764,6 +765,9 @@ export function RunDetail({
           <p><span className="mono">{detailedRun.id}</span> · {detailedRun.completedAt ? "Завершён" : "Создан"} {formatRunDate(detailedRun.completedAt ?? detailedRun.createdAt)}</p>
         </div>
       </div>
+
+      {detailedRun.dataPolicy ? <RequestDataSummary policy={detailedRun.dataPolicy}
+        routing={[...detailedRun.stages].reverse().find(stage => stage.routing?.dataPolicy)?.routing} /> : null}
 
       <section className={`run-summary run-summary--${detailedRun.status}`} aria-label="Текущее состояние запуска">
         <div className="run-summary__state">

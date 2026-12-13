@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
 import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
+import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
 import { api } from "../lib/api";
 import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
 import { Icon } from "./Icon";
@@ -224,6 +225,8 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
       knowledgeCollectionIds: selectedCollections,
       version: pinnedVersion,
+      inputIsPublic: data.get("inputIsPublic") === "on",
+      dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
       startMode,
     });
   }
@@ -242,6 +245,12 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={setInputFiles} />
+        {process?.draftGraph.dataPolicy ? <fieldset className="data-policy-fields">
+          <legend>Публичность и чувствительность</legend>
+          <label><input name="inputIsPublic" type="checkbox" /> Подтверждаю: текст запроса общедоступен</label>
+          <p>Облако доступно только после проверки всего контекста и публичности используемых документов. Отметки ниже усиливают ограничения.</p>
+          <div className="data-policy-categories">{DATA_CATEGORIES.map(category => <label key={category}><input type="checkbox" name="dataCategories" value={category} />{DATA_CATEGORY_LABELS[category]}</label>)}</div>
+        </fieldset> : null}
         {draftOnly ? <p className="process-field-help">Шаблон сохранён в стартовом шаге. Запуск станет доступен после подготовки и публикации процесса.</p> : null}
         <label className="field">
           <span>Приоритет · {priority}</span>

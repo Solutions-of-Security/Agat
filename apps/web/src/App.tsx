@@ -744,6 +744,8 @@ export default function App() {
                 modelRouter={overview.modelRouter}
                 busy={busy}
                 onSavePolicy={saveModelRouter}
+                roles={user?.roles ?? []}
+                onChanged={refresh}
               />
             </Suspense>
           ) : null}

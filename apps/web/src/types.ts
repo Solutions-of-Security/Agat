@@ -50,6 +50,7 @@ export type StageStatus =
   | "cancelled";
 export type ProcessNodeType =
   | "start"
+  | "data_classification"
   | "data_sanitization"
   | "agent"
   | "http"
@@ -169,6 +170,7 @@ export interface ProcessGraphEdge {
 }
 
 export interface ProcessGraph {
+  dataPolicy?: "sensitive-v1";
   nodes: ProcessGraphNode[];
   edges: ProcessGraphEdge[];
   requiredTools?: string[];
@@ -261,6 +263,11 @@ export interface NodeModelProfile {
 }
 
 export interface ModelRoutingDecision {
+  dataPolicy?: {
+    version: 1; phase: "classify" | "answer"; categories: DataCategory[];
+    uncertain: boolean; cloudAllowed: boolean; contextSha256: string | null;
+    endpoint: string; reasons: string[];
+  };
   schemaVersion: 1;
   selectedAt: string;
   strategy: ModelRouterStrategy;
@@ -289,7 +296,17 @@ export interface ModelRoutingDecision {
   };
 }
 
+export type DataCategory = "personal" | "commercial" | "medical" | "important" | "secret";
+export interface ModelDataPolicy {
+  nodeId: string; model: string; endpoint: string; zone: "internal" | "cloud" | "unclassified";
+  allowedCategories: DataCategory[]; updatedBy: string; updatedAt: string;
+}
+export interface RequestDataPolicy {
+  version: number; contextSha256: string | null; blockReason: string | null;
+  verdict: { categories: DataCategory[]; uncertain: boolean; cloudAllowed: boolean; reasons: string[] } | null;
+}
 export interface Run {
+  dataPolicy?: RequestDataPolicy | null;
   id: string;
   name: string;
   input: string;
@@ -330,6 +347,7 @@ export interface NodeMetrics {
 }
 
 export interface ComputeNode {
+  modelDataPolicies?: ModelDataPolicy[];
   id: string;
   name: string;
   platform: string;
@@ -396,6 +414,7 @@ export interface EdgeControlCommand {
 }
 
 export interface KnowledgeCollection {
+  dataProtected?: boolean;
   id: string;
   name: string;
   description: string;
@@ -414,6 +433,7 @@ export interface KnowledgeCollection {
 }
 
 export interface KnowledgeDocument {
+  publication?: { isPublic: boolean; updatedBy: string | null; updatedAt: string | null };
   id: string;
   collectionId: string;
   collectionName: string | null;
@@ -1686,6 +1706,8 @@ export interface UpdateProcessRequest {
 export interface ProcessInputFile { name: string; contentBase64: string }
 
 export interface StartProcessRequest {
+  inputIsPublic?: boolean;
+  dataCategories?: DataCategory[];
   input: string;
   files?: ProcessInputFile[];
   version?: number;

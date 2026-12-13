@@ -11,7 +11,7 @@ test("category and case-insensitive multiword search compose, including empty re
   assert.deepEqual(filterProcessTemplates(catalog.templates, "documents", " ДОГОВОР   политика "), []);
   assert.deepEqual(filterProcessTemplates(catalog.templates, "documents", " ДОГОВОР ").map((item) => item.id), ["contract-review"]);
   assert.equal(filterProcessTemplates(catalog.templates, "analytics", "").length, 3);
-  assert.equal(filterProcessTemplates(catalog.templates, "", "").length, 15);
+  assert.equal(filterProcessTemplates(catalog.templates, "", "").length, 16);
   assert.equal(filterProcessTemplates(catalog.templates, "operations", "договор").length, 0);
 });
 
@@ -37,7 +37,7 @@ test("editor readiness blocks unbound catalog drafts and accepts graphs after al
     if (template.roles.length) assert.ok(processReadiness(template.graph, []).length > 0, template.id);
     else assert.deepEqual(processReadiness(template.graph, []), [], template.id);
     const graph = structuredClone(template.graph);
-    for (const node of graph.nodes) if (node.type === "agent") node.config.agentId = "test-agent";
+    for (const node of graph.nodes) if (node.type === "agent" || node.type === "data_classification") node.config.agentId = "test-agent";
     assert.deepEqual(processReadiness(graph, [{ id: "test-agent" }]), [], template.id);
   }
 });

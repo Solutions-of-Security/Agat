@@ -67,6 +67,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
   const [snapshotProjectId, setSnapshotProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [publicationPending, setPublicationPending] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{ projectId: string; message: string } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -373,6 +374,12 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                     <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeCollection(collection.id, collection.name)} aria-label={`Удалить коллекцию ${collection.name}`}><Icon name="trash" size={16} /></button>
                   </div>
                 </header>
+                <div className="data-policy-notice">
+                  {collection.dataProtected ? <strong>Защищённая индексация · только внутренние модели со всеми допусками</strong> : <>
+                    <p>Для процесса «Обработка запросов» включите внутреннюю переиндексацию. Старые векторы будут пересозданы.</p>
+                    <button type="button" className="button button--secondary" disabled={!canManage || busy} onClick={() => void mutate(() => api.protectKnowledgeCollection(collection.id))}>Включить защищённую индексацию</button>
+                  </>}
+                </div>
                 <div className="knowledge-collection__meta">
                   <span><small>MODEL</small><code>{collection.embeddingModel}</code></span>
                   <span><small>CHUNK</small><strong>{collection.chunkSize} / {collection.chunkOverlap}</strong></span>
@@ -399,7 +406,14 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                   {documents.length === 0 ? <p>Документов пока нет.</p> : documents.map((document) => (
                     <div className="knowledge-document" key={document.id}>
                       <span className={`knowledge-document__status is-${document.status}`}><i />{documentStatusCopy[document.status]}</span>
-                      <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}</div>
+                      <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}
+                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy} onChange={event => {
+                          const isPublic = event.target.checked;
+                          setPublicationPending(current => ({ ...current, [document.id]: isPublic }));
+                          void mutate(() => api.setDocumentPublication(document.id, isPublic)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
+                        }} />Подтверждаю публичность этой версии документа</label>
+                        {document.publication?.updatedBy ? <small>Отметил: {document.publication.updatedBy} · {formatDate(document.publication.updatedAt!)}</small> : null}
+                      </div>
                       <span>{document.embeddedCount}/{document.chunkCount} chunks</span>
                       <time>{formatDate(document.updatedAt)}</time>
                       <button className="button button--secondary" type="button" disabled={!canManage || busy} onClick={() => void mutate(() => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>

@@ -155,7 +155,7 @@ function graphSignature(graph: ProcessGraph): string {
 }
 
 function nodeSubtitle(node: ProcessGraphNode, agentsById: Map<string, Agent>): string {
-  if (node.type === "agent") {
+  if (node.type === "agent" || node.type === "data_classification") {
     const agent = agentsById.get(node.config.agentId ?? "");
     return agent ? `${agent.runtime} · ${agent.model ?? agent.role}` : "Выберите агента";
   }
@@ -265,6 +265,7 @@ function defaultNode(
   const id = crypto.randomUUID();
   const defaults: Record<ProcessNodeType, Pick<ProcessGraphNode, "name" | "config">> = {
     start: { name: "Старт", config: {} },
+    data_classification: { name: "Классификация данных", config: { agentId: agents[0]?.id } },
     data_sanitization: { name: "Санитизация данных", config: { sanitization: { source: "input", format: "text",
       personal: true, commercial: true, personalDictionary: "", commercialDictionary: "" } } },
     agent: {

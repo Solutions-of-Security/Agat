@@ -1,3 +1,4 @@
+import type { DataCategory, ProtectedLease } from "./data-policy.js";
 import type { DecisionShadowConfig, DecisionShadowLease } from "./local-decisions.js";
 import type { KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
 
@@ -45,6 +46,7 @@ export type StageStatus =
 
 export type ProcessNodeType =
   | "start"
+  | "data_classification"
   | "data_sanitization"
   | "agent"
   | "http"
@@ -166,6 +168,7 @@ export interface ProcessGraphEdge {
 }
 
 export interface ProcessGraph {
+  dataPolicy?: "sensitive-v1";
   nodes: ProcessGraphNode[];
   edges: ProcessGraphEdge[];
   /** Explicit MCP public names required by this scenario. */
@@ -195,6 +198,8 @@ export interface UpdateProcessInput {
 }
 
 export interface StartProcessInput {
+  inputIsPublic?: boolean;
+  dataCategories?: DataCategory[];
   input: string;
   version?: number;
   startMode?: "queue" | "now";
@@ -433,6 +438,8 @@ export interface ModelRouterPolicy {
 }
 
 export interface ModelRoutingDecision {
+  dataPolicy?: { version: 1; phase: "classify" | "answer"; categories: DataCategory[]; uncertain: boolean;
+    cloudAllowed: boolean; contextSha256: string | null; endpoint: string; reasons: string[] };
   schemaVersion: 1;
   selectedAt: string;
   strategy: ModelRouterStrategy;
@@ -1241,6 +1248,7 @@ export interface SaveMemoryInput {
 }
 
 export interface KnowledgeEmbeddingLease {
+  dataPolicy?: { version: 1; endpoint: string; model: string };
   leaseId: string;
   expiresAt: string;
   projectId: string;
@@ -1321,6 +1329,7 @@ export interface CreateAgentInput {
 }
 
 export interface LeasePayload {
+  dataPolicy?: ProtectedLease;
   decisionShadow?: DecisionShadowLease;
   leaseId: string;
   expiresAt: string;
@@ -1360,6 +1369,7 @@ export interface LeasePayload {
   routing: ModelRoutingDecision | null;
   mcpTools: McpLeaseTool[];
   knowledge: {
+    embeddingProtection?: { version: 1; endpoint: string; models: string[] };
     groups: Array<{
       embeddingModel: string;
       collectionIds: string[];

@@ -142,6 +142,44 @@ function buildTemplate(spec: TemplateSpec): ProcessTemplate {
   };
 }
 
+function requestProcessingTemplate(): ProcessTemplate {
+  return {
+    id: "request-processing", version: 1, categoryId: "operations", name: "Обработка запросов",
+    description: "Внутренняя проверка текста и базы знаний → выбор допущенной модели → ответ.",
+    priority: "P0", roadmapId: "DATA-001", ownerRole: "Владелец данных и администратор моделей",
+    trigger: "Текстовый запрос пользователя с выбранными коллекциями знаний",
+    inputs: ["Текст запроса", "Подтверждение публичности текста и дополнительные категории", "Защищённые коллекции знаний (необязательно)"],
+    inputExample: "Объясни, как образуется радуга. Используй выбранные публичные источники.",
+    outcome: "Ответ, категории данных и проверяемое решение о маршруте модели.",
+    boundary: "Облако разрешено только для подтверждённого публичного контекста без чувствительных данных. Инструменты и память отключены.",
+    requirements: ["Классификация и embeddings — внутри, с допуском ко всем пяти категориям.", "Выбор модели контролируется coordinator, включая повторные попытки.", "Ответ использует точный проверенный контекст."],
+    acceptance: ["Чувствительные данные не передаются облачной модели.", "Публичный контекст может обрабатываться в облаке.", "Нет допуска — запрос ожидает в очереди с причиной."],
+    exceptions: ["Неопределённость классификации — внутренний маршрут со всеми допусками.", "Неполные документы или ошибка RAG — обработка не продолжается с урезанным контекстом."],
+    roles: [
+      { id: "classifier", name: "Внутренний классификатор", responsibility: "Проверяет все сообщения; работает только на внутренних моделях со всеми допусками." },
+      { id: "responder", name: "Исполнитель запроса", responsibility: "Формирует ответ по неизменяемому проверенному контексту." },
+    ],
+    stages: [
+      { id: "classify", name: "Подготовка и классификация", roleId: "classifier", instruction: "Внутренний RAG и обязательная проверка пяти категорий." },
+      { id: "respond", name: "Ответ", roleId: "responder", instruction: "Одиночный ответ без tools по проверенному контексту." },
+    ],
+    graph: {
+      dataPolicy: "sensitive-v1", allowPartialStart: false, mcpToolAllowlist: [],
+      nodes: [
+        { id: "start", type: "start", name: "Запрос", position: { x: 0, y: 120 }, config: {} },
+        { id: "classify", type: "data_classification", name: "Подготовка и классификация", position: { x: 280, y: 120 }, config: {} },
+        { id: "respond", type: "agent", name: "Ответ", position: { x: 560, y: 120 }, config: {} },
+        { id: "end", type: "end", name: "Готово", position: { x: 840, y: 120 }, config: {} },
+      ],
+      edges: [
+        { id: "start-classify", source: "start", target: "classify", branch: "default" },
+        { id: "classify-respond", source: "classify", target: "respond", branch: "default" },
+        { id: "respond-end", source: "respond", target: "end", branch: "default" },
+      ],
+    },
+  };
+}
+
 function dataSanitizationTemplate(mode: "personal" | "commercial"): ProcessTemplate {
   const personal = mode === "personal";
   const id = personal ? "depersonalization" : "decommercialization";
@@ -203,6 +241,7 @@ function dataSanitizationTemplate(mode: "personal" | "commercial"): ProcessTempl
 }
 
 const templates = [
+  requestProcessingTemplate(),
   dataSanitizationTemplate("commercial"),
   dataSanitizationTemplate("personal"),
   buildTemplate({
@@ -430,7 +469,7 @@ const templates = [
 
 /** Return independent data so callers cannot mutate the built-in source of truth. */
 export function getProcessTemplateCatalog(): ProcessTemplateCatalog {
-  return structuredClone({ version: 7, categories, templates });
+  return structuredClone({ version: 8, categories, templates });
 }
 
 export function instantiateCatalogTemplate(

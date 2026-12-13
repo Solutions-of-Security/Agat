@@ -179,6 +179,8 @@ test("installation-wide changes require an unrestricted local admin and admin sc
   const changes = [
     ["PATCH", "/settings/scheduler", { mode: "parallel" }],
     ["PATCH", "/settings/model-router", { enabled: true }],
+    ["PUT", "/settings/data-policy", { enabled: true }],
+    ["PUT", "/nodes/missing/model-data-policy", { zone: "internal" }],
     ["PUT", "/mcp/emergency-deny", { enabled: true, reason: "Fixture" }],
     ["PATCH", "/fleet/nodes/missing/ring", { ring: "test" }],
     ["POST", "/nodes/missing/remote-wipe", { reason: "Fixture" }],
@@ -190,6 +192,9 @@ test("installation-wide changes require an unrestricted local admin and admin sc
   assert.equal((await f.api("/settings/scheduler", f.owner.token, "alpha", "PATCH", { mode: "parallel" })).status, 200);
   assert.equal((await f.api("/settings/model-router", f.owner.token, "alpha", "PATCH", { enabled: true })).status, 200);
   assert.equal(f.store.getModelRouterPolicy().enabled, true);
+  assert.equal(f.store.getDataPolicySettings().enabled, false);
+  assert.equal((await f.api("/settings/data-policy", f.owner.token, "alpha", "PUT", { enabled: true })).status, 200);
+  assert.equal(f.store.getDataPolicySettings().enabled, true);
 }));
 
 test("revocation while an authenticated request body is arriving prevents the later write", async () => fixture(async f => {

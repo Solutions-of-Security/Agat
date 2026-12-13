@@ -298,8 +298,8 @@ export class LocalIdentityProvider {
     const globalOperation = /^\/api\/v1\/(?:local-workers|fleet\/(?:releases|siem)|auth\/(?:principals|credentials|audit))/.test(path)
       || write && (
         path === "/api/v1/projects" || path === "/api/v1/mcp/emergency-deny"
-        || path === "/api/v1/settings/scheduler" || path === "/api/v1/settings/model-router"
-        || /^\/api\/v1\/(?:fleet\/nodes\/[^/]+\/ring|nodes\/[^/]+\/remote-wipe)$/.test(path)
+        || path === "/api/v1/settings/scheduler" || path === "/api/v1/settings/model-router" || path === "/api/v1/settings/data-policy"
+        || /^\/api\/v1\/(?:fleet\/nodes\/[^/]+\/ring|nodes\/[^/]+\/(?:remote-wipe|model-data-policy))$/.test(path)
       );
     if (globalOperation && (!context.roles.has("admin") || !context.projectIds.has("*"))) throw new AuthenticationError(403, "Операция требует администратора всех проектов");
     let scope: LocalScope = "read";

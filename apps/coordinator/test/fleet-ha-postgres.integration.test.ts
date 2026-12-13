@@ -714,6 +714,63 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("persists protected routing through restart and enforces tenant policies on request data tables", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const suffix = randomUUID().slice(0, 8), project = `data-${suffix}`;
+      const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-data-policy-"));
+      const first = store(`data-first-${suffix}`, artifacts);
+      const second = store(`data-second-${suffix}`, artifacts);
+      const previousEnabled = first.getDataPolicySettings().enabled;
+      const categories = ["personal", "commercial", "medical", "important", "secret"];
+      try {
+        first.setDataPolicySettings(true, "test-admin");
+        first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+        const model = `model-${suffix}`, endpoint = "http://internal.invalid/v1";
+        const node = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", endpoint, models: [model], embeddingModels: [model],
+          agentRuntimes: ["single"], labels: { dataPolicy: "sensitive-v1" }, region: cellRegion, residencyDomain: cellResidencyDomain });
+        first.setModelDataPolicy(node.id, { model, endpoint, zone: "internal", allowedCategories: categories }, "test-admin");
+        const collection = first.createKnowledgeCollection({ name: project, embeddingModel: model }, project);
+        const collectionId = String(collection.id);
+        const document = first.ingestKnowledgeDocument(collectionId, { name: "Synthetic source", content: "Радуга возникает при преломлении света.", mediaType: "text/plain" }, project);
+        let indexing = first.leaseKnowledgeEmbedding(node.id)!;
+        first.completeKnowledgeEmbedding(node.id, indexing.leaseId, indexing.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+        first.protectKnowledgeCollection(collectionId, project, "test-admin");
+        assert.throws(() => first.dataPolicies.assertCollections([collectionId], project));
+        indexing = first.leaseKnowledgeEmbedding(node.id)!;
+        assert.ok(indexing.dataPolicy);
+        assert.equal(first.authorizeDataCall(node.id, indexing.leaseId, { kind: "embedding", model, endpoint }).allowed, true);
+        first.completeKnowledgeEmbedding(node.id, indexing.leaseId, indexing.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+        first.setDocumentPublication(String(document.id), project, true, "test-admin");
+        first.dataPolicies.assertCollections([collectionId], project);
+        const agent = first.createAgent({ name: project, role: "answer", systemPrompt: "Ответь на вопрос", model }, project);
+        const process = first.createProcess({ name: project, catalogTemplateId: "request-processing", catalogTemplateVersion: 1,
+          templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }, project);
+        first.publishProcess(String(process.id), project);
+        const instance = first.startProcess(String(process.id), { input: "password=SYNTHETIC_ONLY", inputIsPublic: true, knowledgeCollectionIds: [collectionId] }, project)!;
+        const classify = first.leaseNext(node.id)!; assert.ok(classify?.dataPolicy);
+        first.searchKnowledge(node.id, classify.leaseId, { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] });
+        const prepared = first.prepareDataContext(node.id, classify.leaseId);
+        first.completeLease(node.id, classify.leaseId, JSON.stringify({ contextSha256: prepared.contextSha256, categories: [], uncertain: false }));
+        const answer = second.leaseNext(node.id)!; assert.equal(answer.dataPolicy?.contextSha256, prepared.contextSha256);
+        assert.equal(answer.dataPolicy?.verdict?.cloudAllowed, false);
+        assert.deepEqual(answer.dataPolicy?.verdict?.categories, ["secret"]);
+        assert.equal(second.authorizeDataCall(node.id, answer.leaseId, { kind: "model", model, endpoint, contextSha256: prepared.contextSha256 }).allowed, true);
+        second.completeLease(node.id, answer.leaseId, "Synthetic response");
+        assert.equal(second.getProcessInstance(String(instance.id), project)!.status, "completed");
+        runWithPostgresSystemScope(() => {
+          enterPostgresTenantScope("default");
+          assert.equal(second.db.prepare("SELECT run_id FROM request_data_runs WHERE run_id = ?").get(String(instance.runId)), undefined);
+          assert.equal(second.db.prepare("SELECT collection_id FROM knowledge_collection_data_policies WHERE collection_id = ?").get(collectionId), undefined);
+          assert.equal(second.db.prepare("SELECT document_id FROM knowledge_document_publications WHERE document_id = ?").get(String(document.id)), undefined);
+          assert.throws(() => second.db.prepare("UPDATE model_data_policies SET zone = 'cloud' WHERE node_id = ?").run(node.id));
+        });
+      } finally {
+        first.setDataPolicySettings(previousEnabled, "test-admin");
+        second.close(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("backfills scheduled workflow ownership from the schema 28 column layout with project isolation", async () => {
     await runWithPostgresSystemScope(async () => {
       const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-owner-upgrade-"));

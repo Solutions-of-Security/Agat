@@ -2359,7 +2359,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         if (!store.getProcess(testProcessNodeId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
         const body = await readJson<TestProcessNodeInput>(request);
-        json(response, 201, store.testProcessNode(body, auth.projectId));
+        json(response, 201, store.testProcessNode(body, auth.projectId, testProcessNodeId));
         return;
       }
 
@@ -2620,6 +2620,46 @@ export function createCoordinatorServer(
         const mode = parseSchedulerMode(body.mode);
         runWithPostgresSystemScope(() => store.updateScheduler(mode, body.globalMaxConcurrency));
         json(response, 200, { mode, globalMaxConcurrency: body.globalMaxConcurrency });
+        return;
+      }
+
+      if (pathname === "/api/v1/settings/data-policy" && (request.method === "GET" || request.method === "PUT")) {
+        const auth = await authorize(request, config, identityProvider, request.method === "PUT" ? ADMIN_ROLES : READ_ROLES, request.method === "PUT");
+        const body = request.method === "PUT" ? await readJson<{ enabled: boolean }>(request) : null;
+        json(response, 200, runWithPostgresSystemScope(() => body ? store.setDataPolicySettings(body.enabled, auth.username) : store.getDataPolicySettings()));
+        return;
+      }
+      const modelPolicyNodeId = routeParam(pathname, /^\/api\/v1\/nodes\/([^/]+)\/model-data-policy$/);
+      if (request.method === "PUT" && modelPolicyNodeId) {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const body = await readJson<Parameters<AgatStore["setModelDataPolicy"]>[1]>(request);
+        json(response, 200, runWithPostgresSystemScope(() => store.setModelDataPolicy(modelPolicyNodeId, body, auth.username)));
+        return;
+      }
+      const protectCollectionId = routeParam(pathname, /^\/api\/v1\/knowledge\/collections\/([^/]+)\/data-protection$/);
+      if (request.method === "PUT" && protectCollectionId) {
+        const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        json(response, 200, store.protectKnowledgeCollection(protectCollectionId, auth.projectId, auth.username));
+        return;
+      }
+      const publicationDocumentId = routeParam(pathname, /^\/api\/v1\/knowledge\/documents\/([^/]+)\/publication$/);
+      if (request.method === "PUT" && publicationDocumentId) {
+        const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        const body = await readJson<{ isPublic: boolean }>(request);
+        json(response, 200, store.setDocumentPublication(publicationDocumentId, auth.projectId, body.isPublic, auth.username));
+        return;
+      }
+      const dataPrepareId = routeParam(pathname, /^\/api\/v1\/leases\/([^/]+)\/data\/prepare$/);
+      if (request.method === "POST" && dataPrepareId) {
+        const node = requireWorker(request, store);
+        json(response, 200, store.prepareDataContext(String(node.id), dataPrepareId));
+        return;
+      }
+      const dataAuthorizeId = routeParam(pathname, /^\/api\/v1\/leases\/([^/]+)\/data\/authorize$/);
+      if (request.method === "POST" && dataAuthorizeId) {
+        const node = requireWorker(request, store);
+        const body = await readJson<Parameters<AgatStore["authorizeDataCall"]>[2]>(request);
+        json(response, 200, store.authorizeDataCall(String(node.id), dataAuthorizeId, body));
         return;
       }
 

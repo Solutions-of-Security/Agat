@@ -1,4 +1,5 @@
 import type { AgatRole } from "./auth.js";
+import { DATA_CATEGORIES } from "./data-policy.js";
 import { ADMIN_ROLES, APPROVE_ROLES, DESIGN_ROLES, EXECUTE_ROLES, EXPORT_ROLES, READ_ROLES, hasAllowedRole } from "./access-policy.js";
 
 export interface Operation {
@@ -41,6 +42,9 @@ const runBody = {
 const startBody = {
   properties: {
     input: { ...text, maxLength: 100_000 },
+    inputIsPublic: { type: "boolean", description: "Explicit confirmation for sensitive-v1. Defaults to false." },
+    dataCategories: { type: "array", items: { enum: [...DATA_CATEGORIES] }, uniqueItems: true,
+      description: "Declared categories add restrictions. The classifier may add more." },
     files: { type: "array", maxItems: 20, description: "Up to 5 MiB total before base64 encoding",
       items: { type: "object", properties: {
         name: { ...text, minLength: 1, maxLength: 200 }, contentBase64: { ...text, minLength: 1 },

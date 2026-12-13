@@ -28,10 +28,10 @@ for (const category of catalog.categories) {
       `**Результат:** ${template.outcome}`, "", `**Граница шаблона:** ${template.boundary}`, "",
       "**Участники:**", "", ...(template.roles.length ? template.roles.map((role) => `- ${role.id} — ${role.name}: ${role.responsibility}`) : ["- Локальная обработка без агента и модели; результат принимает ответственный человек."]), "",
       "**Этапы:**", "", ...template.stages.map((stage, index) => `${index + 1}. **${stage.name}** (${stage.roleId ? `роль ${stage.roleId}` : "локально, без модели"}). ${stage.instruction}`),
-      ...[
+      ...(template.graph.dataPolicy ? [`${template.stages.length + 1}. Завершение с сохранением ответа и решения о маршруте.`] : [
         `${template.stages.length + 1}. Решение ответственного: принять сохранение материала или отклонить.`,
         `${template.stages.length + 2}. Сохранение ${template.roles.length ? "Markdown-артефакта" : "очищенной текстовой копии"} и завершение.`,
-      ], "",
+      ]), "",
       "**Требования процесса:**", "", ...template.requirements.map((item) => `- ${item}`), "",
       "**Приёмка:**", "", ...template.acceptance.map((item, index) => `- ${template.id}/AC-${index + 1}: ${item}`), "",
       "**Исключения:**", "", ...template.exceptions.map((item) => `- ${item}`), "",

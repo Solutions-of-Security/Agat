@@ -28,8 +28,8 @@ test("every catalog graph can be published after explicit project agent binding"
   const { store } = fixture();
   const catalog = getProcessTemplateCatalog();
   assert.equal(catalog.categories.length, 7);
-  assert.equal(catalog.version, 7);
-  assert.equal(catalog.templates.length, 15);
+  assert.equal(catalog.version, 8);
+  assert.equal(catalog.templates.length, 16);
   assert.equal(new Set(catalog.templates.map((template) => template.id)).size, catalog.templates.length);
   assert.equal(new Set(catalog.templates.map((template) => template.roadmapId)).size, catalog.templates.length);
   const categoryIds = new Set(catalog.categories.map((category) => category.id));
@@ -47,6 +47,7 @@ test("every catalog graph can be published after explicit project agent binding"
         continue;
       }
       assert.equal(graph.nodes.find((node) => node.id === stage.id)?.config.agentId, templateBindings[stage.roleId]);
+      if (graph.dataPolicy) continue;
       const task = graph.nodes.find((node) => node.id === `${stage.id}-task`)!;
       const rendered = renderProcessTemplate(task.config.template!, { input: "ORIGINAL-INPUT", lastOutput: "PREVIOUS-EVIDENCE" });
       assert.ok(rendered.includes("ORIGINAL-INPUT") && rendered.includes("PREVIOUS-EVIDENCE"));
@@ -106,7 +107,7 @@ for (const accepted of [true, false]) {
   test(`all 13 templates reach human review and ${accepted ? "persist their artifact on approval" : "stop without final artifact on rejection"} using simulated worker output`, () => {
     const { store, artifactsDir } = fixture();
     const worker = store.registerNode({ enrollmentToken: "unused", name: "catalog-test-worker", platform: "test", models: ["test-model"], agentRuntimes: ["single"] }).id;
-    for (const template of getProcessTemplateCatalog().templates.filter(t => t.roles.length)) {
+    for (const template of getProcessTemplateCatalog().templates.filter(t => t.roles.length && !t.graph.dataPolicy)) {
       const templateBindings = Object.fromEntries(template.roles.map((role) => [role.id, "collector"]));
       const process = store.createProcess({ name: template.name, catalogTemplateId: template.id, catalogTemplateVersion: 1, templateBindings });
       store.publishProcess(String(process.id));
@@ -142,7 +143,7 @@ for (const id of ["depersonalization", "decommercialization"]) {
       const { store, artifactsDir } = fixture();
       const template = getProcessTemplateCatalog().templates.find(template => template.id === id)!;
       assert.deepEqual(template.roles, []);
-      assert.equal(template.graph.nodes.some(node => ["agent", "http", "subprocess"].includes(node.type)), false);
+      assert.equal(template.graph.nodes.some(node => ["agent", "data_classification", "http", "subprocess"].includes(node.type)), false);
       const process = store.createProcess({ name: template.name, catalogTemplateId: id, catalogTemplateVersion: template.version });
       assert.doesNotThrow(() => store.publishProcess(String(process.id)));
       const preflight = store.preflightProcess(String(process.id), { version: 1 })!;
