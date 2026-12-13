@@ -59,6 +59,18 @@ def request(port, path, body=None):
         conn.close()
 
 
+def observe_unload(port, query, *, timeout=5):
+    """Return the last real /api/ps sample, including any models left at timeout."""
+    # Ollama acknowledges keep_alive=0 before the runner necessarily disappears.
+    deadline = time.monotonic() + timeout
+    while True:
+        sample = query(port, '/api/ps')
+        remaining = deadline - time.monotonic()
+        if not sample.get('models') or remaining <= 0:
+            return sample
+        time.sleep(min(.1, remaining))
+
+
 def inventory(parent):
     table = {int(parts[0]): int(parts[1]) for line in command(['ps', '-axo', 'pid=,ppid=']).splitlines()
              if len(parts := line.split()) == 2}
@@ -189,7 +201,7 @@ def main():
                 require(node.returncode == 0, 'Workflow CLI failed')
                 for name in MODELS:
                     request(port, '/api/generate', {'model': name, 'stream': False, 'keep_alive': 0})
-                unloaded = request(port, '/api/ps')
+                unloaded = observe_unload(port, request)
                 require(unloaded.get('models') == [], 'Owned models failed to unload')
             except Exception as error:
                 failure = {'type': type(error).__name__, 'reason': str(error)[:300]}
