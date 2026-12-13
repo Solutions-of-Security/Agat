@@ -132,6 +132,63 @@ test("service principals cannot enter UI, impersonate users, expand scopes or pe
   assert.equal((await f.api("/credentials", readOnly.token, "alpha", "POST", { name: "Forbidden", type: "api_key", data: { apiKey: "x" } })).status, 403);
 }));
 
+test("local execution scope covers process cancellation and memory, independently of design", async () => fixture(async f => {
+  const operator = f.identities.createPrincipal({ username: "runner", kind: "user", roles: ["operator"], projectIds: ["alpha"] });
+  const runner = f.issue(operator, { scopes: ["run"] });
+  const designer = f.identities.createPrincipal({ username: "editor", kind: "user", roles: ["designer"], projectIds: ["alpha"] });
+  const editor = f.issue(designer, { scopes: ["design"] });
+  const process = f.store.createProcess({ name: "Review", graph: {
+    nodes: [
+      { id: "start", name: "Start", type: "start", position: { x: 0, y: 0 }, config: {} },
+      { id: "approval", name: "Review", type: "approval", position: { x: 200, y: 0 }, config: {} },
+      { id: "end", name: "End", type: "end", position: { x: 400, y: 0 }, config: {} },
+    ],
+    edges: [{ id: "one", source: "start", target: "approval", branch: "default" },
+      { id: "two", source: "approval", target: "end", branch: "default" }],
+  } }, "alpha");
+  f.store.publishProcess(String(process.id), "alpha");
+  const start = await f.api(`/processes/${process.id}/start`, runner.token, "alpha", "POST", { input: "Check" });
+  assert.equal(start.status, 201);
+  const instance = await start.json();
+  const cancel = `/process-instances/${instance.id}/cancel`;
+  assert.equal((await f.api(cancel, editor.token, "alpha", "POST")).status, 403);
+  assert.equal(f.store.getProcessInstance(instance.id, "alpha")?.status, "waiting_approval");
+  assert.equal((await f.api(cancel, runner.token, "alpha", "POST")).status, 204);
+  assert.equal(f.store.getProcessInstance(instance.id, "alpha")?.status, "cancelled");
+  const readOnly = f.issue(operator, { scopes: ["read"] });
+  for (const route of ["/processes/missing/test-node", "/processes/missing/signals/preview", "/processes/missing/signals/review-extraction"]) {
+    assert.equal((await f.api(route, readOnly.token, "alpha", "POST", {})).status, 403, route);
+    assert.equal((await f.api(route, runner.token, "alpha", "POST", {})).status, 404, route);
+  }
+  const viewer = f.identities.createPrincipal({ username: "reader", kind: "user", roles: ["viewer"], projectIds: ["alpha"] });
+  const reader = f.issue(viewer);
+  const exportBody = { origin: new URL(f.base).origin, format: "docx", expectedSha256: "a".repeat(64) };
+  assert.equal((await f.api("/artifacts/missing/export", reader.token, "alpha", "POST", exportBody)).status, 404);
+  assert.equal((await f.api("/artifacts/missing/export", runner.token, "alpha", "POST", exportBody)).status, 403);
+  const memory = { kind: "episodic", content: "Synthetic note" };
+  assert.equal((await f.api("/knowledge/memory", editor.token, "alpha", "POST", memory)).status, 403);
+  assert.equal((await f.api("/knowledge/memory", runner.token, "alpha", "POST", memory)).status, 201);
+  assert.equal((await f.api("/agents", runner.token, "alpha", "POST", {})).status, 403);
+}));
+
+test("installation-wide changes require an unrestricted local admin and admin scope", async () => fixture(async f => {
+  const limited = f.issue(f.owner.principal, { scopes: ["read"] });
+  const changes = [
+    ["PATCH", "/settings/scheduler", { mode: "parallel" }],
+    ["PATCH", "/settings/model-router", { enabled: true }],
+    ["PUT", "/mcp/emergency-deny", { enabled: true, reason: "Fixture" }],
+    ["PATCH", "/fleet/nodes/missing/ring", { ring: "test" }],
+    ["POST", "/nodes/missing/remote-wipe", { reason: "Fixture" }],
+  ] as const;
+  for (const [method, route, body] of changes) {
+    assert.equal((await f.api(route, f.keys[0]!.token, "alpha", method, body)).status, 403, route);
+    assert.equal((await f.api(route, limited.token, "alpha", method, body)).status, 403, route);
+  }
+  assert.equal((await f.api("/settings/scheduler", f.owner.token, "alpha", "PATCH", { mode: "parallel" })).status, 200);
+  assert.equal((await f.api("/settings/model-router", f.owner.token, "alpha", "PATCH", { enabled: true })).status, 200);
+  assert.equal(f.store.getModelRouterPolicy().enabled, true);
+}));
+
 test("revocation while an authenticated request body is arriving prevents the later write", async () => fixture(async f => {
   let arrived!: () => void;
   const waiting = new Promise<void>(resolve => { arrived = resolve; });

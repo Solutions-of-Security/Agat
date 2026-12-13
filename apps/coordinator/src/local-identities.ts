@@ -290,18 +290,24 @@ export class LocalIdentityProvider {
     if (![...context.roles].some(role => allowedRoles.includes(role))) throw new AuthenticationError(403, "Недостаточно прав для операции");
     const path = new URL(request.url ?? "/", "http://local.invalid").pathname;
     const write = !["GET", "HEAD"].includes(request.method ?? "");
-    const review = /\/evals\/items\/[^/]+\/reviews$|\/review-extraction$/.test(path);
-    const humanDecision = write && (review || /\/approvals\/|\/mcp\/tool-calls\/[^/]+\/decision$|\/artifacts\/[^/]+\/decisions$/.test(path));
+    const review = /^\/api\/v1\/(?:evals\/items\/[^/]+\/reviews|knowledge\/documents\/[^/]+\/review-extraction)$/.test(path);
+    const humanDecision = write && (review || /^\/api\/v1\/(?:approvals\/[^/]+|mcp\/tool-calls\/[^/]+\/decision|artifacts\/[^/]+\/decisions)$/.test(path));
     if (humanDecision && context.principalKind !== "user") throw new AuthenticationError(403, "Service principal не участвует в human decisions");
     const globalOperation = /^\/api\/v1\/(?:local-workers|fleet\/(?:releases|siem)|auth\/(?:principals|credentials|audit))/.test(path)
-      || path === "/api/v1/projects" && write;
+      || write && (
+        path === "/api/v1/projects" || path === "/api/v1/mcp/emergency-deny"
+        || path === "/api/v1/settings/scheduler" || path === "/api/v1/settings/model-router"
+        || /^\/api\/v1\/(?:fleet\/nodes\/[^/]+\/ring|nodes\/[^/]+\/remote-wipe)$/.test(path)
+      );
     if (globalOperation && (!context.roles.has("admin") || !context.projectIds.has("*"))) throw new AuthenticationError(403, "Операция требует администратора всех проектов");
     let scope: LocalScope = "read";
     if (globalOperation && write) scope = "admin";
     else if (write && humanDecision) scope = review ? "review" : "approve";
     else if (write && path.startsWith("/api/v1/credentials")) scope = "credentials";
-    else if (write && /\/preflight$|\/preview$|\/deployment\/preflight$/.test(path)) scope = "read";
-    else if (write && (/^\/api\/v1\/runs(?:\/|$)/.test(path) || /\/(?:start|replay|test|invoke)$/.test(path) || /\/eval\//.test(path))) scope = "run";
+    // Follow the endpoint's role contract. An ID or signal name at the end of
+    // the URL must not determine whether a request reads, runs or edits.
+    else if (write && (allowedRoles.includes("viewer") || path === "/api/v1/mcp/policy/preview")) scope = "read";
+    else if (write && allowedRoles.includes("operator")) scope = "run";
     else if (write && allowedRoles.includes("designer")) scope = "design";
     else if (write) scope = allowedRoles.length === 1 && allowedRoles[0] === "admin" ? "admin" : "run";
     if (!context.scopes?.has(scope)) throw new AuthenticationError(403, `Ключ не разрешает scope ${scope}`);
