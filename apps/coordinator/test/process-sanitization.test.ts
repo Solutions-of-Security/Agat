@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkedRun, traceArtifacts } from "./helpers/process-results.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +73,7 @@ test("a first agent inherits the run input without duplicating the original in i
   const lease = f.store.leaseNext(f.worker)!;
   assert.equal(lease.run.input, source);
   f.store.completeLease(f.worker, lease.leaseId, "done");
-  const stage = f.store.getRunTrace(String(instance.runId))!.run.stages.find(item => item.processNodeId === "agent");
+  const stage = checkedRun(f.store.getRunTrace(String(instance.runId))!.run).stages.find(item => item.processNodeId === "agent");
   assert.ok(stage);
   assert.equal(stage.input, null);
 });
@@ -112,7 +113,7 @@ test("final result artifacts use the sanitized output for agent and entirely loc
     const instance = start(f.store, graph(...middle), source, { resultDestination: "artifacts" });
     if (withAgent) { const lease = f.store.leaseNext(f.worker)!; f.store.completeLease(f.worker, lease.leaseId, source); }
     const trace = f.store.getRunTrace(String(instance.runId))!;
-    const final = trace.artifacts.filter(artifact => artifact.kind === "result"); assert.equal(final.length, 1);
+    const final = traceArtifacts(trace).filter(artifact => artifact.kind === "result"); assert.equal(final.length, 1);
     const content = fs.readFileSync(path.join(f.options.artifactsDir, final[0]!.relativePath), "utf8");
     assert.doesNotMatch(content, /Анна|user@|Пример|150/); assert.match(content, /PERSON_001/);
     assert.equal(f.store.getRun(String(instance.runId))!.status, "completed");
@@ -141,10 +142,10 @@ test("failed sanitation is visible and cannot queue downstream work or create a 
   const run = f.store.getRun(String(instance.runId))!;
   assert.equal(run.status, "failed"); assert.equal(f.store.leaseNext(f.worker), null);
   const trace = f.store.getRunTrace(String(instance.runId))!;
-  const stages = run.stages as Array<{ status: string }>;
+  const { stages } = checkedRun(run);
   assert.equal(stages.length, 1); assert.equal(stages[0]!.status, "failed");
   assert.doesNotMatch(JSON.stringify(trace.events), /user@example/);
-  assert.equal(trace.artifacts.filter(artifact => artifact.kind === "result").length, 0);
+  assert.equal(traceArtifacts(trace).filter(artifact => artifact.kind === "result").length, 0);
 });
 
 test("sanitization after parallel join cleans all branch outputs without restoring prior context", () => {
