@@ -339,6 +339,7 @@ describe("scheduler", () => {
         { name: "Model B", modelOverrides: { [String(agent.id)]: "model-b" } },
       ],
     });
+    assert.ok(replay);
     assert.equal(replay.runs.length, 2);
     const sourceManifestAfterReplay = (store.getRunTrace(source.id)!.manifest as {
       manifestSha256: string;
@@ -850,6 +851,7 @@ describe("scheduler", () => {
       pinnedVersions,
     );
     const replay = store.replayRun(run.id, { variants: [{ name: "Team replay" }] });
+    assert.ok(replay);
     assert.equal(replay.runs.length, 1);
     const replayLease = store.leaseNext(completeNode);
     assert.ok(replayLease);

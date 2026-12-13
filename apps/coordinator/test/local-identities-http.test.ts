@@ -81,6 +81,9 @@ test("SQLite lite isolates two users/projects across runs, history, artifacts, c
     assert.equal((await f.api(`/artifacts/${artifactId}/download`, token, project)).status, 200);
     assert.equal((await f.api(`/artifacts/${artifactId}/download`, f.keys[other]!.token, otherProject)).status, 404);
     for (const route of [`/runs/${runs[other]}`, `/runs/${runs[other]}/trace`, `/runs/${runs[other]}/artifacts`]) assert.equal((await f.api(route, token, project)).status, 404, route);
+    for (const id of [runs[other], "missing"]) {
+      assert.equal((await f.api(`/runs/${id}/replay`, token, project, "POST", {})).status, 404);
+    }
     for (const route of ["/overview", "/credentials", "/auth/channel-bindings", `/runs/${runs[other]}`]) assert.equal((await f.api(route, token, otherProject)).status, 403, route);
     assert.equal((await f.api(`/credentials/${credentialIds[other]}`, token, project, "DELETE")).status, 404);
     assert.equal((await f.api(`/auth/channel-bindings/${bindingIds[other]}`, token, project, "DELETE")).status, 404);
