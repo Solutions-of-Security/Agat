@@ -48,6 +48,23 @@ def fixture_factory(config):
     return IsolatedFixture(config)
 
 
+def _process_running(pid):
+    if sys.platform.startswith("linux") and Path("/proc/self/stat").is_file():
+        try:
+            # Field three follows the parenthesized process name, which can
+            # contain spaces and parentheses. An unreaped zombie has exited.
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+            return stat.rsplit(b")", 1)[1].split()[0] != b"Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True, timeout=2)
+    if result.returncode == 1 and not result.stderr.strip():
+        return False
+    result.check_returncode()
+    state = result.stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
 class IsolatedTest(unittest.TestCase):
     def backend(self, config=None, timeout=1000):
         return IsolatedBackend(fixture_factory, config or {}, timeout_ms=timeout)
@@ -154,11 +171,13 @@ os._exit(0)
             result = subprocess.run([sys.executable, "-c", source, directory], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             pid = int(result.stdout.strip())
+            self.assertTrue(_process_running(os.getpid()), "Process inventory missed the test process")
             for _ in range(100):
-                state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
-                if not state or state.startswith("Z"): break
+                if not _process_running(pid):
+                    break
                 time.sleep(.01)
-            self.assertTrue(not state or state.startswith("Z"), f"Orphan {pid} is still executing")
+            else:
+                self.fail(f"Orphan {pid} is still executing")
 
     def test_invalid_deadline_is_rejected_before_start(self):
         for value in (99, 10001, True, None, 1.5):
