@@ -209,6 +209,13 @@ test("Agat CLI, MCP and API use real Keycloak roles and project claims", { timeo
           assert.match(JSON.stringify(archive), /alpha collection/);
           assert.ok(!JSON.stringify(archive).includes("beta collection"));
         }
+        const policySetting = { operation: "data-policy", path: "/settings/data-policy", raw: true };
+        const before = await actor.invoke(policySetting, 200);
+        assert.equal(before.enabled, false);
+        const setPolicy = (enabled: boolean) => actor.invoke({ ...policySetting, method: "PUT", body: { enabled } }, role === "admin" ? 200 : 403);
+        await setPolicy(true);
+        assert.equal(store.getDataPolicySettings().enabled, role === "admin");
+        if (role === "admin") await setPolicy(false);
         await perform({ operation: "scheduler.update", path: "/settings/scheduler", method: "PATCH", body: { mode: "sequential" } }, 200);
         const projectId = `created-${suffix.toLowerCase()}`;
         await perform({ operation: "projects.create", path: "/projects", method: "POST", body: { name: projectId, id: projectId } }, 201);

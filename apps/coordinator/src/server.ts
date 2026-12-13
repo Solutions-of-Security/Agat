@@ -5,6 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ADMIN_ROLES, APPROVE_ROLES, DESIGN_ROLES, EXECUTE_ROLES, EXPORT_ROLES, READ_ROLES, hasAllowedRole } from "./access-policy.js";
 import { availableOperations, invocationOpenApi } from "./operations.js";
+import { DataPolicyTargetNotFound } from "./data-policy-store.js";
 import { getProcessTemplateCatalog } from "./process-catalog.js";
 import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
 import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
@@ -2625,8 +2626,14 @@ export function createCoordinatorServer(
 
       if (pathname === "/api/v1/settings/data-policy" && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request, config, identityProvider, request.method === "PUT" ? ADMIN_ROLES : READ_ROLES, request.method === "PUT");
-        const body = request.method === "PUT" ? await readJson<{ enabled: boolean }>(request) : null;
-        json(response, 200, runWithPostgresSystemScope(() => body ? store.setDataPolicySettings(body.enabled, auth.username) : store.getDataPolicySettings()));
+        if (request.method === "PUT") {
+          const body = await readJson<{ enabled?: unknown } | null>(request);
+          const enabled = body?.enabled;
+          if (typeof enabled !== "boolean") throw new HttpError(400, "Укажите логическое значение enabled");
+          json(response, 200, runWithPostgresSystemScope(() => store.setDataPolicySettings(enabled, auth.username)));
+        } else {
+          json(response, 200, runWithPostgresSystemScope(() => store.getDataPolicySettings()));
+        }
         return;
       }
       const modelPolicyNodeId = routeParam(pathname, /^\/api\/v1\/nodes\/([^/]+)\/model-data-policy$/);
@@ -3146,6 +3153,7 @@ export function createCoordinatorServer(
         return;
       }
       const status = error instanceof HttpError
+        || error instanceof DataPolicyTargetNotFound
         || error instanceof KnowledgeParserBusyError
         || error instanceof BusinessReportOfficeError
         || error instanceof BusinessReportDecisionError

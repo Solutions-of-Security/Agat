@@ -209,6 +209,14 @@ test("preflight requires classification and protected embeddings on the same wor
   assert.ok(result.blockers.some(item => item.code.startsWith("embedding_worker:")));
 });
 
+test("invalid declarations fail before a protected request is accepted", () => {
+  const f = fixture();
+  for (const dataCategories of [null, ["secret", "secret"], "medical", ["unknown"]]) {
+    assert.throws(() => f.start("fixture", { dataCategories }), /категори|dataCategories/i);
+  }
+  assert.equal(f.store.leaseNext(f.inside), null);
+});
+
 test("policy readiness lists each graph-level blocker once", () => {
   const f = fixture();
   f.store.setDataPolicySettings(false, "admin");

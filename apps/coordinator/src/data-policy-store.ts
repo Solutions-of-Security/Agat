@@ -14,6 +14,10 @@ export interface RequestDataState {
   blockReason: string | null;
 }
 
+export class DataPolicyTargetNotFound extends Error {
+  readonly status = 404;
+}
+
 /** All methods are called within the coordinator's existing transaction/project scope. */
 export class DataPolicyStore {
   constructor(private readonly db: SyncDatabase) {}
@@ -26,7 +30,7 @@ export class DataPolicyStore {
   }
   setModel(nodeId: string, input: { model: string; zone: string; allowedCategories: unknown; endpoint: string }, actor: string): ModelDataPolicy {
     const node = this.db.prepare("SELECT endpoint, models_json, embedding_models_json FROM nodes WHERE id = ?").get(nodeId);
-    if (!node) throw new Error("Узел не найден");
+    if (!node) throw new DataPolicyTargetNotFound("Узел не найден");
     const models = [...json<string[]>(node.models_json, []), ...json<string[]>(node.embedding_models_json, [])];
     if (!models.includes(input.model)) throw new Error("Модель не объявлена узлом");
     if (!["internal", "cloud", "unclassified"].includes(input.zone)) throw new Error("Неизвестный контур модели");
@@ -52,7 +56,7 @@ export class DataPolicyStore {
     return this.db.prepare("SELECT enabled FROM knowledge_collection_data_policies WHERE collection_id = ?").get(id)?.enabled === 1;
   }
   protectCollection(id: string, projectId: string, actor: string): void {
-    if (!this.db.prepare("SELECT id FROM knowledge_collections WHERE id = ? AND project_id = ?").get(id, projectId)) throw new Error("Коллекция не найдена");
+    if (!this.db.prepare("SELECT id FROM knowledge_collections WHERE id = ? AND project_id = ?").get(id, projectId)) throw new DataPolicyTargetNotFound("Коллекция не найдена");
     if (this.collectionProtected(id)) return;
     if (this.db.prepare("SELECT id FROM knowledge_embedding_jobs WHERE collection_id = ? AND status = 'running' LIMIT 1").get(id)) {
       throw new Error("Дождитесь завершения текущей индексации");
@@ -93,7 +97,7 @@ export class DataPolicyStore {
   publishDocument(id: string, projectId: string, isPublic: boolean, actor: string): void {
     if (typeof isPublic !== "boolean") throw new Error("isPublic должен быть boolean");
     const document = this.document(id, projectId);
-    if (!document) throw new Error("Документ не найден");
+    if (!document) throw new DataPolicyTargetNotFound("Документ не найден");
     this.db.prepare(`INSERT INTO knowledge_document_publications(document_id, project_id, content_sha256, metadata_sha256, is_public, updated_by, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(document_id) DO UPDATE SET content_sha256 = excluded.content_sha256,
       metadata_sha256 = excluded.metadata_sha256, is_public = excluded.is_public, updated_by = excluded.updated_by, updated_at = excluded.updated_at`)
@@ -112,10 +116,14 @@ export class DataPolicyStore {
   }
   initialize(runId: string, projectId: string, input: StartProcessInput, target: AgentExecutionSnapshot): void {
     if (input.inputIsPublic !== undefined && typeof input.inputIsPublic !== "boolean") throw new Error("inputIsPublic должен быть boolean");
+    const declared = input.dataCategories === undefined ? [] : dataCategories(input.dataCategories);
+    if (input.dataCategories !== undefined && declared.length !== input.dataCategories.length) {
+      throw new Error("Категории dataCategories не должны повторяться");
+    }
     if (target.runtime !== "single") throw new Error("Защищённый процесс поддерживает только single runtime");
     this.db.prepare(`INSERT INTO request_data_runs(run_id, project_id, input_public, declared_json, target_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?)`).run(runId, projectId, input.inputIsPublic === true ? 1 : 0,
-      JSON.stringify(dataCategories(input.dataCategories ?? [])), JSON.stringify(target), new Date().toISOString());
+      JSON.stringify(declared), JSON.stringify(target), new Date().toISOString());
     this.block(runId, "Ожидание внутреннего классификатора со всеми пятью допусками");
   }
   get(runId: string): RequestDataState | null {

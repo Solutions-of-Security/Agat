@@ -12383,10 +12383,12 @@ export class AgatStore {
 
   setDataPolicySettings(enabled: boolean, actor: string): { enabled: boolean } {
     if (typeof enabled !== "boolean") throw new Error("enabled должен быть boolean");
-    this.db.prepare(`INSERT INTO settings(key, value, updated_at) VALUES ('protected_requests_enabled', ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(enabled), nowIso());
-    this.addEvent(null, null, null, "info", "data.policy.activation", "Изменён приём защищённых запросов", { enabled, actor });
-    return this.getDataPolicySettings();
+    return this.transaction(() => {
+      this.db.prepare(`INSERT INTO settings(key, value, updated_at) VALUES ('protected_requests_enabled', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(enabled), nowIso());
+      this.addEvent(null, null, null, "info", "data.policy.activation", "Изменён приём защищённых запросов", { enabled, actor });
+      return this.getDataPolicySettings();
+    });
   }
 
   setModelDataPolicy(nodeId: string, input: Parameters<DataPolicyStore["setModel"]>[1], actor: string) {
@@ -17737,7 +17739,10 @@ export class AgatStore {
     message: string,
     data: Record<string, unknown> | null,
   ): EventRecord {
-    if (data?.dataPolicy === "sensitive-v1" || (runId && this.dataPolicies.get(runId)) || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
+    // Route and redact the event without reading the prompt or the stored context.
+    const run = runId ? this.db.prepare(`SELECT r.project_id, p.run_id AS protected_run_id
+      FROM runs r LEFT JOIN request_data_runs p ON p.run_id = r.id WHERE r.id = ?`).get(runId) : undefined;
+    if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
       message = `Защищённая обработка: ${type}`;
       const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
       data = Object.fromEntries(Object.entries(data ?? {}).filter(([key, value]) => allowed.has(key)
@@ -17751,7 +17756,6 @@ export class AgatStore {
     const createdAt = nowIso();
     let projectId = "global";
     if (runId) {
-      const run = this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row | undefined;
       if (typeof run?.project_id === "string") projectId = run.project_id;
     } else if (typeof data?.projectId === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(data.projectId)) {
       projectId = data.projectId;

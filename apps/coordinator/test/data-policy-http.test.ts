@@ -36,7 +36,16 @@ test("only admins grant deployment trust; document marks require project admin/d
     for (const role of ["operator", "viewer"]) {
       assert.equal((await fetch(`${base}/knowledge/documents/${doc.id}/publication`, { method: "PUT", headers: headers(role), body: JSON.stringify({ isPublic: true }) })).status, 403);
     }
-    assert.equal((await fetch(`${base}/knowledge/documents/${doc.id}/publication`, { method: "PUT", headers: headers("designer", "isolated"), body: JSON.stringify({ isPublic: true }) })).status, 400);
+    const missing = await Promise.all([
+      [`/knowledge/documents/${doc.id}/publication`, { isPublic: true }],
+      [`/knowledge/collections/${collection.id}/data-protection`, {}],
+      ["/nodes/missing/model-data-policy", { model: "model" }],
+    ].map(async ([path, body]) => (await fetch(base + path, {
+      method: "PUT", headers: headers("admin", "isolated"), body: JSON.stringify(body),
+    })).status));
+    const invalid = await fetch(`${base}/settings/data-policy`, { method: "PUT", headers: headers("admin"), body: "null" });
+    assert.deepEqual([...missing, invalid.status], [404, 404, 404, 400]);
+    assert.equal(store.dataPolicies.collectionProtected(String(collection.id)), false);
     const publication = await fetch(`${base}/knowledge/documents/${doc.id}/publication`, { method: "PUT", headers: headers("designer"), body: JSON.stringify({ isPublic: true }) });
     assert.equal(publication.status, 200); assert.equal((await publication.json() as { isPublic: boolean }).isPublic, true);
     const policy = { model: "model", endpoint: "http://internal.invalid/v1", zone: "internal", allowedCategories: ["personal"] };
