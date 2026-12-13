@@ -27,7 +27,7 @@
 - [Process Builder 1.2](./process-builder-1.2.md)
 - [Durable runtime процессов](./durable-runtime.md)
 - [Golden eval и prompt registry](./golden-eval-prompt-registry.md)
-- [Каталог процессов с LLM-агентами: категории, требования и шаблоны](./llm-processes/README.md)
+- [Каталог процессов: категории, требования и шаблоны](./llm-processes/README.md)
 
 ## Модели, знания и интеграции
 
@@ -39,6 +39,7 @@
 - [Генеративный baseline Qwen3 8B и сравнение с локальными logits-моделями](./qualification/local-decisions/baselines/README.md)
 - [Model Router и hardware benchmarks](./model-router.md)
 - [Local RAG, provenance и управляемая память](./local-rag-and-memory.md)
+- [Деперсонализация и декоммерциализация данных](./data-sanitization.md)
 - [Web-доступ локальных агентов](./web-access.md)
 - [MCP gateway и risk policy](./mcp-gateway.md)
 - [A2A interoperability 1.4](./a2a-adapter.md)

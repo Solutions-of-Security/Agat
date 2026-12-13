@@ -17,6 +17,7 @@ export type ProcessFlowNode = Node<ProcessNodeData, ProcessNodeType>;
 const nodePresentation: Record<ProcessNodeType, { icon: IconName; label: string }> = {
   start: { icon: "play", label: "Входные данные" },
   end: { icon: "check", label: "Завершение" },
+  data_sanitization: { icon: "shield", label: "Санитизация данных" },
   agent: { icon: "agents", label: "ИИ-агент" },
   http: { icon: "plug", label: "HTTP-запрос" },
   transform: { icon: "layers", label: "Преобразование" },

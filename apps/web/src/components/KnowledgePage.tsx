@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent 
 
 import { knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import { KnowledgeDocumentPreview } from "./KnowledgeDocumentPreview";
+import { DataSanitizationPanel } from "./DataSanitizationPanel";
 import { api } from "../lib/api";
 import type {
   Agent,
@@ -71,6 +72,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
   const [createOpen, setCreateOpen] = useState(false);
   const [ingestCollectionId, setIngestCollectionId] = useState<string | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [sanitizationOpen, setSanitizationOpen] = useState(false);
   const [documentContent, setDocumentContent] = useState("");
   const [documentName, setDocumentName] = useState("");
   const [documentBase64, setDocumentBase64] = useState<string | null>(null);
@@ -275,6 +277,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           <p>Project-scoped RAG, управляемая память и provenance каждого найденного фрагмента</p>
         </div>
         <div className="knowledge-page__actions">
+          {canSaveMemory ? <button className="button button--secondary" type="button" aria-expanded={sanitizationOpen} onClick={() => setSanitizationOpen(value => !value)}>
+            Обезличить данные
+          </button> : null}
           <button className="button button--secondary" type="button" disabled={busy || !canExport} onClick={() => void exportKnowledge()}>
             <Icon name="save" size={16} />Экспорт
           </button>
@@ -286,6 +291,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           </button>
         </div>
       </div>
+
+      {sanitizationOpen && canSaveMemory ? <DataSanitizationPanel key={projectId} collections={data.collections} canManage={canManage}
+        onChanged={async () => { await Promise.all([refreshDetailed(), onChanged()]); }} onClose={() => setSanitizationOpen(false)} /> : null}
 
       <div className="live-source knowledge-locality">
         <span><i />LOCAL ONLY</span>

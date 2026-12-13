@@ -4,6 +4,9 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getProcessTemplateCatalog } from "./process-catalog.js";
+import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
+import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
+import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
 import { scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
 import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./deployment.js";
 import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
@@ -1858,6 +1861,21 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (request.method === "POST" && pathname === "/api/v1/data/sanitize") {
+        response.setHeader("cache-control", "private, no-store");
+        await authorize(request, config, identityProvider, ["admin", "designer", "operator"], true);
+        const body = await readJson<unknown>(request, 8 * 1024 * 1024);
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        response.once("close", cancel);
+        try { json(response, 200, await sanitizeDataIsolated(body, controller.signal)); }
+        catch (error) {
+          if (error instanceof DataSanitizationError) throw new HttpError(error.status, error.message);
+          throw new HttpError(500, "Обработчик данных недоступен");
+        } finally { response.off("close", cancel); }
+        return;
+      }
+
       if (request.method === "GET" && pathname === "/api/v1/knowledge") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         json(response, 200, store.getKnowledgeSnapshot(auth.projectId));
@@ -2171,8 +2189,21 @@ export function createCoordinatorServer(
       const startProcessId = routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/start$/);
       if (request.method === "POST" && startProcessId) {
         const auth = await authorize(request, config, identityProvider, ["admin", "designer", "operator"], true);
-        const body = await readJson<StartProcessInput>(request);
-        const instance = store.startProcess(startProcessId, body, auth.projectId, scenarioContext(auth.projectId));
+        const definition = store.getProcess(startProcessId, auth.projectId);
+        if (!definition) throw new HttpError(404, "Процесс не найден");
+        const raw = await readJson<StartProcessFileInput>(request, PROCESS_INPUT_JSON_LIMIT_BYTES);
+        const version = raw?.version ?? Number(definition.publishedVersion);
+        const document = store.getProcessVersion(startProcessId, version, auth.projectId);
+        const sanitizer = document ? fileSanitizationNode(document.graph as import("./types.js").ProcessGraph) : null;
+        if (sanitizer && raw.files?.length && raw.startNodeId) throw new HttpError(400, "Очистка файлов требует полного запуска со стартового шага");
+        let body: Awaited<ReturnType<typeof prepareProcessStartInput>>;
+        let files: PreparedSanitizationFiles | undefined;
+        if (sanitizer && raw.files?.length) {
+          const { settings, input } = validateProcessStartInput(raw);
+          const prepared = await preparePreservedFileStart({ files: raw.files, text: input, nodeId: sanitizer.id, config: sanitizer.config.sanitization! });
+          body = { ...settings, input: prepared.input }; files = prepared.files;
+        } else body = await prepareProcessStartInput(raw);
+        const instance = store.startProcess(startProcessId, body, auth.projectId, scenarioContext(auth.projectId), files);
         if (!instance) throw new HttpError(404, "Процесс не найден");
         const instanceId = String(instance.id);
         try {

@@ -43,7 +43,7 @@ export function ProcessTemplatePicker({ catalog, selected, agents, bindings, dis
             aria-pressed={selected?.id === template.id} disabled={disabled} onClick={() => onSelect(template)}>
             <strong>{template.name}</strong>
             <span>{template.description}</span>
-            <small>{template.stages.length} этапа с агентами · v{template.version}</small>
+            <small>{template.roles.length ? `${template.stages.length} этапа с агентами` : "Локально, без модели"} · v{template.version}</small>
           </button>
         ))}
         {matches.length === 0 ? <p className="process-template-picker__caption">По этому запросу шаблонов нет. Измените категорию или поиск.</p> : null}
@@ -80,7 +80,9 @@ export function ProcessTemplatePicker({ catalog, selected, agents, bindings, dis
               </label>
             ))}
           </div>
-          <p className="process-template-picker__caption">Будет создан черновик. Перед публикацией назначьте всех агентов, проверьте их инструкции и доступ к данным. После запуска результат ожидает решения человека.</p>
+          <p className="process-template-picker__caption">{selected.roles.length
+            ? "Будет создан черновик. Перед публикацией назначьте всех агентов, проверьте их инструкции и доступ к данным."
+            : "Будет создан черновик. Перед публикацией проверьте формат данных и словари в шаге санитизации. Агент и модель не требуются."}{selected.graph.nodes.some(node => node.type === "approval") ? " После обработки результат ожидает решения человека." : ""}</p>
         </div>
       ) : null}
     </section>

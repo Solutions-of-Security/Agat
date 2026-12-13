@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
+import { sanitizeProcessData } from "./process-sanitization.js";
+import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { SyncDatabase } from "./sync-database.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -35,6 +37,7 @@ import {
 import { exportProcessBpmn as serializeProcessBpmn, importProcessBpmn as parseProcessBpmn } from "./process-bpmn.js";
 import { diffProcessDocuments } from "./process-versioning.js";
 import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process-catalog.js";
+import { fileInputSha256, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
@@ -269,8 +272,8 @@ function quotePostgresIdentifier(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-export const POSTGRES_SCHEMA_VERSION = 35;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-report-decisions-v35";
+export const POSTGRES_SCHEMA_VERSION = 36;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-preserved-sanitization-files-v36";
 
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
@@ -1630,6 +1633,7 @@ export class AgatStore {
         status TEXT NOT NULL DEFAULT 'queued',
         current_node_id TEXT,
         last_output TEXT,
+        sanitization_files_json TEXT,
         loop_counts_json TEXT NOT NULL DEFAULT '{}',
         transition_count INTEGER NOT NULL DEFAULT 0,
         runtime TEXT NOT NULL DEFAULT 'database',
@@ -2500,6 +2504,9 @@ export class AgatStore {
       this.db.exec("ALTER TABLE process_scheduled_start_receipts ADD COLUMN cancel_requested_at TEXT;");
     }
     const processInstanceColumns = this.db.prepare("PRAGMA table_info(process_instances)").all() as Row[];
+    if (!processInstanceColumns.some(column => column.name === "sanitization_files_json")) {
+      this.db.exec("ALTER TABLE process_instances ADD COLUMN sanitization_files_json TEXT;");
+    }
     if (!processInstanceColumns.some((column) => column.name === "runtime")) {
       this.db.exec("ALTER TABLE process_instances ADD COLUMN runtime TEXT NOT NULL DEFAULT 'database';");
     }
@@ -3060,7 +3067,7 @@ export class AgatStore {
         BEGIN SELECT RAISE(ABORT, 'Report history is append-only'); END;
       `);
     }
-    this.db.exec("PRAGMA user_version = 35;");
+    this.db.exec(`PRAGMA user_version = ${POSTGRES_SCHEMA_VERSION};`);
     if (this.stateStoreDriver === "postgresql") {
       const manifestSha256 = this.postgresSchemaManifestSha256();
       this.db.prepare(`
@@ -10708,7 +10715,7 @@ export class AgatStore {
     });
   }
 
-  startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext): Record<string, unknown> | null {
+  startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext, files?: PreparedSanitizationFiles): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!processInput) throw new Error("Входные данные процесса обязательны");
@@ -10723,7 +10730,8 @@ export class AgatStore {
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcess(processId, { version, knowledgeCollectionIds }, project, context)!;
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version });
+      if (files && (files.inputSha256 !== fileInputSha256(processInput) || input.startNodeId)) throw new Error("Подготовленные файлы не соответствуют входу процесса");
+      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version });
       return instance;
     });
@@ -10740,6 +10748,7 @@ export class AgatStore {
       replayOfInstanceId?: string | null;
       replayMode?: "safe" | "live";
       parentRunId?: string;
+      files?: PreparedSanitizationFiles;
     },
   ): Record<string, unknown> | null {
       if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
@@ -10807,9 +10816,9 @@ export class AgatStore {
           INSERT INTO process_instances(
             id, process_id, process_version, run_id, graph_json, status,
             loop_counts_json, transition_count, runtime, workflow_id,
-            replay_of_instance_id, replay_mode,
+            replay_of_instance_id, replay_mode, sanitization_files_json,
             created_at, updated_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, 'queued', '{}', 0, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, 'queued', '{}', 0, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           instanceId,
@@ -10823,6 +10832,7 @@ export class AgatStore {
             : null,
           options.replayOfInstanceId ?? null,
           options.replayMode ?? "live",
+          options.files ? JSON.stringify(options.files) : null,
           timestamp,
           timestamp,
           timestamp,
@@ -10916,6 +10926,7 @@ export class AgatStore {
           runtime: this.temporalProcesses ? "temporal" : "database",
           replayOfInstanceId: instanceId,
           replayMode: mode,
+          files: parseJson<PreparedSanitizationFiles | undefined>(source.sanitization_files_json, undefined),
         },
       );
       if (replay) {
@@ -10937,6 +10948,11 @@ export class AgatStore {
     if (testInput.length > 100_000) throw new Error("Тестовые входные данные: максимум 100000 символов");
     const node = normalizeProcessDraftGraph({ nodes: [input.node], edges: [] }, this.knownAgentIds(project)).nodes[0];
     if (!node) throw new Error("Шаг для тестирования не найден");
+
+    if (node.type === "data_sanitization") {
+      return { kind: "evaluated", runId: null, status: "completed", branch: "default",
+        output: sanitizeProcessData(node.config.sanitization, testInput, testInput).output };
+    }
 
     if (node.type === "agent") {
       if (!node.config.agentId) throw new Error("Для тестового шага выберите агента");
@@ -12393,6 +12409,8 @@ export class AgatStore {
         return true;
       });
       if (!candidate) return null;
+      const sanitization = this.processSanitizationState(String(candidate.run_id));
+      if (sanitization) candidate.run_input = sanitization.sanitizedInput;
       const routingDecision = selectedRouting as ModelRoutingDecision | null;
       const candidateSnapshot = parseAgentSnapshot(candidate.agent_snapshot_json)
         ?? agentSnapshot({
@@ -12475,7 +12493,7 @@ export class AgatStore {
           ORDER BY s.position
         `)
         .all(String(candidate.run_id), Number(candidate.position)) as Row[];
-      const contextSnapshot = context.map((row) => ({
+      const contextSnapshot = (sanitization ? [] : context).map((row) => ({
         agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
         output: String(row.output ?? ""),
       }));
@@ -13044,9 +13062,6 @@ export class AgatStore {
         }
         const processCompleted = this.advanceProcessToken(String(processInstance.id), tokenId, nextEdge.target, output);
         this.syncProcessAggregateStatus(String(processInstance.id));
-        if (processCompleted && normalizeResultDestination(stage.result_destination) === "artifacts") {
-          this.persistFinalResultArtifact(stage, output);
-        }
         const parentLink = this.db.prepare(`
           SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?
         `).get(String(processInstance.id)) as Row | undefined;
@@ -15737,6 +15752,16 @@ export class AgatStore {
     return this.advanceProcessToken(instanceId, tokenId, initialNodeId, lastOutput);
   }
 
+  private processSanitizationState(runId: string): { sanitizedInput: string } | null {
+    const stage = this.db.prepare(`SELECT activity_json FROM stages
+      WHERE run_id = ? AND stage_kind = 'data_sanitization' AND status = 'completed'
+      ORDER BY position DESC LIMIT 1`).get(runId) as Row | undefined;
+    if (!stage) return null;
+    const activity = parseJson<{ sanitizedInput?: unknown }>(stage.activity_json, {});
+    // Missing metadata must never restore the original input on recovery.
+    return { sanitizedInput: typeof activity.sanitizedInput === "string" ? activity.sanitizedInput : "" };
+  }
+
   private advanceProcessToken(
     instanceId: string,
     tokenId: string,
@@ -15752,9 +15777,9 @@ export class AgatStore {
     const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
     const loopCounts = parseJson<Record<string, number>>(instance.loop_counts_json, {});
     const runId = String(instance.run_id);
-    const run = this.db.prepare("SELECT input, artifact_path FROM runs WHERE id = ?").get(runId) as Row;
+    const run = this.db.prepare("SELECT input, artifact_path, result_destination FROM runs WHERE id = ?").get(runId) as Row;
     const expressionContext = () => ({
-      input: String(run.input),
+      input: this.processSanitizationState(runId)?.sanitizedInput ?? String(run.input),
       lastOutput,
       loopCounts,
     });
@@ -15791,8 +15816,26 @@ export class AgatStore {
       });
 
       if (node.type === "agent") {
-        this.queueProcessAgent(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount);
+        this.queueProcessAgent(instanceId, tokenId, runId, node, lastOutput ?? expressionContext().input, loopCounts, transitionCount);
         return false;
+      }
+      if (node.type === "data_sanitization") {
+        try {
+          const files = parseJson<PreparedSanitizationFiles | null>(instance.sanitization_files_json, null);
+          if (files && (files.nodeId !== node.id || files.inputSha256 !== fileInputSha256(String(run.input)) || files.settingsSha256 !== fileSettingsSha256(node.config.sanitization))) {
+            throw new SanitizationInputError("Подготовленные файлы не соответствуют шагу санитизации");
+          }
+          const result = files ?? sanitizeProcessData(node.config.sanitization, expressionContext().input, lastOutput);
+          this.recordInternalStage(runId, tokenId, node, "data_sanitization", null, result.output, undefined,
+            { sanitizedInput: result.sanitizedInput, sanitization: files ? { ...result.report, fileCount: files.artifact.fileCount,
+              outputName: files.artifact.name, outputMediaType: files.artifact.mediaType } : result.report });
+          lastOutput = result.output;
+        } catch (error) {
+          const message = error instanceof SanitizationInputError ? error.message : "Не удалось выполнить санитизацию данных";
+          this.recordInternalStage(runId, tokenId, node, "data_sanitization", null, "", message);
+          this.failProcessInstance(instanceId, runId, message);
+          return false;
+        }
       }
       if (node.type === "http") {
         const replay = this.safeReplayNodeOutput(instance, runId, node.id);
@@ -15847,39 +15890,49 @@ export class AgatStore {
         });
       }
       if (node.type === "artifact") {
-        const name = safeArtifactName(renderProcessTemplate(node.config.artifactName ?? "artifact.txt", expressionContext()));
-        let content = renderProcessTemplate(node.config.artifactContent ?? "", expressionContext());
-        let renderingMetadata: Record<string, unknown> | null = null;
-        if (node.config.reportFormat) {
-          try {
-            normalizeBusinessReportFormat(node.config.reportFormat);
-            const projectId = String((this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row).project_id);
-            const { sources, context } = this.businessOutputContext(runId, projectId);
-            const rendered = renderValidatedBusinessReport(content, sources, context);
-            content = rendered.content;
-            renderingMetadata = rendered.receipt;
-            this.addEvent(runId, null, null, "info", "business.report.rendered", "Подготовлен Markdown из проверенного JSON", rendered.receipt);
-          } catch (error) {
-            const known = error instanceof BusinessReportRenderingError;
-            this.addEvent(runId, null, null, "warn", "business.report.rejected", "Сохранение отчёта остановлено проверкой", {
-              format: node.config.reportFormat, code: known ? error.code : "renderer_unavailable", reasons: known ? error.reasons : [],
-            });
-            this.failProcessInstance(instanceId, runId, known ? error.message
-              : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников.");
-            return false;
+        const files = parseJson<PreparedSanitizationFiles | null>(instance.sanitization_files_json, null);
+        if (files) {
+          if (!this.processSanitizationState(runId) || lastOutput !== files.output) throw new Error("Нельзя сохранить файлы без проверенного очищенного результата");
+          const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, lastOutput ?? "");
+          const position = String(Number(stage.position) + 1).padStart(2, "0");
+          this.persistArtifact(stage, files.artifact.name, files.artifact.fileCount > 1 ? "sanitized_archive" : "sanitized_file", files.artifact.mediaType,
+            Buffer.from(files.artifact.contentBase64, "base64"), path.posix.join("artifacts", `${position}-${files.artifact.name}`));
+          this.addEvent(runId, String(stage.id), null, "info", "process.files.completed", "Очищенные файлы сохранены в исходных форматах", { fileCount: files.artifact.fileCount, name: files.artifact.name });
+        } else {
+          const name = safeArtifactName(renderProcessTemplate(node.config.artifactName ?? "artifact.txt", expressionContext()));
+          let content = renderProcessTemplate(node.config.artifactContent ?? "", expressionContext());
+          let renderingMetadata: Record<string, unknown> | null = null;
+          if (node.config.reportFormat) {
+            try {
+              normalizeBusinessReportFormat(node.config.reportFormat);
+              const projectId = String((this.db.prepare("SELECT project_id FROM runs WHERE id = ?").get(runId) as Row).project_id);
+              const { sources, context } = this.businessOutputContext(runId, projectId);
+              const rendered = renderValidatedBusinessReport(content, sources, context);
+              content = rendered.content;
+              renderingMetadata = rendered.receipt;
+              this.addEvent(runId, null, null, "info", "business.report.rendered", "Подготовлен Markdown из проверенного JSON", rendered.receipt);
+            } catch (error) {
+              const known = error instanceof BusinessReportRenderingError;
+              this.addEvent(runId, null, null, "warn", "business.report.rejected", "Сохранение отчёта остановлено проверкой", {
+                format: node.config.reportFormat, code: known ? error.code : "renderer_unavailable", reasons: known ? error.reasons : [],
+              });
+              this.failProcessInstance(instanceId, runId, known ? error.message
+                : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников.");
+              return false;
+            }
           }
+          const mediaType = node.config.artifactMediaType && /^[\w.+-]+\/[\w.+-]+(?:;\s*charset=[\w-]+)?$/i.test(node.config.artifactMediaType)
+            ? node.config.artifactMediaType
+            : "text/plain; charset=utf-8";
+          const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, node.config.reportFormat ? content : lastOutput ?? "");
+          const position = String(Number(stage.position) + 1).padStart(2, "0");
+          this.persistArtifact(stage, name, "process_artifact", mediaType, content, path.posix.join("artifacts", `${position}-${name}`), renderingMetadata);
+          this.addEvent(runId, String(stage.id), null, "info", "process.artifact.completed", `Артефакт «${name}» сохранён`, {
+            processInstanceId: instanceId,
+            processNodeId: node.id,
+            sizeBytes: Buffer.byteLength(content, "utf8"),
+          });
         }
-        const mediaType = node.config.artifactMediaType && /^[\w.+-]+\/[\w.+-]+(?:;\s*charset=[\w-]+)?$/i.test(node.config.artifactMediaType)
-          ? node.config.artifactMediaType
-          : "text/plain; charset=utf-8";
-        const stage = this.recordInternalStage(runId, tokenId, node, "artifact", lastOutput, node.config.reportFormat ? content : lastOutput ?? "");
-        const position = String(Number(stage.position) + 1).padStart(2, "0");
-        this.persistArtifact(stage, name, "process_artifact", mediaType, content, path.posix.join("artifacts", `${position}-${name}`), renderingMetadata);
-        this.addEvent(runId, String(stage.id), null, "info", "process.artifact.completed", `Артефакт «${name}» сохранён`, {
-          processInstanceId: instanceId,
-          processNodeId: node.id,
-          sizeBytes: Buffer.byteLength(content, "utf8"),
-        });
       }
       if (node.type === "parallel_fork") {
         const branches = outgoingEdges(graph, node.id);
@@ -16016,6 +16069,11 @@ export class AgatStore {
         this.db
           .prepare("UPDATE runs SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?")
           .run(timestamp, timestamp, runId);
+        if (normalizeResultDestination(run.result_destination) === "artifacts") {
+          const finalStage = this.db.prepare(`SELECT s.*, r.artifact_path FROM stages s JOIN runs r ON r.id = s.run_id
+            WHERE s.run_id = ? AND s.status = 'completed' ORDER BY s.position DESC LIMIT 1`).get(runId) as Row | undefined;
+          if (finalStage) this.persistFinalResultArtifact(finalStage, lastOutput ?? "");
+        }
         this.addEvent(runId, null, null, "info", "process.instance.completed", "Процесс завершён", {
           processInstanceId: instanceId,
           processNodeId: node.id,
@@ -16170,9 +16228,11 @@ export class AgatStore {
     runId: string,
     tokenId: string,
     node: ProcessGraphNode,
-    kind: "transform" | "artifact" | "http" | "subprocess",
+    kind: "transform" | "artifact" | "http" | "subprocess" | "data_sanitization",
     input: string | null,
     output: string,
+    failure?: string,
+    activity?: Record<string, unknown>,
   ): Row {
     const position = this.nextStagePosition(runId);
     const timestamp = nowIso();
@@ -16180,14 +16240,17 @@ export class AgatStore {
     this.db.prepare(`
       INSERT INTO stages(
         id, run_id, agent_id, position, status, output, requires_approval,
-        process_node_id, process_token_id, stage_kind, stage_input, created_at, updated_at, started_at, completed_at
-      ) VALUES (?, ?, '__agat_system__', ?, 'completed', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(stageId, runId, position, output, node.id, tokenId, kind, input, timestamp, timestamp, timestamp, timestamp);
-    this.addEvent(runId, stageId, null, "info", "stage.completed", `Шаг «${node.name}» завершён`, {
+        process_node_id, process_token_id, stage_kind, stage_input, created_at, updated_at, started_at, completed_at, activity_json
+      ) VALUES (?, ?, '__agat_system__', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(stageId, runId, position, failure ? "failed" : "completed", output, node.id, tokenId, kind, input,
+      timestamp, timestamp, timestamp, timestamp, failure ? JSON.stringify({ error: failure }) : activity ? JSON.stringify(activity) : null);
+    this.addEvent(runId, stageId, null, failure ? "error" : "info", failure ? "stage.failed" : "stage.completed", `Шаг «${node.name}»: ${failure ? "ошибка" : "завершён"}`, {
       kind: "output",
       processNodeId: node.id,
       stageKind: kind,
       outputCharacters: output.length,
+      ...(failure ? { error: failure } : {}),
+      ...(activity?.sanitization ? { sanitization: activity.sanitization } : {}),
     });
     return {
       id: stageId,
@@ -16284,7 +16347,7 @@ export class AgatStore {
     if (!compensation) return;
     const run = this.db.prepare("SELECT input FROM runs WHERE id = ?").get(String(stage.run_id)) as Row;
     const context = {
-      input: String(run.input),
+      input: this.processSanitizationState(String(stage.run_id))?.sanitizedInput ?? String(run.input),
       lastOutput: output,
       loopCounts: parseJson<Record<string, number>>(instance.loop_counts_json, {}),
     };
@@ -16918,7 +16981,8 @@ export class AgatStore {
       "result.md",
       "result",
       "text/markdown; charset=utf-8",
-      appendKnowledgeSources(output, this.getRunKnowledgeSources(String(stage.run_id), String(project.project_id)) ?? []),
+      this.processSanitizationState(String(stage.run_id)) ? output
+        : appendKnowledgeSources(output, this.getRunKnowledgeSources(String(stage.run_id), String(project.project_id)) ?? []),
       "result.md",
     );
   }

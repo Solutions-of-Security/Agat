@@ -10272,6 +10272,10 @@ body {
   color: var(--muted);
 }
 
+.run-result__notice { margin: 14px; padding: 12px 14px; border: 1px solid #e5cf91; border-radius: 8px; background: #fff9e9; color: #614a1d; line-height: 1.5; }
+.run-result__notice p { margin: 0; }
+.run-result__notice p + p { margin-top: 8px; }
+
 .run-result__error {
   margin: 0;
   padding: 14px 16px;
@@ -10521,6 +10525,7 @@ body {
 
   .run-result > header {
     align-items: flex-start;
+    flex-wrap: wrap;
   }
 
   .run-result > header .button {

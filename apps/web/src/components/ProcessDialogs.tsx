@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
-import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
+import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
 import { api } from "../lib/api";
 import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
 import { Icon } from "./Icon";
@@ -190,6 +190,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [startMode, setStartMode] = useState<"queue" | "now">("now");
   const [pinnedVersion, setPinnedVersion] = useState<number | undefined>();
   const [inputReady, setInputReady] = useState(false);
+  const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
   const draftOnly = !process?.publishedVersion;
   const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
   useEffect(() => { if (error) preflight.refresh(); }, [error]);
@@ -205,6 +206,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       setSelectedCollections(process?.draftGraph.requiredKnowledgeCollectionIds ?? []);
       setStartMode("now");
       setPinnedVersion(process?.publishedVersion);
+      setInputFiles([]);
       dialog.showModal();
     }
     if (!open && dialog.open) dialog.close();
@@ -216,6 +218,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
     const data = new FormData(event.currentTarget);
     onSubmit({
       input: String(data.get("input") ?? ""),
+      ...(inputFiles.length ? { files: inputFiles } : {}),
       priority,
       resultDestination,
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
@@ -238,7 +241,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
           </button>
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
-          open={open} busy={busy} onReadyChange={setInputReady} />
+          open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={setInputFiles} />
         {draftOnly ? <p className="process-field-help">Шаблон сохранён в стартовом шаге. Запуск станет доступен после подготовки и публикации процесса.</p> : null}
         <label className="field">
           <span>Приоритет · {priority}</span>

@@ -141,7 +141,7 @@ const SUPPORTED_TAGS = new Set([
 function inferredType(tag: string, attrs: Record<string, string>, elementBody: string): ProcessNodeType {
   const explicit = attrs["agat:type"];
   const supported: ProcessNodeType[] = [
-    "start", "agent", "http", "transform", "wait", "approval", "artifact", "condition", "loop",
+    "start", "data_sanitization", "agent", "http", "transform", "wait", "approval", "artifact", "condition", "loop",
     "parallel_fork", "parallel_join", "signal", "subprocess", "end",
   ];
   if (supported.includes(explicit as ProcessNodeType)) return explicit as ProcessNodeType;

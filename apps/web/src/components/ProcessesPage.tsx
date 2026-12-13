@@ -94,7 +94,7 @@ interface ClipboardGraph {
 }
 
 const PROCESS_NODE_TYPES = new Set<ProcessNodeType>([
-  "start", "agent", "http", "transform", "wait", "approval", "artifact", "condition", "loop",
+  "start", "agent", "http", "transform", "data_sanitization", "wait", "approval", "artifact", "condition", "loop",
   "parallel_fork", "parallel_join", "signal", "subprocess", "end",
 ]);
 const MAX_HISTORY = 60;
@@ -168,6 +168,7 @@ function nodeSubtitle(node: ProcessGraphNode, agentsById: Map<string, Agent>): s
   if (node.type === "loop") return `${node.config.condition?.operator === "always" ? "" : "не более "}${node.config.maxIterations ?? 3} повторов`;
   if (node.type === "http") return `${node.config.method ?? "GET"} · ${node.config.url || "Настройте URL"}`;
   if (node.type === "transform") return node.config.template ? "шаблон выражений" : "Настройте шаблон";
+  if (node.type === "data_sanitization") return node.config.sanitization?.source === "last_output" ? "Очистка результата шага" : "Очистка входа процесса";
   if (node.type === "wait") return `${node.config.waitSeconds ?? 60} сек.`;
   if (node.type === "approval") return node.config.approvalForm ? `форма · ${node.config.approvalForm.fields.length} полей` : "решение оператора";
   if (node.type === "artifact") return node.config.artifactName || "Настройте файл";
@@ -264,6 +265,8 @@ function defaultNode(
   const id = crypto.randomUUID();
   const defaults: Record<ProcessNodeType, Pick<ProcessGraphNode, "name" | "config">> = {
     start: { name: "Старт", config: {} },
+    data_sanitization: { name: "Санитизация данных", config: { sanitization: { source: "input", format: "text",
+      personal: true, commercial: true, personalDictionary: "", commercialDictionary: "" } } },
     agent: {
       name: agents[0]?.name ?? "Агент",
       config: { agentId: agents[0]?.id, approvalRequired: false },
@@ -820,10 +823,14 @@ export function ProcessesPage({
   }, [requestedProcessId]);
 
   const recoveryKey = recovery.toString();
+  const handledRecovery = useRef<string | null>(null);
   useEffect(() => {
+    if (handledRecovery.current === recoveryKey) return;
     const id = recovery.get("processId");
-    if (id && id !== selectedProcessId && processes.some((process) => process.id === id)) void chooseProcess(id);
-  }, [recoveryKey]);
+    if (id && !processes.some((process) => process.id === id)) return;
+    handledRecovery.current = recoveryKey;
+    if (id && id !== selectedProcessId) void chooseProcess(id);
+  }, [recoveryKey, processes]);
   useEffect(() => {
     if (recovery.get("processId") !== selectedProcessId) return;
     const tab = recovery.get("tab") as WorkspaceTab;

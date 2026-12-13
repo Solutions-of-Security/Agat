@@ -1,0 +1,167 @@
+{
+  "date": "2026-12-11",
+  "timezone": "Europe/Minsk",
+  "baseUrl": "http://127.0.0.1:8788",
+  "ocr": {
+    "engine": "Tesseract.js 7.0.0",
+    "languages": [
+      "rus",
+      "eng"
+    ],
+    "offline": true,
+    "models": {
+      "repository": "https://github.com/tesseract-ocr/tessdata_fast",
+      "revision": "87416418657359cb625c412a48b6e1d6d41c29bd",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "name": "rus.traineddata",
+          "source": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/rus.traineddata",
+          "bytes": 3861738,
+          "sha256": "e16e5e036cce1d9ec2b00063cf8b54472625b9e14d893a169e2b0dedeb4df225"
+        },
+        {
+          "name": "eng.traineddata",
+          "source": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata",
+          "bytes": 4113088,
+          "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+        },
+        {
+          "name": "LICENSE",
+          "source": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/LICENSE",
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    "maxOcrPages": 20,
+    "maxRequestSeconds": 120,
+    "rasterDpi": 300
+  },
+  "checks": {
+    "coordinatorFocused": {
+      "passed": 51,
+      "failed": 0
+    },
+    "web": {
+      "passed": 67,
+      "failed": 0
+    },
+    "isolatedBrowserRuns": 16,
+    "liveRuns": 5,
+    "liveDownloadViewports": [
+      "1440x1000",
+      "390x844"
+    ],
+    "sourcePdfTextLayerItems": 0,
+    "independentExtractors": [
+      "PDF.js",
+      "pypdf"
+    ],
+    "postRedactionImageOcr": true,
+    "visualInspectionPages": 5,
+    "typechecks": [
+      "coordinator",
+      "web",
+      "temporal-worker"
+    ],
+    "builds": [
+      "coordinator",
+      "web"
+    ]
+  },
+  "runs": [
+    {
+      "scenario": "personal",
+      "runId": "90792740-915a-4281-bfa1-ce3a813e7a11",
+      "status": "completed",
+      "artifact": {
+        "id": "55125566-a382-43e7-a7a9-48716e327a8b",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 340380
+      },
+      "sha256": "85c05cc33b881a41ad37d64f50010ce61c7b51dfcb98775446bd96c76ee77bc0"
+    },
+    {
+      "scenario": "commercial",
+      "runId": "95b88fb8-3a03-419c-b8d0-d8a84a8a5e55",
+      "status": "completed",
+      "artifact": {
+        "id": "983987a8-2094-4cbe-aa50-41e3c9b956db",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 340289
+      },
+      "sha256": "8df44c1ba22297f7eece77562849e6c4ffcdb1b0cf9cf614065df1822d6ef2a9"
+    },
+    {
+      "scenario": "combined",
+      "runId": "68655887-37f7-41ae-89b2-375d37f95918",
+      "status": "completed",
+      "artifact": {
+        "id": "276d221e-911c-497f-a768-1917ee04a401",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 275281
+      },
+      "sha256": "a5e03c66ac380e2ddd61c05882cd43a576d1bec770130f62d0920947549146ce"
+    },
+    {
+      "scenario": "mixed",
+      "runId": "49cc0df3-24be-4b90-88f8-6cca66fa06f5",
+      "status": "completed",
+      "artifact": {
+        "id": "40fbd00f-6cb0-49c8-bf01-0c8dd73a643a",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 179820
+      },
+      "sha256": "adcf8e254771abf00ed7adf9f010b2474e5f60a37e04fd9f7055c6ae32165e2f"
+    },
+    {
+      "scenario": "zip",
+      "runId": "65530f5a-66e7-4a7f-84a3-43a3b7d53ecd",
+      "status": "completed",
+      "artifact": {
+        "id": "ad0690fc-8fc2-474a-809c-4ac684010d24",
+        "name": "sanitized-files.zip",
+        "mediaType": "application/zip",
+        "sizeBytes": 329423
+      },
+      "sha256": "a1780a862f9cdcf575a55dbeff6bb35d3b77cf4414506f11f08b812a54260663"
+    }
+  ],
+  "viewerResults": {
+    "combined": {
+      "pdf": "/private/tmp/agat-ocr-20261211/live/combined/document_001.pdf",
+      "queries": 5,
+      "markerMatches": 2,
+      "neutralPhraseMatches": 2,
+      "originalNameMatches": 0,
+      "originalEmailMatches": 0,
+      "selection": "О: PERSON_001",
+      "errors": []
+    },
+    "zip": {
+      "pdf": "/private/tmp/agat-ocr-20261211/live/zip/document_001.pdf",
+      "queries": 5,
+      "markerMatches": 2,
+      "neutralPhraseMatches": 2,
+      "originalNameMatches": 0,
+      "originalEmailMatches": 0,
+      "selection": "О: PERSON_001",
+      "errors": []
+    }
+  },
+  "output": {
+    "path": "output/pdf/sanitized-ocr-demo.pdf",
+    "sha256": "a5e03c66ac380e2ddd61c05882cd43a576d1bec770130f62d0920947549146ce"
+  },
+  "limitations": [
+    "OCR is heuristic and human review remains required.",
+    "Russian and English models, printed text; unsupported glyphs and unreadable pages fail closed.",
+    "Original binary inputs are not persisted; recognised source text remains in run history.",
+    "Full coordinator suite and Docker build were not repeated."
+  ]
+}

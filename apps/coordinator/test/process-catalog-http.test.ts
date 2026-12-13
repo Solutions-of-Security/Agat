@@ -18,7 +18,7 @@ test("catalog HTTP route and create endpoint preserve admin checks, project isol
     assert.equal(response.status, 200);
     const catalog = await response.json() as { categories: unknown[]; templates: unknown[] };
     assert.equal(catalog.categories.length, 7);
-    assert.equal(catalog.templates.length, 13);
+    assert.equal(catalog.templates.length, 15);
     const body = { name: "HTTP catalog copy", catalogTemplateId: "research-to-report", catalogTemplateVersion: 1 };
     const denied = await fetch(`${base}/processes`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     assert.equal(denied.status, 401);
@@ -38,6 +38,17 @@ test("catalog HTTP route and create endpoint preserve admin checks, project isol
     assert.equal(event.data.catalogTemplateId, body.catalogTemplateId);
     assert.equal(event.data.catalogTemplateVersion, 1);
     assert.equal(event.data.categoryId, "knowledge");
+    for (const id of ["decommercialization", "depersonalization"]) {
+      const local = await fetch(`${base}/processes`, { method: "POST", headers,
+        body: JSON.stringify({ name: id, catalogTemplateId: id, catalogTemplateVersion: 5, templateBindings: {} }) });
+      assert.equal(local.status, 201);
+      const localProcess = await local.json() as { id: string };
+      assert.equal(store.getProcess(localProcess.id), null);
+      assert.doesNotThrow(() => store.publishProcess(localProcess.id, "catalog-test"));
+      const invalid = await fetch(`${base}/processes`, { method: "POST", headers,
+        body: JSON.stringify({ name: `${id} invalid`, catalogTemplateId: id, catalogTemplateVersion: 5, templateBindings: { reviewer: "collector" } }) });
+      assert.equal(invalid.status, 400, "local templates have no agent roles to bind");
+    }
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

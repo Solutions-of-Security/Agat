@@ -1,0 +1,135 @@
+{
+  "date": "2026-12-11",
+  "timezone": "Europe/Minsk",
+  "baseUrl": "http://127.0.0.1:8788",
+  "checks": {
+    "coordinatorFocused": {
+      "passed": 47,
+      "failed": 0
+    },
+    "web": {
+      "passed": 66,
+      "failed": 0
+    },
+    "typechecks": [
+      "coordinator",
+      "web",
+      "temporal-worker"
+    ],
+    "builds": [
+      "coordinator",
+      "web"
+    ],
+    "searchAndSelectionViewers": [
+      "PDF.js Chrome, single PDF",
+      "PDF.js Chrome, PDF from ZIP"
+    ],
+    "uiDownloads": [
+      "desktop 1440x1000",
+      "mobile 390x844"
+    ],
+    "layoutPixelComparison": [
+      {
+        "page": 1,
+        "size": [
+          990,
+          1400
+        ],
+        "changedPixels": 0
+      },
+      {
+        "page": 2,
+        "size": [
+          990,
+          1400
+        ],
+        "changedPixels": 0
+      }
+    ]
+  },
+  "runs": [
+    {
+      "scenario": "personal",
+      "runId": "05614757-2963-4026-b1e8-46bb5780dfd5",
+      "status": "completed",
+      "artifact": {
+        "id": "af0f413e-0162-43be-bad6-378d684616c6",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 102581
+      },
+      "sha256": "bc03c1813bcd556e88ab99eba56ac25b19b1dd2592cf0ee073ad6617422bd649",
+      "pages": 2
+    },
+    {
+      "scenario": "commercial",
+      "runId": "c2f592af-a27b-424a-a58c-6bd484600c93",
+      "status": "completed",
+      "artifact": {
+        "id": "a16713bb-8b85-4214-a0a2-703a0075bc9d",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 109715
+      },
+      "sha256": "5f06c12aa036a86392a789986967a06e733fa71fcd6bdc3f76eb5b6cd419d46a",
+      "pages": 2
+    },
+    {
+      "scenario": "combined",
+      "runId": "60cddaad-30e4-4a78-abb5-8f634c324999",
+      "status": "completed",
+      "artifact": {
+        "id": "5860cea9-2cd1-453a-98e4-0d385128e93a",
+        "name": "document_001.pdf",
+        "mediaType": "application/pdf",
+        "sizeBytes": 95367
+      },
+      "sha256": "dce7c6ed5f13a7a2a9aec2273bbdc7e921f7eb7070babfe13a3647a2aacd0452",
+      "pages": 2
+    },
+    {
+      "scenario": "zip",
+      "runId": "fb58d63e-449c-4cc4-8b39-7d3cb852940f",
+      "status": "completed",
+      "artifact": {
+        "id": "412be0b1-d337-4d8b-9d87-d1d65931ac04",
+        "name": "sanitized-files.zip",
+        "mediaType": "application/zip",
+        "sizeBytes": 77168
+      },
+      "sha256": "258fe85e10081d805993b9b702acdc56706c4ac370f720f6c44b8e21161245e1",
+      "pages": 2
+    }
+  ],
+  "viewerResults": {
+    "combined": {
+      "pdf": "/private/tmp/agat-searchable-pdf-20261211/live/combined/document_001.pdf",
+      "queries": 5,
+      "markerMatches": 2,
+      "neutralPhraseMatches": 2,
+      "originalNameMatches": 0,
+      "originalEmailMatches": 0,
+      "selection": "ФИО: PERSON_001",
+      "errors": []
+    },
+    "zip": {
+      "pdf": "/private/tmp/agat-searchable-pdf-20261211/live/zip/document_001.pdf",
+      "queries": 5,
+      "markerMatches": 2,
+      "neutralPhraseMatches": 2,
+      "originalNameMatches": 0,
+      "originalEmailMatches": 0,
+      "selection": "ФИО: PERSON_001",
+      "errors": []
+    }
+  },
+  "output": {
+    "path": "output/pdf/sanitized-searchable-demo.pdf",
+    "sha256": "dce7c6ed5f13a7a2a9aec2273bbdc7e921f7eb7070babfe13a3647a2aacd0452"
+  },
+  "limitations": [
+    "Applies to new runs; existing flattened PDFs and cached safe replay bytes stay unchanged.",
+    "Scans require OCR; unsupported text-layer font characters fail before creating a run.",
+    "Full coordinator suite and Docker build not repeated for this change."
+  ]
+}

@@ -11,9 +11,11 @@ import { normalizeProcessApprovalForm } from "./process-forms.js";
 import { normalizeBusinessInputContract, normalizeBusinessOutputContract } from "./business-contracts.js";
 import { normalizeBusinessReportFormat } from "./business-report-markdown.js";
 import { normalizeDecisionShadowConfig } from "./local-decisions.js";
+import { normalizeProcessSanitization } from "./process-sanitization.js";
 
 const NODE_TYPES = new Set<ProcessNodeType>([
   "start",
+  "data_sanitization",
   "agent",
   "http",
   "transform",
@@ -195,6 +197,9 @@ function normalizeNode(raw: unknown, knownAgentIds: Set<string>, strict: boolean
     const template = optionalText(config.template, `Шаг ${normalized.name || id}: шаблон`, 100_000);
     if (strict && !template) throw new Error(`Шаг ${normalized.name || id}: шаблон обязателен`);
     normalized.config.template = template;
+  }
+  if (normalized.type === "data_sanitization") {
+    normalized.config.sanitization = normalizeProcessSanitization(config.sanitization, strict);
   }
   if (normalized.type === "http") {
     const field = `Шаг ${normalized.name || id}`;

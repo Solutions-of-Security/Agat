@@ -50,6 +50,7 @@ export type StageStatus =
   | "cancelled";
 export type ProcessNodeType =
   | "start"
+  | "data_sanitization"
   | "agent"
   | "http"
   | "transform"
@@ -111,6 +112,15 @@ export interface DecisionShadowConfig {
   options: Array<{ id: string; description: string; abstain: boolean; value?: boolean | number }>;
 }
 
+export interface ProcessSanitizationConfig {
+  source: "input" | "last_output";
+  format: "text" | "json" | "csv" | "tsv";
+  personal: boolean;
+  commercial: boolean;
+  personalDictionary: string;
+  commercialDictionary: string;
+}
+
 export interface ProcessGraphNode {
   id: string;
   type: ProcessNodeType;
@@ -123,6 +133,7 @@ export interface ProcessGraphNode {
     condition?: ProcessCondition;
     maxIterations?: number;
     inputTemplate?: string;
+    sanitization?: ProcessSanitizationConfig;
     template?: string;
     url?: string;
     method?: HttpMethod;
@@ -179,7 +190,7 @@ export interface Stage {
   completedAt: string | null;
   output: string | null;
   processNodeId: string | null;
-  kind: "agent" | "http" | "transform" | "wait" | "approval" | "artifact" | "signal" | "subprocess" | "compensation";
+  kind: "agent" | "http" | "data_sanitization" | "transform" | "wait" | "approval" | "artifact" | "signal" | "subprocess" | "compensation";
   input: string | null;
   traceparent: string | null;
   metrics: WorkerExecutionMetrics;
@@ -1660,7 +1671,7 @@ export interface ProcessTemplateCatalog {
     acceptance: string[];
     exceptions: string[];
     roles: Array<{ id: string; name: string; responsibility: string }>;
-    stages: Array<{ id: string; name: string; roleId: string; instruction: string }>;
+    stages: Array<{ id: string; name: string; roleId?: string; instruction: string }>;
     graph: ProcessGraph;
   }>;
 }
@@ -1672,8 +1683,11 @@ export interface UpdateProcessRequest {
   isTemplate?: boolean;
 }
 
+export interface ProcessInputFile { name: string; contentBase64: string }
+
 export interface StartProcessRequest {
   input: string;
+  files?: ProcessInputFile[];
   version?: number;
   startMode?: "queue" | "now";
   priority: number;

@@ -1,4 +1,5 @@
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
+import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -283,6 +284,9 @@ export const api = {
       body: JSON.stringify({ model }),
     }),
   knowledge: (signal?: AbortSignal) => request<KnowledgeSnapshot>("/knowledge", { signal }),
+  sanitizeData: (payload: SanitizationRequest, signal?: AbortSignal) => request<SanitizationResult>("/data/sanitize", {
+    method: "POST", body: JSON.stringify(payload), signal,
+  }),
   createKnowledgeCollection: (payload: CreateKnowledgeCollectionRequest) =>
     request<KnowledgeCollection>("/knowledge/collections", {
       method: "POST",

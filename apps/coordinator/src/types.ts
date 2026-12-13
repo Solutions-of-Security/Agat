@@ -45,6 +45,7 @@ export type StageStatus =
 
 export type ProcessNodeType =
   | "start"
+  | "data_sanitization"
   | "agent"
   | "http"
   | "transform"
@@ -97,6 +98,15 @@ export interface ProcessCompensationConfig {
   timeoutSeconds: number;
 }
 
+export interface ProcessSanitizationConfig {
+  source: "input" | "last_output";
+  format: "text" | "json" | "csv" | "tsv";
+  personal: boolean;
+  commercial: boolean;
+  personalDictionary: string;
+  commercialDictionary: string;
+}
+
 export interface ProcessGraphNode {
   id: string;
   type: ProcessNodeType;
@@ -116,6 +126,7 @@ export interface ProcessGraphNode {
     condition?: ProcessCondition;
     maxIterations?: number;
     inputTemplate?: string;
+    sanitization?: ProcessSanitizationConfig;
     template?: string;
     url?: string;
     method?: HttpMethod;
