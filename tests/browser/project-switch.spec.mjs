@@ -21,17 +21,20 @@ test("switching projects in a second tab leaves writes and reloads in the first 
   const second = await context.newPage();
   const errors = [monitor(page), monitor(second)];
   const id = `tabs-${info.project.name}-${info.repeatEachIndex}`;
+  const firstId = `first-${id}`;
+  await project(request, firstId, "Первая вкладка");
   await project(request, id, "Проект редакции");
   await page.goto("/#agents");
   await expect(page).toHaveURL(/#agents$/);
   await expect(page).toHaveTitle(/АГАТ|Agat/i);
-  await expect(page.getByLabel("Активный проект")).toHaveValue("default");
+  await page.getByLabel("Активный проект").selectOption(firstId);
+  await expect(page.getByRole("heading", { name: "Первая вкладка", exact: true })).toBeVisible();
   await second.goto("/#agents");
   await second.getByLabel("Активный проект").selectOption(id);
   const projectAgent = second.getByRole("heading", { name: "Проект редакции", exact: true });
   await expect(projectAgent).toBeVisible();
   await page.bringToFront();
-  await expect(page.getByLabel("Активный проект")).toHaveValue("default");
+  await expect(page.getByLabel("Активный проект")).toHaveValue(firstId);
   await page.getByRole("button", { name: "Новый агент", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Новый агент" });
   const name = `Помощник первой вкладки ${info.project.name} ${info.repeatEachIndex}`;
@@ -40,10 +43,10 @@ test("switching projects in a second tab leaves writes and reloads in the first 
   await dialog.getByLabel("Инструкция агента", { exact: true }).fill("Напиши краткое резюме");
   const posted = page.waitForRequest(req => req.url().endsWith("/api/v1/agents") && req.method() === "POST");
   await dialog.getByRole("button", { name: "Создать агента" }).click();
-  expect((await posted).headers()["x-agat-project-id"]).toBe("default");
+  expect((await posted).headers()["x-agat-project-id"]).toBe(firstId);
   await expect(page.getByRole("heading", { name })).toBeVisible();
   await page.reload();
-  await expect(page.getByLabel("Активный проект")).toHaveValue("default");
+  await expect(page.getByLabel("Активный проект")).toHaveValue(firstId);
   await expect(page.getByRole("heading", { name })).toBeVisible();
   await second.reload();
   await expect(second.getByLabel("Активный проект")).toHaveValue(id);
@@ -58,6 +61,9 @@ test("switching projects in a second tab leaves writes and reloads in the first 
 test("a late overview cannot replace the selected project and live events follow the selection", async ({ page, request }, info) => {
   const errors = monitor(page);
   const id = `switch-${info.project.name}-${info.repeatEachIndex}`;
+  const firstId = `initial-${id}`;
+  await project(request, firstId, "Исходный проект");
+  await page.addInitScript(selected => localStorage.setItem("agat.project-id.v1", selected), firstId);
   const name = "Агент нового проекта";
   await project(request, id, name);
   const streams = [];
@@ -68,17 +74,15 @@ test("a late overview cannot replace the selected project and live events follow
     if (req.url().endsWith("/api/v1/events")) streams.push(req.headers()["x-agat-project-id"]);
   });
   await page.route("**/api/v1/overview", async route => {
-    if (route.request().headers()["x-agat-project-id"] !== "default" || ++reads !== 2) return route.continue();
+    if (route.request().headers()["x-agat-project-id"] !== firstId || ++reads !== 2) return route.continue();
     const response = await route.fetch();
     pending.resolve(route.request());
     await release.promise;
     await route.fulfill({ response });
   });
   await page.goto("/#agents");
-  await expect(page.getByLabel("Активный проект")).toHaveValue("default");
-  // A real event in the initial project triggers a background refresh.
-  const note = await request.post("/api/v1/knowledge/memory", { data: { kind: "episodic", content: "Проверка обновления" } });
-  expect(note.ok()).toBe(true);
+  await expect(page.getByLabel("Активный проект")).toHaveValue(firstId);
+  // The first project's agent.created event triggers a background refresh.
   const previous = await pending.promise;
   const finished = page.waitForEvent("requestfinished", req => req === previous);
   await page.getByLabel("Активный проект").selectOption(id);
