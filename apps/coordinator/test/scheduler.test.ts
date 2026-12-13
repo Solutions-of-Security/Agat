@@ -134,6 +134,20 @@ describe("scheduler", () => {
     assert.ok(store.leaseNext(availableNode));
   });
 
+  it("does not let a high-ranked but overloaded node block auto scheduling", () => {
+    const store = createStore();
+    const busy = addNode(store, "busy", 4);
+    const ready = addNode(store, "ready", 1);
+    store.updateScheduler("auto");
+    store.heartbeatNode(busy, { cpuPercent: 99 });
+    store.heartbeatNode(ready, { cpuPercent: 10 });
+    store.createRun({ name: "Any available worker", input: "Input", approvalRequired: false, agentIds: ["collector"] });
+    assert.equal(store.leaseNext(busy), null);
+    const lease = store.leaseNext(ready);
+    assert.ok(lease);
+    assert.equal(lease.routing?.alternativesConsidered, 1);
+  });
+
   it("refreshes worker models and limits through heartbeat capabilities", () => {
     const store = createStore();
     const nodeId = addNode(store, "refreshable-node", 1, ["old-model"]);

@@ -16,6 +16,17 @@ class EdgeConfigurationTest {
     }
 
     @Test
+    fun coordinatorPortsMustBeInRange() {
+        for (port in listOf(0, 65536)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                EdgeConfiguration("https://coordinator.example:$port", "phone", "edge", InferenceBackend.CPU).validate()
+            }
+        }
+        val origin = "https://coordinator.example:65535"
+        assertEquals(origin, EdgeConfiguration(origin, "phone", "edge", InferenceBackend.CPU).validate().coordinatorUrl)
+    }
+
+    @Test
     fun loopbackAndEmulatorDevelopmentOriginsAreAccepted() {
         assertEquals(
             "http://10.0.2.2:8787",

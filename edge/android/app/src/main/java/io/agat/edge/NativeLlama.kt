@@ -2,33 +2,50 @@ package io.agat.edge
 
 import java.io.Closeable
 
+// Completion owns the handle for the entire inference. Cancellation must be
+// allowed during inference, but destruction must wait for both operations.
+internal class NativeEngineHandle(private var value: Long) {
+    private val control = Any()
+
+    init { check(value != 0L) { "llama.cpp model не загружен" } }
+
+    @Synchronized
+    fun complete(infer: (Long) -> String): String {
+        check(value != 0L) { "Inference engine уже закрыт" }
+        return infer(value)
+    }
+
+    fun cancel(abort: (Long) -> Unit) = synchronized(control) {
+        if (value != 0L) abort(value)
+    }
+
+    @Synchronized
+    fun close(destroy: (Long) -> Unit) {
+        val owned = synchronized(control) {
+            val active = value
+            value = 0L
+            active
+        }
+        if (owned != 0L) destroy(owned)
+    }
+}
+
 class NativeLlama(
     modelPath: String,
     backend: InferenceBackend,
     contextTokens: Int = 4_096,
 ) : Closeable {
-    @Volatile private var handle = nativeCreate(modelPath, backend.ordinal, contextTokens)
+    private val handle = NativeEngineHandle(nativeCreate(modelPath, backend.ordinal, contextTokens))
 
-    init { check(handle != 0L) { "llama.cpp model не загружен" } }
-
-    @Synchronized
     fun complete(prompt: String, maxTokens: Int = 256): String {
-        check(handle != 0L) { "Inference engine уже закрыт" }
         require(prompt.toByteArray(Charsets.UTF_8).size <= 64 * 1024) { "Prompt слишком большой для edge worker" }
         require(maxTokens in 1..512) { "maxTokens должен быть 1..512" }
-        return nativeComplete(handle, prompt, maxTokens)
+        return handle.complete { nativeComplete(it, prompt, maxTokens) }
     }
 
-    fun cancel() {
-        val active = handle
-        if (active != 0L) nativeCancel(active)
-    }
+    fun cancel() = handle.cancel(::nativeCancel)
 
-    @Synchronized
-    override fun close() {
-        if (handle != 0L) nativeDestroy(handle)
-        handle = 0L
-    }
+    override fun close() = handle.close(::nativeDestroy)
 
     private external fun nativeCreate(modelPath: String, backend: Int, contextTokens: Int): Long
     private external fun nativeComplete(handle: Long, prompt: String, maxTokens: Int): String

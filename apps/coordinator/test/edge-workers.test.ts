@@ -107,6 +107,41 @@ describe("native edge enrollment and credential lifecycle", () => {
     }), /нельзя перерегистрировать/);
   });
 
+  it("keeps collection search off native devices and routes it to a compatible worker", () => {
+    const value = new AgatStore(":memory:", { seedDemo: false, edgeChallengeTtlSeconds: 180 });
+    stores.push(value);
+    const challenge = value.issueEdgeEnrollmentChallenge({
+      name: "edge-iphone", platform: "ios", applicationId: "TEAMID.io.agat.edge",
+    });
+    const input = registration(challenge.id, challenge.challenge);
+    const claimed = value.claimEdgeEnrollmentChallenge({
+      id: challenge.id, challenge: challenge.challenge, name: input.name,
+      platform: input.platform, applicationId: input.attestation.applicationId,
+    });
+    assert.ok(claimed);
+    const phone = value.registerEdgeNode(input, verdict({ challenge: claimed, registration: input }));
+    const collection = value.createKnowledgeCollection({ name: "Source", embeddingModel: "embed" });
+    const worker = value.registerNode({ name: "server", enrollmentToken: "test", platform: "test",
+      models: ["server-model"], maxConcurrency: 1, embeddingModels: ["embed"] });
+    value.ingestKnowledgeDocument(String(collection.id), { name: "Test", content: "A synthetic source." });
+    const batch = value.leaseKnowledgeEmbedding(worker.id)!;
+    value.completeKnowledgeEmbedding(worker.id, batch.leaseId, batch.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+    value.saveMemory({ kind: "episodic", agentId: "collector", content: "Use plain language" });
+    const withSearch = value.createRun({ name: "Search", input: "Use sources", agentIds: ["collector"], approvalRequired: false,
+      knowledgeCollectionIds: [String(collection.id)], priority: 90 });
+    value.updateModelRouterPolicy({ enabled: false });
+    assert.equal(value.leaseNext(phone.id), null);
+    value.updateModelRouterPolicy({ enabled: true });
+    const job = value.leaseNext(worker.id);
+    assert.equal(job?.run.id, withSearch.id);
+    assert.equal(job?.routing?.alternativesConsidered, 1);
+    value.completeLease(worker.id, job!.leaseId, "Result");
+    value.updateModelRouterPolicy({ enabled: false });
+    value.createRun({ name: "Local", input: "Use memory", agentIds: ["collector"], approvalRequired: false });
+    const local = value.leaseNext(phone.id);
+    assert.equal(local?.knowledge.memory[0]?.content, "Use plain language");
+  });
+
   it("blocks scheduling immediately, limits the pending token to control, and revokes it after wipe ack", () => {
     const value = store();
     const challenge = value.issueEdgeEnrollmentChallenge({

@@ -467,7 +467,7 @@ def main(*, check_cancelled=lambda: None):
                     try:
                         for name in shared.MODELS:
                             request(port, '/api/generate', {'model': name, 'stream': False, 'keep_alive': 0}, 30)
-                        unloaded = request(port, '/api/ps')
+                        unloaded = shared.observe_unload(port, request)
                         require(unloaded.get('models') == [], 'Owned models failed to unload')
                     except Exception as error:
                         cleanup_errors.append(type(error).__name__)
