@@ -2458,7 +2458,9 @@ export function createCoordinatorServer(
       if (request.method === "POST" && replayRunId) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const body = await readJson<ReplayRunInput>(request);
-        json(response, 201, store.replayRun(replayRunId, body, auth.projectId));
+        const replay = store.replayRun(replayRunId, body, auth.projectId);
+        if (!replay) throw new HttpError(404, "Запуск не найден");
+        json(response, 201, replay);
         return;
       }
 

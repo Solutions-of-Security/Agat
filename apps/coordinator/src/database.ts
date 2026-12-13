@@ -13581,10 +13581,10 @@ export class AgatStore {
     runId: string,
     input: ReplayRunInput,
     projectId = "default",
-  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } {
+  ): { evaluationGroupId: string; runs: Array<{ id: string; status: string; variantName: string }> } | null {
     const project = this.requireProject(projectId);
     const source = this.db.prepare("SELECT * FROM runs WHERE id = ? AND project_id = ?").get(runId, project) as Row | undefined;
-    if (!source) throw new Error("Запуск не найден");
+    if (!source) return null;
     if (!["completed", "failed", "cancelled"].includes(String(source.status))) {
       throw new Error("Replay доступен только для завершённого запуска");
     }
