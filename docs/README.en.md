@@ -48,9 +48,14 @@ From the same directory in another terminal:
 ollama pull llama3.2:latest
 python3 workers/agat_worker.py \
   --enrollment-token agat-local-enrollment \
+  --credentials "$HOME/.config/agat/preview/worker.json" \
   --models llama3.2:latest \
   --no-web
 ```
+
+The `--credentials` path keeps this demo worker separate from your other installations.
+Reuse the same file for the same database. Choose a different path for a fresh database.
+Keep the file private because it contains the worker token.
 
 Open **http://127.0.0.1:8787**. The UI currently uses Russian labels:
 

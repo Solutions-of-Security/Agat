@@ -82,9 +82,14 @@ npm start
 ollama pull llama3.2:latest
 python3 workers/agat_worker.py \
   --enrollment-token agat-local-enrollment \
+  --credentials "$HOME/.config/agat/preview/worker.json" \
   --models llama3.2:latest \
   --no-web
 ```
+
+Параметр `--credentials` отделяет регистрацию демонстрационного воркера от других установок.
+При повторном запуске с той же базой используйте этот файл. Для новой базы укажите другой путь.
+Файл содержит ключ воркера, храните его только у себя.
 
 Откройте **[http://127.0.0.1:8787](http://127.0.0.1:8787)**.
 В разделе **«Узлы»** проверьте подключение воркера, затем откройте
