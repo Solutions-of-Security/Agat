@@ -393,8 +393,9 @@ test("partially parsed DOCX is rejected by a protected collection", async () => 
     "word/header1.xml": strToU8('<w:hdr>password=SYNTHETIC</w:hdr>'),
   });
   const document = await f.store.uploadKnowledgeDocument(String(collection.id), { name: "Partial.docx", mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", contentBase64: Buffer.from(binary).toString("base64") });
-  assert.equal(document.status, "failed"); assert.match(String(document.parseError), /Неполный разбор/);
-  const reindexed = await f.store.reindexKnowledgeDocument(String(document.id));
+  assert.ok("status" in document && typeof document.id === "string" && typeof document.parseError === "string");
+  assert.equal(document.status, "failed"); assert.match(document.parseError, /Неполный разбор/);
+  const reindexed = await f.store.reindexKnowledgeDocument(document.id);
   assert.equal(reindexed?.status, "failed");
   assert.match(String(reindexed?.parseError), /Неполный разбор/);
   assert.equal(f.store.leaseKnowledgeEmbedding(f.inside), null);
