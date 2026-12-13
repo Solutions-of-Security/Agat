@@ -102,6 +102,12 @@ node apps/coordinator/dist/cli.js call runs.create --data @operation.json
 читает stdin. `--input @file.txt` читает текст задачи. Для именованных команд передавайте объект JSON. Явный `null` считается ошибкой аргументов. Команда `run` требует
 явных `--agent` и `--input`; несколько `--agent` задают цепочку.
 
+Для версии процесса с [политикой sensitive-v1](./request-data-routing/README.md)
+можно добавить в тело запуска `inputIsPublic` и `dataCategories`. Например,
+`{"input":"Учебный пример","version":1,"inputIsPublic":false,"dataCategories":["commercial"]}`
+ограничивает выбор внутренними моделями с нужным допуском. Публичность
+охватывает также загруженные файлы. Для обычных версий исключите оба поля.
+
 Для запуска `processes.start` можно передать текст, файлы или оба вида данных.
 Например, `agat processes start PROCESS_ID --data @start.json` принимает файл `start.json`
 с таким содержимым.

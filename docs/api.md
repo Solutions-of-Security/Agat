@@ -441,6 +441,30 @@ Content-Type: application/json
 останавливается. Полная конфигурация, ограничения, сохранение исходной истории
 и примеры размещения описаны в [руководстве по санитизации](./data-sanitization.md#санитизация-в-процессах).
 
+### Защищённая маршрутизация
+
+Для опубликованной версии с `dataPolicy: "sensitive-v1"` предварительная проверка
+`POST /processes/{id}/preflight` возвращает имя политики вместе с версией. Запуск
+принимает `inputIsPublic` (по умолчанию `false`) и `dataCategories` (массив кодов
+`personal`, `commercial`, `medical`, `important`, `secret`). Для обычной версии
+поля политики отклоняются. Пример и требования к моделям приведены в
+[инструкции по обработке запросов](./request-data-routing/README.md).
+
+| Метод | Путь относительно `/api/v1` | Действие |
+| --- | --- | --- |
+| `GET` | `/settings/data-policy` | Текущее значение `enabled` для новых запусков |
+| `PUT` | `/settings/data-policy` | Администратор установки меняет `enabled` |
+| `PUT` | `/nodes/{id}/model-data-policy` | Администратор задаёт `model`, `endpoint`, `zone` и `allowedCategories`. Зоны — `internal`, `cloud` и `unclassified`. Допуски категорий есть только у внутренних моделей |
+| `PUT` | `/knowledge/collections/{id}/data-protection` | `admin` или `designer` включает защищённую индексацию со сбросом прежних векторов |
+| `PUT` | `/knowledge/documents/{id}/publication` | `admin` или `designer` устанавливает `isPublic` для текущей версии документа |
+| `POST` | `/leases/{id}/data/prepare` | Воркер классификации получает проверяемые сообщения и `contextSha256` для действующей аренды |
+| `POST` | `/leases/{id}/data/authorize` | Воркер сверяет `kind` (`model` или `embedding`), `model`, `endpoint` и хеш контекста для вызова модели. Вызывать провайдера можно только после получения `allowed: true` |
+
+При локальной авторизации глобальные изменения требуют роли `admin`, всех проектов
+и полномочия `admin`. Для защиты коллекции и отметки документа требуется
+`design` в текущем проекте. Решение для запуска возвращается в `dataPolicy`
+ответа `GET /runs/{id}`.
+
 ### Формы человеческого шага
 
 `approval.config` поддерживает `approvalMode: "approval" | "input"` (по умолчанию `approval`) и `approvalForm`. У шага `agent` форма применяется при `approvalRequired: true`. Пример конфигурации:

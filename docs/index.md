@@ -39,6 +39,7 @@
 - [Генеративный baseline Qwen3 8B и сравнение с локальными logits-моделями](./qualification/local-decisions/baselines/README.md)
 - [Model Router и hardware benchmarks](./model-router.md)
 - [Local RAG, provenance и управляемая память](./local-rag-and-memory.md)
+- [Обработка запросов с контролем данных](./request-data-routing/README.md)
 - [Деперсонализация и декоммерциализация данных](./data-sanitization.md)
 - [Web-доступ локальных агентов](./web-access.md)
 - [MCP gateway и risk policy](./mcp-gateway.md)
