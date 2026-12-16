@@ -175,6 +175,8 @@ export function ApprovalsPage({
         </section>
         <ApprovalPanel
           item={selected}
+          run={overview.runs.find(run => run.id === selected?.approval.runId)}
+          events={overview.events}
           busy={busy}
           canDecide={canDecideApprovals}
           onBack={onBack}

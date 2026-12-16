@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import type { AgatRole, KnowledgeCollection } from "../types";
-import { reportPackRequest, type ProcessPackCatalog, type ProcessPackHistoryEntry, type ProcessPackPreview } from "../processPacks";
+import { isDocumentReportVersion, type ProcessPackCatalog, type ProcessPackHistoryEntry, type ProcessPackPreview } from "../processPacks";
 import { scenarioStartAllowed } from "../scenarioPreflight";
+import { sameInstallation } from "../reportTasks";
+import { ReportMetrics } from "./ReportMetrics";
+import { ReportTaskForm } from "./ReportTaskForm";
 import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
 
 const changeNames: Record<string, string> = { roles: "Роли и инструкции", knowledge: "Требования к источникам", tools: "Инструменты",
@@ -18,9 +21,6 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
   const [version, setVersion] = useState<number | null>(null);
   const [model, setModel] = useState("");
   const [collectionIds, setCollectionIds] = useState<string[]>([]);
-  const [question, setQuestion] = useState("");
-  const [period, setPeriod] = useState("");
-  const [requirements, setRequirements] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [response, setResponse] = useState<{ key: string; value: ProcessPackPreview } | null>(null);
@@ -35,22 +35,26 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
   const preview = response?.key === key ? response.value : null;
   const installation = preview?.installation ?? pack?.installation;
   const active = preview?.activeInstallation ?? catalog?.activeInstallation;
-  const selectedIsActive = Boolean(installation && active?.manifestSha256 === installation.manifestSha256);
+  const selectedIsActive = sameInstallation(installation, active);
+  const single = pack?.roles.length === 1;
+  const modelLabel = single ? "Локальная модель автора отчёта" : "Локальная модель для трёх ролей";
   const canManage = roles.some(role => role === "admin" || role === "designer");
-  const request = useMemo(() => reportPackRequest(question, period, requirements), [question, period, requirements]);
+  const canExecute = canManage || roles.includes("operator");
 
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
     void Promise.all([api.processPacks(controller.signal), api.knowledge(controller.signal), api.processPackHistory("internal-report", controller.signal)]).then(([value, knowledge, records]) => {
       if (controller.signal.aborted) return;
-      const selected = value.releases.find(release => release.version === (version ?? value.activeInstallation?.version ?? 2)) ?? value.releases[0];
-      if (!selected) throw new Error("Каталог пакетов пуст");
-      setCatalog(value); setCollections(knowledge.collections); setHistory(records.history); setVersion(selected.version);
+      const supported = value.releases.filter(release => release.id === "internal-report"
+        && (release.version === 1 || isDocumentReportVersion(release.version)));
+      const selected = supported.find(release => release.version === (version ?? value.activeInstallation?.version ?? 2)) ?? supported[0];
+      if (!selected) throw new Error("В каталоге нет поддерживаемых версий пакета");
+      setCatalog({ ...value, releases: supported }); setCollections(knowledge.collections); setHistory(records.history); setVersion(selected.version);
       setAttempt(current => current + 1);
       if (!catalog || selected.installation) {
         setModel(selected.installation?.model ?? selected.defaults.model);
-        setCollectionIds(selected.version === 2 ? selected.installation?.knowledgeCollectionIds ?? [] : []);
+        setCollectionIds(selected.knowledge.mode === "project_collections" ? selected.installation?.knowledgeCollectionIds ?? [] : []);
       }
     }).catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Не удалось загрузить пакет и источники"); });
     return () => controller.abort();
@@ -74,7 +78,7 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
     const next = releases.find(release => release.version === nextVersion);
     if (!next) return;
     setVersion(next.version); setModel(next.installation?.model ?? next.defaults.model);
-    setCollectionIds(next.version === 2 ? next.installation?.knowledgeCollectionIds ?? [] : []);
+    setCollectionIds(next.knowledge.mode === "project_collections" ? next.installation?.knowledgeCollectionIds ?? [] : []);
     setResponse(null); setError(null);
   }
 
@@ -105,11 +109,11 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
     finally { setBusy(false); }
   }
 
-  async function start() {
-    if (!pack || !installation || !scenarioStartAllowed(preview?.preflight ?? null, startMode) || busy || (ownDocuments && !request.input)) return;
+  async function startExample() {
+    if (!pack || !installation || !scenarioStartAllowed(preview?.preflight ?? null, startMode) || busy || ownDocuments) return;
     setBusy(true); setError(null);
     try {
-      const instance = await api.startProcess(installation.processId, { input: ownDocuments ? request.input! : pack.sample.input, version: installation.processVersion,
+      const instance = await api.startProcess(installation.processId, { input: pack.sample.input, version: installation.processVersion,
         knowledgeCollectionIds: installation.knowledgeCollectionIds, startMode, resultDestination: "history", priority: 50, artifactPath: "" });
       await onRun(instance.runId);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось запустить отчёт"); setResponse(null); }
@@ -118,7 +122,7 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
 
   if (!pack) return <section aria-label="Установка пакета">{error ? <><p role="alert" className="form-error">{error}</p><button type="button" className="button" onClick={() => setCatalogAttempt(value => value + 1)}>Повторить загрузку пакета</button></> : <p role="status">Загружаем пакет и источники…</p>}</section>;
   return <section className="process-pack" aria-label="Установка пакета">
-    <header><h3>{pack.name} <small>v{pack.version}</small></h3><p>{ownDocuments ? "Ваши документы → отчёт с источниками → проверка человеком → файл отчёта." : pack.description}</p><p className="muted">{ownDocuments ? "Локальное выполнение · три роли" : pack.execution}</p></header>
+    <header><h3>{pack.name} <small>v{pack.version}</small></h3><p>{ownDocuments && pack.version !== 4 ? "Ваши документы → отчёт с источниками → проверка человеком → файл отчёта." : pack.description}</p><p className="muted">{ownDocuments ? single ? "Локальное выполнение · один автор" : "Локальное выполнение · три роли" : pack.execution}</p></header>
     <label className="field"><span>Версия пакета</span><select aria-label="Версия пакета" value={pack.version} disabled={busy} onChange={event => selectVersion(Number(event.target.value))}>
       {releases.map(release => <option key={release.version} value={release.version}>v{release.version} — {release.name}{release.installation ? " · установлена" : ""}</option>)}
     </select></label>
@@ -139,8 +143,8 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
     {ownDocuments ? <div className="process-pack__source-actions"><a className="button button--secondary" href="#knowledge" onClick={onClose}>Добавить документы</a><button type="button" className="button button--secondary" disabled={busy} onClick={() => setCatalogAttempt(value => value + 1)}>Обновить список источников</button></div> : null}
     <details><summary>Правила и границы пакета</summary><ul>{pack.policies.map(policy => <li key={policy}>{policy}</li>)}</ul><p>{pack.limitations}</p></details>
     {!ownDocuments ? <details><summary>Учебные данные и ожидаемые расчёты</summary><p>{pack.sample.input}</p>{pack.knowledge.documents.map(document => <div key={document.sourceUri}><strong>{document.name}</strong><pre>{document.content}</pre></div>)}<p>{pack.sample.expected}</p></details> : null}
-    <label className="field"><span>Локальная модель для трёх ролей</span><input aria-label="Локальная модель для трёх ролей" value={model} maxLength={100} disabled={busy || Boolean(installation)} onChange={event => setModel(event.target.value)} /><small>Укажите точное имя модели на worker.{!ownDocuments ? ` Embeddings: ${pack.defaults.embeddingModel}.` : " Модели embeddings зависят от выбранных коллекций."}</small></label>
-    {installation ? <p role="status">Пакет установлен в текущем проекте. Версия процесса: v{installation.processVersion}.</p> : <p>{ownDocuments ? "Установка создаст 3 агента и опубликованный процесс с выбранными источниками." : "Установка создаст 3 агента, коллекцию с 2 документами и опубликованный процесс."} Запуск выполняется отдельно.</p>}
+    <label className="field"><span>{modelLabel}</span><input aria-label={modelLabel} value={model} maxLength={100} disabled={busy || Boolean(installation)} onChange={event => setModel(event.target.value)} /><small>Укажите точное имя модели на worker.{!ownDocuments ? ` Embeddings: ${pack.defaults.embeddingModel}.` : " Модели embeddings зависят от выбранных коллекций."}</small></label>
+    {installation ? <p role="status">Пакет установлен в текущем проекте. Версия процесса: v{installation.processVersion}.</p> : <p>{ownDocuments ? single ? "Установка создаст одного агента и опубликованный процесс с выбранными источниками." : "Установка создаст 3 агента и опубликованный процесс с выбранными источниками." : "Установка создаст 3 агента, коллекцию с 2 документами и опубликованный процесс."} Запуск выполняется отдельно.</p>}
     {preview?.changes.length ? <section className="process-pack__changes" aria-label="Различия версий"><h4>Изменения относительно активной v{active?.version}</h4>
       <ul>{preview.changes.map(change => <li key={change.section}>{changeNames[change.section] ?? change.section}</li>)}</ul>
       <p>Обновление создаёт отдельный процесс. Работающие задачи и ваши черновики сохраняются.</p>
@@ -156,16 +160,17 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
         {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || !canManage || !preview?.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
       </>}
     </div>
-    {installation && roles.some(role => ["admin", "designer", "operator"].includes(role)) ? <section className="process-pack__request" aria-label="Задание для отчёта">
-      <h4>{ownDocuments ? "Задача по своим документам" : "Учебный пример"}</h4>
-      {ownDocuments ? <><label className="field"><span>Вопрос для отчёта</span><textarea value={question} maxLength={8000} rows={3} disabled={busy} onChange={event => setQuestion(event.target.value)} /></label>
-        <label className="field"><span>Период документов</span><input value={period} maxLength={160} disabled={busy} onChange={event => setPeriod(event.target.value)} /></label>
-        <label className="field"><span>Требования к отчёту</span><textarea aria-label="Требования к отчёту" value={requirements} rows={3} disabled={busy} onChange={event => setRequirements(event.target.value)} /><small>Необязательно. До 20 требований, каждое с новой строки.</small></label>
-        {request.error ? <p className="muted" role="status">{request.error}</p> : null}</> : null}
-      <div className="dialog-actions"><label className="field"><span>{ownDocuments ? "Режим запуска отчёта" : "Режим запуска примера"}</span><select value={startMode} disabled={busy} onChange={event => setStartMode(event.target.value as "now" | "queue")}><option value="now">Выполнить сейчас</option><option value="queue">Ожидать готовности в очереди</option></select></label>
-        <button type="button" className="button button--primary" disabled={busy || !scenarioStartAllowed(preview?.preflight ?? null, startMode) || (ownDocuments && !request.input)} onClick={() => void start()}>{ownDocuments ? startMode === "queue" ? "Поставить отчёт в очередь" : "Запустить отчёт" : startMode === "queue" ? "Поставить пример в очередь" : "Запустить пример"}</button>
-      </div>
-    </section> : null}
+    {installation && ownDocuments && (canManage || roles.includes("auditor"))
+      ? <ReportMetrics key={installation.processId} processId={installation.processId} /> : null}
+    {installation && canExecute ? ownDocuments
+      ? <ReportTaskForm key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
+          preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} />
+      : <section className="process-pack__request" aria-label="Задание для отчёта">
+        <h4>Учебный пример</h4>
+        <div className="dialog-actions"><label className="field"><span>Режим запуска примера</span><select value={startMode} disabled={busy} onChange={event => setStartMode(event.target.value as "now" | "queue")}><option value="now">Выполнить сейчас</option><option value="queue">Ожидать готовности в очереди</option></select></label>
+          <button type="button" className="button button--primary" disabled={busy || !scenarioStartAllowed(preview?.preflight ?? null, startMode)} onClick={() => void startExample()}>{startMode === "queue" ? "Поставить пример в очередь" : "Запустить пример"}</button>
+        </div>
+      </section> : null}
     {history.length ? <details className="process-pack__history"><summary>История установок ({history.length})</summary><ul>{history.map(entry => <li key={entry.installation.version}>
       <strong>v{entry.installation.version} · {entry.manifest.name}</strong><p>{entry.installation.model} · {new Date(entry.installation.installedAt).toLocaleString("ru-RU")}</p>
       <small>Manifest SHA-256: <code>{entry.installation.manifestSha256}</code></small><p><a href={`#processes?processId=${encodeURIComponent(entry.installation.processId)}&tab=versions`} onClick={onClose}>Версия процесса v{entry.installation.processVersion}</a></p>

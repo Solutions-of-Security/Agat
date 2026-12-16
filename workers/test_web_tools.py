@@ -615,6 +615,17 @@ class ModelToolLoopTests(unittest.TestCase):
         self.assertEqual(coordinator.calls, [])
         self.assertIn("not available", client.requests[1][0][-1]["content"])
 
+    def test_completed_mcp_transport_preserves_tool_failure(self) -> None:
+        coordinator = _FakeMcpCoordinator()
+        client = LocalModelClient("http://model.invalid/v1", "", coordinator_client=coordinator)
+        client._tool_context.lease_id = "lease-test"
+        failed = {"status": "completed", "callId": "check", "result": {"isError": True, "content": []}}
+        with patch.object(coordinator, "mcp_call", return_value=failed):
+            result = client._execute_mcp_tool("dev__verify", "verify-call", {}, {})
+        self.assertFalse(result.success)
+        self.assertFalse(result.audit["success"])
+        self.assertEqual(json.loads(result.content), failed["result"])
+
     def test_cancels_a_pending_mcp_approval_when_worker_timeout_expires(self) -> None:
         coordinator = _FakeMcpCoordinator()
         client = LocalModelClient(

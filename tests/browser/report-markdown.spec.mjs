@@ -72,6 +72,7 @@ test("formatted report keeps source links exact, active content inert and source
   const downloaded = await readFile(await download.path(), "utf8");
   expect(downloaded.startsWith(text)).toBe(true); expect(downloaded).toContain(document.chunks[0].contentSha256);
   expect((await (await request.get(`/api/v1/runs/${id}`)).json()).stages.at(-1).output).toBe(original);
+  await page.unrouteAll({ behavior: "wait" });
   await expect(page.locator("vite-error-overlay")).toHaveCount(0); expect(errors).toEqual([]);
 });
 

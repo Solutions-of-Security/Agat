@@ -2202,10 +2202,13 @@ class LocalModelClient:
             "success": status == "completed",
         }
         if status == "completed":
+            result = response.get("result")
+            if isinstance(result, dict) and result.get("isError") is True:
+                audit["success"] = False
             return WebToolResult(
-                content=json.dumps(response.get("result"), ensure_ascii=False),
+                content=json.dumps(result, ensure_ascii=False),
                 audit=audit,
-                success=True,
+                success=audit["success"],
             )
         return WebToolResult(
             content=json.dumps(

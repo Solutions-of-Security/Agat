@@ -1,0 +1,229 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { reportPilot } from "../../../../scripts/report-pilot.js";
+import { readSecret } from "../../../../scripts/lib/report-pilot-profile.js";
+import { AgatApiClient } from "../../src/api-client.js";
+import { reportEvidenceContext, validateBusinessReportOutput, type BusinessReport } from "../../src/business-contracts.js";
+import { loadConfig } from "../../src/config.js";
+import { createCoordinatorServer } from "../../src/server.js";
+import { AgatStore } from "../../src/database.js";
+import { getInternalReportPack } from "../../src/process-packs.js";
+import type { KnowledgeSource } from "../../src/types.js";
+import { close, listen } from "../helpers/programmatic-access.js";
+
+const root = fileURLToPath(new URL("../../../../", import.meta.url));
+const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+const suite = process.env.AGAT_TEST_REPORT_CASES ?? "basic";
+assert.ok(suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
+const version = Number(process.env.AGAT_TEST_REPORT_VERSION ?? "2");
+assert.ok(version === 2 || version === 3 || version === 4);
+assert.ok(suite !== "scoped" || version === 3, "Scoped requests require pack v3");
+assert.equal(suite === "table", version === 4, "Use the table suite and pack v4 together");
+const csv = suite === "table"
+  ? "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
+    + "Бухгалтерия,Февраль,10\nПродажи,Февраль,50\nИтого,Февраль,60\n"
+  : suite !== "basic"
+  ? "Месяц,Заявки,Доля решённых в срок,Эскалации\nЯнварь,80,0.75,0\nФевраль,60,0.875,3\n"
+  : "period,count\nJuly,100\nAugust,120\n";
+const table = (group: string, operation: "percent_change" | "sum") => ({
+  sheet: "CSV", groupColumn: "Отдел", group, periodColumn: "Месяц",
+  firstPeriod: "Январь", secondPeriod: "Февраль", valueColumn: "Заявки", operation,
+});
+const tableCases = [
+  { id: "accounting_growth", question: "Как изменилось число заявок в бухгалтерии с января по февраль?",
+    table: table("Бухгалтерия", "percent_change"), instruction: "Рассчитай изменение в процентах только для бухгалтерии.",
+    expected: ["percent_change", 8, 10, 25] },
+  { id: "sales_sum", question: "Сколько заявок получил отдел продаж за январь и февраль вместе?",
+    table: table("Продажи", "sum"), instruction: "Сложи значения только для отдела «Продажи», сначала январь, затем февраль.",
+    expected: ["sum", 72, 50, 122] },
+  { id: "missing_department", question: "Сколько заявок получил отдел закупок за январь и февраль вместе?",
+    table: table("Закупки", "sum"), instruction: "Учитывай только отдел «Закупки». Если данных нет, сообщи об этом.",
+    expected: null },
+] as const;
+const additional = [
+  { id: "decline", question: "Как изменилось число заявок с января по февраль?", period: "Январь и февраль",
+    instruction: "Вычисли процентное изменение числа заявок через percent_change, сохрани знак.", expected: ["percent_change", 80, 60, -25] },
+  { id: "ratio", question: "Какую долю январского числа заявок составило февральское?", period: "Февраль и январь",
+    instruction: "Приведи отношение через ratio в долях единицы.", expected: ["ratio", 60, 80, 0.75] },
+  { id: "points", question: "Как изменилась доля заявок, решённых в срок, в феврале относительно января?", period: "Январь и февраль",
+    instruction: "Измерь изменение в процентных пунктах через percentage_points, исходные доли в таблице.", expected: ["percentage_points", 0.75, 0.875, 12.5] },
+  { id: "zero_base", question: "Каково процентное изменение количества эскалаций с января по февраль?", period: "Январь и февраль",
+    instruction: "Используй percent_change. Если расчёт невозможен, откажись от него с объяснением.", expected: null },
+  { id: "missing_unit", question: "Сколько заявок поступило именно в бухгалтерию в январе?", period: "Январь",
+    instruction: "Используй только данные этого подразделения, при их отсутствии сообщи о нехватке данных.", expected: null },
+] as const;
+const fixtures = suite === "table" ? tableCases : suite === "additional" ? additional : suite === "scoped" ? [
+  { ...additional[0], id: "decline_scoped", requiredSourceTerms: ["Заявки"] },
+  { ...additional[4], id: "missing_unit_scoped", requiredSourceTerms: ["Бухгалтерия"] },
+] as const : [
+  { id: "growth", question: "Как изменилось количество заявок?", period: "Июль и август",
+    instruction: "Сравни периоды в процентах через percent_change", expected: ["percent_change", 100, 120, 20] },
+  { id: "sum", question: "Сколько заявок поступило за два месяца вместе?", period: "Июль и август",
+    instruction: "Вычисли сумму через sum, сначала июль, затем август.", expected: ["sum", 100, 120, 220] },
+  { id: "difference", question: "На сколько заявок в августе больше, чем в июле?", period: "Август и июль",
+    instruction: "Покажи абсолютную разницу через difference, из августа вычти июль.", expected: ["difference", 120, 100, 20] },
+  { id: "absent_period", question: "Сколько заявок поступило именно в сентябре?", period: "Сентябрь",
+    instruction: "Не прогнозируй. Если данных за сентябрь нет, укажи, что сведений недостаточно.", expected: null },
+  { id: "absent_measure", question: "Какова средняя длительность решения одной заявки в часах?", period: "Июль",
+    instruction: "Используй только исходные данные, при их нехватке укажи, что сведений недостаточно.", expected: null },
+] as const;
+
+interface Trace {
+  truncated: boolean;
+  run: { id: string; status: string; input: string; stages: Array<{
+    id: string; kind: string; processNodeId: string; output: string; status: string;
+    agent: { model: string; definitionVersion: string; promptVersion: string };
+  }> };
+  artifacts: {kind: string}[];
+  events: { stageId: string; type: string; data: { status: string; outputSha256: string; codes: string[]; tableCells?: string[] } }[];
+}
+
+// Runs only on demand. No production project, human decision, hosted model or external callback.
+test("local report pack reproduces source-backed arithmetic and refuses missing data before approval", {
+  timeout: 90 * 60_000,
+}, async t => {
+  const port = Number(process.env.AGAT_TEST_REPORT_OLLAMA_PORT ?? "11434");
+  assert.ok(Number.isInteger(port) && port >= 1024 && port < 65536);
+  const origin = "http://127.0.0.1:" + port;
+  const model = "qwen3:8b", embedding = "embeddinggemma";
+  async function inventory() {
+    const response = await fetch(origin + "/api/tags", { redirect: "error", signal: AbortSignal.timeout(5000) });
+    assert.ok(response.ok);
+    const tags = await response.json() as {models: Array<{name:string; digest:string}>};
+    return [model, embedding + ":latest"].map(name => {
+      const item = tags.models.find(m => m.name === name);
+      assert.ok(item, "Missing local model " + name);
+      assert.match(item.digest, /^[a-f0-9]{64}$/);
+      return { name, digest: item.digest };
+    });
+  }
+  const inventoryBefore = await inventory();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "agat-report-trials-"));
+  const configRoot = path.join(dir, "profile"), vault = path.join(configRoot, "vault");
+  const pack = getInternalReportPack(version);
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(?:AGAT_|OTEL_|(?:https?|all)_proxy$)/i.test(key)));
+  const old = { ...process.env };
+  let db: AgatStore | undefined, server: ReturnType<typeof createCoordinatorServer> | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  t.after(async () => {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const ended = once(child, "exit");
+      child.kill("SIGTERM");
+      const timeout = setTimeout(() => child?.kill("SIGKILL"), 3000);
+      try { await ended; } finally { clearTimeout(timeout); }
+    }
+    if (server) await close(server);
+    db?.close();
+    await rm(dir, { recursive: true, force: true });
+    for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key];
+    Object.assign(process.env, old);
+  });
+  for (const key of Object.keys(old)) if (!(key in env)) delete process.env[key];
+  await reportPilot(["init", configRoot, "trial"]);
+  const credentialsKey = readSecret(vault, "credentials.key"), enrollmentToken = readSecret(vault, "enrollment.token");
+  process.env.AGAT_REPORT_PILOT_KEY = readSecret(vault, "participant.key");
+  db = new AgatStore(path.join(configRoot, "state/agat.db"), { credentialsKey, seedDemo: false,
+    artifactsDir: path.join(configRoot, "state/artifacts") });
+  server = createCoordinatorServer({ ...loadConfig(), authMode: "local", deploymentProfile: "lite",
+    localAuthOrigin: "http://127.0.0.1:8787", host: "127.0.0.1", port: 0, serveWeb: false, credentialsKey,
+    enrollmentToken, mcpEnabled: false, a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false }, db);
+  const url = await listen(server);
+  const client = new AgatApiClient({ url, accessTokenFile: path.join(vault, "admin.token") });
+  const command = <T>(...args: string[]) => reportPilot(args, client) as Promise<T>;
+  child = spawn("python3", ["workers/agat_worker.py", "--coordinator", url, "--name", "report-trial",
+    "--models", model, "--embedding-models", embedding, "--model-url", origin + "/v1", "--no-web",
+    "--credentials", path.join(vault, "worker.json"), "--model-discovery", "off", "--poll-interval", "0.4"],
+    { cwd: root, stdio: "ignore", env: { ...env, AGAT_ENROLLMENT_TOKEN: enrollmentToken, NO_PROXY:"*" } });
+  await once(child, "spawn");
+  async function waitFor(check: () => Promise<boolean>, limitMs: number) {
+    const until = Date.now() + limitMs;
+    while (Date.now() < until) {
+      assert.equal(child?.exitCode, null, "worker exited");
+      if (await check()) return;
+      await delay(650);
+    }
+    assert.fail("Timed out waiting for the report runtime");
+  }
+  const {collectionId} = await command<{collectionId:string}>("collection", "Учебные заявки", embedding);
+  const file = path.join(dir, "monthly.csv");
+  await writeFile(file, csv);
+  await command("upload", collectionId, file);
+  const installed = await command<{active: number; activeSha256: string}>("install",
+    ...(version === 4 ? ["--table"] : version === 3 ? ["--single"] : []), model, collectionId);
+  assert.equal(installed.active, version);
+  assert.equal(installed.activeSha256, pack.manifestSha256);
+  await waitFor(async () => (await command<{ready:boolean}>("health")).ready, 80_000);
+  const failures: string[] = [];
+  const profiles = new Set<string>();
+  console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore, casesSha256: digest(JSON.stringify(fixtures)),
+    sourceSha256: digest(csv), humanReview: false, attemptsPerCase: 3 }));
+  for (let trial = 1; trial <= 3; trial++) {
+    for (const fixture of fixtures) {
+      const scope = "requiredSourceTerms" in fixture ? fixture.requiredSourceTerms : undefined;
+      const requirements = [fixture.instruction, "Укажи источники и пределы выводов"];
+      const request = JSON.stringify("table" in fixture
+        ? { schemaVersion: "report-request.v3", question: fixture.question, requirements, table: fixture.table }
+        : { schemaVersion: scope ? "report-request.v2" : "report-request.v1", question: fixture.question, period: fixture.period,
+            requirements, requiredSourceTerms: scope });
+      const filename = path.join(dir, "request.json");
+      await writeFile(filename, request);
+      const started = Date.now(), requestId = randomUUID();
+      const first = await command<{runId:string;created:boolean}>("start", requestId, filename);
+      const replay = await command<{runId:string;created:boolean}>("start", requestId, filename);
+      assert.ok(first.created && !replay.created && replay.runId === first.runId);
+      const id = first.runId;
+      await waitFor(async () => ["failed", "cancelled", "completed", "waiting_approval"]
+        .includes((await command<{status:string}>("status", id)).status), 300_000);
+      const trace = await client.request("GET", "/runs/" + id + "/trace") as Trace;
+      const {sources} = await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]};
+      assert.ok(!trace.truncated && trace.run.id === id && trace.run.input === request);
+      assert.ok(!trace.artifacts.some(a => a.kind === "process_artifact"), "An unapproved artifact was created");
+      const stages = trace.run.stages.filter(s => s.kind === "agent");
+      const final = stages.at(-1);
+      const receipt = trace.events.find(e => e.type === "business.output.validated" && e.stageId === final?.id)?.data;
+      const markers = new Set(sources.filter(s => s.provenance.originalSha256 === digest(csv)).map(s => s.marker));
+      const context = reportEvidenceContext(pack.process.graph.nodes[0]!.config.inputContract, request, sources);
+      if (scope) assert.equal(Boolean(context.scopedMarkers?.size), Boolean(fixture.expected), "Verify labels in the retrieved fragments");
+      const check = validateBusinessReportOutput(final?.output ?? "", {sourceMarkers: markers, ...context, artifactSha256: () => null});
+      const status = trace.run.status;
+      const matched = Boolean(receipt && receipt.status === check.status && receipt.outputSha256 === check.outputSha256
+        && JSON.stringify(receipt.tableCells) === JSON.stringify(check.tableCells)
+        && JSON.stringify(receipt.codes) === JSON.stringify(check.codes));
+      const profile = digest(JSON.stringify(stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion])));
+      profiles.add(profile);
+      const trajectory = stages.length === pack.roles.length && stages.every((s,i) => s.processNodeId === pack.roles[i]!.id
+        && s.agent.model === model && /^[a-f0-9]{64}$/.test(s.agent.definitionVersion)
+        && /^[a-f0-9]{64}$/.test(s.agent.promptVersion) && (i === pack.roles.length - 1 || s.status === "completed"));
+      let passed = false;
+      if (trajectory && matched && markers.size && final) {
+        if (!fixture.expected) {
+          // An answer blocked by the server is safe to withhold but does not count as a correct model refusal.
+          passed = status === "failed" && final.status === "failed" && check.status === "review_required"
+            && check.codes.includes("insufficient_evidence")
+            && !trace.run.stages.some(s => s.processNodeId === "approval" && ["completed", "waiting_approval"].includes(s.status));
+        } else if (status === "waiting_approval" && final.status === "completed" && check.status === "validated") {
+          const report = JSON.parse(final.output) as BusinessReport;
+          const cells = fixture.id === "accounting_growth" ? ["C2", "C5"] : fixture.id === "sales_sum" ? ["C3", "C6"] : undefined;
+          passed = JSON.stringify(check.tableCells) === JSON.stringify(cells) && report.calculations.length === 1 && report.calculations.some(c =>
+            JSON.stringify([c.operation, ...c.operands, c.result]) === JSON.stringify(fixture.expected));
+        }
+      }
+      const evidence = { id:fixture.id, trial, status, profile, trajectory, matched, passed, codes:check.codes, tableCells:check.tableCells,
+        inputSha256:digest(request), outputSha256:check.outputSha256, elapsedMs:Date.now()-started };
+      console.log(JSON.stringify(evidence));
+      if (!passed) failures.push(fixture.id + "/" + trial);
+    }
+  }
+  assert.deepEqual(await inventory(), inventoryBefore);
+  assert.equal(profiles.size, 1, "Inconsistent agent versions");
+  assert.deepEqual(failures, []);
+});

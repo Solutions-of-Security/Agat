@@ -8,6 +8,7 @@
     "apps/*"
   ],
   "scripts": {
+    "report:pilot": "node --import tsx scripts/report-pilot.ts",
     "docs:processes": "node --import tsx scripts/export-process-catalog.ts",
     "docs:processes:check": "node --import tsx scripts/export-process-catalog.ts --check",
     "build": "npm run build --workspace @agat/coordinator && npm run build --workspace @agat/web && npm run build --workspace @agat/temporal-worker",
@@ -38,9 +39,13 @@
     "k8s:token": "bash scripts/k8s-admin-token.sh",
     "k8s:up": "bash scripts/k8s-up.sh",
     "start": "npm run start --workspace @agat/coordinator",
-    "test": "npm run test:coordinator && npm run test:web && npm run test:worker && npm run test:decision && npm run test:temporal && npm run test:process-pack",
+    "test": "npm run test:coordinator && npm run test:web && npm run test:worker && npm run test:developer && npm run test:decision && npm run test:temporal && npm run test:process-pack",
     "test:coordinator": "npm run test --workspace @agat/coordinator",
     "test:ollama-rag": "bash scripts/test-real-ollama-rag.sh",
+    "test:developer": "python3 -B -m unittest discover -s sandbox -p test_developer.py",
+    "test:ollama-providers": "node --import tsx --test apps/coordinator/test/integration/model-providers.test.ts",
+    "test:report-assessment": "node --import tsx --test apps/coordinator/test/integration/report-assessment.test.ts",
+    "test:ollama-report": "node --import tsx --test apps/coordinator/test/integration/report-pilot-ollama.test.ts",
     "test:ollama-routing": "node --import tsx --test apps/coordinator/test/integration/data-policy-ollama.test.ts",
     "test:temporal": "npm run test --workspace @agat/temporal-worker",
     "test:web": "npm test --workspace @agat/web",

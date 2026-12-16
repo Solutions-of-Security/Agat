@@ -5,6 +5,8 @@ import { correctionTaskBrief, normalizeReviewReason, reportDecisionRequest, veri
 import type { Artifact, ReportDecisionHistory, ReportDecisionKind, ReportReworkTask, RecordReportDecisionRequest } from "../types";
 import { ModalLayer } from "./ModalLayer";
 import { ReportDecisionBoundary } from "./ReportDecisionBoundary";
+import { ReportFactPicker } from "./ReportFactPicker";
+import { ReportFollowup } from "./ReportFollowup";
 import type { ReportEvalBasis } from "../reportEval";
 
 const ReportEvalHandoffDialog = lazy(() => import("./ReportEvalHandoffDialog").then(module => ({ default: module.ReportEvalHandoffDialog })));
@@ -15,7 +17,9 @@ const stamp = (value: string) => new Date(value).toLocaleString("ru-RU", { dateS
 const sameIntent = (a: RecordReportDecisionRequest, b: RecordReportDecisionRequest) => a.expectedSha256 === b.expectedSha256
   && a.expectedRevision === b.expectedRevision && a.decision === b.decision && a.reason === b.reason;
 
-export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepareEval, onDownloadSource }: {
+export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepareEval, onDownloadSource, onReportRun, canSaveReportFacts }: {
+  canSaveReportFacts?: boolean;
+  onReportRun?: (runId: string) => Promise<void>;
   artifact: Artifact; projectId: string; canReview: boolean; canPrepareEval: boolean; onDownloadSource: () => Promise<void>;
 }) {
   const titleId = useId(), reasonId = useId(), taskTitleId = useId();
@@ -140,6 +144,10 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
       <button className="button button--secondary" type="button" disabled={!canChoose} onClick={() => choose("accepted")}>Принять отчёт</button>
       <button className="button button--secondary" type="button" disabled={!canChoose} onClick={() => choose("rework_requested")}>Нужны исправления</button>
     </div> : <p className="report-review__hint">Решение может записать оператор или администратор.</p>}
+    {latest?.decision === "accepted" && canReview && canSaveReportFacts ? <ReportFactPicker key={`facts:${latest.id}`} decision={latest} projectId={projectId}
+      disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} /> : null}
+    {latest && (canReview || canPrepareEval) && onReportRun ? <ReportFollowup key={`followup:${latest.id}`} projectId={projectId} decision={latest}
+      disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} onRun={onReportRun} /> : null}
     {canPrepareEval ? <p><button className="button button--secondary" type="button" disabled={!latest || !history?.sourceReady || loading || busy || Boolean(draft) || Boolean(readError)}
       onClick={() => { if (latest) { setEvalBasis(current => current ?? { revision: latest.revision, decisionId: latest.id }); setEvalOpen(true); } }}>В Golden eval</button>
       {!latest && !loading && !readError ? <span className="report-review__hint"> Сначала сохраните решение о результате.</span> : draft ? <span className="report-review__hint"> Сохраните или отмените решение перед передачей примера.</span> : null}</p> : null}

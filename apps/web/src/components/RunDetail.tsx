@@ -22,6 +22,7 @@ import type {
 } from "../types";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { ApprovalPanel } from "./ApprovalPanel";
+import { reportRejection, unsavedReport } from "../reportPreview";
 import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
 import { DecisionObservations } from "./DecisionObservations";
@@ -275,7 +276,7 @@ function InputOutputPanel({ run, sources, sourcesReady, fileOutput, downloadingI
           <KnowledgeSources sources={sources.filter((source) => source.stageId === stage.id)} stages={run.stages} />
         </section>
       ))}
-      <div className="io-download">
+      {!unsavedReport(run) && <div className="io-download">
         <div>
           <strong>Финальный результат</strong>
           <small>{fileOutput ? (fileOutput.artifact ? `Очищенные файлы в исходных форматах: ${fileOutput.fileCount}.` : "Очищенные файлы появятся после согласования.")
@@ -292,7 +293,7 @@ function InputOutputPanel({ run, sources, sourcesReady, fileOutput, downloadingI
         >
           <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл") : "Скачать result.md"}
         </button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -507,6 +508,8 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 interface RunDetailProps {
   projectId?: string;
   canPrepareEval?: boolean;
+  canSaveReportFacts?: boolean;
+  onReportRun?: (runId: string) => Promise<void>;
   run: Run | null;
   events: AgatEvent[];
   schedulerMode: SchedulerMode;
@@ -527,6 +530,8 @@ interface RunDetailProps {
 export function RunDetail({
   projectId = "default",
   canPrepareEval = false,
+  canSaveReportFacts,
+  onReportRun,
   run,
   events,
   schedulerMode,
@@ -649,7 +654,11 @@ export function RunDetail({
       generatedAt: detailedRun.updatedAt,
     })[0] ?? null
     : null;
-  const result = finalOutput(detailedRun);
+  const draft = unsavedReport(detailedRun);
+  const result = draft ? null : finalOutput(detailedRun);
+  const reportNotice = draft && (detailedRun.status === "waiting_approval" ? "Отчёт ожидает согласования."
+    : detailedRun.status === "failed" || detailedRun.status === "cancelled" ? "Итоговый отчёт не создан."
+    : "Отчёт готовится.");
   const completedStages = detailedRun.stages.filter((stage) => stage.status === "completed").length;
   const terminal = ["completed", "failed", "cancelled"].includes(detailedRun.status);
   const cancellable = ["queued", "running", "waiting_approval", "waiting_external"].includes(detailedRun.status);
@@ -662,8 +671,9 @@ export function RunDetail({
     && detailedRun.process === null
     && detailedRun.stages.length > 0
     && detailedRun.stages.every((stage) => stage.kind === "agent");
-  const latestError = [...traceEvents].reverse().find((event) => event.level === "error")?.message
-    ?? detailedRun.stages.find((stage) => stage.status === "failed")?.output
+  const latestError = (draft && reportRejection(traceEvents, draft.reviewer.id))
+    ?? [...traceEvents].reverse().find((event) => event.level === "error")?.message
+    ?? (draft ? "Откройте ход запуска для проверки причины остановки." : detailedRun.stages.find((stage) => stage.status === "failed")?.output)
     ?? null;
   const stateDescription = detailedRun.status === "running"
     ? "Агент выполняет задачу. Статус обновится автоматически."
@@ -835,6 +845,9 @@ export function RunDetail({
         <div className="run-primary-approval">
           <ApprovalPanel
             item={relevantApprovalItem}
+            run={detailedRun}
+            sources={sources}
+            events={traceEvents}
             busy={busy}
             canDecide={canDecideApproval}
             variant="compact"
@@ -861,7 +874,7 @@ export function RunDetail({
         <header>
           <div>
             <h3 id="run-result-title">{detailedRun.status === "failed" ? "Ошибка" : "Результат"}</h3>
-            <p>{result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа"}</p>
+            <p>{reportNotice ?? (result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
           </div>
           {result ? (
             <button className="button button--secondary" type="button" disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}
@@ -880,7 +893,7 @@ export function RunDetail({
           {currentOfficeAction?.error ? <p role="alert">{currentOfficeAction.error}</p> : null}
         </div> : officeEligible && officeFiles?.runId === run.id && officeFiles.error ? <p role="alert">Не удалось загрузить форматы отчёта. <button className="button button--secondary" type="button" onClick={() => setOfficeRetry(value => value + 1)}>Повторить загрузку файлов</button></p> : null}
         {reportArtifact ? <ReportDecisionBoundary key={`${projectId}:${reportArtifact.id}:${reportArtifact.sha256}`}><Suspense fallback={<p role="status">Загружаем действия с отчётом…</p>}>
-          <ReportDecisionPanel artifact={reportArtifact} projectId={projectId} canPrepareEval={canPrepareEval} canReview={canDecideApproval} onDownloadSource={async () => triggerDownload(await api.downloadArtifact(reportArtifact.id), reportArtifact.name)} />
+          <ReportDecisionPanel canSaveReportFacts={canSaveReportFacts} onReportRun={onReportRun} artifact={reportArtifact} projectId={projectId} canPrepareEval={canPrepareEval} canReview={canDecideApproval} onDownloadSource={async () => triggerDownload(await api.downloadArtifact(reportArtifact.id), reportArtifact.name)} />
         </Suspense></ReportDecisionBoundary> : null}
         {result ? <>
           <div className="run-result__view" role="group" aria-label="Представление результата">
@@ -892,7 +905,7 @@ export function RunDetail({
               <ReportMarkdown text={result} sources={sources} />
             </Suspense>
           </ReportFormatBoundary> : <KnowledgeLinkedOutput text={result} sources={sources} />}
-        </> : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
+        </> : draft ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
         {sourceLoading ? <p role="status">Загружаем источники…</p> : null}
         {sourceState?.runId === run.id && sourceState.error ? <p role="alert">Источники недоступны: {sourceState.error} <button type="button" onClick={() => setSourceRetry((value) => value + 1)}>Повторить загрузку источников</button></p> : null}
         <KnowledgeSources sources={sources} stages={detailedRun.stages} />

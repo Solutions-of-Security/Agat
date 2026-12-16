@@ -30,6 +30,35 @@ test("API client pins requests and credentials to the configured origin and supp
   }
 });
 
+test("client permits only the project model operations and redacts both keys on failure", async () => {
+  const providerKey = "fixture-secret-provider";
+  const connection = "/model-connections/51794bed-795e-4a57-b06d-7f643de1278c";
+  let calls = 0;
+  const client = new AgatApiClient({ accessToken: "fixture-secret", projectId: "pilot", fetcher: async (input, init) => {
+    calls++;
+    assert.equal(new Headers(init?.headers).get("x-agat-project-id"), "pilot");
+    assert.equal(init?.redirect, "error");
+    assert.equal(new URL(String(input)).origin, "http://127.0.0.1:8787");
+    if (init?.method === "PATCH") return Response.json({ error: providerKey + " fixture-secret" }, { status: 400 });
+    return Response.json({ ok: true });
+  } });
+  await client.request("GET", "/model-connections");
+  await client.request("POST", "/model-connections", { provider: "ollama" });
+  await client.request("PUT", "/model-budgets", { budgetMicros: 10, runMicros: 5 });
+  await client.request("POST", connection + "/catalog");
+  await assert.rejects(client.request("PATCH", connection, { revision: 1, apiKey: providerKey }),
+    (e: unknown) => e instanceof AgatApiError && e.message === "[redacted] [redacted]");
+  await assert.rejects(client.request("PATCH", connection, { revision: 2, apiKey: "  " + providerKey + " " }),
+    (e: unknown) => e instanceof AgatApiError && e.message === "[redacted] [redacted]");
+  for (const path of [connection + "/catalog", "/model-connections/" + "a".repeat(36), "/model-connections/" + "-".repeat(36)]) {
+    await assert.rejects(client.request("PATCH", path), (e: unknown) => e instanceof AgatApiError && e.code === "USAGE");
+  }
+  for (const path of [connection, connection + "/internal", "/model-connections?apiKey=example", "/model-budgets", connection + "/../catalog"]) {
+    await assert.rejects(client.request("POST", path), (e: unknown) => e instanceof AgatApiError && e.code === "USAGE");
+  }
+  assert.equal(calls, 6);
+});
+
 test("process starts reject empty and malformed file arguments before discovery", async () => {
   const client = new AgatApiClient({ fetcher: async () => { throw new Error("Unexpected request"); } });
   for (const body of [{}, { files: [] }, { files: [{ name: "a.txt" }] }, { input: "ok", files: [null] }]) {

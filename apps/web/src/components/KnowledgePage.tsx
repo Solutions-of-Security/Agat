@@ -450,7 +450,10 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           <div>{data.memory.map((entry) => (
             <article key={entry.id}>
               <span className={`memory-kind memory-kind--${entry.kind}`}>{entry.kind}</span>
-              <p>{entry.content}</p>
+              <p>{entry.provenance?.profile === "report-claim.v1" && (
+                <><a href={`#runs/${encodeURIComponent(entry.provenance.runId)}`}
+                  title={`Утверждение ${entry.provenance.claimId} · решение №${entry.provenance.revision} · ${entry.provenance.citations.map(c => c.marker).join(", ")}`}>Из отчёта</a> · </>
+              )}{entry.content}</p>
               <small>{entry.agentName ?? "Все агенты"} · {entry.expiresAt ? `истекает ${formatDate(entry.expiresAt)}` : "без срока"} · SHA {entry.contentSha256.slice(0, 10)}</small>
               <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeMemory(entry)} aria-label="Удалить memory entry"><Icon name="trash" size={15} /></button>
             </article>

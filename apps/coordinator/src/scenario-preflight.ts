@@ -31,6 +31,7 @@ export interface ScenarioBlocker {
 }
 
 export interface ScenarioPreflight {
+  externalModels?: Array<{name:string; provider:string; recipient:string; reference:string}>;
   deployment?: DeploymentSnapshot;
   checkedAt: string;
   processId: string | null;

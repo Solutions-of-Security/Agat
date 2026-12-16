@@ -241,6 +241,14 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
+  async function openReportRun(runId: string) {
+    if (currentProjectId !== activeProjectId()) return;
+    await refresh();
+    if (currentProjectId !== activeProjectId()) return;
+    setProcessDialogOpen(false);
+    await openRun(runId);
+  }
+
   const openApproval = useCallback(async (item: ApprovalInboxItem) => {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setSelectedRunId(item.approval.runId);
@@ -611,6 +619,10 @@ export default function App() {
           ) : null}
           {activeView === "runs" ? (
             <RunsPage
+              key={currentProjectId}
+              onReportRun={openReportRun}
+              canStartReports={Boolean(user && (user.authenticationMode !== "local" || user.scopes?.includes("run")))}
+              canSaveReportFacts={Boolean(user && (!user.local || (user.principalKind === "user" && user.scopes?.includes("approve"))))}
               mode="runs"
               projectId={currentProjectId}
               roles={roles}
@@ -644,6 +656,7 @@ export default function App() {
           ) : null}
           {activeView === "agents" ? (
             <AgentsDirectory
+              connections={overview.modelConnections}
               agents={overview.agents}
               nodes={overview.nodes}
               onCreate={() => openAgentDialog()}
@@ -738,6 +751,8 @@ export default function App() {
           {activeView === "models" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем Model Router</strong></div>}>
               <ModelsPage
+                key={currentProjectId}
+                canManageConnections={Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local" || user.scopes?.includes("admin")))}
                 models={overview.models}
                 nodes={overview.nodes}
                 agents={overview.agents}
@@ -765,6 +780,7 @@ export default function App() {
       </div>
       <BottomNav activeView={activeView} roles={roles} onNavigate={navigate} />
       <NewRunDialog
+        connections={overview.modelConnections}
         open={runDialogOpen}
         agents={overview.agents}
         collections={overview.knowledge.collections}
@@ -780,6 +796,7 @@ export default function App() {
         onSubmit={provideAdminToken}
       />
       <AgentDialog
+        connections={overview.modelConnections}
         open={agentDialogOpen}
         agent={editingAgent}
         initialValue={agentTemplateRequest}
@@ -810,7 +827,7 @@ export default function App() {
       <NewProcessDialog
         key={currentProjectId}
         onPackInstalled={() => { void refresh(); }}
-        onPackRun={async (runId) => { await refresh(); setProcessDialogOpen(false); await openRun(runId); }}
+        onPackRun={openReportRun}
         roles={user?.roles ?? []}
         open={processDialogOpen}
         processes={overview.processes}

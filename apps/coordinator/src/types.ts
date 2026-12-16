@@ -198,6 +198,7 @@ export interface UpdateProcessInput {
 }
 
 export interface StartProcessInput {
+  publicModelContext?: string[];
   inputIsPublic?: boolean;
   dataCategories?: DataCategory[];
   input: string;
@@ -512,6 +513,7 @@ export interface LocalWorkerLauncherSnapshot {
 }
 
 export interface CreateRunInput {
+  publicModelContext?: string[];
   name: string;
   input: string;
   executionMode?: SchedulerMode;
@@ -1040,6 +1042,7 @@ export interface UpdateA2ARemoteInput extends Partial<Omit<CreateA2ARemoteInput,
 }
 
 export interface A2ARemoteConnection {
+  cardSha256: string;
   id: string;
   projectId: string;
   name: string;

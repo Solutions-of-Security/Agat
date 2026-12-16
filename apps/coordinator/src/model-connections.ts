@@ -1,0 +1,250 @@
+import { dispatchA2A, requireA2AAgent } from "./a2a-agent.js";
+import type { A2AOutboundPolicy } from "./a2a-transport.js";
+import { randomUUID } from "node:crypto";
+import { encryptCredential, decryptCredential } from "./credentials.js";
+import type { AgatStore } from "./database.js";
+import { approvedEndpoint, isLocal, adapters, modelCatalog, providerRequest, type ProviderConfig, type Answer } from "./model-providers.js";
+import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
+import type { LeasePayload } from "./types.js";
+
+export const EXECUTOR = "__agat_server_models__";
+export const MODEL_SCHEMA = `
+CREATE TABLE IF NOT EXISTS model_connections (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), revision INTEGER NOT NULL,
+  name TEXT NOT NULL, config_json TEXT NOT NULL, secret_blob TEXT NOT NULL,
+  enabled INTEGER NOT NULL, budget_micros BIGINT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(project_id,name)
+);
+CREATE TABLE IF NOT EXISTS model_budgets (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id), budget_micros BIGINT NOT NULL, run_micros BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_approvals (
+  project_id TEXT NOT NULL REFERENCES projects(id), run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  targets_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_calls (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), connection_id TEXT NOT NULL REFERENCES model_connections(id),
+  revision INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, context_sha256 TEXT NOT NULL,
+  status TEXT NOT NULL, charged_micros BIGINT NOT NULL, details_json TEXT NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE(stage_id)
+);
+CREATE INDEX IF NOT EXISTS idx_model_calls_project ON model_calls(project_id, connection_id, run_id);
+CREATE TABLE IF NOT EXISTS model_audit (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), target TEXT NOT NULL,
+  actor TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL
+);`;
+
+type Fields = Record<string,unknown>;
+type ModelConfig = (ProviderConfig | (Omit<ProviderConfig,"provider"> & {provider:"a2a"})) & {
+  inputMicros: number; outputMicros: number; priceMicros: number;
+};
+function integer(x: unknown, min = 0, max = 2_000_000_000) {
+  if (typeof x !== "number" || !Number.isSafeInteger(x) || x < min || x > max) throw new Error("Проверьте целочисленные лимиты и тарифы");
+  return x;
+}
+function required(x: unknown, max = 160) {
+  if (typeof x !== "string" || !x.trim() || x.length > max || /[\r\n\0]/.test(x)) throw new Error("Проверьте обязательные поля подключения");
+  return x.trim();
+}
+function decode(row: Fields) {
+  const config = JSON.parse(String(row.config_json)) as ModelConfig;
+  const recipient = [config.provider, config.upstream, config.model, new URL(config.endpoint).host].filter(Boolean).join(" · ");
+  return { ...config, recipient, id: String(row.id), reference: "connection:" + row.id, name: String(row.name),
+    revision: Number(row.revision), enabled: Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
+    local: config.provider !== "a2a" && isLocal(config.endpoint), budgetMicros: Number(row.budget_micros), spentMicros: Number(row.spent ?? 0),
+    updatedAt: String(row.updated_at) };
+}
+type Connection = ReturnType<typeof decode>;
+export const isBinding = (model: unknown): model is string => typeof model === "string" && model.startsWith("connection:");
+export const pinned = (c: Connection) => c.reference + ":" + c.revision;
+
+export class ModelConnections {
+  constructor(private readonly store: AgatStore, private readonly key: string, readonly allowlist: string[], private readonly a2aPolicy?: A2AOutboundPolicy) {}
+  private get db() { return this.store.db; }
+  private row(project: string, id: string) {
+    const row = this.db.prepare("SELECT * FROM model_connections WHERE id = ? AND project_id = ?").get(id, project);
+    if (!row) throw new Error("Подключение проекта не найдено");
+    return row;
+  }
+  private audit(project: string, actor: string, action: string, target: string, revision: number) {
+    this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
+      .run(randomUUID(),project,target,actor,action,revision,new Date().toISOString());
+  }
+  list(project: string) {
+    return this.db.prepare(`SELECT c.*, COALESCE((SELECT SUM(charged_micros) FROM model_calls x
+      WHERE x.project_id = c.project_id AND x.connection_id = c.id),0) AS spent
+      FROM model_connections c WHERE c.project_id = ? ORDER BY c.name`).all(project).map(decode);
+  }
+  summary(project: string) {
+    const budget = this.db.prepare("SELECT * FROM model_budgets WHERE project_id = ?").get(project);
+    const connections = this.list(project);
+    const remotes = this.a2aPolicy ? this.store.listA2ARemotes(project).flatMap(r=>{
+      if (!r.enabled || r.allowFileArtifacts || !["none","bearer"].includes(String(r.authMode))
+        || !this.allowlist.includes(String(r.interfaceUrl))) return [];
+      return [{ id:r.id, name:r.name, skill:r.skillName, endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
+    }) : [];
+    return { connections, remotes, budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
+      spentMicros: connections.reduce((n,c)=>n+c.spentMicros,0),
+      audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project),
+      calls: this.db.prepare("SELECT id,connection_id,revision,run_id,status,charged_micros,details_json,created_at FROM model_calls WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project)
+        .map(({details_json,...row})=>({...row,details:JSON.parse(String(details_json))})) };
+  }
+  limits(project: string, body: Fields, actor: string) {
+    const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
+    this.store.atomic(()=>{
+      this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
+        ON CONFLICT(project_id) DO UPDATE SET budget_micros=excluded.budget_micros, run_micros=excluded.run_micros`).run(project,budget,run);
+      this.audit(project,actor,"limits",project,0);
+    });
+    return { budgetMicros: budget, runMicros: run };
+  }
+  private secret(apiKey: unknown, needed: boolean) {
+    if (!needed && !apiKey) return "";
+    const key = required(apiKey,4096);
+    if (key.length < 8 || !/^[!-~]+$/.test(key)) throw new Error("Недопустимый ключ провайдера");
+    if (this.key.length < 24 || this.key === "agat-local-credentials-key" || this.key.startsWith("replace-with-")) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
+    return encryptCredential({ key },this.key);
+  }
+  create(project: string, body: Fields, actor: string) {
+    const provider = required(body.provider) as ModelConfig["provider"];
+    const a2a = provider === "a2a";
+    if (a2a && (!this.a2aPolicy || body.apiKey)) throw new Error("Нужен включённый A2A с собственными credentials");
+    const endpoint = approvedEndpoint(a2a ? "openai-compatible" : provider, String(body.endpoint ?? ""),this.allowlist);
+    const local = !a2a && isLocal(endpoint);
+    const model = required(body.model), name = required(body.name,80);
+    const upstream = provider === "openrouter" || a2a ? required(body.upstream,100) : "";
+    if (!/^[a-z0-9._/@:+-]+$/i.test(model) || upstream && !/^[a-z0-9._/-]+$/i.test(upstream)) throw new Error("Некорректный идентификатор модели или поставщика");
+    const config: ModelConfig = { provider, endpoint, model, upstream, maxTokens: integer(body.maxTokens ?? 1024,1,32768),
+      priceMicros: a2a ? integer(body.priceMicros,1) : 0,
+      inputMicros: local || a2a ? 0 : integer(body.inputMicros,1,1000000),
+      outputMicros: local || a2a ? 0 : integer(body.outputMicros,1,1000000) };
+    if (a2a) requireA2AAgent(this.store,project,config);
+    const id = randomUUID();
+    return this.store.atomic(()=>{
+      this.db.prepare(`INSERT INTO model_connections(id,project_id,revision,name,config_json,secret_blob,enabled,budget_micros,updated_at)
+        VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a),
+          local ? 0 : integer(body.budgetMicros,1),new Date().toISOString());
+      this.audit(project,actor,"create",id,1);
+      return decode(this.row(project,id));
+    });
+  }
+  update(project: string, id: string, body: Fields, actor: string) {
+    return this.store.atomic(()=>{
+      const row = this.row(project,id), c = decode(row);
+      if (body.revision !== c.revision || Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros"].includes(k))
+        || body.enabled !== undefined && typeof body.enabled !== "boolean") throw new Error("Проверьте версию и параметры подключения");
+      if (c.provider==="a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
+      const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local);
+      const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,updated_at=?
+        WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),
+          new Date().toISOString(),id,project,c.revision);
+      if (Number(changed.changes)!==1) throw new Error("Версия подключения изменилась");
+      this.audit(project,actor,body.apiKey !== undefined ? "rotate" : body.enabled === false ? "disable" : "update",id,c.revision+1);
+      return decode(this.row(project,id));
+    });
+  }
+  resolve(project: string, reference: string) {
+    const c = decode(this.row(project,reference.split(":")[1] ?? ""));
+    if (!c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
+    if (c.provider==="a2a") {
+      if (!this.a2aPolicy) throw new Error("A2A выключен");
+      requireA2AAgent(this.store,project,c);
+    }
+    approvedEndpoint(c.provider==="a2a" ? "openai-compatible" : c.provider,c.endpoint,this.allowlist);
+    return c;
+  }
+  private keyFor(project: string, c: Connection) {
+    const blob = this.row(project,c.id).secret_blob;
+    return blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
+  }
+  async catalog(project: string, id: string) {
+    const c = this.resolve(project,"connection:"+id);
+    if (c.provider==="a2a") return [{id:c.model,tools:false,structured:false}];
+    const body = await providerRequest(c,this.keyFor(project,c),null,()=>this.resolve(project,pinned(c)),AbortSignal.timeout(15000));
+    return modelCatalog(c,body);
+  }
+  approve(project: string, runId: string, refs: string[], consent: unknown) {
+    const targets = [...new Set(refs.map(ref => this.resolve(project, ref)).filter(c => !c.local).map(pinned))];
+    if (!targets.length && consent === undefined) return;
+    if (!Array.isArray(consent) || !consent.length)
+      throw new Error("Для внешней модели подтвердите публичность контекста запуска и укажите версии подключений");
+    if (targets.length !== consent.length || !targets.every(target => consent.includes(target)))
+      throw new Error("Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.");
+    this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)").run(project,runId,JSON.stringify(targets));
+  }
+  private authorize(project: string, lease: LeasePayload, c: Connection) {
+    this.resolve(project,pinned(c));
+    const active = this.db.prepare(`SELECT s.id FROM stages s JOIN runs r ON r.id=s.run_id
+      WHERE r.project_id=? AND r.id=? AND s.lease_id=? AND s.node_id=? AND s.status='running' AND s.lease_expires_at > ?`)
+      .get(project,lease.run.id,lease.leaseId,EXECUTOR,new Date().toISOString());
+    if (!active) throw new Error("Запуск больше не активен");
+    if (!c.local) {
+      const row = this.db.prepare("SELECT targets_json FROM model_approvals WHERE project_id=? AND run_id=?").get(project,lease.run.id);
+      if (!row || !JSON.parse(String(row.targets_json)).includes(pinned(c))) throw new Error("Нет разрешения на внешнюю передачу");
+    }
+  }
+  private reserve(project: string, lease: LeasePayload, c: Connection, messages: PreparedMessage[]) {
+    return this.store.atomic(()=>{
+      this.authorize(project,lease,c);
+      // Per million tokens in USD is numerically equal to micro-USD per token.
+      const amount = c.priceMicros || c.inputMicros * (Buffer.byteLength(JSON.stringify(messages))+1024) + c.outputMicros*c.maxTokens;
+      if (amount) {
+        const limits = this.db.prepare("SELECT * FROM model_budgets WHERE project_id=?" +
+          (this.db.dialect==="postgresql" ? " FOR UPDATE" : "")).get(project);
+        const totals = this.db.prepare(`SELECT COALESCE(SUM(charged_micros),0) AS total,
+          COALESCE(SUM(CASE WHEN connection_id=? THEN charged_micros ELSE 0 END),0) AS connection_total,
+          COALESCE(SUM(CASE WHEN run_id=? THEN charged_micros ELSE 0 END),0) AS run_total
+          FROM model_calls WHERE project_id=?`).get(c.id,lease.run.id,project)!;
+        if (!limits || Number(totals.total)+amount>Number(limits.budget_micros)
+          || Number(totals.connection_total)+amount>c.budgetMicros || Number(totals.run_total)+amount>Number(limits.run_micros))
+          throw new Error("Недостаточный бюджет проекта, запуска или подключения");
+      }
+      this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)
+        VALUES(?,?,?,?,?,?,?,'reserved',?,'{}',?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,contextSha256(messages),amount,new Date().toISOString());
+    });
+  }
+  private settle(project: string, lease: LeasePayload, c: Connection, answer?: Answer, skipped = false) {
+    const cost = skipped || c.local ? 0 : answer?.costMicros ?? (answer?.inputTokens !== undefined && answer?.outputTokens !== undefined
+      ? answer.inputTokens*c.inputMicros + answer.outputTokens*c.outputMicros : null);
+    const known = Number.isSafeInteger(cost) ? cost : null;
+    const details = { model: c.model, provider: c.provider, actualModel: answer?.model, actualProvider: answer?.provider, requestId: answer?.requestId,
+      inputTokens:answer?.inputTokens, outputTokens:answer?.outputTokens };
+    this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=COALESCE(?,charged_micros),details_json=?
+      WHERE project_id=? AND id=? AND status='reserved'`).run(skipped?"blocked":!answer?"failed_unknown":known===null?"unknown":"settled",
+        known,JSON.stringify(details),project,lease.leaseId);
+  }
+  async execute(lease: LeasePayload, signal: AbortSignal) {
+    const row = this.db.prepare("SELECT project_id FROM runs WHERE id=?").get(lease.run.id)!;
+    const project = String(row.project_id);
+    const c = this.resolve(project,lease.agent.model!);
+    if (pinned(c)!==lease.agent.model || lease.agent.runtime!=="single" || lease.knowledge.groups.length || lease.mcpTools.length || lease.dataPolicy)
+      throw new Error("Серверная модель поддерживает только закреплённый текстовый шаг без RAG и инструментов");
+    const messages: PreparedMessage[] = [
+      { role:"system",content:lease.agent.systemPrompt },
+      { role:"user",content:[...lease.knowledge.memory.map(entry=>"Память: "+entry.content),
+        ...lease.context.map(entry=>entry.agentName+": "+entry.output),lease.run.input].join("\n\n") }
+    ];
+    if (!c.local && (lease.knowledge.memory.length || detectDataCategories(messages).length))
+      throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
+    const key = this.keyFor(project,c);
+    if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
+    this.reserve(project,lease,c,messages);
+    let sent = false;
+    try {
+      const beforeSend = () => {
+        this.store.enforceRunIdentities();
+        this.authorize(project,lease,c);
+        sent = true;
+      };
+      const answer = c.provider === "a2a"
+        ? await dispatchA2A(this.store,project,c,lease,messages,beforeSend,signal,this.a2aPolicy!)
+        : adapters[c.provider].parse(await providerRequest(c,key,messages,beforeSend,signal));
+      if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
+      this.settle(project,lease,c,answer);
+      return { answer, c };
+    } catch(error) {
+      this.settle(project,lease,c,undefined,!sent);
+      throw error;
+    }
+  }
+}

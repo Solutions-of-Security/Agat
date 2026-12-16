@@ -33,15 +33,18 @@ function operation(
 
 const text = { type: "string" };
 const strings = { type: "array", items: text };
+const publicModelContext = { ...strings, minItems: 1, uniqueItems: true,
+  description: "Confirm that the context is public for this run. List each approved external recipient as connection:<id>:<revision>." };
 const runBody = {
   properties: { name: { ...text, minLength: 1 }, input: text, agentIds: { ...strings, minItems: 1 },
-    approvalRequired: { type: "boolean" }, priority: { type: "integer", minimum: 0, maximum: 100 },
+    publicModelContext, approvalRequired: { type: "boolean" }, priority: { type: "integer", minimum: 0, maximum: 100 },
     knowledgeCollectionIds: strings, resultDestination: { enum: ["history", "artifacts"] } },
   required: ["name", "input", "agentIds"],
 };
 const startBody = {
   properties: {
     input: { ...text, maxLength: 100_000 },
+    publicModelContext,
     inputIsPublic: { type: "boolean", description: "Explicit confirmation for sensitive-v1. Defaults to false." },
     dataCategories: { type: "array", items: { enum: [...DATA_CATEGORIES] }, uniqueItems: true,
       description: "Declared categories add restrictions. The classifier may add more." },

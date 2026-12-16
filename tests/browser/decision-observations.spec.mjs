@@ -84,6 +84,7 @@ test("inspect shadow observations without changing the primary result", async ({
   });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("decision-score-viewport.png"), fullPage: false });
+  await page.unrouteAll({ behavior: "wait" });
   await expect(page.locator("vite-error-overlay")).toHaveCount(0);
   expect(errors).toEqual([]);
 });

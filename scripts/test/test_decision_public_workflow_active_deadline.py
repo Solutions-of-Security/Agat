@@ -254,9 +254,11 @@ class ActiveDeadlineDriverTest(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=private,prefix='active-deadline-fixture-') as temporary:
                 directory=Path(temporary)
                 def publish(name,value):
-                    if name in {'active-native-armed.json','native-retired.json','native-recovered.json'}: integration.publish_barrier(directory,name,value)
-                    else:
+                    if name in {'plan.json','recovery-warmup.json'}:
                         with (directory/name).open('xb') as file: file.write(encoded(value))
+                    else:
+                        # The driver reads ready and drained as soon as their paths appear.
+                        integration.publish_barrier(directory,name,value)
                 publish('plan.json',{'schemaVersion':deadline.LAUNCH_PLAN,'context':context,'config':workflow.shared_config(context),'callerDeadline':spec})
                 armed=retired=recovered=None
                 with (directory/'driver.log').open('wb') as log:

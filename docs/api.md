@@ -2,6 +2,14 @@
 
 Префикс API: `/api/v1`.
 
+## Новые операции в схеме 38
+
+- [Подключения моделей и бюджеты](./model-connections.md) используют префиксы `/model-connections` и `/model-budgets`. Для внешней генерации передайте подтверждение публичности всего контекста `"publicModelContext": ["connection:<id>:<revision>"]` при запуске задачи или процесса.
+- [Диалоги, доставка и Telegram](./chat-bots.md) доступны через `/chat` в локальном многопользовательском профиле.
+- [Результаты проверки кода](./developer-workspace.md) выдаются через `/mcp/tool-calls/:id/workspace-evidence` с проверкой прав проекта.
+- [Пилот отчётов](./report-pilot.md) включает исходную задачу, решение человека, повтор, память и метрики.
+- [Удалённый A2A-исполнитель](./a2a-agent.md) использует зарегистрированную карту агента и отдельный бюджет.
+
 ## Авторизация
 
 - SQLite lite: индивидуальный `Authorization: Bearer <personal/API credential>` либо защищённая UI cookie session; roles/projects/scopes проверяются по актуальному principal. Bootstrap, CSRF, rotation/revoke и auth API описаны в [локальных идентичностях](./local-identities.md).
@@ -120,6 +128,11 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/artifacts/:id/export` | DOCX/PDF из сохранённого проверенного Markdown; `{ format, expectedSha256, origin }`, 201 новый / 200 существующий файл; read-roles и legacy admin token, [контракт](./business-report-office-export.md) |
 | `GET` | `/artifacts/:id/decisions` | История решений о точной версии отчёта; cursor `beforeRevision`, read-roles |
 | `POST` | `/artifacts/:id/decisions` | Append-only accept/rework, `admin/operator`; expected SHA/revision и caller request ID, 201 новый / 200 повтор, [контракт](./report-result-decisions.md) |
+| `POST` | `/processes/:id/report-tasks` | Запуск активного пакета с номером запроса, режимом `now` или `queue` и необязательной ссылкой на решение. В строке JSON `input` для v2 и v3 доступен `report-request.v1`, для v3 также [задание с метками](./business-input-contracts.md). В v4 требуется [report-request.v3 с параметрами таблицы](./business-input-contracts.md#table-comparisons). [Поля и правила повтора](./report-pilot.md) |
+| `GET` | `/processes/:id/report-tasks/requests/:requestId` | Собственная квитанция запроса в текущем проекте и процессе или `receipt: null` |
+| `GET` | `/processes/:id/report-tasks` | Показатели пилота для администратора, проектировщика или аудитора |
+| `POST` | `/knowledge/memory/report-facts/preview` | Доступные утверждения принятого отчёта по `artifactId`, `expectedSha256`, `decisionId` и `expectedRevision` |
+| `POST` | `/knowledge/memory/report-facts` | Запись факта оператором или администратором. К полям предпросмотра добавляются `claimId` и `ttlSeconds` |
 | `GET` | `/report-rework-tasks/:id` | Project-scoped ручная задача исправления с frozen source binding |
 | `PATCH` | `/settings/scheduler` | Изменить глобальный режим |
 | `PATCH` | `/settings/model-router` | Изменить глобальную Model Router policy (`admin`) |
@@ -313,7 +326,7 @@ DOCX отклоняются до создания запуска. Оценка O
 Файловый вход несовместим с `startNodeId` для такой цепочки.
 OCR — до 20 страниц за запуск и до 20 страниц в PDF, требующем OCR.
 Подготовка ограничена 120 секундами, очищенный набор — 25 МиБ, один PDF — 20 МиБ.
-Для PostgreSQL выполните [миграцию схемы v37](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
+Для PostgreSQL выполните [миграцию схемы v38](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
 
 ```json
 {

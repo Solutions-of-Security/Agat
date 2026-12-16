@@ -1,0 +1,11 @@
+.model-connections { min-width: 0; overflow-wrap: anywhere; }
+.model-connections summary { cursor: pointer; font-size: 14px; font-weight: 600; padding: 12px 0 0; }
+.connection-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px,100%), 1fr)); gap: 16px; align-items: end; padding: 16px 0; }
+.connection-form p { font-size: 13px; line-height: 1.55; margin: 0; }
+.connection-form .field, .connection-form .field select { min-width: 0; width: 100%; }
+.connection-row, .connection-bar, .connection-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.connection-row { padding: 14px 0; border-block-start: 1px solid var(--border, #d8dee5); }
+.connection-row small { display: block; margin-top: 5px; }
+.connection-actions { justify-content: flex-start; align-items: end; }
+.connection-bar h2 { margin: 0; }
+@media(max-width: 560px) { .connection-form, .connection-actions { gap: 8px; } .connection-bar .button { width: 100%; } }

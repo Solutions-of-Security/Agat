@@ -1,3 +1,5 @@
+import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../reportFacts";
+import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
 import type {
@@ -171,6 +173,7 @@ async function requestBlob(path: string): Promise<Blob> {
 }
 
 export const api = {
+  chat: <T>(path: string, init?: RequestInit) => request<T>(`/chat/${path}`, init),
   localPrincipals: () => request<{ principals: LocalPrincipal[] }>("/auth/principals"),
   createLocalPrincipal: (input: CreateLocalPrincipal) => request<LocalPrincipal>("/auth/principals", { method: "POST", body: JSON.stringify(input) }),
   updateLocalPrincipal: (subject: string, input: Partial<CreateLocalPrincipal> & { disabled?: boolean }) => request<LocalPrincipal>(`/auth/principals/${encodeURIComponent(subject)}`, { method: "PATCH", body: JSON.stringify(input) }),
@@ -316,6 +319,10 @@ export const api = {
     request<void>(`/knowledge/collections/${encodeURIComponent(collectionId)}`, { method: "DELETE" }),
   deleteKnowledgeDocument: (documentId: string) =>
     request<void>(`/knowledge/documents/${encodeURIComponent(documentId)}`, { method: "DELETE" }),
+  previewReportFacts: (basis: ReportFactBasis, signal?: AbortSignal) =>
+    request<ReportFactPreview>("/knowledge/memory/report-facts/preview", { method: "POST", body: JSON.stringify(basis), signal }),
+  saveReportFact: (payload: ReportFactBasis & { claimId: string; ttlSeconds: number }) =>
+    request<ReportFactReceipt>("/knowledge/memory/report-facts", { method: "POST", body: JSON.stringify(payload) }),
   saveMemory: (payload: SaveMemoryRequest) =>
     request<MemoryEntry>("/knowledge/memory", { method: "POST", body: JSON.stringify(payload) }),
   deleteMemory: (memoryId: string) =>
@@ -362,6 +369,12 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
+  modelRegistry: (signal?: AbortSignal) => request<import("../types").ModelRegistry>("/model-connections", { signal }),
+  saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
+    request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
+  catalogModels: (id:string) => request<Array<{id:string}>>("/model-connections/" + encodeURIComponent(id) + "/catalog", {method:"POST"}),
+  modelLimits: (budgetMicros:number,runMicros:number) =>
+    request("/model-budgets", {method:"PUT",body:JSON.stringify({budgetMicros,runMicros})}),
   createAgent: (payload: CreateAgentRequest) =>
     request<Agent>("/agents", {
       method: "POST",
@@ -427,6 +440,12 @@ export const api = {
       body: JSON.stringify({ enabled, reason }),
     }),
   processTemplates: () => request<ProcessTemplateCatalog>("/process-templates"),
+  startReportTask: (processId: string, input: ReportTaskInput) =>
+    request<ReportTaskReceipt>(`/processes/${encodeURIComponent(processId)}/report-tasks`, { method: "POST", body: JSON.stringify(input) }),
+  reportTaskReceipt: (processId: string, requestId: string, signal?: AbortSignal) =>
+    request<{ receipt: ReportTaskReceipt | null }>(`/processes/${encodeURIComponent(processId)}/report-tasks/requests/${encodeURIComponent(requestId)}`, { signal, cache: "no-store" }),
+  reportTaskMetrics: (processId: string, signal?: AbortSignal) =>
+    request<ReportTaskMetrics>(`/processes/${encodeURIComponent(processId)}/report-tasks`, { signal, cache: "no-store" }),
   processPacks: (signal?: AbortSignal) => request<ProcessPackCatalog>("/process-packs", { signal }),
   processPackHistory: (id: string, signal?: AbortSignal) => request<{ history: ProcessPackHistoryEntry[]; activeInstallation: ProcessPackInstallation | null }>(`/process-packs/${encodeURIComponent(id)}/history`, { signal }),
   previewProcessPack: (id: string, input: ProcessPackInput, signal?: AbortSignal) => request<ProcessPackPreview>(`/process-packs/${encodeURIComponent(id)}/preflight`, { method: "POST", body: JSON.stringify(input), signal }),

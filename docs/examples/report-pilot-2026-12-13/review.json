@@ -1,0 +1,162 @@
+{
+  "report": {
+    "schemaVersion": "business-report.v1",
+    "status": "ready",
+    "summary": "Количество заявок выросло на 20% в августе по сравнению с июлем. Результаты основаны на данных из monthly.csv, но выводы ограничены возможными пропусками в исходном документе.",
+    "claims": [
+      {
+        "id": "claim_1",
+        "text": "Количество заявок в июле составило 100.",
+        "sourceRefs": [
+          "K1"
+        ]
+      },
+      {
+        "id": "claim_2",
+        "text": "Количество заявок в августе составило 120.",
+        "sourceRefs": [
+          "K1"
+        ]
+      },
+      {
+        "id": "claim_3",
+        "text": "Процентное изменение количества заявок (рост) составило 20%.",
+        "sourceRefs": [
+          "K1"
+        ]
+      }
+    ],
+    "calculations": [
+      {
+        "id": "calc_1",
+        "operation": "percent_change",
+        "operands": [
+          100,
+          120
+        ],
+        "result": 20,
+        "sourceRefs": [
+          "K1"
+        ]
+      }
+    ],
+    "artifactRefs": [],
+    "limitations": [
+      "Данные из CSV — только извлечённый текст, без проверки на пропущенные страницы или изображения.",
+      "Формулы не исполняются, поэтому расчёт процентного изменения сделан вручную.",
+      "Отсутствие информации о других периодах или внешних факторах ограничивает глубину анализа."
+    ]
+  },
+  "knowledge": {
+    "sources": [
+      {
+        "marker": "K1",
+        "score": 0.250788,
+        "excerpt": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "content": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "provenance": {
+          "projectId": "default",
+          "collectionId": "5ce663b0-a17c-4e5f-932d-7b3f769c0ac5",
+          "collectionName": "Заявки",
+          "documentId": "ba23790c-1928-4603-8d6d-3a2213f4b41d",
+          "documentName": "monthly.csv",
+          "sourceUri": null,
+          "documentSha256": "2ce699105dd76e342be4b0d8c6cfeca52d7a1dae86561e6cb5884a7291b510e0",
+          "chunkId": "c2ee62e34344b297bcb45fc949d876330980a8a9d423127278291a4e10abd9e3",
+          "chunkOrdinal": 0,
+          "charStart": 0,
+          "charEnd": 275,
+          "chunkSha256": "9e8f2b423d6b7953af55687936be8fe4c70fa1b72946172f7488e833607e7db9",
+          "pageNumber": null,
+          "originalSha256": "101748ae3cdf0f0b21bbdacbb3bb89f1c5fe77748a84e2fc15b84b016f056bf7",
+          "extraction": {
+            "profile": "csv-values.v1",
+            "reportSha256": "6e42126fa6c640cd65f4dfba206a3da5de07216e6c6a4facf0cdb3d5378ec8bf",
+            "extractionRevision": "d14f2076-9236-46ac-91db-7a373873707b",
+            "reviewSha256": null,
+            "decision": null,
+            "emptyPageCount": null,
+            "omittedPartsCount": null,
+            "features": [],
+            "fidelity": "not_assessed"
+          }
+        },
+        "retrievalId": "acdd96d2-d3d9-4610-9595-98323f29df4b",
+        "stageId": "fd19f974-972f-4df9-a6df-d2b7e6bbde91",
+        "createdAt": "2026-12-13T02:28:36.503Z"
+      },
+      {
+        "marker": "K2",
+        "score": 0.409739,
+        "excerpt": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "content": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "provenance": {
+          "projectId": "default",
+          "collectionId": "5ce663b0-a17c-4e5f-932d-7b3f769c0ac5",
+          "collectionName": "Заявки",
+          "documentId": "ba23790c-1928-4603-8d6d-3a2213f4b41d",
+          "documentName": "monthly.csv",
+          "sourceUri": null,
+          "documentSha256": "2ce699105dd76e342be4b0d8c6cfeca52d7a1dae86561e6cb5884a7291b510e0",
+          "chunkId": "c2ee62e34344b297bcb45fc949d876330980a8a9d423127278291a4e10abd9e3",
+          "chunkOrdinal": 0,
+          "charStart": 0,
+          "charEnd": 275,
+          "chunkSha256": "9e8f2b423d6b7953af55687936be8fe4c70fa1b72946172f7488e833607e7db9",
+          "pageNumber": null,
+          "originalSha256": "101748ae3cdf0f0b21bbdacbb3bb89f1c5fe77748a84e2fc15b84b016f056bf7",
+          "extraction": {
+            "profile": "csv-values.v1",
+            "reportSha256": "6e42126fa6c640cd65f4dfba206a3da5de07216e6c6a4facf0cdb3d5378ec8bf",
+            "extractionRevision": "d14f2076-9236-46ac-91db-7a373873707b",
+            "reviewSha256": null,
+            "decision": null,
+            "emptyPageCount": null,
+            "omittedPartsCount": null,
+            "features": [],
+            "fidelity": "not_assessed"
+          }
+        },
+        "retrievalId": "5833d9f2-e53a-4ca8-8b26-d7851ed0b220",
+        "stageId": "1b55ce9a-5d57-43cc-a28a-22d34a9a27d4",
+        "createdAt": "2026-12-13T02:29:07.374Z"
+      },
+      {
+        "marker": "K3",
+        "score": 0.406916,
+        "excerpt": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "content": "CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n\"CSV\"!A1 [text] = \"period\"\n\"CSV\"!B1 [text] = \"count\"\n\"CSV\"!A2 [text] = \"July\"\n\"CSV\"!B2 [text] = \"100\"\n\"CSV\"!A3 [text] = \"August\"\n\"CSV\"!B3 [text] = \"120\"",
+        "provenance": {
+          "projectId": "default",
+          "collectionId": "5ce663b0-a17c-4e5f-932d-7b3f769c0ac5",
+          "collectionName": "Заявки",
+          "documentId": "ba23790c-1928-4603-8d6d-3a2213f4b41d",
+          "documentName": "monthly.csv",
+          "sourceUri": null,
+          "documentSha256": "2ce699105dd76e342be4b0d8c6cfeca52d7a1dae86561e6cb5884a7291b510e0",
+          "chunkId": "c2ee62e34344b297bcb45fc949d876330980a8a9d423127278291a4e10abd9e3",
+          "chunkOrdinal": 0,
+          "charStart": 0,
+          "charEnd": 275,
+          "chunkSha256": "9e8f2b423d6b7953af55687936be8fe4c70fa1b72946172f7488e833607e7db9",
+          "pageNumber": null,
+          "originalSha256": "101748ae3cdf0f0b21bbdacbb3bb89f1c5fe77748a84e2fc15b84b016f056bf7",
+          "extraction": {
+            "profile": "csv-values.v1",
+            "reportSha256": "6e42126fa6c640cd65f4dfba206a3da5de07216e6c6a4facf0cdb3d5378ec8bf",
+            "extractionRevision": "d14f2076-9236-46ac-91db-7a373873707b",
+            "reviewSha256": null,
+            "decision": null,
+            "emptyPageCount": null,
+            "omittedPartsCount": null,
+            "features": [],
+            "fidelity": "not_assessed"
+          }
+        },
+        "retrievalId": "418721a8-67c0-489d-bb6c-89247b7cfec9",
+        "stageId": "a50a35d6-9fbd-4e52-8593-00df0854651f",
+        "createdAt": "2026-12-13T02:29:49.174Z"
+      }
+    ]
+  }
+}

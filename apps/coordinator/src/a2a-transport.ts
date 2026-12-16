@@ -165,11 +165,15 @@ export async function a2aHttpRequest(
     headers?: Record<string, string>;
     body?: Buffer | string;
     allowQuery?: boolean;
+    beforeSend?: () => void;
+    signal?: AbortSignal;
   },
   policy: A2AOutboundPolicy,
 ): Promise<A2ATransportResponse> {
   const url = normalizedExternalUrl(rawUrl, "Outbound A2A URL", input.allowQuery === true);
   const target = await pinnedAddress(url, policy);
+  input.signal?.throwIfAborted();
+  input.beforeSend?.();
   const hostname = normalizedHostname(url);
   const body = input.body === undefined
     ? null
@@ -183,6 +187,7 @@ export async function a2aHttpRequest(
   const requestImpl = url.protocol === "https:" ? https.request : http.request;
   return new Promise<A2ATransportResponse>((resolve, reject) => {
     const request = requestImpl({
+      signal: input.signal,
       protocol: url.protocol,
       hostname: target.address,
       family: target.family,
@@ -260,9 +265,11 @@ export async function discoverA2ARemote(
   agentCardUrl: string,
   skillId: string | undefined,
   policy: A2AOutboundPolicy,
+  controls: { beforeSend?: () => void; signal?: AbortSignal } = {},
 ): Promise<DiscoveredA2ARemote> {
   const normalizedCardUrl = normalizedExternalUrl(agentCardUrl, "Agent Card URL", false).toString();
   const response = await a2aHttpRequest(normalizedCardUrl, {
+    signal: controls.signal, beforeSend: controls.beforeSend,
     method: "GET",
     headers: { accept: "application/json, application/a2a+json" },
   }, policy);
@@ -368,11 +375,13 @@ export async function invokeA2ARemote(
   operation: "message:send" | `tasks/${string}` | `tasks/${string}:cancel`,
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
+  controls: { beforeSend?: () => void; signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
   const authorization = await outboundAuthorization(auth, subjectToken, policy);
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
   const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
   const response = await a2aHttpRequest(`${remote.interfaceUrl}/${tenantPrefix}${operation}`, {
+    signal: controls.signal, beforeSend: controls.beforeSend,
     method: operation.startsWith("tasks/") && !operation.endsWith(":cancel") ? "GET" : "POST",
     headers: {
       "a2a-version": A2A_PROTOCOL_VERSION,

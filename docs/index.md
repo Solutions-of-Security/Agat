@@ -16,6 +16,11 @@
 
 ## Агенты и процессы
 
+- [Подключения моделей, выбор провайдера и расходы](./model-connections.md)
+- [Диалоги, личный бот Telegram и уведомления](./chat-bots.md)
+- [Изолированная проверка Git-патчей и MCP STDIO](./developer-workspace.md)
+- [Внешний агент A2A для черновиков](./a2a-agent.md)
+
 - [Создание и настройка агентов](./agents.md)
 - [Маркетплейс готовых агентов](./agent-marketplace.md)
 - [Runtime агентов: Single и LangGraph](./agent-runtimes.md)
@@ -23,6 +28,8 @@
 - [Системный промпт агента «Юрист РФ»](./prompts/lawyer-rf.md)
 - [Визуальные процессы и циклы](./processes.md)
 - [Установка пакета «Внутренний отчёт» и сквозные тесты](./internal-report-pack.md)
+- [Локальный пилот отчётов, проверка, повтор и память](./report-pilot.md)
+- [Сравнение по ячейкам CSV и XLSX](./report-pilot.md#сравнение-по-таблице-в-v4) и [испытания на Qwen3](./report-pilot-trials.md)
 - [Квалификация внутреннего отчёта: реальные Qwen3, embeddings и Temporal](./qualification/internal-report/README.md)
 - [Process Builder 1.2](./process-builder-1.2.md)
 - [Durable runtime процессов](./durable-runtime.md)

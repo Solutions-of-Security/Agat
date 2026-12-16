@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { AgatStore } from "../src/database.js";
+import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
+import { loadConfig } from "../src/config.js";
+import { McpGateway, normalizeMcpServerInput } from "../src/mcp.js";
+import { managedTools, workspaceEvidence } from "../src/managed-stdio.js";
+import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
+import type { CreateMcpServerInput } from "../src/types.js";
+
+const commit = "d".repeat(40);
+const patch = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-a\n+b\n";
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const evidence = {
+  contract: "agat.git-workspace.v1", operation: "verify", repository: "demo", baseCommit: commit,
+  command: ["/usr/local/bin/python", "-B", "-s", "-S", "test.py"], cwd: ".", python: "3.13",
+  passed: true, exitCode: 0, timedOut: false, truncated: false, stdout: "", stderr: "",
+  patch, patchSha256: sha(patch), changes: { "demo.py": { beforeSha256: sha("a\n"), afterSha256: sha("b\n") } },
+};
+const args = { baseCommit: commit, edits: [{ path: "demo.py", beforeSha256: sha("a\n"), text: "b\n" }] };
+const textResult = (data: object, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(data) }], isError });
+const image = "registry.example/fixture@sha256:" + "a".repeat(64);
+
+function profile(name = "verify"): CreateMcpServerInput {
+  return {
+    name: "git " + name, namespace: "dev_" + name, transport: "container", defaultPolicy: "approval",
+    sandbox: {
+      image, command: ["/opt/agat/stdio-bridge", "2025-11-25", "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"],
+      tool: {
+        name, annotations: name === "inspect" ? { readOnlyHint: true } : {},
+        inputSchema: {
+          type: "object", additionalProperties: false, required: ["baseCommit"],
+          properties: { baseCommit: { type: "string", const: commit }, edits: { type: "array" } },
+        },
+      },
+    },
+  };
+}
+
+function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, badHandshake = false) {
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "test-only" });
+  t.after(() => store.close());
+  const executions: SandboxExecution[] = [];
+  const sandbox: SandboxExecutor = {
+    snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "isolated", wasiImage: "test",
+      runtimeClass: "gvisor", networkPolicyEnforced: true }),
+    execute: async (request) => {
+      request.assertAllowed();
+      assert.equal(request.credential, null);
+      if (request.arguments.mode === "catalog") return { protocolVersion: badHandshake ? "other" : "2025-11-25",
+        profile: request.profile.profileSha256, verified: true };
+      executions.push(request);
+      return run ? run(request) : textResult(evidence);
+    },
+  };
+  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "fixture", exporterEndpoint: "" });
+  const gateway = new McpGateway(store, telemetry, {
+    enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 1_000_000, approvalTtlSeconds: 300,
+  }, undefined, sandbox);
+  function lease() {
+    const nodeId = store.registerNode({ name: "test", enrollmentToken: "", platform: "test", models: ["test-model"] }).id;
+    store.createRun({ name: "check", input: "check patch", agentIds: ["collector"], approvalRequired: false });
+    const job = store.leaseNext(nodeId);
+    assert.ok(job);
+    return { nodeId, leaseId: job.leaseId, publicName: "dev_verify__verify", clientCallId: "verify-1", arguments: args };
+  }
+  return { store, gateway, sandbox, executions, lease };
+}
+
+test("managed stdio never registers secrets, egress or an unpinned command", () => {
+  const input = profile();
+  const sandbox = input.sandbox!;
+  assert.throws(() => normalizeMcpServerInput({ ...input, credentialId: "not-allowed" }), /credentials/);
+  assert.throws(() => normalizeMcpServerInput({ ...input, sandbox: { ...sandbox, egress: [{ip: "93.184.216.34", port: 443}] } }), /сетевого/);
+  assert.throws(() => normalizeMcpServerInput({ ...input, sandbox: { ...sandbox, command: ["/opt/agat/stdio-bridge", "old", "/bin/tool"] } }), /протокол/);
+  assert.throws(() => normalizeMcpServerInput({ ...input, sandbox: { ...sandbox, image: "repo:latest" } }), /digest/);
+  assert.deepEqual(normalizeMcpServerInput(input).catalog, []);
+});
+
+test("probe, project-scoped readiness, approval, deduplication and encrypted evidence", async (t) => {
+  const { store, gateway, sandbox, executions, lease } = fixture(t);
+  for (const name of ["inspect", "verify"]) await gateway.createServer(profile(name), "default");
+  assert.deepEqual(managedTools(gateway.listServers("default")), { stdio: true, workspace: false });
+  const diff = await gateway.createServer(profile("diff"), "default");
+  const capabilities = managedTools(gateway.listServers("default"));
+  assert.deepEqual(capabilities, { stdio: true, workspace: true });
+  assert.equal(deploymentPreflight(deploymentSnapshot({ ...loadConfig(), mcpEnabled: true, authMode: "legacy",
+    deploymentProfile: "single-user", oidcEnabled: false }, { runtime: { mode: "database", connected: true },
+    sandbox: sandbox.snapshot(), managedTools: capabilities }), ["workspace", "stdio"]).allowed, true);
+  gateway.setToolPolicy(String(diff.id), "diff", "deny", "default");
+  assert.equal(managedTools(gateway.listServers("default")).workspace, false);
+  const request = lease();
+  const pending = await gateway.callLeaseTool(request);
+  assert.equal(pending.status, "waiting_approval");
+  assert.equal(executions.length, 0);
+  assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "completed");
+  assert.equal((await gateway.callLeaseTool(request)).callId, pending.callId);
+  assert.equal(executions.length, 1);
+  assert.deepEqual(executions[0]!.arguments.arguments, args);
+  assert.deepEqual(store.developerWorkspaceEvidence(pending.callId, "default")?.evidence, evidence);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "another"), null);
+  const row = store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId);
+  assert.ok(row && !String(row.result_blob).includes("demo.py"));
+});
+
+test("a failed handshake publishes no tools and wrong input never reaches the executor", async (t) => {
+  const bad = fixture(t, undefined, true);
+  const failed = await bad.gateway.createServer(profile(), "default");
+  assert.deepEqual(failed.tools, []);
+  assert.match(String(failed.lastError), /не подтвердил/);
+  const { gateway, executions, lease } = fixture(t);
+  await gateway.createServer(profile(), "default");
+  const pending = await gateway.callLeaseTool({ ...lease(), arguments: { ...args, command: "not allowed" } });
+  const blocked = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(blocked.status, "failed");
+  assert.equal(executions.length, 0);
+});
+
+test("a changed image invalidates approval, cancellation prevents late completion and replay", async (t) => {
+  const { gateway, lease, executions, store } = fixture(t, (req) => {
+    assert.equal(gateway.cancelLeaseCall(request.nodeId, request.leaseId, req.callId)?.status, "expired");
+    return textResult(evidence);
+  });
+  const server = await gateway.createServer(profile(), "default");
+  const request = lease();
+  const old = await gateway.callLeaseTool(request);
+  gateway.updateServer(String(server.id), { sandbox: { ...profile().sandbox!, image: image.replace(/a{64}$/, "b".repeat(64)) } }, "default");
+  assert.deepEqual(gateway.listServers("default")[0]!.tools, []);
+  await gateway.syncServer(String(server.id), "default");
+  assert.equal((await gateway.decideCall(old.callId, "approve", "default", "operator")).status, "rejected");
+  const nextRequest = { ...request, clientCallId: "verify-2" };
+  const next = await gateway.callLeaseTool(nextRequest);
+  assert.equal((await gateway.decideCall(next.callId, "approve", "default", "operator")).status, "expired");
+  assert.equal((await gateway.callLeaseTool(nextRequest)).status, "expired");
+  assert.equal(store.developerWorkspaceEvidence(next.callId, "default"), null);
+  assert.equal(executions.length, 1);
+});
+
+test("failed tests, absent evidence and invalid hashes cannot produce a passing report", () => {
+  assert.equal(workspaceEvidence(textResult({ ...evidence, exitCode: 1 })), null);
+  assert.equal(workspaceEvidence(textResult({ ...evidence, patch: patch + "extra" })), null);
+  assert.equal(workspaceEvidence(textResult({ ...evidence, timedOut: true })), null);
+  assert.equal(workspaceEvidence(textResult({ ...evidence, passed: false, exitCode: 1 }, true))?.passed, false);
+  assert.equal(workspaceEvidence({}), null);
+});

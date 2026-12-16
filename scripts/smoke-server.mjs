@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,11 +17,26 @@ const enrollmentToken = randomBytes(32).toString("hex");
 const environment = Object.fromEntries(Object.entries(process.env)
   .filter(([key]) => !key.startsWith("AGAT_") && !key.startsWith("OTEL_")));
 const children = [];
+const provider = createServer(async (request,response)=>{
+  response.setHeader("Content-Type","application/json");
+  if (request.url==="/api/tags") return response.end(JSON.stringify({models:[{name:"smoke-server-model"}]}));
+  if (request.url==="/api/chat" && request.method==="POST") {
+    let raw="";
+    for await (const part of request) raw+=part;
+    const body=JSON.parse(raw);
+    if (body.model==="smoke-server-model" && body.stream===false && body.messages.length===2)
+      return response.end(JSON.stringify({done:true,message:{content:"server-model-answer"}}));
+  }
+  response.writeHead(400);
+  response.end("{}");
+});
+await new Promise((resolve,reject)=>provider.once("error",reject).listen(0,"127.0.0.1",resolve));
 let stopping = false;
 
 async function stop(code = 0) {
   if (stopping) return;
   stopping = true;
+  provider.close();
   for (const child of children) child.kill("SIGTERM");
   await Promise.all(children.map(async (child) => {
     for (let attempt = 0; attempt < 50 && child.exitCode === null && child.signalCode === null; attempt++) await delay(100);
@@ -43,6 +59,8 @@ function start(command, args, env) {
 }
 
 start(process.execPath, ["apps/coordinator/dist/server.js"], {
+  AGAT_MODEL_ENDPOINTS: `http://127.0.0.1:${provider.address().port},https://provider.invalid/v1`,
+  AGAT_CREDENTIALS_KEY: randomBytes(32).toString("hex"),
   ...environment, AGAT_HOST: "127.0.0.1", AGAT_PORT: String(port),
   AGAT_DB_PATH: path.join(directory, "agat.db"), AGAT_ARTIFACTS_DIR: path.join(directory, "artifacts"),
   AGAT_ENROLLMENT_TOKEN: enrollmentToken, AGAT_ADMIN_TOKEN: "", AGAT_SEED_DEMO: "false",

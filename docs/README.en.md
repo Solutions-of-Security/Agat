@@ -26,7 +26,9 @@ and the [roadmap](./roadmap.md) are currently in Russian.
 - [Start processes from the CLI or an MCP client](./programmatic-access.md). Each request uses the caller’s project and permissions.
 - [Control which models may handle a request](./request-data-routing/README.md). The optional `sensitive-v1` policy checks the prompt, files and retrieved context. It is off by default. Test on synthetic examples before enabling it. See the [validation results and limits](./request-data-routing/validation.md).
 
-Back up existing data before upgrading. PostgreSQL requires [schema version 37](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
+See the guides for [project model connections](./model-connections.md), [chat](./chat-bots.md), [isolated Git patches](./developer-workspace.md), [the report pilot](./report-pilot.md) and [A2A drafts](./a2a-agent.md).
+
+Back up existing data before upgrading. PostgreSQL requires [schema version 38](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
 
 ## Quick start
 

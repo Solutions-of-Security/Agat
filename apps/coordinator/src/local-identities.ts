@@ -321,6 +321,15 @@ export class LocalIdentityProvider {
     this.audit("identity.session.closed", { actor: identityAudit(auth) });
     return this.sessionCookie("", 0);
   }
+  /** Re-authorize only an existing delegation. A binding never grants roles by itself. */
+  chatActor(subject: string, credentialId: string, projectId: string, bindingId: string | null): AuthContext {
+    const context = this.verifyId(credentialId, bindingId ? "telegram:" + bindingId : "chat-api");
+    if (context.subject !== subject || context.principalKind !== "user" || !context.scopes?.has("read")) return deny();
+    this.assertCurrent(context, projectId, "run");
+    if (bindingId && !this.db.prepare(`SELECT 1 FROM local_channel_bindings
+      WHERE id = ? AND provider = 'telegram' AND subject = ? AND project_id = ?`).get(bindingId, subject, projectId)) return deny();
+    return context;
+  }
   bindRun(runId: string, projectId: string, parentRunId?: string): void {
     const inherited = parentRunId ? this.db.prepare("SELECT * FROM local_run_identities WHERE run_id = ?").get(parentRunId) : undefined;
     const actor = inherited ? this.verifyId(String(inherited.credential_id), String(inherited.source)) : currentLocalIdentity();
@@ -332,6 +341,10 @@ export class LocalIdentityProvider {
   assertRunAllowed(runId: string, projectId?: string): void {
     const binding = this.db.prepare("SELECT i.*, r.project_id AS actual_project FROM local_run_identities i JOIN runs r ON r.id = i.run_id WHERE i.run_id = ?").get(runId);
     if (!binding || binding.project_id !== binding.actual_project || projectId && projectId !== binding.project_id) throw new AuthenticationError(403, "У запуска нет действующей индивидуальной привязки");
+    if (String(binding.source).startsWith("telegram:")) {
+      this.chatActor(String(binding.subject), String(binding.credential_id), String(binding.project_id), String(binding.source).slice("telegram:".length));
+      return;
+    }
     const context = this.verifyId(String(binding.credential_id), String(binding.source));
     if (context.subject !== binding.subject) return deny();
     this.assertCurrent(context, String(binding.project_id), "run");

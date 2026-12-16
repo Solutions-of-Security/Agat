@@ -1,0 +1,77 @@
+"""Local, opt-in integration check. Builds a synthetic repository, never pushes an image."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from prepare import profiles
+from workspace import ROOT, sha
+
+
+def main() -> None:
+    if not __debug__:
+        raise RuntimeError("run this test without Python optimization")
+    with tempfile.TemporaryDirectory(prefix="agat-workspace-") as tmp:
+        repo, context = Path(tmp) / "repo", Path(tmp) / "context"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        original = "def add(a,b):\n    return a-b\n"
+        (repo / "lib.py").write_text(original)
+        (repo / "test.py").write_text("import lib\nassert lib.add(3,2) == 5\nprint('ok')\n")
+        subprocess.run([*git, "add", "lib.py", "test.py"], check=True)
+        subprocess.run([*git, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                        "commit", "-m", "fixture", "-q"], check=True)
+        base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run([sys.executable, "-B", str(ROOT / "prepare.py"), str(context), "--repo", str(repo),
+                        "--name", "demo", "--commit", base, "--test", "test.py", "--edit", "lib.py"], check=True)
+        data = json.loads((context / "workspace.json").read_text())
+        name = "agat-workspace-test:" + uuid.uuid4().hex
+        subprocess.run(["docker", "buildx", "build", "--load", "--network=none", "-t", name, str(context)],
+                       check=True, timeout=180)
+        try:
+            digest = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", name], text=True).strip()
+            tools = {p["sandbox"]["tool"]["name"]: p["sandbox"]["tool"] for p in profiles(data, "test/image@" + digest)}
+            docker = ["docker", "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
+                      "--pids-limit=40", "--memory=256m", "--cpus=1", "--security-opt=no-new-privileges",
+                      "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "-e", "AGAT_TOOL_INPUT_FILE=/dev/stdin",
+                      "-e", "AGAT_MAX_OUTPUT_BYTES=1000000", "-i", name]
+
+            def invoke(mode: str, tool: str, args: dict, failure: bool = False) -> dict:
+                payload = json.dumps({"mode": mode, "profile": "check", "tool": tools[tool],
+                                      "arguments": args, "timeoutSeconds": 25})
+                result = json.loads(subprocess.check_output(docker, input=payload.encode(), timeout=35))
+                if mode == "catalog":
+                    assert result["verified"] and result["protocolVersion"] == "2025-11-25"
+                    return result
+                assert result["isError"] is failure
+                return json.loads(result["content"][0]["text"])
+
+            invoke("catalog", "inspect", {})
+            read = invoke("call", "inspect", {"baseCommit": base, "path": "lib.py"})
+            assert read["text"] == original and read["sha256"] == sha(original)
+            edit = {"path": "lib.py", "text": original.replace("a-b", "a+b"), "beforeSha256": read["sha256"]}
+            args = {"baseCommit": base, "edits": [edit]}
+            preview = invoke("call", "diff", args)
+            subprocess.run([*git, "apply", "--check", "-"], input=preview["patch"].encode(), check=True)
+            for _ in range(3):
+                check = invoke("call", "verify", args)
+                assert check["passed"] and check["exitCode"] == 0 and check["stdout"] == "ok\n"
+                assert check["patch"] == preview["patch"] and check["patchSha256"] == sha(preview["patch"])
+            for replacement in ["    return a", "    print('x' * 9000)\n    return a+b"]:
+                edit["text"] = "def add(a,b):\n" + replacement + "\n"
+                failed = invoke("call", "verify", args, failure=True)
+                assert not failed["passed"] and (failed["exitCode"] != 0 or failed["truncated"])
+            assert (repo / "lib.py").read_text() == original
+            print(json.dumps({"digest": digest, "patchSha256": check["patchSha256"],
+                              "verified": 3, "negative": 2, "sourceUnchanged": True}))
+        finally:
+            subprocess.run(["docker", "image", "rm", name], check=True, stdout=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

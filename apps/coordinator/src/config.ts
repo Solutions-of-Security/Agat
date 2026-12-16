@@ -1,3 +1,4 @@
+import { chatConfig, type ChatConfig } from "./chat-transport.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeKnowledgeSearchMaxCandidates } from "./knowledge.js";
@@ -165,7 +166,9 @@ export interface CoordinatorConfig {
   enrollmentToken: string;
   adminToken: string;
   credentialsKey: string;
+  modelEndpoints?: string[];
   localAuthOrigin?: string;
+  chat?: ChatConfig;
   oidcEnabled: boolean;
   oidcIssuer: string;
   oidcClientId: string;
@@ -317,8 +320,15 @@ export function loadConfig(): CoordinatorConfig {
     artifactS3RequireVersioning: booleanFromEnv(process.env.AGAT_ARTIFACT_S3_REQUIRE_VERSIONING, stateStoreDriver === "postgresql"),
     enrollmentToken: process.env.AGAT_ENROLLMENT_TOKEN ?? "agat-local-enrollment",
     adminToken: process.env.AGAT_ADMIN_TOKEN ?? "",
+    modelEndpoints: (process.env.AGAT_MODEL_ENDPOINTS ?? "").split(",").map(s=>s.trim()).filter(Boolean).map(value=>{
+      const url = new URL(value);
+      if (!["https:","http:"].includes(url.protocol) || url.username || url.password || url.hash || url.search)
+        throw new Error("AGAT_MODEL_ENDPOINTS принимает только базовые адреса без параметров и ключей");
+      return url.href.replace(/\/+$/, "");
+    }),
     credentialsKey: process.env.AGAT_CREDENTIALS_KEY ?? process.env.AGAT_ADMIN_TOKEN ?? "agat-local-credentials-key",
     localAuthOrigin: process.env.AGAT_LOCAL_AUTH_ORIGIN?.trim() || undefined,
+    chat: chatConfig(process.env),
     oidcEnabled: booleanFromEnv(process.env.AGAT_OIDC_ENABLED, false),
     oidcIssuer: (process.env.AGAT_OIDC_ISSUER ?? "").replace(/\/+$/, ""),
     oidcClientId: process.env.AGAT_OIDC_CLIENT_ID ?? "agat-web",

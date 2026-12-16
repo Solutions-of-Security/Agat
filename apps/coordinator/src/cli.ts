@@ -12,7 +12,7 @@ Usage:
   agat capabilities
   agat whoami
   agat <resource> <action> [id] [--data JSON|@file|-]
-  agat run --agent ID [--agent ID] --input TEXT|@file [--name NAME]
+  agat run --agent ID [--agent ID] --input TEXT|@file [--name NAME] [--public-model-context connection:ID:REVISION]
   agat call <operation> [--data JSON|@file|-]
   agat api <METHOD> </path-relative-to-api/v1> [--data JSON|@file|-]
   agat mcp
@@ -68,6 +68,7 @@ export async function runCli(args: string[], env: NodeJS.ProcessEnv = process.en
         url: { type: "string" }, project: { type: "string" }, "token-file": { type: "string" },
         "admin-token-file": { type: "string" }, timeout: { type: "string" }, data: { type: "string" },
         input: { type: "string" }, agent: { type: "string", multiple: true }, name: { type: "string" },
+        "public-model-context": { type: "string", multiple: true },
         help: { type: "boolean" }, version: { type: "boolean" },
       } }); }
       catch { throw new AgatApiError("USAGE", "Invalid arguments; run agat --help"); }
@@ -86,6 +87,7 @@ export async function runCli(args: string[], env: NodeJS.ProcessEnv = process.en
       timeoutMs: values.timeout || env.AGAT_CLIENT_TIMEOUT_MS ? Number(values.timeout ?? env.AGAT_CLIENT_TIMEOUT_MS) : undefined };
     const client = new AgatApiClient(options);
     const [command, action, id, ...extra] = positionals;
+    if (command !== "run" && values["public-model-context"]) throw new AgatApiError("USAGE","--public-model-context requires agat run");
     if (command === "mcp") {
       if (positionals.length !== 1 || values.data || values.input || values.agent || values.name) {
         throw new AgatApiError("USAGE", "agat mcp accepts connection options only");
@@ -113,7 +115,7 @@ export async function runCli(args: string[], env: NodeJS.ProcessEnv = process.en
         throw new AgatApiError("USAGE", "Use: agat run --agent ID --input TEXT|@file [--name NAME]");
       }
       result = await client.call("runs.create", { body: { name: values.name || "CLI task", agentIds: values.agent,
-        input: await inputText(values.input) } });
+        input: await inputText(values.input), ...(values["public-model-context"] ? { publicModelContext: values["public-model-context"] } : {}) } });
     } else if (command === "call") {
       if (!action || positionals.length !== 2) throw new AgatApiError("USAGE", "Use: agat call OPERATION [--data JSON]");
       result = await client.call(action, payload);

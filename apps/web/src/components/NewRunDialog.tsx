@@ -14,6 +14,7 @@ import { Icon } from "./Icon";
 import { KnowledgeCollectionPicker } from "./KnowledgeCollectionPicker";
 
 interface NewRunDialogProps {
+  connections?: import("../types").ModelConnection[];
   open: boolean;
   agents: Agent[];
   collections: KnowledgeCollection[];
@@ -58,7 +59,7 @@ function collectionCountLabel(count: number) {
   return `${count} коллекций`;
 }
 
-export function NewRunDialog({ open, agents, collections, initialAgentIds, busy, error, onClose, onSubmit }: NewRunDialogProps) {
+export function NewRunDialog({ connections = [], open, agents, collections, initialAgentIds, busy, error, onClose, onSubmit }: NewRunDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -89,7 +90,14 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
   const agentDefinitionsReady = selectedAgentRecords.length === selectedAgents.length && selectedAgents.length > 0;
   const knowledgeReady = selectedCollectionRecords.length === selectedCollections.length
     && selectedCollectionRecords.every((collection) => collection.chunkCount > 0 && collection.embeddedChunks === collection.chunkCount);
-  const canLaunch = Boolean(name.trim() && input.trim() && agentDefinitionsReady && knowledgeReady);
+  const [consent, setConsent] = useState("");
+  const agentModel = (agent:Agent) => connections.find(c=>c.reference===agent.model)?.name ?? agent.model ?? "Автовыбор модели";
+  const selectedConnections = connections.filter(c=>selectedAgentRecords.some(agent=>agent.model===c.reference));
+  const external = selectedConnections.filter(c=>!c.local);
+  const recipients = external.map(c => c.reference + ":" + c.revision);
+  const consentKey = JSON.stringify([input, selectedAgents, recipients]);
+  const canLaunch = (!external.length || consent === consentKey) && !selectedConnections.some(c=>!c.enabled)
+    && !(selectedConnections.length && selectedCollections.length) && Boolean(name.trim() && input.trim() && agentDefinitionsReady && knowledgeReady);
   const priorityPreset = priorityPresetForValue(priority);
   const finalAgentName = selectedAgentRecords.at(-1)?.name ?? "Финальный агент";
   const chainSummary = selectedAgentRecords.map((agent) => agent.name).join(" → ") || "Цепочка не собрана";
@@ -113,14 +121,14 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
       setArtifactPath("");
       setFieldErrors({});
       dialog.showModal();
-      requestAnimationFrame(() => nameInputRef.current?.focus());
+      nameInputRef.current?.focus();
     }
     if (!open && dialog.open) dialog.close();
   }, [agents, initialAgentIds, open]);
 
   useEffect(() => {
     if (!open || step === 1) return;
-    requestAnimationFrame(() => stepHeadingRef.current?.focus());
+    stepHeadingRef.current?.focus();
   }, [open, step]);
 
   function goToStep(nextStep: WizardStep) {
@@ -150,6 +158,7 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
       return;
     }
     setFieldErrors({});
+    setConsent("");
     setStep(3);
   }
 
@@ -165,7 +174,7 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
     }
     if (!canLaunch) return;
 
-    onSubmit(buildCreateRunRequest({
+    onSubmit({ ...buildCreateRunRequest({
       name,
       input,
       executionMode: mode,
@@ -175,7 +184,7 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
       resultDestination,
       artifactPath,
       knowledgeCollectionIds: selectedCollections,
-    }));
+    }), ...(external.length && consent === consentKey ? {publicModelContext: recipients} : {}) });
   }
 
   function addAgent(agentId: string) {
@@ -299,7 +308,7 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
                     <span className="run-wizard__agent-status" aria-hidden="true" />
                     <span className="run-wizard__agent-copy">
                       <strong>{agent.name}</strong>
-                      <small>{agent.role} · {agent.model ?? "Автовыбор модели"}</small>
+                      <small>{agent.role} · {agentModel(agent)}</small>
                     </span>
                     <span className="run-wizard__reorder">
                       <button type="button" disabled={index === 0} aria-label={`Переместить ${agent.name} выше`} onClick={() => setSelectedAgents((current) => moveRunAgent(current, agent.id, -1))}>
@@ -328,7 +337,7 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
                         <span className="run-wizard__agent-status" aria-hidden="true" />
                         <span className="run-wizard__agent-copy">
                           <strong>{agent.name}</strong>
-                          <small>{agent.role} · {agent.model ?? "Автовыбор модели"}</small>
+                          <small>{agent.role} · {agentModel(agent)}</small>
                         </span>
                         <button type="button" onClick={() => addAgent(agent.id)}>Добавить</button>
                       </li>
@@ -417,6 +426,14 @@ export function NewRunDialog({ open, agents, collections, initialAgentIds, busy,
                   : "Каждый этап и финальный результат будут сохранены файлами."}</p>
               </fieldset>
 
+              {selectedConnections.some(c=>!c.enabled) && <p className="form-error">Подключение отключено. Выберите другого агента.</p>}
+              {selectedConnections.length > 0 && selectedCollections.length > 0 && <p className="form-error">Для поиска по знаниям нужен воркер с моделью эмбеддингов. Уберите коллекции или смените агента.</p>}
+              {external.length > 0 && <label className="approval-toggle">
+                <input type="checkbox" checked={consent===consentKey} onChange={event=>setConsent(event.target.checked ? consentKey : "")}/>
+                <span><strong>Разрешаю передачу публичного контекста</strong>
+                  <small>Задачу, инструкции и результаты предыдущих шагов получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Вызов может быть платным.</small>
+                </span>
+              </label>}
               <details className="run-wizard__advanced">
                 <summary>
                   <Icon name="layers" size={19} />

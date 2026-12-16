@@ -1,5 +1,6 @@
 import type { ScenarioPreflight } from "./scenarioPreflight";
 import type { ProcessGraph } from "./types";
+import { readReportTable, type ReportTable } from "./reportTable";
 
 export interface ProcessPackInstallation {
   packId: string; version: number; manifestSha256: string; model: string; processId: string; processVersion: number;
@@ -32,12 +33,31 @@ export interface ProcessPackPreview {
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];
 }
 
-export function reportPackRequest(question: string, period: string, requirements: string): { input: string; error: null } | { input: null; error: string } {
+export function isDocumentReportVersion(version: number) {
+  return version === 2 || version === 3 || version === 4;
+}
+
+export function reportPackRequest(question: string, period: string | ReportTable, requirements: string, sourceTerms = ""): { input: string; error: null } | { input: null; error: string } {
   if (!question.trim() || question.length > 8000) return { input: null, error: "Укажите вопрос для отчёта (до 8000 символов)." };
-  if (!period.trim() || period.length > 160) return { input: null, error: "Укажите период документов (до 160 символов)." };
+  if (typeof period === "string" && (!period.trim() || period.length > 160)) return { input: null, error: "Укажите период документов (до 160 символов)." };
   const items = [...new Set(requirements.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
   if (items.length > 20 || items.some(item => item.length > 8000)) return { input: null, error: "Укажите до 20 требований, каждое — до 8000 символов, с новой строки." };
-  const input = JSON.stringify({ schemaVersion: "report-request.v1", question: question.trim(), period: period.trim(), requirements: items });
+  const requiredSourceTerms = [...new Set(sourceTerms.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
+  if (requiredSourceTerms.length > 10 || requiredSourceTerms.some(term => Array.from(term).length > 120
+    || !/[\p{L}\p{N}]/u.test(term) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(term))) {
+    return { input: null, error: "Укажите до 10 меток, каждую с новой строки. В каждой нужна буква или цифра, длина до 120 символов." };
+  }
+  let input: string;
+  if (typeof period === "string") {
+    input = JSON.stringify({ schemaVersion: requiredSourceTerms.length ? "report-request.v2" : "report-request.v1",
+      question: question.trim(), period: period.trim(), requirements: items,
+      ...(requiredSourceTerms.length ? { requiredSourceTerms } : {}) });
+  } else {
+    if (requiredSourceTerms.length) return { input: null, error: "Для таблицы укажите группу в параметрах сравнения." };
+    const { table, error } = readReportTable(period);
+    if (!table) return { input: null, error };
+    input = JSON.stringify({ schemaVersion: "report-request.v3", question: question.trim(), requirements: items, table });
+  }
   if (new TextEncoder().encode(input).byteLength > 100_000) return { input: null, error: "Вопрос и требования превышают 100 000 байт. Сократите текст перед запуском." };
   return { input, error: null };
 }

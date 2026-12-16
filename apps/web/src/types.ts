@@ -486,6 +486,13 @@ export interface KnowledgeSource {
 }
 
 export interface MemoryEntry {
+  provenance?: {
+    profile: "report-claim.v1";
+    runId: string;
+    claimId: string;
+    revision: number;
+    citations: Array<{marker: string; documentId: string; chunkId: string}>;
+  };
   id: string;
   kind: "working" | "episodic";
   content: string;
@@ -1580,7 +1587,18 @@ export interface CreateEvalExperimentRequest {
   minQualityScore: number;
 }
 
+export interface ModelConnection {
+  recipient: string;
+  reference: string; name: string; provider: string; model: string; enabled: boolean; local: boolean; revision: number;
+}
+export interface ModelRegistry {
+  remotes: Array<{id:string;name:string;skill:string;endpoint:string;cardSha256:string}>;
+  endpoints: string[]; budgetMicros: number; runMicros: number; spentMicros: number;
+  connections: Array<ModelConnection & {id:string; endpoint:string; hasKey:boolean; budgetMicros:number; spentMicros:number}>;
+}
 export interface Overview {
+  reportPack?: import("./processPacks").ProcessPackInstallation | null;
+  modelConnections?: ModelConnection[];
   deployment?: import("../../coordinator/src/deployment-contract").DeploymentSnapshot;
   generatedAt: string;
   project: ProjectSummary | null;
@@ -1632,6 +1650,7 @@ export interface Overview {
 }
 
 export interface CreateRunRequest {
+  publicModelContext?: string[];
   name: string;
   input: string;
   executionMode: SchedulerMode;
@@ -1706,6 +1725,7 @@ export interface UpdateProcessRequest {
 export interface ProcessInputFile { name: string; contentBase64: string }
 
 export interface StartProcessRequest {
+  publicModelContext?: string[];
   inputIsPublic?: boolean;
   dataCategories?: DataCategory[];
   input: string;

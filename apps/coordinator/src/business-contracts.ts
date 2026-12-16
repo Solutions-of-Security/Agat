@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import { Ajv } from "ajv";
+import { distinctTableSelectors, normalizeLabel, tableReportError, tableReportEvidence,
+  type TableComparison, type TableEvidence } from "./business-report-table.js";
+import type { KnowledgeSource } from "./types.js";
 
 export const BUSINESS_REPORT_CONTRACT = "business-report.v1" as const;
 export type BusinessOutputContract = typeof BUSINESS_REPORT_CONTRACT;
 export const BUSINESS_REPORT_INPUT_CONTRACT = "report-request.v1" as const;
-export type BusinessInputContract = typeof BUSINESS_REPORT_INPUT_CONTRACT;
+export const SCOPED_REPORT_INPUT_CONTRACT = "report-request.v2" as const;
+export const TABLE_REPORT_INPUT_CONTRACT = "report-request.v3" as const;
+export type BusinessInputContract = typeof BUSINESS_REPORT_INPUT_CONTRACT | typeof SCOPED_REPORT_INPUT_CONTRACT | typeof TABLE_REPORT_INPUT_CONTRACT;
 
 const text = { type: "string", minLength: 1, maxLength: 8_000, pattern: "\\S" };
 const identifier = { type: "string", minLength: 1, maxLength: 100, pattern: "^[A-Za-z0-9_-]+$" };
@@ -54,6 +59,9 @@ export interface BusinessReport {
 
 export interface BusinessValidationContext {
   sourceMarkers: ReadonlySet<string>;
+  /** When requested, every citation for a ready answer must also match the requested labels. */
+  scopedMarkers?: ReadonlySet<string>;
+  tableEvidence?: TableEvidence;
   /** Resolves only existing, readable artifacts in the authoritative run/project scope. */
   artifactSha256: (id: string) => string | null;
 }
@@ -64,6 +72,7 @@ export interface BusinessValidationReceipt {
   status: "validated" | "invalid" | "review_required";
   codes: string[];
   factualClaims: "human_review_required";
+  tableCells?: [string, string];
 }
 
 const schemaSha256 = createHash("sha256").update(JSON.stringify(businessReportSchema)).digest("hex");
@@ -80,11 +89,51 @@ export const businessReportInputSchema = {
     requirements: { type: "array", maxItems: 20, uniqueItems: true, items: text },
   },
 } as const;
-const validateInputSchema = ajv.compile(businessReportInputSchema);
-const inputSchemaSha256 = createHash("sha256").update(JSON.stringify(businessReportInputSchema)).digest("hex");
+// The new start contract additionally accepts unchanged v1 requests. A v1
+// document cannot silently acquire a new field or a different interpretation.
+export const scopedReportInputSchema = {
+  $schema: businessReportInputSchema.$schema,
+  oneOf: [businessReportInputSchema, {
+    ...businessReportInputSchema,
+    required: [...businessReportInputSchema.required, "requiredSourceTerms"],
+    properties: {
+      ...businessReportInputSchema.properties,
+      schemaVersion: { const: SCOPED_REPORT_INPUT_CONTRACT },
+      requiredSourceTerms: { type: "array", minItems: 1, maxItems: 10, uniqueItems: true,
+        items: { type: "string", minLength: 1, maxLength: 120, pattern: "^(?=.*[\\p{L}\\p{N}])[^\\p{Cc}\\p{Zl}\\p{Zp}]+$" } },
+    },
+  }],
+} as const;
+const label = scopedReportInputSchema.oneOf[1].properties.requiredSourceTerms.items;
+export const tableReportInputSchema = {
+  $schema: businessReportInputSchema.$schema,
+  type: "object", additionalProperties: false,
+  required: ["schemaVersion", "question", "requirements", "table"],
+  properties: {
+    schemaVersion: { const: TABLE_REPORT_INPUT_CONTRACT }, question: text,
+    requirements: businessReportInputSchema.properties.requirements,
+    table: {
+      type: "object", additionalProperties: false,
+      required: ["sheet", "groupColumn", "group", "periodColumn", "firstPeriod", "secondPeriod", "valueColumn", "operation"],
+      properties: {
+        sheet: { ...label, maxLength: 31 }, groupColumn: label, group: label, periodColumn: label,
+        firstPeriod: label, secondPeriod: label, valueColumn: label,
+        operation: businessReportSchema.properties.calculations.items.properties.operation,
+      },
+    },
+  },
+} as const;
+function inputValidator(schema: object) {
+  return { validate: ajv.compile(schema), schemaSha256: createHash("sha256").update(JSON.stringify(schema)).digest("hex") };
+}
+const inputContracts = {
+  [BUSINESS_REPORT_INPUT_CONTRACT]: inputValidator(businessReportInputSchema),
+  [SCOPED_REPORT_INPUT_CONTRACT]: inputValidator(scopedReportInputSchema),
+  [TABLE_REPORT_INPUT_CONTRACT]: inputValidator(tableReportInputSchema),
+};
 
 export function normalizeBusinessInputContract(raw: unknown): BusinessInputContract {
-  if (raw !== BUSINESS_REPORT_INPUT_CONTRACT) throw new Error("Неизвестный контракт входных данных");
+  if (raw !== BUSINESS_REPORT_INPUT_CONTRACT && raw !== SCOPED_REPORT_INPUT_CONTRACT && raw !== TABLE_REPORT_INPUT_CONTRACT) throw new Error("Неизвестный контракт входных данных");
   return raw;
 }
 
@@ -92,13 +141,44 @@ export class BusinessInputValidationError extends Error {
   constructor(code: string) { super(`Контракт входных данных: ${code}`); this.name = "BusinessInputValidationError"; }
 }
 
-export function validateBusinessReportInput(input: string) {
+export function validateBusinessReportInput(input: string, contract: BusinessInputContract = BUSINESS_REPORT_INPUT_CONTRACT) {
   if (Buffer.byteLength(input, "utf8") > 100_000) throw new BusinessInputValidationError("input_too_large");
   let value: unknown;
   try { value = JSON.parse(input); } catch { throw new BusinessInputValidationError("invalid_json"); }
-  if (!validateInputSchema(value)) throw new BusinessInputValidationError("schema_invalid");
-  return { contract: BUSINESS_REPORT_INPUT_CONTRACT, schemaSha256: inputSchemaSha256,
+  const { validate, schemaSha256 } = inputContracts[normalizeBusinessInputContract(contract)];
+  if (!validate(value) || (contract === TABLE_REPORT_INPUT_CONTRACT
+    && !distinctTableSelectors((value as { table: TableComparison }).table))) throw new BusinessInputValidationError("schema_invalid");
+  return { contract, schemaSha256,
     inputSha256: createHash("sha256").update(input).digest("hex"), status: "validated" as const };
+}
+
+export function reportEvidenceContext(contract: BusinessInputContract | undefined, input: string, sources: readonly KnowledgeSource[])
+  : Pick<BusinessValidationContext, "scopedMarkers" | "tableEvidence"> {
+  if (contract === undefined || contract === BUSINESS_REPORT_INPUT_CONTRACT) return {};
+  if (contract === SCOPED_REPORT_INPUT_CONTRACT) return { scopedMarkers: scopedReportMarkers(input, sources) };
+  validateBusinessReportInput(input, contract);
+  return { tableEvidence: tableReportEvidence((JSON.parse(input) as { table: TableComparison }).table, sources) };
+}
+
+/** Match literal whole labels in exactly the retrieved text, never in filenames,
+ * the question, document metadata, generated text or an unrelated hit. */
+export function scopedReportMarkers(input: string, sources: readonly {
+  marker: string; content?: string; provenance: { chunkSha256: string };
+}[]): ReadonlySet<string> | undefined {
+  validateBusinessReportInput(input, SCOPED_REPORT_INPUT_CONTRACT);
+  const request = JSON.parse(input) as { requiredSourceTerms?: string[] };
+  if (!request.requiredSourceTerms) return undefined;
+  const patterns = request.requiredSourceTerms.map(term => {
+    const literal = normalizeLabel(term).replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+    return new RegExp("(?<![\\p{L}\\p{M}\\p{N}\\p{Pc}])" + literal + "(?![\\p{L}\\p{M}\\p{N}\\p{Pc}])", "u");
+  });
+  const matches = new Set<string>();
+  for (const source of sources) {
+    if (!source.content || createHash("sha256").update(source.content).digest("hex") !== source.provenance.chunkSha256) continue;
+    const content = normalizeLabel(source.content);
+    if (patterns.every(pattern => pattern.test(content))) matches.add(source.marker);
+  }
+  return matches;
 }
 
 export function businessOutputContractDescriptor(contract: BusinessOutputContract) {
@@ -134,11 +214,15 @@ export function validateBusinessReportOutput(output: string, context: BusinessVa
   let value: unknown;
   try { value = JSON.parse(output); } catch { return fail("invalid_json"); }
   if (!validateSchema(value)) return fail("schema_invalid");
+  const { scopedMarkers } = context;
   const ids = new Set<string>();
   for (const item of [...value.claims, ...value.calculations]) {
     if (ids.has(item.id)) return fail("duplicate_item_id");
     ids.add(item.id);
     if (item.sourceRefs.some((ref) => !context.sourceMarkers.has(ref))) return fail("source_out_of_scope");
+    if (value.status === "ready" && scopedMarkers && item.sourceRefs.some(ref => !scopedMarkers.has(ref))) {
+      return fail("source_scope_unconfirmed");
+    }
   }
   for (const calculation of value.calculations) {
     const [a, b] = calculation.operands;
@@ -161,8 +245,19 @@ export function validateBusinessReportOutput(output: string, context: BusinessVa
   }
   if (value.status === "insufficient") {
     if (!value.limitations.length) return fail("missing_limitations");
+    if (context.tableEvidence && (value.claims.length || value.calculations.length || value.artifactRefs.length)) {
+      return fail("table_refusal_mismatch");
+    }
     return { ...receipt, status: "review_required", codes: ["insufficient_evidence"] };
   }
   if (!value.claims.length) return fail("missing_claims");
+  if (context.tableEvidence) {
+    const error = tableReportError(value, context.tableEvidence);
+    if (error) return fail(error);
+    if ("values" in context.tableEvidence) {
+      const [a, b] = context.tableEvidence.values;
+      receipt.tableCells = [a.address, b.address];
+    }
+  }
   return { ...receipt, status: "validated" };
 }

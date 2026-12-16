@@ -1,13 +1,17 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { formatApprovalDeadline, formatApprovalWait, type ApprovalInboxItem } from "../approvalInbox";
-import type { ApprovalDecisionInput, ProcessFormData } from "../types";
+import { ReportDraft } from "./ReportDraft";
+import type { AgatEvent, ApprovalDecisionInput, KnowledgeSource, ProcessFormData, Run } from "../types";
 import { prepareProcessFormData } from "../processForms";
 import { Icon } from "./Icon";
 import { ProcessFormFields } from "./ProcessFormFields";
 
 interface ApprovalPanelProps {
   item: ApprovalInboxItem | null;
+  run?: Run;
+  sources?: KnowledgeSource[];
+  events?: AgatEvent[];
   busy: boolean;
   canDecide: boolean;
   variant?: "full" | "compact";
@@ -31,7 +35,7 @@ const statusCopy = {
   rejected: "Отклонено",
 } as const;
 
-export function ApprovalPanel({ item, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
+export function ApprovalPanel({ item, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
   const reasonRef = useRef<HTMLTextAreaElement>(null);
@@ -129,6 +133,7 @@ export function ApprovalPanel({ item, busy, canDecide, variant = "full", onBack,
         </dl>
       ) : null}
 
+      {!resolved && <ReportDraft run={run} approval={approval} sources={sources} events={events} />}
       <div className="approval-explanation">
         <section>
           <h3>Что произойдёт</h3>
