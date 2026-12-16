@@ -1225,6 +1225,13 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (request.method === "GET" && pathname === "/api/v1/approvals/history") {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        response.setHeader("Cache-Control", "private, no-store");
+        json(response, 200, store.listApprovalHistory(auth.projectId, url.searchParams));
+        return;
+      }
+
       if (request.method === "GET" && pathname === "/api/v1/approvals") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         json(response, 200, { approvals: overviewApprovalItems(store, auth.projectId) });

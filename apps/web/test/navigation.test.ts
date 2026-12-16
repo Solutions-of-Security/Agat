@@ -87,6 +87,8 @@ test("run deep links сохраняют выбранный запуск и бе�
 
   assert.equal(hash, "#runs/run%2F%D0%BE%D1%82%D1%87%D1%91%D1%82%2042");
   assert.deepEqual(parseAppRoute(hash), { view: "runs", runId, approvalId: null });
+  assert.deepEqual(parseAppRoute("#approvals?history=1"), { view: "approvals", runId: null, approvalId: null, approvalHistory: true });
+  assert.deepEqual(parseAppRoute("#approvals/approval-run?history=1"), { view: "approvals", runId: "approval-run", approvalId: null });
   assert.deepEqual(parseAppRoute("#approvals/approval-run"), { view: "approvals", runId: "approval-run", approvalId: null });
   assert.equal(formatAppRoute("approvals", "approval-run", "mcp:call/42"), "#approvals/approval-run/mcp%3Acall%2F42");
   assert.deepEqual(parseAppRoute("#approvals/approval-run/mcp%3Acall%2F42"), { view: "approvals", runId: "approval-run", approvalId: "mcp:call/42" });

@@ -15,7 +15,7 @@
 | 5. Пилот | [Показатели, резервирование и восстановление](./report-pilot.md), [испытания на Qwen3](./report-pilot-trials.md). Экспериментальная v4 прошла 8 из 9 попыток на учебном CSV | Корпус из 40 утверждённых заданий, повторные испытания и работа двух команд в течение двух недель |
 | 6. Агенты | [Выбор факта и срока хранения в принятом отчёте](./report-pilot.md), [A2A для черновиков](./a2a-agent.md), [адаптеры моделей](./model-connections.md) | Согласование внешнего исполнителя и подтверждение полезности памяти |
 
-Для этой версии требуется [схема 38](./postgresql-migration-job-runtime-role.md). Результаты ревью схемы 37 относятся к предыдущему состоянию проекта.
+Для этой версии требуется [схема 39](./postgresql-migration-job-runtime-role.md). Результаты ревью схем 37 и 38 относятся к предыдущему состоянию проекта.
 
 ## Основания плана
 
@@ -416,19 +416,19 @@ ID ниже обозначают roadmap-эпики. Перед разработ
 | UX-104 | Базовый gate готов | 14/12 px для стандартных страниц, controls ≥44 px, responsive Fleet; populated Process проверен на 1280/390 px в сентябрьском инкременте | Полная матрица viewport/zoom, системная visual regression fixture и отдельная проверка читаемости масштабированного canvas |
 | UX-105 | Базовый gate готов | Рабочий skip link; WAI-ARIA tabs с roving focus; подписанные dialogs; focus trap/return, Escape и объяснение недоступного experiment; keyboard-only smoke пройден | Screen reader и реальные устройства входят в release gate |
 | UX-106 | Основной scope готов | Master-detail list, status/current stage/duration/result/error/next action, state-valid Repeat/Cancel/Open, inline cancel confirmation, lazy technical disclosure и shareable run/approval routes | Реальные устройства, screen reader и operator usability-test входят в release gate |
-| UX-107 | Основной scope готов | Единый project-scoped inbox, summary и фильтры, risk/effect/deadline context, точные actions, redacted MCP disclosure, комментарий, обязательная причина отказа, audit-only resolved state и shareable approval routes; desktop/mobile Browser QA пройден | Кодовые остатки выделены в UX-111/UX-112; реальные устройства, screen reader, multi-user race и usability ещё требуют подтверждения |
+| UX-107 | Основной scope готов | Единый project-scoped inbox, summary и фильтры, risk/effect/deadline context, точные actions, redacted MCP disclosure, комментарий, обязательная причина отказа, audit-only resolved state и shareable approval routes; desktop/mobile Browser QA пройден | UX-111/UX-112 проверены на стенде. Нужны реальные устройства, экранный диктор, операторы OIDC и проверка удобства |
 | UX-108 | Основной scope готов | Трёхшаговый wizard, один безопасный default-agent, явный reorder, optional knowledge, summary/readiness, priority presets, journal-default и advanced disclosure; desktop/mobile Browser QA пройден | Реальный coordinator/worker e2e, реальные устройства, screen reader и operator usability-test входят в release gate |
 | UX-109 | Выявленные дефекты исправлены | Ранее 36 route/viewport checks без overflow; Fleet и fixed bottom nav исправлены; сентябрьский populated Process проверен на 1280/390 px | Повтор полной матрицы после редизайна, реальные устройства, populated Quality и сложные Process fixtures |
 | UX-110 | Основной scope готов | Аватар открывает меню; logout явный; декоративный topbar control удалён; 15 системных `prompt/confirm` заменены единым product dialog с точным объектом, последствиями, восстановлением и optional/required reason; desktop/mobile Browser QA пройден | Реальные устройства, screen reader и operator usability-test входят в release gate |
 
 #### Выделенные остатки согласований
 
-Эти задачи конкретизируют `UX-107`. `UX-111` нужен до многопользовательского пилота; `UX-112` — до обещания полного audit archive. Исторический scope базового inbox не считается равным этим расширениям.
+Эти задачи расширяют `UX-107`. Журнал хранит отдельные голоса операторов. До многопользовательского пилота ещё нужно проверить вход и полномочия реальных участников.
 
 | ID | Приоритет / статус | Задача и критерий приёмки | Зависимости | Исполнитель / размер |
 |---|---|---|---|---|
 | UX-111 | P0 / реализовано, проверено локально | [Сохранённый срок](./mcp-risk-tier-approvals.md#срок-и-конкурирующие-решения) одинаков на разных репликах, в API и в аудите. Проверены гонки на SQLite и PostgreSQL. Обязательное поле существовало ранее, при обновлении сохраняется исходное значение | UX-107, SQLite/PostgreSQL stores, policy engine | Backend + QA / M |
-| UX-112 | P1 / запланировано | Добавить cursor API полного журнала решений и UI поиска по объекту/периоду/статусу; история за пределами overview event window доступна в рамках RBAC, без пропусков/дублей при пагинации | UX-107, audit store, project RBAC | Backend + frontend + QA / M–L |
+| UX-112 | P1 / реализовано, проверено локально | [Журнал решений](./api.md#журнал-решений) с поиском по объекту, периоду, типу и статусу. В выдаче доступны ранние голоса в пределах прав проекта. Пагинация проверена на SQLite и PostgreSQL | UX-107, audit store, project RBAC | Backend + frontend + QA / M–L |
 
 #### Детализация задач 1.8
 
@@ -745,7 +745,7 @@ SP-201–SP-206 перенесены из прежнего P1 в P2. В рабо
 1. Зафиксировать события UX-306 и протокол UX-307; закончить реальные проверки 1.8 с операторами OIDC до многопользовательских согласований. Найденные дефекты исправляются в исходных задачах.
 2. Собрать P0 UX-207 для OpenRouter/нужных tools; внешний agent flow — P1 CLD-006; реестр, API и формы разрабатываются согласованно. Использовать готовые shell/forms без ожидания всего UX-201.
 3. Квалифицировать текущий USE-002, поставить установку USE-009 и документный flow USE-003/UX-206; читаемый результат USE-004 и принятие входят в USE-001 и пилот SP-102.
-4. После первого полезного сценария завершать UX-201/UX-202/UX-203/UX-204, guard остальных форм UX-210, Infrastructure UX-208 и общий язык UX-209 по измеренным препятствиям. UX-112 нужен до обещания полного audit archive.
+4. После первого полезного сценария завершать UX-201/UX-202/UX-203/UX-204, guard остальных форм UX-210, Infrastructure UX-208 и общий язык UX-209 по измеренным препятствиям. Журнал UX-112 доступен для анализа решений.
 5. UX-301–UX-305 остаются P2. Первичные измерения и проверки UX-306/UX-307 уже входят в P0.
 
 ## Полная карта приоритетов открытых задач
@@ -768,7 +768,7 @@ SP-201–SP-206 перенесены из прежнего P1 в P2. В рабо
 | P1 — внешние подключения | CLD-006–CLD-008, CON-002/CON-104; P1 UX-207 | A2A performer, advisor, второй inference/SaaS, один прикладной connector |
 | P1 — developer/channel расширения | FB-010/FB-011 | Remote Git writes/CI, второй мессенджер и расширенные типы сообщений после первого среза |
 | P1 — корпоративные процессы | SP-003/SP-004, оставшиеся роли SP-101, SP-103–SP-105, CON-101–CON-103 | Lifecycle/KPI и следующие packs; USE-005/USE-006 gates сохраняются |
-| P1 — authoring/admin | UX-112, UX-201–UX-204, UX-208–UX-210; остаток UX-205 | Полный audit archive и измеренные препятствия |
+| P1 — authoring/admin | UX-201–UX-204, UX-208–UX-210, остаток UX-205 | Препятствия, подтверждённые при наблюдении за работой |
 | P2 | SP-106, SP-201–SP-206, SP-301/SP-302, UX-301–UX-305 | Demand/owner/data/connectors до расширения |
 | До production | OPS-101–OPS-105 | Qualification конкретного deployment/DR до cutover |
 | Watch | EXP-401–EXP-403 | Прежние entry conditions |

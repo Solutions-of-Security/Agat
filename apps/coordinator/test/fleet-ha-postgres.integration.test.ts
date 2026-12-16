@@ -423,6 +423,38 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     await migratePostgresSchemaAndAdmit();
   });
 
+  it("paginates approval history across replicas within tenant RLS", () => {
+    const project = "archive-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-approval-history-"));
+    const a = store(project + "-a", dir), b = store(project + "-b", dir);
+    try {
+      a.createProject({ id: project, name: project });
+      const add = (i: number) => a.recordPlatformEvent("approval.decision.recorded", "Decision", {
+        projectId: project, kind: "stage", approvalId: "stage:s-" + i, runId: "r-" + i, stageId: "s-" + i,
+        actor: "Reviewer", decision: "reject", reason: "Check", snapshot: { runName: "Реестр" },
+      }).id;
+      const ids = a.atomic(() => Array.from({ length: 70 }, (_, i) => String(add(i))));
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.equal(b.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'approval.decision.recorded'").all(project).length, 0);
+        assert.throws(() => b.listApprovalHistory(project, new URLSearchParams()), /Проект не найден/);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const params = new URLSearchParams({ limit: "35", q: "РЕЕСТР", status: "rejected" });
+        const first = a.listApprovalHistory(project, params);
+        assert.ok(first.nextCursor);
+        params.set("cursor", first.nextCursor);
+        const second = b.listApprovalHistory(project, params);
+        assert.equal(second.nextCursor, null);
+        assert.deepEqual([...first.items, ...second.items].map(item => item.id), ids.reverse());
+      });
+    } finally {
+      a.close(); b.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("serializes MCP decisions and keeps the original deadline across real coordinator replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "vote-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-votes-"));
