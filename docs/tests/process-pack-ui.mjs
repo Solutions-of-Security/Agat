@@ -9,6 +9,7 @@ import { AgatStore } from "../../apps/coordinator/src/database.ts";
 import { loadConfig } from "../../apps/coordinator/src/config.ts";
 import { createCoordinatorServer } from "../../apps/coordinator/src/server.ts";
 import { getInternalReportPack } from "../../apps/coordinator/src/process-packs.ts";
+import { exerciseReportTasks } from "./report-task-ui-steps.mjs";
 import { exerciseReportDecision, exerciseDecisionChunkFailure } from "./report-decision-ui-steps.mjs";
 import { exerciseReportEvalHandoff, exerciseEvalChunkFailure } from "./report-eval-ui-steps.mjs";
 
@@ -147,24 +148,43 @@ try {
     await page.screenshot({ path: path.join(screenshotDir, `agat-pack-v2-${projectId}-request.png`), fullPage: false });
     assert.ok((await dialog.boundingBox()).width <= viewport.width);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+    const reportEndpoint = `${apiBase}/api/v1/processes/${ownInstallation.processId}/report-tasks`;
+    let sends = 0;
+    const loseConfirmation = async route => {
+      sends++;
+      const response = await route.fetch();
+      assert.equal(response.status(), 201);
+      await route.fulfill({ status: 201, json: {} });
+    };
+    await page.route(reportEndpoint, loseConfirmation);
     await dialog.getByRole("button", { name: "Запустить отчёт", exact: true }).click();
+    await dialog.getByRole("button", { name: "Проверить отправку", exact: true }).click();
+    await dialog.getByRole("button", { name: "Открыть запуск", exact: true }).click();
+    await page.unroute(reportEndpoint, loseConfirmation);
+    assert.equal(sends, 1);
     await page.waitForURL(/#runs\//);
     const ownRunId = new URL(page.url()).hash.split("/")[1];
     assert.equal(JSON.parse(store.getRun(ownRunId, projectId).input).period, "Июль и август 2026");
-    let sourceMarker;
-    for (const role of getInternalReportPack(2).roles) {
-      const lease = store.leaseNext(node); assert.ok(lease); assert.equal(lease.agent.id, ownInstallation.agentIds[role.id]);
-      const retrieved = store.searchKnowledge(node, lease.leaseId, { queries: [{ embeddingModel: pack.defaults.embeddingModel, collectionIds: [ownCollection.id], vector: [1, 0, 0] }] });
-      sourceMarker = retrieved.hits[0].marker;
-      store.completeLease(node, lease.leaseId, role.id === "reviewer" ? JSON.stringify({ schemaVersion: "business-report.v1", status: "ready", summary: "Объём заявок вырос",
-        claims: [{ id: "counts", text: "100 → 120 заявок", sourceRefs: [sourceMarker] }],
-        calculations: [{ id: "growth", operation: "percent_change", operands: [100, 120], result: 20, sourceRefs: [sourceMarker] }], artifactRefs: [], limitations: ["Причины изменений неизвестны"] }) : `100 → 120 [${sourceMarker}].`);
+    async function completeReport(runId, installation = ownInstallation, autoApprove = true) {
+      let sourceMarker;
+      for (const role of getInternalReportPack(installation.version).roles) {
+        const lease = store.leaseNext(node); assert.ok(lease); assert.equal(lease.agent.id, installation.agentIds[role.id]);
+        assert.equal(lease.run.id, runId);
+        const retrieved = store.searchKnowledge(node, lease.leaseId, { queries: [{ embeddingModel: pack.defaults.embeddingModel, collectionIds: [ownCollection.id], vector: [1, 0, 0] }] });
+        sourceMarker = retrieved.hits[0].marker;
+        store.completeLease(node, lease.leaseId, role.id === "reviewer" ? JSON.stringify({ schemaVersion: "business-report.v1", status: "ready", summary: "Объём заявок вырос",
+          claims: [{ id: "counts", text: "100 → 120 заявок", sourceRefs: [sourceMarker] }],
+          calculations: [{ id: "growth", operation: "percent_change", operands: [100, 120], result: 20, sourceRefs: [sourceMarker] }], artifactRefs: [], limitations: ["Причины изменений неизвестны"] }) : `100 → 120 [${sourceMarker}].`);
+      }
+      if (!autoApprove) return { sourceMarker };
+      assert.equal(store.getRun(runId, projectId).status, "waiting_approval");
+      assert.equal(store.listRunArtifacts(runId).length, 0);
+      const ownApproval = store.getRun(runId, projectId).stages.find(stage => stage.status === "waiting_approval");
+      assert.equal((await context.request.post(`${apiBase}/api/v1/approvals/${ownApproval.id}`, { headers, data: { decision: "approve" } })).status(), 204);
+      const artifact = store.listRunArtifacts(runId).find(item => item.name === "internal-report.md"); assert.ok(artifact);
+      return { artifact, sourceMarker };
     }
-    assert.equal(store.getRun(ownRunId, projectId).status, "waiting_approval");
-    assert.equal(store.listRunArtifacts(ownRunId).length, 0);
-    const ownApproval = store.getRun(ownRunId, projectId).stages.find(stage => stage.status === "waiting_approval");
-    assert.equal((await context.request.post(`${apiBase}/api/v1/approvals/${ownApproval.id}`, { headers, data: { decision: "approve" } })).status(), 204);
-    const ownArtifact = store.listRunArtifacts(ownRunId).find(item => item.name === "internal-report.md"); assert.ok(ownArtifact);
+    const { artifact: ownArtifact, sourceMarker } = await completeReport(ownRunId);
     const ownDownload = await context.request.get(`${apiBase}/api/v1/artifacts/${ownArtifact.id}/download`, { headers });
     assert.equal(ownDownload.status(), 200); assert.ok((await ownDownload.text()).includes(`documentId=${ownDocument.id}`));
     await page.reload();
@@ -207,9 +227,11 @@ try {
     assert.equal(await dialog.getByLabel("Версия пакета", { exact: true }).inputValue(), "2");
     assert.equal(await dialog.getByRole("checkbox", { name: new RegExp(`My report sources ${projectId}`) }).isChecked(), true);
     assert.equal(store.listProcesses(projectId).length, 2);
+    await exerciseReportTasks({ page, base, browser, webDistPath, store, node, projectId, dialog, reportEndpoint, ownRunId, completeReport, screenshotDir });
+    await page.unrouteAll({ behavior: "wait" });
     assert.equal(await page.locator("vite-error-overlay").count(), 0);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${projectId}: ${base} · v1/v2 install/update/rollback -> CSV -> validated report -> exact DOCX/PDF -> decision/manual task -> reviewed Golden import/stale-context refresh/lost-response retry -> dataset v1 lineage -> exact source; no unexpected console errors`);
+    console.log(`PASS ${projectId}: ${base} · v1/v2/v3/v4 pilot, verified table cells and wrong-group refusal, receipts, repeat and rework, metrics, install/update/rollback -> CSV -> validated report -> exact DOCX/PDF -> decision/manual task -> reviewed Golden import/stale-context refresh/lost-response retry -> dataset v1 lineage -> exact source; no unexpected console errors`);
     await context.close();
   }
 } catch (error) {

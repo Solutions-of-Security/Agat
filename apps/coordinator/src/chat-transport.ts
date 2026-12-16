@@ -1,0 +1,152 @@
+import { createHash, createHmac } from "node:crypto";
+import { a2aHttpRequest } from "./a2a-transport.js";
+
+export interface ChatConfig {
+  enabled: boolean;
+  telegram?: { project: string; installation: string; token: string; secret: string };
+  callback?: { project: string; url: string; secret: string };
+}
+
+function validProject(id: string | undefined): id is string {
+  return Boolean(id && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id));
+}
+
+/** Secrets are read from the coordinator environment, never chat records or worker leases. */
+export function chatConfig(env: NodeJS.ProcessEnv): ChatConfig {
+  const config: ChatConfig = { enabled: env.AGAT_CHAT_ENABLED === "true" };
+  if (!config.enabled) return config;
+  const token = env.AGAT_TELEGRAM_BOT_TOKEN;
+  const secret = env.AGAT_TELEGRAM_WEBHOOK_SECRET;
+  const project = env.AGAT_TELEGRAM_PROJECT_ID;
+  if (token || secret || project) {
+    if (!token || !/^[1-9]\d{0,19}:[A-Za-z0-9_-]{24,200}$/.test(token)
+        || !secret || !/^[A-Za-z0-9_-]{32,256}$/.test(secret) || !validProject(project)) {
+      throw new Error("Проверьте AGAT_TELEGRAM_BOT_TOKEN, AGAT_TELEGRAM_WEBHOOK_SECRET и AGAT_TELEGRAM_PROJECT_ID");
+    }
+    config.telegram = { project, token, secret, installation: token.split(":")[0]! };
+  }
+  const callbackUrl = env.AGAT_CHAT_CALLBACK_URL;
+  const callbackSecret = env.AGAT_CHAT_CALLBACK_SECRET;
+  const callbackProject = env.AGAT_CHAT_CALLBACK_PROJECT_ID;
+  if (callbackUrl || callbackSecret || callbackProject) {
+    const url = callbackUrl && URL.canParse(callbackUrl) ? new URL(callbackUrl) : null;
+    if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash
+        || !callbackSecret || callbackSecret.length < 32 || !validProject(callbackProject)) {
+      throw new Error("Проверьте AGAT_CHAT_CALLBACK_URL, AGAT_CHAT_CALLBACK_SECRET и AGAT_CHAT_CALLBACK_PROJECT_ID");
+    }
+    config.callback = { project: callbackProject, url: url.href, secret: callbackSecret };
+  }
+  return config;
+}
+
+export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+export interface TelegramInput { userId: string; updateId: string; messageId: string; date: number; text: string }
+type ObjectRecord = Record<string, unknown>;
+export const record = (input: unknown): ObjectRecord =>
+  input && typeof input === "object" && !Array.isArray(input) ? input as ObjectRecord : {};
+const positiveId = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
+
+export function telegramInput(body: unknown): TelegramInput | null {
+  const update = record(body);
+  const message = record(update.message);
+  const from = record(message.from);
+  const chat = record(message.chat);
+  if (!positiveId(message.date) || !Number.isSafeInteger(update.update_id) || Number(update.update_id) < 0
+      || !positiveId(message.message_id) || chat.type !== "private" || !positiveId(from.id)
+      || from.id !== chat.id || from.is_bot !== false || message.message_thread_id !== undefined
+      || message.business_connection_id !== undefined || message.sender_chat !== undefined
+      || typeof message.text !== "string" || !message.text.trim() || message.text.length > 8192) return null;
+  return { userId: String(from.id), updateId: String(update.update_id), messageId: String(message.message_id), date: Number(message.date), text: message.text.trim() };
+}
+
+// Split without breaking surrogate pairs; the limit is conservative in UTF-16 as well.
+export function splitTelegram(text: string): string[] {
+  const parts: string[] = [];
+  let part = "";
+  for (const codepoint of text) {
+    if (part.length + codepoint.length > 4096) { parts.push(part); part = ""; }
+    part += codepoint;
+  }
+  if (part) parts.push(part);
+  return parts;
+}
+
+export interface ChatEvent {
+  version: 1;
+  eventId: string;
+  sequence: number;
+  type: string;
+  projectId: string;
+  conversationId: string;
+  turnId: string | null;
+  runId: string | null;
+}
+
+export interface Delivery {
+  event: ChatEvent;
+  telegram?: { recipient: string; text: string };
+}
+export type Outcome = { status: "delivered" | "dead-letter" | "unknown" | "retry"; delaySeconds?: number };
+export type ChatSender = (delivery: Delivery, beforeSend: () => void) => Promise<Outcome>;
+
+const policy = { allowLoopback: false, maxResponseBytes: 64 * 1024, timeoutMs: 10_000 };
+type PostJson = (url: string, body: string, headers: Record<string, string>, beforeSend: () => void) => ReturnType<typeof a2aHttpRequest>;
+const postJson: PostJson = (url, body, headers, beforeSend) => a2aHttpRequest(url, {
+  method: "POST", signal: AbortSignal.timeout(12_000), headers: { accept: "application/json", "content-type": "application/json", ...headers }, body, beforeSend,
+}, policy);
+
+function parseBody(body: Buffer): ObjectRecord {
+  try { return record(JSON.parse(body.toString("utf8"))); } catch { return {}; }
+}
+
+function retryDelay(value: unknown): number | undefined {
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
+}
+
+export function createChatSender(config: ChatConfig, post = postJson): ChatSender {
+  return async ({ event, telegram }, beforeSend) => {
+    if (telegram) {
+      const bot = config.telegram;
+      if (!bot || bot.project !== event.projectId) return { status: "dead-letter" };
+      const response = await post(`https://api.telegram.org/bot${bot.token}/sendMessage`, JSON.stringify({
+        chat_id: telegram.recipient, text: telegram.text, protect_content: true, link_preview_options: { is_disabled: true },
+      }), {}, beforeSend);
+      const payload = parseBody(response.body);
+      if (response.status === 429 || payload.error_code === 429) {
+        return { status: "retry", delaySeconds: retryDelay(record(payload.parameters).retry_after ?? response.headers["retry-after"]) };
+      }
+      if (response.status === 200 && payload.ok === true && positiveId(record(payload.result).message_id)) return { status: "delivered" };
+      if (response.status >= 500 || response.status === 408 || response.status === 200 && payload.ok !== false) return { status: "unknown" };
+      return { status: "dead-letter" };
+    }
+    const callback = config.callback;
+    if (!callback || callback.project !== event.projectId) return { status: "dead-letter" };
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const body = JSON.stringify(event);
+    const signature = createHmac("sha256", callback.secret).update(timestamp + "." + body).digest("hex");
+    const response = await post(callback.url, body, {
+      "x-agat-timestamp": timestamp, "x-agat-signature": "sha256=" + signature, "idempotency-key": event.eventId,
+    }, beforeSend);
+    if (response.status >= 200 && response.status < 300) return { status: "delivered" };
+    if (response.status >= 500 || response.status === 429 || response.status === 408) {
+      const header = response.headers["retry-after"];
+      return { status: "retry", delaySeconds: retryDelay(header) ?? (header ? retryDelay((Date.parse(header) - Date.now()) / 1000) : undefined) };
+    }
+    return { status: "dead-letter" };
+  };
+}
+
+/** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
+export async function registerWebhook(bot: NonNullable<ChatConfig["telegram"]>, origin: string, beforeSend: () => void, post = postJson): Promise<void> {
+  const url = new URL("/api/v1/chat/telegram/webhook", origin);
+  if (url.protocol !== "https:") throw new Error("Для Telegram требуется публичный HTTPS origin");
+  try {
+    const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
+      url: url.href, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
+    }), {}, beforeSend);
+    const payload = parseBody(response.body);
+    if (response.status === 200 && payload.ok === true && payload.result === true) return;
+  } catch { /* No upstream URL, token or response in the API error. */ }
+  throw new Error("Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
+}

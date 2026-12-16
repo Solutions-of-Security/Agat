@@ -1,4 +1,6 @@
 import type { CoordinatorConfig } from "./config.js";
+import { providerCredentialsKey } from "./credentials.js";
+import { isLocal } from "./model-providers.js";
 
 import { DEPLOYMENT_CONTRACT_VERSION, type DeploymentProfile, type AuthenticationMode, type DeploymentOperation, type DeploymentCapability, type DeploymentSnapshot } from "./deployment-contract.js";
 export type { DeploymentProfile, AuthenticationMode, DeploymentOperation, DeploymentCapability, DeploymentSnapshot } from "./deployment-contract.js";
@@ -6,6 +8,8 @@ export type { DeploymentProfile, AuthenticationMode, DeploymentOperation, Deploy
 export interface DeploymentDependencies {
   runtime: { mode: "database" | "temporal"; connected: boolean };
   sandbox?: { available: boolean; networkPolicyEnforced: boolean } | null;
+  projectId?: string;
+  managedTools?: { workspace: boolean; stdio: boolean };
   localIdentityAvailable?: boolean;
   localIdentityInitialized?: boolean;
 }
@@ -63,11 +67,17 @@ export function deploymentSnapshot(config: CoordinatorConfig, dependencies: Depl
   capability("wasi", "Изолированные WASI tools", config.mcpEnabled && dependencies.sandbox?.available === true, "sandbox_unavailable", "Нужны MCP gateway и доступный sandbox executor.");
   capability("container", "Изолированные OCI tools", config.mcpEnabled && dependencies.sandbox?.available === true && dependencies.sandbox.networkPolicyEnforced,
     dependencies.sandbox?.available ? "network_policy_unverified" : "sandbox_unavailable", "Нужны sandbox executor и подтверждённое исполнение NetworkPolicy.");
-  capability("workspace", "Workspace и выполнение команд", false, "workspace_not_implemented", "Выполнение команд в рабочем каталоге агента пока недоступно. Изолированный OCI tool не предоставляет такой каталог.");
-  capability("stdio", "MCP STDIO", false, "stdio_not_implemented", "Подключение MCP-серверов через STDIO пока недоступно.");
-  capability("chat", "Диалоговый бот", false, "chat_not_implemented", "Диалоговый бот и сохраняемая история переписки пока недоступны.");
-  capability("callbacks", "Result callbacks", false, "callbacks_not_implemented", "Автоматическая доставка результата на HTTPS callback пока недоступна. Статус запуска доступен в панели; A2A push настраивается отдельно.");
-  capability("cloudModels", "Облачные подключения моделей", false, "cloud_executor_not_implemented", "Облачного провайдера пока нельзя подключить через интерфейс. Ручная настройка endpoint на worker остаётся доступна.");
+  const isolated = config.mcpEnabled && dependencies.sandbox?.available === true && dependencies.sandbox.networkPolicyEnforced;
+  capability("workspace", "Проверка патчей Git", isolated && dependencies.managedTools?.workspace === true, "workspace_unavailable",
+    "Нужны изолированный OCI executor и синхронизированные inspect, diff, verify из одного образа проекта.");
+  capability("stdio", "MCP STDIO", isolated && dependencies.managedTools?.stdio === true, "stdio_unavailable",
+    "Нужны OCI executor с проверенной NetworkPolicy и разрешённый профиль MCP STDIO после синхронизации.");
+  const chatAvailable = Boolean(config.chat?.enabled && mode === "local" && identityReady && config.stateStoreDriver === "sqlite");
+  capability("chat", "Личные диалоги", chatAvailable, "chat_disabled", "Включите AGAT_CHAT_ENABLED при локальном входе и SQLite. Для Telegram дополнительно настройте бота и привязку пользователя.");
+  capability("callbacks", "Уведомления о результатах диалогов", chatAvailable && Boolean(config.chat?.callback && config.chat.callback.project === dependencies.projectId), "callbacks_disabled", "Для диалогов настройте разрешённый HTTPS callback и ключ подписи.");
+  capability("cloudModels", "Облачные подключения моделей",
+    Boolean(config.modelEndpoints?.some(s => s.startsWith("https://") && !isLocal(s)) && providerCredentialsKey(config.credentialsKey, config.adminToken)),
+    "cloud_executor_disabled", "Задайте разрешённые HTTPS-адреса AGAT_MODEL_ENDPOINTS и отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов.");
   capability("productionHa", "Production HA qualification", false, "qualification_required", "Конфигурация не доказывает HA/DR. Нужны evidence и OPS gates выбранного контура.");
   return { contractVersion: DEPLOYMENT_CONTRACT_VERSION, profile,
     label: { "single-user": "Однопользовательский", lite: "Лёгкий многопользовательский", durable: "Durable", "production-ha": "Production HA" }[profile],

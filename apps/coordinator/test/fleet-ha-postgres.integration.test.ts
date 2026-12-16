@@ -192,9 +192,13 @@ function startObservedCallerWorker(input: { coordinator: string; token: string; 
 }
 
 
-async function eventually(check: () => Promise<boolean>, message: string): Promise<void> {
+async function eventually<T>(check: () => Promise<T>, message: string): Promise<NonNullable<T>> {
   const deadline = performance.now() + 5_000;
-  while (performance.now() < deadline) { if (await check()) return; await delay(20); }
+  while (performance.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await delay(20);
+  }
   assert.fail(message);
 }
 
@@ -376,8 +380,7 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
     const assertReady = () => { assert.equal(job().status, "completed"); assert.equal(doc().status, "ready"); assert.equal(indexed(), results.length); };
     const recover = async () => {
       first.heartbeatNode(worker.id, {}); first.maintenanceTick();
-      let replacement: ReturnType<typeof first.leaseKnowledgeEmbedding> = null;
-      await eventually(async () => { replacement = first.leaseKnowledgeEmbedding(worker.id); return replacement !== null; },
+      const replacement = await eventually(async () => first.leaseKnowledgeEmbedding(worker.id),
         "Embedding replacement was not available after maintenance");
       assert.ok(replacement); assert.notEqual(replacement.leaseId, lease.leaseId);
       assert.equal(first.renewKnowledgeEmbeddingLease(worker.id, lease.leaseId), false);
@@ -415,6 +418,40 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("isolates server model revisions and usage across project roles and coordinator replicas", async () => {
+    const suffix = randomUUID().slice(0,8), project = "models-" + suffix;
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-models-"));
+    const endpoint = "http://127.0.0.1:11434";
+    const replica = (id: string) => new AgatStore(":postgresql:",{
+      ...storeOptions(id + suffix,artifacts),modelEndpoints:[endpoint],
+    });
+    const a = replica("provider-a-"), b = replica("provider-b-");
+    try {
+      a.createProject({id:project,name:project});
+      const c = runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const created = a.modelConnections.create(project,{name:"server",endpoint,provider:"ollama",model:"alpha"},"owner");
+        a.modelConnections.limits(project,{budgetMicros:1000,runMicros:100},"owner");
+        const agent = a.createAgent({name:"writer",role:"editor",systemPrompt:"Edit",model:created.reference},project);
+        a.createRun({name:"draft",input:"Hello",agentIds:[String(agent.id)],approvalRequired:false},project);
+        return created;
+      });
+      assert.equal(b.modelConnections.resolve(project,c.reference).model,"alpha");
+      const lease = b.leaseServerModel();
+      assert.equal(lease?.agent.model,c.reference+":1");
+      assert.equal(a.leaseServerModel(),null);
+      a.modelConnections.update(project,c.id,{revision:1,enabled:false},"owner");
+      await assert.rejects(b.modelConnections.execute(lease!,AbortSignal.timeout(1000)),/отключено/);
+      b.failLease("__agat_server_models__", lease!.leaseId, "disabled");
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.deepEqual(b.modelConnections.list(project), []);
+        assert.equal(b.modelConnections.summary(project).budgetMicros,0);
+        assert.equal(b.modelConnections.summary(project).audit.length,0);
+      });
+    } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
   });
 
   it("releases the remaining resources in order after a worker drain fails", async () => {
@@ -461,6 +498,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.getProcessPackHistory(pack.id, project).length, 2);
       const fileCollection = String(first.createKnowledgeCollection({ name: "Coverage", embeddingModel: project }, project).id);
       const document = await first.uploadKnowledgeDocument(fileCollection, { name: "Mixed.pdf", mediaType: "application/pdf", contentBase64: pdfFile(["Evidence", "", "Other evidence"]).toString("base64") }, project);
+      assert.ok("id" in document && typeof document.id === "string" && "status" in document);
       assert.equal(document.status, "review_required");
       const review = fixtureExtractionReview(document);
       const reviewRequest = (index: number, tenant = project, body = review) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/knowledge/documents/${document.id}/review-extraction`, {
@@ -546,7 +584,39 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(new Set(reused.map(document => document.id)).size, 1);
       assert.equal(Number(first.db.prepare("SELECT COUNT(*) AS count FROM knowledge_embedding_jobs WHERE document_id = ?").get(String(reused[0]!.id))!.count), 1);
       assert.equal(first.listEvents(0, 200, project).filter(event => event.type === "knowledge.document.queued" && JSON.stringify(event.data).includes(String(reused[0]!.id))).length, 1);
+      const single = getInternalReportPack(3);
+      const release = await post(0, "install", { ...options, version: 3, manifestSha256: single.manifestSha256 });
+      assert.equal(release.status, 201);
+      const singleInstall = (await release.json() as ProcessPackPreview).installation!;
+      assert.deepEqual(Object.keys(singleInstall.agentIds), ["reviewer"]);
+      const activation = await post(1, "activate", { version: 3, manifestSha256: single.manifestSha256, expectedActiveManifestSha256: legacy.manifestSha256 });
+      assert.equal(activation.status, 200); await activation.arrayBuffer();
+      const requestId = randomUUID();
+      const taskUrl = (i: number) => `http://127.0.0.1:${children[i]!.port}/api/v1/processes/${singleInstall.processId}/report-tasks`;
+      const taskHeaders = (tenant = project) => ({ "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant });
+      const scopedRequest = JSON.stringify({ ...JSON.parse(single.sample.input),
+        schemaVersion: "report-request.v2", requiredSourceTerms: ["Склад"] });
+      const createTask = (index: number, input = scopedRequest) => fetch(taskUrl(index), {
+        method: "POST", headers: taskHeaders(), signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ requestId, manifestSha256: single.manifestSha256, input, startMode: "queue" }),
+      });
+      const parallel = await Promise.all([0, 1, 0, 1].map(index => createTask(index)));
+      const receipts = await Promise.all(parallel.map(r => r.json() as Promise<{runId: string; instanceId: string; created: boolean}>));
+      assert.deepEqual(parallel.map(r => r.status).sort(), [200, 200, 200, 201], JSON.stringify(receipts));
+      assert.equal(new Set(receipts.map(r => r.runId)).size, 1);
+      const receipt = receipts[0]!;
+      const getTask = (suffix: string, tenant = project) => fetch(taskUrl(1) + suffix, { headers: taskHeaders(tenant), signal: AbortSignal.timeout(20000) });
+      assert.deepEqual(await (await getTask("/requests/" + requestId)).json(), { receipt: { ...receipt, created: false } });
+      assert.deepEqual(await (await getTask("/requests/" + requestId, foreign)).json(), { receipt: null });
+      assert.equal((await getTask("", foreign)).status, 404);
+      const counters = await (await getTask("")).json() as Record<string, number>;
+      assert.equal(counters.tasks, 1); assert.equal(counters.attempts, 1); assert.equal(counters.inProgress, 1);
+      assert.equal(first.getRun(receipt.runId, project)?.input, scopedRequest);
+      assert.equal((await createTask(1, JSON.stringify({ ...JSON.parse(scopedRequest), requiredSourceTerms: ["Доставка"] }))).status, 409);
+      first.cancelProcessInstance(receipt.instanceId, project);
+      assert.equal(((await (await getTask("")).json()) as Record<string, number>).cancelledAttempts, 1);
       enterPostgresTenantScope(foreign);
+      assert.equal(first.db.prepare("SELECT * FROM report_pilot_runs WHERE project_id = ?").all(project).length, 0);
       assert.equal(first.db.prepare("SELECT * FROM process_pack_history WHERE project_id = ?").all(project).length, 0);
       assert.equal(first.db.prepare("UPDATE process_pack_installations SET installation_json = installation_json WHERE project_id = ?").run(project).changes, 0);
     } finally {
@@ -2858,8 +2928,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
             f.first.completeLease(f.worker.id, f.lease.leaseId, "RENEWED OWNER");
           } else {
             f.first.maintenanceTick(); f.first.heartbeatNode(f.worker.id, {});
-            let replacement: ReturnType<typeof f.first.leaseNext> = null;
-            await eventually(async () => { replacement = f.first.leaseNext(f.worker.id); return replacement !== null; },
+            const replacement = await eventually(async () => f.first.leaseNext(f.worker.id),
               "Replacement stage lease remained unavailable after expiry");
             assert.ok(replacement); assert.notEqual(replacement.leaseId, f.lease.leaseId);
             assert.equal(f.first.renewLease(f.worker.id, f.lease.leaseId), false);
@@ -2909,8 +2978,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           if ("recover" in f) await f.recover();
           else {
             f.first.maintenanceTick(); f.first.heartbeatNode(f.worker.id, {});
-            let replacement: ReturnType<typeof f.first.leaseNext> = null;
-            await eventually(async () => { replacement = f.first.leaseNext(f.worker.id); return replacement !== null; },
+            const replacement = await eventually(async () => f.first.leaseNext(f.worker.id),
               "Replacement lease remained unavailable after rejected renewal");
             assert.ok(replacement); assert.notEqual(replacement.leaseId, f.lease.leaseId);
             assert.equal(f.first.renewLease(f.worker.id, f.lease.leaseId), false);
@@ -3092,7 +3160,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         context.diagnostic(`Completion after maintenance: health=${"status" in health ? health.status : "timeout"}, run=${run.status}, expiryEvents=${f.expirationEvents().length}`);
         assert.equal(run.status, "completed");
         assert.equal((run.stages as Array<{ output: string }>)[0]!.output, "ADMITTED OUTPUT");
-        assert.equal(f.first.listRunArtifacts(f.run.id, f.project).length, 3);
+        assert.equal(f.first.getRunArtifacts(f.run.id, f.project)!.artifacts.length, 3);
         assert.equal(f.expirationEvents().length, 0);
         assert.ok("status" in health); assert.equal(health.status, 200);
       } finally { await f.close(); }
@@ -3182,7 +3250,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
             const result = await within(responsePromise, 5_000, "Terminal request did not finish after releasing the stage lock");
             assert.ok("value" in result);
             const stage = first.db.prepare("SELECT status, node_id, lease_id, output FROM stages WHERE id = ?").get(lease.stage.id)!;
-            const records = first.listRunArtifacts(run.id, project);
+            const records = first.getRunArtifacts(run.id, project)!.artifacts;
             context.diagnostic(`${action}/${race}: wait=${blockedAt}, HTTP ${result.value.status}, stage=${String(stage.status)}, artifacts=${records.length}`);
             assert.equal(result.value.status, race === "renewal" ? 200 : 400);
             if (race === "renewal") {
@@ -3203,21 +3271,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
               first.completeLease(other.id, replacementId, "CURRENT OUTPUT", [{ name: "current.txt", content: "CURRENT ARTIFACT" }]);
             } else {
               first.maintenanceTick(); first.heartbeatNode(worker.id, {}); first.heartbeatNode(other.id, {});
-              let replacement: ReturnType<typeof first.leaseNext> = null, replacementOwner = other.id;
-              await eventually(async () => {
+              const { replacement, replacementOwner } = await eventually(async () => {
                 // Retry routing can prefer the other eligible worker.
                 for (const candidate of [other, worker]) {
-                  replacement = first.leaseNext(candidate.id);
-                  if (replacement) { replacementOwner = candidate.id; return true; }
+                  const replacement = first.leaseNext(candidate.id);
+                  if (replacement) return { replacement, replacementOwner: candidate.id };
                 }
-                return false;
+                return null;
               }, "Replacement lease remained unavailable after releasing the terminal request lock");
               assert.ok(replacement); assert.equal(replacement.run.id, run.id);
               assert.notEqual(replacement.leaseId, lease.leaseId);
               first.completeLease(replacementOwner, replacement.leaseId, "CURRENT OUTPUT", [{ name: "current.txt", content: "CURRENT ARTIFACT" }]);
             }
             assert.equal(first.getRun(run.id, project)!.status, "completed");
-            assert.equal(first.listRunArtifacts(run.id, project).length, 3);
+            assert.equal(first.getRunArtifacts(run.id, project)!.artifacts.length, 3);
           } finally {
             await writer.query("ROLLBACK").catch(() => {}); await child?.stop(); await Promise.allSettled(pending);
             await writer.end(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
@@ -3268,7 +3335,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           const previous = boundary === "idempotent retry" ? first.recordDecisionShadow(worker.id, lease.leaseId, payload) : undefined;
           const readObservation = () => JSON.parse(String(first.db.prepare("SELECT activity_json FROM stages WHERE id = ?")
             .get(lease.stage.id)!.activity_json)).decisionShadowObservation;
-          const events = () => first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'decision.shadow'").all(runId);
+          const events = () => first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'decision.shadow'").all(lease.run.id);
           child = await startCoordinatorProcess(coordinatorProcessEnvironment(instance, artifacts, {
             AGAT_KNOWLEDGE_SEARCH_EXECUTION: "sync", AGAT_DECISION_SHADOW_ENABLED: "true" }));
           const expires = Date.now() + 5_000;
@@ -3302,8 +3369,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           assert.deepEqual(saved, previous); assert.equal(eventCount, previous ? 1 : 0);
           assert.equal(first.renewLease(worker.id, lease.leaseId), false);
           first.maintenanceTick(); first.heartbeatNode(worker.id, {});
-          let replacement: ReturnType<typeof first.leaseNext> = null;
-          await eventually(async () => { replacement = first.leaseNext(worker.id); return replacement !== null; },
+          const replacement = await eventually(async () => first.leaseNext(worker.id),
             "Replacement shadow lease remained unavailable after maintenance");
           assert.ok(replacement);
           assert.notEqual(replacement.leaseId, lease.leaseId);
@@ -3882,7 +3948,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(db.getProcessInstance(String(instance.id), "default"), null);
         const approve = (runId: string) => {
           assert.equal(db.listRunArtifacts(runId).length, 0);
-          const approval = db.getRun(runId, project)!.stages.find(stage => stage.kind === "approval")!;
+          const stages = db.getRun(runId, project)!.stages;
+          assert.ok(Array.isArray(stages));
+          const approval = stages.find(stage => stage.kind === "approval");
+          assert.ok(approval && typeof approval.id === "string");
           db.decideApproval(approval.id, true, project);
           const artifact = db.listRunArtifacts(runId).find(item => item.kind === "sanitized_file")!;
           const download = db.getArtifactDownload(String(artifact.id), project)!;

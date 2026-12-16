@@ -1,0 +1,190 @@
+"""Stateless Git workspace. Only the pinned container can execute the test command."""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+
+PROTOCOL = "2025-11-25"
+ROOT = Path(__file__).resolve().parent
+MAX_FILE = 128 * 1024
+MAX_OUTPUT = 8192
+MAX_SNAPSHOT = 4 * 1024 * 1024
+MAX_PATCH = 128 * 1024
+PATH_PATTERN = r"^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$"
+
+
+def safe_path(path: str) -> str:
+    if not isinstance(path, str) or not re.fullmatch(PATH_PATTERN, path):
+        raise ValueError("invalid path")
+    if any(not part or part.startswith(".") for part in path.split("/")):
+        raise ValueError("invalid path")
+    return path
+
+
+def sha(data: str) -> str:
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def catalog(snapshot: dict) -> list[dict]:
+    commit = snapshot["baseCommit"]
+    path = {"type": "string", "pattern": PATH_PATTERN}
+    changes = {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+        "type": "object", "additionalProperties": False,
+        "properties": {"path": path, "beforeSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                       "text": {"type": "string", "minLength": 1, "maxLength": 65536}},
+        "required": ["path", "beforeSha256", "text"],
+    }}
+    tools = []
+    for name, description in (
+        ("inspect", "List files or read a UTF-8 file by path. Returns SHA-256 for edits."),
+        ("diff", "Preview a patch replacing editable files with full text ending in LF."),
+        ("verify", "Test a patch in a new isolated copy. Supply the same edits as for diff. Check passed and exitCode."),
+    ):
+        read = name == "inspect"
+        tools.append({
+            "name": name,
+            "description": f'{snapshot["repository"]} @ {commit}. {description}',
+            "inputSchema": {"type": "object", "additionalProperties": False,
+                            "properties": {"baseCommit": {"type": "string", "const": commit},
+                                           **({"path": path} if read else {"edits": changes})},
+                            "required": ["baseCommit"] if read else ["baseCommit", "edits"]},
+            "annotations": {"readOnlyHint": True} if read else {"idempotentHint": True} if name == "diff" else {},
+        })
+    return tools
+
+
+def limit_test() -> None:
+    for key, limit in ((resource.RLIMIT_CPU, 8), (resource.RLIMIT_NOFILE, 64),
+                       (resource.RLIMIT_NPROC, 32), (resource.RLIMIT_FSIZE, 256 * 1024),
+                       (resource.RLIMIT_CORE, 0)):
+        _, hard = resource.getrlimit(key)
+        value = min(limit, hard) if hard != resource.RLIM_INFINITY else limit
+        resource.setrlimit(key, (value, value))
+
+
+def run_test(snapshot: dict, files: dict[str, str]) -> dict:
+    # Reject accidental direct host execution. Isolation itself is enforced by
+    # the OCI executor, never by this check or the Python interpreter.
+    if sys.platform != "linux" or ROOT != Path("/opt/agat") or os.getuid() != 65532:
+        raise RuntimeError("container required")
+    command = [sys.executable, "-B", "-s", "-S", safe_path(snapshot["test"])]
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        directory = Path(tmp)
+        for name, text in files.items():
+            target = directory / safe_path(name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("x", encoding="utf-8", newline="") as stream:
+                stream.write(text)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(command, cwd=tmp, env={"LANG": "C.UTF-8"}, stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=err, start_new_session=True, preexec_fn=limit_test)
+            timed_out = False
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=1)
+            out.seek(0)
+            err.seek(0)
+            stdout, stderr = out.read(MAX_OUTPUT + 1), err.read(MAX_OUTPUT + 1)
+            truncated = max(len(stdout), len(stderr)) > MAX_OUTPUT
+            return {"command": command, "cwd": ".", "python": sys.version.split()[0],
+                    "exitCode": process.returncode, "timedOut": timed_out, "truncated": truncated,
+                    "stdout": stdout[:MAX_OUTPUT].decode("utf-8", "replace"),
+                    "stderr": stderr[:MAX_OUTPUT].decode("utf-8", "replace"),
+                    "passed": process.returncode == 0 and not timed_out and not truncated}
+
+
+def execute(snapshot: dict, tool: str, args: dict) -> dict:
+    if not isinstance(args, dict) or args.get("baseCommit") != snapshot["baseCommit"]:
+        raise ValueError("wrong base commit")
+    files = snapshot["files"].copy()
+    editable = set(snapshot["editable"])
+    result = {"contract": "agat.git-workspace.v1", "operation": tool,
+              "repository": snapshot["repository"], "baseCommit": snapshot["baseCommit"]}
+    if tool == "inspect":
+        if set(args) - {"baseCommit", "path"}:
+            raise ValueError("unexpected argument")
+        if "path" in args:
+            path = safe_path(args["path"])
+            return {**result, "path": path, "text": files[path],
+                    "sha256": sha(files[path]), "editable": path in editable}
+        return {**result, "files": sorted(files), "editable": sorted(editable), "test": snapshot["test"]}
+    if tool not in {"diff", "verify"} or set(args) != {"baseCommit", "edits"}:
+        raise ValueError("unsupported operation")
+    edits = args["edits"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 8:
+        raise ValueError("invalid edits")
+    changed = {}
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"path", "beforeSha256", "text"}:
+            raise ValueError("invalid edit")
+        path = safe_path(edit["path"])
+        if path not in editable or path == snapshot["test"] or path in changed:
+            raise ValueError("file not editable")
+        before, after = files[path], edit["text"]
+        if sha(before) != edit["beforeSha256"] or before == after:
+            raise ValueError("edit conflict")
+        if (not isinstance(after, str) or not after.endswith("\n") or "\x00" in after or "\r" in after
+                or len(after) > 65536 or len(after.encode()) > MAX_FILE):
+            raise ValueError("invalid replacement")
+        files[path] = after
+        changed[path] = {"beforeSha256": sha(before), "afterSha256": sha(after)}
+    # Git counts LF-delimited lines only. Other Unicode separators are file contents.
+    patch = "".join(line for p in sorted(changed) for line in difflib.unified_diff(
+        io.StringIO(snapshot["files"][p]).readlines(), io.StringIO(files[p]).readlines(), "a/" + p, "b/" + p))
+    if not patch or len(patch.encode()) > MAX_PATCH:
+        raise ValueError("oversized patch")
+    result.update(changes=changed, patch=patch, patchSha256=sha(patch))
+    if tool == "verify":
+        result.update(run_test(snapshot, files))
+    return result
+
+
+def main() -> None:
+    snapshot = json.loads((ROOT / "workspace.json").read_text("utf-8"))
+    state = "start"
+    while line := sys.stdin.buffer.readline(256 * 1024):
+        if not line.endswith(b"\n"):
+            raise ValueError("invalid frame")
+        request = json.loads(line.decode("utf-8"))
+        method = request["method"]
+        if method == "notifications/initialized" and state == "initialized":
+            state = "ready"
+            continue
+        answer = {"jsonrpc": "2.0", "id": request["id"]}
+        if method == "initialize" and state == "start":
+            answer["result"] = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "agat.git-workspace", "version": "1.0.0"}}
+            state = "initialized"
+        elif method == "tools/list" and state == "ready":
+            answer["result"] = {"tools": catalog(snapshot)}
+        elif method == "tools/call" and state == "ready":
+            try:
+                data = execute(snapshot, request["params"]["name"], request["params"]["arguments"])
+                answer["result"] = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                                    "isError": data.get("passed") is False}
+            except (KeyError, ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError):
+                answer["result"] = {"content": [{"type": "text", "text": "Workspace operation rejected. Check base, editable paths, hashes and limits."}], "isError": True}
+        else:
+            answer["error"] = {"code": -32601, "message": "Unsupported method or state"}
+        print(json.dumps(answer, ensure_ascii=False, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

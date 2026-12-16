@@ -4,6 +4,7 @@ import type { Agent, CreateAgentRequest } from "../types";
 import { Icon } from "./Icon";
 
 interface AgentDialogProps {
+  connections?: import("../types").ModelConnection[];
   open: boolean;
   agent: Agent | null;
   initialValue: CreateAgentRequest | null;
@@ -36,7 +37,7 @@ function copyRequest(request: CreateAgentRequest): CreateAgentRequest {
   };
 }
 
-export function AgentDialog({ open, agent, initialValue, agents, models, busy, error, onClose, onSubmit }: AgentDialogProps) {
+export function AgentDialog({ connections = [], open, agent, initialValue, agents, models, busy, error, onClose, onSubmit }: AgentDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<CreateAgentRequest>(emptyForm);
   const specialistCandidates = useMemo(
@@ -122,7 +123,17 @@ export function AgentDialog({ open, agent, initialValue, agents, models, busy, e
           />
           {agent ? <small className="field-hint">Действующая инструкция защищена от случайных изменений. Новая версия проходит проверку в разделе «Качество».</small> : null}
         </label>
-        <label className="field">
+        {connections.length > 0 && <label className="field">
+          <span>Подключение модели</span>
+          <select disabled={Boolean(agent)} value={form.model?.startsWith("connection:") ? form.model : ""}
+            onChange={e => setForm(prev => ({ ...prev, model:e.target.value || null,
+              runtime:"single", runtimeConfig:{profile:"tool_loop_v1",maxIterations:6} }))}>
+            <option value="">Модель на воркере</option>
+            {connections.map(c => <option key={c.reference} value={c.reference} disabled={!c.enabled}>{c.name} · {c.provider} / {c.model}{c.enabled ? "" : " · отключено"}</option>)}
+          </select>
+          {form.model?.startsWith("connection:") && <small>Текстовый шаг на сервере. Для поиска по знаниям и инструментов используйте воркер.</small>}
+        </label>}
+        {!form.model?.startsWith("connection:") && <label className="field">
           <span>Модель</span>
           <input
             value={form.model ?? ""}
@@ -134,12 +145,13 @@ export function AgentDialog({ open, agent, initialValue, agents, models, busy, e
           />
           <small className="field-hint">{agent ? "Смена модели доступна после успешной проверки качества." : "Оставьте пустым для автоматического выбора или укажите доступную модель."}</small>
           <datalist id="agat-model-options">
-            {models.map((model) => <option value={model} key={model} />)}
+            {models.filter(model=>!model.startsWith("connection:")).map((model) => <option value={model} key={model} />)}
           </datalist>
-        </label>
+        </label>}
         <label className="field">
           <span>Способ выполнения</span>
           <select
+            disabled={form.model?.startsWith("connection:")}
             value={form.runtime}
             onChange={(event) => setForm((current) => ({
               ...current,

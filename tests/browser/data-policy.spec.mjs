@@ -101,6 +101,8 @@ test("deployment permissions, document publication and protected start are expli
   await expect(decision).toContainText("Модель ответа: fixture-internal-answer");
   await page.screenshot({ path: testInfo.outputPath("protected-routed-fixture.png"), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+  // A live overview refresh may still be reading the fixture response during teardown.
+  await page.unrouteAll({ behavior: "wait" });
   expect(errors).toEqual([]);
 });
 

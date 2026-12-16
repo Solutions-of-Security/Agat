@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
 import {
   Client,
@@ -103,6 +104,7 @@ export interface McpDecisionActor {
 }
 
 export interface McpGatewayStore {
+  getMcpPolicySnapshot(projectId: string): { emergencyDeny: { enabled: boolean } };
   listMcpServers(projectId: string): Array<Record<string, unknown>>;
   createMcpServer(input: CreateMcpServerInput, projectId: string): Record<string, unknown>;
   updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string): Record<string, unknown> | null;
@@ -130,7 +132,7 @@ export interface McpGatewayStore {
   ): McpApprovalResult | null;
   rejectMcpToolCall(callId: string, projectId: string, actor: McpDecisionActor): boolean;
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
-  completeMcpToolCall(callId: string, result: unknown): void;
+  completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
   failMcpToolCall(callId: string, message: string): void;
   assertMcpToolCallExecutable(callId: string): void;
 }
@@ -142,7 +144,7 @@ export interface McpCatalogResult {
 }
 
 export interface McpUpstreamClient {
-  listTools(server: McpServerConnection): Promise<McpCatalogResult>;
+  listTools(server: McpServerConnection, assertAllowed?: () => void): Promise<McpCatalogResult>;
   callTool(
     server: McpServerConnection,
     tool: McpCatalogTool,
@@ -234,6 +236,13 @@ export function normalizeMcpServerInput(
     : input.credentialId === null || input.credentialId === ""
       ? null
       : requiredText(input.credentialId, "Credentials", 100);
+  if (sandbox && isManagedStdio(sandbox)) {
+    validateBridge(sandbox, credentialId);
+    // A fresh image, namespace or schema must pass a real handshake before
+    // it can publish tools in a lease. PATCH requires an explicit resync.
+    catalog = current?.sandbox?.profileSha256 === sandbox.profileSha256 && current.namespace === namespace
+      ? current.catalog : [];
+  }
   return {
     name,
     namespace,
@@ -471,8 +480,17 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     }
   }
 
-  async listTools(server: McpServerConnection): Promise<McpCatalogResult> {
+  async listTools(server: McpServerConnection, assertAllowed?: () => void): Promise<McpCatalogResult> {
     if ((server.transport ?? "http") !== "http") {
+      if (server.sandbox && isManagedStdio(server.sandbox)) {
+        if (!this.sandbox || !assertAllowed) throw new Error("Не настроен контроль MCP STDIO");
+        if (server.credentialId || server.credential) throw new Error("Credentials не разрешены для MCP STDIO");
+        await executeBridge(this.sandbox, server.sandbox, randomUUID(), { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes);
+        return {
+          tools: [sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name))],
+          ttlMs: 86_400_000, cacheScope: "private",
+        };
+      }
       if (!server.sandbox || server.catalog.length !== 1) throw new Error("Каталог isolated MCP tool повреждён");
       return { tools: server.catalog, ttlMs: 86_400_000, cacheScope: "private" };
     }
@@ -496,6 +514,13 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     if ((server.transport ?? "http") !== "http") {
       if (!this.sandbox) throw new Error("Sandbox executor не настроен");
       if (!server.sandbox || !callId) throw new Error("Sandbox execution context неполон");
+      if (isManagedStdio(server.sandbox)) {
+        if (!assertAllowed || server.credential || server.credentialId || tool.name !== server.sandbox.tool.name) {
+          throw new Error("Некорректный контекст MCP STDIO");
+        }
+        return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },
+          assertAllowed, this.options.maxResponseBytes) as Promise<CallToolResult>;
+      }
       return this.sandbox.execute({
         callId,
         transport: server.transport as Exclude<McpTransport, "http">,
@@ -573,10 +598,23 @@ export class McpGateway {
     if (!server) return null;
     if (!server.enabled) throw new Error("MCP-сервер выключен");
     try {
-      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"));
+      const assertCurrent = () => {
+        if (!isManagedStdio(server.sandbox)) return;
+        const current = this.store.getMcpServerConnection(id, server.projectId);
+        if (!current?.enabled || current.namespace !== server.namespace ||
+            current.sandbox?.profileSha256 !== server.sandbox?.profileSha256 ||
+            this.store.getMcpPolicySnapshot(server.projectId).emergencyDeny.enabled) {
+          throw new Error("MCP STDIO отключён или профиль изменён");
+        }
+      };
+      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"), assertCurrent);
+      assertCurrent();
       this.store.saveMcpCatalog(id, result.tools, result.ttlMs, result.cacheScope);
     } catch (error) {
-      this.store.saveMcpCatalogError(id, error instanceof Error ? error.message : "Ошибка синхронизации MCP");
+      const current = this.store.getMcpServerConnection(id, server.projectId);
+      if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
+        this.store.saveMcpCatalogError(id, error instanceof Error ? error.message : "Ошибка синхронизации MCP");
+      }
       throw error;
     }
     return this.store.listMcpServers(server.projectId).find((candidate) => candidate.id === id) ?? null;
@@ -683,7 +721,7 @@ export class McpGateway {
         () => this.store.assertMcpToolCallExecutable(execution.callId),
         execution.callId,
       ));
-      this.store.completeMcpToolCall(execution.callId, result);
+      this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, 4_000) : "MCP tool call failed";

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { BUSINESS_REPORT_INPUT_CONTRACT, BUSINESS_REPORT_CONTRACT, businessOutputContractDescriptor,
-  validateBusinessReportInput } from "../src/business-contracts.js";
+  SCOPED_REPORT_INPUT_CONTRACT, scopedReportMarkers, validateBusinessReportInput, validateBusinessReportOutput } from "../src/business-contracts.js";
 import { normalizeProcessGraph } from "../src/process-engine.js";
 import { exportProcessBpmn, importProcessBpmn } from "../src/process-bpmn.js";
 import { createCoordinatorServer } from "../src/server.js";
@@ -35,6 +36,47 @@ test("input schema requires explicit fields, bounds UTF-8 bytes and exposes reda
     assert.throws(() => validateBusinessReportInput(value), /Контракт входных данных: (invalid_json|schema_invalid)/);
   }
   assert.throws(() => validateBusinessReportInput(JSON.stringify({ ...JSON.parse(input()), question: "я".repeat(60_000) })), /input_too_large/);
+});
+
+test("v2 input keeps v1 strict and accepts only nonblank bounded source labels", () => {
+  const scoped = (requiredSourceTerms: unknown) => JSON.stringify({ ...JSON.parse(input()), schemaVersion: SCOPED_REPORT_INPUT_CONTRACT, requiredSourceTerms });
+  const validate = (request: string) => validateBusinessReportInput(request, SCOPED_REPORT_INPUT_CONTRACT);
+  assert.throws(() => validateBusinessReportInput(scoped(["Склад"])), /schema_invalid/);
+  assert.throws(() => validate(JSON.stringify({ ...JSON.parse(input()), requiredSourceTerms: ["Склад"] })), /schema_invalid/);
+  for (const bad of [undefined, true, [], [" "], ["Москва", "Москва"], ["Москва\nЦентр"], ["x\tY"], ["x".repeat(121)], [".*"], [1],
+    Array.from({length: 11}, (_, i) => String(i))]) assert.throws(() => validate(scoped(bad)), /schema_invalid/);
+  const receipt = validate(scoped(["Склад"]));
+  assert.equal(receipt.contract, SCOPED_REPORT_INPUT_CONTRACT);
+  assert.equal(receipt.schemaSha256, validate(input()).schemaSha256);
+  assert.notEqual(receipt.schemaSha256, validateBusinessReportInput(input()).schemaSha256);
+  assert.doesNotMatch(JSON.stringify(receipt), /Склад/);
+  assert.equal(scopedReportMarkers(input(), []), undefined);
+});
+
+test("every ready claim and calculation cites verified full text with all literal whole labels", () => {
+  const request = JSON.stringify({ ...JSON.parse(input()), schemaVersion: SCOPED_REPORT_INPUT_CONTRACT,
+    requiredSourceTerms: ["Отдел 2", "А.Б", "Северный"] });
+  const source = (marker: string, content: string) => ({ marker, content,
+    provenance: { chunkSha256: createHash("sha256").update(content).digest("hex") } });
+  const complete = "ОТДЕЛ   2, А.Б. СЕВЕРНЫИ\u0306";
+  const hits = [source("K1", "Текст ".repeat(60) + complete), source("K2", "Отдел 20, А.Б. Северный"),
+    source("K3", "Отдел 2, АxБ. Северный"), source("K4", "Подотдел 2, А.Б. Северный"),
+    { ...source("K5", "Отдел 2"), content: complete }, { ...source("K6", complete), content: undefined, excerpt: complete },
+    source("K7", "Отдел 2"), source("K8", "А.Б. Северный")];
+  const scopedMarkers = scopedReportMarkers(request, hits);
+  assert.deepEqual(scopedMarkers, new Set(["K1"]));
+  const context = { sourceMarkers: new Set(hits.map(hit => hit.marker)), scopedMarkers, artifactSha256: () => null };
+  const check = (claim: string[], calculation: string[], status = "ready") => validateBusinessReportOutput(JSON.stringify({
+    schemaVersion: BUSINESS_REPORT_CONTRACT, status, summary: "A", limitations: ["B"], artifactRefs: [],
+    claims: [{ id: "a", text: "T", sourceRefs: claim }],
+    calculations: [{ id: "b", operation: "sum", operands: [1, 2], result: 3, sourceRefs: calculation }],
+  }), context);
+  assert.equal(check(["K1"], ["K1"]).status, "validated");
+  assert.deepEqual(check(["K2"], ["K1"]).codes, ["source_scope_unconfirmed"]);
+  assert.deepEqual(check(["K1"], ["K1", "K3"]).codes, ["source_scope_unconfirmed"]);
+  assert.deepEqual(check(["K7", "K8"], ["K1"]).codes, ["source_scope_unconfirmed"]);
+  assert.deepEqual(check(["K2"], ["K2"], "insufficient").codes, ["insufficient_evidence"]);
+  assert.deepEqual(check(["K9"], ["K1"]).codes, ["source_out_of_scope"]);
 });
 
 test("start contract survives BPMN and rejects incompatible templates or placement", () => {

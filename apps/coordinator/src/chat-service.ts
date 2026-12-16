@@ -1,0 +1,479 @@
+import { randomUUID } from "node:crypto";
+import type { AgatStore } from "./database.js";
+import { AuthenticationError, hasInstallationAdminAccess, type AuthContext } from "./auth.js";
+import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
+import type { LocalIdentityProvider } from "./local-identities.js";
+import { isBinding, pinned } from "./model-connections.js";
+import { tokensEqual } from "./security.js";
+import {
+  createChatSender, digest, record, registerWebhook, splitTelegram, telegramInput,
+  type ChatConfig, type ChatEvent, type ChatSender, type Outcome,
+} from "./chat-transport.js";
+
+type Actor = AuthContext & { projectId: string };
+type Session = {
+  id: string; project: string; subject: string; credential: string; agent: string;
+  definition: string; external: string | null; binding: string | null; callback: string | null; closed: number; opened: number; deadline: number;
+};
+type Turn = { id: string; run: string; prompt: string; status: string; answer: string | null };
+type Outgoing = { id: string; session: string; body: string; text: string | null; attempts: number };
+const DAY = 86400_000;
+const RETENTION = 30 * DAY;
+const MAX_ATTEMPTS = 5;
+const MAX_RESULT = 64_000;
+const terminal = new Set(["completed", "failed", "cancelled"]);
+const route = "/api/v1/chat/";
+
+export class ChatError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+const required = (value: unknown, max = 120) => {
+  if (typeof value !== "string" || !value.trim() || value.length > max) throw new ChatError(400, "Некорректное поле диалога");
+  return value.trim();
+};
+
+/**
+ * SQLite lite shares one write transaction with createRun. An incoming update,
+ * run, turn and ack are either all committed, or all rolled back. The run's
+ * immutable stage snapshot and terminal row are the durable source of truth.
+ */
+export class ChatService {
+  private readonly db;
+  private stopped = false;
+  private processing = false;
+  private lastCleanup = 0;
+
+  constructor(private readonly store: AgatStore, private readonly auth: LocalIdentityProvider,
+    private readonly config: ChatConfig, private readonly send: ChatSender = createChatSender(config),
+    private readonly clock = Date.now) {
+    this.db = store.db;
+    store.atomic(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+          id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id), subject TEXT NOT NULL,
+          credential TEXT NOT NULL, agent TEXT NOT NULL, definition TEXT NOT NULL, external TEXT, binding TEXT, callback TEXT,
+          closed INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL, deadline INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_binding ON chat_sessions(binding) WHERE closed = 0;
+        CREATE INDEX IF NOT EXISTS idx_chat_owner ON chat_sessions(project, subject, deadline);
+        CREATE TABLE IF NOT EXISTS chat_inbox (
+          event_hash TEXT PRIMARY KEY, message_hash TEXT UNIQUE NOT NULL, payload_hash TEXT NOT NULL,
+          turn_id TEXT, deadline INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_inbox_expiry ON chat_inbox(deadline);
+        CREATE TABLE IF NOT EXISTS chat_turns (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+          session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+          run TEXT UNIQUE NOT NULL REFERENCES runs(id), prompt TEXT NOT NULL, status TEXT NOT NULL, answer TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_turn_order ON chat_turns(session, seq);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_one_pending ON chat_turns(session) WHERE status = 'active';
+        CREATE TABLE IF NOT EXISTS chat_outbox (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+          session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+          body TEXT NOT NULL, text TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          created INTEGER NOT NULL, due INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
+        CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
+      `);
+    });
+  }
+
+  private enabled() {
+    if (!this.config.enabled || this.stopped || !this.auth.available) throw new ChatError(503, "Диалоги отключены");
+  }
+
+  private owner(actor: Actor, id: string): Session {
+    const session = this.db.prepare("SELECT * FROM chat_sessions WHERE id = ? AND project = ? AND subject = ? AND deadline > ?")
+      .get(id, actor.projectId, actor.subject, this.clock()) as Session | undefined;
+    if (!session) throw new ChatError(404, "Диалог не найден");
+    return session;
+  }
+
+  private recipient(session: Session): string | null {
+    if (!session.binding) return null;
+    const bot = this.config.telegram;
+    const row = bot && bot.project === session.project && this.db.prepare(`
+      SELECT external_user_id FROM local_channel_bindings WHERE id = ? AND project_id = ? AND subject = ?
+        AND provider = 'telegram' AND installation_id = ?`).get(session.binding, session.project, session.subject, bot.installation);
+    if (!row || !/^[1-9]\d{0,15}$/.test(String(row.external_user_id))) throw new AuthenticationError(403, "Нет личной привязки Telegram");
+    return String(row.external_user_id);
+  }
+
+  private definition(project: string, id: string) {
+    const agent = this.store.listAgents(project).find(candidate => candidate.id === id);
+    if (!agent) throw new ChatError(404, "Агент не найден");
+    const target = isBinding(agent.model) ? this.store.modelConnections.resolve(project, agent.model) : null;
+    const definition = digest(JSON.stringify([agent.id, agent.role, agent.systemPrompt, agent.registryPromptVersion,
+      agent.runtime, agent.runtimeConfig, target ? pinned(target) : agent.model]));
+    const external = target && !target.local ? target.recipient : null;
+    return { definition, external, recipient: target && !target.local ? pinned(target) : null };
+  }
+
+  private open(actor: Actor, data: Record<string, unknown>) {
+    this.enabled();
+    const agent = required(data.agentId);
+    const binding = data.bindingId === undefined ? null : required(data.bindingId);
+    const callback = this.config.callback;
+    if (data.callback !== undefined && typeof data.callback !== "boolean") throw new ChatError(400, "callback должен быть boolean");
+    if (data.callback && (binding || !callback || callback.project !== actor.projectId)) throw new ChatError(403, "Callback не настроен для этого проекта");
+    const snapshot = this.definition(actor.projectId, agent);
+    if (!actor.credentialId) throw new AuthenticationError(403, "Нужен индивидуальный ключ");
+    this.auth.chatActor(actor.subject, actor.credentialId, actor.projectId, binding);
+    const session: Session = { id: randomUUID(), project: actor.projectId, subject: actor.subject, credential: actor.credentialId,
+      agent, ...snapshot, binding, callback: data.callback && callback ? digest(callback.url) : null, closed: 0, opened: Math.floor(this.clock() / 1000), deadline: this.clock() + RETENTION };
+    if (this.recipient(session) && this.db.prepare("SELECT 1 FROM chat_sessions WHERE binding = ? AND closed = 0").get(binding)) {
+      throw new ChatError(409, "Закройте текущий диалог перед сменой агента");
+    }
+    this.db.prepare("INSERT INTO chat_sessions(id,project,subject,credential,agent,definition,external,binding,callback,opened,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(session.id, session.project, session.subject, session.credential, agent, session.definition, session.external, binding, session.callback, session.opened, session.deadline);
+    return { id: session.id, agentId: agent, bindingId: binding, callback: Boolean(session.callback) };
+  }
+
+  private latest(session: Session): Turn | undefined {
+    return this.db.prepare("SELECT * FROM chat_turns WHERE session = ? ORDER BY seq DESC LIMIT 1").get(session.id) as Turn | undefined;
+  }
+
+  private enqueue(session: Session, type: string, text: string, turn?: Turn) {
+    if (!session.binding && !(session.callback && turn && terminal.has(type))) return;
+    const messages = session.binding ? splitTelegram(text) : [null];
+    for (const part of messages) {
+      const id = randomUUID();
+      const now = this.clock();
+      const seq = this.db.prepare("INSERT INTO chat_outbox (id,session,body,text,status,created,due) VALUES(?,?,'',?,'pending',?,?)")
+        .run(id, session.id, part, now, now).lastInsertRowid;
+      const event: ChatEvent = { version: 1, eventId: id, type, sequence: Number(seq), projectId: session.project,
+        conversationId: session.id, turnId: turn?.id ?? null, runId: turn?.run ?? null };
+      this.db.prepare("UPDATE chat_outbox SET body = ? WHERE id = ?").run(JSON.stringify(event), id);
+    }
+  }
+
+  private consentCode(session: Session, last?: Turn) {
+    return digest(JSON.stringify([session.id, session.definition, last?.id ?? "", last?.status])).slice(0, 12);
+  }
+
+  private link(turn: Turn) { return `${this.auth.origin}/#runs/${turn.run}`; }
+
+  // The run can commit before the coordinator exits. A restart repeats this
+  // join and atomically advances the turn together with its terminal event.
+  private settle(session: Session) {
+    const turn = this.latest(session);
+    if (turn?.status !== "active") return;
+    const run = this.db.prepare(`SELECT status, (SELECT output FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS output
+      FROM runs r WHERE r.id = ? AND r.project_id = ?`).get(turn.run, session.project);
+    const status = String(run?.status);
+    if (!terminal.has(status)) return;
+    const answer = status === "completed" && typeof run?.output === "string" ? run.output : null;
+    this.db.prepare("UPDATE chat_turns SET status = ?, answer = ? WHERE id = ?").run(
+      status, answer && answer.length > MAX_RESULT ? null : answer, turn.id);
+    const message = status === "cancelled" ? "Запуск отменён." : status === "failed" ? "Ошибка выполнения. Проверьте журнал запуска."
+      : !answer ? "Запуск завершён без текста." : answer.length > MAX_RESULT ? "Ответ слишком длинный для чата. Откройте запуск." : answer;
+    this.enqueue(session, status, message + "\n" + this.link(turn), turn);
+  }
+
+  private eraseHistory(session: Session) {
+    const turn = this.latest(session);
+    if (turn?.status === "active") this.store.cancelRun(turn.run, session.project);
+    this.db.prepare("DELETE FROM chat_turns WHERE session = ?").run(session.id);
+    this.db.prepare("DELETE FROM chat_outbox WHERE session = ?").run(session.id);
+  }
+
+  private append(session: Session, actor: AuthContext, eventId: string, messageId: string, text: string, consent?: unknown) {
+    this.enabled();
+    if (session.closed) throw new ChatError(409, "Диалог закрыт");
+    const recipient = this.recipient(session);
+    const namespace = recipient ? `telegram:${this.config.telegram!.installation}` : "api:" + session.id;
+    const eventKey = digest(namespace + ":" + eventId);
+    const messageKey = digest(namespace + ":" + (recipient ?? "") + ":" + messageId);
+    const payloadHash = digest(JSON.stringify([messageKey, text]));
+    const duplicate = this.db.prepare("SELECT turn_id, payload_hash FROM chat_inbox WHERE event_hash = ? OR message_hash = ?")
+      .get(eventKey, messageKey);
+    if (duplicate) {
+      if (!recipient && duplicate.payload_hash !== payloadHash) throw new ChatError(409, "Событие уже связано с другим сообщением");
+      return { duplicate: true, turnId: duplicate.turn_id };
+    }
+    this.db.prepare("INSERT INTO chat_inbox(event_hash,message_hash,payload_hash,deadline) VALUES(?,?,?,?)")
+      .run(eventKey, messageKey, payloadHash, this.clock() + RETENTION);
+    this.db.prepare("UPDATE chat_sessions SET deadline = ? WHERE id = ?").run(this.clock() + RETENTION, session.id);
+    this.settle(session);
+    const last = this.latest(session);
+    if (recipient && (text === "/start" || text === "/help")) {
+      this.enqueue(session, "help", "Пришлите текст. /status — состояние, /cancel — отмена, /new — очистить историю и начать заново.");
+      return { help: true };
+    }
+    if (recipient && text === "/new") {
+      this.eraseHistory(session);
+      this.enqueue(session, "reset", "Новый диалог. История предыдущих сообщений очищена.");
+      return { reset: true };
+    }
+    if (recipient && text === "/cancel") {
+      if (last?.status === "active") { this.store.cancelRun(last.run, session.project); this.settle(session); }
+      else this.enqueue(session, "status", "Нет активного запуска.");
+      return { cancelled: last?.status === "active" };
+    }
+    if (recipient && text === "/status") {
+      const status = last && this.db.prepare("SELECT status FROM runs WHERE id = ? AND project_id = ?").get(last.run, session.project)?.status;
+      this.enqueue(session, "status", last ? `Состояние запуска — ${status}\n${this.link(last)}` : "Нет запусков.", last);
+      return { status };
+    }
+    if (last?.status === "active") {
+      if (!recipient) throw new ChatError(409, "Дождитесь ответа или отмените запуск");
+      this.enqueue(session, "busy", "Сообщение не принято. Дождитесь предыдущего ответа или отправьте /cancel.", last);
+      return { busy: true };
+    }
+    const reject = (message: string) => {
+      if (!recipient) throw new ChatError(409, message);
+      this.enqueue(session, "blocked", message);
+      return { blocked: true };
+    };
+    let current;
+    try { current = this.definition(session.project, session.agent); }
+    catch { return reject("Агент или подключение недоступны. Проверьте настройки в Агате."); }
+    if (current.definition !== session.definition) return reject("Агент или подключение изменились. Начните новый диалог в Агате.");
+    if (session.external) {
+      const code = this.consentCode(session, last);
+      if (recipient) {
+        const prefix = "/public " + code + " ";
+        if (!text.startsWith(prefix) || !text.slice(prefix.length).trim()) {
+          return reject(`Получатель — ${session.external}. Для передачи публичного запроса и истории повторите его в формате «${prefix}текст запроса».`);
+        }
+        text = text.slice(prefix.length).trim();
+      } else if (consent !== code) {
+        return reject("Подтвердите публичность сообщения и истории для выбранной внешней модели.");
+      }
+    }
+    const history = this.db.prepare(`SELECT prompt, answer FROM chat_turns WHERE session = ? AND status = 'completed'
+      ORDER BY seq DESC LIMIT 8`).all(session.id).reverse();
+    if (history.some(item => !item.answer)) return reject("Предыдущий ответ пуст или слишком велик. Начните новый диалог.");
+    const input = history.length === 0 ? text : "История диалога (JSON)\n" + JSON.stringify(history) + "\nТекущий запрос\n" + text;
+    if (input.length > 48_000) {
+      if (!recipient) throw new ChatError(409, "История слишком велика. Начните новый диалог.");
+      this.enqueue(session, "overflow", "История слишком велика. Начните новый диалог командой /new.");
+      return { overflow: true };
+    }
+    const run = withLocalIdentityScope(() => {
+      enterLocalIdentity(actor);
+      return this.store.createRun({ name: "Диалог", input, agentIds: [session.agent], approvalRequired: false,
+        publicModelContext: current.recipient ? [current.recipient] : undefined }, session.project);
+    });
+    const turn: Turn = { id: randomUUID(), run: run.id, status: "active", prompt: text, answer: null };
+    this.db.prepare("INSERT INTO chat_turns(id, session, run, prompt, status) VALUES(?,?,?,?,?)")
+      .run(turn.id, session.id, run.id, text, turn.status);
+    this.db.prepare("UPDATE chat_inbox SET turn_id = ? WHERE event_hash = ?").run(turn.id, eventKey);
+    this.enqueue(session, "accepted", "Запрос принят. /status — состояние, /cancel — отмена.\n" + this.link(turn), turn);
+    return { duplicate: false, turnId: turn.id, runId: run.id };
+  }
+
+  verifyWebhook(secret: string | string[] | undefined): void {
+    this.enabled();
+    if (!this.config.telegram || typeof secret !== "string" || !tokensEqual(secret, this.config.telegram.secret)) {
+      throw new AuthenticationError(401, "Недействительный webhook");
+    }
+  }
+
+  receiveTelegram(secret: string | string[] | undefined, body: unknown) {
+    this.verifyWebhook(secret);
+    const input = telegramInput(body);
+    if (!input) return;
+    const bot = this.config.telegram!;
+    this.store.atomic(() => {
+      const session = this.db.prepare(`
+        SELECT s.* FROM chat_sessions s JOIN local_channel_bindings b ON b.id = s.binding
+        WHERE b.provider = 'telegram' AND b.installation_id = ? AND b.external_user_id = ?
+          AND b.subject = s.subject AND b.project_id = s.project AND s.project = ? AND s.closed = 0 AND s.deadline > ?`)
+        .get(bot.installation, input.userId, bot.project, this.clock()) as Session | undefined;
+      if (!session || input.date < session.opened) return;
+      let actor: AuthContext;
+      try { actor = this.auth.chatActor(session.subject, session.credential, session.project, session.binding); }
+      catch (error) {
+        // Valid provider event but a revoked user. Never hold the entire bot's
+        // webhook queue hostage by asking Telegram to retry a permanent denial.
+        if (error instanceof AuthenticationError) return;
+        throw error;
+      }
+      this.append(session, actor, input.updateId, input.messageId, input.text);
+    });
+  }
+
+  async request(actor: Actor, method: string, pathname: string, input?: unknown): Promise<unknown> {
+    if (actor.principalKind !== "user") throw new AuthenticationError(403, "Диалоги доступны только пользователям");
+    const action = pathname.slice(route.length);
+    const data = record(input);
+    if (method === "GET" && action === "config") {
+      const bot = this.config.telegram;
+      return { enabled: this.config.enabled, callback: this.config.callback?.project === actor.projectId,
+        telegram: bot?.project === actor.projectId ? {
+          installationId: bot.installation,
+          bindings: this.auth.listBindings(actor.projectId).filter(b => b.provider === "telegram" &&
+            b.installationId === bot.installation && b.subject === actor.subject).map(b => ({ id: b.id, externalUserId: b.externalUserId })),
+        } : null };
+    }
+    if (method === "POST" && action === "telegram/register") {
+      this.enabled();
+      const bot = this.config.telegram;
+      if (!bot || bot.project !== actor.projectId || !hasInstallationAdminAccess(actor)) throw new AuthenticationError(403, "Требуется администратор установки Telegram");
+      await registerWebhook(bot, this.auth.origin!, () => {
+        this.enabled();
+        const current = this.auth.assertCurrent(actor, actor.projectId, "admin");
+        if (!hasInstallationAdminAccess(current)) throw new AuthenticationError(403, "Полномочия отозваны");
+      });
+      return { registered: true };
+    }
+    return this.store.atomic(() => {
+      if (method === "GET" && action === "conversations") {
+        const conversations = this.db.prepare(`SELECT id, agent AS agentId, binding AS bindingId, closed, deadline FROM chat_sessions
+          WHERE project = ? AND subject = ? AND deadline > ? ORDER BY deadline DESC LIMIT 100`).all(actor.projectId, actor.subject, this.clock());
+        return { conversations };
+      }
+      if (method === "POST" && action === "conversations") return this.open(actor, data);
+      const match = /^conversations\/([0-9a-f-]+)(?:\/(turns|reset|close|cancel|replay))?$/.exec(action);
+      if (!match) throw new ChatError(404, "Маршрут диалога не найден");
+      const session = this.owner(actor, match[1]!);
+      this.settle(session);
+      if (method === "GET" && !match[2]) {
+        const turns = this.db.prepare(`SELECT t.id, t.run AS runId, t.prompt, t.answer, r.status FROM chat_turns t
+          JOIN runs r ON r.id = t.run AND r.project_id = ? WHERE t.session = ? ORDER BY t.seq DESC LIMIT 50`)
+          .all(session.project, session.id).reverse();
+        const deliveries = this.db.prepare(`SELECT id AS eventId, status, attempts, created, due, body
+          FROM chat_outbox WHERE session = ? ORDER BY seq DESC LIMIT 100`).all(session.id).map(({ body, ...row }) => ({
+            ...row, type: JSON.parse(String(body)).type, ageSeconds: Math.max(0, Math.floor((this.clock() - Number(row.created)) / 1000)),
+          }));
+        return { id: session.id, agentId: session.agent, bindingId: session.binding, closed: Boolean(session.closed),
+          external: session.external, consentCode: session.external ? this.consentCode(session, this.latest(session)) : null, turns, deliveries };
+      }
+      if (method === "DELETE" && !match[2]) {
+        this.eraseHistory(session);
+        this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+        return { deleted: true };
+      }
+      if (method !== "POST") throw new ChatError(405, "Метод диалога не поддерживается");
+      if (session.closed) throw new ChatError(409, "Диалог закрыт");
+      switch (match[2]) {
+        case "turns": {
+          if (session.binding) throw new ChatError(409, "Отправьте сообщение из привязанного чата Telegram");
+          if (session.callback && actor.credentialId !== session.credential) {
+            throw new ChatError(409, "При смене ключа откройте новый диалог с подпиской.");
+          }
+          const current = this.auth.chatActor(actor.subject, actor.credentialId!, actor.projectId, null);
+          return this.append(session, current, required(data.eventId), required(data.eventId), required(data.text, 8192), data.publicContextCode);
+        }
+        case "cancel": {
+          const last = this.latest(session);
+          if (!last || last.id !== required(data.turnId)) throw new ChatError(409, "Запуск диалога изменился");
+          if (last.status === "active") this.store.cancelRun(last.run, session.project);
+          this.settle(session);
+          return { status: this.latest(session)?.status };
+        }
+        case "reset":
+        case "close": {
+          const last = this.latest(session);
+          // A stale tab or a lost response must not authorize deleting a newer turn.
+          if ((last?.id ?? null) !== (data.turnId ?? null)) throw new ChatError(409, "Запуск диалога изменился");
+          if (match[2] === "reset") {
+            this.eraseHistory(session);
+            return { reset: true };
+          }
+          if (last?.status === "active") this.store.cancelRun(last.run, session.project);
+          this.settle(session);
+          this.db.prepare("UPDATE chat_sessions SET closed = 1 WHERE id = ?").run(session.id);
+          this.db.prepare("UPDATE chat_outbox SET status = 'dead-letter' WHERE session = ? AND status IN ('pending','retry')").run(session.id);
+          return { closed: true };
+        }
+        case "replay": {
+          this.enabled();
+          const eventId = required(data.eventId);
+          this.validateTarget(session);
+          const replayed = this.db.prepare(`UPDATE chat_outbox SET status = 'pending', attempts = 0, due = ?
+            WHERE id = ? AND session = ? AND (status = 'dead-letter' OR (status = 'unknown' AND ? = 1))`)
+            .run(this.clock(), eventId, session.id, data.confirmNotDelivered === true ? 1 : 0);
+          if (!replayed.changes) throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
+          return { eventId, status: "pending" };
+        }
+        default: throw new ChatError(404, "Неизвестное действие диалога");
+      }
+    });
+  }
+
+  private validateTarget(session: Session) {
+    this.enabled();
+    if (session.closed || session.deadline <= this.clock()) throw new ChatError(409, "Диалог закрыт");
+    this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+    const recipient = this.recipient(session);
+    if (!recipient && (!this.config.callback || this.config.callback.project !== session.project ||
+        digest(this.config.callback.url) !== session.callback)) throw new AuthenticationError(403, "Подписка изменена");
+    return recipient;
+  }
+
+  private recover(now: number) {
+    if (this.lastCleanup === 0 || now - this.lastCleanup >= 60_000) {
+      for (const session of this.db.prepare("SELECT * FROM chat_sessions WHERE deadline <= ? LIMIT 100").all(now) as Session[]) {
+        this.eraseHistory(session);
+        this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+      }
+      this.db.prepare("DELETE FROM chat_inbox WHERE deadline <= ?").run(now);
+      this.lastCleanup = now;
+    }
+    const pending = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_turns t ON s.id = t.session
+      JOIN runs r ON t.run = r.id AND s.project = r.project_id
+      WHERE t.status = 'active' AND r.status IN ('completed','cancelled','failed') LIMIT 100`).all() as Session[];
+    for (const session of pending) this.settle(session);
+    // No blind retransmission after a crash between remote effect and local confirmation.
+    this.db.prepare("UPDATE chat_outbox SET status = 'unknown' WHERE status = 'sending' AND due <= ?").run(now);
+  }
+
+  private claim(): Outgoing | undefined {
+    const now = this.clock();
+    const next = this.db.prepare(`
+      SELECT o.* FROM chat_outbox o WHERE o.status IN ('pending','retry') AND o.due <= ?
+        AND NOT EXISTS (SELECT 1 FROM chat_outbox p WHERE p.session = o.session AND p.seq < o.seq
+          AND p.status IN ('pending','retry','sending'))
+      ORDER BY o.due, o.seq LIMIT 1`).get(now) as Outgoing | undefined;
+    if (!next) return;
+    this.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = attempts + 1, due = ? WHERE id = ?")
+      .run(now + 60_000, next.id);
+    return { ...next, attempts: next.attempts + 1 };
+  }
+
+  private async deliver(row: Outgoing) {
+    let outcome: Outcome;
+    const check = () => {
+      this.enabled();
+      const session = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_outbox o ON s.id = o.session
+        WHERE o.id = ? AND o.status = 'sending' AND o.due > ?`).get(row.id, this.clock()) as Session | undefined;
+      if (!session) throw new ChatError(409, "Событие уже отозвано");
+      return this.validateTarget(session);
+    };
+    try {
+      const recipient = check();
+      const event = JSON.parse(row.body) as ChatEvent;
+      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, check);
+    } catch (error) {
+      outcome = { status: error instanceof AuthenticationError || error instanceof ChatError ? "dead-letter" : "unknown" };
+    }
+    if (this.stopped) return;
+    const retry = Math.max(2 ** row.attempts, outcome.delaySeconds ?? 0);
+    const status = outcome.status === "retry" && (row.attempts >= MAX_ATTEMPTS || retry > RETENTION / 1000)
+      ? "dead-letter" : outcome.status;
+    this.db.prepare(`UPDATE chat_outbox SET status = ?, due = ? WHERE id = ? AND status = 'sending' AND attempts = ?`)
+      .run(status, this.clock() + (status === "retry" ? retry * 1000 : 0), row.id, row.attempts);
+  }
+
+  async pump() {
+    if (this.processing || this.stopped) return;
+    this.processing = true;
+    try {
+      this.store.atomic(() => this.recover(this.clock()));
+      if (this.config.enabled) {
+        for (let i = 0; i < 10 && !this.stopped; i++) {
+          const row = this.store.atomic(() => this.claim());
+          if (!row) break;
+          await this.deliver(row);
+        }
+      }
+    } finally { this.processing = false; }
+  }
+
+  stop() { this.stopped = true; }
+}

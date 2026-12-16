@@ -193,12 +193,17 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [inputReady, setInputReady] = useState(false);
   const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
   const [publicConfirmed, setPublicConfirmed] = useState(false);
+  const [consent, setConsent] = useState("");
   const changeFiles = useCallback((files: ProcessInputFile[]) => {
     setInputFiles(files);
+    setConsent("");
     setPublicConfirmed(false);
   }, []);
   const draftOnly = !process?.publishedVersion;
   const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
+  const external = preflight.result?.externalModels ?? [];
+  const recipients = [...new Set(external.map(c => c.reference))].sort();
+  const consentKey = JSON.stringify([pinnedVersion, recipients]);
   const protectedStart = preflight.result?.dataPolicy === "sensitive-v1" && preflight.result.version === pinnedVersion;
   useEffect(() => { if (error) preflight.refresh(); }, [error]);
 
@@ -231,6 +236,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
       knowledgeCollectionIds: selectedCollections,
       version: pinnedVersion,
+      ...(external.length && !protectedStart && consent === consentKey ? {publicModelContext: recipients} : {}),
       ...(protectedStart ? {
         inputIsPublic: data.get("inputIsPublic") === "on",
         dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
@@ -253,7 +259,13 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
         </div>
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
-          onTextChange={() => setPublicConfirmed(false)} />
+          onTextChange={() => { setPublicConfirmed(false); setConsent(""); }} />
+        {!protectedStart && external.length>0 && <label className="approval-toggle">
+          <input type="checkbox" required name="publicModelContext" checked={consent === consentKey} disabled={busy || !inputReady}
+            onChange={event => setConsent(event.target.checked ? consentKey : "")}/>
+          <span><strong>Разрешаю передачу публичного контекста</strong>
+          <small>Инструкции, данные и результаты шагов получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Вызов может быть платным.</small></span>
+        </label>}
         <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
           <legend>Публичность и чувствительность</legend>
           <label><input name="inputIsPublic" type="checkbox" checked={publicConfirmed} disabled={busy || !inputReady}

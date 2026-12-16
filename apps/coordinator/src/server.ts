@@ -1,3 +1,4 @@
+import { ChatError, ChatService } from "./chat-service.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -15,10 +16,11 @@ import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./d
 import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
 import type { CreateLocalPrincipal, IssueLocalCredential, ChannelBinding } from "./local-identity-contract.js";
-import { getInternalReportPack, getProcessPackReleases, type ProcessPackInput, type ProcessPackActivation } from "./process-packs.js";
+import { getInternalReportPack, getProcessPackReleases, isDocumentReportPack, type ProcessPackInput, type ProcessPackActivation } from "./process-packs.js";
 import type { KnowledgeExtractionReviewInput } from "./knowledge-extraction.js";
 import { KnowledgeParserBusyError } from "./knowledge-files.js";
 import { BusinessReportOfficeError, normalizeOfficeOrigin } from "./business-report-office-document.js";
+import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
 import { BusinessReportEvalError } from "./business-report-eval.js";
 
@@ -62,7 +64,10 @@ import {
 import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
+import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
+import { isManagedStdio, managedTools } from "./managed-stdio.js";
+import { providerCredentialsKey } from "./credentials.js";
 import { createSandboxExecutor } from "./sandbox.js";
 import { evaluateSiemResponse } from "./siem-export.js";
 import {
@@ -671,6 +676,9 @@ export function createCoordinatorServer(
   const localIdentities = authenticationMode(config) === "local" && store.stateStoreDriver === "sqlite"
     ? new LocalIdentityProvider(store.db, config.localAuthOrigin, (type, data) => store.recordPlatformEvent(type, "Изменение индивидуального доступа", data)) : null;
   store.setRunIdentityGuard(localIdentities ?? undefined);
+  const chat = localIdentities && (config.chat?.enabled ||
+    store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'").get())
+    ? new ChatService(store, localIdentities, config.chat ?? { enabled: false }) : null;
   const eventStreams = new Set<ServerResponse>();
   const localEventStreams = new Map<ServerResponse, { request: IncomingMessage; projectId: string }>();
   const closeInvalidIdentityStreams = (): void => {
@@ -700,10 +708,12 @@ export function createCoordinatorServer(
     eventStreams.clear();
   };
   shutdownSignal?.addEventListener("abort", closeEventStreams, { once: true });
-  const deploymentStatus = () => deploymentSnapshot(config, { runtime: processRuntime.snapshot(), sandbox: mcpGateway.sandboxSnapshot(),
+  const deploymentStatus = (projectId?: string) => deploymentSnapshot(config, { runtime: processRuntime.snapshot(), sandbox: mcpGateway.sandboxSnapshot(),
+    projectId,
+    managedTools: projectId && mcpGateway.sandboxSnapshot()?.available ? managedTools(mcpGateway.listServers(projectId)) : undefined,
     localIdentityAvailable: localIdentities?.available, localIdentityInitialized: localIdentitiesExist(store.db) });
   const scenarioContext = (projectId?: string): ScenarioPreflightContext => ({
-    deployment: deploymentStatus(),
+    deployment: deploymentStatus(projectId),
     runtime: processRuntime.snapshot(), mcpEnabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot(),
     ...(projectId ? { fleet: runWithPostgresSystemScope(() => store.scenarioFleetReadiness(projectId)) } : {}),
   });
@@ -1153,6 +1163,24 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (pathname.startsWith("/api/v1/chat/")) {
+        if (!chat) throw new HttpError(404, "Диалоги не настроены");
+        response.setHeader("cache-control", "no-store");
+        if (request.method === "POST" && pathname === "/api/v1/chat/telegram/webhook") {
+          const secret = request.headers["x-telegram-bot-api-secret-token"];
+          chat.verifyWebhook(secret);
+          chat.receiveTelegram(secret, await readJson(request, 64 * 1024));
+          json(response, 200, { ok: true });
+          return;
+        }
+        const roles = request.method === "GET" ? READ_ROLES
+          : pathname === "/api/v1/chat/telegram/register" ? ADMIN_ROLES : EXECUTE_ROLES;
+        const auth = await authorize(request, config, identityProvider, roles, true);
+        const input = request.method === "POST" ? await readJson(request, 64 * 1024) : undefined;
+        json(response, 200, await chat.request(auth, request.method ?? "", pathname, input));
+        return;
+      }
+
       if (pathname === "/api/v1/auth/channel-bindings" || pathname.startsWith("/api/v1/auth/channel-bindings/")) {
         if (!localIdentities?.available) throw new HttpError(404, "Локальные привязки выключены");
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
@@ -1164,6 +1192,7 @@ export function createCoordinatorServer(
           json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }));
         } else if (request.method === "DELETE" && id) {
           if (!localIdentities.deleteBinding(id, auth.projectId)) throw new HttpError(404, "Привязка не найдена");
+          store.enforceRunIdentities();
           noContent(response);
         } else throw new HttpError(405, "Метод привязки не поддерживается");
         return;
@@ -1226,11 +1255,12 @@ export function createCoordinatorServer(
       }
 
       if (pathname === "/api/v1/deployment" || pathname === "/api/v1/deployment/preflight") {
-        await authorize(request, config, identityProvider, READ_ROLES, false);
-        if (request.method === "GET" && pathname === "/api/v1/deployment") json(response, 200, deployment);
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        const projectDeployment = deploymentStatus(auth.projectId);
+        if (request.method === "GET" && pathname === "/api/v1/deployment") json(response, 200, projectDeployment);
         else if (request.method === "POST" && pathname === "/api/v1/deployment/preflight") {
           const body = await readJson<{ operations?: unknown }>(request);
-          json(response, 200, deploymentPreflight(deployment, body.operations));
+          json(response, 200, deploymentPreflight(projectDeployment, body.operations));
         } else throw new HttpError(405, "Метод не поддерживается");
         return;
       }
@@ -1238,16 +1268,18 @@ export function createCoordinatorServer(
       if (request.method === "GET" && pathname === "/api/v1/overview") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         const overview = store.getOverview(auth.projectId);
+        const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
         const approvals = Array.isArray(overview.approvals)
           ? overview.approvals.map((item) => withApprovalDeadline(item, config.mcpApprovalTtlSeconds) ?? item)
           : [];
         json(response, 200, {
           ...overview,
+          reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
           approvals,
           mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
           processRuntime: processRuntime.snapshot(),
-          deployment,
+          deployment: deploymentStatus(auth.projectId),
         });
         return;
       }
@@ -1346,6 +1378,7 @@ export function createCoordinatorServer(
           maxFiles: 8,
           pushNotificationsEnabled: false,
         });
+        if (normalized.message.messageId.startsWith("agat-draft-")) throw new HttpError(400, "Зарезервированный messageId A2A");
         const outboundRequest: Record<string, unknown> = {
           message: normalized.message,
           configuration: {
@@ -1407,7 +1440,7 @@ export function createCoordinatorServer(
           a2aOutboundPolicy,
         );
         validateA2AOutboundResponse({ task: upstream }, remote);
-        const updated = store.updateA2AOutboundTask(remote.id, outboundTask.remoteTaskId, upstream, auth.projectId);
+        const updated = store.updateA2AOutboundTask(remote.id, outboundTask.remoteTaskId, upstream, auth.projectId, outboundTaskId);
         json(response, 200, { outboundTask: updated, response: upstream });
         return;
       }
@@ -1651,6 +1684,9 @@ export function createCoordinatorServer(
       const syncMcpServerId = routeParam(pathname, /^\/api\/v1\/mcp\/servers\/([^/]+)\/sync$/);
       if (request.method === "POST" && syncMcpServerId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        if (!hasInstallationAdminAccess(auth) && isManagedStdio(store.getMcpServerConnection(syncMcpServerId, auth.projectId)?.sandbox)) {
+          throw new HttpError(403, "Запуск проверки MCP STDIO доступен только администратору установки");
+        }
         const synced = await mcpGateway.syncServer(syncMcpServerId, auth.projectId);
         if (!synced) throw new HttpError(404, "MCP-сервер не найден");
         json(response, 200, synced);
@@ -1697,6 +1733,15 @@ export function createCoordinatorServer(
         }
         if (!mcpGateway.deleteServer(mcpServerId, auth.projectId)) throw new HttpError(404, "MCP-сервер не найден");
         noContent(response);
+        return;
+      }
+
+      const workspaceCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/workspace-evidence$/);
+      if (request.method === "GET" && workspaceCallId) {
+        const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);
+        const evidence = store.developerWorkspaceEvidence(workspaceCallId, auth.projectId);
+        if (!evidence) throw new HttpError(404, "Результат проверки патча не найден");
+        json(response, 200, evidence);
         return;
       }
 
@@ -1784,6 +1829,37 @@ export function createCoordinatorServer(
           "warn",
         );
         json(response, 200, pool);
+        return;
+      }
+
+      if (pathname === "/api/v1/model-connections" && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        json(response, 200, { ...store.modelConnections.summary(auth.projectId), endpoints: store.modelConnections.allowlist });
+        return;
+      }
+      if (pathname === "/api/v1/model-connections" && request.method === "POST") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const body = await readJson<Record<string,unknown>>(request);
+        json(response, 201, store.modelConnections.create(auth.projectId,body,auth.username));
+        return;
+      }
+      if (pathname === "/api/v1/model-budgets" && request.method === "PUT") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const body = await readJson<Record<string,unknown>>(request);
+        json(response, 200, store.modelConnections.limits(auth.projectId,body,auth.username));
+        return;
+      }
+      const connectionId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)$/);
+      if (connectionId && request.method === "PATCH") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const body = await readJson<Record<string,unknown>>(request);
+        json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,auth.username));
+        return;
+      }
+      const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog$/);
+      if (catalogId && request.method === "POST") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        json(response, 200, await store.modelConnections.catalog(auth.projectId,catalogId));
         return;
       }
 
@@ -2025,6 +2101,21 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (request.method === "POST" && (pathname === "/api/v1/knowledge/memory/report-facts" || pathname === "/api/v1/knowledge/memory/report-facts/preview")) {
+        const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
+        const raw = await readJson<unknown>(request);
+        if (auth.local && (auth.principalKind !== "user" || !auth.scopes?.has("approve"))) {
+          throw new HttpError(403, "Нужен личный ключ пользователя с разрешением согласования");
+        }
+        if (pathname.endsWith("/preview")) {
+          json(response, 200, store.previewReportFacts(raw, auth.projectId));
+          return;
+        }
+        const saved = store.saveReportFact(raw, auth.projectId, auth.subject);
+        json(response, saved.created ? 201 : 200, saved);
+        return;
+      }
+
       if (request.method === "POST" && pathname === "/api/v1/knowledge/memory") {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const body = await readJson<SaveMemoryInput>(request);
@@ -2218,6 +2309,37 @@ export function createCoordinatorServer(
         if (!delivered) throw new HttpError(404, "Процесс не найден");
         for (const instanceId of delivered.instanceIds) notifyProcessRuntime(processRuntime, store, instanceId, "process.signal.received");
         json(response, delivered.delivered ? 202 : 200, delivered);
+        return;
+      }
+
+      const reportRequest = /^\/api\/v1\/processes\/([^/]+)\/report-tasks\/requests\/([^/]+)$/.exec(pathname);
+      if (reportRequest && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
+        json(response, 200, { receipt: readReportReceipt(store, decodeURIComponent(reportRequest[1]!), auth, reportRequest[2]!) });
+        return;
+      }
+      const reportProcessId = routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/report-tasks$/);
+      if (reportProcessId && request.method === "POST") {
+        const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
+        const payload = await readJson<unknown>(request);
+        const receipt = startReportTask(store, reportProcessId, auth, payload,
+          scenarioContext(auth.projectId), process.env.AGAT_REPORT_PILOT_KEY);
+        if (receipt.created) {
+          try {
+            await processRuntime.startProcess({ instanceId: receipt.instanceId, processId: reportProcessId,
+              projectId: auth.projectId, priority: 50 });
+          } catch {
+            store.cancelProcessInstance(receipt.instanceId, auth.projectId);
+            throw new HttpError(503, "Исполнитель не подтвердил запуск. Проверьте состояние с тем же UUID запроса");
+          }
+        }
+        json(response, receipt.created ? 201 : 200, receipt);
+        return;
+      }
+      if (reportProcessId && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);
+        if (!store.getProcess(reportProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
+        json(response, 200, readReportMetrics(store, auth.projectId, reportProcessId));
         return;
       }
 
@@ -3153,6 +3275,7 @@ export function createCoordinatorServer(
         return;
       }
       const status = error instanceof HttpError
+        || error instanceof ChatError
         || error instanceof DataPolicyTargetNotFound
         || error instanceof DocumentPublicationConflict
         || error instanceof KnowledgeParserBusyError
@@ -3169,7 +3292,7 @@ export function createCoordinatorServer(
         : error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN"
           ? 503
         : 400;
-      json(response, status, { error: safeMessage(error), ...(error instanceof BusinessReportEvalError ? { code: error.code } : {}) });
+      json(response, status, { error: safeMessage(error), ...(error instanceof BusinessReportEvalError || error instanceof BusinessReportDecisionError ? { code: error.code } : {}) });
     }
     }));
     void requestTask.catch((error) => {
@@ -3177,6 +3300,21 @@ export function createCoordinatorServer(
       else response.end();
     });
   });
+  const providerStop = new AbortController();
+  const providerSignal = shutdownSignal ? AbortSignal.any([shutdownSignal, providerStop.signal]) : providerStop.signal;
+  let providerBusy = false;
+  const providerTimer = store.modelConnections.allowlist.length || runWithPostgresSystemScope(() =>
+    store.db.prepare("SELECT id FROM model_connections LIMIT 1").get()) ? setInterval(() => {
+    if (providerBusy || providerSignal.aborted || !deploymentStatus().controlPlaneAvailable) return;
+    providerBusy = true;
+    void runWithPostgresSystemScope(() => runServerModel(store, providerSignal))
+      .then(result => { if (result) notifyProcessRuntime(processRuntime,store,result.instance,result.reason); })
+      .catch(() => { if (!providerSignal.aborted) console.warn("Не удалось обработать очередь серверных моделей"); })
+      .finally(() => { providerBusy = false; });
+  }, 500) : undefined;
+  providerTimer?.unref();
+  server.once("close", () => { clearInterval(providerTimer); providerStop.abort(); });
+
   let pushPumpRunning = false;
   const pushTimer = setInterval(() => {
     if (shutdownSignal?.aborted || !config.a2aEnabled || localIdentities || !deploymentStatus().controlPlaneAvailable || pushPumpRunning) return;
@@ -3203,6 +3341,17 @@ export function createCoordinatorServer(
     clearInterval(pushTimer);
     shutdownSignal?.removeEventListener("abort", closeEventStreams);
   });
+  if (chat) {
+    const timer = setInterval(() => {
+      if (!shutdownSignal?.aborted && deploymentStatus().controlPlaneAvailable) {
+        void chat.pump().catch(() => console.warn("Ошибка сверки диалогов. Проверьте состояние очереди доставки."));
+      }
+    }, 1000);
+    timer.unref();
+    const stopChat = () => { clearInterval(timer); chat.stop(); };
+    server.once("close", stopChat);
+    shutdownSignal?.addEventListener("abort", stopChat, { once: true });
+  }
   return server;
 }
 
@@ -3222,6 +3371,14 @@ async function main(): Promise<void> {
     knowledgeSearchMaxCandidates: config.knowledgeSearchMaxCandidates,
     artifactsDir: config.artifactsDir,
     credentialsKey: config.credentialsKey,
+    // The legacy credentials fallback can equal the admin token. Never use it to protect provider keys.
+    modelCredentialsKey: providerCredentialsKey(config.credentialsKey, config.adminToken),
+    modelEndpoints: config.modelEndpoints,
+    modelA2APolicy: config.a2aEnabled && config.a2aOutboundEnabled ? {
+      allowLoopback: config.a2aAllowLoopbackOutbound,
+      timeoutMs: config.a2aOutboundTimeoutSeconds * 1000,
+      maxResponseBytes: config.a2aMaxResponseBytes,
+    } : undefined,
     temporalProcesses: config.temporalEnabled,
     edgeChallengeTtlSeconds: config.edgeChallengeTtlSeconds,
     telemetry,

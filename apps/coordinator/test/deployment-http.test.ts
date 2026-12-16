@@ -33,7 +33,7 @@ test("UI overview, capability API and process preflight share the versioned depl
     assert.equal(response.status, 200);
     const result = await response.json();
     assert.equal(result.allowed, false);
-    assert.equal(result.capabilities[0].code, "stdio_not_implemented");
+    assert.equal(result.capabilities[0].code, "stdio_unavailable");
     assert.equal((await fetch(`${base}/deployment/preflight`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operations: ["unknown"] }) })).status, 400);
   });
 });

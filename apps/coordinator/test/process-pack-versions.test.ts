@@ -21,13 +21,15 @@ function sources(store: AgatStore, project = "default") {
 }
 
 test("registry preserves exact v1 digest and pins v2 schemas, policies, graph and unqualified baseline", () => {
+  assert.equal(pack.manifestSha256, "159d010ebdca27b6cbc305d9129fe988b23cf148147dfae44af7dc202b8146c0");
   assert.equal(legacy.manifestSha256, "65cd83ca1606b39d7ab9206520304fd3ec416b00e0c0d3653dddf066847213a7");
   for (const release of getProcessPackReleases()) {
     const { manifestSha256, ...content } = release;
     assert.equal(manifestSha256, createHash("sha256").update(JSON.stringify(content)).digest("hex"));
   }
   assert.equal(pack.knowledge.mode, "project_collections"); assert.deepEqual(pack.knowledge.documents, []);
-  assert.equal(pack.schemas!.input.properties.schemaVersion.const, "report-request.v1");
+  assert.ok(pack.schemas && "properties" in pack.schemas.input);
+  assert.equal(pack.schemas.input.properties.schemaVersion.const, "report-request.v1");
   assert.equal(pack.schemas!.output.properties.schemaVersion.const, "business-report.v1");
   assert.equal(pack.profile!.qualification, "unqualified"); assert.equal(pack.evaluation!.humanAcceptance, "required");
   assert.equal(pack.process.graph.nodes[0]!.config.inputContract, "report-request.v1");
@@ -36,7 +38,24 @@ test("registry preserves exact v1 digest and pins v2 schemas, policies, graph an
   assert.deepEqual(pack.process.graph.mcpToolAllowlist, []); assert.equal(pack.process.graph.allowPartialStart, false);
   const mutated = getInternalReportPack(2); mutated.roles[0]!.systemPrompt = "changed";
   assert.notEqual(getInternalReportPack(2).roles[0]!.systemPrompt, "changed", "registry reads return isolated objects");
-  assert.throws(() => getInternalReportPack(3), /не найдена/);
+  assert.equal(pack.manifestSha256, "159d010ebdca27b6cbc305d9129fe988b23cf148147dfae44af7dc202b8146c0");
+  const single = getInternalReportPack(3);
+  assert.equal(single.manifestSha256, "72c4dd3f449bd28818685e50911dd511a50c72cd50d9e528b916c73ad4ba6de8");
+  assert.equal(single.profile?.id, "internal-report.single.v1");
+  assert.equal(single.profile?.qualification, "unqualified");
+  assert.deepEqual(single.schemas!.output, pack.schemas.output);
+  assert.ok(single.schemas && "oneOf" in single.schemas.input);
+  assert.deepEqual(single.schemas.input.oneOf[0], pack.schemas.input);
+  assert.equal(single.schemas.input.oneOf[1].properties.schemaVersion.const, "report-request.v2");
+  assert.equal(single.process.graph.nodes[0]!.config.inputContract, "report-request.v2");
+  assert.deepEqual(single.roles.map(r => r.id), ["reviewer"]);
+  assert.deepEqual(single.process.graph.nodes.map(n => n.id), ["start", "reviewer-input", "reviewer", "approval", "artifact", "end"]);
+  assert.equal(single.process.graph.nodes.find(n => n.id === "reviewer")!.config.outputContract, "business-report.v1");
+  assert.deepEqual(single.process.graph.mcpToolAllowlist, []);
+  assert.equal(single.process.graph.allowPartialStart, false);
+  assert.equal(single.evaluation?.humanAcceptance, "required");
+  assert.throws(() => validateProcessPackInput(pack.id, { ...input(["a"]), model: "connection:example" }), /воркере/);
+  assert.throws(() => getInternalReportPack(5), /не найдена/);
   for (const ids of [[], ["same", "same"], [""], Array.from({ length: 21 }, (_, i) => String(i))]) assert.throws(() => validateProcessPackInput(pack.id, input(ids)), /коллекций/);
   assert.throws(() => validateProcessPackInput(pack.id, { ...input(["ok"]), manifestSha256: "stale" }), /изменилась/);
   assert.throws(() => validateProcessPackInput(pack.id, { ...legacyInput, knowledgeCollectionIds: ["own"] }), /v2/);
@@ -117,6 +136,41 @@ test("v2 partial installation failure rolls back agents/history; foreign sources
   } finally { store.close(); }
 });
 
+test("v3 refuses to attribute an aggregate to a missing group even when the model asserts ready", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  try {
+    store.updateModelRouterPolicy({ enabled: false });
+    const collection = sources(store);
+    const single = getInternalReportPack(3);
+    const options = { ...input([collection]), version: 3, manifestSha256: single.manifestSha256 };
+    const installed = store.installProcessPack(pack.id, options).installation!;
+    const node = store.registerNode({ enrollmentToken: "test", name: "scoped", platform: "test",
+      models: [options.model], embeddingModels: [pack.defaults.embeddingModel] }).id;
+    for (let job = store.leaseKnowledgeEmbedding(node); job; job = store.leaseKnowledgeEmbedding(node)) {
+      store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+    }
+    const request = JSON.stringify({ ...JSON.parse(single.sample.input), schemaVersion: "report-request.v2",
+      question: "Итог для отдела закупок", requiredSourceTerms: ["Отдел закупок"] });
+    const instance = store.startProcess(installed.processId, { input: request, version: installed.processVersion,
+      startMode: "now", resultDestination: "history" })!;
+    const lease = store.leaseNext(node)!;
+    const [hit] = store.searchKnowledge(node, lease.leaseId, { queries: [{ embeddingModel: pack.defaults.embeddingModel,
+      collectionIds: [collection], vector: [1, 0] }] }).hits;
+    const output = JSON.stringify({ schemaVersion: "business-report.v1", status: "ready", summary: "Отдел закупок",
+      claims: [{ id: "requests", text: "Отдел закупок получил 100 заявок", sourceRefs: [hit!.marker] }],
+      calculations: [], artifactRefs: [], limitations: [] });
+    store.completeLease(node, lease.leaseId, output);
+    const run = store.getRun(String(instance.runId))!;
+    assert.equal(run.status, "failed");
+    assert.equal(store.getProcessInstance(String(instance.id))!.status, "failed");
+    assert.equal(store.listRunArtifacts(String(instance.runId)).length, 0);
+    assert.ok(!(run.stages as Array<{status: string}>).some(s => s.status === "waiting_approval"));
+    const event = store.listEvents(0, 200).find(e => e.type === "business.output.validated");
+    assert.deepEqual(event?.data?.codes, ["source_scope_unconfirmed"]);
+    assert.doesNotMatch(JSON.stringify(event), /закупок/);
+  } finally { store.close(); }
+});
+
 for (const mode of ["insufficient", "invalid_calculation"] as const) {
   test(`v2 ${mode} stops before human approval and final artifact`, () => {
     const store = new AgatStore(":memory:", { seedDemo: false });
@@ -168,7 +222,7 @@ test("HTTP v2 uses project documents, validates before approval, and produces ex
     const agentsBefore = store.listAgents().length;
     const catalog = await (await fetch(base + "/process-packs", { headers })).json() as { packs: Array<{ version: number }>; releases: Array<{ version: number }> };
     assert.deepEqual(catalog.packs.map(item => item.version), [1], "old qualification clients retain exact catalog");
-    assert.deepEqual(catalog.releases.map(item => item.version), [2, 1]);
+    assert.deepEqual(catalog.releases.map(item => item.version), [4, 3, 2, 1]);
     const collection = sources(store); const options = input([collection]);
     const installs = await Promise.all([post(`/process-packs/${pack.id}/install`, options), post(`/process-packs/${pack.id}/install`, options)]);
     assert.deepEqual(installs.map(response => response.status).sort(), [200, 201]);

@@ -70,6 +70,7 @@ test("grouped citations open each exact source fragment without changing the rep
     await page.goto(`/#runs/${id}`);
     await expect(report).toHaveText(text);
   }
+  await page.unrouteAll({ behavior: "wait" });
   await expect(page.locator("vite-error-overlay")).toHaveCount(0);expect(errors).toEqual([]);
   expect((await (await request.get(`/api/v1/runs/${id}`)).json()).stages.at(-1).output).toBe(originalOutput);
 });

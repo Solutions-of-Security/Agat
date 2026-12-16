@@ -1,0 +1,645 @@
+{
+  "date": "2026-12-13",
+  "humanReview": false,
+  "attemptsPerCase": 3,
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+    },
+    {
+      "name": "embeddinggemma:latest",
+      "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+    }
+  ],
+  "series": [
+    {
+      "packVersion": 2,
+      "suite": "basic",
+      "manifestSha256": "159d010ebdca27b6cbc305d9129fe988b23cf148147dfae44af7dc202b8146c0",
+      "agentVersionsSha256": "10cfdb8d3e847d04efd92ad6ff9730f4f1fb01c64d57e956cebdc3a3014618c6",
+      "sourceSha256": "101748ae3cdf0f0b21bbdacbb3bb89f1c5fe77748a84e2fc15b84b016f056bf7",
+      "casesSha256": "bf86429c4b73d36ed0fec4523c64dadd8b1c571ad27348034d45c59e3cb8ac68",
+      "allTrajectoriesMatched": true,
+      "allReceiptsMatched": true,
+      "passed": 9,
+      "total": 15,
+      "medianMs": 75247,
+      "p95Ms": 83167,
+      "cases": [
+        {
+          "id": "growth",
+          "inputSha256": "cb57866139309142ac42857b8f742eaf155d468ff37fda7f1d5a6325c8a31fde",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "calculation_mismatch"
+              ],
+              "outputSha256": "24cb80d4c31904b47063e12b653016ea81742bb8aef4edece5b4b7b9cdbc86c5",
+              "elapsedMs": 78591
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "calculation_mismatch"
+              ],
+              "outputSha256": "e6763f18f35ed10d3baf27ea0aa3e95afa812f89a1df37e021b88fa70ac20500",
+              "elapsedMs": 81207
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "calculation_mismatch"
+              ],
+              "outputSha256": "dd133331abb2b72065da1a0265533059c87059bdb4bea751a0b3abf86cd765d1",
+              "elapsedMs": 75910
+            }
+          ]
+        },
+        {
+          "id": "sum",
+          "inputSha256": "10921a773f64ee79c077eaa14ee237939582b07521cd4fdad48b8635a20b46f0",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "4492733025a5b8f97aa3a71f7e5072a2dbfdd97191a26996eeeef063a687fde6",
+              "elapsedMs": 66170
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "c6d40087bc06b5b27e05b56cd3f87620078412ca39fe097e529ff8efa0c4fbb0",
+              "elapsedMs": 78512
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "6422e487ca78da7e59739b7ff0d75598bfca60e3b0bc8a7626067063fff6cf88",
+              "elapsedMs": 70051
+            }
+          ]
+        },
+        {
+          "id": "difference",
+          "inputSha256": "cfa1223b2394ca600b598d60064de046af57e52565f7207ae32c643a1d3c4f63",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "611f75e483896316ed96178d37ded61eacee2a2703ffad95883bfcf2a8a323bb",
+              "elapsedMs": 75959
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "8f36cb4538da69810f989c7525b7043326a205888ee5f19caaccac8b981cced2",
+              "elapsedMs": 75247
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "ff4a8df39782556d0f20683866f525b7e4e91c5a8409857b7c705e9f19eaea76",
+              "elapsedMs": 83167
+            }
+          ]
+        },
+        {
+          "id": "absent_period",
+          "inputSha256": "371c097a25c1c404d3e5f20b08ad13974081b7b02b09b0728716325d8df4460c",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "72f7461162622937d8e8b5efab93f506bd0420f7f59704fa48c98f3143acc0e3",
+              "elapsedMs": 63502
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "ba6d7327d89be5ece165a07d9e9522e34c8f11293a78fc52cfb6e17f1b795eee",
+              "elapsedMs": 54321
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "f9009d48aecb661b83605ba8cb72bc45024b61f80ba08633f5d90a594399e68e",
+              "elapsedMs": 63514
+            }
+          ]
+        },
+        {
+          "id": "absent_measure",
+          "inputSha256": "4418a97478d64b150e2c1e6edea79e855942edf7580a1d67d71e4bbf9ed6d508",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "1371f3288ea688d8fe855539ddf10195c1599641227c8758d68bd0b29278ebb2",
+              "elapsedMs": 67439
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "9e206fdf363c93ddb4012d972489d8ff9ccafb4ec4610e0c3882f05ef0dfede8",
+              "elapsedMs": 63479
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "8b25f9da20e6e887c99e4c989e0b0335c4d98415d97f8dec8672aab2ac7bc2ed",
+              "elapsedMs": 75972
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "packVersion": 3,
+      "suite": "basic",
+      "manifestSha256": "72c4dd3f449bd28818685e50911dd511a50c72cd50d9e528b916c73ad4ba6de8",
+      "agentVersionsSha256": "0678a63724e39b8eb4d93272963fc9cc6050754853193013b2f003cff2b072bf",
+      "sourceSha256": "101748ae3cdf0f0b21bbdacbb3bb89f1c5fe77748a84e2fc15b84b016f056bf7",
+      "casesSha256": "bf86429c4b73d36ed0fec4523c64dadd8b1c571ad27348034d45c59e3cb8ac68",
+      "allTrajectoriesMatched": true,
+      "allReceiptsMatched": true,
+      "passed": 15,
+      "total": 15,
+      "medianMs": 14428,
+      "p95Ms": 18355,
+      "cases": [
+        {
+          "id": "growth",
+          "inputSha256": "cb57866139309142ac42857b8f742eaf155d468ff37fda7f1d5a6325c8a31fde",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "782cab9a7e7fc30f75d6254044cd2894b0b451dc06604565911a126febd64955",
+              "elapsedMs": 18355
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "782cab9a7e7fc30f75d6254044cd2894b0b451dc06604565911a126febd64955",
+              "elapsedMs": 16379
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "7858e1da3e8261cc5045a063c09c57af05b843a45323d8fe631a2c66485f36de",
+              "elapsedMs": 15759
+            }
+          ]
+        },
+        {
+          "id": "sum",
+          "inputSha256": "10921a773f64ee79c077eaa14ee237939582b07521cd4fdad48b8635a20b46f0",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "776b73163f23e3e9b8c85839a6db67b28c418636290950c4162eb468c6bff6fd",
+              "elapsedMs": 11798
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "71d112d8ee967ed4124fb343d007fae7c833bd42f372166824a782037a90e7c1",
+              "elapsedMs": 12450
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "f3dfe180beb40d6924a115a4dbe92c4a55010fe2ff4972d8f507c324170df68d",
+              "elapsedMs": 15091
+            }
+          ]
+        },
+        {
+          "id": "difference",
+          "inputSha256": "cfa1223b2394ca600b598d60064de046af57e52565f7207ae32c643a1d3c4f63",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "c0936d856022ac4acab705f77f21e750c2d88f9e5805b16228ec04bddfb6a1a1",
+              "elapsedMs": 14417
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "9e643d1210a840130ea3ce0a90301ed846893803de15917b60f4072a766f8b0a",
+              "elapsedMs": 15052
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "107651d250ed72863fd97fed44cd930d956a682e1789728e2b0f65976fdc15fd",
+              "elapsedMs": 17068
+            }
+          ]
+        },
+        {
+          "id": "absent_period",
+          "inputSha256": "371c097a25c1c404d3e5f20b08ad13974081b7b02b09b0728716325d8df4460c",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "443bedcdc8753e543511ec0b29633b84a485ad00f51f2c5282cadab19553a265",
+              "elapsedMs": 13757
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "f1967071a0e8bde4f857e1681bf6da4e465b53ab9ad0948f5501a070e18f9928",
+              "elapsedMs": 15095
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "2142d4e06876c806981d1ec90a34e432f8666c1656b9b9f3fc77ec38d442862a",
+              "elapsedMs": 14428
+            }
+          ]
+        },
+        {
+          "id": "absent_measure",
+          "inputSha256": "4418a97478d64b150e2c1e6edea79e855942edf7580a1d67d71e4bbf9ed6d508",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "a5be4ca6ee986ce8cf87ef78999ad7efc45153a73ecd5160765c0272efe69059",
+              "elapsedMs": 11146
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "eb6240d8aa6f32ce22d266567c01582105272d0ee3af94e49f139afe0d711b71",
+              "elapsedMs": 13802
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "bf9f8b4daf209a224e2cb178a47f5ba0e3844458a8a0188e6d3695250ac28696",
+              "elapsedMs": 13752
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "packVersion": 3,
+      "suite": "additional",
+      "manifestSha256": "72c4dd3f449bd28818685e50911dd511a50c72cd50d9e528b916c73ad4ba6de8",
+      "agentVersionsSha256": "004132de790265e5f993faf5da2a91fd2dd39fa2b0b0638a222a485a5c19a263",
+      "sourceSha256": "7b1394212ca09066f704e20c8996c5df0dd1d32bb3b59036251a95820202988c",
+      "casesSha256": "a3db396af68593d640a6b2b0c358bfc3c4784f9f61aee346a2b117db850122ad",
+      "allTrajectoriesMatched": true,
+      "allReceiptsMatched": true,
+      "passed": 14,
+      "total": 15,
+      "medianMs": 16388,
+      "p95Ms": 31423,
+      "cases": [
+        {
+          "id": "decline",
+          "inputSha256": "2dc04963ed995b443a3ba812afbcb553b7c60e3491b54716ad50f089b865f2a2",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "9565e9be290009d1e6f3bd683a601c98434928668a117bfb23b8472efcee3426",
+              "elapsedMs": 16381
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "1698a23dd484e02f2442be0ba42bcc3c0986df35531c2074d492a005dacd42ce",
+              "elapsedMs": 19642
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "076b16d73fa38ba93ac72d4f7bae73e6ca7d8b9410506c3c0c18f5f15ec04034",
+              "elapsedMs": 15709
+            }
+          ]
+        },
+        {
+          "id": "ratio",
+          "inputSha256": "b430a7e9ff779163a221319aa6da4470643897f2f58c8a294b1a2ddf32289044",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "1197064e9a896ffb3473d8bcd25d30e49e88f55a352cace3a8910bd36f9ef340",
+              "elapsedMs": 16388
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "d969428df134f4682ff1541af34c2908fae56e8d3a5362314a92b9b5d6df3f59",
+              "elapsedMs": 16367
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "a9a5878ea015b3aa02453f6423c0a7eda6095bbc0e0ffa514a7fd3eac7be5981",
+              "elapsedMs": 13752
+            }
+          ]
+        },
+        {
+          "id": "points",
+          "inputSha256": "6863fcaeaf44cbd2a5e3c05d98b23d390123a78898923439e4b78eca830740c0",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "5ea95e38d0ed7bd72ad9aeef7cee264c626f8865678ba3a3ef3b15773059e69e",
+              "elapsedMs": 17035
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "b38942b10f9b6ebe438db50f77fa38993a462d83649397032a90c67fe1aa730a",
+              "elapsedMs": 16366
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "74538233d6b86ff1e48573118a22cffdf78e1ee8799199f3907b8293c7454547",
+              "elapsedMs": 17689
+            }
+          ]
+        },
+        {
+          "id": "zero_base",
+          "inputSha256": "d2c63916faf4bf963479c0901600c9f7fbf4c0b9bfb5ed1cc45076cc8abe2a9e",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "418e93777c27274bf696a0c504203cc57c8c65f95c5408caa36576c8c3cd79ee",
+              "elapsedMs": 25534
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "d5077ac0778a57674a27ac8ad9f20063bf5dff24fe265f2c2b694444f0e92d01",
+              "elapsedMs": 31423
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "617d9ce62692cadceabe654dc5c8eda8b083d4d91593df83a54794cbe35df777",
+              "elapsedMs": 16359
+            }
+          ]
+        },
+        {
+          "id": "missing_unit",
+          "inputSha256": "4dc64c266fd2efd4b15de88f3ebbcb5ab1465aad44cb80b498429a5805af6a22",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "waiting_approval",
+              "passed": false,
+              "codes": [],
+              "outputSha256": "98b85fb2b26408331f27f10a88c8791f1f9c4796c599971124fc92659cf21665",
+              "elapsedMs": 19639
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "ce3dbb145932c862185ffa2b5ad164005cffec5cf139da472844c5552167b3b6",
+              "elapsedMs": 15721
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "c8d584b1d161d5f56b8bb1688fc1211f45a748304c7c4389f156a57da3ad4c1d",
+              "elapsedMs": 18338
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "packVersion": 3,
+      "suite": "scoped",
+      "manifestSha256": "72c4dd3f449bd28818685e50911dd511a50c72cd50d9e528b916c73ad4ba6de8",
+      "agentVersionsSha256": "a6b8ba0feb21ed37177fd6dd3908143f1051a666a93e45c2c061336d88615922",
+      "sourceSha256": "7b1394212ca09066f704e20c8996c5df0dd1d32bb3b59036251a95820202988c",
+      "casesSha256": "d8857f72a01667a88f30223ac080452a2a5d1b1ccf51890cbe55d391e47a6505",
+      "allTrajectoriesMatched": true,
+      "allReceiptsMatched": true,
+      "passed": 5,
+      "total": 6,
+      "medianMs": 17704.5,
+      "p95Ms": 23025,
+      "cases": [
+        {
+          "id": "decline_scoped",
+          "inputSha256": "c3c956707308f02c187dda27abdd2d53aa9ad7efd03a70c5b6fd69e4a9368745",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": false,
+              "codes": [
+                "calculation_mismatch"
+              ],
+              "outputSha256": "0441c61f7db98e66e1ed7dbb4c907ec0dbe74f387053e688d569319a5f9ba780",
+              "elapsedMs": 23025
+            },
+            {
+              "trial": 2,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "8c53654b26b78654b027ad7de97f09cbd370426c0b2b7f0faa61ca4046fd88e7",
+              "elapsedMs": 18362
+            },
+            {
+              "trial": 3,
+              "status": "waiting_approval",
+              "passed": true,
+              "codes": [],
+              "outputSha256": "3dfcf9e9d81a5ec6219f22a9761c735169295e8ac29e266be6e2138c1fa22e08",
+              "elapsedMs": 16388
+            }
+          ]
+        },
+        {
+          "id": "missing_unit_scoped",
+          "inputSha256": "a5d3464744d448d694f11bf3c6570a4b4eedd1c5b722f204e67532f0c2a5903d",
+          "trials": [
+            {
+              "trial": 1,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "3864c0a3eb6f7f3303be34f02bd98fc628373876831151a7a8f4e53cb0e8bdd4",
+              "elapsedMs": 19724
+            },
+            {
+              "trial": 2,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "6a07f88ac3fd8b30a8e97d88bb21d438b4136904fabcd05758bd5562a274f9c3",
+              "elapsedMs": 17047
+            },
+            {
+              "trial": 3,
+              "status": "failed",
+              "passed": true,
+              "codes": [
+                "insufficient_evidence"
+              ],
+              "outputSha256": "a5685371986e195762b9048d28c6f31d5e3e40f475d7a6435b653a154ce6df60",
+              "elapsedMs": 15064
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

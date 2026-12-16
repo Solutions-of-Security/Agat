@@ -28,7 +28,7 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
     <header><h3>Готовность сценария</h3><button type="button" className="button button--secondary" onClick={onRefresh}>Проверить снова</button></header>
     {error ? <p role="alert" className="form-error">{error}. Повторите проверку перед запуском.</p> : !result ? <p role="status">Проверяем сценарий…</p> : <>
       <ul className="scenario-preflight__states" aria-label="Состояния сценария">{states.map(([label, ready]) => <li key={label} data-ready={ready}><strong>{label}</strong><span>{ready ? "Да" : "Нет"}</span></li>)}</ul>
-      {result.version ? <p>Проверена закреплённая версия v{result.version}.</p> : null}
+      {result.version ? <p>Для процесса проверена закреплённая версия v{result.version}.</p> : null}
       {result.blockers.length ? <ul className="scenario-preflight__blockers">{result.blockers.map((blocker) => <li key={blocker.code}>
         <p>{blocker.message}</p><small>{blocker.blocks === "queue" ? "Блокирует постановку в очередь" : "Блокирует выполнение сейчас; можно ожидать в очереди"}</small>
         {recoveryAction(blocker.recovery.href, blocker.recovery.label)}
@@ -38,7 +38,7 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
       {result.notices.map((notice) => <p key={notice}>{notice}</p>)}
       <DeploymentStatus deployment={result.deployment} />
       {copyMessage ? <p role="status">{copyMessage}</p> : null}
-      <p className="muted">Доступность и policy повторно проверяются при выполнении.</p>
+      <p className="muted">При запуске система повторно проверит доступность ресурсов и правила проекта.</p>
     </>}
   </section>;
 }

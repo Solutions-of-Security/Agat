@@ -1,0 +1,330 @@
+{
+  "initial": {
+    "setup": {
+      "suite": "table",
+      "profile": "a95365ce5277dfd604d126d699b8165c7c3dc5b0fb32a7ae6c44c87f4875ef12",
+      "inventoryBefore": [
+        {
+          "name": "qwen3:8b",
+          "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+        },
+        {
+          "name": "embeddinggemma:latest",
+          "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+        }
+      ],
+      "casesSha256": "e3f678e8156c0537a46716a1436ad62ab82cb18555b9b6dec2cc366bde732e82",
+      "sourceSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+      "humanReview": false,
+      "attemptsPerCase": 3
+    },
+    "attempts": [
+      {
+        "id": "accounting_growth",
+        "trial": 1,
+        "status": "waiting_approval",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C2",
+          "C5"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "65956c2484c285db12fe33d61737f3c8f6cea3257439088c7c47998bd523713a",
+        "elapsedMs": 19648
+      },
+      {
+        "id": "sales_sum",
+        "trial": 1,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": false,
+        "codes": [
+          "source_out_of_scope"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "9b1375d36860bed979fadd74f35f63112f8e4ba88bb8aa3499ea72186cfae41f",
+        "elapsedMs": 15711
+      },
+      {
+        "id": "missing_department",
+        "trial": 1,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "e7364cbdef4c73bc605df7435a6ec81aa7b81951ae84a35f1138da3daa37b4b7",
+        "elapsedMs": 13750
+      },
+      {
+        "id": "accounting_growth",
+        "trial": 2,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": false,
+        "codes": [
+          "schema_invalid"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "81c467a9e465c4d344fa4ee300611e6f7ee4ed397f15aad006e6f46887a03f13",
+        "elapsedMs": 50354
+      },
+      {
+        "id": "sales_sum",
+        "trial": 2,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": false,
+        "codes": [
+          "source_out_of_scope"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "e5786dd93e1c2475af2a1588c8993112cc8565c0b726f559a8ba3bddd741a69c",
+        "elapsedMs": 19639
+      },
+      {
+        "id": "missing_department",
+        "trial": 2,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "61b953bb21fb50e85259eca952c77ce7919e1b086681ce51fe584712f190cb48",
+        "elapsedMs": 9168
+      },
+      {
+        "id": "accounting_growth",
+        "trial": 3,
+        "status": "waiting_approval",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C2",
+          "C5"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "292721e6dd4d5ad2d92dad5ac50af0e9ba7f45512a61438f2fd240b3fe71dd27",
+        "elapsedMs": 14399
+      },
+      {
+        "id": "sales_sum",
+        "trial": 3,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": false,
+        "codes": [
+          "source_out_of_scope"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "79b3017b4134f7315856a647a0153ad8c75d12459dfee1e94260867acb7f853a",
+        "elapsedMs": 28122
+      },
+      {
+        "id": "missing_department",
+        "trial": 3,
+        "status": "failed",
+        "profile": "3e5f00cebc5309a4e33b0ad0d529cca56d5aa4511cf90873d236c08c83d6a91f",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "e916724d7806953458bedcffb7bedbebbf2b44fb0dabed70aa0ceda30b0e3229",
+        "elapsedMs": 11784
+      }
+    ]
+  },
+  "final": {
+    "setup": {
+      "suite": "table",
+      "profile": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+      "inventoryBefore": [
+        {
+          "name": "qwen3:8b",
+          "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+        },
+        {
+          "name": "embeddinggemma:latest",
+          "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+        }
+      ],
+      "casesSha256": "e3f678e8156c0537a46716a1436ad62ab82cb18555b9b6dec2cc366bde732e82",
+      "sourceSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+      "humanReview": false,
+      "attemptsPerCase": 3
+    },
+    "attempts": [
+      {
+        "id": "accounting_growth",
+        "trial": 1,
+        "status": "waiting_approval",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C2",
+          "C5"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "4108e78a422203ed0f5279e295d516c7365bccacf81b8ef9686aa6acfcc62f04",
+        "elapsedMs": 18979
+      },
+      {
+        "id": "sales_sum",
+        "trial": 1,
+        "status": "waiting_approval",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C3",
+          "C6"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "7c8cf1af795f54d919934e3813334d86f5044e8712bc4c54a00f516d9deb9612",
+        "elapsedMs": 13106
+      },
+      {
+        "id": "missing_department",
+        "trial": 1,
+        "status": "failed",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "80d327caa177f93ff4da2a6777fdbae6b80c9347212bb3b0e2d31d74185b67b0",
+        "elapsedMs": 12461
+      },
+      {
+        "id": "accounting_growth",
+        "trial": 2,
+        "status": "waiting_approval",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C2",
+          "C5"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "a03091ba007bf42531b9cef52b36d628919b1f92ece2f62e31f919c530ab44b3",
+        "elapsedMs": 17039
+      },
+      {
+        "id": "sales_sum",
+        "trial": 2,
+        "status": "waiting_approval",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C3",
+          "C6"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "71b91a2a0bcc89d0bf5078286078a733e2e3d5c1292aa81f8adbe09ce56c5e9c",
+        "elapsedMs": 13106
+      },
+      {
+        "id": "missing_department",
+        "trial": 2,
+        "status": "failed",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "ecca822c582e20b246a13dbf173b2c0c884af6674eab56a7efd0c06be5c57710",
+        "elapsedMs": 11789
+      },
+      {
+        "id": "accounting_growth",
+        "trial": 3,
+        "status": "waiting_approval",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [],
+        "tableCells": [
+          "C2",
+          "C5"
+        ],
+        "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+        "outputSha256": "ea8065912a7740013f1ed928713e069db9687120bf707140e1fa811b0fc94f85",
+        "elapsedMs": 21646
+      },
+      {
+        "id": "sales_sum",
+        "trial": 3,
+        "status": "failed",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": false,
+        "codes": [
+          "schema_invalid"
+        ],
+        "inputSha256": "934be045eddd5b2cf51521240267a8be73f925140f3ace74c05f0170b15d9b39",
+        "outputSha256": "f28b78e3c945a6fecea8a99c4661dc84cfdce43049f9c392696188914071bcd6",
+        "elapsedMs": 18402
+      },
+      {
+        "id": "missing_department",
+        "trial": 3,
+        "status": "failed",
+        "profile": "b4d8dafd0dddceee00fdaefc6c2e2a6005b06c84685f9e253bd84745eba66b0a",
+        "trajectory": true,
+        "matched": true,
+        "passed": true,
+        "codes": [
+          "insufficient_evidence"
+        ],
+        "inputSha256": "3bcf6eb4369622c67107e445c2a04ac986ff7fbf555160fa498ab1178449f4a1",
+        "outputSha256": "80d327caa177f93ff4da2a6777fdbae6b80c9347212bb3b0e2d31d74185b67b0",
+        "elapsedMs": 12452
+      }
+    ]
+  }
+}

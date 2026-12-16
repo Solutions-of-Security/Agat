@@ -8,6 +8,18 @@ const config = (overrides: Partial<CoordinatorConfig> = {}): CoordinatorConfig =
   authMode: undefined, oidcEnabled: false, oidcIssuer: "", temporalEnabled: false, stateStoreDriver: "sqlite", mcpEnabled: true, ...overrides });
 const database = { runtime: { mode: "database" as const, connected: true }, sandbox: null };
 
+test("cloud preflight rejects the legacy token fallback and unusable encryption keys", () => {
+  const adminToken = "test-only-legacy-administrator-token";
+  const ready = (credentialsKey: string, modelEndpoints = ["https://openrouter.ai/api/v1"]) =>
+    deploymentPreflight(deploymentSnapshot(config({ adminToken, credentialsKey, modelEndpoints }), database), ["cloudModels"]).allowed;
+  for (const key of [adminToken, "agat-local-credentials-key", "replace-with-real-encryption-key", " ".repeat(30), "short"]) {
+    assert.equal(ready(key), false);
+  }
+  assert.equal(ready("distinct-encryption-key-for-testing"), true);
+  assert.equal(ready("distinct-encryption-key-for-testing", ["http://127.0.0.1:11434"]), false);
+  assert.equal(ready("distinct-encryption-key-for-testing", ["https://localhost:1234", "https://[::1]", "https://127.0.0.1"]), false);
+});
+
 test("single-user stays explicit and reports missing infrastructure without inventing future capabilities", () => {
   const result = deploymentSnapshot(config(), database);
   assert.equal(result.profile, "single-user");

@@ -2,6 +2,12 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 
 const VERSION = "v1";
 
+/** A provider key must never be encrypted with the legacy admin-token fallback. */
+export function providerCredentialsKey(key: string, adminToken?: string): string {
+  return key.trim().length >= 24 && key !== adminToken && key !== "agat-local-credentials-key"
+    && !key.trim().startsWith("replace-with-") ? key : "";
+}
+
 function encryptionKey(secret: string): Buffer {
   if (!secret.trim()) throw new Error("Ключ шифрования credentials не настроен");
   return createHash("sha256").update(secret, "utf8").digest();

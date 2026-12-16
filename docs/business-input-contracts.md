@@ -20,6 +20,68 @@ fields, coercion, raw text and malformed JSON fail before creating a run or chil
 instance. Input data cannot grant authority: selected collections, tools and
 permissions remain in the existing process/project control plane.
 
+## Scoped inputs for the single-agent report
+
+The v3 report pack selects `config.inputContract = "report-request.v2"`.
+It accepts either an unchanged v1 object or an explicit v2 object with
+`requiredSourceTerms`, as in the [pilot example](./report-pilot.md#проверка-меток-в-v3).
+The original v1 contract rejects this extra field. Each v2 request contains
+1–10 distinct labels, each up to 120 Unicode code points with a letter or
+number and no control characters or line breaks. The input receipt identifies
+the selected contract and its bundled schema. It omits the labels.
+
+For a ready report the coordinator checks every citation in every claim and
+calculation. Each marker must identify a unique current fragment in the run.
+The retrieved full text must match its SHA-256 and contain every requested
+label. Matching applies NFC, lowercasing and whitespace folding. Letters,
+combining marks, numbers and connector punctuation count as word characters
+at the boundaries. Matching treats punctuation inside a label literally.
+Excerpts, file names, other hits and model output do not supply missing labels.
+Failure emits `source_scope_unconfirmed` and blocks approval. An explicit
+`insufficient` answer still follows the ordinary insufficient-evidence path.
+
+The check proves only the presence of the labels in the cited text. A reviewer
+must still confirm that the numbers apply to the right group and period within
+each fragment. The [trial results](./report-pilot-trials.md) illustrate the risk.
+
+## Table comparisons
+
+Pack v4 accepts only [report-request.v3](./examples/report-pilot-2026-12-13/table-request.json).
+The required keys are `schemaVersion`, `question`, `requirements` and `table`.
+The table requires `sheet`, `groupColumn`, `group`, `periodColumn`, `firstPeriod`,
+`secondPeriod`, `valueColumn` and `operation`. Extra fields, including top-level
+`period` and `requiredSourceTerms`, are invalid. Labels follow the 120-code-point
+rule above. The sheet has a 31-code-point limit and matches exactly (`CSV` for CSV).
+The three column names and the two periods must be distinct within each set.
+Headers, groups and periods match entire cell values after NFC normalization,
+trimming, lowercasing and whitespace folding.
+
+The coordinator reads complete cells in verified CSV or XLSX fragments retrieved
+for this run. It requires row 1 headers and two matching rows on one sheet of
+one document revision. Overlapping copies of a cell count once. The calculation
+must cite fragments covering the nine cells. Every claim citation must include
+at least one selected metric cell. Duplicate headers, competing rows and
+competing documents can produce `table_evidence_ambiguous`. Incomplete evidence
+or unusable values produce `table_evidence_missing`. Only retrieved fragments
+are checked. Uniqueness across an entire collection is outside this check.
+
+Values must be decimal numbers with magnitude at most 10¹², stored as numeric
+cells in XLSX. The first and second periods supply operands a and b, respectively.
+A ready report requires exactly one calculation. The operations are `sum` (a + b),
+`difference` (a − b), `ratio` (a / b), `percent_change` ((b − a) / |a| × 100)
+and `percentage_points` ((b − a) × 100, both fractions in [0, 1]).
+Existing arithmetic checks reject zero divisors and incorrect results.
+Wrong operands or operations yield `table_calculation_mismatch`, invalid coverage
+yields `table_citation_mismatch`. An `insufficient` answer must explain the
+limitation and leave claims, calculations and artifact references empty.
+Contradictory refusals can yield `table_refusal_mismatch`.
+
+On success the coordinator records the two metric addresses in `tableCells` on
+`business.output.validated`. The [pilot walkthrough](./report-pilot.md#сравнение-по-таблице-в-v4)
+shows how to check these addresses. The reviewer still verifies prose and intent.
+
+## Shared enforcement
+
 Validation happens at the shared start boundary used by manual starts, scheduled
 starts, subprocesses and instance replay. Partial starts and start-node templates
 are incompatible with this contract. An invalid subprocess stops its parent with

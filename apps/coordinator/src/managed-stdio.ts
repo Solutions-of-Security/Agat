@@ -1,0 +1,129 @@
+import { Ajv } from "ajv";
+import { createHash } from "node:crypto";
+import type { McpSandboxProfile } from "./types.js";
+import type { SandboxExecutor } from "./sandbox.js";
+
+// This is an explicit, pinned OCI entrypoint. The coordinator never spawns
+// a host process or forwards a caller-selected command to the bridge.
+const ENTRY = "/opt/agat/stdio-bridge";
+const PROTOCOL = "2025-11-25";
+const WORKSPACE = [ENTRY, PROTOCOL, "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"];
+
+export function isManagedStdio(profile?: McpSandboxProfile | null): boolean {
+  return profile?.command[0] === ENTRY;
+}
+
+function workspace(profile: McpSandboxProfile): boolean {
+  return JSON.stringify(profile.command) === JSON.stringify(WORKSPACE);
+}
+
+export function isWorkspaceVerifier(profile?: McpSandboxProfile | null): profile is McpSandboxProfile {
+  return !!profile && profile.tool.name === "verify" && workspace(profile);
+}
+
+export function validateBridge(profile: McpSandboxProfile, credentialId: string | null) {
+  if (profile.command[1] !== PROTOCOL || !profile.command[2]?.startsWith("/")) {
+    throw new Error("MCP STDIO требует протокол 2025-11-25 и абсолютный путь к исполняемому файлу в образе");
+  }
+  if (credentialId || profile.egress.length || profile.tool.outputSchema) {
+    throw new Error("MCP STDIO принимает только текстовый результат, без credentials и сетевого доступа");
+  }
+  // Only an installation admin can supply a schema. Validate the contract
+  // before scheduling a Job. Do not echo the caller's data on errors.
+  if (profile.tool.inputSchema.type !== "object") throw new Error("MCP STDIO требует object schema");
+  return new Ajv({ strict: true, ownProperties: true }).compile(profile.tool.inputSchema);
+}
+
+export function managedTools(servers: Array<Record<string, unknown>>) {
+  let stdio = false;
+  const images = new Map<string, Set<string>>();
+  for (const server of servers) {
+    const profile = server.sandbox as McpSandboxProfile | null;
+    if (server.transport !== "container" || !server.enabled || server.lastError || !profile?.image || !isManagedStdio(profile)) continue;
+    const permitted = (server.tools as Array<{name: string; policy: string}>)
+      .some((tool) => tool.name === profile.tool.name && (tool.policy === "approval" || tool.policy === "allow"));
+    if (!permitted) continue;
+    stdio = true;
+    if (!workspace(profile)) continue;
+    const names = images.get(profile.image) ?? new Set<string>();
+    names.add(profile.tool.name);
+    images.set(profile.image, names);
+  }
+  return { stdio, workspace: [...images.values()].some((names) => ["inspect", "diff", "verify"].every((name) => names.has(name))) };
+}
+
+type BridgeOperation = { mode: "catalog" } | { mode: "call"; args: Record<string, unknown> };
+
+export async function executeBridge(
+  sandbox: SandboxExecutor,
+  profile: McpSandboxProfile,
+  callId: string,
+  operation: BridgeOperation,
+  assertAllowed: () => void,
+  maxResponseBytes: number,
+): Promise<unknown> {
+  const state = sandbox.snapshot();
+  if (!state.available || !state.networkPolicyEnforced) throw new Error("MCP STDIO требует доступный OCI executor и проверенный NetworkPolicy");
+  assertAllowed();
+  const validate = validateBridge(profile, null);
+  if (operation.mode === "call" && !validate(operation.args)) throw new Error("Аргументы MCP STDIO не соответствуют схеме");
+  const result = await sandbox.execute({
+    transport: "container", profile, callId, maxResponseBytes, credential: null, assertAllowed,
+    arguments: {
+      mode: operation.mode, profile: profile.profileSha256, tool: profile.tool,
+      timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args } : {}),
+    },
+  });
+  assertAllowed();
+  if (!result || typeof result !== "object") throw new Error("Нет результата MCP STDIO");
+  const record = result as Record<string, unknown>;
+  if (operation.mode === "catalog") {
+    if (record.protocolVersion !== PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
+      throw new Error("MCP STDIO не подтвердил версию протокола и схему");
+    }
+    return result;
+  }
+  if (typeof record.isError !== "boolean" || !Array.isArray(record.content) || record.content.length === 0 ||
+      !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
+    throw new Error("Повреждённый результат MCP STDIO");
+  }
+  if (isWorkspaceVerifier(profile) && !checkedWorkspaceEvidence(record, operation.args) && !record.isError) {
+    throw new Error("Не подтверждены commit и результат тестов");
+  }
+  return result;
+}
+
+export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
+  const data = workspaceEvidence(result);
+  if (!data || !args || typeof args !== "object") return null;
+  const { baseCommit, edits } = args as Record<string, unknown>;
+  const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
+  if (data.baseCommit !== baseCommit || !Array.isArray(edits) || !edits.length || edits.length > 8
+    || edits.length !== Object.keys(changes).length || new Set(edits.map(e => e?.path)).size !== edits.length
+    || !edits.every(edit => typeof edit?.text === "string" && typeof edit.path === "string"
+      && Object.hasOwn(changes, edit.path) && typeof edit.beforeSha256 === "string" && /^[a-f0-9]{64}$/.test(edit.beforeSha256)
+      && changes[edit.path]?.beforeSha256 === edit.beforeSha256
+      && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))) {
+    throw new Error("Проверенный патч не соответствует предложенным правкам");
+  }
+  return data;
+}
+
+export function workspaceEvidence(result: unknown): Record<string, unknown> | null {
+  const record = result as { isError?: boolean; content?: Array<{type?: string; text?: string}> } | null;
+  const first = record?.content?.[0];
+  if (first?.type !== "text" || !first.text || record?.content?.length !== 1) return null;
+  let data: Record<string, unknown>;
+  try { data = JSON.parse(first.text); } catch { return null; }
+  if (data?.contract !== "agat.git-workspace.v1" || data.operation !== "verify" ||
+      typeof data.baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.baseCommit) ||
+      typeof data.patch !== "string" || !data.patch.startsWith("--- a/") ||
+      createHash("sha256").update(data.patch).digest("hex") !== data.patchSha256 ||
+      !data.changes || typeof data.changes !== "object" || Array.isArray(data.changes) ||
+      !Array.isArray(data.command) || !data.command.length || !data.command.every(item => typeof item === "string") ||
+      typeof data.stdout !== "string" || typeof data.stderr !== "string" ||
+      !Number.isInteger(data.exitCode) || typeof data.timedOut !== "boolean" || typeof data.truncated !== "boolean" ||
+      typeof data.passed !== "boolean" || record.isError !== !data.passed ||
+      data.passed !== (data.exitCode === 0 && !data.timedOut && !data.truncated)) return null;
+  return data;
+}

@@ -203,7 +203,7 @@ describe("A2A 1.4 interoperability", () => {
 
   it("stores outbound peer secrets project-scoped and mirrors only redacted task metadata", () => {
     const store = createStore();
-    const remote = store.createA2ARemote({
+    const registered = store.createA2ARemote({
       agentCardUrl: "https://peer.example/agent-card.json",
       auth: { mode: "bearer", bearerToken: "peer-secret-token" },
     }, {
@@ -219,7 +219,9 @@ describe("A2A 1.4 interoperability", () => {
       outputModes: ["text/plain"],
       capabilities: { streaming: true, pushNotifications: false },
       cardSha256: "a".repeat(64),
-    }, "default", "tester") as A2ARemoteConnection;
+    }, "default", "tester");
+    const remote = store.getA2ARemoteConnection(String(registered.id), "default");
+    assert.ok(remote);
     assert.equal(JSON.stringify(store.getA2ASnapshot("default")).includes("peer-secret-token"), false);
     assert.equal(store.getA2ARemoteAuth(remote.id, "default")?.bearerToken, "peer-secret-token");
     const response = {
@@ -340,6 +342,7 @@ describe("A2A 1.4 interoperability", () => {
   it("rejects malformed peer states, server messages and artifacts before persistence", () => {
     const remote: A2ARemoteConnection = {
       id: "validation-peer",
+      cardSha256: "a".repeat(64),
       projectId: "default",
       name: "Validation peer",
       description: "",

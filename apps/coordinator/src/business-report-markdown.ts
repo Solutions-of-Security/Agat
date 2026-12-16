@@ -46,6 +46,13 @@ export function renderValidatedBusinessReport(output: string, sources: Knowledge
     lines.push("", "## Расчёты", "", "| Показатель | Формула | Результат | Источники |", "| --- | --- | --- | --- |");
     for (const calculation of report.calculations) lines.push(`| ${escape(calculation.id)} | ${formula(calculation.operation, ...calculation.operands)} | ${calculation.result} | ${references(calculation.sourceRefs)} |`);
   }
+  if (validation.tableCells && context.tableEvidence && "table" in context.tableEvidence) {
+    const { table, operands } = context.tableEvidence;
+    const [a, b] = validation.tableCells;
+    lines.push("", "## Проверенные ячейки", "",
+      `Лист «${escape(table.sheet)}», ${escape(table.groupColumn)} «${escape(table.group)}», показатель «${escape(table.valueColumn)}».`,
+      "", `- ${escape(table.firstPeriod)} — ${a} = ${operands[0]}`, `- ${escape(table.secondPeriod)} — ${b} = ${operands[1]}`);
+  }
   lines.push("", "## Ограничения", "");
   for (const limitation of report.limitations) lines.push(`- ${escape(limitation).replace(/\n/g, "  \n  ")}`);
   if (!report.limitations.length) lines.push("Ограничения не указаны автором результата; полнота требует проверки.");
