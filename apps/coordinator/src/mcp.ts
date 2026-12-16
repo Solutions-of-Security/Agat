@@ -132,7 +132,7 @@ export interface McpGatewayStore {
   ): McpApprovalResult | null;
   rejectMcpToolCall(callId: string, projectId: string, actor: McpDecisionActor): boolean;
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
-  completeMcpToolCall(callId: string, result: unknown): void;
+  completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
   failMcpToolCall(callId: string, message: string): void;
   assertMcpToolCallExecutable(callId: string): void;
 }
@@ -721,7 +721,7 @@ export class McpGateway {
         () => this.store.assertMcpToolCallExecutable(execution.callId),
         execution.callId,
       ));
-      this.store.completeMcpToolCall(execution.callId, result);
+      this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };
     } catch (error) {
       const message = error instanceof Error ? error.message.slice(0, 4_000) : "MCP tool call failed";

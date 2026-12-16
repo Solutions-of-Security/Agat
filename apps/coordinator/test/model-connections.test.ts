@@ -59,6 +59,35 @@ test("one process moves between a worker and a server connection and back", asyn
   assert.equal(store.getProcessInstance(String(instance.id))?.status, "completed");
 });
 
+test("disabling a future connection commits the completed worker output and fails the process once", t => {
+  const endpoint = "http://127.0.0.1:11434";
+  const store = new AgatStore(":memory:", { ...options, modelEndpoints: [endpoint] });
+  t.after(() => store.close());
+  const c = store.modelConnections.create("default", {name:"local", provider:"ollama", endpoint, model:"alpha"}, "admin");
+  const worker = store.registerNode({ name:"worker", models:["beta"], enrollmentToken:"fake", platform:"test" }).id;
+  const id = publish(store, create(store, "beta"), create(store, c.reference, "reviewer"));
+  const instance = store.startProcess(id, { input:"public text", startMode:"now" })!;
+  const first = store.leaseNext(worker)!;
+  store.modelConnections.update("default", c.id, { revision:1, enabled:false }, "operator");
+  store.completeLease(worker, first.leaseId, "first draft");
+  const row = store.db.prepare("SELECT status,output FROM stages WHERE id=?").get(first.stage.id);
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.output, "first draft");
+  assert.equal(store.getProcessInstance(String(instance.id))?.status, "failed");
+  assert.equal(store.leaseNext(worker), null);
+  assert.equal(store.leaseServerModel(), null);
+});
+
+test("a case-sensitive worker model cannot be stranded between the two queues", t => {
+  const store = new AgatStore(":memory:", options);
+  t.after(() => store.close());
+  const model = "Connection:latest";
+  const worker = store.registerNode({ name:"worker", models:[model], enrollmentToken:"fake", platform:"test" }).id;
+  launch(store, [create(store, model)]);
+  assert.equal(store.leaseServerModel(), null);
+  assert.equal(store.leaseNext(worker)?.agent.model, model);
+});
+
 test("process preflight lists each recipient once and outdated consent cannot start a run", t => {
   const store = new AgatStore(":memory:", cloudOptions);
   t.after(() => store.close());

@@ -1,7 +1,7 @@
 import { dispatchA2A, requireA2AAgent } from "./a2a-agent.js";
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { randomUUID } from "node:crypto";
-import { encryptCredential, decryptCredential } from "./credentials.js";
+import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
 import { approvedEndpoint, isLocal, adapters, modelCatalog, providerRequest, type ProviderConfig, type Answer } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
@@ -102,7 +102,7 @@ export class ModelConnections {
     if (!needed && !apiKey) return "";
     const key = required(apiKey,4096);
     if (key.length < 8 || !/^[!-~]+$/.test(key)) throw new Error("Недопустимый ключ провайдера");
-    if (this.key.length < 24 || this.key === "agat-local-credentials-key" || this.key.startsWith("replace-with-")) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
+    if (!providerCredentialsKey(this.key)) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
     return encryptCredential({ key },this.key);
   }
   create(project: string, body: Fields, actor: string) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -144,8 +145,9 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
             raise ValueError("invalid replacement")
         files[path] = after
         changed[path] = {"beforeSha256": sha(before), "afterSha256": sha(after)}
+    # Git counts LF-delimited lines only. Other Unicode separators are file contents.
     patch = "".join(line for p in sorted(changed) for line in difflib.unified_diff(
-        snapshot["files"][p].splitlines(keepends=True), files[p].splitlines(keepends=True), "a/" + p, "b/" + p))
+        io.StringIO(snapshot["files"][p]).readlines(), io.StringIO(files[p]).readlines(), "a/" + p, "b/" + p))
     if not patch or len(patch.encode()) > MAX_PATCH:
         raise ValueError("oversized patch")
     result.update(changes=changed, patch=patch, patchSha256=sha(patch))

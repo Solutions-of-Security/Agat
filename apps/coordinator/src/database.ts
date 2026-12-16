@@ -91,7 +91,7 @@ import {
   type StoredMcpCall,
 } from "./mcp.js";
 import { sandboxSummary } from "./sandbox.js";
-import { isManagedStdio, workspaceEvidence } from "./managed-stdio.js";
+import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
   evaluateMcpPolicy,
@@ -5979,14 +5979,17 @@ export class AgatStore {
 
   developerWorkspaceEvidence(callId: string, projectId: string) {
     const row = this.db.prepare(`
-      SELECT id, run_id, stage_id, public_name, sandbox_profile_sha256, result_blob, result_sha256
+      SELECT id, run_id, stage_id, public_name, sandbox_profile_sha256, arguments_blob, result_blob, result_sha256
       FROM mcp_tool_calls WHERE id = ? AND project_id = ? AND transport = 'container'
         AND tool_name = 'verify' AND status = 'completed'
     `).get(callId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || typeof row.result_blob !== "string") return null;
-    const result = decryptJson(row.result_blob, this.credentialsKey);
-    if (sha256Text(JSON.stringify(result)) !== row.result_sha256) throw new Error("Контрольная сумма MCP-вызова не совпала");
-    const evidence = workspaceEvidence(result);
+    // The coordinator binds the receipt outside the untrusted tool payload.
+    // Old calls and ordinary OCI tools named "verify" carry no such receipt.
+    const sealed = decryptCredential(row.result_blob, this.credentialsKey);
+    if (sealed.workspaceCallId !== callId || !sealed.workspaceProfile || sealed.workspaceProfile !== row.sandbox_profile_sha256) return null;
+    if (!sealed.payload || sha256Text(sealed.payload) !== row.result_sha256) throw new Error("Контрольная сумма MCP-вызова не совпала");
+    const evidence = checkedWorkspaceEvidence(JSON.parse(sealed.payload), decryptJson(row.arguments_blob, this.credentialsKey));
     if (!evidence) return null;
     return { callId, runId: row.run_id, stageId: row.stage_id, tool: row.public_name,
       profileSha256: row.sandbox_profile_sha256, resultSha256: row.result_sha256, evidence };
@@ -6022,45 +6025,46 @@ export class AgatStore {
     });
   }
 
-  completeMcpToolCall(callId: string, result: unknown): void {
+  completeMcpToolCall(callId: string, result: unknown, profile?: ResolvedMcpLeaseTool["server"]["sandbox"]): void {
     const serialized = JSON.stringify(result);
     const timestamp = nowIso();
-    const row = this.db.prepare("SELECT run_id, stage_id, node_id, public_name FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
-      .get(callId) as Row | undefined;
-    if (!row) throw new Error("Активный MCP-вызов не найден");
-    this.db.prepare(`
-      UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
-        result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'
-    `).run(
-      encryptJson(result, this.credentialsKey),
-      sha256Text(serialized),
-      Buffer.byteLength(serialized),
-      timestamp,
-      timestamp,
-      callId,
-    );
-    this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed", `MCP-инструмент ${String(row.public_name)} завершён`, {
-      callId,
-      tool: row.public_name,
-      resultSha256: sha256Text(serialized),
-      resultBytes: Buffer.byteLength(serialized),
+    const resultSha256 = sha256Text(serialized), resultBytes = Buffer.byteLength(serialized);
+    const envelope: Record<string, string> = { payload: serialized };
+    if (isWorkspaceVerifier(profile)) {
+      envelope.workspaceCallId = callId;
+      envelope.workspaceProfile = profile.profileSha256;
+    }
+    const blob = encryptCredential(envelope, this.credentialsKey);
+    this.transaction(() => {
+      const row = this.db.prepare(`
+        UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
+          result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'
+        RETURNING run_id, stage_id, node_id, public_name, transport, tool_name, sandbox_profile_sha256, arguments_blob
+      `).get(blob, resultSha256, resultBytes, timestamp, timestamp, callId) as Row | undefined;
+      if (!row) throw new Error("Активный MCP-вызов не найден");
+      if (envelope.workspaceCallId) {
+        if (row.transport !== "container" || row.tool_name !== "verify" || row.sandbox_profile_sha256 !== envelope.workspaceProfile) {
+          throw new Error("Изменился профиль проверки Git");
+        }
+        if (!checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey))
+          && (result as {isError?: boolean} | null)?.isError !== true) throw new Error("Нет протокола проверки Git");
+      }
+      this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
+        `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });
     });
   }
 
   failMcpToolCall(callId: string, message: string): void {
     const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000);
     const timestamp = nowIso();
-    const row = this.db.prepare("SELECT run_id, stage_id, node_id, public_name FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
-      .get(callId) as Row | undefined;
-    if (!row) return;
-    this.db.prepare(`
-      UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
-      WHERE id = ? AND status = 'executing'
-    `).run(safe, timestamp, timestamp, callId);
-    this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed", `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, {
-      callId,
-      tool: row.public_name,
-      error: safe,
+    this.transaction(() => {
+      const row = this.db.prepare(`
+        UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'executing' RETURNING run_id, stage_id, node_id, public_name
+      `).get(safe, timestamp, timestamp, callId) as Row | undefined;
+      if (!row) return;
+      this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed",
+        `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, error: safe });
     });
   }
 
@@ -12702,9 +12706,18 @@ export class AgatStore {
     });
   }
 
+  // Inspect the main model only. SQLite LIKE is case-insensitive and also
+  // matches unrelated text in a snapshot. Both schedulers must agree with isBinding.
+  private serverModelPredicate(): string {
+    const model = this.stateStoreDriver === "postgresql"
+      ? "(CAST(NULLIF(s.agent_snapshot_json, '') AS json) ->> 'model')"
+      : "json_extract(NULLIF(s.agent_snapshot_json, ''), '$.model')";
+    return `substr(COALESCE(${model}, ''), 1, 11) = 'connection:'`;
+  }
+
   leaseServerModel(): LeasePayload | null {
-    if (!this.db.prepare(`SELECT id FROM stages WHERE status='queued' AND stage_kind='agent'
-      AND agent_snapshot_json LIKE '%"model":"connection:%' LIMIT 1`).get()) return null;
+    if (!this.db.prepare(`SELECT id FROM stages s WHERE status='queued' AND stage_kind='agent'
+      AND ${this.serverModelPredicate()} LIMIT 1`).get()) return null;
     const stamp = nowIso();
     // A non-enrollable, offline node preserves stage foreign keys without entering fleet routing.
     this.db.prepare(`INSERT INTO nodes(id,name,platform,token_hash,trust_kind,status,last_seen,created_at,updated_at)
@@ -12804,7 +12817,7 @@ export class AgatStore {
           LEFT JOIN request_data_runs protected ON protected.run_id = r.id
           WHERE s.status = 'queued'
             AND s.stage_kind IN ('agent', 'http', 'compensation')
-            AND COALESCE(s.agent_snapshot_json,'') ${serverModel ? "LIKE" : "NOT LIKE"} '%"model":"connection:%'
+            AND ${serverModel ? "" : "NOT"} (${this.serverModelPredicate()})
             AND (s.available_at IS NULL OR s.available_at <= ?)
             AND r.status IN ('queued', 'running', 'compensating')
             AND r.queue_name = p.queue_name
@@ -16789,6 +16802,17 @@ export class AgatStore {
     const stageId = randomUUID();
     const protectedRun = this.dataPolicies.get(runId);
     const effectiveAgent = processAgentForNode(agentRow, node);
+    let snapshot: AgentExecutionSnapshot;
+    try {
+      snapshot = node.type === "agent" && protectedRun ? protectedRun.target
+        : this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp);
+    } catch (error) {
+      // A disabled model at the NEXT step must not roll back the previous
+      // worker's completed output and schedule its side effects a second time.
+      if (!isBinding(effectiveAgent.model) || !(error instanceof Error) || "code" in error) throw error;
+      this.failProcessInstance(instanceId, runId, `Подключение модели шага «${node.name}» недоступно. Проверьте версию и доступ.`);
+      return;
+    }
     this.db
       .prepare(`
         INSERT INTO stages(
@@ -16806,8 +16830,7 @@ export class AgatStore {
         node.id,
         tokenId,
         lastOutput,
-        JSON.stringify(node.type === "agent" && protectedRun ? protectedRun.target
-          : this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp)),
+        JSON.stringify(snapshot),
         JSON.stringify({
           ...(protectedRun ? { dataPhase: node.type === "data_classification" ? "classify" : "answer" } : {}),
           ...(requiresApproval && node.config.approvalForm ? { form: node.config.approvalForm } : {}),

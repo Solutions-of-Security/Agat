@@ -1,4 +1,6 @@
 import type { CoordinatorConfig } from "./config.js";
+import { providerCredentialsKey } from "./credentials.js";
+import { isLocal } from "./model-providers.js";
 
 import { DEPLOYMENT_CONTRACT_VERSION, type DeploymentProfile, type AuthenticationMode, type DeploymentOperation, type DeploymentCapability, type DeploymentSnapshot } from "./deployment-contract.js";
 export type { DeploymentProfile, AuthenticationMode, DeploymentOperation, DeploymentCapability, DeploymentSnapshot } from "./deployment-contract.js";
@@ -73,7 +75,9 @@ export function deploymentSnapshot(config: CoordinatorConfig, dependencies: Depl
   const chatAvailable = Boolean(config.chat?.enabled && mode === "local" && identityReady && config.stateStoreDriver === "sqlite");
   capability("chat", "Личные диалоги", chatAvailable, "chat_disabled", "Включите AGAT_CHAT_ENABLED при локальном входе и SQLite. Для Telegram дополнительно настройте бота и привязку пользователя.");
   capability("callbacks", "Уведомления о результатах диалогов", chatAvailable && Boolean(config.chat?.callback && config.chat.callback.project === dependencies.projectId), "callbacks_disabled", "Для диалогов настройте разрешённый HTTPS callback и ключ подписи.");
-  capability("cloudModels", "Облачные подключения моделей", Boolean(config.modelEndpoints?.some(s => s.startsWith("https://")) && config.credentialsKey.length >= 24 && config.credentialsKey !== "agat-local-credentials-key"), "cloud_executor_disabled", "Задайте разрешённые HTTPS-адреса AGAT_MODEL_ENDPOINTS и AGAT_CREDENTIALS_KEY.");
+  capability("cloudModels", "Облачные подключения моделей",
+    Boolean(config.modelEndpoints?.some(s => s.startsWith("https://") && !isLocal(s)) && providerCredentialsKey(config.credentialsKey, config.adminToken)),
+    "cloud_executor_disabled", "Задайте разрешённые HTTPS-адреса AGAT_MODEL_ENDPOINTS и отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов.");
   capability("productionHa", "Production HA qualification", false, "qualification_required", "Конфигурация не доказывает HA/DR. Нужны evidence и OPS gates выбранного контура.");
   return { contractVersion: DEPLOYMENT_CONTRACT_VERSION, profile,
     label: { "single-user": "Однопользовательский", lite: "Лёгкий многопользовательский", durable: "Durable", "production-ha": "Production HA" }[profile],

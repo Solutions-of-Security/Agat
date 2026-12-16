@@ -17,6 +17,10 @@ function workspace(profile: McpSandboxProfile): boolean {
   return JSON.stringify(profile.command) === JSON.stringify(WORKSPACE);
 }
 
+export function isWorkspaceVerifier(profile?: McpSandboxProfile | null): profile is McpSandboxProfile {
+  return !!profile && profile.tool.name === "verify" && workspace(profile);
+}
+
 export function validateBridge(profile: McpSandboxProfile, credentialId: string | null) {
   if (profile.command[1] !== PROTOCOL || !profile.command[2]?.startsWith("/")) {
     throw new Error("MCP STDIO требует протокол 2025-11-25 и абсолютный путь к исполняемому файлу в образе");
@@ -83,21 +87,26 @@ export async function executeBridge(
       !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
     throw new Error("Повреждённый результат MCP STDIO");
   }
-  if (workspace(profile) && profile.tool.name === "verify") {
-    // The gateway, not model prose, determines whether a patch is verified.
-    const data = workspaceEvidence(record);
-    if (!data && record.isError) return result;
-    if (!data || data.baseCommit !== operation.args.baseCommit) throw new Error("Не подтверждены commit и результат тестов");
-    const edits = operation.args.edits;
-    const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
-    if (!Array.isArray(edits) || !edits.length || edits.length !== Object.keys(changes).length ||
-        !edits.every((edit) => typeof edit?.text === "string" && typeof edit.path === "string" &&
-          changes[edit.path]?.beforeSha256 === edit.beforeSha256 &&
-          changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))) {
-      throw new Error("Проверенный патч не соответствует предложенным правкам");
-    }
+  if (isWorkspaceVerifier(profile) && !checkedWorkspaceEvidence(record, operation.args) && !record.isError) {
+    throw new Error("Не подтверждены commit и результат тестов");
   }
   return result;
+}
+
+export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
+  const data = workspaceEvidence(result);
+  if (!data || !args || typeof args !== "object") return null;
+  const { baseCommit, edits } = args as Record<string, unknown>;
+  const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
+  if (data.baseCommit !== baseCommit || !Array.isArray(edits) || !edits.length || edits.length > 8
+    || edits.length !== Object.keys(changes).length || new Set(edits.map(e => e?.path)).size !== edits.length
+    || !edits.every(edit => typeof edit?.text === "string" && typeof edit.path === "string"
+      && Object.hasOwn(changes, edit.path) && typeof edit.beforeSha256 === "string" && /^[a-f0-9]{64}$/.test(edit.beforeSha256)
+      && changes[edit.path]?.beforeSha256 === edit.beforeSha256
+      && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))) {
+    throw new Error("Проверенный патч не соответствует предложенным правкам");
+  }
+  return data;
 }
 
 export function workspaceEvidence(result: unknown): Record<string, unknown> | null {

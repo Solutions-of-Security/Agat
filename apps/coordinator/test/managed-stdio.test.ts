@@ -5,7 +5,7 @@ import { AgatStore } from "../src/database.js";
 import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
 import { loadConfig } from "../src/config.js";
 import { McpGateway, normalizeMcpServerInput } from "../src/mcp.js";
-import { managedTools, workspaceEvidence } from "../src/managed-stdio.js";
+import { checkedWorkspaceEvidence, managedTools, workspaceEvidence } from "../src/managed-stdio.js";
 import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import type { CreateMcpServerInput } from "../src/types.js";
@@ -103,6 +103,44 @@ test("probe, project-scoped readiness, approval, deduplication and encrypted evi
   assert.equal(store.developerWorkspaceEvidence(pending.callId, "another"), null);
   const row = store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId);
   assert.ok(row && !String(row.result_blob).includes("demo.py"));
+  // Changing the live catalog does not change or remove the historical receipt.
+  const verifier = gateway.listServers("default").find(s => s.namespace === "dev_verify")!;
+  gateway.updateServer(String(verifier.id), { enabled: false }, "default");
+  assert.deepEqual(store.developerWorkspaceEvidence(pending.callId, "default")?.evidence, evidence);
+  assert.deepEqual(gateway.getLeaseCall(request.nodeId, request.leaseId, pending.callId)?.result, textResult(evidence));
+});
+
+test("an ordinary OCI tool called verify cannot mint a workspace receipt through its payload", async t => {
+  const { gateway, store, lease } = fixture(t, req => ({
+    ...textResult(evidence), workspaceCallId: req.callId, workspaceProfile: req.profile.profileSha256,
+  }));
+  const input = profile();
+  await gateway.createServer({ ...input, sandbox: { ...input.sandbox!, command: ["/opt/demo/verify"] } }, "default");
+  const pending = await gateway.callLeaseTool(lease());
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(result.status, "completed");
+  assert.deepEqual(workspaceEvidence(result.result), evidence);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+});
+
+test("workspace receipt requires unique edits and binds every path to both hashes", () => {
+  const extra = { ...evidence, changes: { ...evidence.changes, "unrequested.py": evidence.changes["demo.py"] } };
+  assert.throws(() => checkedWorkspaceEvidence(textResult(extra), { ...args, edits: [...args.edits, ...args.edits] }));
+  assert.throws(() => checkedWorkspaceEvidence(textResult(evidence), { ...args, baseCommit: "0".repeat(40) }));
+  assert.throws(() => checkedWorkspaceEvidence(textResult(evidence), { ...args, edits: [{ ...args.edits[0], text: "other\n" }] }));
+});
+
+test("a lost completion or failure cannot emit a terminal event after cancellation", async t => {
+  const { gateway, store, lease } = fixture(t);
+  await gateway.createServer(profile(), "default");
+  const request = lease();
+  const pending = await gateway.callLeaseTool(request);
+  assert.ok(store.approveMcpToolCall(pending.callId, "default", "operator", 60)?.execution);
+  assert.equal(gateway.cancelLeaseCall(request.nodeId, request.leaseId, pending.callId)?.status, "expired");
+  assert.throws(() => store.completeMcpToolCall(pending.callId, textResult(evidence)), /не найден/);
+  store.failMcpToolCall(pending.callId, "late");
+  assert.equal(store.db.prepare("SELECT count(*) n FROM events WHERE type IN ('mcp.call.failed','mcp.call.completed')").get()?.n, 0);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });
 
 test("a failed handshake publishes no tools and wrong input never reaches the executor", async (t) => {

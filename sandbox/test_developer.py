@@ -47,6 +47,15 @@ class GitWorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "container required"):
             workspace.execute(again, "verify", args)
 
+    def test_patch_preserves_unicode_line_separators_byte_for_byte(self):
+        text = 'value = "a\u2028b\u2029c\x85d"\n'
+        result = workspace.execute(self.manifest, "diff", {
+            "baseCommit": self.commit, "edits": [dict(self.edit, text=text)],
+        })
+        self.git("apply", "--cached", "-", input=result["patch"].encode())
+        self.assertEqual(self.git("show", ":lib.py"), text.encode())
+        self.assertEqual((self.repo / "lib.py").read_text(), "value = 1\n")
+
     def test_commit_path_and_file_guards(self):
         for path in ["../src", "/tmp/file", "folder/../x", ".git/config", "folder//x", "link", "missing"]:
             with self.subTest(path=path), self.assertRaises(ValueError):

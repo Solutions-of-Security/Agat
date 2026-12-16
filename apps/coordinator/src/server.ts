@@ -67,6 +67,7 @@ import { CoordinatorTelemetry } from "./telemetry.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
 import { isManagedStdio, managedTools } from "./managed-stdio.js";
+import { providerCredentialsKey } from "./credentials.js";
 import { createSandboxExecutor } from "./sandbox.js";
 import { evaluateSiemResponse } from "./siem-export.js";
 import {
@@ -3371,7 +3372,7 @@ async function main(): Promise<void> {
     artifactsDir: config.artifactsDir,
     credentialsKey: config.credentialsKey,
     // The legacy credentials fallback can equal the admin token. Never use it to protect provider keys.
-    modelCredentialsKey: config.credentialsKey === config.adminToken ? "" : config.credentialsKey,
+    modelCredentialsKey: providerCredentialsKey(config.credentialsKey, config.adminToken),
     modelEndpoints: config.modelEndpoints,
     modelA2APolicy: config.a2aEnabled && config.a2aOutboundEnabled ? {
       allowLoopback: config.a2aAllowLoopbackOutbound,
