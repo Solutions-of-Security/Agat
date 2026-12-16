@@ -864,6 +864,7 @@ export interface McpLeaseTool {
 
 export interface McpToolCallResponse {
   callId: string;
+  expiresAt?: string;
   status: McpToolCallStatus;
   result?: unknown;
   error?: string;

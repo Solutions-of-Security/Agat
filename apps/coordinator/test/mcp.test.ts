@@ -349,6 +349,128 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, "rejected");
   });
 
+  it("rejects both decisions after a deadline or lost lease and records expiration once", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({
+      name: "Expiry", namespace: "expiry", endpoint: "https://mcp.test/mcp", defaultPolicy: "approval",
+    }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    for (const cause of ["deadline", "lease"]) {
+      const call = await gateway.callLeaseTool({
+        nodeId, leaseId: lease.leaseId, publicName: "expiry__find_customer", clientCallId: cause, arguments: { id: "1" },
+      });
+      assert.equal(call.status, "waiting_approval");
+      assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, call.callId)?.expiresAt, call.expiresAt);
+      const requested = store.db.prepare("SELECT data_json FROM events WHERE type = 'mcp.approval.requested' ORDER BY id DESC LIMIT 1").get();
+      assert.equal(JSON.parse(String(requested?.data_json)).expiresAt, call.expiresAt);
+      const past = new Date(Date.now() - 5_000).toISOString();
+      if (cause === "deadline") store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?").run(past, call.callId);
+      else store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(past, lease.leaseId);
+      for (const decision of ["approve", "reject"] as const) {
+        await assert.rejects(gateway.decideCall(call.callId, decision, "default", "late"), /истёк/);
+      }
+      if (cause === "deadline") {
+        const replay = await gateway.callLeaseTool({
+          nodeId, leaseId: lease.leaseId, publicName: "expiry__find_customer", clientCallId: cause, arguments: { id: "1" },
+        });
+        assert.equal(replay.status, "expired");
+      }
+      assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, call.callId)?.status, "expired");
+      for (let i = 0; i < 2; i++) assert.deepEqual(store.getOverview().approvals, []);
+    }
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_call_approvals").get()?.n, 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.expired'").get()?.n, 2);
+    assert.equal(upstream.calls.length, 0);
+  });
+
+  it("rolls back a final vote when audit reaches the original deadline", async context => {
+    context.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({ name: "Late", namespace: "late", endpoint: "https://mcp.test/mcp",
+      defaultPolicy: "approval" }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "late__find_customer", clientCallId: "deadline", arguments: { id: "1" },
+    });
+    const expires = Date.now() + 100;
+    store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?").run(new Date(expires).toISOString(), call.callId);
+    await assert.rejects(gateway.decideCall(call.callId, "approve", "default", "a", (_, snapshot) => {
+      assert.equal(snapshot.expiresAt, new Date(expires).toISOString());
+      store.recordPlatformEvent("approval.decision.recorded", "synthetic", { projectId: "default" });
+      context.mock.timers.tick(100);
+    }), /истёк/);
+    assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, call.callId)?.status, "expired");
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'approval.decision.recorded'").get()?.n, 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_call_approvals").get()?.n, 0);
+    assert.equal(upstream.calls.length, 0);
+  });
+
+  it("audits the effective policy and blocks a change of tool risk without creating a vote", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const server = await gateway.createServer({ name: "Policy", namespace: "vote", endpoint: "https://mcp.test/mcp",
+      trustAnnotations: true, defaultPolicy: "approval" }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "vote__find_customer", clientCallId: "policy", arguments: { id: "1" },
+    });
+    assert.equal(call.requiredApprovals, 1);
+    const candidate = {
+      ...store.getMcpPolicySnapshot("default").document,
+      name: "four-eyes",
+      rules: [{ id: "review_lookup", description: "Policy test",
+        match: { serverNamespaces: ["vote"], toolPatterns: ["find_*"], risks: ["read"] },
+        decision: { tier: "critical", effect: "approval", approvals: 2 } }],
+    };
+    const preview = store.previewMcpPolicy(candidate, "default");
+    const policy = store.activateMcpPolicy(candidate, preview.baseSha256, "default", { subject: "d", display: "Designer" });
+    const entries: Record<string, unknown>[] = [];
+    const record = (_: unknown, snapshot: Record<string, unknown>) => { entries.push(snapshot); };
+    const result = await gateway.decideCall(call.callId, "approve", "default", "first", record);
+    assert.equal(result.status, "waiting_approval");
+    assert.equal(entries[0]?.policySha256, policy.sha256);
+    assert.equal(entries[0]?.riskTier, "critical");
+    assert.match(String(entries[0]?.summary), /1\/2/);
+    assert.equal(entries[0]?.expiresAt, call.expiresAt);
+    store.saveMcpCatalog(String(server.id), normalizeCatalogTools("vote", [{ ...readTool(), annotations: {} }]), 60_000, "private");
+    const changed = await gateway.decideCall(call.callId, "approve", "default", "second", record);
+    assert.equal(changed.status, "rejected");
+    assert.equal(entries.length, 1);
+    assert.equal(upstream.calls.length, 0);
+  });
+
+  it("rolls back failed audit writes before execution and commits only the winning decision", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({
+      name: "Audit", namespace: "audit", endpoint: "https://mcp.test/mcp", defaultPolicy: "approval",
+    }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "audit__find_customer", clientCallId: "audit-1", arguments: { id: "1" },
+    });
+    for (const decision of ["approve", "reject"] as const) {
+      await assert.rejects(gateway.decideCall(call.callId, decision, "default", "first", () => {
+        throw new Error("Audit failed");
+      }), /Audit failed/);
+      assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, call.callId)?.status, "waiting_approval");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_call_approvals").get()?.n, 0);
+    }
+    assert.equal(upstream.calls.length, 0);
+    const audit: string[] = [];
+    const results = await Promise.allSettled((["approve", "reject"] as const).map(decision =>
+      gateway.decideCall(call.callId, decision, "default", decision, () => {
+        assert.equal(upstream.calls.length, 0);
+        audit.push(decision);
+      })));
+    assert.deepEqual(results.map(result => result.status), ["fulfilled", "rejected"]);
+    assert.deepEqual(audit, ["approve"]);
+    assert.equal(upstream.calls.length, 1);
+    assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, call.callId)?.expiresAt, undefined);
+  });
+
   it("cancels an orphaned approval and prevents any later operator execution", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];
@@ -431,6 +553,51 @@ describe("MCP gateway and risk policy", () => {
     assert.throws(() => store.deleteCredential(String(credential.id)), /MCP-сервером/);
   });
 
+  it("checks the lease again after catalog reads before contacting the upstream", async context => {
+    context.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({ name: "Read", namespace: "timing", endpoint: "https://mcp.test/mcp",
+      defaultPolicy: "approval" }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "timing__find_customer", clientCallId: "lease", arguments: { id: "1" },
+    });
+    upstream.beforeCall = () => {
+      store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+        .run(new Date(Date.now() + 100).toISOString(), lease.leaseId);
+      const list = store.listMcpServers.bind(store);
+      context.mock.method(store, "listMcpServers", (project: string) => {
+        context.mock.timers.tick(101);
+        return list(project);
+      });
+    };
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "expired");
+    assert.equal(upstream.calls.length, 0);
+  });
+
+  it("does not retry an expired execution with unknown side effects", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [{ name: "update", description: "Update", inputSchema: { type: "object" } }];
+    await gateway.createServer({
+      name: "Unknown", namespace: "unknown", endpoint: "https://mcp.test/mcp", defaultPolicy: "approval",
+    }, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "unknown__update", clientCallId: "timed-out", arguments: {},
+    });
+    upstream.beforeCall = () => {
+      store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 5_000).toISOString(), pending.callId);
+    };
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "expired");
+    assert.equal(upstream.calls.length, 0);
+    assert.equal(store.failLease(nodeId, lease.leaseId, "Lost execution window").retrying, false);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.outcome_unknown'").get()?.n, 1);
+  });
+
   it("disables stage retry after a non-read MCP call with an uncertain side effect", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [{
@@ -499,6 +666,10 @@ describe("MCP gateway and risk policy", () => {
     });
     assert.equal(first.status, "waiting_approval");
     assert.equal(first.approvalCount, 1);
+    assert.equal(first.expiresAt, pending.expiresAt);
+    await assert.rejects(gateway.decideCall(pending.callId, "reject", "default", {
+      subject: "oidc-subject-a", display: "renamed-operator",
+    }), /нужен другой approver/);
     assert.equal(upstream.calls.length, 0);
     await assert.rejects(
       gateway.decideCall(pending.callId, "approve", "default", {

@@ -37,7 +37,7 @@ async function setup() {
   const gateway = new McpGateway(store, new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" }), { enabled: true, requestTimeoutSeconds: 5, maxResponseBytes: 100000, approvalTtlSeconds: 300 }, upstream);
   const shutdown = new AbortController();
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, authMode: "local", deploymentProfile: "lite", localAuthOrigin: origin,
-    adminToken: "unused-legacy-token", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, undefined, gateway, undefined, undefined, shutdown.signal);
+    adminToken: "unused-legacy-token", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, mcpApprovalTtlSeconds: 600, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, undefined, gateway, undefined, undefined, shutdown.signal);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string"); const base = `http://127.0.0.1:${address.port}/api/v1`;
   const api = async (route: string, token?: string, project = "default", method = "GET", body?: unknown, headers: Record<string, string> = {}) => fetch(`${base}${route}`, {
@@ -219,10 +219,27 @@ test("two local users cannot satisfy critical/four-eyes assurance; rejection rem
   const run = await f.api("/runs", f.keys[0]!.token, "alpha", "POST", { name: "Critical", input: "Synthetic", agentIds: [f.agents[0]!.id], approvalRequired: false }); assert.equal(run.status, 201);
   const worker = f.store.registerNode({ enrollmentToken: "unused", name: "fixture", platform: "test", models: ["test-model"] }); const lease = f.store.leaseNext(worker.id); assert.ok(lease);
   const call = await f.gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "critical__destroy", clientCallId: "critical-1", arguments: {} }); assert.equal(call.status, "waiting_approval");
+  const stored = f.store.db.prepare("SELECT expires_at FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.expires_at;
+  assert.equal(typeof stored, "string");
+  assert.equal(call.expiresAt, stored);
+  // The request came from a gateway with a 300s TTL. The serving coordinator uses 600s.
+  for (const path of ["/approvals", "/overview"]) {
+    const result = await f.api(path, f.keys[0]!.token, "alpha");
+    assert.equal(result.status, 200);
+    const view = await result.json();
+    assert.equal(view.approvals[0]?.expiresAt, stored);
+    if (view.mcp) assert.equal(view.mcp.recentCalls[0]?.expiresAt, stored);
+  }
   const other = f.identities.createPrincipal({ username: "second-approver", kind: "user", roles: ["operator"], projectIds: ["alpha"] }); const second = f.issue(other);
   for (const token of [f.keys[0]!.token, second.token]) assert.equal((await f.api(`/mcp/tool-calls/${call.callId}/decision`, token, "alpha", "POST", { decision: "approve", comment: "Checked" })).status, 403);
   assert.equal(f.effects(), 0); assert.equal(f.store.db.prepare("SELECT COUNT(*) AS count FROM mcp_tool_call_approvals WHERE call_id = ?").get(call.callId)?.count, 0);
   assert.equal((await f.api(`/mcp/tool-calls/${call.callId}/decision`, second.token, "alpha", "POST", { decision: "reject", reason: "Not qualified" })).status, 200);
+  const events = f.store.db.prepare("SELECT data_json FROM events WHERE project_id = ? AND type = 'approval.decision.recorded'").all("alpha");
+  assert.equal(events.length, 1);
+  const event = JSON.parse(String(events[0]!.data_json));
+  assert.equal(event.snapshot.expiresAt, stored);
+  assert.equal(event.decision, "reject");
+  assert.equal(f.gateway.getLeaseCall(worker.id, lease.leaseId, call.callId)?.expiresAt, undefined);
 }));
 
 test("switching a populated local authority to legacy or OIDC fails closed without rewriting subjects", async () => {

@@ -29,6 +29,7 @@ const approval = {
   arguments: { apiToken: "[redacted]" },
   previewDiff: [{ op: "replace", path: "/revenue", before: 1, after: 2 }],
   createdAt: "2026-09-01T09:50:00.000Z",
+  expiresAt: "2026-09-01T10:00:00.037Z",
 };
 
 test("approve допускает комментарий, но не сохраняет rejection reason", () => {
@@ -49,9 +50,11 @@ test("reject требует непустую причину и ограничи�
   });
 });
 
-test("MCP deadline следует bounded TTL, stage не получает вымышленный срок", () => {
-  assert.equal(withApprovalDeadline(approval, 600)?.expiresAt, "2026-09-01T10:00:00.000Z");
-  assert.equal(withApprovalDeadline({ kind: "stage", stageId: "stage-2" }, 600)?.expiresAt, null);
+test("срок MCP берётся из сохранённого запроса, для stage и старых событий не вычисляется", () => {
+  assert.equal(withApprovalDeadline(approval)?.expiresAt, approval.expiresAt);
+  assert.equal(withApprovalDeadline({ ...approval, expiresAt: undefined })?.expiresAt, null);
+  assert.equal(withApprovalDeadline({ ...approval, expiresAt: "invalid" })?.expiresAt, null);
+  assert.equal(withApprovalDeadline({ ...approval, kind: "stage" })?.expiresAt, null);
 });
 
 test("audit payload сохраняет actor, note и только redacted snapshot", () => {
@@ -61,7 +64,6 @@ test("audit payload сохраняет actor, note и только redacted snap
     decision: parseApprovalDecision({ decision: "reject", reason: "Нужна сверка", comment: "Повторить после закрытия дня" }),
     actorSubject: "operator-42",
     actorDisplay: "Оператор",
-    mcpApprovalTtlSeconds: 600,
   });
   assert.equal(data.approvalId, "mcp:call-1");
   assert.equal(data.reason, "Нужна сверка");
@@ -78,9 +80,9 @@ test("финальный MCP approve отражает нового approver в r
     outcome: { callId: "call-1", status: "completed" },
     actorSubject: "operator-43",
     actorDisplay: "Олег",
-    mcpApprovalTtlSeconds: 600,
   });
   const snapshot = data.snapshot as Record<string, unknown>;
   assert.equal(snapshot.approvalCount, 2);
+  assert.equal(snapshot.expiresAt, approval.expiresAt);
   assert.deepEqual(snapshot.approvers, ["Мария", "Олег"]);
 });

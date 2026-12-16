@@ -42,7 +42,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `GET` | `/capabilities` | Операции, разрешённые текущему principal в активном проекте |
 | `GET` | `/openapi.json` | OpenAPI 3.1 по разрешённым именованным операциям |
 | `GET` | `/runs` | До 100 запусков активного проекта |
-| `GET` | `/approvals` | Ожидающие согласования активного проекта |
+| `GET` | `/approvals` | Ожидающие согласования активного проекта. Для MCP возвращается [сохранённый срок](./mcp-risk-tier-approvals.md#срок-и-конкурирующие-решения) в `expiresAt`, для этапа `null` |
 | `GET` | `/projects` | Проекты пользователя и активный project ID |
 | `POST` | `/projects` | Создать проект (`admin`) |
 | `GET` | `/fleet` | HA-cell, project policy/queues, replicas, releases, rollouts и SIEM backlog |
@@ -1005,6 +1005,7 @@ Content-Type: application/json
 {
   "callId": "uuid",
   "status": "waiting_approval",
+  "expiresAt": "2026-12-17T13:10:00.000Z",
   "requiredApprovals": 2,
   "approvalCount": 1,
   "approvers": ["operator-1"]

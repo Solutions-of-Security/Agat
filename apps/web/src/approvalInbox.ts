@@ -303,6 +303,10 @@ export function buildApprovalInboxItems(source: ApprovalInboxSource): ApprovalIn
     if (items.has(id)) continue;
     const approval = snapshotApproval(event.data?.snapshot);
     if (!approval) continue;
+    // A partial vote remains in the audit trail after cancellation or expiry.
+    // It cannot turn a missing request into a completed approval.
+    if (approval.kind === "mcp_tool" && decisionFromEvent(event) === "approve"
+      && !(approval.approvalCount >= approval.requiredApprovals && approval.requiredApprovals > 0)) continue;
     items.set(id, makeItem(approval, source, false, event));
   }
 

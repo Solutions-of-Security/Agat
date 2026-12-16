@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
 import {
@@ -79,6 +80,7 @@ export interface ResolvedMcpLeaseTool {
 
 export interface StoredMcpCall {
   callId: string;
+  expiresAt?: string;
   status: McpToolCallResponse["status"];
   result?: unknown;
   error?: string;
@@ -102,6 +104,8 @@ export interface McpDecisionActor {
   subject: string;
   display: string;
 }
+
+export type RecordMcpDecision = (call: StoredMcpCall, snapshot: Record<string, unknown>) => void;
 
 export interface McpGatewayStore {
   getMcpPolicySnapshot(projectId: string): { emergencyDeny: { enabled: boolean } };
@@ -129,8 +133,14 @@ export interface McpGatewayStore {
     projectId: string,
     actor: McpDecisionActor,
     executionTtlSeconds: number,
+    recordDecision?: RecordMcpDecision,
   ): McpApprovalResult | null;
-  rejectMcpToolCall(callId: string, projectId: string, actor: McpDecisionActor): boolean;
+  rejectMcpToolCall(
+    callId: string,
+    projectId: string,
+    actor: McpDecisionActor,
+    recordDecision?: RecordMcpDecision,
+  ): StoredMcpCall | null;
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
   completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
   failMcpToolCall(callId: string, message: string): void;
@@ -679,21 +689,20 @@ export class McpGateway {
     decision: "approve" | "reject",
     projectId: string,
     actorInput: McpDecisionActor | string,
+    recordDecision?: RecordMcpDecision,
   ): Promise<McpToolCallResponse> {
     const actor = typeof actorInput === "string"
       ? { subject: actorInput, display: actorInput }
       : actorInput;
     if (decision === "reject") {
-      if (!this.store.rejectMcpToolCall(callId, projectId, actor)) throw new Error("MCP approval не найден или уже обработан");
-      return { callId, status: "rejected", error: "Вызов отклонён оператором" };
+      const call = this.store.rejectMcpToolCall(callId, projectId, actor, recordDecision);
+      if (!call) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
+      return call;
     }
     const approved = this.store.approveMcpToolCall(
-      callId,
-      projectId,
-      actor,
-      this.options.requestTimeoutSeconds + 30,
+      callId, projectId, actor, this.options.requestTimeoutSeconds + 30, recordDecision,
     );
-    if (!approved) throw new Error("MCP approval не найден, истёк или уже обработан");
+    if (!approved) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
     if (!approved.execution) return approved.call;
     return this.executeCall(approved.execution);
   }
