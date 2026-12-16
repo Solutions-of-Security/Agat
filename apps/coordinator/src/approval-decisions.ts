@@ -3,6 +3,10 @@ import type { ProcessFormData } from "./types.js";
 
 export type ApprovalDecision = "approve" | "reject";
 
+export class ApprovalConflict extends Error {
+  readonly status = 409;
+}
+
 export interface ParsedApprovalDecision {
   decision: ApprovalDecision;
   comment: string | null;
@@ -17,7 +21,6 @@ interface ApprovalDecisionAuditInput {
   outcome?: unknown;
   actorSubject: string;
   actorDisplay: string;
-  mcpApprovalTtlSeconds: number;
 }
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -75,7 +78,7 @@ function boundedCount(value: unknown, fallback: number): number {
 
 function decisionSnapshotSource(input: ApprovalDecisionAuditInput): unknown {
   const approval = object(input.approval);
-  if (!approval || approval.kind !== "mcp_tool" || input.decision.decision !== "approve") return input.approval;
+  if (!approval || approval.kind !== "mcp_tool") return input.approval;
   const outcome = object(input.outcome);
   const existingApprovers = Array.isArray(approval.approvers)
     ? approval.approvers.filter((item): item is string => typeof item === "string")
@@ -83,27 +86,23 @@ function decisionSnapshotSource(input: ApprovalDecisionAuditInput): unknown {
   const outcomeApprovers = Array.isArray(outcome?.approvers)
     ? outcome.approvers.filter((item): item is string => typeof item === "string")
     : null;
-  const approvers = outcomeApprovers ?? [...new Set([...existingApprovers, input.actorDisplay.slice(0, 200)])];
+  const approved = input.decision.decision === "approve";
+  const approvers = outcomeApprovers ?? (approved ? [...existingApprovers, input.actorDisplay.slice(0, 200)] : existingApprovers);
   const currentCount = boundedCount(approval.approvalCount, existingApprovers.length);
   return {
     ...approval,
-    approvalCount: boundedCount(outcome?.approvalCount, Math.max(currentCount + 1, approvers.length)),
+    expiresAt: outcome?.expiresAt ?? approval.expiresAt,
+    approvalCount: boundedCount(outcome?.approvalCount, Math.max(currentCount + Number(approved), approvers.length)),
     requiredApprovals: boundedCount(outcome?.requiredApprovals, boundedCount(approval.requiredApprovals, 1)),
     approvers,
   };
 }
 
-export function withApprovalDeadline(value: unknown, mcpApprovalTtlSeconds: number): Record<string, unknown> | null {
+export function withApprovalDeadline(value: unknown): Record<string, unknown> | null {
   const approval = object(value);
   if (!approval) return null;
-  if (approval.kind !== "mcp_tool") return { ...approval, expiresAt: null };
-  const createdAt = boundedString(approval.createdAt, 100);
-  const createdTime = createdAt ? new Date(createdAt).getTime() : Number.NaN;
-  const ttlSeconds = Math.max(30, Math.min(86_400, Math.trunc(mcpApprovalTtlSeconds)));
-  return {
-    ...approval,
-    expiresAt: Number.isFinite(createdTime) ? new Date(createdTime + ttlSeconds * 1_000).toISOString() : null,
-  };
+  const expiresAt = approval.kind === "mcp_tool" ? boundedString(approval.expiresAt, 100) : null;
+  return { ...approval, expiresAt: expiresAt && Number.isFinite(Date.parse(expiresAt)) ? expiresAt : null };
 }
 
 export function approvalId(value: unknown): string | null {
@@ -121,7 +120,7 @@ export function approvalId(value: unknown): string | null {
 }
 
 export function approvalDecisionAuditData(input: ApprovalDecisionAuditInput): Record<string, unknown> {
-  const approval = withApprovalDeadline(decisionSnapshotSource(input), input.mcpApprovalTtlSeconds);
+  const approval = withApprovalDeadline(decisionSnapshotSource(input));
   if (!approval) throw new Error("Согласование не найдено");
   const id = approvalId(approval);
   const runId = boundedString(approval.runId, 300);

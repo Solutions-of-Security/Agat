@@ -125,6 +125,10 @@ test("pending запись имеет приоритет над промежут
   const [item] = buildApprovalInboxItems({ approvals: [mcpApproval], runs: [run], events: [event], generatedAt: new Date(now).toISOString() });
   assert.equal(item?.status, "pending");
   assert.ok(item?.audit.some((entry) => entry.title === "Решение: согласовано"));
+  const expired = { approvals: [], runs: [run], events: [event], generatedAt: "2026-09-01T10:06:00.000Z" };
+  assert.deepEqual(buildApprovalInboxItems(expired), [], "1/2 после истечения срока не означает согласование");
+  const final = { ...event, id: 4, data: { ...event.data, snapshot: { ...mcpApproval, approvalCount: 2 } } };
+  assert.equal(buildApprovalInboxItems({ ...expired, events: [event, final] })[0]?.status, "approved");
 });
 
 test("risk, type, deadline и state filters комбинируются", () => {

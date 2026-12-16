@@ -1,3 +1,4 @@
+import { ApprovalConflict } from "./approval-decisions.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
@@ -86,6 +87,7 @@ import {
   type McpApprovalExecution,
   type McpApprovalResult,
   type McpDecisionActor,
+  type RecordMcpDecision,
   type McpServerConnection,
   type ResolvedMcpLeaseTool,
   type StoredMcpCall,
@@ -5334,7 +5336,7 @@ export class AgatStore {
         risk, risk_tier, legacy_policy, policy, required_approvals, policy_version,
         policy_sha256, policy_rule_id, policy_reason, status, arguments_summary_json,
         preview_diff_json, result_sha256, result_bytes,
-        error, decision_actor, decision_at, created_at, started_at, completed_at, updated_at
+        error, decision_actor, decision_at, created_at, expires_at, started_at, completed_at, updated_at
       FROM mcp_tool_calls WHERE project_id = ?
       ORDER BY created_at DESC LIMIT ?
     `).all(project, Math.max(1, Math.min(500, Math.trunc(limit)))) as Row[]).map((row) => {
@@ -5372,6 +5374,7 @@ export class AgatStore {
       decisionActor: row.decision_actor,
       decisionAt: row.decision_at,
       createdAt: row.created_at,
+      ...(row.status === "waiting_approval" ? { expiresAt: row.expires_at } : {}),
       startedAt: row.started_at,
       completedAt: row.completed_at,
       updatedAt: row.updated_at,
@@ -5656,7 +5659,7 @@ export class AgatStore {
       SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, r.project_id, pi.graph_json AS process_graph_json
       FROM stages s JOIN runs r ON r.id = s.run_id
       LEFT JOIN process_instances pi ON pi.run_id = r.id
-      WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running' AND s.lease_expires_at >= ?
+      WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running' AND s.lease_expires_at > ?
     `).get(nodeId, leaseId, nowIso()) as Row | undefined;
     if (!stage) return null;
     this.runIdentityGuard?.assertRunAllowed(String(stage.run_id), String(stage.project_id));
@@ -5703,7 +5706,7 @@ export class AgatStore {
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE lease_id = ? AND client_call_id = ?")
         .get(input.resolved.leaseId, input.clientCallId) as Row | undefined;
-      if (existing) return { ...this.mcpCallResponse(existing, true), isNew: false };
+      if (existing) return { ...this.currentMcpLeaseCall(existing), isNew: false };
       const callId = randomUUID();
       const timestamp = nowIso();
       const expiresAt = futureIso(input.approvalTtlSeconds);
@@ -5769,6 +5772,7 @@ export class AgatStore {
           : `MCP-инструмент ${input.resolved.publicName} запущен`,
         {
           callId,
+          ...(isApproval ? { expiresAt } : {}),
           serverId: input.resolved.server.id,
           transport: input.resolved.server.transport,
           sandboxProfileSha256: input.resolved.server.sandbox?.profileSha256 ?? null,
@@ -5788,6 +5792,7 @@ export class AgatStore {
       return {
         callId,
         status: input.status,
+        ...(isApproval ? { expiresAt } : {}),
         ...(deniedError ? { error: deniedError } : {}),
         requiredApprovals: decision.approvals,
         approvalCount: 0,
@@ -5801,6 +5806,7 @@ export class AgatStore {
     const response: StoredMcpCall = {
       callId: String(row.id),
       status: String(row.status) as StoredMcpCall["status"],
+      ...(row.status === "waiting_approval" ? { expiresAt: String(row.expires_at) } : {}),
       requiredApprovals: Number(row.required_approvals ?? 0),
     };
     const approvals = this.db.prepare(`
@@ -5816,11 +5822,88 @@ export class AgatStore {
     return response;
   }
 
+  private currentMcpLeaseCall(row: Row): StoredMcpCall {
+    if (row.status === "waiting_approval" || row.status === "executing") {
+      const stage = this.db.prepare(`
+        SELECT lease_expires_at AS lease_end FROM stages
+        WHERE id = ? AND node_id = ? AND lease_id = ? AND status = 'running'
+      `).get(String(row.stage_id), String(row.node_id), String(row.lease_id)) as Row | undefined;
+      if (!stage || !this.mcpWindowsValidAt({ ...row, ...stage }, nowIso())) {
+        this.cleanupExpiredMcpCalls(row);
+        row = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(String(row.id)) as Row;
+      }
+    }
+    return this.mcpCallResponse(row, true);
+  }
+
   getMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null {
     const row = this.db.prepare(`
       SELECT * FROM mcp_tool_calls WHERE id = ? AND node_id = ? AND lease_id = ?
     `).get(callId, nodeId, leaseId) as Row | undefined;
-    return row ? this.mcpCallResponse(row, true) : null;
+    return row ? this.currentMcpLeaseCall(row) : null;
+  }
+
+  private pendingMcpApproval(callId: string, project: string): Row | null {
+    // Lock stage before call, as for lease cancellation. A concurrent vote
+    // or lease renewal may have committed while this transaction was waiting.
+    const row = this.db.prepare(`
+      SELECT c.*, s.lease_expires_at AS lease_end
+      FROM stages s JOIN mcp_tool_calls c
+        ON s.id = c.stage_id AND s.lease_id = c.lease_id AND s.node_id = c.node_id
+      WHERE c.id = ? AND c.project_id = ? AND c.status = 'waiting_approval' AND s.status = 'running'
+      ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF s, c" : ""}
+    `).get(callId, project) as Row | undefined;
+    return row && this.mcpWindowsValidAt(row, nowIso()) ? row : null;
+  }
+
+  private mcpWindowsValidAt(row: Row, timestamp: string): boolean {
+    const now = Date.parse(timestamp);
+    return Date.parse(String(row.expires_at)) > now && Date.parse(String(row.lease_end)) > now;
+  }
+
+  private ensureNewMcpVote(callId: string, actor: McpDecisionActor): void {
+    if (!actor.subject.trim() || !actor.display.trim()) throw new Error("Идентификатор approving actor обязателен");
+    const previous = this.db.prepare("SELECT decision FROM mcp_tool_call_approvals WHERE call_id = ? AND actor_subject = ?")
+      .get(callId, actor.subject.slice(0, 300)) as Row | undefined;
+    if (previous) throw new ApprovalConflict("Этот пользователь уже принял решение по MCP-вызову; нужен другой approver");
+  }
+
+  private mcpApprovalDto(row: Row, approvers: string[]) {
+    return {
+      kind: "mcp_tool",
+      callId: row.id,
+      stageId: row.stage_id,
+      runId: row.run_id,
+      runName: `MCP · ${String(row.server_name)}`,
+      agentName: String(row.public_name),
+      summary: `Риск: ${String(row.risk_tier)} · approvals ${approvers.length}/${Number(row.required_approvals)} · ${JSON.stringify(parseJson<Record<string, unknown>>(row.arguments_summary_json, {})).slice(0, 300)}`,
+      toolName: row.public_name,
+      risk: row.risk,
+      riskTier: row.risk_tier,
+      policy: row.policy,
+      requiredApprovals: Number(row.required_approvals),
+      approvalCount: approvers.length,
+      approvers,
+      policyVersion: Number(row.policy_version),
+      policySha256: row.policy_sha256,
+      policyRuleId: row.policy_rule_id,
+      policyReason: row.policy_reason,
+      arguments: parseJson<Record<string, unknown>>(row.arguments_summary_json, {}),
+      previewDiff: parseJson<Array<Record<string, unknown>>>(row.preview_diff_json, []),
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  private finishMcpVote(original: Row, updated: Row, recordDecision?: RecordMcpDecision): StoredMcpCall {
+    const call = this.mcpCallResponse(updated, false);
+    recordDecision?.(call, this.mcpApprovalDto({ ...updated, expires_at: String(original.expires_at) }, call.approvers ?? []));
+    // An INSERT, including the audit write, may have waited on a table lock.
+    // Recheck the ORIGINAL deadline, not the new window for execution.
+    if (!this.mcpWindowsValidAt(original, nowIso())) {
+      throw new ApprovalConflict("Срок согласования или аренды MCP-вызова истёк");
+    }
+    return call;
   }
 
   approveMcpToolCall(
@@ -5828,31 +5911,34 @@ export class AgatStore {
     projectId: string,
     actorInput: McpDecisionActor | string,
     executionTtlSeconds: number,
+    recordDecision?: RecordMcpDecision,
   ): McpApprovalResult | null {
     const project = this.requireProject(projectId);
     const actor = typeof actorInput === "string"
       ? { subject: actorInput, display: actorInput }
       : actorInput;
-    if (!actor.subject.trim() || !actor.display.trim()) throw new Error("Идентификатор approving actor обязателен");
     return this.transaction(() => {
-      const row = this.db.prepare(`
-        SELECT c.* FROM mcp_tool_calls c
-        JOIN stages s ON s.id = c.stage_id AND s.lease_id = c.lease_id AND s.node_id = c.node_id
-        WHERE c.id = ? AND c.project_id = ? AND c.status = 'waiting_approval'
-          AND c.expires_at >= ? AND s.status = 'running' AND s.lease_expires_at >= ?
-      `).get(callId, project, nowIso(), nowIso()) as Row | undefined;
+      const row = this.pendingMcpApproval(callId, project);
       if (!row) return null;
       const resolved = this.resolveMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
       if (!resolved) return null;
+      this.ensureNewMcpVote(callId, actor);
       const timestamp = nowIso();
-      if (!mcpExecutableProfileMatches(row, resolved)) {
+      if (!this.mcpWindowsValidAt(row, timestamp)) return null;
+      const profileChanged = !mcpExecutableProfileMatches(row, resolved);
+      if (profileChanged || row.risk !== resolved.risk) {
+        const field = profileChanged ? "isolated executable profile" : "tool risk";
         this.db.prepare(`
           UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
           WHERE id = ? AND status = 'waiting_approval'
-        `).run("Execution blocked: isolated executable profile changed after request", timestamp, timestamp, callId);
-        this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "error", "mcp.call.profile_changed", `MCP-вызов ${resolved.publicName} отклонён после изменения executable profile`, {
+        `).run(`Execution blocked: ${field} changed after request`, timestamp, timestamp, callId);
+        this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "error",
+          profileChanged ? "mcp.call.profile_changed" : "mcp.call.risk_changed",
+          `MCP-вызов ${resolved.publicName} отклонён после изменения ${profileChanged ? "профиля" : "класса риска"}`, {
           callId,
           tool: resolved.publicName,
+          storedRisk: row.risk,
+          currentRisk: resolved.risk,
           storedTransport: row.transport ?? "http",
           currentTransport: resolved.server.transport ?? "http",
           storedProfileSha256: row.sandbox_profile_sha256 ?? null,
@@ -5880,9 +5966,6 @@ export class AgatStore {
         resolved.decision.approvals,
         resolved.risk === "destructive" || resolved.decision.tier === "critical" ? 2 : 0,
       );
-      const previous = this.db.prepare("SELECT decision FROM mcp_tool_call_approvals WHERE call_id = ? AND actor_subject = ?")
-        .get(callId, actor.subject.slice(0, 300)) as Row | undefined;
-      if (previous) throw new Error("Этот пользователь уже принял решение по MCP-вызову; нужен другой approver");
       this.db.prepare(`
         INSERT INTO mcp_tool_call_approvals(call_id, actor_subject, actor_display, decision, created_at)
         VALUES (?, ?, ?, 'approve', ?)
@@ -5916,14 +5999,14 @@ export class AgatStore {
       });
       if (approvalCount < requiredApprovals) {
         const pending = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
-        return { call: this.mcpCallResponse(pending, false), execution: null };
+        return { call: this.finishMcpVote(row, pending, recordDecision), execution: null };
       }
       const executionExpiresAt = futureIso(Math.max(1, Math.min(330, Math.trunc(executionTtlSeconds))));
       const claimed = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'executing', decision_actor = ?, decision_at = ?,
           started_at = ?, expires_at = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'
       `).run(actor.display.slice(0, 200), timestamp, timestamp, executionExpiresAt, timestamp, callId);
-      if (Number(claimed.changes) !== 1) return null;
+      if (Number(claimed.changes) !== 1) throw new ApprovalConflict("Состояние MCP-вызова изменилось");
       this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "info", "mcp.approval.approved", `Разрешён вызов ${resolved.publicName}`, {
         callId,
         tool: resolved.publicName,
@@ -5933,47 +6016,50 @@ export class AgatStore {
         requiredApprovals,
       });
       const executing = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
-      return {
-        call: this.mcpCallResponse(executing, false),
-        execution: {
-          ...resolved,
-          callId,
-          arguments: (decryptJson(row.arguments_blob, this.credentialsKey) ?? {}) as Record<string, unknown>,
-          traceparent: typeof row.traceparent === "string" ? row.traceparent : resolved.traceparent,
-        },
+      const execution = {
+        ...resolved,
+        callId,
+        arguments: (decryptJson(row.arguments_blob, this.credentialsKey) ?? {}) as Record<string, unknown>,
+        traceparent: typeof row.traceparent === "string" ? row.traceparent : resolved.traceparent,
       };
+      return { call: this.finishMcpVote(row, executing, recordDecision), execution };
     });
   }
 
-  rejectMcpToolCall(callId: string, projectId: string, actorInput: McpDecisionActor | string): boolean {
+  rejectMcpToolCall(
+    callId: string,
+    projectId: string,
+    actorInput: McpDecisionActor | string,
+    recordDecision?: RecordMcpDecision,
+  ): StoredMcpCall | null {
     const project = this.requireProject(projectId);
     const actor = typeof actorInput === "string"
       ? { subject: actorInput, display: actorInput }
       : actorInput;
     return this.transaction(() => {
-      const row = this.db.prepare(`
-        SELECT * FROM mcp_tool_calls WHERE id = ? AND project_id = ? AND status = 'waiting_approval'
-      `).get(callId, project) as Row | undefined;
-      if (!row) return false;
+      const row = this.pendingMcpApproval(callId, project);
+      if (!row) return null;
+      this.ensureNewMcpVote(callId, actor);
       const timestamp = nowIso();
+      if (!this.mcpWindowsValidAt(row, timestamp)) return null;
       this.db.prepare(`
         INSERT INTO mcp_tool_call_approvals(call_id, actor_subject, actor_display, decision, created_at)
         VALUES (?, ?, ?, 'reject', ?)
-        ON CONFLICT(call_id, actor_subject) DO UPDATE SET
-          actor_display = excluded.actor_display, decision = 'reject', created_at = excluded.created_at
       `).run(callId, actor.subject.slice(0, 300), actor.display.slice(0, 200), timestamp);
-      this.db.prepare(`
+      const rejected = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'rejected', error = 'Вызов отклонён оператором',
           decision_actor = ?, decision_at = ?, completed_at = ?, updated_at = ?
         WHERE id = ? AND status = 'waiting_approval'
-      `).run(actor.display.slice(0, 200), timestamp, timestamp, timestamp, callId);
+        RETURNING *
+      `).get(actor.display.slice(0, 200), timestamp, timestamp, timestamp, callId) as Row | undefined;
+      if (!rejected) throw new ApprovalConflict("Состояние MCP-вызова изменилось");
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "warn", "mcp.approval.rejected", `Отклонён вызов ${String(row.public_name)}`, {
         callId,
         tool: row.public_name,
         risk: row.risk,
         actor: actor.display.slice(0, 200),
       });
-      return true;
+      return this.finishMcpVote(row, rejected, recordDecision);
     });
   }
 
@@ -6084,6 +6170,8 @@ export class AgatStore {
       : Number.POSITIVE_INFINITY;
     const reason = !resolved
       ? "MCP server/tool больше не доступен этой аренде"
+      : row.risk !== resolved.risk
+        ? "Класс риска изменён после создания вызова"
       : !mcpExecutableProfileMatches(row, resolved)
         ? "isolated executable profile изменён после создания call"
       : resolved.decision.effect === "deny"
@@ -6091,18 +6179,32 @@ export class AgatStore {
         : approvalCount < requiredNow
           ? `Актуальная policy требует approvals ${approvalCount}/${requiredNow}`
           : null;
+    // Catalog and policy reads can outlive the lease or a concurrent cancellation.
+    const live = this.db.prepare(`
+      SELECT c.expires_at, s.lease_expires_at AS lease_end
+      FROM mcp_tool_calls c JOIN stages s
+        ON s.id = c.stage_id AND s.node_id = c.node_id AND s.lease_id = c.lease_id
+      WHERE c.id = ? AND c.status = 'executing' AND s.status = 'running'
+    `).get(callId) as Row | undefined;
+    if (!live || !this.mcpWindowsValidAt(live, nowIso())) {
+      this.cleanupExpiredMcpCalls(row);
+      throw new Error("Окно исполнения или аренда MCP-вызова истекли");
+    }
     if (!reason) return;
-    const timestamp = nowIso();
-    this.db.prepare(`
-      UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
-      WHERE id = ? AND status = 'executing'
-    `).run(`Execution blocked: ${reason}`, timestamp, timestamp, callId);
-    this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.execution_blocked", `MCP-вызов ${String(row.public_name)} заблокирован перед upstream`, {
-      callId,
-      tool: row.public_name,
-      reason,
-      approvalCount,
-      requiredApprovals: Number.isFinite(requiredNow) ? requiredNow : null,
+    this.transaction(() => {
+      const timestamp = nowIso();
+      const changed = this.db.prepare(`
+        UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
+        WHERE id = ? AND status = 'executing'
+      `).run(`Execution blocked: ${reason}`, timestamp, timestamp, callId);
+      if (Number(changed.changes) !== 1) return;
+      this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.execution_blocked", `MCP-вызов ${String(row.public_name)} заблокирован перед upstream`, {
+        callId,
+        tool: row.public_name,
+        reason,
+        approvalCount,
+        requiredApprovals: Number.isFinite(requiredNow) ? requiredNow : null,
+      });
     });
     throw new Error(`MCP execution blocked: ${reason}`);
   }
@@ -13782,9 +13884,10 @@ export class AgatStore {
         .prepare(`
           SELECT s.*, r.input AS run_input FROM stages s JOIN runs r ON r.id = s.run_id
           WHERE s.id = ? AND s.status = 'waiting_approval' AND r.project_id = ?
+          ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF s" : ""}
         `)
         .get(stageId, project) as Row | undefined;
-      if (!stage) throw new Error("Запрос подтверждения не найден");
+      if (!stage) throw new ApprovalConflict("Запрос подтверждения не найден");
       const processInstance = this.db.prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       const timestamp = nowIso();
@@ -13861,8 +13964,8 @@ export class AgatStore {
   getOverview(projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     this.completeAutomaticWaitStages();
-    this.cleanupExpiredMcpCalls();
     this.cleanupExpiredLeases();
+    this.cleanupExpiredMcpCalls();
     const schedulerMode = this.getSetting("scheduler_mode") ?? "sequential";
     const globalMaxConcurrency = Number(this.getSetting("global_max_concurrency") ?? "1");
     const modelRouterPolicy = this.getModelRouterPolicy();
@@ -13916,11 +14019,15 @@ export class AgatStore {
     const mcpApprovals = this.db.prepare(`
       SELECT id, run_id, stage_id, server_name, public_name, risk, risk_tier,
         policy, required_approvals, policy_version, policy_sha256, policy_rule_id,
-        policy_reason, arguments_summary_json, preview_diff_json, created_at
+        policy_reason, arguments_summary_json, preview_diff_json, created_at, expires_at
       FROM mcp_tool_calls
-      WHERE project_id = ? AND status = 'waiting_approval' AND expires_at >= ?
+      WHERE project_id = ? AND status = 'waiting_approval' AND expires_at > ?
+        AND EXISTS (
+          SELECT 1 FROM stages s WHERE s.id = mcp_tool_calls.stage_id AND s.status = 'running'
+            AND s.node_id = mcp_tool_calls.node_id AND s.lease_id = mcp_tool_calls.lease_id AND s.lease_expires_at > ?
+        )
       ORDER BY created_at ASC
-    `).all(project, nowIso()) as Row[];
+    `).all(project, nowIso(), nowIso()) as Row[];
     const agents = this.listAgents(project);
     const credentials = this.listCredentials(project);
     const processes = this.listProcesses(project);
@@ -14030,6 +14137,7 @@ export class AgatStore {
           const activity = parseJson<{ form?: ProcessApprovalForm; mode?: string; message?: string }>(row.activity_json, {});
           return {
             kind: "stage",
+            expiresAt: null,
             stageId: row.stage_id,
             runId: row.run_id,
             runName: row.run_name,
@@ -14049,29 +14157,7 @@ export class AgatStore {
             SELECT actor_display FROM mcp_tool_call_approvals
             WHERE call_id = ? AND decision = 'approve' ORDER BY created_at, actor_subject
           `).all(String(row.id)) as Row[]).map((approval) => String(approval.actor_display));
-          return {
-          kind: "mcp_tool",
-          callId: row.id,
-          stageId: row.stage_id,
-          runId: row.run_id,
-          runName: `MCP · ${String(row.server_name)}`,
-          agentName: String(row.public_name),
-          summary: `Риск: ${String(row.risk_tier)} · approvals ${approvers.length}/${Number(row.required_approvals)} · ${JSON.stringify(parseJson<Record<string, unknown>>(row.arguments_summary_json, {})).slice(0, 300)}`,
-          toolName: row.public_name,
-          risk: row.risk,
-          riskTier: row.risk_tier,
-          policy: row.policy,
-          requiredApprovals: Number(row.required_approvals),
-          approvalCount: approvers.length,
-          approvers,
-          policyVersion: Number(row.policy_version),
-          policySha256: row.policy_sha256,
-          policyRuleId: row.policy_rule_id,
-          policyReason: row.policy_reason,
-          arguments: parseJson<Record<string, unknown>>(row.arguments_summary_json, {}),
-          previewDiff: parseJson<Array<Record<string, unknown>>>(row.preview_diff_json, []),
-          createdAt: row.created_at,
-        };
+          return this.mcpApprovalDto(row, approvers);
         }),
       ],
       mcp: {
@@ -15807,7 +15893,7 @@ export class AgatStore {
       const expired = this.db
         .prepare(`
           SELECT id, run_id, node_id, lease_id, attempt, max_attempts, stage_kind
-          FROM stages WHERE status = 'running' AND lease_expires_at < ?
+          FROM stages WHERE status = 'running' AND lease_expires_at <= ?
           ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE SKIP LOCKED" : ""}
         `)
         .all(nowIso()) as Row[];
@@ -15884,7 +15970,8 @@ export class AgatStore {
   private leaseHasUncertainMcpSideEffects(leaseId: string): boolean {
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM mcp_tool_calls
-      WHERE lease_id = ? AND risk <> 'read' AND status IN ('executing', 'completed', 'failed')
+      WHERE lease_id = ? AND risk <> 'read'
+        AND (status IN ('executing', 'completed', 'failed') OR (status = 'expired' AND started_at IS NOT NULL))
     `).get(leaseId) as Row;
     return Number(row.count) > 0;
   }
@@ -15914,36 +16001,47 @@ export class AgatStore {
     }
   }
 
-  private cleanupExpiredMcpCalls(): void {
-    const timestamp = nowIso();
-    const expired = this.db.prepare(`
-      SELECT c.id, c.run_id, c.stage_id, c.node_id, c.public_name, c.status
-      FROM mcp_tool_calls c
-      LEFT JOIN stages s ON s.id = c.stage_id AND s.lease_id = c.lease_id
-      WHERE c.status IN ('waiting_approval', 'executing')
-        AND (c.expires_at < ? OR s.id IS NULL OR s.status <> 'running' OR s.lease_expires_at < ?)
-    `).all(timestamp, timestamp) as Row[];
-    for (const call of expired) {
-      const wasExecuting = call.status === "executing";
-      const error = wasExecuting
-        ? "Lease или execution window истёк; результат upstream неизвестен"
-        : "Lease или approval истёк";
-      this.db.prepare(`
-        UPDATE mcp_tool_calls SET status = 'expired', error = ?,
-          completed_at = ?, updated_at = ? WHERE id = ? AND status IN ('waiting_approval', 'executing')
-      `).run(error, timestamp, timestamp, String(call.id));
-      this.addEvent(
-        String(call.run_id),
-        String(call.stage_id),
-        typeof call.node_id === "string" ? call.node_id : null,
-        wasExecuting ? "error" : "warn",
-        wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
-        wasExecuting
-          ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
-          : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
-        { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
-      );
-    }
+  private cleanupExpiredMcpCalls(target?: Row): void {
+    this.transaction(() => {
+      // Batch maintenance runs after cleanupExpiredLeases. A still-running stage
+      // may be locked by a timely renewal and must not expire from a stale read.
+      // A worker poll can arrive before maintenance. Wait for that lease first.
+      if (target && this.stateStoreDriver === "postgresql") {
+        this.db.prepare("SELECT id FROM stages WHERE id = ? FOR UPDATE").get(String(target.stage_id));
+      }
+      const timestamp = nowIso();
+      // A single conditional transition also rechecks the predicate when
+      // another replica has already claimed, cancelled or completed the call.
+      for (const status of ["waiting_approval", "executing"]) {
+        const wasExecuting = status === "executing";
+        const error = wasExecuting
+          ? "Lease или execution window истёк; результат upstream неизвестен"
+          : "Lease или approval истёк";
+        const expired = this.db.prepare(`
+          UPDATE mcp_tool_calls SET status = 'expired', error = ?, completed_at = ?, updated_at = ?
+          WHERE status = ? ${target ? "AND id = ?" : ""} AND (expires_at <= ? OR NOT EXISTS (
+            SELECT 1 FROM stages s
+            WHERE s.id = mcp_tool_calls.stage_id AND s.lease_id = mcp_tool_calls.lease_id
+              AND s.node_id = mcp_tool_calls.node_id AND s.status = 'running'
+              ${target ? "AND s.lease_expires_at > ?" : ""}
+          ))
+          RETURNING id, run_id, stage_id, node_id, public_name
+        `).all(error, timestamp, timestamp, status, ...(target ? [String(target.id), timestamp, timestamp] : [timestamp])) as Row[];
+        for (const call of expired) {
+          this.addEvent(
+            String(call.run_id),
+            String(call.stage_id),
+            typeof call.node_id === "string" ? call.node_id : null,
+            wasExecuting ? "error" : "warn",
+            wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
+            wasExecuting
+              ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
+              : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
+            { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
+          );
+        }
+      }
+    });
   }
 
   private runDto(run: Row): Record<string, unknown> {

@@ -31,9 +31,9 @@ import {
   type CoordinatorConfig,
 } from "./config.js";
 import {
+  ApprovalConflict,
   approvalDecisionAuditData,
   parseApprovalDecision,
-  withApprovalDeadline,
   type ParsedApprovalDecision,
 } from "./approval-decisions.js";
 import {
@@ -1227,8 +1227,7 @@ export function createCoordinatorServer(
 
       if (request.method === "GET" && pathname === "/api/v1/approvals") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
-        json(response, 200, { approvals: overviewApprovalItems(store, auth.projectId)
-          .map((item) => withApprovalDeadline(item, config.mcpApprovalTtlSeconds) ?? item) });
+        json(response, 200, { approvals: overviewApprovalItems(store, auth.projectId) });
         return;
       }
 
@@ -1270,13 +1269,9 @@ export function createCoordinatorServer(
         const overview = store.getOverview(auth.projectId);
         const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
-        const approvals = Array.isArray(overview.approvals)
-          ? overview.approvals.map((item) => withApprovalDeadline(item, config.mcpApprovalTtlSeconds) ?? item)
-          : [];
         json(response, 200, {
           ...overview,
           reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
-          approvals,
           mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
           processRuntime: processRuntime.snapshot(),
           deployment: deploymentStatus(auth.projectId),
@@ -1761,20 +1756,25 @@ export function createCoordinatorServer(
           body.decision,
           auth.projectId,
           { subject: auth.subject, display: auth.username },
-        );
-        store.recordPlatformEvent(
-          "approval.decision.recorded",
-          body.decision === "reject" ? "MCP-запрос отклонён оператором" : "MCP-запрос согласован оператором",
-          approvalDecisionAuditData({
-            projectId: auth.projectId,
-            approval: currentApproval,
-            decision: body,
-            outcome: result,
-            actorSubject: auth.subject,
-            actorDisplay: auth.username,
-            mcpApprovalTtlSeconds: config.mcpApprovalTtlSeconds,
-          }),
-          body.decision === "reject" ? "warn" : "info",
+          (outcome, snapshot) => {
+            // Policy can become stricter between reading the inbox and locking the call.
+            if (body.decision === "approve" && auth.local && Number(outcome.requiredApprovals) > 1) {
+              throw new HttpError(403, "Critical/four-eyes approval требует отдельно квалифицированного OIDC assurance");
+            }
+            store.recordPlatformEvent(
+              "approval.decision.recorded",
+              body.decision === "reject" ? "MCP-запрос отклонён оператором" : "MCP-запрос согласован оператором",
+              approvalDecisionAuditData({
+                projectId: auth.projectId,
+                approval: snapshot,
+                decision: body,
+                outcome,
+                actorSubject: auth.subject,
+                actorDisplay: auth.username,
+              }),
+              body.decision === "reject" ? "warn" : "info",
+            );
+          },
         );
         json(response, result.status === "waiting_approval" || result.status === "executing" ? 202 : 200, result);
         return;
@@ -2824,20 +2824,22 @@ export function createCoordinatorServer(
         if (body.decision === "approve" && form) {
           body.formData = validateProcessFormData(form, body.formData);
         }
-        const processInstanceId = store.decideApproval(approvalStageId, body.decision === "approve", auth.projectId, body.formData);
-        store.recordPlatformEvent(
-          "approval.decision.recorded",
-          body.decision === "reject" ? "Запрос отклонён оператором" : "Запрос согласован оператором",
-          approvalDecisionAuditData({
-            projectId: auth.projectId,
-            approval: currentApproval,
-            decision: body,
-            actorSubject: auth.subject,
-            actorDisplay: auth.username,
-            mcpApprovalTtlSeconds: config.mcpApprovalTtlSeconds,
-          }),
-          body.decision === "reject" ? "warn" : "info",
-        );
+        const processInstanceId = store.atomic(() => {
+          const instanceId = store.decideApproval(approvalStageId, body.decision === "approve", auth.projectId, body.formData);
+          store.recordPlatformEvent(
+            "approval.decision.recorded",
+            body.decision === "reject" ? "Запрос отклонён оператором" : "Запрос согласован оператором",
+            approvalDecisionAuditData({
+              projectId: auth.projectId,
+              approval: currentApproval,
+              decision: body,
+              actorSubject: auth.subject,
+              actorDisplay: auth.username,
+            }),
+            body.decision === "reject" ? "warn" : "info",
+          );
+          return instanceId;
+        });
         notifyProcessRuntime(processRuntime, store, processInstanceId, `approval.${body.decision}`);
         noContent(response);
         return;
@@ -3275,6 +3277,7 @@ export function createCoordinatorServer(
         return;
       }
       const status = error instanceof HttpError
+        || error instanceof ApprovalConflict
         || error instanceof ChatError
         || error instanceof DataPolicyTargetNotFound
         || error instanceof DocumentPublicationConflict

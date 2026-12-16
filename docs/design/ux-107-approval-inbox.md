@@ -86,9 +86,9 @@ Decision API принимает:
 }
 ```
 
-После доменного решения coordinator записывает project-scoped событие `approval.decision.recorded`. Событие содержит actor, decision, comment/reason и безопасный snapshot запроса. Snapshot нужен, чтобы после удаления запроса из pending-очереди detail сохранил контекст, но не мог повторить side effect.
+В транзакции с решением координатор записывает проектное событие `approval.decision.recorded`. Событие содержит actor, decision, comment/reason и безопасный snapshot запроса. Snapshot нужен, чтобы после удаления запроса из pending-очереди detail сохранил контекст, но не мог повторить side effect.
 
-Для MCP `expiresAt` вычисляется в API как `createdAt + текущий server approval TTL`. Это корректно при неизменной runtime-конфигурации; для переноса запроса между конфигурациями с разным TTL нужен persisted `expires_at` в store DTO. Stage approval не получает вымышленный deadline.
+Для MCP `expiresAt` берётся из сохранённого `mcp_tool_calls.expires_at` на момент ожидания. Все реплики показывают один срок. После достижения кворума отдельное окно исполнения в срок согласования не попадает. Для обычного этапа `expiresAt` равен `null`.
 
 ## Доступность
 
@@ -139,5 +139,5 @@ Decision API принимает:
 
 - recent resolved items восстанавливаются из event window overview; долговременный поиск по всему audit archive требует отдельного cursor API;
 - deadline stage approval не определён текущим runtime-контрактом и честно показан как отсутствующий;
-- вычисление MCP deadline опирается на серверный TTL; перенос persisted запроса между coordinator-конфигурациями с разным TTL требует прямого `expires_at` в store DTO;
+- для старого события без срока интерфейс показывает отсутствие данных. Повторной оценки по текущему TTL нет.
 - реальный multi-user race, screen reader и physical-device проверки остаются release gate 1.8.

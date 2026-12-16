@@ -8,12 +8,15 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { before, describe, it } from "node:test";
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 
 import pg from "pg";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
 
 import { AgatStore, ScheduledStartCancelledError } from "../src/database.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
+import { normalizeCatalogTools } from "../src/mcp.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -418,6 +421,163 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("serializes MCP decisions and keeps the original deadline across real coordinator replicas", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "vote-" + suffix, token = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-votes-"));
+    const first = new AgatStore(":postgresql:", { ...storeOptions("votes-" + suffix, artifacts), credentialsKey: token });
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+    let workerId: string | undefined;
+    try {
+      await locker.connect();
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      for (const ttl of ["60", "900"]) {
+        children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`votes-${suffix}-${ttl}`, artifacts, {
+          AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_APPROVAL_TTL_SECONDS: ttl,
+        })));
+      }
+      const api = (index: number, path: string, body?: unknown, tenant = project) =>
+        fetch(`http://127.0.0.1:${children[index]!.port}/api/v1${path}`, {
+          method: body ? "POST" : "GET", signal: AbortSignal.timeout(15_000),
+          headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      const server = first.createMcpServer({ name: "Voting", namespace: "voting", endpoint: "http://127.0.0.1:1/mcp",
+        allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "auto" }, project);
+      first.saveMcpCatalog(String(server.id), normalizeCatalogTools("voting", [{ name: "archive",
+        description: "Synthetic", inputSchema: { type: "object" }, annotations: { destructiveHint: true } }]), 600_000, "private");
+      const agent = first.createAgent({ name: "Votes", role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      first.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+      const lease = first.leaseNext(worker.id)!;
+      const resolved = first.resolveMcpLeaseTool(worker.id, lease.leaseId, "voting__archive")!;
+      assert.equal(resolved.decision.approvals, 2);
+      const createCall = () => first.createOrGetMcpToolCall({
+        resolved, clientCallId: randomUUID(), arguments: {}, status: "waiting_approval", approvalTtlSeconds: 300, traceparent: null,
+      });
+      const call = createCall();
+      const route = `/mcp/tool-calls/${call.callId}/decision`;
+      const rejection = { decision: "reject", reason: "Synthetic" };
+      assert.equal((await api(0, route, rejection, "default")).status, 404);
+      for (const i of [0, 1]) {
+        const response = await api(i, "/approvals");
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).approvals[0].expiresAt, call.expiresAt);
+      }
+      // Both HTTP handlers can read a pending call before either one commits.
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM mcp_tool_calls WHERE id = $1 FOR UPDATE", [call.callId]);
+      const waitForHandlers = (count: number, pattern = `agat-votes-${suffix}-%-tenant`) => eventually(async () => {
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        const waiting = await locker.query(`
+          SELECT DISTINCT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+          WHERE NOT l.granted AND a.application_name LIKE $1
+        `, [pattern]);
+        return waiting.rows.length === count;
+      }, "HTTP handlers did not reach the competing row locks");
+      const votes = [0, 1].map(i => api(i, route, rejection));
+      await waitForHandlers(2);
+      await locker.query("COMMIT");
+      const statuses = (await Promise.all(votes)).map(r => r.status).sort();
+      assert.deepEqual(statuses, [200, 409]);
+      const events = first.db.prepare("SELECT type, data_json FROM events WHERE project_id = ?").all(project);
+      assert.equal(events.filter(e => e.type === "mcp.approval.rejected").length, 1);
+      const audit = events.filter(e => e.type === "approval.decision.recorded");
+      assert.equal(audit.length, 1);
+      assert.equal(JSON.parse(String(audit[0]!.data_json)).snapshot.expiresAt, call.expiresAt);
+
+      // The deadline changes while the handler is blocked, as when a lease is revoked.
+      const late = createCall();
+      await locker.query("BEGIN");
+      await locker.query("UPDATE mcp_tool_calls SET expires_at = $1 WHERE id = $2", [new Date(Date.now() - 1_000).toISOString(), late.callId]);
+      const decision = api(1, `/mcp/tool-calls/${late.callId}/decision`, rejection);
+      await waitForHandlers(1);
+      await locker.query("COMMIT");
+      assert.equal((await decision).status, 409);
+      assert.equal(first.db.prepare("SELECT * FROM mcp_tool_call_approvals WHERE call_id = ?").all(late.callId).length, 0);
+      await Promise.all([api(0, "/approvals"), api(1, "/approvals")]);
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'mcp.call.expired'").all(project).length, 1);
+
+      // A timely renewal still holds the stage lock beyond its previous expiry.
+      // The maintenance pass must not expire a call using the old lease snapshot.
+      const renewed = createCall();
+      const until = Date.now() + 800;
+      first.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+        .run(new Date(until).toISOString(), lease.leaseId);
+      await locker.query("BEGIN");
+      const renewal = await locker.query("UPDATE stages SET lease_expires_at = $1 WHERE lease_id = $2 AND lease_expires_at > $3",
+        [new Date(Date.now() + 60_000).toISOString(), lease.leaseId, new Date().toISOString()]);
+      assert.equal(renewal.rowCount, 1);
+      await delay(Math.max(0, until - Date.now() + 10));
+      assert.equal((await api(0, "/approvals")).status, 200);
+      await locker.query("COMMIT");
+      assert.equal(first.getMcpToolCallForLease(worker.id, lease.leaseId, renewed.callId)?.status, "waiting_approval");
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'mcp.call.expired'").all(project).length, 1);
+      first.cancelMcpToolCallForLease(worker.id, lease.leaseId, renewed.callId);
+
+      // Hold the vote INSERT *after* both SELECT FOR UPDATE and the TTL check.
+      const stalled = createCall();
+      const end = Date.now() + 1_500;
+      first.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?")
+        .run(new Date(end).toISOString(), stalled.callId);
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE mcp_tool_call_approvals IN SHARE MODE");
+      const blocked = api(0, `/mcp/tool-calls/${stalled.callId}/decision`, rejection);
+      await waitForHandlers(1);
+      await delay(Math.max(0, end - Date.now() + 10));
+      await locker.query("COMMIT");
+      assert.equal((await blocked).status, 409);
+      assert.equal(first.db.prepare("SELECT * FROM mcp_tool_call_approvals WHERE call_id = ?").all(stalled.callId).length, 0);
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'approval.decision.recorded'").all(project).length, 1);
+
+      const critical = createCall();
+      const firstVote = first.approveMcpToolCall(critical.callId, project, "subject-1", 10);
+      assert.equal(firstVote?.call.expiresAt, critical.expiresAt);
+      assert.equal(firstVote?.call.approvalCount, 1);
+      assert.throws(() => first.approveMcpToolCall(critical.callId, project, "subject-1", 10), /другой approver/);
+      const finalVote = first.approveMcpToolCall(critical.callId, project, "subject-2", 10);
+      assert.equal(finalVote?.call.approvalCount, 2);
+      assert.equal(finalVote?.call.status, "executing");
+      assert.equal(finalVote?.call.expiresAt, undefined);
+      first.completeMcpToolCall(critical.callId, { content: [] });
+
+      const concurrent = createCall();
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM mcp_tool_calls WHERE id = $1 FOR UPDATE", [concurrent.callId]);
+      const workers = ["subject-a", "subject-b"].map(subject => new Worker(new URL("./mcp-approval-replica.mjs", import.meta.url), {
+        execArgv: [], workerData: {
+          callId: concurrent.callId, project, subject,
+          options: { ...storeOptions(`parallel-votes-${suffix}-${subject}`, artifacts), credentialsKey: token },
+        },
+      }));
+      const results = Promise.all(workers.map(async worker => {
+        const [[result], [code]] = await Promise.all([once(worker, "message"), once(worker, "exit")]);
+        assert.equal(code, 0);
+        return result;
+      }));
+      await Promise.all([
+        results,
+        waitForHandlers(2, `parallel-votes-${suffix}-%-system`).finally(() => locker.query("COMMIT")),
+      ]);
+      const votesByCount = (await results).sort((a, b) => a.call.approvalCount - b.call.approvalCount);
+      assert.deepEqual(votesByCount.map(vote => [vote.call.status, vote.call.approvalCount, vote.claimed]),
+        [["waiting_approval", 1, false], ["executing", 2, true]]);
+      assert.deepEqual(votesByCount[1].call.approvers.sort(), ["subject-a", "subject-b"]);
+      assert.equal(votesByCount[0].call.expiresAt, concurrent.expiresAt);
+      first.completeMcpToolCall(concurrent.callId, { content: [] });
+      first.failLease(worker.id, lease.leaseId, "End synthetic voting test");
+    } finally {
+      await locker.end();
+      await Promise.all(children.map(child => child.stop()));
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      first.close();
+      fs.rmSync(artifacts, { recursive: true, force: true });
+    }
   });
 
   it("isolates server model revisions and usage across project roles and coordinator replicas", async () => {
