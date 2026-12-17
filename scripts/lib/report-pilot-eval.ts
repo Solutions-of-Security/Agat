@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { type BusinessReport, reportEvidenceContext,
   validateBusinessReportInput, validateBusinessReportOutput } from "../../apps/coordinator/src/business-contracts.js";
+import { isWorkerContextLimit, type ContextLimit } from "../../apps/coordinator/src/context-limits.js";
 import { sourcesForAttempts } from "../../apps/coordinator/src/knowledge-attempts.js";
 import type { AgatApiClient } from "../../apps/coordinator/src/api-client.js";
 import { getInternalReportPack, isDocumentReportPack, type ProcessPackInstallation } from "../../apps/coordinator/src/process-packs.js";
@@ -18,10 +19,10 @@ interface Expected {
 }
 interface Trace {
   truncated: boolean;
-  run: { id: string; status: string; input: string; process?: {processId: string; version: number};
-    stages: {id: string; attempt: number; processNodeId: string; kind: string; output: string; status: string;
+  run: { id: string; status: string; input: string; knowledgeCollectionIds: string[]; process?: {processId: string; version: number};
+    stages: {id: string; attempt: number; processNodeId: string; kind: string; output: string | null; status: string;
       agent: {id: string; model: string; definitionVersion: string; promptVersion: string}}[] };
-  events: {type: string; stageId: string | null; data: {status?: string; contract?: string; schemaSha256?: string;
+  events: {type: string; stageId: string | null; data: {status?: string; contract?: string; schemaSha256?: string; contextLimit?: unknown; attempt?: number;
     inputSha256?: string; outputSha256?: string; codes?: string[]; factualClaims?: string; tableCells?: string[]}}[];
   artifacts: {id: string; name: string; kind: string; sha256: string}[];
 }
@@ -53,9 +54,13 @@ export async function assessReports(api: AgatApiClient, pack: ProcessPackInstall
   const contract = manifest.process.graph.nodes.find(node => node.type === "start")?.config.inputContract;
   const get = <T>(route: string) => api.request("GET", route) as Promise<T>;
   const versions = new Set<string>();
-  const results: {split: string; outcome: string; trials: string[]; passedAll: boolean}[] = [];
+  const installedCollections = JSON.stringify([...pack.knowledgeCollectionIds].sort());
+  const roleVersions = new Map(roles.map(role => [role.id, new Set<string>()]));
+  type Limit = { trial: number; role: string; code: ContextLimit };
+  const results: {split: string; outcome: string; trials: string[]; passedAll: boolean; limits?: Limit[]}[] = [];
   for (const item of cases) {
     const trials: string[] = [];
+    const limits: Limit[] = [];
     for (const id of item.runs) {
       const trace = await get<Trace>("/runs/" + id + "/trace");
       const run = trace.run;
@@ -71,15 +76,33 @@ export async function assessReports(api: AgatApiClient, pack: ProcessPackInstall
         trials.push("missing_evidence"); continue;
       }
       const stages = run.stages.filter(s => s.kind === "agent");
-      const reviewer = stages.at(-1);
-      if (stages.length !== roles.length || !reviewer || !stages.every((s, i) =>
-        s.processNodeId === roles[i]!.id && s.agent.id === pack.agentIds[roles[i]!.id] && s.agent.model === pack.model
-        && digest(s.agent.definitionVersion) && digest(s.agent.promptVersion) && (s === reviewer || s.status === "completed"))) {
+      const lastStage = stages.at(-1);
+      // A terminal limit can stop the v2 chain before the reviewer is scheduled.
+      // Check every executed role, but never score a partial trajectory as complete.
+      if (!Array.isArray(run.knowledgeCollectionIds) || JSON.stringify([...run.knowledgeCollectionIds].sort()) !== installedCollections
+        || !lastStage || stages.length > roles.length || !stages.every((s, i) =>
+        Number.isSafeInteger(s.attempt) && s.attempt > 0 && s.processNodeId === roles[i]!.id
+        && s.agent?.id === pack.agentIds[roles[i]!.id] && s.agent.model === pack.model
+        && digest(s.agent.definitionVersion) && digest(s.agent.promptVersion) && (s === lastStage || s.status === "completed"))) {
         trials.push("profile_mismatch"); continue;
       }
-      versions.add(hash(JSON.stringify(stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion]))));
-      const receipts = trace.events.filter(e => e.stageId === reviewer.id && e.type === "business.output.validated");
+      const snapshots = stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion]);
+      stages.forEach((s, i) => roleVersions.get(s.processNodeId)!.add(JSON.stringify(snapshots[i])));
+      if (stages.length === roles.length) versions.add(hash(JSON.stringify(snapshots)));
+      const receipts = trace.events.filter(e => e.stageId === lastStage.id && e.type === "business.output.validated");
       const receipt = receipts.length === 1 ? receipts[0]!.data : null;
+      const failures = trace.events.filter(e => e.stageId === lastStage.id && e.type === "stage.failed");
+      const failure = failures.length === 1 ? failures[0]!.data : null;
+      if (receipts.length === 0 && run.status === "failed" && lastStage.status === "failed"
+        && lastStage.output === null && failure?.attempt === lastStage.attempt && isWorkerContextLimit(failure?.contextLimit)) {
+        limits.push({ trial: trials.length + 1, role: lastStage.processNodeId, code: failure.contextLimit });
+        trials.push("context_limit"); continue;
+      }
+      if (stages.length !== roles.length) { trials.push("profile_mismatch"); continue; }
+      const reviewer = lastStage;
+      if (!receipt || typeof reviewer.output !== "string" || failures.some(e => e.data?.contextLimit !== undefined)) {
+        trials.push("missing_evidence"); continue;
+      }
       const { sources: retrievalHistory } = await get<{sources: KnowledgeSource[]}>("/runs/" + id + "/knowledge");
       const sources = sourcesForAttempts(retrievalHistory, stages);
       if (!sources.length || retrievalHistory.some(s => s.provenance.projectId !== api.projectId
@@ -92,7 +115,7 @@ export async function assessReports(api: AgatApiClient, pack: ProcessPackInstall
       const validation = validateBusinessReportOutput(reviewer.output,
         { sourceMarkers: new Set(sources.map(s => s.marker)),
           ...reportEvidenceContext(contract, run.input, sources), artifactSha256: () => null });
-      if (!receipt || receipt.contract !== validation.contract || receipt.schemaSha256 !== validation.schemaSha256
+      if (receipt.contract !== validation.contract || receipt.schemaSha256 !== validation.schemaSha256
         || receipt.factualClaims !== validation.factualClaims
         || receipt.outputSha256 !== validation.outputSha256 || receipt.status !== validation.status
         || JSON.stringify(receipt.tableCells) !== JSON.stringify(validation.tableCells)
@@ -128,14 +151,24 @@ export async function assessReports(api: AgatApiClient, pack: ProcessPackInstall
         && latest.binding.processVersion === pack.processVersion && latest.binding.inputSha256 === validation.outputSha256
         ? "pass" : "missing_acceptance");
     }
-    results.push({ split: item.split, outcome: item.outcome, trials, passedAll: trials.every(t => t === "pass") });
+    results.push({ split: item.split, outcome: item.outcome, trials, passedAll: trials.every(t => t === "pass"),
+      ...(limits.length ? { limits } : {}) });
   }
+  const summarize = (items: typeof results) => {
+    const trials = items.flatMap(i => i.trials);
+    return { cases: items.length, passed: items.filter(item => item.passedAll).length,
+      passedAny: items.filter(i => i.trials.includes("pass")).length, trials: trials.length,
+      passedTrials: trials.filter(t => t === "pass").length, contextLimits: trials.filter(t => t === "context_limit").length };
+  };
   const groups = (["development", "holdout"] as const).map(split => {
     const items = results.filter(r => r.split === split);
-    return { split, cases: items.length, passed: items.filter(item => item.passedAll).length,
+    return { split, ...summarize(items),
       includesAbstention: items.some(i => i.outcome === "insufficient"), includesReport: items.some(i => i.outcome === "ready") };
   });
-  return { manifestSha256: pack.manifestSha256, profileHashes: [...versions], groups, results,
-    complete: versions.size === 1 && groups.every(g => g.cases === 20 && g.includesAbstention && g.includesReport),
+  const mixedRoles = roles.filter(role => roleVersions.get(role.id)!.size > 1).map(role => role.id);
+  const consistentProfile = versions.size === 1 && !mixedRoles.length && !results.some(r => r.trials.includes("profile_mismatch"));
+  return { manifestSha256: pack.manifestSha256, profileHashes: [...versions], mixedRoles, consistentProfile,
+    groups, totals: summarize(results), results,
+    complete: consistentProfile && groups.every(g => g.cases === 20 && g.includesAbstention && g.includesReport),
     allPassed: results.every(r => r.passedAll), modelQualification: "requires_independent_review" };
 }
