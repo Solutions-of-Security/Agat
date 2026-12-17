@@ -189,8 +189,35 @@ class PrimaryCancellationTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, expected) as caught:
                         client._chat("local", [{"role": "user", "content": "test"}], with_tools=True)
                     self.assertIn(f"HTTP {status}", str(caught.exception))
+                    self.assertNotIn("unsupported tools", str(caught.exception))
                     self.assertLess(len(str(caught.exception)), 1200)
             self.assertEqual(len(received), 4)
+
+    def test_malformed_http_status_line_does_not_echo_the_prompt(self):
+        class Handler(QuietHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.wfile.write(b"private-prompt\r\n\r\n")
+
+        with endpoint(Handler) as port:
+            client = LocalModelClient(f"http://127.0.0.1:{port}/v1", "")
+            with self.assertRaisesRegex(RuntimeError, "^Unexpected model HTTP response$"):
+                client._chat("local", [{"role": "user", "content": "test"}], with_tools=False)
+            with self.assertRaisesRegex(RuntimeError, "^Unexpected embedding HTTP response$"):
+                client.embed("local", ["test"])
+
+    def test_malformed_model_response_does_not_echo_the_prompt(self):
+        class Handler(QuietHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.reply(body, 200)
+
+        with endpoint(Handler) as port:
+            client = LocalModelClient(f"http://127.0.0.1:{port}/v1", "")
+            for body in (b'{"error":"private-prompt"}', b'{"choices":[{"message":"private-prompt"}]}'):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected model") as caught:
+                    client._chat("local", [{"role": "user", "content": "test"}], with_tools=False)
+                self.assertNotIn("private-prompt", str(caught.exception))
 
     def test_primary_response_has_a_finite_byte_limit(self):
         class Handler(QuietHandler):

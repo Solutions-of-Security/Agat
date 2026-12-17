@@ -25,9 +25,9 @@
 .process-human-form__field--checkbox input { width: 18px; height: 18px; accent-color: var(--accent); }
 .process-human-form__field--checkbox small { grid-column: 2; }
 .process-human-form__error { color: #aa3838; font-size: 12px; }
-.approval-form-input { grid-column: 1 / -1; min-width: 0; font-size: 13px; }
-.approval-form-input summary { cursor: pointer; color: var(--muted); }
-.approval-form-input pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.approval-form-input { grid-column: 1 / -1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.approval-form-input summary { min-height: 44px; padding-block: 12px; cursor: pointer; color: var(--muted-strong); }
+.approval-form-input pre { font-size: 14px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
 .approval-resolution .process-human-form { margin-top: 16px; }
 :root {
   --topbar: 64px;
@@ -647,7 +647,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .knowledge-preview > header { display: flex; justify-content: space-between; align-items: start; gap: 16px; margin-bottom: 16px; }
 .knowledge-preview h2 { overflow-wrap: anywhere; }
 .knowledge-preview .field { max-width: 320px; margin: 16px 0; }
-.knowledge-preview__text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; padding: 16px; line-height: 1.7; border: 1px solid var(--line-soft); }
+.knowledge-preview__text { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; padding: 16px; line-height: 1.7; border: 1px solid var(--line-soft); }
 .knowledge-preview mark { background: #f4d882; color: #252010; }
 .knowledge-preview__hash { overflow-wrap: anywhere; font-size: 11px; line-height: 1.6; }
 .knowledge-preview [role="alert"] { color: var(--danger); }

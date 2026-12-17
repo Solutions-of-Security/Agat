@@ -385,7 +385,7 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
 
               <fieldset className="run-wizard__choice">
                 <legend>Как выполнить</legend>
-                <div className="run-wizard__choice-grid run-wizard__choice-grid--three">
+                <div className="run-wizard__choice-grid run-wizard__choice-grid--three run-wizard__choice-grid--mode">
                   {modeOptions.map((option) => (
                     <label className={mode === option.id ? "is-selected" : ""} key={option.id}>
                       <input type="radio" name="executionMode" value={option.id} checked={mode === option.id} onChange={() => setMode(option.id)} />

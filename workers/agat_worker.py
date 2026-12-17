@@ -627,7 +627,7 @@ class LocalModelClient:
 
         raw_data = result.get("data") if isinstance(result, dict) else None
         if not isinstance(raw_data, list) or len(raw_data) != len(inputs):
-            raise RuntimeError(f"Unexpected embedding response: {json.dumps(result)[:1000]}")
+            raise RuntimeError("Unexpected embedding response")
         ordered: list[list[float] | None] = [None] * len(inputs)
         for fallback_index, item in enumerate(raw_data):
             if not isinstance(item, dict):
@@ -1902,20 +1902,16 @@ class LocalModelClient:
                     raise RuntimeError(
                         "Model endpoint rejected OpenAI-compatible tools. "
                         "Выберите модель/server с function calling либо отключите tools. "
-                        f"HTTP {error.status}: {error.detail[:700]}"
+                        f"HTTP {error.status}"
                     ) from error
                 raise RuntimeError(str(error)) from error
 
             try:
                 message = result["choices"][0]["message"]
             except (KeyError, IndexError, TypeError) as error:
-                raise RuntimeError(
-                    f"Unexpected model response: {json.dumps(result)[:1000]}"
-                ) from error
+                raise RuntimeError("Unexpected model response") from error
             if not isinstance(message, dict):
-                raise RuntimeError(
-                    f"Unexpected model message: {json.dumps(message)[:1000]}"
-                )
+                raise RuntimeError("Unexpected model message")
             usage = result.get("usage") if isinstance(result, dict) else None
             usage = usage if isinstance(usage, dict) else {}
             raw_input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))

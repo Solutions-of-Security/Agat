@@ -24,6 +24,7 @@ import type {
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { reportRejection, unsavedReport } from "../reportPreview";
+import { explainFailure, failureEvent } from "../runFailure";
 import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
 import { DecisionObservations } from "./DecisionObservations";
@@ -156,12 +157,19 @@ function triggerDownload(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-function finalOutput(run: Run): string | null {
-  for (let index = run.stages.length - 1; index >= 0; index -= 1) {
-    const output = run.stages[index]?.output;
-    if (output) return output;
-  }
-  return null;
+function attemptedStage(run: Run) {
+  if (run.status === "failed") return run.stages.find(stage => stage.status === "failed");
+  if (run.status === "queued") return run.stages.find(stage => stage.status === "queued" && stage.attempt > 0);
+}
+
+function stageLabel(status: StageStatus, stopped: boolean) {
+  return stopped && status === "pending" ? "Не запускался" : stageStatusCopy[status];
+}
+
+function sourcesThrough(run: Run, position: number, sources: KnowledgeSource[]) {
+  const completed = new Set(run.stages.filter(stage => stage.status === "completed" && stage.position <= position)
+    .map(stage => stage.id));
+  return sources.filter(source => completed.has(source.stageId));
 }
 
 interface TraceTimelineProps {
@@ -253,14 +261,13 @@ function TraceTimeline({ run, events, loading, error, truncated, onExport }: Tra
 interface InputOutputPanelProps {
   run: Run;
   sources: KnowledgeSource[];
-  sourcesReady: boolean;
+  download: React.ReactNode;
+  interim: boolean;
   fileOutput: SanitizedFileDownload | null;
-  downloadingId: string | null;
-  onDownloadFile: (artifact: Artifact) => void;
 }
 
-function InputOutputPanel({ run, sources, sourcesReady, fileOutput, downloadingId, onDownloadFile }: InputOutputPanelProps) {
-  const result = finalOutput(run);
+function InputOutputPanel({ run, sources, download, interim, fileOutput }: InputOutputPanelProps) {
+  const stopped = run.status === "failed" || run.status === "cancelled";
   return (
     <div className="io-panel">
       <section className="io-card">
@@ -271,29 +278,22 @@ function InputOutputPanel({ run, sources, sourcesReady, fileOutput, downloadingI
         <section className="io-card" key={stage.id}>
           <div className="io-card__head">
             <span>{stage.position + 1}. {stage.agent.name} · output</span>
-            <small>{stage.output ? `${stage.output.length} символов` : stageStatusCopy[stage.status]}</small>
+            <small>{stage.output ? `${stage.output.length} символов` : stageLabel(stage.status, stopped)}</small>
           </div>
-          {stage.output ? <KnowledgeLinkedOutput text={stage.output} sources={sources} /> : <p>Результат этапа ещё не сформирован.</p>}
-          <KnowledgeSources sources={sources.filter((source) => source.stageId === stage.id)} stages={run.stages} />
+          {stage.output ? <KnowledgeLinkedOutput text={stage.output} sources={sourcesThrough(run, stage.position, sources)} />
+            : <p>{stopped || stage.status === "completed" ? "Ответа нет." : "Результат этапа ещё не сформирован."}</p>}
+          <KnowledgeSources sources={sources.filter(source => source.stageId === stage.id)} stages={run.stages}
+            history={stage.status !== "completed" || stage.attempt > 1} />
         </section>
       ))}
-      {!unsavedReport(run) && <div className="io-download">
+      {download && <div className="io-download">
         <div>
-          <strong>Финальный результат</strong>
-          <small>{fileOutput ? (fileOutput.artifact ? `Очищенные файлы в исходных форматах: ${fileOutput.fileCount}.` : "Очищенные файлы появятся после согласования.")
-            : result ? "Доступен как Markdown-файл независимо от выбранного хранилища." : "Появится после первого завершённого этапа."}</small>
+          <strong>{fileOutput ? "Очищенные файлы" : interim ? "Промежуточный ответ" : "Финальный результат"}</strong>
+          <small>{fileOutput ? (fileOutput.artifact ? `Очищенные файлы в исходных форматах: ${fileOutput.fileCount}.`
+            : stopped ? "Итог не создан." : "Очищенные файлы появятся после согласования.")
+            : interim ? "Сохранён ответ завершённого этапа." : "Доступен как Markdown-файл независимо от выбранного хранилища."}</small>
         </div>
-        <button
-          className="button button--secondary"
-          type="button"
-          disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !result || !sourcesReady}
-          onClick={() => {
-            if (fileOutput?.artifact) onDownloadFile(fileOutput.artifact);
-            else if (!fileOutput && result) triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md");
-          }}
-        >
-          <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл") : "Скачать result.md"}
-        </button>
+        {download}
       </div>}
     </div>
   );
@@ -598,6 +598,9 @@ export function RunDetail({
   // A linked run can outlive every sanitization event in the recent overview.
   const requiresFileArtifact = run?.stages.some(stage => stage.kind === "data_sanitization")
     || Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
+  // A failure or requeue may be older than the overview's last 80 events.
+  const stoppedStage = run && attemptedStage(run);
+  const missingFailure = Boolean(run && stoppedStage && !failureEvent(run, stoppedStage, events));
   const [sourceState, setSourceState] = useState<{ runId: string; sources: KnowledgeSource[]; error: string | null } | null>(null);
   const [sourceLoading, setSourceLoading] = useState(true);
   const [sourceRetry, setSourceRetry] = useState(0);
@@ -626,7 +629,7 @@ export function RunDetail({
   }, [runId, projectId]);
 
   useEffect(() => {
-    if (!runId || (!technicalOpen && !requiresFileArtifact)) {
+    if (!runId || (!technicalOpen && !requiresFileArtifact && !missingFailure)) {
       setTraceLoading(false);
       return;
     }
@@ -646,7 +649,7 @@ export function RunDetail({
         if (!controller.signal.aborted) setTraceLoading(false);
       });
     return () => controller.abort();
-  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact]);
+  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure]);
 
   if (!run) {
     return <section className="run-detail empty-state" id="active-run">Выберите запуск, чтобы увидеть цепочку агентов.</section>;
@@ -684,9 +687,26 @@ export function RunDetail({
     })[0] ?? null
     : null;
   const draft = unsavedReport(detailedRun);
-  const result = draft ? null : finalOutput(detailedRun);
-  const resultStage = usageEnabled && result && detailedRun.status === "completed"
-    ? [...detailedRun.stages].reverse().find(stage => stage.output === result)?.id : undefined;
+  const completedChain = detailedRun.status === "completed" && !detailedRun.process;
+  const saved = draft ? undefined : completedChain ? detailedRun.stages.at(-1)
+    : [...detailedRun.stages].reverse().find(stage => stage.status === "completed" && stage.output);
+  const result = saved?.status === "completed" && saved.output?.trim() ? saved.output : null;
+  const emptyFinal = completedChain && !result && !fileOutput;
+  const interim = Boolean(result && !fileOutput && detailedRun.status !== "completed");
+  const resultStage = usageEnabled && result && detailedRun.status === "completed" ? saved?.id : undefined;
+  const outputSources = interim && saved ? sourcesThrough(detailedRun, saved.position, sources) : sources;
+  const download = !draft && (fileOutput || result) ? (
+    <button className="button button--secondary" type="button"
+      disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}
+      onClick={() => {
+        if (fileOutput?.artifact) void downloadArtifact(fileOutput.artifact);
+        else if (!fileOutput && result) triggerDownload(new Blob([knowledgeReport(result, outputSources, window.location.href)],
+          { type: "text/markdown;charset=utf-8" }), interim ? "stage-output.md" : "result.md");
+      }}>
+      <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл")
+        : interim ? "Скачать ответ этапа" : "Скачать"}
+    </button>
+  ) : null;
   const markOpening = resultStage && reportArtifact?.stageId === resultStage && opened?.project === projectId
     && opened.run === runId && opened.stage === resultStage
     ? <ReportOpening key={opened.attempt} artifactId={reportArtifact.id} project={projectId} /> : null;
@@ -709,14 +729,20 @@ export function RunDetail({
     && detailedRun.process === null
     && detailedRun.stages.length > 0
     && detailedRun.stages.every((stage) => stage.kind === "agent");
+  const issueStage = attemptedStage(detailedRun);
+  const issue = failureEvent(detailedRun, issueStage, traceEvents) ?? failureEvent(detailedRun, issueStage, fallbackEvents);
+  const guidance = explainFailure(issueStage, issue);
   const latestError = (draft && reportRejection(traceEvents, draft.reviewer.id))
-    ?? [...traceEvents].reverse().find((event) => event.level === "error")?.message
+    ?? guidance
+    ?? issue?.message
+    ?? [...traceEvents].reverse().find(event => event.level === "error" && event.type !== "stage.retrying"
+      && (!terminalStage || event.stageId === terminalStage.id || event.stageId === null))?.message
     ?? (draft ? "Откройте ход запуска для проверки причины остановки." : detailedRun.stages.find((stage) => stage.status === "failed")?.output)
     ?? null;
   const stateDescription = detailedRun.status === "running"
     ? "Агент выполняет задачу. Статус обновится автоматически."
     : detailedRun.status === "queued"
-      ? "Запуск начнётся, когда планировщик освободит подходящий узел."
+      ? guidance ?? "Запуск начнётся, когда планировщик освободит подходящий узел."
       : detailedRun.status === "waiting_approval"
         ? "Для продолжения требуется решение оператора."
         : detailedRun.status === "waiting_external"
@@ -724,9 +750,9 @@ export function RunDetail({
           : detailedRun.status === "compensating"
             ? "Система безопасно отменяет уже выполненные изменения."
             : detailedRun.status === "completed"
-              ? "Этапы завершены. Проверьте результат и источники перед использованием."
+              ? emptyFinal ? "Последний этап завершён без ответа." : "Этапы завершены. Проверьте результат и источники перед использованием."
               : detailedRun.status === "failed"
-                ? "Проверьте ошибку и технические детали перед повтором."
+                ? guidance ?? "Проверьте ошибку и технические детали перед повтором."
                 : "Выполнение остановлено; завершённые данные сохранены.";
   const statusIcon = detailedRun.status === "completed"
     ? "check"
@@ -829,7 +855,7 @@ export function RunDetail({
         </div>
         <dl className="run-summary__metrics">
           <div>
-            <dt>Текущий этап</dt>
+            <dt>{detailedRun.status === "failed" ? "Сбой на этапе" : terminal ? "Последний этап" : "Текущий этап"}</dt>
             <dd>{terminal ? (terminalStage?.agent.name ?? "—") : (current?.agent.name ?? "Планировщик")}</dd>
           </div>
           <div>
@@ -904,7 +930,7 @@ export function RunDetail({
             </span>
             <div className="stage__copy">
               <strong>{stage.agent.name}</strong>
-              <span>{stageStatusCopy[stage.status]}</span>
+              <span>{stageLabel(stage.status, terminal)}</span>
             </div>
           </li>
         ))}
@@ -913,15 +939,12 @@ export function RunDetail({
       <section className={`run-result${latestError && detailedRun.status === "failed" ? " run-result--error" : ""}`} id="run-result" tabIndex={-1} aria-labelledby="run-result-title">
         <header>
           <div>
-            <h3 id="run-result-title">{detailedRun.status === "failed" ? "Ошибка" : "Результат"}</h3>
-            <p>{reportNotice ?? (result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
+            <h3 id="run-result-title">{detailedRun.status === "failed" ? "Ошибка" : interim ? "Промежуточный ответ" : "Результат"}</h3>
+            <p>{reportNotice ?? (emptyFinal ? "Последний этап завершён без ответа." : terminal && detailedRun.status !== "completed"
+              ? (result ? "Сохранён ответ предыдущего этапа. Итог не создан." : "Итог не создан.")
+              : result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
           </div>
-          {result ? (
-            <button className="button button--secondary" type="button" disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}
-              onClick={() => fileOutput?.artifact ? void downloadArtifact(fileOutput.artifact) : !fileOutput && triggerDownload(new Blob([knowledgeReport(result, sources, window.location.href)], { type: "text/markdown;charset=utf-8" }), "result.md")}>
-              <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл") : "Скачать"}
-            </button>
-          ) : null}
+          {download}
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
@@ -941,16 +964,17 @@ export function RunDetail({
             <button className="button button--secondary" type="button" aria-pressed={outputView === "source"} onClick={() => selectOutput("source")}>Исходный текст</button>
             <button className="button button--secondary" type="button" aria-pressed={outputView === "formatted"} onClick={() => selectOutput("formatted")}>Форматированный</button>
           </div>
-          {outputView === "formatted" ? <ReportFormatBoundary key={run.id} text={result} sources={sources}>
+          {outputView === "formatted" ? <ReportFormatBoundary key={run.id} text={result} sources={outputSources}>
             <Suspense fallback={<p role="status">Готовим форматированный результат…</p>}>
-              <ReportMarkdown text={result} sources={sources} />
+              <ReportMarkdown text={result} sources={outputSources} />
               {markOpening}
             </Suspense>
-          </ReportFormatBoundary> : <><KnowledgeLinkedOutput text={result} sources={sources} />{markOpening}</>}
-        </> : draft ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
+          </ReportFormatBoundary> : <><KnowledgeLinkedOutput text={result} sources={outputSources} />{markOpening}</>}
+        </> : draft || emptyFinal || (terminal && detailedRun.status !== "completed") ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
         {sourceLoading ? <p role="status">Загружаем источники…</p> : null}
         {sourceState?.runId === run.id && sourceState.error ? <p role="alert">Источники недоступны: {sourceState.error} <button type="button" onClick={() => setSourceRetry((value) => value + 1)}>Повторить загрузку источников</button></p> : null}
-        <KnowledgeSources sources={sources} stages={detailedRun.stages} />
+        <KnowledgeSources sources={sources} stages={detailedRun.stages}
+          history={detailedRun.status !== "completed" || detailedRun.stages.some(stage => stage.attempt > 1)} />
       </section>
 
       <details
@@ -984,8 +1008,7 @@ export function RunDetail({
                 onExport={exportTrace}
               />
             </TabPanel>
-            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} sourcesReady={sourcesReady}
-              fileOutput={fileOutput} downloadingId={downloadingId} onDownloadFile={artifact => void downloadArtifact(artifact)} /></TabPanel>
+            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} fileOutput={fileOutput} download={download} interim={interim} /></TabPanel>
             <TabPanel active={activeTab === "artifacts"} idPrefix="run-detail" tabId="artifacts">
               <ArtifactsPanel
                 run={detailedRun}

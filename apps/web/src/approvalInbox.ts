@@ -85,6 +85,18 @@ function decisionFromEvent(event: AgatEvent): "approve" | "reject" | null {
   return null;
 }
 
+// Plain agent chains dispatch the original task and completed outputs separately.
+// Process steps have their own bound input and may include parallel or protected branches.
+export function previousAgentAnswers(approval: Approval, run?: Run) {
+  if (approval.kind !== "stage" || !run || run.id !== approval.runId || run.process !== null || run.dataPolicy) return [];
+  const target = run.stages.find(stage => stage.id === approval.stageId);
+  if (!target || target.kind !== "agent" || target.processNodeId || target.status !== "waiting_approval") return [];
+  return run.stages.filter(stage => stage.position < target.position && stage.status === "completed"
+      && stage.kind === "agent" && !stage.processNodeId && typeof stage.output === "string" && stage.output.trim())
+    .sort((a, b) => a.position - b.position)
+    .map(stage => ({ id: stage.id, name: stage.agent.name, output: stage.output }));
+}
+
 export function approvalIdentity(approval: Approval): string {
   return approval.kind === "mcp_tool" ? `mcp:${approval.callId}` : `stage:${approval.stageId}`;
 }

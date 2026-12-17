@@ -29,6 +29,12 @@ class Echo(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path == '/invalid-http':
+            self.wfile.write(b'private-prompt\r\n\r\n')
+            return
+        if self.path == '/broken-body':
+            self.wfile.write(b'HTTP/1.1 503 Offline\r\nTransfer-Encoding: chunked\r\n\r\nprivate-source\r\n')
+            return
         if self.path == '/error':
             code, body = 503, b'synthetic refusal' * 1000
         elif self.path == '/oversized':
@@ -105,10 +111,13 @@ class WorkerEmbeddingSessionTests(unittest.TestCase):
         with endpoint(Echo) as port, observed_processes() as children, EmbeddingSession() as session:
             base = f'http://127.0.0.1:{port}'
             session.warmup()
-            for path, message in [('/error', 'HTTP 503'), ('/oversized', 'exceeds 4096')]:
+            for path, message in [('/error', 'HTTP 503'), ('/oversized', 'exceeds 4096'),
+                                  ('/invalid-http', '^Unexpected embedding HTTP response$'),
+                                  ('/broken-body', '^Embedding endpoint returned HTTP 503$')]:
                 with self.assertRaisesRegex(RuntimeError, message) as raised:
                     request(session, base + path, max_response_bytes=4096, max_error_bytes=20)
                 self.assertLess(len(str(raised.exception)), 100)
+                self.assertNotIn("synthetic refusal", str(raised.exception))
                 self.assertIn('request', json.loads(request(session, base + '/echo')))
             self.assertEqual(len(children), 1)
 
