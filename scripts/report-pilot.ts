@@ -2,7 +2,7 @@ import { productUsageMetrics, usageWindow } from "../apps/coordinator/src/produc
 import { assessReports } from "./lib/report-pilot-eval.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AgatApiClient, AgatApiError } from "../apps/coordinator/src/api-client.js";
@@ -24,7 +24,7 @@ const help = `npm run report:pilot -- COMMAND
   usage-start VERSION REQUEST_UUID | usage SAMPLE COHORT_UUID|- FROM TO AS_OF TIME_ZONE
   usage-open ARTIFACT_UUID | usage-snapshot FILE.json
   metrics | assess CASES.json | remember PREVIOUS.json CLAIM_ID TTL_SECONDS | forget MEMORY_ID
-См. docs/report-pilot.md. Адрес и ключ читаются из окружения клиента Agat.`;
+См. ${import.meta.url.endsWith(".ts") ? "docs/report-pilot.md" : "docs/report-kit.md"}. Адрес и ключ читаются из окружения клиента Agat.`;
 const usage = () => new Error(help);
 const file = (filename: string, max = 100_000) => {
   const info = lstatSync(filename);
@@ -70,13 +70,19 @@ async function launch(kind: string, args: string[]) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
     }
   } else {
-    Object.assign(env, { AGAT_COORDINATOR_URL: origin, AGAT_WORKER_NAME: "report-pilot",
+    // Both endpoints were restricted to loopback. Keep local model inputs
+    // and worker registration off inherited HTTP proxies, including macOS.
+    for (const key of Object.keys(env)) if (/^(?:https?|all|no)_proxy$/i.test(key)) delete env[key];
+    Object.assign(env, { NO_PROXY: "*", no_proxy: "*",
+      AGAT_COORDINATOR_URL: origin, AGAT_WORKER_NAME: "report-pilot",
       AGAT_MODEL_BASE_URL: localModelUrl(args[4]),
       AGAT_WORKER_MODELS: model, AGAT_EMBEDDING_MODELS: embedding,
       AGAT_WORKER_CREDENTIALS: path.resolve(vault!, "worker.json") });
   }
   const command = coordinator ? process.execPath : "python3";
-  const argv = coordinator ? ["--import", "tsx", "apps/coordinator/src/server.ts"] : ["workers/agat_worker.py"];
+  const server = import.meta.url.endsWith(".ts") ? ["--import", "tsx", "apps/coordinator/src/server.ts"]
+    : ["apps/coordinator/src/server.js"];
+  const argv = coordinator ? server : ["-B", "workers/agat_worker.py"];
   const child = spawn(command, argv, { env, stdio: "inherit", cwd: fileURLToPath(new URL("../", import.meta.url)) });
   const stop = () => child.kill("SIGTERM");
   process.once("SIGTERM", stop); process.once("SIGINT", stop);
@@ -249,7 +255,7 @@ export async function reportPilot(args: string[], supplied?: AgatApiClient): Pro
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   process.umask(0o077);
   try {
     const result = await reportPilot(process.argv.slice(2));
