@@ -20,12 +20,15 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 type Outcome = {split: string; outcome: string; inputSha256: string; runs: string[]; calculation?: {
   operation: string; operands: number[]; result: number; documentSha256: string
 }};
-type Score = { complete: boolean; allPassed: boolean; modelQualification: string;
-  groups: {cases: number; passed: number}[]; results: {trials: string[]}[] };
+type Counts = {cases: number; passed: number; passedAny: number; trials: number; passedTrials: number; contextLimits: number};
+type Score = { complete: boolean; consistentProfile: boolean; mixedRoles: string[]; profileHashes: string[]; allPassed: boolean; modelQualification: string;
+  groups: Counts[]; totals: Counts;
+  results: {trials: string[]; limits?: { trial: number; role: string; code: string }[]}[] };
 
 // Deterministic lab only. The worker and every decision below are test doubles.
 // No production credentials, existing projects, model requests or user decisions.
-for (const version of [3, 4]) test(`assess CLI v${version} checks 40 distinct cases × 3 runs and notices one superseded decision`, { timeout: 180_000 }, async t => {
+for (const version of [2, 3, 4]) test(version === 2 ? "assess CLI v2 records the limit in each stopped chain role"
+  : `assess CLI v${version} checks 40 cases × 3 runs, a superseded decision and three stops`, { timeout: 180_000 }, async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agat-assessment-"));
   let closeLab: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -75,10 +78,119 @@ for (const version of [3, 4]) test(`assess CLI v${version} checks 40 distinct ca
   for (let job = store.leaseKnowledgeEmbedding(worker.id); job; job = store.leaseKnowledgeEmbedding(worker.id)) {
     store.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
   }
-  const packResult = await command<{active: number; ready: boolean}>("install", version === 4 ? "--table" : "--single", model, ...collectionIds);
+  const packResult = await command<{active: number; ready: boolean}>("install",
+    ...(version === 4 ? ["--table"] : version === 3 ? ["--single"] : []), model, ...collectionIds);
   assert.equal(packResult.active, version);
   assert.equal(packResult.ready, true);
+  const assess = async (items: Outcome[], expected: number) => {
+    const file = path.join(dir, "cases.json");
+    await writeFile(file, JSON.stringify(items));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGAT_|OTEL_)/.test(key)));
+    const result = await new Promise<{code: number | string; stdout: string; stderr: string}>(resolve =>
+      execFile(process.execPath, ["--import", "tsx", "scripts/report-pilot.ts", "assess", file], { cwd: root, timeout: 60_000,
+        env: { ...env, AGAT_URL: url, AGAT_ACCESS_TOKEN_FILE: accessTokenFile, NO_PROXY: "*" } },
+      (error, stdout, stderr) => resolve({code: error ? error.code ?? -1 : 0, stdout, stderr})));
+    assert.equal(result.code, expected, result.stderr || result.stdout.slice(0, 500));
+    return result.stdout ? JSON.parse(result.stdout) as Score : null;
+  };
   const cases: Outcome[] = [];
+  const checkLimitTrials = async () => {
+    const file = path.join(dir, "limit-request.json");
+    const input = version === 2 ? pack.sample.input
+      : (await api.request("GET", "/runs/" + cases[0]!.runs[0] + "/trace") as {run: {input: string}}).run.input;
+    await writeFile(file, input);
+    const item: Outcome = { split: "development", inputSha256: sha(input), runs: [], outcome: "insufficient" };
+    const codes = ["embedding_input", "model_input", "model_output"] as const;
+    const roles = version === 2 ? ["researcher", "analyst", "reviewer"] : codes.map(() => "reviewer");
+    for (const [i, code] of codes.entries()) {
+      const {runId} = await command<{runId: string}>("start", randomUUID(), file);
+      item.runs.push(runId);
+      for (const role of pack.roles) {
+        let lease = store.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, runId);
+        if (code === "model_output" && role.id === roles[i]) {
+          assert.equal(store.failLease(worker.id, lease.leaseId, "transient lab error").retrying, true);
+          const next = store.leaseNext(worker.id)!;
+          assert.equal(next.run.id, runId);
+          assert.notEqual(next.leaseId, lease.leaseId);
+          lease = next;
+        }
+        if (code !== "embedding_input") {
+          const { hits } = store.searchKnowledge(worker.id, lease.leaseId, {
+            queries: [{ embeddingModel, collectionIds, vector: [1, 0], topK: 6 }],
+          });
+          assert.ok(hits.length > 0);
+        }
+        if (role.id === roles[i]) {
+          assert.equal(store.failLease(worker.id, lease.leaseId, "lab", code).retrying, false);
+          break;
+        }
+        store.completeLease(worker.id, lease.leaseId, "Synthetic result for " + role.id);
+      }
+      assert.equal(store.getRun(runId)!.status, "failed");
+      assert.deepEqual(store.listRunArtifacts(runId), []);
+    }
+    const score = (await assess([item], 2))!;
+    assert.equal(score.allPassed, false);
+    assert.deepEqual(score.results[0]!.trials, codes.map(() => "context_limit"));
+    assert.deepEqual(score.results[0]!.limits, codes.map((code, i) => ({ trial: i + 1, role: roles[i], code })));
+    assert.equal(score.consistentProfile, true);
+    assert.deepEqual(score.mixedRoles, []);
+    assert.equal(score.groups[0]!.contextLimits, 3);
+    assert.equal(score.groups[0]!.passedAny, 0);
+    assert.equal(score.groups[0]!.passedTrials, 0);
+    const failure = store.db.prepare("SELECT id, data_json FROM events WHERE run_id = ? AND type = 'stage.failed'")
+      .get(item.runs[2]!)!;
+    const data = JSON.parse(String(failure.data_json));
+    assert.equal(data.attempt, 2);
+    const update = store.db.prepare("UPDATE events SET data_json = ? WHERE id = ?");
+    for (const mismatch of [{ ...data, attempt: 1 }, { ...data, contextLimit: "invented" },
+      { ...data, contextLimit: "a2a_input" },
+      { ...data, contextLimit: undefined }]) {
+      update.run(JSON.stringify(mismatch), Number(failure.id));
+      const changed = (await assess([item], 2))!;
+      assert.deepEqual(changed.results[0]!.trials, ["context_limit", "context_limit", "missing_evidence"]);
+      assert.equal(changed.groups[0]!.contextLimits, 2);
+      assert.equal(changed.allPassed, false);
+    }
+    update.run(String(failure.data_json), Number(failure.id));
+    const replaceCollections = store.db.prepare("UPDATE runs SET knowledge_collection_ids_json = ? WHERE id = ?");
+    replaceCollections.run(JSON.stringify([...collectionIds].reverse()), item.runs[0]!);
+    assert.equal((await assess([item], 2))!.totals.contextLimits, 3);
+    replaceCollections.run(JSON.stringify([...collectionIds, randomUUID()]), item.runs[0]!);
+    const foreign = (await assess([item], 2))!;
+    assert.deepEqual(foreign.results[0]!.trials, ["profile_mismatch", "context_limit", "context_limit"]);
+    assert.equal(foreign.totals.contextLimits, 2);
+    assert.equal(foreign.consistentProfile, false);
+    replaceCollections.run(JSON.stringify(collectionIds), item.runs[0]!);
+    if (version === 2) {
+      const old = store.db.prepare("SELECT id, agent_snapshot_json FROM stages WHERE run_id = ? AND process_node_id = 'researcher'")
+        .get(item.runs[0]!)!;
+      const snapshot = JSON.parse(String(old.agent_snapshot_json));
+      store.db.prepare("UPDATE stages SET agent_snapshot_json = ? WHERE id = ?")
+        .run(JSON.stringify({ ...snapshot, promptVersion: sha("different researcher") }), String(old.id));
+      const changed = (await assess([item], 2))!;
+      assert.deepEqual(changed.mixedRoles, ["researcher"]);
+      assert.deepEqual(changed.profileHashes, score.profileHashes);
+      assert.equal(changed.consistentProfile, false);
+    } else {
+      const source = cases[0]!;
+      const stopped = { ...source, runs: [item.runs[0]!, source.runs[1]!, source.runs[2]!] };
+      const mixed = (await assess([stopped], 2))!;
+      assert.deepEqual(mixed.results[0]!.trials, ["context_limit", "pass", "pass"]);
+      assert.deepEqual(mixed.totals, { cases: 1, passed: 0, passedAny: 1, trials: 3, passedTrials: 2, contextLimits: 1 });
+      assert.equal(mixed.allPassed, false);
+      // Preserve input identity even in diagnostics. A failure from another task must not count.
+      assert.equal(await assess([{ ...stopped, inputSha256: cases[1]!.inputSha256 }], 1), null);
+    }
+    store.db.prepare(`INSERT INTO events (run_id, stage_id, node_id, level, type, message, data_json, project_id, created_at)
+      SELECT run_id, stage_id, node_id, level, type, message, data_json, project_id, created_at FROM events WHERE id = ?`)
+      .run(Number(failure.id));
+    const duplicated = (await assess([item], 2))!;
+    assert.deepEqual(duplicated.results[0]!.trials, ["context_limit", "context_limit", "missing_evidence"]);
+    assert.equal(duplicated.totals.contextLimits, 2);
+  };
+  if (version === 2) return checkLimitTrials();
   let firstArtifact: {id: string; sha256: string} | undefined;
   for (const {group, split, label, firstRow, a, b, available, operation, result} of units.flat()) {
     const question = operation + " for " + label;
@@ -136,17 +248,6 @@ for (const version of [3, 4]) test(`assess CLI v${version} checks 40 distinct ca
   assert.equal(metrics.tasks, 120);
   assert.equal(metrics.accepted, 90);
   assert.equal(metrics.failedAttempts, 30);
-  const assess = async (items: Outcome[], expected: number) => {
-    const file = path.join(dir, "cases.json");
-    await writeFile(file, JSON.stringify(items));
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGAT_|OTEL_)/.test(key)));
-    const result = await new Promise<{code: number | string; stdout: string; stderr: string}>(resolve =>
-      execFile(process.execPath, ["--import", "tsx", "scripts/report-pilot.ts", "assess", file], { cwd: root, timeout: 60_000,
-        env: { ...env, AGAT_URL: url, AGAT_ACCESS_TOKEN_FILE: accessTokenFile, NO_PROXY: "*" } },
-      (error, stdout, stderr) => resolve({code: error ? error.code ?? -1 : 0, stdout, stderr})));
-    assert.equal(result.code, expected, result.stderr || result.stdout.slice(0, 500));
-    return result.stdout ? JSON.parse(result.stdout) as Score : null;
-  };
   const full = (await assess(cases, 0))!;
   assert.ok(full.complete && full.allPassed);
   assert.deepEqual(full.groups.map(g => [g.cases, g.passed]), [[20, 20], [20, 20]]);
@@ -186,6 +287,9 @@ for (const version of [3, 4]) test(`assess CLI v${version} checks 40 distinct ca
   await command("decide", randomUUID(), firstArtifact.id, firstArtifact.sha256, "1", "rework_requested", reason);
   const changed = (await assess(cases, 2))!;
   assert.ok(changed.complete && !changed.allPassed);
-  assert.deepEqual(changed.groups.map(g => g.passed), [19, 20]);
+  assert.deepEqual(changed.totals, { cases: 40, passed: 39, passedAny: 40, trials: 120, passedTrials: 119, contextLimits: 0 });
+  assert.deepEqual(changed.groups.map(g => [g.passed, g.passedAny, g.passedTrials, g.trials, g.contextLimits]),
+    [[19, 20, 59, 60, 0], [20, 20, 60, 60, 0]]);
   assert.deepEqual(changed.results[0]!.trials, ["missing_acceptance", "pass", "pass"]);
+  await checkLimitTrials();
 });
