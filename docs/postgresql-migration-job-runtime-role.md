@@ -2,9 +2,36 @@
 
 ## Решение и граница
 
-DDL-free boundary введена schema v21 и сохраняется в текущей schema v41. PostgreSQL schema применяется только отдельной migration Job. Coordinator runtime больше не выполняет `CREATE`, `ALTER`, policy/trigger installation или grants при startup: он подключается DDL-free system role, проверяет immutable catalog manifest, privilege boundary и успешный connection admission marker, затем выполняет только application DML.
+DDL-free boundary введена schema v21 и сохраняется в текущей schema v42. PostgreSQL schema применяется только отдельной migration Job. Coordinator runtime больше не выполняет `CREATE`, `ALTER`, policy/trigger installation или grants при startup: он подключается DDL-free system role, проверяет immutable catalog manifest, privilege boundary и успешный connection admission marker, затем выполняет только application DML.
 
 Этот этап сам по себе не объявляет локальный PostgreSQL multi-AZ. Следующий этап добавил отдельный [managed PostgreSQL resilience contract](./managed-postgresql-resilience.md), не меняя migration/runtime role boundary.
+
+## Обновление с версии 41
+
+В схеме 42 (`agat-mcp-lease-v42`) у этапа есть поле `stages.mcp_lease_json`.
+При выдаче задания оно фиксирует идентификатор попытки, контрольные суммы
+разрешённых инструментов и нижнюю границу согласований. Старые этапы получают
+`NULL`. Восстановить первоначальный список из текущего каталога невозможно.
+Поэтому старое задание не сможет вызвать инструмент даже после синхронизации.
+Завершённые результаты и история согласований сохраняются.
+
+1. Остановите поступление новых работ и дождитесь завершения активных
+   заданий. Проверьте вызовы MCP в состояниях `waiting_approval` и `executing`.
+   При неопределённом результате внешнего действия сначала сверьте результат
+   у исполнителя, чтобы повтор не создал второй эффект.
+2. Остановите прежние реплики и обработчики. Сохраните согласованную копию
+   базы, артефактов и используемой конфигурации. Не обслуживайте один контур
+   координаторами разных версий. Для Docker Desktop используйте
+   [штатное обновление с перерывом](./kubernetes-docker-desktop.md).
+3. Выполните отдельную миграцию PostgreSQL и дождитесь `passed` для схемы 42.
+   Для SQLite откройте [копию в режиме подготовки схемы](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
+   После обновления запустите только совместимые реплики и дождитесь
+   [проверки каталогов](./mcp-gateway.md#проверка-каталога).
+4. Сверьте историю, проверьте выдачу нового задания и доступность его
+   инструментов. При откате до возобновления записи верните резервную копию
+   вместе с прежними бинарными файлами. Если за время работы новой версии
+   появились данные, сначала сохраните и согласуйте их перенос. Не понижайте
+   маркер версии вручную.
 
 ## Обновление с версии 40
 
@@ -17,7 +44,7 @@ DDL-free boundary введена schema v21 и сохраняется в тек�
 1. Сохраните согласованную копию и остановите записывающие процессы.
    В PostgreSQL остановите реплики и запустите штатную migration Job.
    Она снимает ограничения `processes_name_key` и `credentials_name_key`
-   под блокировкой. Дождитесь статуса допуска `passed` для версии 41.
+   под блокировкой. При переходе сразу на текущую версию дождитесь статуса допуска `passed` для версии 42.
 2. При работе с SQLite [откройте копию в режиме `schemaOnly: true`](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
    Если есть старые ограничения, Агат в одной транзакции заменит родительские
    таблицы и проверит внешние ключи. Выделите место для копии таблиц,
@@ -78,7 +105,7 @@ Owner rights в PostgreSQL нельзя отнять обычным `REVOKE`, п
 
 | Источник | Версия / дата проверки | Claim scope |
 |---|---|---|
-| `apps/coordinator/src/postgres-schema-migrator.ts` | текущая schema v41 | exclusive migration, runtime validation, admission finalize |
+| `apps/coordinator/src/postgres-schema-migrator.ts` | текущая schema v42 | exclusive migration, runtime validation, admission finalize |
 | `apps/coordinator/src/postgres-admission.ts` | report schema v1 | connection budget и bounded read-only load probe |
 | `apps/coordinator/src/postgres-worker.ts` | pg 8.23 bridge | фактическая role/ownership validation до первого query |
 | `deploy/k8s/docker-desktop/coordinator-postgres-migration.yaml` | Job v25 | admin bootstrap и schema/admission Jobs |
@@ -102,7 +129,7 @@ Owner rights в PostgreSQL нельзя отнять обычным `REVOKE`, п
 1. Role-bootstrap Job выполняет role changes, ownership transfer, database/schema revokes и grants в одной transaction.
 2. Schema Job берёт отдельный session advisory gate на весь workflow и проверяет отсутствие `ready` coordinator с heartbeat моложе трёх минут.
 3. `agat_migrator` берёт `pg_advisory_xact_lock(867530901)` и применяет весь DDL/backfill/grant contract в одной transaction.
-4. В `agat_schema_migrations` записываются версия `41`, контракт `agat-project-names-v41` и SHA-256 манифеста. Статус допуска меняется на `pending`.
+4. В `agat_schema_migrations` записываются версия `42`, контракт `agat-mcp-lease-v42` и SHA-256 манифеста. Статус допуска меняется на `pending`.
 5. Новый runtime connection доказывает отсутствие `CREATE`/ownership/elevated membership, exact DML boundary, validated constraints и совпадение catalog manifest.
 6. Admission probe проверяет capacity и выполняет read-only load; только успешный report hash переводит marker в `passed`.
 7. Финальная runtime validation перечитывает marker. Coordinator startup и Kubernetes init container fail-closed до `passed`.
@@ -164,19 +191,29 @@ npm run fleet:migrate-schema
 1. `agat-artifact-store-bootstrap-v25` создаёт local bucket и включает versioning;
 2. `agat-postgres-role-bootstrap-v25` с admin Secret;
 3. `agat-postgres-schema-v25` только с migration/runtime/tenant URLs;
-4. init-контейнер координатора проверяет последнюю по номеру запись `agat_schema_migrations`. Для schema v41 нужны контракт `agat-project-names-v41` и `admission_status=passed`. Суффикс v25 относится к имени задания Kubernetes. Более новая схема или чужой контракт с тем же номером блокируют и запуск, и миграцию. Повторное выполнение задания с текущим контрактом допустимо.
+4. init-контейнер координатора проверяет последнюю по номеру запись `agat_schema_migrations`. Для schema v42 нужны контракт `agat-mcp-lease-v42` и `admission_status=passed`. Суффикс v25 относится к имени задания Kubernetes. Более новая схема или чужой контракт с тем же номером блокируют и запуск, и миграцию. Повторное выполнение задания с текущим контрактом допустимо.
 5. затем обычный rollout coordinator replicas.
 
 Migration/admin credentials не попадают в coordinator Deployment. PostgreSQL NetworkPolicy разрешает database traffic только coordinator и database-migration pods. Полный admission JSON находится в `/tmp/postgres-admission.json` Job pod и должен быть экспортирован в change evidence до следующего rerun; marker и Job log сохраняют его SHA-256.
 
-Для Compose HA сначала остановите runtime и явно завершите one-shot services:
+## Локальный PostgreSQL в Compose
+
+Профиль Compose `ha` запускает один PostgreSQL и один координатор. Для проверки обновления нужны Docker Compose v2 с поддержкой `--wait` и Bash. Профиль приложения для этого стенда — `single-user` с оператором `legacy`. Выбор `production-ha` потребует отдельной настройки входа и Temporal.
+
+1. Выделите отдельный проект Compose. Сохраните в его `.env` постоянные `COMPOSE_PROJECT_NAME`, `AGAT_STATE_STORE_DRIVER=postgresql`, токены и ключ шифрования из [инструкции запуска](./getting-started.md). При обновлении оставьте прежние имя проекта, тома и ключ шифрования. Проверьте, что переменные оболочки не переопределяют их. Запускайте только одно обновление за раз.
+2. Для PostgreSQL по умолчанию включены подпись выпуска воркера, проверка происхождения и аттестация среды. Задайте в `.env` три [набора открытых ключей](./worker-supply-chain-attestation.md#конфигурация) — `AGAT_WORKER_RELEASE_PUBLIC_KEYS`, `AGAT_WORKER_PROVENANCE_PUBLIC_KEYS`, `AGAT_WORKER_RUNTIME_ATTESTATION_PUBLIC_KEYS`. Каждый — JSON-объект с идентификаторами ключей и значениями Ed25519, например в формате SPKI DER в base64. Оберните объект в одинарные кавычки для Compose. Используйте разные ключи для каждой из трёх задач. На одноразовом стенде без воркеров можно использовать три отдельных тестовых открытых ключа. Такой запуск проверяет только координатор и БД.
+3. Локальные пароли в Compose рассчитаны на изолированную разработку. При замене задайте согласованные пароли и URL ролей мигратора, системы и проекта для одной базы `postgres:5432/agat` с ролями `agat_migrator`, `agat_system` и `agat_tenant` соответственно. Скрипт отклоняет другой адрес, роль или дополнительные параметры URL до остановки сервиса. Учитывайте кодирование специальных символов в URL. Для уже созданного тома смена переменной окружения сама по себе пароль администратора базы не меняет.
+4. До обновления остановите приём новых заданий, завершите активные работы и сохраните проверенную резервную копию. Если координатор использует SQLite или в томе остался `/data/agat.db`, сначала выполните [отдельный перенос данных](./sqlite-postgresql-migration.md). Сохраните исходный том отдельно. Не удаляйте его для обхода проверки.
+
+Из корня выбранной версии выполните одну команду
 
 ```bash
-docker compose stop coordinator
-docker compose --profile ha run --rm postgres-role-bootstrap
-docker compose --profile ha run --rm postgres-migrate
-AGAT_STATE_STORE_DRIVER=postgresql docker compose --profile ha up -d coordinator
+bash scripts/compose-ha-up.sh
 ```
+
+Скрипт собирает оба образа, проверяет конфигурацию координатора, том и параметры миграции до остановки старого сервиса. Затем ждёт доступности PostgreSQL по TCP, применяет роли и запускает мигратор. Сверяет версию, контракт и SHA-256 отчёта, запускает координатор и сравнивает ответ `/api/v1/health` с этим отчётом. Успех заканчивается строкой `Координатор готов`. Сохраните напечатанный идентификатор отчёта. Полный файл отчёта из одноразового контейнера при выходе удаляется.
+
+Если проверка после запуска не прошла, скрипт останавливает координатор. При ошибке Docker или прерывании проверьте `docker compose --profile ha ps -a` и убедитесь, что до восстановления нет активных координаторов. После исправления причины повторите всю команду. Не запускайте общий `docker compose up` для обновления этого профиля. Он может пересоздать координатор до миграции, а без закреплённого драйвера вернёт SQLite. Воркеры подключайте отдельно после [проверки доверия](./worker-supply-chain-attestation.md).
 
 ## Failure semantics и recovery
 
@@ -188,7 +225,7 @@ AGAT_STATE_STORE_DRIVER=postgresql docker compose --profile ha up -d coordinator
 | catalog/grant validation | runtime не стартует | сравнить catalog с release, исправлять только migration role |
 | connection budget | load не начинается, marker `pending` | уменьшить replicas/pools или увеличить подтверждённую capacity; rerun |
 | load errors/p99/min operations | marker `pending` | сохранить report, диагностировать endpoint/pool/latency, rerun |
-| process lost после DDL commit до marker pass | текущая schema v41, admission `pending` | безопасно rerun всей Job; coordinator остаётся заблокирован |
+| process lost после DDL commit до marker pass | текущая schema v42, admission `pending` | безопасно rerun всей Job; coordinator остаётся заблокирован |
 | out-of-band DDL после pass | manifest mismatch | incident, diff catalog, утверждённая migration; не обновлять hash вручную |
 
 ## Операции и NFR

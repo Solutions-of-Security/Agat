@@ -78,7 +78,7 @@ flowchart LR
 
 Одна cell имеет ровно одну пару `region/residencyDomain` и одну PostgreSQL database authority. Все project payloads, queue rows, artifacts и audit rows этой cell остаются в её database. Coordinator с другой парой не может создать или online-перенести project в эту cell.
 
-Docker Desktop manifest поднимает два coordinator pods, rolling update с `maxUnavailable=0`, PDB `minAvailable=1`, preferred pod anti-affinity и отдельный PostgreSQL pod. Последний нужен для локальной проверки multi-replica semantics, но остаётся single point of failure. Production cell обязана заменить его managed/multi-AZ PostgreSQL endpoint с TLS и проверенным backup/restore.
+Docker Desktop manifest поднимает две реплики координатора с обновлением `Recreate` и плановым перерывом на миграцию, PDB `minAvailable=1`, preferred pod anti-affinity и отдельный PostgreSQL pod. Последний нужен для локальной проверки multi-replica semantics, но остаётся single point of failure. Production cell обязана заменить его managed/multi-AZ PostgreSQL endpoint с TLS и проверенным backup/restore.
 
 ## Архитектурные решения
 
@@ -183,12 +183,7 @@ HTTP redirect запрещён. В базовом 1.7 timeout или non-2xx в�
 | `AGAT_SIEM_ENABLED`, `AGAT_SIEM_URL` | exporter switch и HTTPS sink |
 | `AGAT_SIEM_BEARER_TOKEN` | scoped sink credential; обязателен для current remote SIEM |
 
-Локальный Compose PostgreSQL profile:
-
-```bash
-AGAT_STATE_STORE_DRIVER=postgresql \
-docker compose --profile ha up --build
-```
+Для локальной проверки PostgreSQL в Compose следуйте [порядку сборки, миграции и проверки допуска](./postgresql-migration-job-runtime-role.md#локальный-postgresql-в-compose). Скрипт запускает один экземпляр каждого сервиса. Проверка двух реплик остаётся отдельным испытанием.
 
 Compose сохраняет SQLite default, чтобы обычный single-process developer path не требовал PostgreSQL. Kubernetes Docker Desktop 1.7, напротив, использует PostgreSQL и две coordinator replicas по умолчанию; `AGAT_K8S_COORDINATOR_REPLICAS` может увеличить число replicas, но значение меньше двух снимает HA acceptance.
 

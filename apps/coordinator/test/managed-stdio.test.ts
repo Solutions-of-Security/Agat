@@ -6,7 +6,8 @@ import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
 import { loadConfig } from "../src/config.js";
 import { McpGateway, normalizeMcpServerInput } from "../src/mcp.js";
 import { checkedWorkspaceEvidence, managedTools, workspaceEvidence } from "../src/managed-stdio.js";
-import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
+import { encryptCredential } from "../src/credentials.js";
+import { sandboxSummary, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import type { CreateMcpServerInput } from "../src/types.js";
 
@@ -158,7 +159,7 @@ test("a failed handshake publishes no tools and wrong input never reaches the ex
 
 test("a changed image invalidates approval, cancellation prevents late completion and replay", async (t) => {
   const { gateway, lease, executions, store } = fixture(t, (req) => {
-    assert.equal(gateway.cancelLeaseCall(request.nodeId, request.leaseId, req.callId)?.status, "expired");
+    assert.equal(gateway.cancelLeaseCall(nextRequest.nodeId, nextRequest.leaseId, req.callId)?.status, "expired");
     return textResult(evidence);
   });
   const server = await gateway.createServer(profile(), "default");
@@ -168,7 +169,9 @@ test("a changed image invalidates approval, cancellation prevents late completio
   assert.deepEqual(gateway.listServers("default")[0]!.tools, []);
   await gateway.syncServer(String(server.id), "default");
   assert.equal((await gateway.decideCall(old.callId, "approve", "default", "operator")).status, "rejected");
-  const nextRequest = { ...request, clientCallId: "verify-2" };
+  await assert.rejects(gateway.callLeaseTool({ ...request, clientCallId: "verify-2" }), /не разрешён/);
+  store.completeLease(request.nodeId, request.leaseId, "Образ изменён");
+  const nextRequest = { ...lease(), clientCallId: "verify-2" };
   const next = await gateway.callLeaseTool(nextRequest);
   assert.equal((await gateway.decideCall(next.callId, "approve", "default", "operator")).status, "expired");
   assert.equal((await gateway.callLeaseTool(nextRequest)).status, "expired");
@@ -182,4 +185,45 @@ test("failed tests, absent evidence and invalid hashes cannot produce a passing 
   assert.equal(workspaceEvidence(textResult({ ...evidence, timedOut: true })), null);
   assert.equal(workspaceEvidence(textResult({ ...evidence, passed: false, exitCode: 1 }, true))?.passed, false);
   assert.equal(workspaceEvidence({}), null);
+});
+
+test("a failed STDIO handshake remains blocking across edits until a successful probe", async t => {
+  const { gateway, store, lease, sandbox } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const allowed = () => store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName);
+  assert.ok(allowed());
+  const execute = sandbox.execute;
+  sandbox.execute = async () => { throw new Error("Probe unavailable"); };
+  await assert.rejects(gateway.syncServer(id), /Probe unavailable/);
+  for (const patch of [{ name: "Renamed" }, { enabled: false }, { enabled: true }]) {
+    assert.ok(store.updateMcpServer(id, patch)!.lastError);
+    assert.equal(allowed(), null);
+  }
+  sandbox.execute = execute;
+  await gateway.syncServer(id);
+  assert.ok(allowed());
+});
+
+test("an old STDIO profile cannot promote a truncated description even with an empty catalog", async t => {
+  const { store, gateway } = fixture(t);
+  const input = profile();
+  input.sandbox!.tool.description = "я".repeat(8000);
+  const id = String(store.createMcpServer(input).id);
+  const legacy = store.getMcpServerConnection(id)!.sandbox!;
+  assert.ok(legacy.verifiedFullDescription);
+  delete legacy.verifiedFullDescription;
+  legacy.profileSha256 = "a".repeat(64);
+  store.db.prepare("UPDATE mcp_servers SET catalog_json = '[]', endpoint = ?, sandbox_blob = ?, sandbox_summary_json = ? WHERE id = ?")
+    .run("sandbox://container/" + legacy.profileSha256, encryptCredential({ payload: JSON.stringify(legacy) }, "test-only"),
+      JSON.stringify(sandboxSummary(legacy)), id);
+  assert.ok(store.listMcpServers()[0].requiresToolReview);
+  await assert.rejects(gateway.syncServer(id), /заново/);
+  assert.ok(store.updateMcpServer(id, { name: "Legacy" })!.requiresToolReview);
+  assert.throws(() => store.updateMcpServer(id, { sandbox: input.sandbox }), /подтвердите/);
+  const edited = store.updateMcpServer(id, { sandbox: input.sandbox, confirmToolDefinition: true })!;
+  assert.ok(!edited.requiresToolReview);
+  assert.deepEqual(edited.tools, []);
+  await gateway.syncServer(id);
+  assert.equal(store.getMcpServerConnection(id)!.catalog[0].description, input.sandbox!.tool.description);
 });

@@ -1,3 +1,4 @@
+import { toolDescription, toolInputSchema } from "./mcp-catalog.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BlockList, isIP } from "node:net";
@@ -158,7 +159,7 @@ function normalizedTool(raw: unknown): McpSandboxProfile["tool"] {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
     throw new Error("sandbox.tool.name должен содержать только A-Z, a-z, 0-9, _ и -");
   }
-  const description = typeof value.description === "string" ? value.description.trim().slice(0, 8_000) : "";
+  const description = toolDescription(value.description);
   const title = value.title === null || value.title === undefined || value.title === ""
     ? null
     : requiredText(value.title, "sandbox.tool.title", 200);
@@ -172,7 +173,7 @@ function normalizedTool(raw: unknown): McpSandboxProfile["tool"] {
     name,
     title,
     description,
-    inputSchema: plainObject(value.inputSchema, "sandbox.tool.inputSchema"),
+    inputSchema: toolInputSchema(plainObject(value.inputSchema, "sandbox.tool.inputSchema")),
     outputSchema,
     annotations,
   };
@@ -210,8 +211,12 @@ export function normalizeSandboxProfile(
     }
     command = rawCommand.map((part, index) => requiredText(part, `sandbox.command[${index}]`, 512));
   }
+  // Old profiles could have lost a suffix at this exact boundary, even with an empty catalog.
+  const verified = tool.description?.length === 8_000 && (input.tool || current?.verifiedFullDescription)
+    ? { verifiedFullDescription: true as const } : {};
   const hashInput = JSON.stringify({
     transport,
+    ...verified,
     tool,
     moduleSha256,
     image,
@@ -222,6 +227,7 @@ export function normalizeSandboxProfile(
     egress,
   });
   return {
+    ...verified,
     tool,
     moduleBase64,
     moduleSha256,

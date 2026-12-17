@@ -190,6 +190,10 @@ async function markAdmissionPassed(config: SchemaMigrationEnvironment, reportSha
   }
 }
 
+export function postgresMigrationPlan() {
+  return { config: environment(), options: postgresAdmissionOptionsFromEnv() };
+}
+
 export async function migratePostgresSchemaAndAdmit(): Promise<{
   schemaVersion: number;
   contractId: string;
@@ -197,7 +201,7 @@ export async function migratePostgresSchemaAndAdmit(): Promise<{
   admissionOperations: number;
   admissionP99Ms: number;
 }> {
-  const config = environment();
+  const { config, options } = postgresMigrationPlan();
   const gate = await acquireMigrationGate(config);
   try {
     const migrator = new AgatStore(":postgresql:", {
@@ -216,7 +220,7 @@ export async function migratePostgresSchemaAndAdmit(): Promise<{
     migrator.close();
 
     validateRuntime(config, false);
-    const admission = await runPostgresAdmission(postgresAdmissionOptionsFromEnv());
+    const admission = await runPostgresAdmission(options);
     if (!admission.success) {
       throw new Error(`PostgreSQL connection admission failed: ${admission.reportSha256}`);
     }

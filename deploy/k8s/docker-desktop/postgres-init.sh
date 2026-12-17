@@ -6,7 +6,7 @@ set -eu
 : "${AGAT_POSTGRES_MIGRATION_PASSWORD:?AGAT_POSTGRES_MIGRATION_PASSWORD is required}"
 : "${AGAT_POSTGRES_TENANT_PASSWORD:?AGAT_POSTGRES_TENANT_PASSWORD is required}"
 
-psql --username "${POSTGRES_USER}" --dbname "${POSTGRES_DB}" \
+psql --set=ON_ERROR_STOP=1 --username "${POSTGRES_USER}" --dbname "${POSTGRES_DB}" \
   --set=migration_password="${AGAT_POSTGRES_MIGRATION_PASSWORD}" \
   --set=system_password="${AGAT_POSTGRES_SYSTEM_PASSWORD}" \
   --set=tenant_password="${AGAT_POSTGRES_TENANT_PASSWORD}" <<'SQL'

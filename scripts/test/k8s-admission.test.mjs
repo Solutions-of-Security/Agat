@@ -61,6 +61,8 @@ for (const mode of ["first", "restart", "rejected", "terminating"]) {
     if (mode === "terminating") return;
     const manifest = file => readFileSync(path.join(root, "rendered", file), "utf8");
     assert.deepEqual(manifest("coordinator-deployment.yaml").match(/^  replicas: .+$/gm), ["  replicas: 0"]);
+    assert.match(manifest("coordinator-deployment.yaml"), /^    type: Recreate$/m);
+    assert.doesNotMatch(manifest("coordinator-deployment.yaml"), /rollingUpdate:/);
     const job = manifest("coordinator-postgres-migration.yaml");
     assert.match(job, /image: agat-local\/coordinator:probe\s/);
     assert.match(job, /AGAT_POSTGRES_EXPECTED_REPLICAS\s+value: "3"/);
