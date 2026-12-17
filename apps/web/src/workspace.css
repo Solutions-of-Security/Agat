@@ -289,6 +289,15 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .trigger-type-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 auto; background: var(--accent-soft); border-radius: 8px; color: var(--accent); }
 .trigger-type-icon--event { color: #7952b8; background: #f0eafa; }
 .trigger-state { padding: 4px 8px; color: var(--muted); background: var(--bg); font-size: 12px; border-radius: 5px; white-space: nowrap; }
+.process-schedule-status {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 12px; margin: 14px 0 4px; padding: 14px 16px; border-radius: 8px;
+  background: var(--bg); overflow-wrap: anywhere;
+}
+.process-schedule-status > div { flex: 1 1 220px; min-width: 0; }
+.process-schedule-status strong { font-size: 13px; font-weight: 600; }
+.process-schedule-status time { display: block; margin-top: 4px; font-size: 15px; font-variant-numeric: tabular-nums; }
+.process-release-card .process-schedule-status p { color: var(--muted-strong); margin: 4px 0 0; }
 .trigger-state.is-active { color: var(--accent); background: var(--accent-soft); }
 .process-trigger-help { margin-top: 20px; border-top: 1px solid var(--line-soft); padding-top: 16px; }
 .process-trigger-help summary { cursor: pointer; font-size: 13px; color: var(--accent); }

@@ -538,7 +538,7 @@ export const api = {
     return parseResponse<ProcessDefinition>(response);
   },
   processSchedule: (processId: string) =>
-    request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`),
+    request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, { signal: AbortSignal.timeout(10_000) }),
   saveProcessSchedule: (processId: string, payload: SaveProcessScheduleRequest) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, {
       method: "PUT",
@@ -549,7 +549,7 @@ export const api = {
   triggerProcessSchedule: (processId: string) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule/trigger`, { method: "POST" }),
   processWebhooks: (processId: string) =>
-    request<{ webhooks: ProcessWebhook[] }>(`/processes/${encodeURIComponent(processId)}/webhooks`),
+    request<{ webhooks: ProcessWebhook[] }>(`/processes/${encodeURIComponent(processId)}/webhooks`, { signal: AbortSignal.timeout(10_000) }),
   createProcessWebhook: (
     processId: string,
     payload: { name: string; kind: "start" | "signal"; signalName?: string; defaultInput?: string },
