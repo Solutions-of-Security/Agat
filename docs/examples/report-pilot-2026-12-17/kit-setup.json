@@ -1,0 +1,167 @@
+{
+  "archive": {
+    "profile": "lite",
+    "backend": "sqlite",
+    "version": "1.7.0",
+    "revision": "ba9fc41f633e8c1c9179cd779a3252fde951d0b8",
+    "schema": 42,
+    "runtimeSha256": "cd9d2a5901ddd7c1eb3ee6199574ebde4d56d34db44640eb298cb60ef9643e4c",
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "lockSha256": "351a9e3040b5e2f43cb5f37d5bdd113afeced477862904431e978fb11cb57200",
+    "sha256": "27867557d02b3b3a59866671b2ea7d3850001aa9b3bc4def3198d952a5072a92"
+  },
+  "cold": {
+    "revision": "ba9fc41f633e8c1c9179cd779a3252fde951d0b8",
+    "node": "v24.24.0",
+    "python": "3.12.16",
+    "platform": "darwin",
+    "arch": "arm64",
+    "ollama": "0.40.22",
+    "models": [
+      {
+        "name": "qwen3:8b",
+        "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+      },
+      {
+        "name": "embeddinggemma:latest",
+        "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+      }
+    ],
+    "runtimeSha256": "cd9d2a5901ddd7c1eb3ee6199574ebde4d56d34db44640eb298cb60ef9643e4c",
+    "schema": 42,
+    "chrome": "159.0.8154.107",
+    "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+    "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+    "entry": "runs",
+    "initialVersion": null,
+    "times": {
+      "preflight": 1,
+      "setup": 585,
+      "login": 1776,
+      "grant": 2253,
+      "operator": 2683,
+      "handoff": 2879,
+      "sample": 3066,
+      "collection": 4018,
+      "index": 5069,
+      "install": 9742,
+      "installed": 9814,
+      "active": 9817,
+      "request": 10300,
+      "generation": 11195,
+      "draft": 33306,
+      "allowSave": 33307,
+      "downloads": 34567,
+      "decision": 35116,
+      "restart": 36252,
+      "repeat": 38076,
+      "secondGeneration": 39348,
+      "secondDraft": 59835,
+      "revoke": 59835,
+      "stored": 61342
+    },
+    "usage": [
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 689,
+        "hits": 1,
+        "dimensions": 768
+      },
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 750,
+        "hits": 1,
+        "dimensions": 768
+      }
+    ],
+    "downloads": {
+      "docx": "c3fd407a3c97e7234e87d659173fe6afb5a1ddd8836768622a2bccccb3d1429b",
+      "pdf": "402144718a75518affbab559969b9c721f23701418c802594695fda365d5e15a"
+    },
+    "saved": "f569b2ed1c231be7a693ad93bba7b49c7314ca44997a2984b17c84b0150daf09",
+    "revoked": "cancelled",
+    "synthetic": true,
+    "humanReview": false
+  },
+  "legacy": {
+    "revision": "ba9fc41f633e8c1c9179cd779a3252fde951d0b8",
+    "node": "v24.24.0",
+    "python": "3.12.16",
+    "platform": "darwin",
+    "arch": "arm64",
+    "ollama": "0.40.22",
+    "models": [
+      {
+        "name": "qwen3:8b",
+        "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+      },
+      {
+        "name": "embeddinggemma:latest",
+        "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+      }
+    ],
+    "runtimeSha256": "cd9d2a5901ddd7c1eb3ee6199574ebde4d56d34db44640eb298cb60ef9643e4c",
+    "schema": 42,
+    "chrome": "159.0.8154.107",
+    "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+    "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+    "entry": "runs",
+    "initialVersion": 1,
+    "times": {
+      "preflight": 1,
+      "setup": 565,
+      "login": 1600,
+      "grant": 2077,
+      "operator": 2508,
+      "handoff": 2717,
+      "sample": 2902,
+      "collection": 3858,
+      "index": 4893,
+      "legacy": 9262,
+      "install": 9752,
+      "installed": 9825,
+      "activate": 9829,
+      "active": 9892,
+      "request": 11158,
+      "generation": 12048,
+      "draft": 34112,
+      "allowSave": 34112,
+      "downloads": 35438,
+      "decision": 36077,
+      "restart": 37208,
+      "repeat": 38865,
+      "secondGeneration": 40649,
+      "secondDraft": 58772,
+      "revoke": 58772,
+      "stored": 60199
+    },
+    "usage": [
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 699,
+        "hits": 1,
+        "dimensions": 768
+      },
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 719,
+        "hits": 1,
+        "dimensions": 768
+      }
+    ],
+    "downloads": {
+      "docx": "f6e41c64b7fdcfada0f6f62efa7356f3d9d997268f21f110f14bd1dd9f468d45",
+      "pdf": "d8b0db61cffe0bce559bbe71851965a921640d2f46dd05efc095b338274d5568"
+    },
+    "saved": "b67d6da8fcf08908a513cc84daeb06c5f80340ba9fc85a288fe0e8780cc6b2e1",
+    "revoked": "cancelled",
+    "synthetic": true,
+    "humanReview": false
+  }
+}
