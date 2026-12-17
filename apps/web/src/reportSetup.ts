@@ -1,3 +1,4 @@
+import type { ScenarioBlocker, ScenarioPreflight } from "./scenarioPreflight";
 import type { ReportTable } from "./reportTable";
 import type { KnowledgeCollection } from "./types";
 
@@ -56,7 +57,7 @@ export function reportSetupProgress(collections: readonly CollectionProgress[], 
   // Only allowlisted sentences leave the dialog. No project, document,
   // model or account names, route parameters or server errors.
   const note = [
-    "Нужна помощь с отчётом по документам в Агате.",
+    help,
     "В проекте нет активного пакета для своих документов.",
     sourceNotes[state],
     !canDesign ? "У меня нет прав на настройку пакета." : "",
@@ -65,4 +66,40 @@ export function reportSetupProgress(collections: readonly CollectionProgress[], 
     "Проверьте локальные модели, источники и активную версию пакета в «Процессах».",
   ].filter(Boolean).join("\n");
   return {state, indexed, description: next[state], note};
+}
+
+// Copied notes contain only fixed phrases. Category order and repetitions
+// cannot encode the graph, filenames, model names or server diagnostics.
+const advice: Record<ScenarioBlocker["category"], string> = {
+  version: "Попросите проектировщика проверить установку и активную версию пакета.",
+  graph: "Попросите проектировщика проверить схему процесса.",
+  team: "Попросите проектировщика проверить состав команды и назначение агентов.",
+  knowledge: "Проверьте доступность выбранных коллекций и документов.",
+  embeddings: "Проверьте индексацию документов и модель поиска на вычислительном узле.",
+  model: "Проверьте доступность выбранной модели отчёта на подходящем узле.",
+  runtime: "Проверьте состояние служб Агата и подключение вычислительных узлов.",
+  capacity: "Проверьте свободные ресурсы и лимиты проекта.",
+  tools: "Проверьте готовность инструментов процесса.",
+  scopes: "Проверьте разрешения на операции процесса.",
+  trigger: "Проверьте настройки запуска процесса.",
+};
+const help = "Нужна помощь с отчётом по документам в Агате.";
+export const unavailableReportNote = help + "\nНе удалось подтвердить готовность пакета. Проверьте доступ к проекту, состояние служб и активную версию пакета.";
+export function missingReportSettings(modelMissing: boolean, sourcesInvalid: boolean) {
+  return [help, modelMissing && "Подскажите точное имя локальной модели для отчёта.",
+    sourcesInvalid && "Помогите выбрать от 1 до 20 доступных коллекций с документами."].filter(Boolean).join("\n");
+}
+
+export const readOnlyReportNote = help + "\nВ этом режиме доступен просмотр. Подскажите, кто сможет запустить отчёт в проекте.";
+export const unsupportedReportNote = help + "\nПроверьте совместимость активного пакета с версией приложения.";
+export function reportReadinessNote(result: ScenarioPreflight | null, failed: boolean, sourcesMissing = false) {
+  if (sourcesMissing) return help + "\nВ списке источников нет части выбранных коллекций. " + advice.knowledge;
+  if (failed) return unavailableReportNote;
+  if (!result || result.runnableNow && result.queueable && !result.blockers.length) return null;
+  const categories = new Set(result.blockers.map(blocker => blocker.category));
+  const keys = Object.keys(advice) as ScenarioBlocker["category"][];
+  const actions = keys.filter(key => categories.has(key)).map(key => advice[key]);
+  if (actions.length !== categories.size || !actions.length) actions.push("Проверьте готовность сценария в разделе «Процессы».");
+  return [help, result.queueable ? "Запуск сейчас недоступен. Можно поставить отчёт в очередь."
+    : "Постановка отчёта в очередь недоступна.", ...actions].join("\n");
 }

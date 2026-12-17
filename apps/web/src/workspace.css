@@ -827,16 +827,18 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .report-setup__offline svg { flex: none; margin-top: 1px; }
 .report-setup__actions { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 21px; }
 .report-setup .button { text-decoration: none; }
-.report-setup details { border-top: 1px solid var(--line); }
-.report-setup summary { padding: 15px 0; font-size: 14px; font-weight: 620; cursor: pointer; }
-.report-setup details > :not(summary) { margin: 0 0 15px; }
+.report-setup__example, .report-handoff { border-top: 1px solid var(--line); }
+.report-setup__example summary, .report-handoff summary { padding: 15px 0; font-size: 14px; font-weight: 620; cursor: pointer; }
+.report-setup__example > :not(summary), .report-handoff > :not(summary) { margin: 0 0 15px; }
 .report-setup dl { padding: 14px; background: var(--surface-raised); border-radius: 8px; }
 .report-setup dl div { display: grid; grid-template-columns: 30% minmax(0, 1fr); gap: 8px; }
 .report-setup dl div + div { margin-top: 8px; }
 .report-setup dt { color: var(--muted-strong); }
 .report-setup dd { font-weight: 550; margin: 0; }
-.report-setup textarea { width: 100%; padding: 10px; font: inherit; color: var(--text); background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; resize: vertical; }
-.report-setup .report-setup__help [role="status"] { display: block; color: var(--muted-strong); }
+.report-handoff textarea { box-sizing: border-box; field-sizing: content; min-height: 7lh; max-height: max(10lh, 45dvh); width: 100%; padding: 10px; font: inherit; color: var(--text); background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; resize: vertical; }
+.report-handoff { min-width: 0; overflow-wrap: anywhere; }
+.report-handoff .button { max-width: 100%; white-space: normal; }
+.report-handoff [role="status"] { display: block; color: var(--muted-strong); }
 @media (max-width: 520px) {
   .report-setup > .dialog-head { padding: 16px; }
   .report-setup .dialog-head h2 { font-size: 20px; }

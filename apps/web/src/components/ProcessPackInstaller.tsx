@@ -6,6 +6,8 @@ import type { AgatRole, KnowledgeCollection } from "../types";
 import { isDocumentReportVersion, type ProcessPackCatalog, type ProcessPackHistoryEntry, type ProcessPackPreview } from "../processPacks";
 import { scenarioStartAllowed } from "../scenarioPreflight";
 import { sameInstallation } from "../reportTasks";
+import { missingReportSettings, unavailableReportNote } from "../reportSetup";
+import { ReportHandoff, useReportRecovery } from "./ReportHandoff";
 import { ReportMetrics } from "./ReportMetrics";
 import { ReportTaskForm } from "./ReportTaskForm";
 import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
@@ -24,6 +26,8 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   const [version, setVersion] = useState<number | null>(null);
   const [model, setModel] = useState("");
   const [collectionIds, setCollectionIds] = useState<string[]>([]);
+  const [hasDraft, setHasDraft] = useState(false);
+  const recover = useReportRecovery(hasDraft, onClose);
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [response, setResponse] = useState<{ key: string; value: ProcessPackPreview } | null>(null);
@@ -133,7 +137,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     finally { setBusy(false); }
   }
 
-  if (!pack) return <section aria-label="Установка пакета">{error ? <><p role="alert" className="form-error">{error}</p><button type="button" className="button" onClick={() => setCatalogAttempt(value => value + 1)}>Повторить загрузку пакета</button></> : <p role="status">Загружаем пакет и источники…</p>}</section>;
+  if (!pack) return <section aria-label="Установка пакета">{error ? <><p role="alert" className="form-error">{error}</p><button type="button" className="button" onClick={() => setCatalogAttempt(value => value + 1)}>Повторить загрузку пакета</button><ReportHandoff note={unavailableReportNote} /></> : <p role="status">Загружаем пакет и источники…</p>}</section>;
   return <section className="process-pack" aria-label="Установка пакета">
     <header><h3>{pack.name} <small>v{pack.version}</small></h3><p>{ownDocuments && pack.version !== 4 ? "Ваши документы → отчёт с источниками → проверка человеком → файл отчёта." : pack.description}</p><p className="muted">{ownDocuments ? single ? "Локальное выполнение · один автор" : "Локальное выполнение · три роли" : pack.execution}</p></header>
     <label className="field"><span>Версия пакета</span><select aria-label="Версия пакета" value={pack.version} disabled={busy} onChange={event => selectVersion(Number(event.target.value))}>
@@ -154,7 +158,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       </label>) : <p>Коллекций пока нет. Добавьте документы в разделе «Знания», затем вернитесь к установке.</p>}
       {installation?.knowledgeCollectionIds.filter(id => !collections.some(collection => collection.id === id)).map(id => <p className="form-error" key={id}>Коллекция {id} недоступна. Восстановите источник или опубликуйте исправленный процесс.</p>)}
     </fieldset> : null}
-    {ownDocuments ? <div className="process-pack__source-actions"><a className="button button--secondary" href="#knowledge" onClick={onClose}>Добавить документы</a><button type="button" className="button button--secondary" disabled={busy} onClick={() => setCatalogAttempt(value => value + 1)}>Обновить список источников</button></div> : null}
+    {ownDocuments ? <div className="process-pack__source-actions"><a className="button button--secondary" href="#knowledge" onClick={recover}>Добавить документы</a><button type="button" className="button button--secondary" disabled={busy} onClick={() => setCatalogAttempt(value => value + 1)}>Обновить список источников</button></div> : null}
     <details><summary>Правила и границы пакета</summary><ul>{pack.policies.map(policy => <li key={policy}>{policy}</li>)}</ul><p>{pack.id === "internal-report" && pack.version === 4
       ? "Экспериментальный профиль. Заголовки нужны в первой строке. Для каждого периода нужна одна строка по группе. Модель должна сослаться на найденные фрагменты. Координатор дополнительно проверит выбранные таблицы на дубликаты."
       : pack.limitations}</p></details>
@@ -166,20 +170,23 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       <p>Обновление создаёт отдельный процесс. Работающие задачи и ваши черновики сохраняются.</p>
       <details><summary>Точные значения до и после</summary>{preview.changes.map(change => <section key={change.section}><h5>{changeNames[change.section] ?? change.section}</h5><p>Было</p><pre>{JSON.stringify(change.before, null, 2)}</pre><p>Будет</p><pre>{change.after === null && change.section === "knowledgeCollectionIds" ? "Учебная коллекция будет создана при установке" : JSON.stringify(change.after, null, 2)}</pre></section>)}</details>
     </section> : null}
-    {canPreview ? <ScenarioPreflightPanel result={preview?.preflight ?? null} error={error} roles={roles} onRefresh={() => setAttempt(value => value + 1)} onRecover={(event, href) => {
+    {canPreview ? <ScenarioPreflightPanel report={ownDocuments} result={preview?.preflight ?? null} error={error} roles={roles} onRefresh={() => setAttempt(value => value + 1)} onRecover={(event, href) => {
       if (href.includes("packId=")) { event.preventDefault(); document.getElementById("install-report-pack")?.focus(); }
-      else onClose();
+      else void recover(event, href);
     }} /> : <p role={error ? "alert" : "status"} className={error ? "form-error" : "muted"}>{error ?? (!model.trim() ? "Укажите модель для проверки готовности." : "Выберите от 1 до 20 коллекций для проверки готовности.")}</p>}
+    {ownDocuments && !canPreview ? <ReportHandoff note={error ? unavailableReportNote
+      : missingReportSettings(!model.trim(), !collectionIds.length || collectionIds.length > 20)} /> : null}
     <div className="dialog-actions">
       {!installation ? <button id="install-report-pack" className="button button--primary" type="button" disabled={busy || !preview || !canManage} onClick={() => void install()}>{busy ? "Устанавливаем…" : "Установить пакет"}</button> : <>
-        <a className="button button--secondary" href={`#processes?processId=${encodeURIComponent(installation.processId)}&tab=readiness`} onClick={onClose}>Открыть процесс</a>
+        <a className="button button--secondary" href={`#processes?processId=${encodeURIComponent(installation.processId)}&tab=readiness`} onClick={recover}>Открыть процесс</a>
         {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || !canManage || !preview?.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
       </>}
     </div>
+    {installation && ownDocuments && !canExecute ? <p>Для запуска отчёта нужен оператор с правом запуска задач.</p> : null}
     {installation && ownDocuments && (canManage || roles.includes("auditor"))
       ? <ReportMetrics key={installation.processId} processId={installation.processId} /> : null}
     {installation && canExecute ? ownDocuments
-      ? <ReportTaskForm key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
+      ? <ReportTaskForm onDraftChange={setHasDraft} key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
           example={preview?.example} onExamplePreview={value => setResponse({key, value})}
           preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} observation={usage} />
       : <section className="process-pack__request" aria-label="Задание для отчёта">
@@ -190,7 +197,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       </section> : null}
     {history.length ? <details className="process-pack__history"><summary>История установок ({history.length})</summary><ul>{history.map(entry => <li key={entry.installation.version}>
       <strong>v{entry.installation.version} · {entry.manifest.name}</strong><p>{entry.installation.model} · {new Date(entry.installation.installedAt).toLocaleString("ru-RU")}</p>
-      <small>Manifest SHA-256: <code>{entry.installation.manifestSha256}</code></small><p><a href={`#processes?processId=${encodeURIComponent(entry.installation.processId)}&tab=versions`} onClick={onClose}>Версия процесса v{entry.installation.processVersion}</a></p>
+      <small>Manifest SHA-256: <code>{entry.installation.manifestSha256}</code></small><p><a href={`#processes?processId=${encodeURIComponent(entry.installation.processId)}&tab=versions`} onClick={recover}>Версия процесса v{entry.installation.processVersion}</a></p>
     </li>)}</ul></details> : null}
   </section>;
 }

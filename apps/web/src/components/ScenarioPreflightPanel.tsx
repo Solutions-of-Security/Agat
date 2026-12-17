@@ -1,19 +1,31 @@
-import React, { useState, type MouseEvent } from "react";
-import type { ScenarioPreflight } from "../scenarioPreflight";
+import React, { useContext, useState, type MouseEvent } from "react";
+import type { ScenarioBlocker, ScenarioPreflight } from "../scenarioPreflight";
 import type { AgatRole } from "../types";
+import { canRecoverReport, ReportRecoveryAccess } from "../reportRecovery";
 import { canAccessView, parseAppRoute } from "../navigation";
+import { readOnlyReportNote, reportReadinessNote } from "../reportSetup";
+import { ReportHandoff } from "./ReportHandoff";
 import { DeploymentStatus } from "./DeploymentStatus";
 
-export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, roles }: {
+export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, roles, report = false, sourcesMissing }: {
   result: ScenarioPreflight | null;
   error: string | null;
   onRefresh: () => void;
   onRecover?: (event: MouseEvent<HTMLAnchorElement>, href: string) => void;
   roles?: AgatRole[];
+  report?: boolean;
+  sourcesMissing?: boolean;
 }) {
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
-  function recoveryAction(href: string, label: string) {
-    if (!roles || canAccessView(parseAppRoute(href).view, roles)) return <a href={href} onClick={(event) => onRecover?.(event, href)}>{label}</a>;
+  const access = useContext(ReportRecoveryAccess);
+  const readiness = report ? reportReadinessNote(result, Boolean(error), sourcesMissing) : null;
+  const note = report && access?.canCreateRuns === false && (error || result)
+    ? readiness ? readiness + "\nДля запуска отчёта нужен оператор с правом запуска задач." : readOnlyReportNote
+    : readiness;
+  function recoveryAction(blocker: ScenarioBlocker) {
+    const {href, label} = blocker.recovery;
+    if (report && !canRecoverReport(access, blocker)) return <span>Передайте описание администратору.</span>;
+    if (report || !roles || canAccessView(parseAppRoute(href).view, roles)) return <a href={href} onClick={event => onRecover?.(event, href)}>{label}</a>;
     return <div><span>{label}. Нужен администратор.</span><button type="button" className="button button--secondary" data-recovery-href={href} onClick={async () => {
       const url = new URL(href, window.location.href).href;
       try { await navigator.clipboard.writeText(url); setCopyMessage("Ссылка для администратора скопирована. Укажите ему текущий проект."); }
@@ -30,8 +42,8 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
       <ul className="scenario-preflight__states" aria-label="Состояния сценария">{states.map(([label, ready]) => <li key={label} data-ready={ready}><strong>{label}</strong><span>{ready ? "Да" : "Нет"}</span></li>)}</ul>
       {result.version ? <p>Для процесса проверена закреплённая версия v{result.version}.</p> : null}
       {result.blockers.length ? <ul className="scenario-preflight__blockers">{result.blockers.map((blocker) => <li key={blocker.code}>
-        <p>{blocker.message}</p><small>{blocker.blocks === "queue" ? "Блокирует постановку в очередь" : "Блокирует выполнение сейчас; можно ожидать в очереди"}</small>
-        {recoveryAction(blocker.recovery.href, blocker.recovery.label)}
+        <p>{blocker.message}</p><small>{blocker.blocks === "queue" ? "Блокирует постановку в очередь" : result.queueable ? "Блокирует выполнение сейчас. Можно ожидать в очереди" : "Блокирует выполнение сейчас"}</small>
+        {recoveryAction(blocker)}
       </li>)}</ul> : <p>Блокирующих причин сейчас нет.</p>}
       {result.verification ? <p>Сценарий завершён на этой версии и конфигурации. <a href={result.verification.href} onClick={(event) => onRecover?.(event, result.verification!.href)}>Открыть подтверждающий запуск</a></p>
         : <p>Сценарий ещё не проверен: нужен полный успешный запуск с текущими агентами, знаниями и инструментами, включая предусмотренные согласования.</p>}
@@ -40,5 +52,6 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
       {copyMessage ? <p role="status">{copyMessage}</p> : null}
       <p className="muted">При запуске система повторно проверит доступность ресурсов и правила проекта.</p>
     </>}
+    {note ? <ReportHandoff note={note} /> : null}
   </section>;
 }
