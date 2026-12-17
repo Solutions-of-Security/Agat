@@ -12,7 +12,7 @@ import { getProcessTemplateCatalog } from "./process-catalog.js";
 import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
 import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
-import { scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
+import { scheduleDelivery, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
 import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./deployment.js";
 import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
@@ -62,6 +62,7 @@ import {
   createDatabaseProcessRuntime,
   createProcessRuntime,
   normalizeProcessScheduleInput,
+  ScheduleUpdateConflictError,
   type ProcessRuntime,
 } from "./process-runtime.js";
 import { bearerToken, tokensEqual } from "./security.js";
@@ -1122,7 +1123,9 @@ export function createCoordinatorServer(
           return;
         }
         const result = store.startScheduledProcess(scheduledProcessId, input, projectId,
-          request.headers["idempotency-key"], await scenarioContext(request));
+          request.headers["idempotency-key"], {
+            ...await scenarioContext(request), delivery: scheduleDelivery(request.headers["x-agat-schedule-delivery"]),
+          });
         if (!result) throw new HttpError(404, "Процесс расписания не найден");
         json(response, 201, result);
         return;
@@ -2534,6 +2537,7 @@ export function createCoordinatorServer(
           );
           json(response, 200, schedule);
         } catch (error) {
+          if (error instanceof ScheduleUpdateConflictError) throw new HttpError(409, error.message);
           throw new HttpError(503, `Temporal не сохранил расписание: ${safeMessage(error)}`);
         }
         return;

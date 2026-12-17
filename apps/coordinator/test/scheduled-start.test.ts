@@ -5,6 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { AgatStore, POSTGRES_SCHEMA_VERSION, ScheduledStartConflictError } from "../src/database.js";
+import { randomUUID } from "node:crypto";
+import { scheduleDelivery, scheduleEvidence, type ScenarioPreflightContext } from "../src/scenario-preflight.js";
 import { loadConfig } from "../src/config.js";
 import { createCoordinatorServer } from "../src/server.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -150,4 +152,43 @@ test("scheduled-start HTTP requires a bounded key and internal auth, rejects mis
   } finally {
     server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close();
   }
+});
+
+test("schedule evidence needs both the saved revision and one observed parent Run", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false, temporalProcesses: true });
+  try {
+    const id = String(store.createProcess({ name: "Scheduled receipt", graph }).id);
+    store.publishProcess(id);
+    const revision = randomUUID(), runId = randomUUID(), other = randomUUID();
+    const context: ScenarioPreflightContext = {runtime: {mode: "temporal", connected: true}, mcpEnabled: true};
+    const read = (rev: string, recentRunIds: string[]) => store.preflightProcess(id, {
+      version: 1, trigger: { kind: "schedule" },
+    }, "default", {
+      ...context, schedule: {paused: false, nextActionTimes: ["2030-01-01"], [scheduleEvidence]: {revision: rev, recentRunIds}},
+    })!;
+    for (const invalid of [undefined, [runId], revision, revision + ":" + runId + " ", revision + ":invalid"]) {
+      assert.equal(scheduleDelivery(invalid), undefined);
+    }
+    const delivery = scheduleDelivery(revision + ":" + runId);
+    assert.deepEqual(delivery, {revision, runId});
+    const input = {input: "Scheduled"};
+    const first = store.startScheduledProcess(id, input, "default", key("a"), {...context, delivery})!;
+    assert.equal(read(revision, [runId]).scenarioVerified, false);
+    assert.equal(store.temporalProcessTick(first.instanceId, "default")!.status, "completed");
+    const proof = read(revision, [other, runId]);
+    assert.equal(proof.verification?.instanceId, first.instanceId);
+    assert.equal(read(revision, [other]).fingerprint, proof.fingerprint);
+    assert.equal(read(revision, [other]).scenarioVerified, false);
+    assert.equal(read(other, [runId]).scenarioVerified, false);
+    assert.equal(read(revision, []).scenarioVerified, false);
+    assert.equal(JSON.stringify(proof).includes(runId), false);
+    assert.equal(JSON.stringify(proof).includes(revision), false);
+    // An old worker can still return a receipt, even across a rolling update.
+    const old = store.startScheduledProcess(id, input, "default", key("b"), context)!;
+    store.temporalProcessTick(old.instanceId, "default");
+    assert.deepEqual(store.startScheduledProcess(id, input, "default", key("b"),
+      {...context, delivery: {revision, runId: other}}), old);
+    assert.equal(read(revision, [other]).scenarioVerified, false, "a retry cannot rewrite provenance");
+    assert.equal(read(revision, [other, runId]).verification?.instanceId, first.instanceId);
+  } finally { store.close(); }
 });

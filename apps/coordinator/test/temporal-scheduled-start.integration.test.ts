@@ -92,9 +92,10 @@ test("Temporal scheduled-start retries a lost response with one durable instance
       return await response.json() as {scenarioVerified: boolean; verification?: {instanceId: string; runtime: string}};
     };
     const scheduledVerification = await verify("schedule");
-    assert.equal(scheduledVerification.scenarioVerified, true);
-    assert.equal(scheduledVerification.verification?.runtime, "temporal");
-    assert.equal(scheduledVerification.verification?.instanceId, starts[0]!.response.instanceId);
+    // The parent was started directly. This proves retry/idempotency, not
+    // that a Temporal Schedule actually delivered a run for this definition.
+    assert.equal(scheduledVerification.scenarioVerified, false);
+    assert.equal(scheduledVerification.verification, null);
     assert.equal((await verify("manual")).scenarioVerified, false);
     const history = await handle.fetchHistory();
     assert.ok(history.events?.some(event => Number(event.activityTaskStartedEventAttributes?.attempt) === 2));

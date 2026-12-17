@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
+import type {IncomingMessage, ServerResponse} from "node:http";
 import test from "node:test";
 import {setTimeout as delay} from "node:timers/promises";
-import {Client, Connection} from "@temporalio/client";
+import {Client, Connection, ScheduleClient} from "@temporalio/client";
 import {loadConfig} from "../src/config.js";
 import {AgatStore} from "../src/database.js";
 import {createProcessRuntime, type ProcessScheduleSnapshot} from "../src/process-runtime.js";
@@ -13,7 +14,7 @@ import {cleanEnv, close, eventually, listen, processChild, within} from "./helpe
 const address = process.env.AGAT_TEST_TEMPORAL_ADDRESS;
 
 test("Temporal calendar skips a paused time and delivers a resumed run through the actual schedule",
-  {skip: !address, timeout: 110_000}, async () => {
+  {skip: !address, timeout: 135_000}, async t => {
     const taskQueue = "calendar-" + randomUUID();
     const config = {
       ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, authMode: "legacy" as const,
@@ -63,8 +64,8 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       const hour = new Intl.DateTimeFormat("en-GB", {timeZone: timezone, hour: "2-digit", hourCycle: "h23"});
       const calendar = {second: [first, second].map(t => new Date(t).getUTCSeconds()), minute: "*",
         hour: [...new Set([first, second].map(t => Number(hour.format(t))))]};
-      const save = (paused: boolean) => request<ProcessScheduleSnapshot>("PUT", "schedule",
-        {kind: "calendar", calendar, timezone, paused, input: "Scheduled fixture"});
+      const save = (paused: boolean, changes: Record<string, unknown> = {}) => request<ProcessScheduleSnapshot>("PUT", "schedule",
+        {kind: "calendar", calendar, timezone, paused, input: "Scheduled fixture", ...changes});
       const created = await save(true);
       assert.equal(created.paused, true);
       assert.equal(created.timezone, timezone);
@@ -114,15 +115,107 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       assert.equal(child.parentExecution?.workflowId, workflowId);
       assert.equal(child.parentExecution?.runId, firstExecutionRunId);
       assert.equal(child.status.name, "COMPLETED");
+      // The Schedule's view of parent completion is eventually consistent.
+      await eventually(async () => (await preflight()).scenarioVerified, "parent not confirmed by the Schedule");
       const proof = await preflight();
       assert.equal(proof.scenarioVerified, true);
       assert.equal(proof.verification?.instanceId, instance!.id);
       assert.equal(proof.verification?.runId, instance!.runId);
       assert.equal((await preflight("manual")).scenarioVerified, false);
       assert.equal(store.listProcessInstances().length, 1);
+      assert.equal(proof.queueable, false);
+      assert.equal(JSON.stringify(occurrence).includes("scheduleRevision"), false);
+      assert.equal(JSON.stringify(occurrence).includes(firstExecutionRunId), false);
+      assert.equal(proof.fingerprint, initial.fingerprint, "pause must preserve evidence");
+      // A direct start with the very same revision is not a Schedule action.
+      const copy = await client.workflow.start("agatScheduledProcessWorkflow", {
+        workflowId: "direct-" + randomUUID(), taskQueue, args: [saved.action.args![0]],
+      });
+      assert.equal((await within(copy.result(), "manual copy did not finish") as {status: string}).status, "completed");
+      assert.equal(store.listProcessInstances().length, 2);
+      assert.equal((await preflight()).verification?.instanceId, instance!.id);
+      // Force an edit to land between the stale resume's read and write.
+      const original = ScheduleClient.prototype.getHandle;
+      let raced = false;
+      const intercept = t.mock.method(ScheduleClient.prototype, "getHandle", function(this: ScheduleClient, target: string) {
+        const h = original.call(this, target);
+        const read = h.describe.bind(h);
+        h.describe = async () => {
+          const current = await read();
+          if (target === created.scheduleId && !raced) {
+            raced = true;
+            await save(true, {input: "Different input"});
+          }
+          return current;
+        };
+        return h;
+      });
+      try {
+        await request("PUT", "schedule", {kind: "calendar", calendar, timezone, paused: false, input: "Scheduled fixture"}, 409);
+      } finally { intercept.mock.restore(); }
+      assert.ok(raced);
+      const edited = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      assert.equal(edited.input, "Different input");
+      assert.equal(edited.paused, true);
+      assert.equal(edited.recentWorkflowIds[0], workflowId, "old action should still exist");
+      const changed = await preflight();
+      assert.notEqual(changed.fingerprint, proof.fingerprint);
+      assert.equal(changed.scenarioVerified, false);
+      await save(true);
+      const restored = await preflight();
+      assert.equal(restored.scenarioVerified, false, "restoring old settings creates a new revision");
+      let previous = restored;
+      for (const edit of [{timezone: "UTC"}, {timezone: "UTC", priority: 65},
+        {timezone: "UTC", priority: 65, calendar: {hour: 9, minute: 22}}]) {
+        await save(true, edit);
+        const next = await preflight();
+        assert.notEqual(next.fingerprint, previous.fingerprint);
+        assert.equal(next.scenarioVerified, false);
+        previous = next;
+      }
       await request("DELETE", "schedule", undefined, 204);
       await request("GET", "schedule", undefined, 404);
-      assert.equal((await preflight()).queueable, false);
+      const removed = await preflight();
+      assert.equal(removed.queueable, false);
+      assert.equal(removed.scenarioVerified, false);
+      await save(true);
+      assert.equal((await preflight()).scenarioVerified, false, "recreation is not delivery");
+      assert.equal(store.listProcessInstances().length, 2);
+
+      // Lose the terminal tick response after the coordinator committed
+      // completion. Neither an open nor a terminated parent proves delivery.
+      let drop: (() => void) | undefined;
+      let observed = false;
+      const capture = (req: IncomingMessage, res: ServerResponse) => {
+        if (req.url?.endsWith("/tick")) drop = () => res.destroy();
+      };
+      server.prependListener("request", capture);
+      const tick = store.temporalProcessTick.bind(store);
+      const loss = t.mock.method(store, "temporalProcessTick", (...args: Parameters<typeof tick>) => {
+        const state = tick(...args);
+        if (state?.status === "completed" && drop) { drop(); observed = true; }
+        return state;
+      });
+      try {
+        await request("POST", "schedule/trigger", {}, 202);
+        await eventually(() => observed, "no completed tick to interrupt");
+        const pending = await within(handle.describe(), "missing interrupted action", 5000);
+        const parentRun = pending.info.recentActions[0]!.action.workflow;
+        const interrupted = client.workflow.getHandle(parentRun.workflowId, parentRun.firstExecutionRunId);
+        assert.equal((await within(interrupted.describe(), "missing parent")).status.name, "RUNNING");
+        assert.equal(store.listProcessInstances().filter(item => item.status === "completed").length, 3);
+        assert.equal((await preflight()).scenarioVerified, false);
+        await within(interrupted.terminate("fixture lost terminal response"), "termination stalled");
+        const stopped = await within(interrupted.describe(), "termination unavailable");
+        assert.equal(stopped.status.name, "TERMINATED");
+        await eventually(async () => (await handle.describe()).raw.info?.recentActions?.some(
+          action => action.startWorkflowResult?.runId === parentRun.firstExecutionRunId
+            && action.startWorkflowStatus === stopped.status.code) === true, "termination not reflected in Schedule");
+        assert.equal((await preflight()).scenarioVerified, false);
+      } finally {
+        loss.mock.restore();
+        server.off("request", capture);
+      }
     } finally {
       try { await within(runtime.deleteProcessSchedule(id, "default"), "calendar cleanup did not finish", 5000); }
       finally {
