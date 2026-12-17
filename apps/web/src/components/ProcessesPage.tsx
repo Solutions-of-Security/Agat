@@ -1680,7 +1680,7 @@ export function ProcessesPage({
         <section className="process-executions-page"><header><div><h2>Выполнения процесса</h2><p>Выберите выполнение, чтобы увидеть пройденные шаги, вход и результат на схеме.</p></div><span>{selectedInstances.length} всего · {activeInstanceCount} активных</span></header><ProcessInstances instances={selectedInstances} busy={busy || !canRun} selectedInstanceId={selectedInstanceId} onSelect={(instance) => { setSelectedInstanceId(instance.id); setWorkspaceTab("schema"); }} onOpenRun={onOpenRun} onCancel={onCancel} onReplay={onReplay} /></section>
       </TabPanel>
       <TabPanel active={workspaceTab === "triggers"} idPrefix="process-workspace" tabId="triggers">
-        <ProcessReleasePanel canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
+        <ProcessReleasePanel key={selectedProcess?.id} canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
       </TabPanel>
       <TabPanel active={workspaceTab === "readiness"} idPrefix="process-workspace" tabId="readiness">
         {selectedProcess && workspaceTab === "readiness" ? <>
