@@ -14,7 +14,7 @@ import { currentLocalIdentity, identityAudit } from "./local-identity-context.js
 
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
-import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportReplayed } from "./product-usage-store.js";
+import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
 import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from "./data-policy-store.js";
 import { sanitizeProcessData } from "./process-sanitization.js";
@@ -9323,23 +9323,26 @@ export class AgatStore {
 
   deleteKnowledgeCollection(collectionId: string, projectId = "default"): boolean {
     const project = this.requireProject(projectId);
-    const row = this.db.prepare("SELECT name FROM knowledge_collections WHERE id = ? AND project_id = ?")
-      .get(collectionId, project) as Row | undefined;
-    if (!row) return false;
-    if (this.knowledgeCollectionUsedByActiveRun(project, collectionId)) {
-      throw new Error("Нельзя удалить collection, пока её использует активный запуск");
-    }
-    const protectedCollection = this.dataPolicies.collectionProtected(collectionId);
-    const result = this.db.prepare("DELETE FROM knowledge_collections WHERE id = ? AND project_id = ?")
-      .run(collectionId, project);
-    if (result.changes === 1) {
-      this.addEvent(null, null, null, "warn", "knowledge.collection.deleted", `Удалена коллекция «${String(row.name)}»`, {
-        projectId: project,
-        dataPolicy: protectedCollection ? "sensitive-v1" : null,
-        collectionId,
-      });
-    }
-    return result.changes === 1;
+    // Serialize the active-run check and deletion with guarded report submissions.
+    return this.transaction(() => {
+      const row = this.db.prepare(`SELECT name FROM knowledge_collections WHERE id = ? AND project_id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`)
+        .get(collectionId, project) as Row | undefined;
+      if (!row) return false;
+      if (this.knowledgeCollectionUsedByActiveRun(project, collectionId)) {
+        throw new Error("Нельзя удалить collection, пока её использует активный запуск");
+      }
+      const protectedCollection = this.dataPolicies.collectionProtected(collectionId);
+      const result = this.db.prepare("DELETE FROM knowledge_collections WHERE id = ? AND project_id = ?")
+        .run(collectionId, project);
+      if (result.changes === 1) {
+        this.addEvent(null, null, null, "warn", "knowledge.collection.deleted", `Удалена коллекция «${String(row.name)}»`, {
+          projectId: project,
+          dataPolicy: protectedCollection ? "sensitive-v1" : null,
+          collectionId,
+        });
+      }
+      return result.changes === 1;
+    });
   }
 
   ingestKnowledgeDocument(
@@ -9594,24 +9597,27 @@ export class AgatStore {
 
   deleteKnowledgeDocument(documentId: string, projectId = "default"): boolean {
     const project = this.requireProject(projectId);
-    const row = this.db.prepare(`
-      SELECT d.name, d.collection_id FROM knowledge_documents d
-      JOIN knowledge_collections c ON c.id = d.collection_id
-      WHERE d.id = ? AND c.project_id = ?
-    `).get(documentId, project) as Row | undefined;
-    if (!row) return false;
-    if (this.knowledgeCollectionUsedByActiveRun(project, String(row.collection_id))) {
-      throw new Error("Нельзя удалить document, пока его collection использует активный запуск");
-    }
-    const result = this.db.prepare("DELETE FROM knowledge_documents WHERE id = ?").run(documentId);
-    if (result.changes === 1) {
-      this.addEvent(null, null, null, "warn", "knowledge.document.deleted", `Удалён документ «${String(row.name)}»`, {
-        projectId: project,
-        collectionId: row.collection_id,
-        documentId,
-      });
-    }
-    return result.changes === 1;
+    // Serialize the active-run check and deletion with guarded report submissions.
+    return this.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT d.name, d.collection_id FROM knowledge_documents d
+        JOIN knowledge_collections c ON c.id = d.collection_id
+        WHERE d.id = ? AND c.project_id = ?${this.stateStoreDriver === "postgresql" ? " FOR NO KEY UPDATE OF c" : ""}
+      `).get(documentId, project) as Row | undefined;
+      if (!row) return false;
+      if (this.knowledgeCollectionUsedByActiveRun(project, String(row.collection_id))) {
+        throw new Error("Нельзя удалить document, пока его collection использует активный запуск");
+      }
+      const result = this.db.prepare("DELETE FROM knowledge_documents WHERE id = ?").run(documentId);
+      if (result.changes === 1) {
+        this.addEvent(null, null, null, "warn", "knowledge.document.deleted", `Удалён документ «${String(row.name)}»`, {
+          projectId: project,
+          collectionId: row.collection_id,
+          documentId,
+        });
+      }
+      return result.changes === 1;
+    });
   }
 
   previewReportFacts(raw: unknown, projectId: string) {
@@ -11057,6 +11063,35 @@ export class AgatStore {
       .run(project, installation.packId, installation.version, JSON.stringify(manifest), JSON.stringify(installation));
   }
 
+  // Only the unmodified CSV is eligible for the optional example.
+  // Check the original file, never its display name or a substring of the parsed text.
+  private hasReportExample(project: string, installation: ProcessPackInstallation): boolean {
+    if (!reportExampleAllowed(project) || installation.version !== 4 || installation.knowledgeCollectionIds.length !== 1) return false;
+    const documents = this.db.prepare(`SELECT d.original_sha256, d.status, d.media_type, d.extraction_state,
+      d.chunk_count, d.embedded_count FROM knowledge_collections c JOIN knowledge_documents d ON d.collection_id = c.id
+      WHERE c.id = ? AND c.project_id = ? LIMIT 2`).all(installation.knowledgeCollectionIds[0]!, project);
+    const doc = documents[0];
+    return documents.length === 1 && !!doc && doc.media_type === KNOWLEDGE_CSV_MEDIA_TYPE
+      && doc.original_sha256 === "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38"
+      && doc.status === "ready" && doc.extraction_state === "scope_recorded"
+      && Number(doc.chunk_count) > 0 && Number(doc.embedded_count) === Number(doc.chunk_count);
+  }
+
+  /** Called inside the submission transaction after the project and active pack are checked. */
+  requireReportExample(project: string, installation: ProcessPackInstallation): void {
+    const id = installation.knowledgeCollectionIds[0];
+    // An upload takes this collection lock before its project foreign key.
+    // Never wait behind it with the project already locked. Read the documents
+    // in a fresh statement after acquiring the lock, including earlier uploads.
+    if (!id || installation.knowledgeCollectionIds.length !== 1 ||
+      (this.stateStoreDriver === "postgresql" && !this.db.prepare(
+        "SELECT id FROM knowledge_collections WHERE id = ? AND project_id = ? FOR SHARE SKIP LOCKED").get(id, project))
+      || !this.hasReportExample(project, installation)) {
+      throw new BusinessReportDecisionError("report_example_changed",
+        "Учебная таблица изменилась или недоступна. Проверьте готовность ещё раз.", 409);
+    }
+  }
+
   preflightProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
@@ -11071,7 +11106,8 @@ export class AgatStore {
       }
       const preflight = this.preflightProcess(installation.processId, { version: installation.processVersion, knowledgeCollectionIds: installation.knowledgeCollectionIds }, project, context);
       if (!preflight) throw new Error("Установленный процесс удалён. Восстановите процесс из резервной копии проекта.");
-      return { manifest, installation, preflight, activeInstallation, changes };
+      return { manifest, installation, preflight, activeInstallation, changes,
+        ...(this.hasReportExample(project, installation) ? { example: "requests-csv.v1" as const } : {}) };
     }
     const agents = Object.fromEntries(manifest.roles.map((role) => [role.id, {
       id: `pack-${role.id}`, name: role.name, role: role.responsibility, system_prompt: role.systemPrompt,

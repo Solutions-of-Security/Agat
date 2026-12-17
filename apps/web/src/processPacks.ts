@@ -30,6 +30,7 @@ export interface ProcessPackCatalog {
   activeInstallation: ProcessPackInstallation | null;
 }
 export interface ProcessPackPreview {
+  example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];
 }

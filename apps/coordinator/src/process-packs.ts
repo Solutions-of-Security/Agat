@@ -202,6 +202,7 @@ export interface ProcessPackInstallation {
 export interface ProcessPackChange { section: string; before: unknown; after: unknown }
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackPreview {
+  example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];
 }

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { reportSample, reportSourceState, reportSetupProgress } from "../src/reportSetup.ts";
+import { reportPackRequest } from "../src/processPacks.ts";
+import { emptyReportTable, trialReport, unchangedReportFields, reportSample, reportSourceState, reportSetupProgress } from "../src/reportSetup.ts";
 
 const source = {documentCount: 1, readyDocuments: 1, chunkCount: 1, embeddedChunks: 1, pendingJobs: 0,
   name: "Private title", embeddingModel: "PRIVATE-MODEL", description: "https://server.invalid/report", id: "private-id"};
@@ -33,4 +34,16 @@ test("the sample is the exact plain CSV used by the local acceptance fixture", (
   assert.equal(createHash("sha256").update(reportSample).digest("hex"),
     "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38");
   assert.ok(reportSample.trim().split(/[,\n]/).every(cell => !/^[=+@-]/.test(cell)));
+});
+
+test("the example uses the normal report request and cannot overwrite an edited field", () => {
+  const {question, requirements, table} = trialReport;
+  const request = reportPackRequest(question, table, requirements);
+  assert.ok(request.input);
+  assert.ok(unchangedReportFields("", "", emptyReportTable));
+  for (const key of Object.keys(emptyReportTable)) {
+    assert.equal(unchangedReportFields("", "", {...emptyReportTable, [key]: "custom"}), false, key);
+  }
+  assert.equal(unchangedReportFields(" ", "", emptyReportTable), false);
+  assert.equal(unchangedReportFields("", "custom", emptyReportTable), false);
 });

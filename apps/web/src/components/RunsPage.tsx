@@ -146,7 +146,7 @@ export function RunsPage({
         </div>
       </div>
       {setup === projectId && canSetup && <Suspense fallback={<span role="status">Загружаем подсказки…</span>}>
-        <ReportSetupDialog canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
+        <ReportSetupDialog allowExample={overview.reportExampleAllowed !== false} canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
           onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />
       </Suspense>}
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>

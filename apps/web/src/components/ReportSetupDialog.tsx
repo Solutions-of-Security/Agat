@@ -5,6 +5,7 @@ import { Icon } from "./Icon";
 
 type Props = {
   canDesign: boolean;
+  allowExample: boolean;
   canStart: boolean;
   collections: KnowledgeCollection[];
   onlineNodes: number;
@@ -53,7 +54,7 @@ function TableExample() {
   </details>;
 }
 
-export function ReportSetupDialog({canDesign, canStart, collections, onlineNodes, onClose}: Props) {
+export function ReportSetupDialog({allowExample, canDesign, canStart, collections, onlineNodes, onClose}: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const {indexed, description, note} = reportSetupProgress(collections, canDesign, canStart, onlineNodes);
   useEffect(() => {
@@ -90,7 +91,7 @@ export function ReportSetupDialog({canDesign, canStart, collections, onlineNodes
         <a href="#knowledge" className={"button button--" + (indexed ? "secondary" : "primary")} onClick={onClose}>Открыть знания</a>
         <a href="#processes?packId=internal-report" className={"button button--" + (indexed ? "primary" : "secondary")} onClick={onClose}>Выбрать пакет</a>
       </div>}
-      {canDesign && <TableExample />}
+      {canDesign && (allowExample ? <TableExample /> : <p>Для учебной таблицы выберите отдельный проект вне пилота.</p>)}
       <Handoff note={note} />
     </div>
   </dialog>;

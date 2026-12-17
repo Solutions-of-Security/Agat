@@ -82,3 +82,14 @@ test("only verified, current accepted claims in the selected project can appear 
     assert.throws(() => verifiedReportFacts({ ...preview, ...part }, basis, "pilot"));
   }
 });
+
+test("only initial tracked tasks on the matching v4 offer to fill an example", () => {
+  const render = (version: number, tracked: boolean, previous?: ReportDecisionRecord) => renderToStaticMarkup(
+    createElement(ReportTaskForm, {installation: {...active, version}, tracked, previous, example: "requests-csv.v1",
+      preflight: null, onRun() {}}));
+  assert.match(render(4, true), /Заполнить пример/);
+  assert.doesNotMatch(render(3, true), /Заполнить пример/);
+  assert.doesNotMatch(render(4, false), /Заполнить пример/);
+  assert.doesNotMatch(render(4, true, decision), /Заполнить пример/);
+  assert.doesNotMatch(render(4, true, {...decision, decision: "rework_requested"}), /Заполнить пример/);
+});

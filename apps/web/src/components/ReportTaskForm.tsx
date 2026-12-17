@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
-import { isDocumentReportVersion, reportPackRequest, type ProcessPackInstallation } from "../processPacks";
+import { isDocumentReportVersion, reportPackRequest, type ProcessPackInstallation, type ProcessPackPreview } from "../processPacks";
+import { emptyReportTable, trialReport, unchangedReportFields } from "../reportSetup";
 import { tableFields, tableOperations, type ReportTable } from "../reportTable";
-import { reportTaskInput, requestUuid, verifiedReportReceipt } from "../reportTasks";
+import { reportTaskInput, requestUuid, sameInstallation, verifiedReportReceipt } from "../reportTasks";
 import { forgetReportRequest, type ReportObservation } from "../reportUsage";
 import { scenarioStartAllowed, type ScenarioPreflight } from "../scenarioPreflight";
 import type { ReportDecisionRecord } from "../types";
@@ -11,6 +12,8 @@ import type { ReportDecisionRecord } from "../types";
 type Mode = "now" | "queue";
 type Props = {
   installation: ProcessPackInstallation;
+  example?: ProcessPackPreview["example"];
+  onExamplePreview?: (preview: ProcessPackPreview) => void;
   preflight: ScenarioPreflight | null;
   onRun: (runId: string) => void | Promise<void>;
   previous?: ReportDecisionRecord;
@@ -19,17 +22,18 @@ type Props = {
   observation?: ReportObservation;
 };
 
-type PendingDelivery = { requestId: string; submissionId?: string };
+type PendingDelivery = { requestId: string; submissionId?: string; expectedExample?: "requests-csv.v1" };
 function readPending(key: string): PendingDelivery | null {
   try {
     // Older versions allocated a unique request UUID at submit time.
     const parts = sessionStorage.getItem(key)?.split(":");
-    if (!parts || parts.length > 2 || !parts.every(value => requestUuid.test(value))) return null;
-    return { requestId: parts[0]!, submissionId: parts[1] };
+    if (!parts || parts.length > 3 || !parts.slice(0, 2).every(value => requestUuid.test(value))) return null;
+    if (parts.length === 3 && parts[2] !== "requests-csv.v1") return null;
+    return { requestId: parts[0]!, submissionId: parts[1], expectedExample: parts[2] === "requests-csv.v1" ? parts[2] : undefined };
   } catch { return null; }
 }
 function storePending(key: string, delivery: PendingDelivery) {
-  try { sessionStorage.setItem(key, delivery.requestId + ":" + delivery.submissionId); }
+  try { sessionStorage.setItem(key, delivery.requestId + ":" + delivery.submissionId + (delivery.expectedExample ? ":" + delivery.expectedExample : "")); }
   catch { /* The mounted form also retains both IDs in memory. */ }
 }
 function clearPending(key: string, requestId: string) {
@@ -68,7 +72,7 @@ function ReportTableFields({ table, onChange, disabled }: { table: ReportTable; 
 }
 
 // Mount a distinct form for each installation and decision. Never persist the request text.
-export function ReportTaskForm({ installation, preflight, previous, disabled, tracked = true, onRun, observation }: Props) {
+export function ReportTaskForm({ installation, example, onExamplePreview, preflight, previous, disabled, tracked = true, onRun, observation }: Props) {
   const { processId } = installation;
   const [project] = useState(activeProjectId);
   const key = `agat.pending-report.v1:${project}:${processId}:${previous?.id ?? "new"}`;
@@ -76,10 +80,22 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
   const [period, setPeriod] = useState("");
   const [requirements, setRequirements] = useState("");
   const [sourceTerms, setSourceTerms] = useState("");
-  const [table, setTable] = useState<ReportTable>({ sheet: "CSV", groupColumn: "", group: "", periodColumn: "",
-    firstPeriod: "", secondPeriod: "", valueColumn: "", operation: "percent_change" });
-  const [mode, setMode] = useState<Mode>("now");
+  const [table, setTable] = useState<ReportTable>(emptyReportTable);
   const [pending, setPending] = useState(() => tracked ? readPending(key) : null);
+  const [usedExample, setUsedExample] = useState(() => pending?.expectedExample === "requests-csv.v1" && installation.version === 4 && !previous);
+  const focusExample = useRef(false);
+  const questionField = useRef<HTMLTextAreaElement>(null);
+  const exampleCheck = useRef<AbortController | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [rejectedPreview, setRejectedPreview] = useState<ScenarioPreflight | null>(null);
+  useEffect(() => () => exampleCheck.current?.abort(), [preflight, example, disabled, project]);
+  useEffect(() => {
+    if (focusExample.current && !verifying) {
+      focusExample.current = false;
+      questionField.current?.focus();
+    }
+  }, [verifying]);
+  const [mode, setMode] = useState<Mode>("now");
   const requestId = pending?.requestId ?? null;
   const [checking, setChecking] = useState(Boolean(requestId));
   const [uncertain, setUncertain] = useState(false);
@@ -92,13 +108,51 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
   const rework = previous?.decision === "rework_requested";
   const usage = tracked && !rework ? observation : undefined;
   const [resetDraft, setResetDraft] = useState(false);
-  const frozen = disabled || busy || checking || uncertain || !!runId;
-  const ready = !frozen && request.input && scenarioStartAllowed(preflight, mode);
+  const frozen = disabled || busy || checking || uncertain || !!runId || verifying;
+  const refreshRequired = Boolean(preflight && rejectedPreview === preflight);
+  const matchesExample = installation.version === 4 && example === "requests-csv.v1";
+  const sourceChanged = usedExample && !matchesExample;
+  const ready = !frozen && !sourceChanged && !refreshRequired && request.input && scenarioStartAllowed(preflight, mode);
+  const restoringExample = usedExample && pending?.expectedExample === "requests-csv.v1" && !checking && !uncertain;
+  const offerExample = matchesExample && !refreshRequired && tracked && !previous && !runId
+    && ((!usedExample && !requestId) || restoringExample)
+    && unchangedReportFields(question, requirements, table);
 
-  function beginTask() {
+  async function fillExample() {
+    if (!offerExample || frozen || !preflight || project !== activeProjectId() || exampleCheck.current) return;
+    const controller = new AbortController();
+    exampleCheck.current = controller;
+    setVerifying(true);
+    try {
+      const usageRequestId = usage?.started() ? await usage.ensure() : undefined;
+      if (controller.signal.aborted || project !== activeProjectId()) return;
+      const current = await api.previewProcessPack(installation.packId, {version: 4, manifestSha256: installation.manifestSha256,
+        model: installation.model, knowledgeCollectionIds: installation.knowledgeCollectionIds, usageRequestId}, controller.signal);
+      if (controller.signal.aborted || project !== activeProjectId()) return;
+      if (current.example !== "requests-csv.v1" || !sameInstallation(installation, current.installation)
+        || !sameInstallation(installation, current.activeInstallation)) {
+        setRejectedPreview(preflight);
+        return;
+      }
+      onExamplePreview?.(current);
+      beginTask(current.preflight);
+      focusExample.current = true;
+      setQuestion(trialReport.question);
+      setRequirements(trialReport.requirements);
+      setTable(trialReport.table);
+      setUsedExample(true);
+    } catch {
+      if (!controller.signal.aborted) setRejectedPreview(preflight);
+    } finally {
+      exampleCheck.current = null;
+      if (live.current) setVerifying(false);
+    }
+  }
+
+  function beginTask(snapshot = preflight) {
     if (!usage || usage.started() || frozen || requestId || project !== activeProjectId()) return;
     void usage.ensure().then(id => {
-      if (!id || !live.current || !preflight?.blockers.length || project !== activeProjectId()) return;
+      if (!id || !live.current || !snapshot?.blockers.length || project !== activeProjectId()) return;
       // Ask the coordinator to confirm blockers. Never send client diagnoses.
       return api.previewProcessPack(installation.packId, { version: installation.version, manifestSha256: installation.manifestSha256,
         model: installation.model, knowledgeCollectionIds: installation.knowledgeCollectionIds, usageRequestId: id });
@@ -161,7 +215,8 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
       uuid = requestId ?? await usage?.ensure() ?? crypto.randomUUID();
       if (!live.current || project !== activeProjectId()) return;
       const payload = reportTaskInput(installation, request.input, mode, uuid, previous);
-      const delivery = { requestId: uuid, submissionId: crypto.randomUUID() };
+      const delivery: PendingDelivery = { requestId: uuid, submissionId: crypto.randomUUID() };
+      if (usedExample) delivery.expectedExample = "requests-csv.v1";
       storePending(key, delivery); setPending(delivery);
       const receipt = verifiedReportReceipt(await api.startReportTask(processId, { ...payload, ...delivery }), previous);
       await open(receipt.runId, uuid);
@@ -178,7 +233,8 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
         setError("Нет подтверждения отправки. Проверьте, создан ли запуск.");
       } else {
         if (uuid) { clearPending(key, uuid); setPending(null); }
-        setError(cause instanceof Error ? cause.message : "Не удалось запустить отчёт");
+        if (usedExample && cause instanceof ApiError && cause.code === "report_example_changed") setRejectedPreview(preflight);
+        else setError(cause instanceof Error ? cause.message : "Не удалось запустить отчёт");
       }
     } finally {
       locked.current = false;
@@ -190,7 +246,7 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
     return <p role="alert">Для этой версии отчёта обновите приложение.</p>;
   }
   return <section className={installation.version === 4 ? "process-pack__request process-pack__request--table" : "process-pack__request"}
-    aria-label="Задание для отчёта" aria-busy={checking || busy} onChangeCapture={beginTask}>
+    aria-label="Задание для отчёта" aria-busy={checking || busy} onChangeCapture={() => beginTask()}>
     <h4>{rework ? "Исправление отчёта" : previous ? "Новый отчёт по этим документам" : "Задача по своим документам"}</h4>
     {usage ? <small className="muted">В проекте учитываются начало задачи, запуск, открытие отчёта и решение. Текст задания и документа в эти события не входит.</small> : null}
     {usage?.hasDraft() && !resetDraft && !requestId && !runId ? <div>
@@ -205,7 +261,16 @@ export function ReportTaskForm({ installation, preflight, previous, disabled, tr
     {runId ? <div><p role="status">Задание уже отправлено.</p>
       <button type="button" className="button" disabled={busy} onClick={() => void open(runId, requestId)}>Открыть запуск</button></div> : <>
       {requestId && !checking && !busy && !uncertain && !error ? <p role="status">Сервер пока не подтвердил запуск. Проверьте задание и отправьте его повторно с тем же номером запроса.</p> : null}
-      <label className="field"><span>Вопрос для отчёта</span><textarea aria-label="Вопрос для отчёта" value={question} maxLength={8000} rows={3} disabled={frozen} onChange={event => setQuestion(event.target.value)} /></label>
+      {refreshRequired && <p role="alert" className="form-error">Учебная таблица изменилась или недоступна. Нажмите «Проверить снова» в блоке готовности.</p>}
+      {offerExample && <div className="report-example">
+        <p>На последней проверке в коллекции была только учебная таблица. Заполните вопрос и параметры сравнения за январь и февраль. Проверьте их перед запуском.</p>
+        <button type="button" className="button button--secondary" disabled={frozen || !preflight} onClick={() => void fillExample()}>{verifying ? "Проверяем таблицу…" : restoringExample ? "Восстановить пример" : "Заполнить пример"}</button>
+      </div>}
+      {usedExample && !offerExample && preflight && !disabled && !refreshRequired && !checking && !uncertain && (sourceChanged ? <div className="report-example">
+        <p role="alert">Состав или готовность источников изменились. Проверьте документы и задание перед запуском.</p>
+        <button type="button" className="button button--secondary" disabled={frozen} onClick={() => setUsedExample(false)}>Продолжить со своими данными</button>
+      </div> : <p role="status">Поля заполнены по учебной таблице. Можно изменить их перед запуском.</p>)}
+      <label className="field"><span>Вопрос для отчёта</span><textarea ref={questionField} aria-label="Вопрос для отчёта" value={question} maxLength={8000} rows={3} disabled={frozen} onChange={event => setQuestion(event.target.value)} /></label>
       {installation.version === 4 ? <ReportTableFields table={table} onChange={setTable} disabled={frozen} />
         : <label className="field"><span>Период документов</span><input value={period} maxLength={160} disabled={frozen} onChange={event => setPeriod(event.target.value)} /></label>}
       {installation.version === 3 ? <label className="field"><span>Метки в источнике</span>

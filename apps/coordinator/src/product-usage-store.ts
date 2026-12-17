@@ -91,6 +91,12 @@ function scope(auth: Actor, requestId: string) {
   return { projectId, participantKey: reportParticipant(auth, key), sample, cohortId, requestKey };
 }
 
+// Keep training out of the real cohort project, even for a non-participant
+// or a server with an incomplete roster. No sample label is taken from the UI.
+export function reportExampleAllowed(projectId: string) {
+  return !(process.env.AGAT_REPORT_USAGE_SAMPLE === "real" && process.env.AGAT_REPORT_USAGE_PROJECT === projectId);
+}
+
 export function reportUsageEnabled(auth: Actor) {
   return scope(auth, "") !== null;
 }
