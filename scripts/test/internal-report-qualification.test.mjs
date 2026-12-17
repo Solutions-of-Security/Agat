@@ -162,6 +162,76 @@ test("citations must resolve to both ingested sources on each real model stage",
   }
 });
 
+test("a correct formula cannot mask a second contradictory calculation or a wrong unit", () => {
+  for (const [name, value, state] of [
+    ["julyAverage", golden.replace("= 4 ч", "= 4 ч или 5 ч"), "conflict"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4 ч или 4 дня"), "conflict"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4 ч или 4 ч или − 4 ч"), "conflict"],
+    ["augustAverage", golden.replace("= 3 ч", "= 3 ч/заявку или 3,01 ч"), "conflict"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8% или 0.09"), "conflict"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8%\nили 0,08000000000000001"), "conflict"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8% или 0.08\n‰"), "conflict"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8% или 0.08/2"), "unsupported_expression"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4%"), "wrong_unit"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4 дня"), "wrong_unit"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4 / 2 ч"), "unsupported_expression"],
+    ...[":", "÷", "∕", "⁄"].map(op => ["julyAverage", golden.replace("= 4 ч", "= 4 " + op + " 2 ч"), "unsupported_expression"]),
+    ["julyAverage", golden + " 400/100=4 ч,400/100=44 ч", "conflict"],
+    ["julyAverage", golden + " 400/100=− 2 ч", "conflict"],
+    ["augustAverage", golden + " ,360/120=3 %", "conflict"],
+    ["julyReopened", golden + " ,8/100=0.08 %", "conflict"],
+    ["augustReopened", golden + " ,6/120=5 ‰", "conflict"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4 ‰"), "wrong_unit"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4\n%"), "wrong_unit"],
+    ["julyAverage", golden.replace("= 4 ч", "= 4\n‰"), "wrong_unit"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08\n%"), "wrong_unit"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08\n= 9%"), "unsupported_expression"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08 или 9%"), "conflict"],
+    ["augustReopened", golden.replace("6 / 120 * 100 = 5%", "6 / 120 = 5% или 55%"), "conflict"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08 ‰"), "wrong_unit"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0.08 часа"), "wrong_unit"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0.08 = 9%"), "unsupported_expression"],
+    ["augustAverage", golden.replace("= 3 ч", "= 3.1 ч"), "wrong_value"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08%"), "wrong_unit"],
+    ["augustReopened", golden.replace("6 / 120 * 100 = 5%", "6 / 120 = 5"), "wrong_unit"],
+    ["julyReopened", golden.replace("8 / 100 * 100 = 8%", "8 / 100 * 100 = 0,08"), "wrong_unit"],
+    ["julyAverage", golden + " 400/100=44 ч", "conflict"],
+    ["augustReopened", "6/120 = 4%. " + golden, "conflict"],
+    ["julyAverage", golden.replace("400 /", "-400 /"), "not_found"],
+    ["julyReopened", golden.replace("8 / 100 * 100", "(8 / 100) * 100"), "other_notation"],
+    ["augustReopened", golden.replace("6 / 120 * 100", "6 ÷ 120 × 100"), "other_notation"],
+    ["augustAverage", golden.replace("360 / 120 = 3 ч", "360 / 120"), "no_result"],
+    ["julyAverage", golden.replace("400 / 100 = 4 ч", "4 ч"), "not_found"],
+  ]) {
+    const report = reportRubric(value);
+    assert.equal(report.passed, false, name + " / " + state);
+    assert.equal(report.criteria[name], false);
+    assert.equal(report.formulas[name], state);
+  }
+  for (const text of [golden, golden + " 400 / 100 = 4 ч",
+    golden.replace("= 4 ч", "= 4,000 ч"),
+    golden.replace("= 4 ч", "= 4 ч или 4,00 часа"),
+    golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8% или 0,0800"),
+    golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8% или 0.08 или 8%"),
+    golden.replace("= 4 ч", "= 4 ч/заявку"),
+    golden.replace("= 4 ч", "= 4 часа / заявку"),
+    golden.replace("4 ч; 360", "4 ч\n- 360"),
+    golden.replace("8%; 6", "8%\n* Август: 6"),
+    golden.replace("4 ч; 360", "4\nАвгуст: 360"),
+    golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08 или 8%"),
+    golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 8\n%"),
+    golden.replace("6 / 120 * 100 = 5%", "6 / 120 = 0.05 или 5,0%"),
+    golden.replace("8 / 100 * 100 = 8%", "8 / 100 = 0,08"),
+    golden.replace("6 / 120 * 100 = 5%", "6 / 120 × 100% = 5%"),
+    golden.replace("400 / 100", "\\frac{400}{100}")]) {
+    const report = reportRubric(text);
+    assert.equal(report.passed, true);
+    assert.deepEqual(Object.values(report.formulas), Array(4).fill("verified"));
+  }
+  const receipt = reportRubric(golden + " PRIVATE 400/100=9007199254740993");
+  assert.doesNotMatch(JSON.stringify(receipt.formulas), /PRIVATE|900719/);
+});
+
 test("synthetic rubric rejects wrong numbers, percentage-point confusion and absent limitations", () => {
   assert.equal(reportRubric(golden).passed, true);
   assert.equal(reportRubric(golden.replace("(−25%)", "(сократилось на 25%)")).passed, true);

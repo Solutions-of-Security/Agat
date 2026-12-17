@@ -363,7 +363,7 @@ async function main() {
   try {
     await check("report", () => {
       const rubric = reportRubric(reviewer.output);
-      // Only booleans and numeric tokens leave the model output buffer.
+      // Export only known criteria, formula status codes and bounded numeric observations.
       result.reportRubric = rubric;
       requireEvidence(rubric.passed, "REPORT_RUBRIC_FAILED");
       return { outputSha256: sha256(reviewer.output), criteria: rubric.criteria };
