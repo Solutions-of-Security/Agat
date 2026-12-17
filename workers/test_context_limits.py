@@ -66,6 +66,63 @@ class ContextLimitTests(unittest.TestCase):
             self.retrieve()
         self.model.embed.assert_called_once()
 
+    def test_verified_transform_input_is_embedded_once_but_both_copies_reach_chat(self):
+        text = "я" * 700
+        self.group["embeddingModel"] = "embeddinggemma"
+        self.lease["run"]["input"] = text
+        self.lease["agent"]["systemPrompt"] = "Compare"
+        self.lease["context"] = [{"agentName": "older", "output": "other"},
+                                 {"agentName": "transform", "output": text}]
+        self.knowledge["inputFromLastTransform"] = True
+        with patch.object(self.model, "_chat", return_value={"content": "done"}) as chat:
+            self.assertEqual(self.model.complete(self.lease, "local"), "done")
+        self.assertEqual(self.model.embed.call_args.args[1], [text + "\n\nother"])
+        message = chat.call_args.args[1][1]["content"]
+        self.assertEqual(message.count(text), 2)
+        self.assertIn("other", message)
+        self.assertEqual(self.lease["context"][-1]["output"], text)
+
+    def test_only_a_certified_exact_final_copy_changes_the_query(self):
+        for flag, last, expected in [
+            (True, "q", "q\n\nq\n\nother"),
+            (True, "Q", "q\n\nq\n\nother\n\nQ"),
+            (True, "q ", "q\n\nq\n\nother\n\nq"),
+            (False, "q", "q\n\nq\n\nother\n\nq"),
+            (1, "q", "q\n\nq\n\nother\n\nq"),
+        ]:
+            with self.subTest(flag=flag, last=last):
+                self.knowledge["inputFromLastTransform"] = flag
+                self.lease["context"] = [{"output": "q"}, {"output": "other"}, {"output": last}]
+                self.retrieve()
+                self.assertEqual(self.model.embed.call_args.args[1], [expected])
+
+    def test_transform_alias_never_changes_protected_or_legacy_requests(self):
+        self.lease["context"] = [{"output": "q"}]
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], ["q\n\nq"])
+        self.knowledge["inputFromLastTransform"] = True
+        self.lease["dataPolicy"] = {"version": 1}
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], ["q\n\nq"])
+        del self.lease["dataPolicy"]
+        self.knowledge["embeddingProtection"] = {"models": ["other"]}
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], ["q\n\nq"])
+
+    def test_duplicate_does_not_bypass_context_or_model_limits(self):
+        self.knowledge["inputFromLastTransform"] = True
+        self.group["embeddingModel"] = "embeddinggemma"
+        for text, code in [("x" * 25000, "retrieval_query"), ("я" * 1021, "embedding_input")]:
+            self.lease["run"]["input"] = text
+            self.lease["context"] = [{"output": text}]
+            with self.assertRaisesRegex(ContextLimitExceeded, code):
+                self.retrieve()
+        self.lease["context"] = [{"output": None}]
+        with self.assertRaisesRegex(RuntimeError, "Malformed retrieval query output"):
+            self.retrieve()
+        self.model.embed.assert_not_called()
+        self.coordinator.knowledge_search.assert_not_called()
+
     def test_retrieved_text_cannot_be_silently_replaced_or_dropped(self):
         self.coordinator.knowledge_search.return_value = {"hits": [hit(7, 8000)]}
         self.assertIn("[K7] doc\n" + "x" * 8000, self.retrieve())

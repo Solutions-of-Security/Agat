@@ -103,8 +103,30 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
     }
     return { runId, id, calculation, report, complete, copyMarker: copy?.marker, retry };
   }
-  return { store, install, start, documentId, additional };
+  return { store, install, start, documentId, additional, node, input };
 }
+
+test("only the last adjacent transform on this token can supply the retrieval input", async t => {
+  for (const change of [null, "stage_kind = 'agent'", "process_token_id = NULL", "process_token_id = 'another'",
+    "output = output || ' '", "position = position - 2"]) {
+    const { store, install, node, input } = await setup(t);
+    const installed = install(4);
+    const instance = store.startProcess(installed.processId, { input, startMode: "queue" })!;
+    const runId = String(instance.runId);
+    if (change) {
+      const update = store.db.prepare(`UPDATE stages SET ${change} WHERE run_id = ? AND stage_kind = 'transform'`);
+      assert.equal(update.run(runId).changes, 1);
+    }
+    const lease = store.leaseNext(node)!;
+    assert.equal(lease.run.id, runId);
+    assert.equal(lease.context.length, 1);
+    assert.equal(lease.knowledge.inputFromLastTransform, change ? undefined : true, String(change));
+    const event = store.listEvents(0, 1000).find(e => e.runId === runId && e.type === "trace.input");
+    const knowledge = event?.data?.knowledge as Record<string, unknown>;
+    assert.equal(knowledge.inputFromLastTransform, lease.knowledge.inputFromLastTransform);
+    assert.deepEqual(event?.data?.context, lease.context);
+  }
+});
 
 test("v4 activation and rollback keep v1–v3 digests and the running table contract intact", async t => {
   assert.deepEqual([1, 2, 3].map(version => getInternalReportPack(version).manifestSha256), [

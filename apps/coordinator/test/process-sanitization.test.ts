@@ -95,6 +95,28 @@ test("input sanitization removes raw history from leases, traces and template in
   assert.equal(restored.getRun(String(instance.runId))!.status, "completed");
 });
 
+test("a sanitized transform with a searchable collection never authorizes sharing its input", () => {
+  const { store, agentId } = fixture();
+  const embeddingModel = "test-embed";
+  const collection = String(store.createKnowledgeCollection({ name: "context", embeddingModel }).id);
+  const worker = store.registerNode({ enrollmentToken: "test", name: "indexed", platform: "test",
+    models: ["model"], embeddingModels: [embeddingModel] }).id;
+  store.ingestKnowledgeDocument(collection, { name: "test", content: "Public text" });
+  const job = store.leaseKnowledgeEmbedding(worker)!;
+  store.completeKnowledgeEmbedding(worker, job.leaseId, job.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+  const instance = start(store, graph(clean(), node("copy", "transform", { template: "{{ lastOutput }}" }),
+    node("agent", "agent", {agentId})), source, { knowledgeCollectionIds: [collection] });
+  const lease = store.leaseNext(worker)!;
+  assert.equal(lease.run.id, instance.runId);
+  assert.deepEqual(lease.knowledge.groups.map(g => g.collectionIds), [[collection]]);
+  assert.match(lease.run.input, /PERSON_001/);
+  assert.deepEqual(lease.context, []);
+  assert.equal(lease.knowledge.inputFromLastTransform, undefined);
+  const event = store.listEvents(0, 1000).find(e => e.runId === instance.runId && e.type === "trace.input");
+  assert.ok(event?.data?.knowledge);
+  assert.doesNotMatch(JSON.stringify(event.data), /inputFromLastTransform|Анна|user@|Пример/);
+});
+
 test("output sanitization feeds the next agent and cleans the original template input as well", () => {
   const f = fixture();
   const instance = start(f.store, graph(node("first", "agent", { agentId: f.agentId }), clean("clean", { source: "last_output", format: "json" }),

@@ -13271,6 +13271,7 @@ export class AgatStore {
             s.attempt,
             s.max_attempts,
             s.process_node_id,
+            s.process_token_id,
             s.stage_kind,
             s.stage_input,
             s.activity_json,
@@ -13530,7 +13531,8 @@ export class AgatStore {
 
       const context = this.db
         .prepare(`
-          SELECT a.name AS fallback_agent_name, s.agent_snapshot_json, s.output
+          SELECT a.name AS fallback_agent_name, s.agent_snapshot_json, s.output,
+                 s.stage_kind, s.process_token_id, s.position
           FROM stages s
           JOIN agents a ON a.id = s.agent_id
           WHERE s.run_id = ? AND s.position < ? AND s.status = 'completed'
@@ -13541,6 +13543,16 @@ export class AgatStore {
         agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
         output: String(row.output ?? ""),
       }));
+      // Only the immediately preceding transform of this token can alias the
+      // next stage's input. Preserve history for the prompt and for auditing.
+      const previous = context.at(-1);
+      if (knowledge.groups.length && !knowledge.embeddingProtection && !dataPolicy && !sanitization
+        && candidate.stage_kind === "agent" && candidate.process_node_id && candidate.process_token_id
+        && typeof candidate.stage_input === "string" && candidate.stage_input.length > 0
+        && previous?.stage_kind === "transform" && previous.process_token_id === candidate.process_token_id
+        && Number(previous.position) + 1 === Number(candidate.position) && previous.output === candidate.stage_input) {
+        knowledge.inputFromLastTransform = true;
+      }
       const rawActivity = parseJson<Record<string, unknown>>(candidate.activity_json, {});
       let decisionShadow: DecisionShadowLease | undefined;
       if (candidate.stage_kind === "agent" && rawActivity.decisionShadowConfig && !rawActivity.decisionShadowObservation) {
@@ -13654,6 +13666,7 @@ export class AgatStore {
           context: contextSnapshot,
           knowledge: {
             collectionIds: knowledge.groups.flatMap((group) => group.collectionIds),
+            ...(knowledge.inputFromLastTransform ? { inputFromLastTransform: true } : {}),
             memoryIds: knowledge.memory.map((entry) => entry.id),
           },
         },

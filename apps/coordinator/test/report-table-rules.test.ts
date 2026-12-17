@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { getInternalReportPack } from "../src/process-packs.js";
-import { citationPlan } from "./report-citation-trial.js";
+import { citationPlan, citationSummary } from "./report-citation-trial.js";
 import { selectionSample } from "./knowledge-table-selection-fixtures.js";
 import { activeWindow, observeTrial, waitForTrial } from "./report-trial-runtime.js";
 import { extractCsv, extractXlsx } from "../src/knowledge-tables.js";
@@ -197,15 +197,42 @@ for (const format of ["csv", "xlsx"] as const) {
       }
     }
 
-    const citations = JSON.parse(readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-17/citation-results.json",
-      import.meta.url), "utf8"));
-    for (const mode of ["guided", "brief"] as const) {
+    for (const [file, mode] of [["citation", "guided"], ["citation", "brief"], ["retrieval", "guided"]] as const) {
+      const citations = JSON.parse(readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-17/" + file + "-results.json",
+        import.meta.url), "utf8"));
+      assert.equal(citations.qualification, false);
+      assert.equal(citations.humanReview, false);
+      assert.equal(citations[mode].length, 2);
       const schedule = citationPlan("table-" + format, sample.input, plan.planSha256, mode);
       const { setup, trials } = citations[mode].find((g: {setup: {suite: string}}) => g.setup.suite === "table-" + format);
+      assert.equal(setup.planSha256, plan.planSha256);
+      assert.equal(setup.citationPlanSha256, schedule.citationPlanSha256);
       assert.equal(setup.profile, pack.manifestSha256);
       assert.equal(setup.sourceSha256, hash(sample.bytes));
       assert.deepEqual(setup.inventoryBefore, models);
+      const summary = citationSummary(schedule, trials);
+      if (file === "retrieval") {
+        assert.ok(summary.pairs.every(pair => pair.sameEvidence === (format === "csv")));
+        assert.equal(summary.control.passed + summary.guided.passed, 0);
+      }
       for (const [i, trial] of trials.entries()) {
+        if (file === "retrieval") {
+          assert.equal(trial.stageAttempt, 1);
+          assert.equal(trial.fullEvidence, true);
+          assert.equal(trial.verifiedSources, true);
+          assert.equal(trial.status, "failed");
+          assert.equal(trial.windowVerified, format === "csv" || i !== 0);
+          const limit = trial.arm === "guided" ? "model_input" : format === "xlsx" && i === 1 ? "model_output" : undefined;
+          assert.equal(trial.contextLimit, limit);
+          assert.equal(trial.matched, !limit);
+          assert.deepEqual(trial.codes, limit ? [] : ["table_citation_mismatch"]);
+          assert.deepEqual(trial.chunkOrdinals, format === "csv" ? [0, 49, 147]
+            : trial.arm === "control" ? [0, 62, 184] : [0, 184, 62]);
+          if (!limit) {
+            assert.equal(trial.citations.coversValues, true);
+            assert.deepEqual([...trial.citations.calculationRefs].sort(), ["K2", "K3"]);
+          }
+        }
         if (trial.contextLimit === "embedding_input") {
           assert.deepEqual(trial.chunkOrdinals, []);
           assert.deepEqual(trial.sourceChunks, []);

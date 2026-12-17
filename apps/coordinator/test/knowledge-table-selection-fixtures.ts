@@ -71,6 +71,8 @@ export async function checkSelectedCells(first: AgatStore, second: AgatStore, fo
       version: 4, knowledgeCollectionIds: [collection] }, project).installation!;
     const instance = first.startProcess(installed.processId, { input: sample.input, startMode: "queue" }, project)!;
     const lease = first.leaseNext(worker.id)!;
+    assert.equal(lease.knowledge.inputFromLastTransform, true);
+    assert.equal(lease.context.at(-1)?.output, lease.run.input);
     assert.equal(lease.run.id, instance.runId);
     const { hits } = second.searchKnowledge(worker.id, lease.leaseId, {
       queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 3 }],
