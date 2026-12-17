@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { unzipSync } from "fflate";
+import { reportDocxText } from "./report-kit-docx.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright";
 import { expect } from "@playwright/test";
@@ -136,9 +136,7 @@ async function requestReport(page, runtime, repeat = false) {
 }
 
 async function exportText(bytes, format) {
-  if (format === "docx") {
-    return Buffer.from(unzipSync(bytes)["word/document.xml"]).toString().replace(/<[^>]+>/g, "");
-  }
+  if (format === "docx") return reportDocxText(bytes);
   assert.equal(bytes.subarray(0, 5).toString(), "%PDF-");
   const {getDocument} = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const task = getDocument({data: Uint8Array.from(bytes), disableFontFace: true, useSystemFonts: false, stopAtErrors: true, verbosity: 0});

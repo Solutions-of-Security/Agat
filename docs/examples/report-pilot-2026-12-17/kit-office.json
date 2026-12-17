@@ -1,0 +1,68 @@
+{
+  "revision": "777e4459a3e8eac3bec1d31013af129dea38dd60",
+  "node": "v24.24.0",
+  "python": "3.12.16",
+  "platform": "darwin",
+  "arch": "arm64",
+  "ollama": "0.40.22",
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+    },
+    {
+      "name": "embeddinggemma:latest",
+      "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+    }
+  ],
+  "runtimeSha256": "82e1c4c7dff88e50aa98a036c6a335fb5f9d9ee50d6ef1e7f16e6b3c880439aa",
+  "schema": 42,
+  "chrome": "159.0.8154.107",
+  "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+  "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+  "times": {
+    "preflight": 1,
+    "setup": 1794,
+    "login": 2841,
+    "grant": 3321,
+    "operator": 3750,
+    "collection": 3942,
+    "install": 5003,
+    "request": 7502,
+    "generation": 7827,
+    "draft": 27741,
+    "allowSave": 27742,
+    "downloads": 28947,
+    "decision": 29406,
+    "restart": 30541,
+    "repeat": 31918,
+    "secondGeneration": 33180,
+    "secondDraft": 50413,
+    "revoke": 50413,
+    "stored": 51798
+  },
+  "usage": [
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 741,
+      "hits": 1,
+      "dimensions": 768
+    },
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 678,
+      "hits": 1,
+      "dimensions": 768
+    }
+  ],
+  "downloads": {
+    "docx": "ad4962a68f9016a6e213ffbdafcae399baae43a95c5e13b9e195b8987bd06f71",
+    "pdf": "ce1247de893b5784a079ab17d11a54490817cd15404fee71f05ec9a499e6dd4d"
+  },
+  "saved": "c9720dd8a82924a36b3d0c62ab45bf3a897dcb85fb6208d8e418e874711ab796",
+  "revoked": "cancelled",
+  "synthetic": true,
+  "humanReview": false
+}
