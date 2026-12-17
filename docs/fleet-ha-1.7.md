@@ -4,7 +4,7 @@
 
 Релиз 1.7 переводит state plane coordinator с single-writer SQLite на поддерживаемый PostgreSQL backend и разрешает несколько coordinator replicas внутри одной региональной HA-cell. В той же транзакционной границе появились project queues/quotas, residency placement, реестр подписанных worker releases, deterministic staged rollout и durable audit outbox для SIEM.
 
-Это исторический release contract для локального и staging-контура. Post-1.7 production-readiness этапы уже добавили offline migrator, DDL-free migration boundary, managed PostgreSQL evidence gates, S3-compatible artifact authority, residency-aware region-loss DR и текущую schema v25 с OCI/SLSA/runtime attestation и SIEM retention/DLQ. Актуальные контракты и оставшиеся deployment qualifications отражены в [roadmap](./roadmap.md). Одиночный PostgreSQL pod в Docker Desktop по-прежнему не является production HA.
+Это исторический release contract для локального и staging-контура. Post-1.7 production-readiness этапы уже добавили offline migrator, DDL-free migration boundary, managed PostgreSQL evidence gates, S3-compatible artifact authority, residency-aware region-loss DR и схему v25 с OCI/SLSA/runtime attestation и SIEM retention/DLQ. Актуальные контракты и оставшиеся deployment qualifications отражены в [roadmap](./roadmap.md). Одиночный PostgreSQL pod в Docker Desktop по-прежнему не является production HA.
 
 ## Границы и scope
 

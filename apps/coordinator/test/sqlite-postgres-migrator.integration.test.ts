@@ -38,6 +38,7 @@ describe("SQLite to PostgreSQL migration integration", {
     const scheduledKey = `agat-scheduled-v1:${"d".repeat(64)}`;
     let scheduledReceipt: ReturnType<AgatStore["startScheduledProcess"]> = null;
     let packProcessId = "";
+    const byProject: { project_id: string; process_id: string; credential_id: string; secret_blob: string }[] = [];
     let usageFact = "";
     let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
@@ -50,8 +51,18 @@ describe("SQLite to PostgreSQL migration integration", {
       residencyDomain: "eu-test",
       artifactsDir,
       coordinatorInstanceId: "sqlite-source",
+      credentialsKey: "migration-fixture-only",
     });
     try {
+      for (const project_id of ["names-a", "names-b"]) {
+        source.createProject({ id: project_id, name: project_id, homeRegion: "eu-migration-test",
+          allowedRegions: ["eu-migration-test"], residencyDomain: "eu-test" });
+        const process_id = String(source.createProcess({ name: "Same process" }, project_id).id);
+        const credential_id = String(source.createCredential({ name: "Same credentials", type: "api_key",
+          data: { apiKey: "fixture-" + project_id } }, project_id).id);
+        const secret_blob = String(source.db.prepare("SELECT secret_blob FROM credentials WHERE id=?").get(credential_id)?.secret_blob);
+        byProject.push({ project_id, process_id, credential_id, secret_blob });
+      }
       const release = getInternalReportPack();
       const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
       try {
@@ -214,6 +225,12 @@ describe("SQLite to PostgreSQL migration integration", {
         assert.equal(route.zone, "internal");
         assert.equal(route.enabled, 1);
         assert.equal(route.is_public, 1);
+        const names = await client.query(`
+          SELECT p.project_id, p.id AS process_id, c.id AS credential_id, c.secret_blob
+          FROM processes p JOIN credentials c ON c.project_id = p.project_id
+          WHERE p.name = 'Same process' AND c.name = 'Same credentials' ORDER BY p.project_id
+        `);
+        assert.deepEqual(names.rows, byProject);
         const rows = await client.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM artifacts WHERE content_blob IS NOT NULL");
         assert.equal(Number(rows.rows[0]?.count ?? 0) >= 3, true);
         const tokens = await client.query<{ count: string }>(`

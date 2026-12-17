@@ -84,7 +84,7 @@ reports/releases/<run-id>/
 AGAT_ARTIFACTS_DIR=./data/artifacts
 ```
 
-`AGAT_ARTIFACTS_DIR` является authority только для SQLite single-replica profile. В PostgreSQL HA profile это replica-local проверяемый cache. Текущая schema v23 поддерживает `AGAT_ARTIFACT_STORE_DRIVER=postgresql` для legacy BYTEA plateau и `s3` для production payload authority. Docker Desktop Kubernetes по умолчанию использует versioned local MinIO; PostgreSQL хранит:
+`AGAT_ARTIFACTS_DIR` является authority только для SQLite single-replica profile. В PostgreSQL HA profile это replica-local проверяемый cache. Начиная со схемы v23 Агат поддерживает `AGAT_ARTIFACT_STORE_DRIVER=postgresql` для legacy BYTEA plateau и `s3` для production payload authority. Docker Desktop Kubernetes по умолчанию использует versioned local MinIO; PostgreSQL хранит:
 
 - `run_id`, `stage_id`;
 - имя и тип артефакта;

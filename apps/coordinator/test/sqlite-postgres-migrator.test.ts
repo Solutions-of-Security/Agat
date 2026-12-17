@@ -23,11 +23,18 @@ describe("SQLite to PostgreSQL migration contract", () => {
     const guide = (name: string) => readFileSync(new URL(`../../../docs/${name}.md`, import.meta.url), "utf8");
     const sqlite = guide("sqlite-postgresql-migration");
     const postgres = guide("postgresql-migration-job-runtime-role");
-    assert.ok(sqlite.includes(`PRAGMA user_version = ${POSTGRES_SCHEMA_VERSION}`));
+    assert.ok(sqlite.includes("schemaOnly: true"));
+    assert.ok(sqlite.includes("PRAGMA user_version;"));
+    assert.ok(sqlite.includes(`вернул **${POSTGRES_SCHEMA_VERSION}**`));
+    assert.doesNotMatch(sqlite, /PRAGMA user_version\s*=/i);
     assert.ok(postgres.includes(POSTGRES_SCHEMA_CONTRACT));
     for (const text of [sqlite, postgres]) {
       assert.ok(text.includes(`schema v${POSTGRES_SCHEMA_VERSION}`));
     }
+    assert.ok(guide("README").includes(`до схемы ${POSTGRES_SCHEMA_VERSION}]`));
+    assert.ok(guide("README.en").includes(`[schema version ${POSTGRES_SCHEMA_VERSION}]`));
+    assert.ok(guide("roadmap").includes(`требуется [схема ${POSTGRES_SCHEMA_VERSION}]`));
+    assert.ok(guide("versioned-report-pack").includes(`требуется схема ${POSTGRES_SCHEMA_VERSION}.`));
   });
 
   it("canonicalizes integer and binary representations across drivers", () => {

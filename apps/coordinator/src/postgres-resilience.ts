@@ -477,6 +477,9 @@ async function connectRuntime(): Promise<Client> {
 
 async function observeDatabase(connection: Client): Promise<DatabaseObservation> {
   const result = await connection.query<Record<string, unknown>>(`
+    WITH latest AS (
+      SELECT version, contract_id, admission_status FROM agat_schema_migrations ORDER BY version DESC LIMIT 1
+    )
     SELECT
       CURRENT_TIMESTAMP::text AS observed_at,
       current_database() AS database_name,
@@ -494,10 +497,10 @@ async function observeDatabase(connection: Client): Promise<DatabaseObservation>
         AND NOT has_database_privilege(current_user, current_database(), 'CREATE')
         AND NOT has_database_privilege(current_user, current_database(), 'TEMPORARY') AS runtime_ddl_free,
       to_regclass(format('%I.%I', current_schema(), 'agat_dr_canaries')) IS NOT NULL AS canary_table_present,
-      COALESCE((SELECT version FROM agat_schema_migrations WHERE version = $1), 0) AS schema_version,
-      COALESCE((SELECT contract_id FROM agat_schema_migrations WHERE version = $1), '') AS schema_contract,
-      COALESCE((SELECT admission_status FROM agat_schema_migrations WHERE version = $1), '') AS admission_status
-  `, [POSTGRES_SCHEMA_VERSION]);
+      COALESCE((SELECT version FROM latest), 0) AS schema_version,
+      COALESCE((SELECT contract_id FROM latest), '') AS schema_contract,
+      COALESCE((SELECT admission_status FROM latest), '') AS admission_status
+  `);
   const row = result.rows[0];
   if (!row) throw new Error("PostgreSQL observation отсутствует");
   return {
