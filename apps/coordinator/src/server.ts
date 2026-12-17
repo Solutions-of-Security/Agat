@@ -717,15 +717,24 @@ export function createCoordinatorServer(
     eventStreams.clear();
   };
   shutdownSignal?.addEventListener("abort", drainConnections, { once: true });
-  const deploymentStatus = (projectId?: string) => deploymentSnapshot(config, { runtime: processRuntime.snapshot(), sandbox: mcpGateway.sandboxSnapshot(),
+  const deploymentStatus = (projectId?: string, runtime = processRuntime.snapshot()) => deploymentSnapshot(config, { runtime, sandbox: mcpGateway.sandboxSnapshot(),
     projectId,
     managedTools: projectId && mcpGateway.sandboxSnapshot()?.available ? managedTools(mcpGateway.listServers(projectId)) : undefined,
     localIdentityAvailable: localIdentities?.available, localIdentityInitialized: localIdentitiesExist(store.db) });
-  const scenarioContext = (projectId?: string): ScenarioPreflightContext => ({
-    deployment: deploymentStatus(projectId),
-    runtime: processRuntime.snapshot(), mcpEnabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot(),
-    ...(projectId ? { fleet: runWithPostgresSystemScope(() => store.scenarioFleetReadiness(projectId)) } : {}),
-  });
+  const liveRuntime = async (request: IncomingMessage) => {
+    const runtime = await processRuntime.probe();
+    if (shutdownSignal?.aborted) throw new HttpError(503, "Coordinator останавливается");
+    requestAuthorizationGuards.get(request)?.();
+    return runtime;
+  };
+  const scenarioContext = async (request: IncomingMessage, projectId?: string): Promise<ScenarioPreflightContext> => {
+    const runtime = await liveRuntime(request);
+    return {
+      deployment: deploymentStatus(projectId, runtime),
+      runtime, mcpEnabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot(),
+      ...(projectId ? { fleet: runWithPostgresSystemScope(() => store.scenarioFleetReadiness(projectId)) } : {}),
+    };
+  };
   const a2aPublicBaseUrl = normalizeA2APublicBaseUrl(
     config.a2aPublicBaseUrl,
     `http://127.0.0.1:${config.port}`,
@@ -766,7 +775,19 @@ export function createCoordinatorServer(
         if (pathname.startsWith("/a2a/")) throw a2aShutdownError();
         throw new HttpError(503, "Coordinator останавливается");
       }
-      const deployment = deploymentStatus();
+      const observedRuntime = request.method === "GET" && (pathname === "/api/v1/health" || pathname === "/api/v1/auth/config")
+        ? await liveRuntime(request) : processRuntime.snapshot();
+      const deployment = deploymentStatus(undefined, observedRuntime);
+      if (pathname === "/api/v1/health/control-plane" && request.method === "GET") {
+        // Keep diagnostics and independent workloads reachable during a
+        // transient Temporal outage. Configuration and local checks still apply.
+        const configured = config.temporalEnabled && observedRuntime.mode === "temporal";
+        const ready = deployment.controlPlaneAvailable && (deployment.ready || configured)
+          && knowledgeSearch?.snapshot().accepting !== false;
+        runWithPostgresSystemScope(() => store.stateStoreSnapshot());
+        json(response, ready ? 200 : 503, { status: ready ? "ok" : "degraded" });
+        return;
+      }
       if (!deployment.controlPlaneAvailable && (pathname.startsWith("/api/") || pathname.startsWith("/a2a/")) && pathname !== "/api/v1/health" && pathname !== "/api/v1/auth/config") {
         const blocker = deployment.blockers.find((issue) => issue.code !== "temporal_required")!;
         if (pathname.startsWith("/a2a/")) throw new A2AProtocolError(503, "UNAVAILABLE", "DEPLOYMENT_UNAVAILABLE", blocker.message);
@@ -787,7 +808,7 @@ export function createCoordinatorServer(
           version: "1.7.0",
           deployment,
           stateStore: runWithPostgresSystemScope(() => store.stateStoreSnapshot()),
-          processRuntime: processRuntime.snapshot(),
+          processRuntime: observedRuntime,
           sandbox: mcpGateway.sandboxSnapshot(),
           edge: {
             enabled: config.edgeEnabled,
@@ -819,7 +840,8 @@ export function createCoordinatorServer(
         }
         const body = await readJson<DeliverProcessWebhookInput>(request);
         const idempotencyKey = singleHeader(request.headers["idempotency-key"]) ?? null;
-        const result = store.invokeProcessWebhook(publicProcessWebhookId, token, body, idempotencyKey, scenarioContext());
+        const context = await scenarioContext(request);
+        const result = store.invokeProcessWebhook(publicProcessWebhookId, token, body, idempotencyKey, context);
         if (!result) {
           response.setHeader("www-authenticate", 'Bearer realm="agat-process-webhook"');
           throw new HttpError(401, "Process webhook не найден или token недействителен");
@@ -828,6 +850,7 @@ export function createCoordinatorServer(
           ? result.instance as Record<string, unknown>
           : null;
         if (result.kind === "start" && instance && typeof instance.id === "string") {
+          if (!context.runtime.connected) throw new HttpError(503, "Повторная доставка ожидает подключения к Temporal");
           try {
             await processRuntime.startProcess({
               instanceId: instance.id,
@@ -1099,7 +1122,7 @@ export function createCoordinatorServer(
           return;
         }
         const result = store.startScheduledProcess(scheduledProcessId, input, projectId,
-          request.headers["idempotency-key"], scenarioContext());
+          request.headers["idempotency-key"], await scenarioContext(request));
         if (!result) throw new HttpError(404, "Процесс расписания не найден");
         json(response, 201, result);
         return;
@@ -1272,17 +1295,19 @@ export function createCoordinatorServer(
 
       if (pathname === "/api/v1/deployment" || pathname === "/api/v1/deployment/preflight") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
-        const projectDeployment = deploymentStatus(auth.projectId);
-        if (request.method === "GET" && pathname === "/api/v1/deployment") json(response, 200, projectDeployment);
+        if (request.method === "GET" && pathname === "/api/v1/deployment") {
+          json(response, 200, deploymentStatus(auth.projectId, await liveRuntime(request)));
+        }
         else if (request.method === "POST" && pathname === "/api/v1/deployment/preflight") {
           const body = await readJson<{ operations?: unknown }>(request);
-          json(response, 200, deploymentPreflight(projectDeployment, body.operations));
+          json(response, 200, deploymentPreflight(deploymentStatus(auth.projectId, await liveRuntime(request)), body.operations));
         } else throw new HttpError(405, "Метод не поддерживается");
         return;
       }
 
       if (request.method === "GET" && pathname === "/api/v1/overview") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        const runtime = await liveRuntime(request);
         const overview = store.getOverview(auth.projectId);
         const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
@@ -1293,8 +1318,8 @@ export function createCoordinatorServer(
           reportExampleAllowed: reportExampleAllowed(auth.projectId),
           reportOpeningEnabled: reportOpeningEnabled(auth.projectId),
           mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
-          processRuntime: processRuntime.snapshot(),
-          deployment: deploymentStatus(auth.projectId),
+          processRuntime: runtime,
+          deployment: deploymentStatus(auth.projectId, runtime),
         });
         return;
       }
@@ -2215,12 +2240,13 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, installing || activating ? DESIGN_ROLES : READ_ROLES, installing || activating);
         const id = decodeURIComponent(packMatch[1]!);
         if (id !== getInternalReportPack().id) throw new HttpError(404, "Пакет не найден");
-        const context = scenarioContext(auth.projectId);
         if (activating) {
-          json(response, 200, store.activateProcessPack(id, await readJson<ProcessPackActivation>(request), auth.projectId, context));
+          const body = await readJson<ProcessPackActivation>(request);
+          json(response, 200, store.activateProcessPack(id, body, auth.projectId, await scenarioContext(request, auth.projectId)));
           return;
         }
         const body = await readJson<ProcessPackInput & { usageRequestId?: string }>(request);
+        const context = await scenarioContext(request, auth.projectId);
         const usageRequestId = body?.usageRequestId;
         if (usageRequestId !== undefined) delete body.usageRequestId;
         if (installing) {
@@ -2255,11 +2281,15 @@ export function createCoordinatorServer(
         const id = decodeURIComponent(preflightMatch[2]!);
         const body = await readJson<ScenarioPreflightInput & { catalogTemplateVersion?: number; templateBindings?: Record<string, string> }>(request);
         const trigger = scenarioTrigger(body.trigger);
-        const context = scenarioContext(auth.projectId);
+        const context = await scenarioContext(request, auth.projectId);
         if (preflightMatch[1] === "processes" && !store.getProcess(id, auth.projectId)) throw new HttpError(404, "Процесс не найден");
         if (trigger.kind === "schedule" && context.runtime.mode === "temporal" && preflightMatch[1] === "processes") {
-          try { context.schedule = await processRuntime.getProcessSchedule(id, auth.projectId); }
-          catch { context.scheduleError = true; }
+          if (!context.runtime.connected) context.scheduleError = true;
+          else {
+            try { context.schedule = await processRuntime.getProcessSchedule(id, auth.projectId); }
+            catch { context.scheduleError = true; }
+            requestAuthorizationGuards.get(request)?.();
+          }
         }
         const result = preflightMatch[1] === "processes"
           ? store.preflightProcess(id, body, auth.projectId, context)
@@ -2396,7 +2426,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const payload = await readJson<unknown>(request);
         const receipt = startReportTask(store, reportProcessId, auth, payload,
-          scenarioContext(auth.projectId), process.env.AGAT_REPORT_PILOT_KEY);
+          await scenarioContext(request, auth.projectId), process.env.AGAT_REPORT_PILOT_KEY);
         if (receipt.created) {
           try {
             await processRuntime.startProcess({ instanceId: receipt.instanceId, processId: reportProcessId,
@@ -2438,8 +2468,7 @@ export function createCoordinatorServer(
           const prepared = await preparePreservedFileStart({ files: raw.files, text: input, nodeId: sanitizer.id, config: sanitizer.config.sanitization! });
           body = { ...settings, input: prepared.input }; files = prepared.files;
         } else body = await prepareProcessStartInput(raw);
-        if (raw.files?.length) requestAuthorizationGuards.get(request)?.();
-        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, scenarioContext(auth.projectId), files);
+        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, await scenarioContext(request, auth.projectId), files);
         if (!instance) throw new HttpError(404, "Процесс не найден");
         const instanceId = String(instance.id);
         try {
@@ -2464,7 +2493,9 @@ export function createCoordinatorServer(
         if (processRuntime.snapshot().mode !== "temporal") {
           throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
         }
-        const schedule = await processRuntime.getProcessSchedule(scheduleProcessId, auth.projectId);
+        const schedule = await processRuntime.getProcessSchedule(scheduleProcessId, auth.projectId)
+          .catch(() => { throw new HttpError(503, "Не удалось прочитать расписание в Temporal"); });
+        requestAuthorizationGuards.get(request)?.();
         if (!schedule) throw new HttpError(404, "Расписание процесса не найдено");
         json(response, 200, schedule);
         return;
@@ -2531,9 +2562,9 @@ export function createCoordinatorServer(
       if (triggerScheduleProcessId && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         if (!store.getProcess(triggerScheduleProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
-        if (processRuntime.snapshot().mode !== "temporal") {
-          throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
-        }
+        const deployment = deploymentStatus(auth.projectId, await liveRuntime(request));
+        const schedules = deployment.capabilities.find(item => item.operation === "schedules");
+        if (!schedules?.available) throw new HttpError(503, schedules?.message ?? "Расписание недоступно");
         try {
           const schedule = await processRuntime.triggerProcessSchedule(triggerScheduleProcessId, auth.projectId);
           store.recordProcessScheduleEvent(
@@ -2544,8 +2575,8 @@ export function createCoordinatorServer(
             { scheduleId: schedule.scheduleId },
           );
           json(response, 202, schedule);
-        } catch (error) {
-          throw new HttpError(503, `Temporal не запустил расписание: ${safeMessage(error)}`);
+        } catch {
+          throw new HttpError(503, "Не удалось подтвердить запуск расписания. Перед повтором проверьте историю запусков.");
         }
         return;
       }
@@ -2603,7 +2634,7 @@ export function createCoordinatorServer(
       if (request.method === "POST" && replayProcessInstanceId) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const body = await readJson<ReplayProcessInstanceInput>(request);
-        const instance = store.replayProcessInstance(replayProcessInstanceId, body, auth.projectId, scenarioContext(auth.projectId));
+        const instance = store.replayProcessInstance(replayProcessInstanceId, body, auth.projectId, await scenarioContext(request, auth.projectId));
         if (!instance) throw new HttpError(404, "Экземпляр процесса не найден");
         const status = String(instance.status);
         if (!["completed", "failed", "cancelled"].includes(status)) {
@@ -3332,6 +3363,10 @@ export function createCoordinatorServer(
     } catch (error) {
       if (response.headersSent) {
         response.end();
+        return;
+      }
+      if (request.method === "GET" && pathname === "/api/v1/health/control-plane") {
+        json(response, 503, {status: "degraded"});
         return;
       }
       if (error instanceof A2AProtocolError || pathname.startsWith("/a2a/")) {

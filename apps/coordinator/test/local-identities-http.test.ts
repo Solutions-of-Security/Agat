@@ -9,6 +9,7 @@ import test from "node:test";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
 import { createCoordinatorServer } from "../src/server.js";
+import { createDatabaseProcessRuntime } from "../src/process-runtime.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 import { scopesForRoles, type LocalPrincipal } from "../src/local-identity-contract.js";
 import { McpGateway, normalizeCatalogTools, type McpUpstreamClient } from "../src/mcp.js";
@@ -38,14 +39,15 @@ async function setup() {
   };
   const gateway = new McpGateway(store, new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" }), { enabled: true, requestTimeoutSeconds: 5, maxResponseBytes: 100000, approvalTtlSeconds: 300 }, upstream);
   const shutdown = new AbortController();
+  const runtime = createDatabaseProcessRuntime();
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, authMode: "local", deploymentProfile: "lite", localAuthOrigin: origin,
-    adminToken: "unused-legacy-token", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, mcpApprovalTtlSeconds: 600, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, undefined, gateway, undefined, undefined, shutdown.signal);
+    adminToken: "unused-legacy-token", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, mcpApprovalTtlSeconds: 600, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, runtime, gateway, undefined, undefined, shutdown.signal);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string"); const base = `http://127.0.0.1:${address.port}/api/v1`;
   const api = async (route: string, token?: string, project = "default", method = "GET", body?: unknown, headers: Record<string, string> = {}) => fetch(`${base}${route}`, {
     method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "x-agat-project-id": project, ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return { directory, store, identities, server, shutdown, base, api, principals, keys, owner, issue, agents, gateway, effects: () => effects };
+  return { directory, store, identities, server, shutdown, runtime, base, api, principals, keys, owner, issue, agents, gateway, effects: () => effects };
 }
 
 test("SQLite lite isolates two users/projects across runs, history, artifacts, credentials, approvals and bindings", async () => fixture(async f => {
@@ -272,6 +274,30 @@ test("switching a populated local authority to legacy or OIDC fails closed witho
     }
   } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("revocation during the runtime probe prevents a pending process start", async () => fixture(async f => {
+  const process = f.store.createProcess({name: "Delayed", graph: {
+    nodes: [{id: "start", name: "Start", type: "start", position: {x: 0, y: 0}, config: {}},
+      {id: "end", name: "End", type: "end", position: {x: 200, y: 0}, config: {}}],
+    edges: [{id: "edge", source: "start", target: "end", branch: "default"}],
+  }}, "alpha");
+  f.store.publishProcess(String(process.id), "alpha");
+  const key = f.keys[0]!;
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  f.runtime.probe = async () => {
+    entered.resolve();
+    await resume.promise;
+    return f.runtime.snapshot();
+  };
+  const start = f.api(`/processes/${process.id}/start`, key.token, "alpha", "POST", {input: "Test"});
+  try {
+    assert.equal(await Promise.race([entered.promise, start]), undefined);
+    f.identities.revokeCredential(key.credential.id);
+  } finally { resume.resolve(); }
+  assert.equal((await start).status, 401);
+  assert.equal(f.store.listProcessInstances(100, "alpha").length, 0);
+}));
 
 test("local preflight and API keep unqualified endpoint/schedule identities blocked", async () => fixture(async f => {
   const process = f.store.createProcess({ name: "Manual only", graph: {

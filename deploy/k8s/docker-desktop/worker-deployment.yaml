@@ -46,7 +46,7 @@ spec:
               import urllib.error
               import urllib.request
 
-              health_url = os.environ["AGAT_COORDINATOR_URL"].rstrip("/") + "/api/v1/health"
+              health_url = os.environ["AGAT_COORDINATOR_URL"].rstrip("/") + "/api/v1/health/control-plane"
               for _ in range(60):
                   try:
                       with urllib.request.urlopen(health_url, timeout=2) as response:

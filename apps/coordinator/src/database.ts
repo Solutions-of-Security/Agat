@@ -11907,11 +11907,13 @@ export class AgatStore {
       }
       const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(
         project, parseJson<string[]>(source.knowledge_collection_ids_json, []));
-      if (knowledgeCollectionIds.length) {
+      const unavailable = context?.runtime.connected === false
+        || context?.deployment?.capabilities.some(item => item.operation === "processes" && !item.available);
+      if (knowledgeCollectionIds.length || unavailable) {
         // Replay retains its own rules for tools and side effects. Both modes
-        // still need usable sources and must not lock out a required reindex.
+        // require a reachable engine even when there are no knowledge sources.
         const state = this.preflightProcessWrite(String(source.process_id), Number(source.process_version), project, knowledgeCollectionIds, context);
-        if (state.blockers.some(item => item.blocks === "queue" &&
+        if (unavailable || state.blockers.some(item => item.blocks === "queue" &&
           (item.category === "knowledge" || item.code.startsWith("knowledge_index_failed:")))) throw new ScenarioPreflightError(state);
       }
       const replay = this.startProcessLocked(
