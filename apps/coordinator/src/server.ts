@@ -1,3 +1,4 @@
+import { isContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -3269,9 +3270,12 @@ export function createCoordinatorServer(
       const failLeaseId = routeParam(pathname, /^\/api\/v1\/leases\/([^/]+)\/fail$/);
       if (request.method === "POST" && failLeaseId) {
         const node = requireWorker(request, store);
-        const body = await readJson<{ error?: string }>(request);
-        if (!body.error?.trim()) throw new HttpError(400, "Описание ошибки обязательно");
-        const result = store.failLease(String(node.id), failLeaseId, body.error);
+        const body = await readJson<{ error?: unknown; contextLimit?: unknown }>(request);
+        if (typeof body?.error !== "string" || !body.error.trim()) throw new HttpError(400, "Описание ошибки обязательно");
+        if (body.contextLimit !== undefined && !isContextLimit(body.contextLimit)) {
+          throw new HttpError(400, "Неизвестный лимит контекста");
+        }
+        const result = store.failLease(String(node.id), failLeaseId, body.error, body.contextLimit);
         notifyProcessRuntime(processRuntime, store, result.processInstanceId, result.retrying ? "lease.retrying" : "lease.failed");
         json(response, 200, result);
         return;
@@ -3336,7 +3340,12 @@ export function createCoordinatorServer(
         : error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN"
           ? 503
         : 400;
-      json(response, status, { error: safeMessage(error), ...(error instanceof BusinessReportEvalError || error instanceof BusinessReportDecisionError ? { code: error.code } : {}) });
+      json(response, status, {
+        error: safeMessage(error),
+        ...(error instanceof BusinessReportEvalError || error instanceof BusinessReportDecisionError ? { code: error.code } : {}),
+        ...(status === 400 && error instanceof Error && "code" in error && error.code === "AGAT_RETRIEVAL_CANDIDATES"
+          ? { contextLimit: "retrieval_candidates" } : {}),
+      });
     }
     }));
     void requestTask.catch((error) => {

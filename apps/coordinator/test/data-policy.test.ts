@@ -441,3 +441,47 @@ test("legacy workers and protected subprocess calls cannot bypass the new path",
   const parent = f.store.createProcess({ name: "Parent", graph });
   assert.throws(() => f.store.publishProcess(String(parent.id)), /отдельно|subprocess/);
 });
+
+test("protected context overflow stops classification without exporting private data or retrying", () => {
+  const f = fixture({ pin: "cloud-answer" });
+  const instance = f.start();
+  const lease = f.store.leaseNext(f.inside)!;
+  assert.equal(lease.dataPolicy?.phase, "classify");
+  assert.equal(f.store.failLease(f.inside, lease.leaseId, "private data", "retrieval_query").retrying, false);
+  assert.equal(f.store.getProcessInstance(String(instance.id))!.status, "failed");
+  assert.equal(f.store.leaseNext(f.cloud), null);
+  const events = JSON.stringify(f.store.getRunTrace(String(instance.runId))!.events);
+  assert.doesNotMatch(events, /private data/);
+  assert.match(events, /"contextLimit":"retrieval_query"/);
+});
+
+test("protected CSV constraints are hashed and a same-timestamp search from a failed attempt cannot be reused", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = fixture({ pin: "internal-answer" });
+  const id = String(f.store.createKnowledgeCollection({ name: "Table", embeddingModel: "embed" }).id);
+  f.store.protectKnowledgeCollection(id, "default", "designer");
+  await f.store.uploadKnowledgeDocument(id, { name: "Sheet.csv", mediaType: "text/csv",
+    contentBase64: Buffer.from("region,total\nNorth,123").toString("base64") });
+  const job = f.store.leaseKnowledgeEmbedding(f.inside)!;
+  f.store.completeKnowledgeEmbedding(f.inside, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+  f.start(undefined, { knowledgeCollectionIds: [id] });
+  const first = f.store.leaseNext(f.inside)!;
+  const search = (lease: LeasePayload) => f.store.searchKnowledge(f.inside, lease.leaseId, {
+    queries: [{ collectionIds: [id], embeddingModel: "embed", vector: [1, 0], topK: 3 }],
+  });
+  assert.equal(search(first).hits[0]!.provenance.extraction?.fidelity, "not_assessed");
+  assert.equal(f.store.failLease(f.inside, first.leaseId, "connection lost").retrying, true);
+  const second = f.store.leaseNext(f.inside)!;
+  assert.equal(second.stage.attempt, 2);
+  const prepare = () => f.store.prepareDataContext(f.inside, second.leaseId);
+  assert.throws(prepare, /новый поиск/);
+  f.store.db.prepare("UPDATE knowledge_retrievals SET hits_json = '[]' WHERE stage_id = ?").run(first.stage.id);
+  assert.throws(prepare, /новый поиск/);
+  f.store.db.prepare("UPDATE knowledge_retrievals SET created_at = ? WHERE stage_id = ?")
+    .run(new Date(Date.now() + 60000).toISOString(), first.stage.id);
+  search(second);
+  const prepared = prepare();
+  assert.equal(prepared.contextSha256, contextSha256(prepared.messages));
+  assert.match(prepared.messages[1]!.content, /визуальная полнота не подтверждена/);
+  assert.match(prepared.messages[1]!.content, /North/);
+});

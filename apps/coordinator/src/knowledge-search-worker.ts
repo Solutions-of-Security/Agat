@@ -38,6 +38,7 @@ port.on("message", (message: { type: string; id: number; deadline?: number; toke
       const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
       const status = code === "AGAT_COMMIT_UNKNOWN" ? 503 : code === "AGAT_DEADLINE" || code === "57014" ? 504 : 400;
       port.postMessage({ type: "result", id: message.id, ok: false, status,
+        ...(code === "AGAT_RETRIEVAL_CANDIDATES" && { code }),
         error: error instanceof Error ? error.message : "Ошибка retrieval" });
     }
   }, message.deadline);

@@ -128,12 +128,12 @@ function button(scope, name) {
   return scope.getByRole("button", { name, exact: true });
 }
 
-async function launch(page, profile, setup) {
+async function launch(page, profile, setup, input = question) {
   await page.goto(base + "/#agents");
   await button(page, "Запустить агента " + first).click();
   const dialog = page.getByRole("dialog", { name: "Новый запуск" });
   await dialog.getByLabel("Название запуска", { exact: true }).fill("Регламент " + profile);
-  await dialog.getByPlaceholder("Опишите ожидаемый результат, источники данных и ограничения").fill(question);
+  await dialog.getByPlaceholder("Опишите ожидаемый результат, источники данных и ограничения").fill(input);
   await button(dialog, "Далее: цепочка").click();
   await button(dialog.getByRole("listitem").filter({ hasText: second }), "Добавить").click();
   const chain = dialog.getByLabel("Выбранная цепочка агентов");
@@ -160,10 +160,35 @@ async function launch(page, profile, setup) {
   assert.deepEqual(body.knowledgeCollectionIds, [setup.collectionId]);
   assert.equal(body.approvalRequired, true);
   assert.equal(body.resultDestination, "artifacts");
-  assert.equal(body.input, question);
+  assert.equal(body.input, input);
   const { id } = await response.json();
   await expect(page).toHaveURL(base + "/#runs/" + id);
   return id;
+}
+
+async function exerciseContextLimit(page, profile, setup) {
+  const name = profile + "-context-limit";
+  const id = await launch(page, name, setup, "слово ".repeat(8_333) + "конец");
+  const start = ollama.calls.length;
+  await work();
+  assert.deepEqual(ollama.calls.slice(start), []);
+  const url = "/runs/" + id;
+  const state = await api(url);
+  assert.equal(state.status, "failed");
+  assert.equal(state.stages[0].maxAttempts, 3);
+  assert.deepEqual(state.stages.map(stage => stage.attempt), [1, 0]);
+  const trace = await api(url + "/trace");
+  assert.equal(trace.events.some(event => ["stage.retrying", "knowledge.retrieved"].includes(event.type)), false);
+  const failures = trace.events.filter(event => event.type === "stage.failed");
+  assert.deepEqual(failures.map(event => event.data.contextLimit), ["retrieval_query"]);
+  assert.equal(failures[0].message.includes("слово"), false);
+  assert.equal((await api(url + "/artifacts")).artifacts.length, 0);
+  const detail = page.locator("#active-run");
+  const reason = "Запрос поиска с результатами предыдущих этапов превысил 50 000 символов";
+  await expect(detail.locator(".run-summary--failed")).toContainText(reason, { timeout: 15_000 });
+  await expect(detail.locator("#run-result").getByRole("alert")).toContainText(reason);
+  await expect(detail.getByLabel(/Комментарий к решению/)).toHaveCount(0);
+  await screenshot(page, name);
 }
 
 async function exerciseFailure(page, profile, setup, failed) {
@@ -457,6 +482,7 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     try {
       if (recovery) {
+        await exerciseContextLimit(page, profile, setup);
         await exerciseFailure(page, profile, setup, embeddingRequest);
         await exerciseFailure(page, profile, setup, generationRequest);
         if (profile === "mobile") await exercise(page, profile + "-recovery", setup, true);

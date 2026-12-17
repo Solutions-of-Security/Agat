@@ -12,7 +12,7 @@ export interface KnowledgeSearchService {
   snapshot(): { active: number; queued: number; maxPending: number; accepting: boolean };
 }
 export class KnowledgeSearchExecutorError extends Error {
-  constructor(readonly status: 400 | 401 | 429 | 503 | 504, message: string) { super(message); }
+  constructor(readonly status: 400 | 401 | 429 | 503 | 504, message: string, readonly code?: "AGAT_RETRIEVAL_CANDIDATES") { super(message); }
 }
 
 // Objects with methods must be initialized in their owning thread. Reject them
@@ -78,7 +78,8 @@ export class KnowledgeSearchExecutor implements KnowledgeSearchService {
       }
       this.active = undefined;
       if (message.ok) this.finish(task, undefined, message.value);
-      else this.finish(task, new KnowledgeSearchExecutorError(message.status === 401 ? 401 : 400, String(message.error)));
+      else this.finish(task, new KnowledgeSearchExecutorError(message.status === 401 ? 401 : 400, String(message.error),
+        message.status === 400 && message.code === "AGAT_RETRIEVAL_CANDIDATES" ? message.code : undefined));
       this.dispatch();
     });
   }

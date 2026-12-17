@@ -16,6 +16,9 @@ public enum LeasePromptBuilder {
         for item in lease.context {
             prompt += "\(item.agentName): \(item.output)\n"
         }
+        if lease.knowledge?.memoryLimited == true {
+            prompt += "Передана только часть доступной памяти. Не делай выводов об остальных записях.\n"
+        }
         for item in lease.knowledge?.memory ?? [] {
             prompt += "memory: \(item.content)\n"
         }

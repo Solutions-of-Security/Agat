@@ -98,6 +98,7 @@ public struct EdgeLease: Codable, Equatable, Sendable {
         }
 
         public let memory: [MemoryEntry]
+        public let memoryLimited: Bool?
     }
 
     public let leaseId: String

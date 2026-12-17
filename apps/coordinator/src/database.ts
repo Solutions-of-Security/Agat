@@ -1,3 +1,4 @@
+import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
@@ -9767,10 +9768,11 @@ export class AgatStore {
         AND s.lease_expires_at > ?
     `).get(nodeId, leaseId, nowIso()) as Row | undefined;
     if (!stage) throw new Error("Активная stage-аренда не найдена");
-    if (this.dataPolicies.get(String(stage.run_id))) {
+    const protectedRun = this.dataPolicies.get(String(stage.run_id));
+    if (protectedRun) {
       const activity = this.db.prepare("SELECT activity_json FROM stages WHERE id = ?").get(String(stage.id)) as Row;
       if (parseJson<Record<string, unknown>>(activity.activity_json, {}).dataPhase !== "classify") throw new Error("Повторный retrieval после классификации запрещён");
-      if (this.dataPolicies.get(String(stage.run_id))?.preparedLeaseId === leaseId) throw new Error("Контекст уже подготовлен; нужен новый шаг классификации");
+      if (protectedRun.preparedLeaseId === leaseId) throw new Error("Контекст уже подготовлен; нужен новый шаг классификации");
     }
     if (!Array.isArray(request.queries) || request.queries.length < 1 || request.queries.length > 8) {
       throw new Error("Retrieval должен содержать от 1 до 8 embedding queries");
@@ -9892,6 +9894,10 @@ export class AgatStore {
       throw new Error("Активная stage-аренда не найдена");
     }
     if (this.stateStoreDriver === "postgresql") {
+      // Preparation locks this same stage. Do not append a late search after it commits.
+      if (protectedRun && this.dataPolicies.get(String(stage.run_id))?.preparedLeaseId === leaseId) {
+        throw new Error("Контекст уже подготовлен; нужен новый шаг классификации");
+      }
       const currentRun = this.db.prepare("SELECT project_id, knowledge_collection_ids_json FROM runs WHERE id = ? FOR UPDATE")
         .get(String(stage.run_id)) as Row | undefined;
       if (!currentRun || currentRun.project_id !== stage.project_id || currentRun.knowledge_collection_ids_json !== stage.knowledge_collection_ids_json) {
@@ -9918,7 +9924,9 @@ export class AgatStore {
       content: hit.content,
       provenance: hit.provenance,
     }));
-    const querySha256 = sha256Text(JSON.stringify(storedQueries));
+    // Empty results also need an attempt binding for protected context preparation.
+    const queriesForAttempt = storedQueries.map(query => ({ ...query, stageAttempt }));
+    const querySha256 = sha256Text(JSON.stringify(queriesForAttempt));
     this.db.prepare(`
       INSERT INTO knowledge_retrievals(
         id, project_id, run_id, stage_id, node_id, query_sha256,
@@ -9931,7 +9939,7 @@ export class AgatStore {
       String(stage.id),
       nodeId,
       querySha256,
-      JSON.stringify(storedQueries),
+      JSON.stringify(queriesForAttempt),
       JSON.stringify(storedHits),
       nowIso(),
     );
@@ -9940,7 +9948,7 @@ export class AgatStore {
       retrievalId,
       stageAttempt,
       querySha256,
-      queries: storedQueries,
+      queries: queriesForAttempt,
       hits: storedHits,
     });
     // Row locks keep the lease identity stable, but time can pass while either
@@ -10010,11 +10018,11 @@ export class AgatStore {
           SELECT 1 FROM report_memory_sources s JOIN process_instances pi
             ON pi.process_id=s.process_id AND pi.process_version=s.process_version
           WHERE s.memory_id=m.id AND s.project_id=m.project_id AND pi.run_id=?))
-      ORDER BY CASE m.kind WHEN 'episodic' THEN 0 ELSE 1 END, m.created_at DESC
-      LIMIT 40
+      ORDER BY CASE m.kind WHEN 'episodic' THEN 0 ELSE 1 END, m.created_at DESC, m.id
+      LIMIT 41
     `).all(projectId, agentId, nowIso(), reportRunId) as Row[];
     let memoryCharacters = 0;
-    const memory = memoryRows.flatMap((row) => {
+    const memory = memoryRows.slice(0, 40).flatMap((row) => {
       const content = String(row.content);
       if (memoryCharacters + content.length > 20_000) return [];
       memoryCharacters += content.length;
@@ -10027,7 +10035,7 @@ export class AgatStore {
         createdAt: String(row.created_at),
       }];
     });
-    return { groups: [...groupsByModel.values()], memory };
+    return { groups: [...groupsByModel.values()], memory, ...(memory.length < memoryRows.length ? { memoryLimited: true } : {}) };
   }
 
   private cleanupExpiredKnowledgeLeases(): void {
@@ -13136,7 +13144,9 @@ export class AgatStore {
       );
 
       if (knowledge.groups.some(group => group.collectionIds.some(id => this.dataPolicies.collectionProtected(id)))) knowledge.embeddingProtection = { version: 1, endpoint: modelEndpoint(String(node.endpoint)), models: knowledge.groups.filter(group => group.collectionIds.some(id => this.dataPolicies.collectionProtected(id))).map(group => group.embeddingModel) };
-      if (protectedState) knowledge = dataPhase === "classify" ? { ...knowledge, memory: [] } : { groups: [], memory: [] };
+      if (protectedState) knowledge = dataPhase === "classify"
+        ? { groups: knowledge.groups, embeddingProtection: knowledge.embeddingProtection, memory: [] }
+        : { groups: [], memory: [] };
       const dataPolicy: ProtectedLease | undefined = protectedState ? {
         version: 1, phase: dataPhase, endpoint: modelEndpoint(String(node.endpoint)), model: selectedModel!,
         ...(dataPhase === "answer" ? { messages: protectedState.messages, contextSha256: protectedState.contextSha256!,
@@ -13184,6 +13194,11 @@ export class AgatStore {
           routing: routingDecision,
         },
       );
+      if (knowledge.memoryLimited) {
+        this.addEvent(String(candidate.run_id), String(candidate.stage_id), nodeId, "warn", "memory.limited",
+          "На этап передана только часть подходящих записей памяти. Проверьте важные условия в самом задании.",
+          { kind: "knowledge", attempt: Number(candidate.attempt) + 1, selected: knowledge.memory.length });
+      }
       if (routingDecision) {
         this.addEvent(
           String(candidate.run_id),
@@ -13865,7 +13880,7 @@ export class AgatStore {
     return result;
   }
 
-  failLease(nodeId: string, leaseId: string, errorMessage: string): { retrying: boolean; processInstanceId: string | null } {
+  failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit): { retrying: boolean; processInstanceId: string | null } {
     let failedRunId: string | null = null;
     const result = this.transaction(() => {
       const stage = this.db
@@ -13877,12 +13892,16 @@ export class AgatStore {
       // A prior owner must not clear a replacement lease while this request waits.
       assertUnexpiredStageLease(stage);
       failedRunId = String(stage.run_id);
+      if (contextLimit !== undefined) {
+        if (!isContextLimit(contextLimit)) throw new Error("Неизвестный лимит контекста");
+        errorMessage = contextLimitHints[contextLimit];
+      }
       if (this.dataPolicies.get(failedRunId)) errorMessage = "Защищённый этап не выполнен; содержимое ошибки скрыто";
       const processInstance = this.db.prepare("SELECT id FROM process_instances WHERE run_id = ?")
         .get(String(stage.run_id)) as Row | undefined;
       this.expireWaitingMcpCallsForLease(leaseId, "Worker завершил lease с ошибкой");
       const sideEffectGuard = this.leaseHasUncertainMcpSideEffects(leaseId);
-      const retrying = Number(stage.attempt) < Number(stage.max_attempts) && !sideEffectGuard;
+      const retrying = !contextLimit && Number(stage.attempt) < Number(stage.max_attempts) && !sideEffectGuard;
       const timestamp = nowIso();
 
       this.db
@@ -13925,7 +13944,7 @@ export class AgatStore {
         "error",
         retrying ? "stage.retrying" : "stage.failed",
         errorMessage.slice(0, 4_000),
-        { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard },
+        { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard, ...(contextLimit && { contextLimit }) },
       );
       const parentLink = processInstance ? this.db.prepare(`
         SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?
@@ -18232,6 +18251,7 @@ export class AgatStore {
     if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
       message = `Защищённая обработка: ${type}`;
       const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
+      if (type === "stage.failed" && isContextLimit(data?.contextLimit)) allowed.add("contextLimit");
       data = Object.fromEntries(Object.entries(data ?? {}).filter(([key, value]) => allowed.has(key)
         && (typeof value === "number" || typeof value === "boolean" ||
           (typeof value === "string" && /^[a-zA-Z0-9_.:/-]{0,160}$/.test(value)) ||

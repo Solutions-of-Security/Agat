@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import queue
 import signal
 import socket
 import subprocess
@@ -41,6 +42,35 @@ def fixture_cli(mode, directory, retire):
 
     def server(engine, port, **options):
         service = make_server(engine, port, **options)
+        if not retire:
+            # HTTP reads can finish before ThreadingMixIn returns from dispatch.
+            # Observe an idle boundary on the serving thread for this shutdown test.
+            completed = queue.SimpleQueue()
+            handler = service.process_request_thread
+            poll = service.service_actions
+            settled = 0
+
+            def observe_handler(connection, address):
+                handler(connection, address)
+                completed.put(threading.current_thread())
+
+            def observe_idle():
+                nonlocal settled
+                poll()
+                while True:
+                    try:
+                        thread = completed.get_nowait()
+                    except queue.Empty:
+                        return
+                    thread.join()
+                    # Releasing the final Thread reference runs a WeakSet callback.
+                    # Finish it before the parent can send a signal on the idle path.
+                    del thread
+                    settled += 1
+                    (directory / f"settled-{settled}").touch()
+
+            service.process_request_thread = observe_handler
+            service.service_actions = observe_idle
         ready = {"port": service.server_port, "childPid": engine.backend.diagnostics()["childPid"],
                  "profileSha256": fingerprint(engine.profile())}
         (directory / "ready.tmp").write_text(json.dumps(ready))
@@ -243,6 +273,11 @@ class ExitDiagnosticsTest(unittest.TestCase):
         with self.runtime("timeout", retire=False) as (process, directory, ready):
             self.assertEqual(self.call(ready)[0], 504)
             self.assertEqual(self.call(ready, method="GET")[0], 503)
+            deadline = time.monotonic() + 3
+            while not (directory / "settled-2").is_file():
+                self.assertIsNone(process.poll())
+                self.assertLess(time.monotonic(), deadline, "HTTP handlers did not reach idle")
+                time.sleep(.01)
             self.assertIsNone(process.poll())
             process.terminate(); self.assertEqual(process.wait(timeout=5), 130)
             self.assertEqual((directory / "stderr").read_text(), "")

@@ -221,10 +221,11 @@ export class ModelConnections {
       throw new Error("Серверная модель поддерживает только закреплённый текстовый шаг без RAG и инструментов");
     const messages: PreparedMessage[] = [
       { role:"system",content:lease.agent.systemPrompt },
-      { role:"user",content:[...lease.knowledge.memory.map(entry=>"Память: "+entry.content),
+      { role:"user",content:[...(lease.knowledge.memoryLimited ? ["Передана только часть доступной памяти. Не делай выводов об остальных записях."] : []),
+        ...lease.knowledge.memory.map(entry=>"Память: "+entry.content),
         ...lease.context.map(entry=>entry.agentName+": "+entry.output),lease.run.input].join("\n\n") }
     ];
-    if (!c.local && (lease.knowledge.memory.length || detectDataCategories(messages).length))
+    if (!c.local && (lease.knowledge.memoryLimited || lease.knowledge.memory.length || detectDataCategories(messages).length))
       throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
     const key = this.keyFor(project,c);
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");

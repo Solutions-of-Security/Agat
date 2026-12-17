@@ -1,0 +1,130 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from agat_worker import ApiError, ContextLimitExceeded, CoordinatorClient, LocalModelClient, execute_lease
+from embedding_http import HttpResponseError
+from data_policy import protected_context
+
+
+def memory(text):
+    return {"kind": "working", "content": text}
+
+
+def hit(index, size=10):
+    return {"marker": f"K{index}", "content": "x" * size, "provenance": {"documentName": "doc"}}
+
+
+class ContextLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.coordinator = Mock(spec=CoordinatorClient)
+        self.coordinator.knowledge_search.return_value = {"hits": []}
+        self.model = LocalModelClient("http://unused.invalid/v1", "", coordinator_client=self.coordinator)
+        self.model.embed = Mock(return_value=[[1, 2]])
+        self.group = {"embeddingModel": "embed", "collectionIds": ["docs"], "topK": 1}
+        self.knowledge = {"groups": [self.group], "memory": []}
+        self.lease = {"leaseId": "fixture", "run": {"input": "q", "name": "run"}, "agent": {"name": "guide"},
+                      "stage": {"attempt": 1}, "knowledge": self.knowledge}
+
+    def retrieve(self):
+        return self.model.retrieve_knowledge(self.lease)
+
+    def test_memory_is_preserved_including_last_character_and_all_wrappers(self):
+        self.knowledge["memory"] = [memory("🌍" * 9999 + "OK")]
+        self.assertTrue(self.retrieve().endswith("🌍" * 9999 + "OK"))
+        self.knowledge["memory"] = [memory("x" * 500)] * 40
+        self.knowledge["memoryLimited"] = True
+        result = self.retrieve()
+        self.assertIn("часть доступной памяти", result)
+        self.assertIn("[M40]", result)
+        self.assertEqual(result.count("x" * 500), 40)
+
+    def test_invalid_selection_is_rejected_before_any_embedding(self):
+        for entries in ([memory("🌍" * 10000 + "X")], [memory("x")] * 41, [memory("x" * 20000), memory("y")]):
+            self.knowledge["memory"] = entries
+            with self.assertRaisesRegex(ContextLimitExceeded, "memory"):
+                self.retrieve()
+        self.knowledge["memory"] = []
+        self.knowledge["groups"] = [self.group] * 9
+        with self.assertRaisesRegex(ContextLimitExceeded, "retrieval_groups"):
+            self.retrieve()
+        for invalid in (None, "2", True, 21, 0):
+            self.knowledge["groups"] = [self.group, {**self.group, "topK": invalid}]
+            with self.assertRaisesRegex(RuntimeError, "invalid retrieval"):
+                self.retrieve()
+        self.model.embed.assert_not_called()
+        self.coordinator.knowledge_search.assert_not_called()
+
+    def test_query_counts_prior_results_and_separators_and_rejects_the_next_character(self):
+        self.lease["context"] = [{"output": "x" * 49997}]
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], ["q\n\n" + "x" * 49997])
+        self.lease["context"][0]["output"] += "Y"
+        with self.assertRaisesRegex(ContextLimitExceeded, "retrieval_query"):
+            self.retrieve()
+        self.model.embed.assert_called_once()
+
+    def test_retrieved_text_cannot_be_silently_replaced_or_dropped(self):
+        self.coordinator.knowledge_search.return_value = {"hits": [hit(7, 8000)]}
+        self.assertIn("[K7] doc\n" + "x" * 8000, self.retrieve())
+        for hits in ([hit(1, 8001)], [hit(i, 8000) for i in range(1, 8)], [hit(i) for i in range(1, 22)]):
+            self.coordinator.knowledge_search.return_value = {"hits": hits}
+            with self.assertRaisesRegex(ContextLimitExceeded, "retrieval_hits"):
+                self.retrieve()
+        for invalid in (None, {}, hit(1), hit(0), hit(2, 0), {**hit(2), "marker": "K2 private"}):
+            self.coordinator.knowledge_search.return_value = {"hits": [hit(1), invalid]}
+            with self.assertRaisesRegex(RuntimeError, "evidence|malformed"):
+                self.retrieve()
+
+    def test_exact_hit_boundary_includes_separators_and_source_metadata(self):
+        hits = [hit(i, 3700) for i in range(1, 14)]
+        for item in hits:
+            item["provenance"].update(sourceUri="agat://file", extraction={"emptyPageCount": 1})
+        self.coordinator.knowledge_search.return_value = {"hits": hits}
+        # Measure identical wrappers once with a short last hit.
+        hits[-1]["content"] = "x"
+        wrappers_and_others = len(self.retrieve().split("\n\n", 1)[1]) - 1
+        remaining = 50_000 - wrappers_and_others
+        self.assertIn(remaining, range(1, 4000))
+        hits[-1]["content"] = "y" * remaining
+        self.assertTrue(self.retrieve().endswith("y" * remaining))
+        hits[-1]["content"] += "z"
+        with self.assertRaisesRegex(ContextLimitExceeded, "retrieval_hits"):
+            self.retrieve()
+
+    def test_only_structured_candidate_overflow_is_a_terminal_search_failure(self):
+        api = CoordinatorClient("http://unused.invalid", "test")
+        api.node_token = "test"
+        for status, reason, terminal in [(400, "retrieval_candidates", True), (400, "memory", False),
+                                         (400, None, False), (503, "retrieval_candidates", False)]:
+            body = '{"error":"private","contextLimit":"' + str(reason) + '"}' if reason else '{"error":"private"}'
+            error = HttpResponseError(status, body, "Knowledge")
+            with self.subTest(status=status, reason=reason), patch("agat_worker.request_knowledge_response", side_effect=error):
+                with self.assertRaises(ContextLimitExceeded if terminal else ApiError) as raised:
+                    api.knowledge_search("lease", [])
+                if terminal:
+                    self.assertEqual(raised.exception.code, "retrieval_candidates")
+                    self.assertNotIn("private", str(raised.exception))
+
+    def test_context_failure_reports_only_the_code_and_never_calls_chat(self):
+        self.lease["run"]["input"] = "private" * 10000
+        with patch.object(self.model, "_chat") as chat:
+            execute_lease(self.coordinator, self.model, self.lease, "test", False)
+        self.model.embed.assert_not_called()
+        chat.assert_not_called()
+        self.coordinator.complete.assert_not_called()
+        self.coordinator.fail.assert_called_once()
+        self.assertNotIn("private", str(self.coordinator.fail.call_args))
+        self.assertEqual(self.coordinator.fail.call_args.kwargs, {"context_limit": "retrieval_query"})
+        with patch.object(CoordinatorClient, "request") as send:
+            CoordinatorClient("http://unused.invalid", "").fail("fixture", "failure", context_limit="retrieval_query")
+            self.assertEqual(send.call_args.args[-1], {"error": "failure", "contextLimit": "retrieval_query"})
+
+    def test_protected_boundary_passes_only_an_allowlisted_code(self):
+        self.lease["dataPolicy"] = {"version": 1, "model": "test", "endpoint": self.model.base_url}
+        self.lease["run"]["input"] = "private" * 10000
+        with self.assertRaisesRegex(ContextLimitExceeded, "^Context limit exceeded: retrieval_query$"):
+            with protected_context(self.model, self.lease):
+                self.retrieve()
+        with self.assertRaisesRegex(RuntimeError, "^Protected execution failed$"):
+            with protected_context(self.model, self.lease):
+                raise ContextLimitExceeded("private")
