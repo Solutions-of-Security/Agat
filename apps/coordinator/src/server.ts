@@ -3135,9 +3135,12 @@ export function createCoordinatorServer(
       const failKnowledgeLeaseId = routeParam(pathname, /^\/api\/v1\/workers\/knowledge\/leases\/([^/]+)\/fail$/);
       if (request.method === "POST" && failKnowledgeLeaseId) {
         const node = requireWorker(request, store);
-        const body = await readJson<{ error?: string }>(request);
-        if (!body.error?.trim()) throw new HttpError(400, "Описание ошибки обязательно");
-        json(response, 200, store.failKnowledgeEmbedding(String(node.id), failKnowledgeLeaseId, body.error));
+        const body = await readJson<{ error?: unknown; contextLimit?: unknown }>(request);
+        if (typeof body.error !== "string" || !body.error.trim()) throw new HttpError(400, "Описание ошибки обязательно");
+        if (body.contextLimit !== undefined && body.contextLimit !== "embedding_input") {
+          throw new HttpError(400, "Неизвестный лимит индексации");
+        }
+        json(response, 200, store.failKnowledgeEmbedding(String(node.id), failKnowledgeLeaseId, body.error, body.contextLimit));
         return;
       }
 

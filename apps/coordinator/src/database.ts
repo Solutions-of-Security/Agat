@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -76,6 +77,7 @@ import { createToken, hashToken, tokensEqual } from "./security.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import {
   chunkKnowledgeText,
+  embeddingChunkByteLimit,
   KNOWLEDGE_EMBEDDING_BATCH_SIZE,
   normalizeEmbeddingVector,
   normalizeKnowledgeCollectionIds,
@@ -852,11 +854,6 @@ function normalizeProjectId(value: unknown): string {
     throw new Error("Некорректный идентификатор проекта");
   }
   return value;
-}
-
-// Reject text that would be changed on the way through SQLite or PostgreSQL.
-function checkStoredText(value: string, field: string): void {
-  if (/[\u0000\uD800-\uDFFF]/u.test(value)) throw new Error(`Некорректный текст в поле «${field}»`);
 }
 
 function requiredAgentText(value: unknown, field: string, maxLength: number): string {
@@ -9466,6 +9463,8 @@ export class AgatStore {
     extraction: KnowledgeExtractionReport | null; complete?: boolean;
   }, projectId: string, previous?: { id: string; updatedAt: string; extractionRevision: string | null }): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    // File extraction and reindexing can bypass the plain text input normalizer.
+    checkStoredText(document.content, "Содержимое документа");
     const documentId = previous?.id ?? randomUUID();
     const timestamp = nowIso();
     const extractionRevision = randomUUID();
@@ -9512,6 +9511,7 @@ export class AgatStore {
           && document.originalBase64 !== null ? chunkTabularKnowledgeText : chunkKnowledgeText;
         const chunks = locations.flatMap((location) => chunkText(
           document.content.slice(location.charStart, location.charEnd), Number(collection.chunk_size), Number(collection.chunk_overlap),
+          embeddingChunkByteLimit(String(collection.embedding_model)),
         ).map((chunk) => ({ ...chunk, charStart: chunk.charStart + location.charStart,
           charEnd: chunk.charEnd + location.charStart, pageNumber: location.pageNumber })));
         if (!document.parseError && !chunks.length) throw new Error("Документ не содержит индексируемого текста");
@@ -9990,7 +9990,9 @@ export class AgatStore {
     });
   }
 
-  failKnowledgeEmbedding(nodeId: string, leaseId: string, errorMessage: string): { retrying: boolean } {
+  failKnowledgeEmbedding(
+    nodeId: string, leaseId: string, errorMessage: string, contextLimit?: "embedding_input",
+  ): { retrying: boolean } {
     return this.transaction(() => {
       const job = this.db.prepare(`
         SELECT j.*, d.name AS document_name FROM knowledge_embedding_jobs j
@@ -10000,9 +10002,14 @@ export class AgatStore {
       `).get(nodeId, leaseId) as Row | undefined;
       const leaseExpiresAt = unexpiredLeaseDeadline(job);
       if (!job || leaseExpiresAt === null) throw new Error("Активная embedding-аренда не найдена");
-      if (this.dataPolicies.collectionProtected(String(job.collection_id))) errorMessage = "Ошибка защищённой индексации";
+      if (contextLimit !== undefined) {
+        if (contextLimit !== "embedding_input") throw new Error("Неизвестный лимит индексации");
+        errorMessage = contextLimitHints[contextLimit];
+      } else if (this.dataPolicies.collectionProtected(String(job.collection_id))) {
+        errorMessage = "Ошибка защищённой индексации";
+      }
       const failures = Number(job.failures) + 1;
-      const retrying = failures < Number(job.max_failures);
+      const retrying = !contextLimit && failures < Number(job.max_failures);
       const timestamp = nowIso();
       this.db.prepare(`
         UPDATE knowledge_embedding_jobs SET status = ?, node_id = NULL, lease_id = NULL,
@@ -10017,6 +10024,7 @@ export class AgatStore {
         documentId: String(job.document_id),
         failures,
         maxFailures: Number(job.max_failures),
+        ...(contextLimit ? { contextLimit } : {}),
         error: errorMessage.slice(0, 1_000),
       });
       if (leaseExpiresAt <= Date.now()) throw new Error("Активная embedding-аренда не найдена");
@@ -18538,7 +18546,10 @@ export class AgatStore {
     if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
       message = `Защищённая обработка: ${type}`;
       const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
-      if (type === "stage.failed" && isContextLimit(data?.contextLimit)) allowed.add("contextLimit");
+      if ((type === "stage.failed" && isContextLimit(data?.contextLimit)) ||
+          (type === "knowledge.embedding.failed" && data?.contextLimit === "embedding_input")) {
+        allowed.add("contextLimit");
+      }
       data = Object.fromEntries(Object.entries(data ?? {}).filter(([key, value]) => allowed.has(key)
         && (typeof value === "number" || typeof value === "boolean" ||
           (typeof value === "string" && /^[a-zA-Z0-9_.:/-]{0,160}$/.test(value)) ||

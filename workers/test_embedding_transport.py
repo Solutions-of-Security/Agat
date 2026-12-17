@@ -499,7 +499,10 @@ class WorkerEmbeddingPoolTests(unittest.TestCase):
                 self.wfile.write(body)
 
         with observed_processes() as children, endpoint(Vectors) as port, EmbeddingSessionPool(1) as pool:
-            client = agat_worker.LocalModelClient(f'http://127.0.0.1:{port}', '', telemetry=WorkerTelemetry(enabled=False), embedding_request=pool.request)
+            client = agat_worker.LocalModelClient(
+                f'http://127.0.0.1:{port}', '', telemetry=WorkerTelemetry(enabled=False), embedding_request=pool.request,
+                embedding_budgets={'local': agat_worker.EmbeddingBudget.for_model('local', 65_536)},
+            )
             self.assertEqual(client.embed('local', ['\0' * 4000] * 32), [[1.0, 0.0]] * 32)
             self.assertEqual(client.embed('local', ['\0' * 50000]), [[1.0, 0.0]])
             self.assertEqual(len(children), 1)

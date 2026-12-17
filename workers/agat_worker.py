@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from data_policy import authorize_call, execute_protected, protected_context
-from model_budget import ContextLimitExceeded, ModelBudget, execution_budgets
+from model_budget import ContextLimitExceeded, EmbeddingBudget, ModelBudget, execution_budgets, parse_embedding_profiles
 from embedding_http import HttpResponseError, request_coordinator_response, request_knowledge_response, request_model_response, request_embedding_response, validate_timeout as validate_embedding_timeout
 from embedding_transport import validate_idle_timeout as validate_embedding_idle_timeout
 from local_decisions import LocalDecisionClient, PROFILE as DECISION_SHADOW_PROFILE, unavailable as decision_unavailable, validate_decision_url
@@ -181,6 +181,7 @@ class WorkerConfig:
     embedding_timeout: float = 900
     embedding_transport: str = "isolated"
     embedding_idle_timeout: float = 0
+    embedding_budgets: dict[str, EmbeddingBudget] | None = None
 
 
 class CoordinatorClient:
@@ -471,11 +472,11 @@ class CoordinatorClient:
             raise RuntimeError("Coordinator returned an invalid embedding completion")
         return result
 
-    def knowledge_fail(self, lease_id: str, error: str) -> dict[str, Any]:
+    def knowledge_fail(self, lease_id: str, error: str, *, context_limit: str | None = None) -> dict[str, Any]:
         result = self.request(
             "POST",
             f"/api/v1/workers/knowledge/leases/{lease_id}/fail",
-            {"error": error},
+            {"error": error, **({"contextLimit": context_limit} if context_limit else {})},
         )
         if not isinstance(result, dict):
             raise RuntimeError("Coordinator returned an invalid embedding failure response")
@@ -606,8 +607,10 @@ class LocalModelClient:
         embedding_timeout: float = 900,
         embedding_request: Callable[..., bytes] | None = None,
         model_budgets: dict[str, ModelBudget] | None = None,
+        embedding_budgets: dict[str, EmbeddingBudget] | None = None,
     ) -> None:
         self.model_budgets = dict(model_budgets or {})
+        self.embedding_budgets = dict(embedding_budgets or {})
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.web_toolbox = web_toolbox
@@ -621,11 +624,15 @@ class LocalModelClient:
         self.embedding_timeout = embedding_timeout
         self.embedding_request = embedding_request
 
+    def embedding_budget(self, model: str) -> EmbeddingBudget:
+        return self.embedding_budgets.get(model) or EmbeddingBudget.for_model(model)
+
     def embed(self, model: str, inputs: list[str], *, cancelled: threading.Event | None = None) -> list[list[float]]:
         if not model.strip():
             raise RuntimeError("Embedding model is required")
         if not inputs or len(inputs) > 32 or any(not isinstance(item, str) or not item for item in inputs):
             raise RuntimeError("Embedding request must contain 1 to 32 non-empty strings")
+        self.embedding_budget(model).check_inputs(inputs)
         protected = authorize_call(self, model, "embedding")
         payload = {"model": model, "input": inputs}
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -748,6 +755,8 @@ class LocalModelClient:
                     or type(top_k) is not int or not 1 <= top_k <= 20
                 ):
                     raise RuntimeError("Knowledge lease contains invalid retrieval parameters")
+                # Check every model before sending the query to the first one.
+                self.embedding_budget(embedding_model).check_inputs([query_text])
                 validated.append((embedding_model, collection_ids, top_k))
 
             queries: list[dict[str, Any]] = []
@@ -2783,6 +2792,8 @@ def execute_knowledge_lease(
             contents.append(chunk["content"])
         if cancelled.is_set():
             return
+        if dry_run:
+            model_client.embedding_budget(embedding_model).check_inputs(contents)
         if lease.get("dataPolicy"):
             if dry_run:
                 raise RuntimeError("Dry-run cannot certify protected embeddings")
@@ -2811,14 +2822,17 @@ def execute_knowledge_lease(
             f"[{lease_id[:8]}] embedding batch completed · remaining={result.get('remainingChunks', 0)}",
             flush=True,
         )
-    except Exception as error:  # noqa: BLE001 - embedding failures must be retried upstream.
+    except Exception as error:  # noqa: BLE001 - the coordinator owns retry decisions.
         if cancelled.is_set():
             print(f"[{lease_id[:8]}] embedding lease lost; error discarded", flush=True)
             return
         message = "Protected execution failed" if lease.get("dataPolicy") else f"{type(error).__name__}: {error}"
         print(f"[{lease_id[:8]}] embedding failed: {message}", file=sys.stderr, flush=True)
         try:
-            client.knowledge_fail(lease_id, message)
+            if isinstance(error, ContextLimitExceeded) and error.code == "embedding_input":
+                client.knowledge_fail(lease_id, message, context_limit=error.code)
+            else:
+                client.knowledge_fail(lease_id, message)
         except ApiError as report_error:
             print(
                 f"Could not report embedding failure: {report_error}",
@@ -3169,6 +3183,7 @@ def _worker_loop_with_telemetry(
         embedding_timeout=config.embedding_timeout,
         embedding_request=embedding_request,
         model_budgets=budgets,
+        embedding_budgets=config.embedding_budgets,
     )
     stop = threading.Event()
     signal_stop_requested = False
@@ -3331,6 +3346,11 @@ def parse_args() -> WorkerConfig:
         choices=("auto", "ollama", "off"),
         default=os.getenv("AGAT_MODEL_DISCOVERY", "auto").strip().lower(),
         help="Discover model profiles through the Ollama native API",
+    )
+    parser.add_argument(
+        "--embedding-profiles-json",
+        default=os.getenv("AGAT_EMBEDDING_PROFILES_JSON", ""),
+        help="JSON mapping of declared embedding model names to per-input contextWindow limits",
     )
     parser.add_argument(
         "--model-profiles-json",
@@ -3540,6 +3560,7 @@ def parse_args() -> WorkerConfig:
         parser.error("Runtime attestation broker token is invalid")
     try:
         explicit_profiles = parse_model_profile_overrides(args.model_profiles_json, models)
+        embedding_budgets = parse_embedding_profiles(args.embedding_profiles_json, embedding_models)
     except ValueError as error:
         parser.error(str(error))
 
@@ -3559,6 +3580,7 @@ def parse_args() -> WorkerConfig:
         node_name=args.name,
         models=models,
         embedding_models=embedding_models,
+        embedding_budgets=embedding_budgets,
         model_base_url=args.model_url,
         embedding_timeout=args.embedding_timeout,
         embedding_transport=args.embedding_transport,

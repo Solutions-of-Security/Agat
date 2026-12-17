@@ -30,6 +30,7 @@ import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { reportUsageStart } from "../src/product-usage-store.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
+import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
   enterPostgresTenantScope,
@@ -562,6 +563,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       db.updateCredential(String(keys[0]!.id), { ...credential, name: "Other key " + suffix }, b);
     } finally {
       db?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves Unicode chunks across replicas and reindexing", async () => {
+    const project = "unicode-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-unicode-"));
+    const a = store(project + "-a", dir), b = store(project + "-b", dir);
+    try {
+      a.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      await checkUnicodeIndex(a, b, project, { region: cellRegion, residencyDomain: cellResidencyDomain });
+    } finally {
+      a.close();
+      b.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

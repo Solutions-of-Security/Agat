@@ -485,3 +485,23 @@ test("protected CSV constraints are hashed and a same-timestamp search from a fa
   assert.match(prepared.messages[1]!.content, /визуальная полнота не подтверждена/);
   assert.match(prepared.messages[1]!.content, /North/);
 });
+
+test("protected indexing preserves only the static context limit and hides document and failure text", () => {
+  const f = fixture();
+  const id = String(f.store.createKnowledgeCollection({ name:"Protected", embeddingModel:"embed" }).id);
+  f.store.protectKnowledgeCollection(id, "default", "designer");
+  const doc = f.store.ingestKnowledgeDocument(id, { name:"private-name", content:"private-source", mediaType:"text/plain" });
+  const lease = f.store.leaseKnowledgeEmbedding(f.inside)!;
+  assert.ok(lease.dataPolicy);
+  assert.deepEqual(f.store.failKnowledgeEmbedding(f.inside, lease.leaseId, "private-error", "embedding_input"), { retrying:false });
+  assert.equal(f.store.leaseKnowledgeEmbedding(f.inside), null);
+  const events = f.store.listEvents(0,100).filter(event=> event.type === "knowledge.embedding.failed");
+  assert.equal(events.length,1);
+  assert.equal(events[0]!.data?.documentId, doc.id);
+  assert.equal(events[0]!.data?.contextLimit, "embedding_input");
+  assert.equal(events[0]!.data?.error, undefined);
+  assert.doesNotMatch(JSON.stringify(events), /private-name|private-source|private-error/);
+  const saved = f.store.getKnowledgeDocument(String(doc.id))!;
+  assert.match(String(saved.error), /окно модели эмбеддингов/);
+  assert.ok(!String(saved.error).includes("private-error"));
+});

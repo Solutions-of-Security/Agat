@@ -29,6 +29,7 @@ case "$*" in
   "wait --for=condition=Complete job/agat-postgres-schema-"*)
     echo admission >> "$LOG"
     if [[ "$MODE" == rejected ]]; then exit 9; fi ;;
+  "patch configmap/agat-worker-config "*) printf '%s' "\${!#}" > "$HOME/worker-config.json" ;;
   "set image deployment/agat-coordinator "*) echo image >> "$LOG" ;;
   "set env deployment/agat-coordinator "*) echo env >> "$LOG" ;;
 esac
@@ -49,6 +50,7 @@ for (const mode of ["first", "restart", "rejected", "terminating"]) {
         HOME: root, TMPDIR: root, PATH: root + ":/usr/bin:/bin", KUBECONFIG: "/dev/null", LOG: log, MODE: mode,
         AGAT_K8S_COORDINATOR_REPLICAS: "3", AGAT_K8S_IMAGE_TAG: "probe", AGAT_WORKER_MODELS: "synthetic",
         AGAT_K8S_SKIP_BUILD: "true",
+        ...(mode === "restart" ? { AGAT_EMBEDDING_PROFILES_JSON: '{"embeddinggemma":{"contextWindow":512}}' } : {}),
       },
     });
     const stopped = mode === "first" ? [] : ["scale --replicas=0", "stopped"];
@@ -58,6 +60,11 @@ for (const mode of ["first", "restart", "rejected", "terminating"]) {
     assert.equal(result.status, started ? 73 : mode === "terminating" ? 9 : 1, result.stderr);
     assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"),
       [...stopped, ...prepared, ...(started ? ["image", "env", "scale --replicas=3"] : [])]);
+    if (started) {
+      const config = JSON.parse(readFileSync(path.join(root, "worker-config.json"), "utf8"));
+      assert.equal(config.data.AGAT_EMBEDDING_PROFILES_JSON,
+        mode === "restart" ? '{"embeddinggemma":{"contextWindow":512}}' : "");
+    }
     if (mode === "terminating") return;
     const manifest = file => readFileSync(path.join(root, "rendered", file), "utf8");
     assert.deepEqual(manifest("coordinator-deployment.yaml").match(/^  replicas: .+$/gm), ["  replicas: 0"]);

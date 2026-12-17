@@ -89,3 +89,50 @@ for (const mode of ["count", "length"] as const) {
     } finally { store.close(); }
   });
 }
+
+test("only a structured embedding input limit ends indexing before another lease and retains a static hint", async () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false,
+    adminToken: "embedding-http-test", oidcEnabled: false, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false }, store);
+  try {
+    const worker = store.registerNode({ enrollmentToken:"test", name:"Index", platform:"test",
+      models:["test"], embeddingModels:["embed"] });
+    const other = store.registerNode({ enrollmentToken:"test", name:"Other", platform:"test",
+      models:["test"], embeddingModels:["embed"] });
+    const collection = store.createKnowledgeCollection({name:"Documents", embeddingModel:"embed"});
+    const doc = store.ingestKnowledgeDocument(String(collection.id), {name:"Long", content:"я".repeat(1200)});
+    const lease = store.leaseKnowledgeEmbedding(worker.id)!;
+    assert.ok(lease);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address(); assert.ok(address && typeof address === "object");
+    const fail = (contextLimit:unknown, error:unknown="do-not-expose", token = worker.token) =>
+      fetch(`http://127.0.0.1:${address.port}/api/v1/workers/knowledge/leases/${lease.leaseId}/fail`, {
+        method: "POST", headers: { authorization: "Bearer " + token, "content-type":"application/json" },
+        body: JSON.stringify({error,contextLimit}),
+      });
+    for (const reason of ["model_input","a2a_input","__proto__",42,null,{}]) assert.equal((await fail(reason)).status,400);
+    assert.equal((await fail("embedding_input",{})).status,400);
+    assert.ok(!(await fail("embedding_input","foreign",other.token)).ok);
+    const response = await fail("embedding_input");
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(), { retrying:false });
+    assert.ok(!(await fail("embedding_input")).ok);
+    assert.equal(store.leaseKnowledgeEmbedding(worker.id),null);
+    const saved = store.getKnowledgeDocument(String(doc.id))!;
+    assert.equal(saved.status,"failed");
+    assert.equal(saved.error,contextLimitHints.embedding_input);
+    const events = store.listEvents(0, 100).filter(e => e.type === "knowledge.embedding.failed");
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.data?.contextLimit, "embedding_input");
+    assert.doesNotMatch(JSON.stringify([saved,events]), /do-not-expose|foreign/);
+    await store.reindexKnowledgeDocument(String(doc.id));
+    const again = store.leaseKnowledgeEmbedding(worker.id)!;
+    assert.ok(again && again.leaseId !== lease.leaseId);
+    assert.deepEqual(store.failKnowledgeEmbedding(worker.id, again.leaseId, "Context limit exceeded: embedding_input"), {retrying:true});
+    assert.ok(store.leaseKnowledgeEmbedding(other.id));
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+  }
+});
