@@ -167,6 +167,12 @@ export function validateBusinessReportInput(input: string, contract: BusinessInp
     inputSha256: createHash("sha256").update(input).digest("hex"), status: "validated" as const };
 }
 
+export function tableSearchInput(contract: BusinessInputContract | undefined, input: string): TableComparison | undefined {
+  if (contract !== TABLE_REPORT_INPUT_CONTRACT) return undefined;
+  validateBusinessReportInput(input, contract);
+  return (JSON.parse(input) as { table: TableComparison }).table;
+}
+
 export function reportEvidenceContext(contract: BusinessInputContract | undefined, input: string, sources: readonly KnowledgeSource[],
   inventory?: TableInventory)
   : Pick<BusinessValidationContext, "scopedMarkers" | "tableEvidence"> {

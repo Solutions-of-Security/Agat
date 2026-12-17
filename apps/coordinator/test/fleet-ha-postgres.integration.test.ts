@@ -31,6 +31,7 @@ import { getInternalReportPack, type ProcessPackPreview } from "../src/process-p
 import { reportUsageStart } from "../src/product-usage-store.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
+import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
   enterPostgresTenantScope,
@@ -684,6 +685,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         () => locker.query("ROLLBACK").catch(() => {}), () => Promise.all(requests), () => locker.end(),
         ...children.map(child => () => child.stop()), () => first.close(), () => fs.rmSync(artifacts, { recursive: true, force: true }),
       );
+    }
+  });
+
+  it("retains nine table cells across PostgreSQL cursor pages and two replicas", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-table-recall-"));
+    const a = store("cells-" + suffix + "-a", dir), b = store("cells-" + suffix + "-b", dir);
+    try {
+      for (const format of ["csv", "xlsx"] as const) {
+        const project = "cells-" + format + "-" + suffix;
+        a.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+        await checkSelectedCells(a, b, format, project, { region: cellRegion, residencyDomain: cellResidencyDomain });
+      }
+    } finally {
+      a.close();
+      b.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 

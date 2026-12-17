@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { strToU8, zipSync } from "fflate";
+import { tableWorkbook } from "./knowledge-table-selection-fixtures.js";
 import { AgatStore } from "../src/database.js";
 import { KNOWLEDGE_CSV_MEDIA_TYPE as CSV, KNOWLEDGE_XLSX_MEDIA_TYPE as XLSX } from "../src/knowledge-tables.js";
 import { getInternalReportPack, isDocumentReportPack } from "../src/process-packs.js";
@@ -18,24 +18,6 @@ const rows = [
 ];
 const csv = rows.map(row => row.join(",")).join("\n") + "\n";
 
-function workbook() {
-  const ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-  const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-  const data = rows.map((row, i) => {
-    const cells = row.map((value, j) => {
-      const address = String.fromCharCode(65 + j) + (i + 1);
-      return typeof value === "number" ? `<c r="${address}" s="0"><v>${value}</v></c>`
-        : `<c r="${address}" t="inlineStr"><is><t>${value}</t></is></c>`;
-    }).join("");
-    return `<row r="${i + 1}">${cells}</row>`;
-  }).join("");
-  return Buffer.from(zipSync({
-    "xl/workbook.xml": strToU8(`<workbook xmlns="${ns}" xmlns:r="${rel}"><sheets><sheet name="Данные" sheetId="1" r:id="rId1"/></sheets></workbook>`),
-    "xl/_rels/workbook.xml.rels": strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
-    "xl/worksheets/sheet1.xml": strToU8(`<worksheet xmlns="${ns}"><sheetData>${data}</sheetData></worksheet>`),
-  }));
-}
-
 async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = csv) {
   const artifactsDir = mkdtempSync(path.join(tmpdir(), "agat-table-report-"));
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir });
@@ -44,7 +26,7 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
   const pack = getInternalReportPack(4);
   const { model, embeddingModel } = pack.defaults;
   const collection = String(store.createKnowledgeCollection({ name: "Departments", embeddingModel }).id);
-  const bytes = format === "csv" ? Buffer.from(content) : workbook();
+  const bytes = format === "csv" ? Buffer.from(content) : tableWorkbook(rows);
   const document = await store.uploadKnowledgeDocument(collection, { name: "counts." + format,
     mediaType: format === "csv" ? CSV : XLSX, contentBase64: bytes.toString("base64") });
   assert.ok("id" in document && typeof document.id === "string" && "status" in document);
@@ -78,7 +60,7 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
   const input = JSON.stringify({ schemaVersion: "report-request.v3", question: "Как изменилось число заявок?", requirements: [],
     table: { sheet, groupColumn: "Отдел", group: "Бухгалтерия", periodColumn: "Месяц",
       firstPeriod: "Январь", secondPeriod: "Февраль", valueColumn: "Заявки", operation: "percent_change" } });
-  function start() {
+  function start(expectedTableHits = 1) {
     const installed = install(4);
     const instance = store.startProcess(installed.processId, { input, version: installed.processVersion,
       startMode: "now", resultDestination: "history" })!;
@@ -87,11 +69,14 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
     assert.equal(lease.agent.id, installed.agentIds.reviewer);
     const { hits } = store.searchKnowledge(node, lease.leaseId, {
       queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 2 }] });
-    const source = hits.find(hit => hit.provenance.documentId === documentId);
+    const tableHits = hits.filter(hit => hit.provenance.documentId === documentId);
+    assert.equal(tableHits.length, expectedTableHits);
+    const source = tableHits[0];
     const copy = hits.find(hit => !hit.provenance.originalSha256);
-    assert.ok(source && copy);
+    assert.ok(source);
+    if (expectedTableHits === 1) assert.ok(copy);
     assert.equal(source.provenance.originalSha256, createHash("sha256").update(bytes).digest("hex"));
-    const sourceRefs = [source.marker];
+    const sourceRefs = tableHits.map(hit => hit.marker);
     const calculation = { id: "growth", operation: "percent_change", operands: [8, 10], result: 25, sourceRefs };
     const report = { schemaVersion: "business-report.v1", status: "ready", summary: "Рост на 25 %",
       claims: [{ id: "counts", text: "Число заявок выросло с 8 до 10", sourceRefs }],
@@ -116,7 +101,7 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
         queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 2 }],
       }).hits.find(hit => hit.provenance.documentId === documentId)!.marker;
     }
-    return { runId, id, calculation, report, complete, copyMarker: copy.marker, retry };
+    return { runId, id, calculation, report, complete, copyMarker: copy?.marker, retry };
   }
   return { store, install, start, documentId, additional };
 }
@@ -188,6 +173,7 @@ test("v4 refuses a citation to a retrieved plain-text copy of a table", async t 
   const { start } = await setup(t);
   for (const field of ["claims", "calculations"] as const) {
     const { complete, report, copyMarker } = start();
+    assert.ok(copyMarker);
     report[field][0]!.sourceRefs = [copyMarker];
     assert.deepEqual(complete(report), { status: "failed", approvals: [], codes: ["table_citation_mismatch"] });
   }
@@ -247,9 +233,31 @@ test("v4 checks the selected collections for competing files missed by topK", as
   assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_evidence_ambiguous"] });
 });
 
+for (const omitPeriod of [false, true]) {
+  test("v4 fits two distinct table fragments in two slots and requires both citations, omit=" + omitPeriod, async t => {
+    const { start, store } = await setup(t, "csv", csv.replace("Бухгалтерия,Февраль", manyRows + "Бухгалтерия,Февраль"));
+    const { runId, report, complete } = start(2);
+    const sources = store.getRunKnowledgeSources(runId)!;
+    assert.equal(sources.length, 2);
+    assert.ok(sources.some(s => s.content?.includes("Январь") && !s.content?.includes("Февраль")));
+    assert.ok(sources.some(s => s.content?.includes("Февраль") && !s.content?.includes("Январь")));
+    if (omitPeriod) {
+      report.calculations[0]!.sourceRefs = report.calculations[0]!.sourceRefs.slice(0, 1);
+      assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_citation_mismatch"] });
+    } else {
+      assert.equal(complete().status, "waiting_approval");
+    }
+  });
+}
+
 test("v4 does not use the complete table to supply missing evidence", async t => {
-  const { start } = await setup(t, "csv", csv.replace("Бухгалтерия,Февраль", manyRows + "Бухгалтерия,Февраль"));
-  assert.deepEqual(start().complete(), { status: "failed", approvals: [], codes: ["table_evidence_missing"] });
+  // Header and both periods now require three hits. The budget remains two.
+  const { start, store } = await setup(t, "csv", csv.replaceAll("Бухгалтерия,", manyRows + "Бухгалтерия,"));
+  const { complete, runId } = start();
+  const sources = store.getRunKnowledgeSources(runId)!;
+  assert.equal(sources.length, 2);
+  assert.ok(sources.every(s => !s.content?.includes("Бухгалтерия")));
+  assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_evidence_missing"] });
 });
 
 test("unrelated rows and unselected files do not block a complete citation", async t => {

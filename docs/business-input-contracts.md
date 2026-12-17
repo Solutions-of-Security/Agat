@@ -56,6 +56,19 @@ The three column names and the two periods must be distinct within each set.
 Headers, groups and periods match entire cell values after NFC normalization,
 trimming, lowercasing and whitespace folding.
 
+For a validated `report-request.v3` process snapshot, the search can reserve
+places in the requested topK for the smallest set of candidate chunks
+covering the nine cells. Higher total cosine score breaks ties between
+sets of the same size. The remaining places use ordinary cosine ranking.
+Selection uses only the current query's eligible documents and never
+increases the candidate or result limits. It falls back to cosine ranking
+on incomplete or conflicting matches, or if the additional scan exceeds
+64 documents or 4,000,000 UTF-16 units including overlaps. The query
+records only delivered IDs from its selection in `tableChunks`. When
+merging multiple queries the coordinator reserves the first complete
+set per document that fits the shared 20-hit limit, then ranks the rest
+by similarity. Only actual hits can be cited.
+
 The coordinator reads complete cells in verified CSV or XLSX fragments retrieved
 for this run. It requires row 1 headers and two matching rows on one sheet of
 one document revision. Overlapping copies of a cell count once. The calculation

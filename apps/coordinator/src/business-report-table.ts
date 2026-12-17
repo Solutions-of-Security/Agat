@@ -43,6 +43,8 @@ export type TableEvidence = ComparisonMatch | typeof missing | typeof ambiguous 
 type FileIdentity = Pick<KnowledgeSource["provenance"], "projectId" | "collectionId" | "documentId" | "documentSha256" | "originalSha256" | "extraction">;
 export type TableDocument = FileIdentity & { content: string };
 export type TableInventory = (sheet: string) => Iterable<TableDocument | null>;
+export const TABLE_MAX_FILES = 64;
+export const TABLE_MAX_CHARACTERS = 4_000_000;
 const identity = (p: FileIdentity) => JSON.stringify([p.projectId, p.collectionId, p.documentId, p.originalSha256,
   p.documentSha256, p.extraction?.extractionRevision, p.extraction?.profile]);
 
@@ -151,6 +153,25 @@ function matchSheet(table: TableComparison, sheet: Sheet): TableEvidence | undef
   if (table.operation === "percentage_points" && (x < 0 || x > 1 || y < 0 || y > 1)) return missing;
   const required = [header, first, second].flatMap(row => [row.get(group)!, row.get(period)!, row.get(value)!]);
   return { table, operands: [x, y], values: [a, b], required };
+}
+
+/** Return only the chunk IDs covering each required cell, never an answer.
+ * This is a selection hint over eligible search candidates. The complete
+ * inventory check and the proof from the actual returned hits remain mandatory. */
+export function tableCellCandidates(table: TableComparison,
+  documents: Iterable<ReadonlyArray<{ id: string; content: string }>>): ReadonlySet<string>[] | undefined {
+  let cells: ReadonlySet<string>[] | undefined;
+  for (const chunks of documents) {
+    const sheet: Sheet = new Map();
+    for (const chunk of chunks) {
+      if (!readCells(sheet, chunk.content, table.sheet, chunk.id)) return undefined;
+    }
+    const match = matchSheet(table, sheet);
+    if (!match) continue;
+    if (cells || "error" in match) return undefined;
+    cells = match.required.map(cell => cell.markers);
+  }
+  return cells;
 }
 
 /** Resolve citations first. The coordinator also supplies the complete

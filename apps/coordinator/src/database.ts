@@ -61,7 +61,7 @@ import type { KnowledgePageLocation, KnowledgeSource, UploadKnowledgeDocumentInp
 import { sourcesForAttempts } from "./knowledge-attempts.js";
 import { appendKnowledgeSources } from "./knowledge-citations.js";
 import { BusinessInputValidationError, businessOutputContractDescriptor, businessOutputSystemPrompt, normalizeBusinessInputContract,
-  normalizeBusinessOutputContract, reportEvidenceContext, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
+  normalizeBusinessOutputContract, reportEvidenceContext, tableSearchInput, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
 import { tableDocuments } from "./business-report-inventory.js";
 import { BusinessReportRenderingError, normalizeBusinessReportFormat, renderValidatedBusinessReport } from "./business-report-markdown.js";
 import { renderBusinessReportOffice } from "./business-report-office.js";
@@ -10062,6 +10062,15 @@ export class AgatStore {
       parseJson<unknown>(stage.knowledge_collection_ids_json, []),
     ));
     const bestByChunk = new Map<string, Omit<KnowledgeSearchHit, "marker">>();
+    // Only the process snapshot can select this mode. Never use selectors
+    // from the worker, ordinary free text or the latest editable process.
+    const process = this.db.prepare(`SELECT r.input, pi.graph_json FROM runs r
+      JOIN process_instances pi ON pi.run_id = r.id WHERE r.id = ? AND r.project_id = ?`)
+      .get(String(stage.run_id), project) as Row | undefined;
+    const contract = process && (JSON.parse(String(process.graph_json)) as ProcessGraph).nodes.find(node => node.type === "start")?.config.inputContract;
+    const table = tableSearchInput(contract, String(process?.input ?? ""));
+    const tableChunks = new Set<string>();
+    const coveredDocuments = new Set<string>();
     const storedQueries: Array<Record<string, unknown>> = [];
     for (const rawQuery of request.queries) {
       if (!rawQuery || typeof rawQuery !== "object") throw new Error("Некорректный retrieval query");
@@ -10099,7 +10108,7 @@ export class AgatStore {
       }
       const statement = this.db.prepare(`
         SELECT ch.*, d.name AS document_name, d.source_uri, d.content_sha256 AS document_sha256, d.original_sha256,
-          c.name AS collection_name, c.embedding_model
+          c.name AS collection_name, c.embedding_model, d.media_type AS document_media_type
         FROM knowledge_chunks ch
         JOIN knowledge_documents d ON d.id = ch.document_id
         JOIN knowledge_collections c ON c.id = ch.collection_id
@@ -10113,10 +10122,18 @@ export class AgatStore {
       // Both paths validate every candidate and retain the same float64 topK.
       // PostgreSQL keeps vectors beside its cursor, crossing the bridge once
       // with selected metadata only. SQLite consumes its native iterator here.
-      const ranking = { vector, topK, maxCandidates: this.knowledgeSearchMaxCandidates };
+      const ranking = { vector, topK, maxCandidates: this.knowledgeSearchMaxCandidates, ...(table ? { table } : {}) };
       const ranked = statement.rankKnowledgeCandidates
         ? statement.rankKnowledgeCandidates(ranking, ...params)
         : rankKnowledgeCandidates(statement.iterate(...params), ranking);
+      // Repeated queries can choose different overlapping chunks for the
+      // same cells. Keep whole sets under the run-wide 20-hit limit.
+      const chosen = ranked.filter(hit => hit.tableCell);
+      const tableDocument = chosen[0]?.candidate.document_id;
+      if (typeof tableDocument === "string" && !coveredDocuments.has(tableDocument) && tableChunks.size + chosen.length <= 20) {
+        coveredDocuments.add(tableDocument);
+        for (const hit of chosen) tableChunks.add(String(hit.candidate.id));
+      }
       for (const { candidate, score } of ranked) {
         // Fetch small coverage metadata only for selected binary-file hits; never
         // send original_base64 or full document text through the ranking bridge.
@@ -10158,6 +10175,7 @@ export class AgatStore {
         collectionIds,
         topK,
         candidateLimit: this.knowledgeSearchMaxCandidates,
+        ...(table ? { tableChunks: chosen.map(hit => hit.candidate.id) } : {}),
         dimensions: vector.length,
         vectorSha256: sha256Text(JSON.stringify(vector)),
       });
@@ -10189,7 +10207,8 @@ export class AgatStore {
     const previousSources = this.getRunKnowledgeSources(String(stage.run_id), project) ?? [];
     const lastMarker = previousSources.reduce((max, source) => Math.max(max, /^K\d+$/.test(source.marker) ? Number(source.marker.slice(1)) : 0), 0);
     const hits = [...bestByChunk.values()]
-      .sort((left, right) => right.score - left.score)
+      .sort((left, right) => Number(tableChunks.has(right.provenance.chunkId)) - Number(tableChunks.has(left.provenance.chunkId))
+        || right.score - left.score)
       .slice(0, 20)
       // Round only the response: rounding before topK can make nearby vectors
       // tie with an exact match and let ingestion order decide the winner.
@@ -10205,7 +10224,11 @@ export class AgatStore {
       provenance: hit.provenance,
     }));
     // Empty results also need an attempt binding for protected context preparation.
-    const queriesForAttempt = storedQueries.map(query => ({ ...query, stageAttempt }));
+    const delivered = new Set(hits.map(hit => hit.provenance.chunkId));
+    const queriesForAttempt = storedQueries.map(query => ({
+      ...query, stageAttempt,
+      ...(Array.isArray(query.tableChunks) ? { tableChunks: query.tableChunks.filter(id => delivered.has(id)) } : {}),
+    }));
     const querySha256 = sha256Text(JSON.stringify(queriesForAttempt));
     this.db.prepare(`
       INSERT INTO knowledge_retrievals(
