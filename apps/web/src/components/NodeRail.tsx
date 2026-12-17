@@ -17,7 +17,7 @@ function Usage({ label, value }: { label: string; value: number }) {
   );
 }
 
-export function NodeRail({ nodes, onManage }: { nodes: ComputeNode[]; onManage: () => void }) {
+export function NodeRail({ nodes, onManage }: { nodes: ComputeNode[]; onManage?: () => void }) {
   return (
     <aside className="node-rail" id="nodes" aria-labelledby="nodes-title">
       <div className="node-rail__header">
@@ -44,7 +44,7 @@ export function NodeRail({ nodes, onManage }: { nodes: ComputeNode[]; onManage: 
           </article>
         ))}
       </div>
-      <button className="node-rail__manage" type="button" onClick={onManage}><Icon name="nodes" size={17} />Управление узлами<Icon name="chevron" size={16} /></button>
+      {onManage && <button className="node-rail__manage" type="button" onClick={onManage}><Icon name="nodes" size={17} />Управление узлами<Icon name="chevron" size={16} /></button>}
     </aside>
   );
 }

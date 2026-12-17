@@ -9,9 +9,36 @@ import {
   getNavigationGroups,
   getPrimaryNavigation,
   getRoleCapabilities,
+  workspaceCapabilities,
   parseAppRoute,
 } from "../src/navigation.ts";
-import type { AgatRole, ViewId } from "../src/types.ts";
+import type { AgatRole, AuthUser, ViewId } from "../src/types.ts";
+
+test("local project and global credentials expose only the applicable operations", () => {
+  const principal: AuthUser = { roles: ["admin"], subject: "local", username: "reader", email: null, local: true,
+    projectIds: ["blue"], activeProjectId: "blue", authenticationMode: "local", principalKind: "user",
+    scopes: ["admin", "read", "run", "approve"], globalProjectAccess: false };
+  const project = workspaceCapabilities(principal);
+  assert.equal(project.canManageProject, true);
+  assert.equal(project.canManageGlobal, false);
+  assert.equal(project.canReadWorkerPools, false);
+  assert.equal(project.canManageScheduler, false);
+  assert.equal(project.canDecideApprovals, true);
+  assert.equal(project.canDesign, false);
+  const global = workspaceCapabilities({ ...principal, globalProjectAccess: true, projectIds: ["*"] });
+  assert.equal(global.canReadWorkerPools, true);
+  assert.equal(global.canManageGlobal, true);
+  assert.equal(global.canManageScheduler, true);
+  const narrowed = workspaceCapabilities({ ...principal, globalProjectAccess: true, projectIds: ["*"], scopes: ["read"] });
+  assert.equal(narrowed.canReadWorkerPools, true);
+  assert.equal(narrowed.canDecideApprovals || narrowed.canCreateRuns || narrowed.canManageProject || narrowed.canManageGlobal, false);
+  assert.equal(workspaceCapabilities({ ...principal, roles: ["operator"], principalKind: "service" }).canDecideApprovals, false);
+  assert.equal(workspaceCapabilities({ ...principal, roles: ["auditor"], globalProjectAccess: true }).canReadWorkerPools, false);
+  const oidc = workspaceCapabilities({ ...principal, roles: ["auditor"], local: false, authenticationMode: "oidc", scopes: [] });
+  assert.equal(oidc.canReadWorkerPools, true);
+  assert.equal(oidc.canManageGlobal, false);
+  assert.equal(workspaceCapabilities(null).canReadWorkerPools, false);
+});
 
 const roles: AgatRole[] = ["admin", "designer", "operator", "viewer", "auditor"];
 

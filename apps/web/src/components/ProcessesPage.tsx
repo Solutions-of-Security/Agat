@@ -388,7 +388,7 @@ interface ProcessCatalogPanelProps {
   selectedProcessId: string | null;
   processDescription: string;
   onClose: () => void;
-  onCreate: () => void;
+  onCreate?: () => void;
   onChooseProcess: (processId: string) => void;
   onDescriptionChange: (value: string) => void;
   onAddNode: (type: ProcessNodeType) => void;
@@ -424,7 +424,7 @@ function ProcessCatalogPanel({
       </header>
       {panel === "processes" ? (
         <>
-          <button className="process-side-panel__create" type="button" onClick={onCreate}>
+          <button className="process-side-panel__create" type="button" disabled={!onCreate} onClick={onCreate}>
             <Icon name="plus" size={16} />Новый процесс
           </button>
           <label className="process-side-panel__search"><Icon name="search" size={15} /><input aria-label="Найти процесс" placeholder="Найти процесс" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
@@ -447,6 +447,7 @@ function ProcessCatalogPanel({
             <textarea
               rows={5}
               maxLength={1_000}
+              readOnly={!onCreate}
               value={processDescription}
               placeholder="Что делает этот процесс"
               onChange={(event) => onDescriptionChange(event.target.value)}
@@ -492,6 +493,8 @@ interface ProcessesPageProps {
   credentials: CredentialSummary[];
   collections: KnowledgeCollection[];
   roles: AgatRole[];
+  canDesign: boolean;
+  canRun: boolean;
   busy: boolean;
   error: string | null;
   onCreate: () => void;
@@ -501,7 +504,7 @@ interface ProcessesPageProps {
   onCancel: (instanceId: string) => void;
   onReplay: (instanceId: string, mode: "safe" | "live") => void;
   onOpenRun: (runId: string) => void;
-  onManageCredentials: () => void;
+  onManageCredentials?: () => void;
   onChanged: () => void | Promise<void>;
 }
 
@@ -514,6 +517,8 @@ export function ProcessesPage({
   credentials,
   collections,
   roles,
+  canDesign,
+  canRun,
   busy,
   error,
   onCreate,
@@ -575,10 +580,11 @@ export function ProcessesPage({
   useEffect(() => { edgesRef.current = edges; }, [edges]);
 
   const markDirty = useCallback(() => {
+    if (!canDesign) return;
     revisionRef.current += 1;
     setDirty(true);
     setSaveFailed(false);
-  }, []);
+  }, [canDesign]);
 
   const selectNode = useCallback((nodeId: string) => {
     setSelectedNodeId(nodeId);
@@ -624,10 +630,11 @@ export function ProcessesPage({
   }, [updateHistoryAvailability]);
 
   const commitGraph = useCallback((graph: ProcessGraph, selection: string | null = selectedNodeId) => {
+    if (!canDesign) return;
     recordHistory(graph);
     setGraphState(graph, selection);
     markDirty();
-  }, [markDirty, recordHistory, selectedNodeId, setGraphState]);
+  }, [canDesign, markDirty, recordHistory, selectedNodeId, setGraphState]);
 
   useEffect(() => {
     const previousMobile = previousMobileRef.current;
@@ -657,7 +664,7 @@ export function ProcessesPage({
     if (loadedProcessIdRef.current === selectedProcess.id) return;
     loadedProcessIdRef.current = selectedProcess.id;
     revisionRef.current = 0;
-    const arrangeDraft = selectedProcess.publishedVersion === 0 && hasOverlappingSteps(selectedProcess.draftGraph);
+    const arrangeDraft = canDesign && selectedProcess.publishedVersion === 0 && hasOverlappingSteps(selectedProcess.draftGraph);
     const graph = arrangeDraft ? autoLayout(selectedProcess.draftGraph) : selectedProcess.draftGraph;
     setGraphState(graph);
     resetHistory(graph);
@@ -967,7 +974,7 @@ export function ProcessesPage({
   }
 
   async function testNode(node: ProcessGraphNode, input: string) {
-    if (!selectedProcess) return;
+    if (!canRun || !selectedProcess) return;
     setTestBusy(true);
     setTestResult(null);
     setEditorNotice(null);
@@ -985,7 +992,7 @@ export function ProcessesPage({
   }
 
   async function runFromNode(node: ProcessGraphNode, input: string) {
-    if (!selectedProcess) return;
+    if (!canRun || !selectedProcess) return;
     setTestBusy(true);
     setEditorNotice(null);
     try {
@@ -1011,6 +1018,7 @@ export function ProcessesPage({
   } : null;
 
   async function save(quiet = false): Promise<boolean> {
+    if (!canDesign) return !dirty;
     const previous = pendingSaveRef.current;
     const pending = (async () => {
       if (previous) await previous;
@@ -1048,6 +1056,7 @@ export function ProcessesPage({
   }, [dirty]);
 
   async function publish() {
+    if (!canDesign) return;
     const payload = currentPayload();
     if (!selectedProcess || !payload) return;
     if (!processName.trim()) { setEditorNotice("Укажите название процесса перед публикацией."); return; }
@@ -1075,7 +1084,7 @@ export function ProcessesPage({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (workspaceTab !== "schema" || document.querySelector("dialog[open]")) return;
+      if (!canDesign || workspaceTab !== "schema" || document.querySelector("dialog[open]")) return;
       const modifier = event.metaKey || event.ctrlKey;
       const key = event.key.toLocaleLowerCase("en");
       if (modifier && key === "s") {
@@ -1118,7 +1127,7 @@ export function ProcessesPage({
           <Icon name="workflow" size={38} />
           <h1>Процессы</h1>
           <p>Создавайте цепочки агентов, условия и безопасные циклы на визуальном полотне.</p>
-          <button className="button button--primary" type="button" onClick={onCreate}><Icon name="plus" />Новый процесс</button>
+          <button className="button button--primary" type="button" disabled={!canDesign} onClick={onCreate}><Icon name="plus" />Новый процесс</button>
         </div>
       </main>
     );
@@ -1132,14 +1141,14 @@ export function ProcessesPage({
   const canPreviewInput = selectedProcess?.publishedVersion === 0 && !dirty
     && Boolean(selectedProcess.draftGraph.nodes.find((node) => node.type === "start")?.config.inputTemplate);
   const issues = processReadiness(currentGraph(), agents);
-  const savedLabel = dirty
+  const savedLabel = !canDesign ? "Только чтение" : dirty
     ? saveFailed ? "Не сохранено" : busy ? "Сохраняем…" : "Есть изменения"
     : lastSavedAt
       ? `Сохранено ${new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date(lastSavedAt))}`
       : "Сохранено";
 
   return (
-    <main className={`process-page${selectedNodeId ? " has-selected-node" : ""}${executionsOpen ? " has-open-executions" : ""}`}>
+    <main data-read-only={!canDesign || undefined} className={`process-page${selectedNodeId ? " has-selected-node" : ""}${executionsOpen ? " has-open-executions" : ""}`}>
       <header className="process-commandbar">
         <div className="process-commandbar__identity">
           <button
@@ -1160,6 +1169,7 @@ export function ProcessesPage({
           </select>
           <input
             className="process-title-input"
+            readOnly={!canDesign}
             value={processName}
             maxLength={100}
             aria-label="Название процесса"
@@ -1169,20 +1179,20 @@ export function ProcessesPage({
           <span className="mono process-version">{selectedProcess?.publishedVersion ? `v${selectedProcess.publishedVersion}` : "Черновик"}</span>
         </div>
         <div className="process-commandbar__actions">
-          <button className="button button--secondary process-save-action" type="button" disabled={busy || !dirty} onClick={() => void save()}>
+          <button className="button button--secondary process-save-action" type="button" disabled={!canDesign || busy || !dirty} onClick={() => void save()}>
             <Icon name="save" size={16} /><span>Сохранить</span>
           </button>
           <button
             className="button button--secondary"
             type="button"
-            disabled={busy || (runDisabled && !canPreviewInput)}
+            disabled={busy || (!canPreviewInput && (!canRun || runDisabled))}
             aria-label={canPreviewInput ? "Входные данные процесса" : "Запустить процесс"}
             title={canPreviewInput ? "Посмотреть и заполнить шаблон входных данных" : runDisabled ? "Сохраните и опубликуйте текущий граф" : "Запустить процесс"}
             onClick={() => selectedProcess && onStart(selectedProcess)}
           >
             <Icon name="play" size={16} /><span>{canPreviewInput ? "Входные данные" : "Запустить"}</span>
           </button>
-          <button className="button button--primary" type="button" aria-label={publishLabel} disabled={busy || !selectedProcess} onClick={() => void publish()}>
+          <button className="button button--primary" type="button" aria-label={publishLabel} disabled={!canDesign || busy || !selectedProcess} onClick={() => void publish()}>
             <Icon name="publish" size={16} /><span>{publishLabel}</span>
           </button>
         </div>
@@ -1273,7 +1283,7 @@ export function ProcessesPage({
             }}
             onNodeClick={(_, node) => selectNode(node.id)}
             onPaneClick={(event) => {
-              if (event.detail === 2 && flowInstance) {
+              if (canDesign && event.detail === 2 && flowInstance) {
                 setPicker({
                   edgeId: null,
                   screenPosition: { x: event.clientX + 8, y: event.clientY + 8 },
@@ -1300,7 +1310,7 @@ export function ProcessesPage({
             onDrop={(event: DragEvent) => {
               event.preventDefault();
               const rawType = event.dataTransfer.getData("application/agat-process-node") as ProcessNodeType;
-              if (!PROCESS_NODE_TYPES.has(rawType) || !flowInstance) return;
+              if (!canDesign || !PROCESS_NODE_TYPES.has(rawType) || !flowInstance) return;
               insertNode(rawType, {
                 edgeId: null,
                 screenPosition: { x: event.clientX, y: event.clientY },
@@ -1311,7 +1321,8 @@ export function ProcessesPage({
             fitViewOptions={{ padding: mobile ? 0.22 : 0.16, maxZoom: mobile ? 0.8 : 1.1 }}
             minZoom={0.16}
             maxZoom={2}
-            nodesDraggable={!mobile}
+            nodesDraggable={canDesign && !mobile}
+            nodesConnectable={canDesign}
             nodesFocusable={false}
             snapToGrid
             snapGrid={[16, 16]}
@@ -1326,7 +1337,7 @@ export function ProcessesPage({
             <Background color="#d3ded9" gap={22} size={1} />
             <Controls showInteractive={false} fitViewOptions={{ padding: 0.3, maxZoom: mobile ? 0.8 : 1.1 }} />
             {mobile ? null : <MiniMap pannable zoomable maskColor="rgb(245 247 248 / 72%)" />}
-            <Panel position="top-left" className="process-canvas-rail" aria-label="Инструменты схемы">
+            {canDesign && <Panel position="top-left" className="process-canvas-rail" aria-label="Инструменты схемы">
               <button
                 className={leftPanel === "nodes" ? "is-active" : ""}
                 type="button"
@@ -1337,10 +1348,10 @@ export function ProcessesPage({
               <button type="button" disabled={!canUndo} title="Отменить (⌘Z)" aria-label="Отменить изменение" onClick={undo}><Icon name="undo" size={16} /></button>
               <button type="button" disabled={!canRedo} title="Повторить (⇧⌘Z)" aria-label="Повторить изменение" onClick={redo}><Icon name="redo" size={16} /></button>
               <button type="button" title="Автоматически расположить" onClick={applyAutomaticLayout}><Icon name="layout" size={18} /></button>
-            </Panel>
-            <Panel position="bottom-center" className="process-canvas-hint">
+            </Panel>}
+            {canDesign && <Panel position="bottom-center" className="process-canvas-hint">
               <span>Соединяйте выход шага со входом следующего · </span><button type="button" onClick={openNodePicker}>Добавить шаг <kbd>⇧ A</kbd></button>
-            </Panel>
+            </Panel>}
           </ReactFlow>
           </div>
 
@@ -1351,7 +1362,7 @@ export function ProcessesPage({
               selectedProcessId={selectedProcessId}
               processDescription={processDescription}
               onClose={() => setLeftPanel(null)}
-              onCreate={onCreate}
+              onCreate={canDesign ? onCreate : undefined}
               onChooseProcess={chooseProcess}
               onDescriptionChange={(value) => { setProcessDescription(value); markDirty(); }}
               onAddNode={addNodeAtCenter}
@@ -1385,6 +1396,8 @@ export function ProcessesPage({
             defaultInput={selectedInstance?.input ?? ""}
             testResult={testResult}
             testBusy={testBusy}
+            canDesign={canDesign}
+            canRun={canRun}
             canRunFrom={Boolean(selectedProcess && selectedProcess.publishedVersion > 0 && !selectedProcess.hasUnpublishedChanges && !dirty)}
             onChange={changeSelectedNode}
             onDelete={(nodeId) => deleteNodes([nodeId])}
@@ -1414,7 +1427,7 @@ export function ProcessesPage({
             <div className="process-executions-drawer">
               <ProcessInstances
                 instances={selectedInstances}
-                busy={busy}
+                busy={busy || !canRun}
                 selectedInstanceId={selectedInstanceId}
                 onSelect={(instance) => setSelectedInstanceId(instance.id)}
                 onOpenRun={onOpenRun}
@@ -1428,24 +1441,24 @@ export function ProcessesPage({
       </TabPanel>
 
       <TabPanel active={workspaceTab === "executions"} idPrefix="process-workspace" tabId="executions">
-        <section className="process-executions-page"><header><div><h2>Выполнения процесса</h2><p>Выберите выполнение, чтобы увидеть пройденные шаги, вход и результат на схеме.</p></div><span>{selectedInstances.length} всего · {activeInstanceCount} активных</span></header><ProcessInstances instances={selectedInstances} busy={busy} selectedInstanceId={selectedInstanceId} onSelect={(instance) => { setSelectedInstanceId(instance.id); setWorkspaceTab("schema"); }} onOpenRun={onOpenRun} onCancel={onCancel} onReplay={onReplay} /></section>
+        <section className="process-executions-page"><header><div><h2>Выполнения процесса</h2><p>Выберите выполнение, чтобы увидеть пройденные шаги, вход и результат на схеме.</p></div><span>{selectedInstances.length} всего · {activeInstanceCount} активных</span></header><ProcessInstances instances={selectedInstances} busy={busy || !canRun} selectedInstanceId={selectedInstanceId} onSelect={(instance) => { setSelectedInstanceId(instance.id); setWorkspaceTab("schema"); }} onOpenRun={onOpenRun} onCancel={onCancel} onReplay={onReplay} /></section>
       </TabPanel>
       <TabPanel active={workspaceTab === "triggers"} idPrefix="process-workspace" tabId="triggers">
-        <ProcessReleasePanel embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
+        <ProcessReleasePanel canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
       </TabPanel>
       <TabPanel active={workspaceTab === "readiness"} idPrefix="process-workspace" tabId="readiness">
         {selectedProcess && workspaceTab === "readiness" ? <>
-          <label className="field process-required-tools"><span>Обязательные MCP-инструменты сценария</span><input value={requiredToolsText} onChange={(event) => { setRequiredToolsText(event.target.value); markDirty(); }} placeholder="namespace__tool, namespace__other" />
+          <label className="field process-required-tools"><span>Обязательные MCP-инструменты сценария</span><input readOnly={!canDesign} value={requiredToolsText} onChange={(event) => { setRequiredToolsText(event.target.value); markDirty(); }} placeholder="namespace__tool, namespace__other" />
             <small>Укажите public names через запятую. Требования сохраняются в черновике и закрепляются при публикации.</small></label>
           <ProcessScenarioReadiness key={selectedProcess.id} process={{ ...selectedProcess, hasUnpublishedChanges: selectedProcess.hasUnpublishedChanges || dirty }} collections={collections} roles={roles} />
-          <label className="field"><span>Обязательные коллекции процесса</span><select id="process-required-knowledge" multiple value={requiredKnowledgeIds} onChange={(event) => { setRequiredKnowledgeIds(Array.from(event.target.selectedOptions, (option) => option.value)); markDirty(); }}>
+          <label className="field"><span>Обязательные коллекции процесса</span><select id="process-required-knowledge" disabled={!canDesign} multiple value={requiredKnowledgeIds} onChange={(event) => { setRequiredKnowledgeIds(Array.from(event.target.selectedOptions, (option) => option.value)); markDirty(); }}>
             {collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
             {requiredKnowledgeIds.filter((id) => !collections.some((collection) => collection.id === id)).map((id) => <option key={id} value={id}>Недоступная коллекция: {id}</option>)}
           </select><small>Для замены удалённого источника создайте коллекцию в разделе «Знания», выберите её здесь вместо недоступной, сохраните и опубликуйте новую версию. Запускайте её из редактора процесса.</small></label>
         </> : null}
       </TabPanel>
       <TabPanel active={workspaceTab === "versions"} idPrefix="process-workspace" tabId="versions">
-        <ProcessReleasePanel embedded initialTab="versions" open={workspaceTab === "versions"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
+        <ProcessReleasePanel canDesign={canDesign} canRun={canRun} embedded initialTab="versions" open={workspaceTab === "versions"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
       </TabPanel>
 
       <ProcessNodePicker

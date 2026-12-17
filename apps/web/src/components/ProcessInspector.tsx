@@ -65,13 +65,15 @@ interface ProcessInspectorProps {
   testResult: TestProcessNodeResult | null;
   testBusy: boolean;
   canRunFrom: boolean;
+  canDesign: boolean;
+  canRun: boolean;
   onChange: (node: ProcessGraphNode) => void;
   onDelete: (nodeId: string) => void;
   onClose: () => void;
   onTest: (node: ProcessGraphNode, input: string) => void;
   onRunFrom: (node: ProcessGraphNode, input: string) => void;
   onOpenRun: (runId: string) => void;
-  onManageCredentials: () => void;
+  onManageCredentials?: () => void;
 }
 
 function nodeTypeLabel(node: ProcessGraphNode): string {
@@ -119,7 +121,7 @@ function ParametersTab({
   processNodes: ProcessGraphNode[];
   processEdges?: ProcessGraphEdge[];
   onConnectBranch?: (nodeId: string, branch: ProcessBranch, targetId: string) => void;
-  onManageCredentials: () => void;
+  onManageCredentials?: () => void;
   onChange: (node: ProcessGraphNode) => void;
 }) {
   const condition = node.config.condition ?? {
@@ -217,7 +219,7 @@ function ParametersTab({
               {credentials.filter((credential) => credential.scope.kind === "project").map((credential) => <option value={credential.id} key={credential.id}>{credential.name}</option>)}
             </select>
           </label>
-          <button className="process-inline-action" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Настроить доступ</button>
+          {onManageCredentials && <button className="process-inline-action" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Настроить доступ</button>}
           <HttpHeadersEditor node={node} onChange={onChange} />
           {!(["GET", "DELETE"] as string[]).includes(node.config.method ?? "GET") ? (
             <label className="field">
@@ -585,6 +587,8 @@ export function ProcessInspector({
   testResult,
   testBusy,
   canRunFrom,
+  canDesign,
+  canRun,
   onChange,
   onDelete,
   onClose,
@@ -637,6 +641,7 @@ export function ProcessInspector({
 
       <div className="process-inspector__body">
         <TabPanel active={tab === "parameters"} idPrefix="process-inspector" tabId="parameters">
+          <fieldset className="process-access" disabled={!canDesign}>
           <ParametersTab
             node={node}
             agents={agents}
@@ -646,9 +651,15 @@ export function ProcessInspector({
             processNodes={processNodes}
             processEdges={processEdges}
             onConnectBranch={onConnectBranch}
-            onManageCredentials={onManageCredentials}
+            onManageCredentials={canDesign ? onManageCredentials : undefined}
             onChange={onChange}
           />
+          </fieldset>
+          {!canDesign && node.type === "http" && onManageCredentials ? (
+            <button className="process-inline-action" type="button" onClick={onManageCredentials}>
+              <Icon name="shield" size={15} />Настроить доступ
+            </button>
+          ) : null}
         </TabPanel>
         <TabPanel active={tab === "input"} idPrefix="process-inspector" tabId="input">
           <div className="process-inspector__io">
@@ -698,17 +709,17 @@ export function ProcessInspector({
       </div>
 
       <footer className="process-inspector__footer">
-        <button className="process-delete-step" type="button" onClick={() => onDelete(node.id)} title="Удалить шаг">
+        <button className="process-delete-step" type="button" disabled={!canDesign} onClick={() => onDelete(node.id)} title="Удалить шаг">
           <Icon name="trash" size={16} />
         </button>
         <div>
-          <button className="button button--secondary" type="button" disabled={testBusy} onClick={() => { if (!testInput.trim()) setTab("input"); else { onTest(node, testInput); setTab("output"); } }}>
+          <button className="button button--secondary" type="button" disabled={!canRun || testBusy} onClick={() => { if (!testInput.trim()) setTab("input"); else { onTest(node, testInput); setTab("output"); } }}>
             <Icon name="play" size={15} />{testBusy ? "Тестируем…" : "Тестировать шаг"}
           </button>
           <button
             className="button button--secondary"
             type="button"
-            disabled={testBusy || !canRunFrom || !testInput.trim()}
+            disabled={!canRun || testBusy || !canRunFrom || !testInput.trim()}
             title={canRunFrom ? "Запустить опубликованный процесс с этого шага" : "Сначала сохраните и опубликуйте процесс"}
             onClick={() => onRunFrom(node, testInput)}
           >

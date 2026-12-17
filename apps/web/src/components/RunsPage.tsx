@@ -1,7 +1,7 @@
 import { lazy, Suspense, useState } from "react";
 import type { ProcessPackInstallation } from "../processPacks";
 import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
-import { getRoleCapabilities } from "../navigation";
+import type { RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { RunDetail } from "./RunDetail";
 import { RunQueue } from "./RunQueue";
@@ -21,7 +21,7 @@ interface RunsPageProps {
   detailOpen: boolean;
   onCreate: () => void;
   canSaveReportFacts?: boolean;
-  canStartReports?: boolean;
+  access: RoleCapabilities;
   onReportRun?: (runId: string) => Promise<void>;
   onSelect: (runId: string) => void;
   onBack: () => void;
@@ -43,7 +43,7 @@ export function RunsPage({
   detailOpen,
   onCreate,
   canSaveReportFacts,
-  canStartReports = true,
+  access,
   onReportRun,
   onSelect,
   onBack,
@@ -52,10 +52,10 @@ export function RunsPage({
   onApproval,
   onReplay,
 }: RunsPageProps) {
-  const { canCreateRuns, canCancelRuns, canDecideApprovals, canManageScheduler, canReplayRuns } = getRoleCapabilities(roles);
+  const { canCreateRuns, canCancelRuns, canDecideApprovals, canManageScheduler, canReplayRuns } = access;
   const approvalRunIds = overview.approvals.map((item) => item.runId);
   const [report, setReport] = useState<{ projectId: string; pack: ProcessPackInstallation } | null>(null);
-  const canStart = canCreateRuns && canStartReports && onReportRun;
+  const canStart = canCreateRuns && onReportRun;
   const canViewMetrics = roles.some(role => ["admin", "designer", "auditor"].includes(role));
   const pack = mode === "runs" && (canStart || canViewMetrics) ? overview.reportPack : null;
   const [chatOpen, setChatOpen] = useState(false);
@@ -98,8 +98,8 @@ export function RunsPage({
           projectId={projectId}
           usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}
-          canSaveReportFacts={canStartReports && canSaveReportFacts}
-          canPrepareEval={roles.some(role => role === "admin" || role === "designer")}
+          canSaveReportFacts={canCreateRuns && canSaveReportFacts}
+          canPrepareEval={access.canDesign}
           run={selectedRun}
           events={overview.events as AgatEvent[]}
           schedulerMode={overview.scheduler.mode}

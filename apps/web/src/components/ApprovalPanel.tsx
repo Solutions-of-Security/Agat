@@ -9,6 +9,7 @@ import { ProcessFormFields } from "./ProcessFormFields";
 
 interface ApprovalPanelProps {
   item: ApprovalInboxItem | null;
+  missingTarget?: boolean;
   run?: Run;
   sources?: KnowledgeSource[];
   events?: AgatEvent[];
@@ -35,9 +36,10 @@ const statusCopy = {
   rejected: "Отклонено",
 } as const;
 
-export function ApprovalPanel({ item, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
+export function ApprovalPanel({ item, missingTarget, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
+  const resolutionRef = useRef<HTMLDivElement>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const decisionRef = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
@@ -58,14 +60,27 @@ export function ApprovalPanel({ item, run, sources, events, busy, canDecide, var
   }, [item?.id, item?.status]);
 
   useEffect(() => {
-    if (rejecting) reasonRef.current?.focus();
+    if (rejecting) {
+      reasonRef.current?.focus({ preventScroll: true });
+      reasonRef.current?.scrollIntoView({ block: "center", behavior: "instant" });
+    }
   }, [rejecting]);
 
   if (!item) {
     return (
       <section className={`approval-detail approval-detail--empty approval-detail--${variant}`} aria-label="Согласование">
-        <Icon name="check" size={26} />
-        <div><h2>Очередь разобрана</h2><p>Для выбранных фильтров нет запросов, требующих внимания.</p></div>
+        {missingTarget ? (
+          <div>
+            <h2>Согласование недоступно</h2>
+            <p>В текущем проекте нет этого запроса в списке последних согласований. Проверьте журнал решений.</p>
+            <button className="button button--secondary" type="button" onClick={onBack}>Все согласования</button>
+          </div>
+        ) : (
+          <>
+            <Icon name="check" size={26} />
+            <div><h2>Очередь разобрана</h2><p>Для выбранных фильтров нет запросов, требующих внимания.</p></div>
+          </>
+        )}
       </section>
     );
   }
@@ -96,6 +111,12 @@ export function ApprovalPanel({ item, run, sources, events, busy, canDecide, var
         ...(comment.trim() ? { comment: comment.trim() } : {}),
         ...(decision === "reject" ? { reason: reason.trim() } : {}),
         ...(prepared ? { formData: prepared.data } : {}),
+      });
+      window.requestAnimationFrame(() => {
+        const resolution = resolutionRef.current;
+        if (!resolution || resolution.dataset.resolution !== item.id) return;
+        resolution.focus({ preventScroll: true });
+        resolution.scrollIntoView({ block: "center", behavior: "instant" });
       });
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
@@ -172,7 +193,7 @@ export function ApprovalPanel({ item, run, sources, events, busy, canDecide, var
       ) : null}
 
       {resolved ? (
-        <div className={`approval-resolution approval-resolution--${item.status}`} role="status">
+        <div className={`approval-resolution approval-resolution--${item.status}`} role="status" data-resolution={item.id} ref={resolutionRef} tabIndex={-1}>
           <Icon name={item.status === "approved" ? "check" : "close"} size={19} />
           <div>
             <strong>{statusCopy[item.status]}{item.decisionActor ? ` · ${item.decisionActor}` : ""}</strong>

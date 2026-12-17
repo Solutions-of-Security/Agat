@@ -14,7 +14,8 @@ const changeNames: Record<string, string> = { roles: "Роли и инструк
   schemas: "Правила входа и результата", process: "Шаги процесса", policies: "Ограничения и согласование", profile: "Профиль выполнения",
   evaluation: "Проверка качества", model: "Модель", knowledgeCollectionIds: "Выбранные коллекции" };
 
-export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
+export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, onRun }: {
+  canExecute: boolean;
   roles: AgatRole[]; onClose: () => void; onInstalled: () => void; onRun: (runId: string) => void | Promise<void>;
 }) {
   const [catalog, setCatalog] = useState<ProcessPackCatalog | null>(null);
@@ -41,7 +42,6 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
   const single = pack?.roles.length === 1;
   const modelLabel = single ? "Локальная модель автора отчёта" : "Локальная модель для трёх ролей";
   const canManage = roles.some(role => role === "admin" || role === "designer");
-  const canExecute = canManage || roles.includes("operator");
   const [project] = useState(activeProjectId);
   const usage = useMemo(() => catalog?.usageEnabled && ownDocuments && canExecute && pack
     ? reportObservation(project, pack.manifestSha256, undefined, "pack", api.reportUsageStart, activeProjectId)

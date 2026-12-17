@@ -20,6 +20,7 @@ const PRIORITY_FILTERS: readonly { id: PriorityFilter; label: string }[] = [
 
 interface AgentMarketplaceProps {
   agents: Agent[];
+  readOnly?: boolean;
   onInstall: (template: AgentMarketplaceTemplate) => void;
   onOpenAgent: (agent: Agent) => void;
 }
@@ -29,7 +30,7 @@ function runtimeLabel(template: AgentMarketplaceTemplate): string {
   return template.request.runtime === "langgraph" ? "LangGraph" : "Single";
 }
 
-export function AgentMarketplace({ agents, onInstall, onOpenAgent }: AgentMarketplaceProps) {
+export function AgentMarketplace({ agents, readOnly, onInstall, onOpenAgent }: AgentMarketplaceProps) {
   const [query, setQuery] = useState("");
   const [priority, setPriority] = useState<PriorityFilter>("all");
   const deferredQuery = useDeferredValue(query.trim().toLocaleLowerCase("ru"));
@@ -143,11 +144,11 @@ export function AgentMarketplace({ agents, onInstall, onOpenAgent }: AgentMarket
                 <footer>
                   <small>Шаблон <code>{template.id}</code> · системный промпт можно проверить до установки</small>
                   {installedAgent ? (
-                    <button className="button button--secondary" type="button" onClick={() => onOpenAgent(installedAgent)}>
+                    <button className="button button--secondary" type="button" disabled={readOnly} onClick={() => onOpenAgent(installedAgent)}>
                       Открыть агента
                     </button>
                   ) : (
-                    <button className="button button--primary" type="button" onClick={() => onInstall(template)}>
+                    <button className="button button--primary" type="button" disabled={readOnly} onClick={() => onInstall(template)}>
                       <Icon name="plus" size={16} />{teamTemplate ? "Настроить команду" : "Настроить и установить"}
                     </button>
                   )}

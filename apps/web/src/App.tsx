@@ -23,7 +23,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { api, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
 import { activeProjectId, logout, setActiveProjectId } from "./lib/auth";
-import { canAccessView, formatAppRoute, getRoleCapabilities, parseAppRoute } from "./navigation";
+import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, type AppNotification } from "./notifications";
 import type {
   Agent,
@@ -81,6 +81,7 @@ export default function App() {
   const [processError, setProcessError] = useState<string | null>(null);
   const [adminTokenDialogOpen, setAdminTokenDialogOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [currentProjectId, setCurrentProjectId] = useState(activeProjectId);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
@@ -101,7 +102,10 @@ export default function App() {
       if (stale()) return;
       setOverview(next);
       setError(null);
+      const route = routeFromLocation();
       setSelectedRunId((current) => {
+        // A deep-linked approval can outlive the runs in the current overview window.
+        if (route.view === "approvals" && route.runId) return route.runId;
         if (current && next.runs.some((run) => run.id === current)) return current;
         return next.runs.find((run) => run.status === "running")?.id ?? next.runs[0]?.id ?? null;
       });
@@ -132,7 +136,7 @@ export default function App() {
     })();
 
     return () => controller.abort();
-  }, [refresh]);
+  }, [refresh, bootAttempt]);
 
   useEffect(() => {
     if (!user) return;
@@ -194,7 +198,7 @@ export default function App() {
       }
       setActiveView(route.view);
       setApprovalHistory(route.approvalHistory === true);
-      if (route.view === "processes" && new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report") setProcessDialogOpen(true);
+      setProcessDialogOpen(route.view === "processes" && new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report");
       setRunDetailOpen(route.runId !== null);
       if (route.runId) setSelectedRunId(route.runId);
       setSelectedApprovalId(route.approvalId);
@@ -210,6 +214,7 @@ export default function App() {
   useEffect(() => {
     if (!user || canAccessView(activeView, user.roles)) return;
     setActiveView("overview");
+    setProcessDialogOpen(false);
     window.history.replaceState(null, "", "#overview");
   }, [activeView, user]);
 
@@ -273,7 +278,7 @@ export default function App() {
   useEffect(() => {
     if (!overview || !runDetailOpen) return;
     const route = routeFromLocation();
-    if (!route.runId || overview.runs.some((run) => run.id === route.runId)) return;
+    if (route.view === "approvals" || !route.runId || overview.runs.some((run) => run.id === route.runId)) return;
     setRunDetailOpen(false);
     window.history.replaceState(null, "", formatAppRoute(route.view));
   }, [overview, runDetailOpen]);
@@ -536,19 +541,28 @@ export default function App() {
     }
   }
 
-  if (!overview) {
+  if (!user || !overview) {
     return (
       <div className="boot-screen">
         <div className="boot-mark" />
+        <AdminTokenDialog open={adminTokenDialogOpen} onCancel={() => provideAdminToken(null)} onSubmit={provideAdminToken} />
         <strong>{error ? "Координатор недоступен" : "Запускаем АГАТ"}</strong>
         <p>{error ?? "Подключаем очередь и вычислительные узлы…"}</p>
-        {error ? <button className="button button--secondary" type="button" onClick={() => void refresh()}>Повторить</button> : null}
+        {error ? <button className="button button--secondary" type="button" onClick={() => {
+          setError(null);
+          if (user) void refresh();
+          else setBootAttempt(attempt => attempt + 1);
+        }}>Повторить</button> : null}
       </div>
     );
   }
 
-  const roles = user?.roles ?? [];
-  const { canCreateRuns, canDesign } = getRoleCapabilities(roles);
+  const roles = user.roles;
+  const access = workspaceCapabilities(user);
+  const { canCreateRuns, canDesign, canManageGlobal, canManageProject } = access;
+  const canViewNodes = canAccessView("nodes", roles);
+  // Do not mount a forbidden page or start its requests while the route is being replaced.
+  if (!canAccessView(activeView, roles)) return null;
   const showNodeRail = activeView === "overview";
   const primaryAction: PrimaryAction = activeView === "agents" && canDesign
     ? "agent"
@@ -618,7 +632,9 @@ export default function App() {
           {activeView === "overview" ? (
             <OverviewPage
               overview={overview}
-              onCreateRun={() => openRunDialog()}
+              onCreateRun={canCreateRuns ? () => openRunDialog() : undefined}
+              canViewAgents={canAccessView("agents", roles)}
+              canViewNodes={canViewNodes}
               onNavigate={navigate}
               onOpenRun={(runId) => openRun(runId)}
             />
@@ -627,8 +643,8 @@ export default function App() {
             <RunsPage
               key={currentProjectId}
               onReportRun={openReportRun}
-              canStartReports={Boolean(user && (user.authenticationMode !== "local" || user.scopes?.includes("run")))}
-              canSaveReportFacts={Boolean(user && (!user.local || (user.principalKind === "user" && user.scopes?.includes("approve"))))}
+              access={access}
+              canSaveReportFacts={access.canDecideApprovals && (!user.local || user.principalKind === "user")}
               mode="runs"
               projectId={currentProjectId}
               roles={roles}
@@ -652,7 +668,7 @@ export default function App() {
               key={currentProjectId}
               projectId={currentProjectId}
               historyOpen={approvalHistory}
-              roles={roles}
+              canDecideApprovals={access.canDecideApprovals}
               overview={overview}
               selectedApprovalId={selectedApprovalId}
               selectedRunId={selectedRunId}
@@ -665,6 +681,8 @@ export default function App() {
           ) : null}
           {activeView === "agents" ? (
             <AgentsDirectory
+              canDesign={canDesign}
+              canRun={canCreateRuns}
               connections={overview.modelConnections}
               agents={overview.agents}
               nodes={overview.nodes}
@@ -677,6 +695,8 @@ export default function App() {
           {activeView === "processes" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем редактор процессов</strong></div>}>
               <ProcessesPage
+                canDesign={canDesign}
+                canRun={canCreateRuns}
                 beforeLeaveRef={processBeforeLeaveRef}
                 roles={user?.roles ?? []}
                 requestedProcessId={createdProcessId}
@@ -694,7 +714,7 @@ export default function App() {
                 onCancel={(instanceId) => void cancelProcessInstance(instanceId)}
                 onReplay={(instanceId, mode) => void replayProcessInstance(instanceId, mode)}
                 onOpenRun={(runId) => void openRun(runId)}
-                onManageCredentials={() => { setCredentialsError(null); setCredentialsDialogOpen(true); }}
+                onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
                 onChanged={refresh}
               />
             </Suspense>
@@ -703,11 +723,14 @@ export default function App() {
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем MCP gateway</strong></div>}>
               <McpPage
                 mcp={overview.mcp}
+                canEmergencyDeny={canManageGlobal}
+                canManageSandbox={canManageGlobal && canDesign}
+                canPreviewPolicy={access.canPreviewPolicy}
+                canManageMcp={canDesign}
                 credentials={overview.credentials}
-                roles={user?.roles ?? []}
                 createRequest={mcpCreateRequest}
                 onChanged={refresh}
-                onManageCredentials={() => { setCredentialsError(null); setCredentialsDialogOpen(true); }}
+                onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
               />
             </Suspense>
           ) : null}
@@ -742,7 +765,10 @@ export default function App() {
                 projectId={currentProjectId}
                 agents={overview.agents}
                 collections={overview.knowledge.collections}
-                roles={user?.roles ?? []}
+                canAdmin={roles.includes("admin") && canDesign}
+                canDelegate={user.authenticationMode === "oidc"}
+                canDesign={canDesign}
+                canInvoke={canCreateRuns}
                 createRequest={a2aCreateRequest}
                 onChanged={refresh}
                 onOpenRun={(runId) => { setSelectedRunId(runId); navigate("runs"); }}
@@ -753,7 +779,8 @@ export default function App() {
             <NodesPage
               nodes={overview.nodes}
               models={overview.models}
-              roles={user?.roles ?? []}
+              canReadWorkerPools={access.canReadWorkerPools}
+              canManageGlobal={canManageGlobal}
               onChanged={refresh}
             />
           ) : null}
@@ -761,15 +788,14 @@ export default function App() {
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем Model Router</strong></div>}>
               <ModelsPage
                 key={currentProjectId}
-                canManageConnections={Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local" || user.scopes?.includes("admin")))}
+                canManageConnections={canManageProject}
                 models={overview.models}
                 nodes={overview.nodes}
                 agents={overview.agents}
                 modelRouter={overview.modelRouter}
                 busy={busy}
                 onSavePolicy={saveModelRouter}
-                canManageDataPolicy={Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local"
-                  || (user.globalProjectAccess && user.scopes?.includes("admin"))))}
+                canManageDataPolicy={canManageGlobal}
                 onChanged={refresh}
               />
             </Suspense>
@@ -780,17 +806,18 @@ export default function App() {
                 projectId={currentProjectId}
                 processRuntime={overview.processRuntime}
                 nodes={overview.nodes}
-                roles={user?.roles ?? []}
+                canManage={canManageProject}
+                canManageGlobal={canManageGlobal}
               />
             </Suspense>
           ) : null}
-          {showNodeRail ? <NodeRail nodes={overview.nodes} onManage={() => navigate("nodes")} /> : null}
+          {showNodeRail ? <NodeRail nodes={overview.nodes} onManage={canViewNodes ? () => navigate("nodes") : undefined} /> : null}
         </div>
       </div>
       <BottomNav activeView={activeView} roles={roles} onNavigate={navigate} />
       <NewRunDialog
         connections={overview.modelConnections}
-        open={runDialogOpen}
+        open={canCreateRuns && runDialogOpen}
         agents={overview.agents}
         collections={overview.knowledge.collections}
         initialAgentIds={runInitialAgentIds}
@@ -806,7 +833,7 @@ export default function App() {
       />
       <AgentDialog
         connections={overview.modelConnections}
-        open={agentDialogOpen}
+        open={canDesign && agentDialogOpen}
         agent={editingAgent}
         initialValue={agentTemplateRequest}
         agents={overview.agents}
@@ -817,7 +844,7 @@ export default function App() {
         onSubmit={(payload) => void saveAgent(payload)}
       />
       <CredentialsDialog
-        open={credentialsDialogOpen}
+        open={access.canManageCredentials && credentialsDialogOpen}
         credentials={overview.credentials}
         busy={busy}
         error={credentialsError}
@@ -827,7 +854,7 @@ export default function App() {
       />
       {localAccessOpen ? <Suspense fallback={null}><LocalAccessDialog projects={projects} onClose={() => setLocalAccessOpen(false)} /></Suspense> : null}
       <ProjectDialog
-        open={projectDialogOpen}
+        open={canManageGlobal && projectDialogOpen}
         busy={busy}
         error={projectError}
         onClose={() => { setProjectDialogOpen(false); setProjectError(null); }}
@@ -837,8 +864,9 @@ export default function App() {
         key={currentProjectId}
         onPackInstalled={() => { void refresh(); }}
         onPackRun={openReportRun}
+        canRun={canCreateRuns}
         roles={user?.roles ?? []}
-        open={processDialogOpen}
+        open={canDesign && activeView === "processes" && processDialogOpen}
         processes={overview.processes}
         agents={overview.agents}
         busy={busy}
@@ -849,7 +877,7 @@ export default function App() {
       <StartProcessDialog
         roles={user?.roles ?? []}
         key={startingProcess?.id ?? "closed"}
-        open={startingProcess !== null}
+        open={startingProcess !== null && (canCreateRuns || startingProcess.publishedVersion === 0)}
         process={startingProcess}
         collections={overview.knowledge.collections}
         busy={busy}

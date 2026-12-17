@@ -23,6 +23,7 @@ interface DialogStateProps {
 }
 
 interface NewProcessDialogProps extends DialogStateProps {
+  canRun: boolean;
   processes: ProcessDefinition[];
   agents: Agent[];
   onSubmit: (payload: CreateProcessRequest) => void;
@@ -30,7 +31,7 @@ interface NewProcessDialogProps extends DialogStateProps {
   onPackRun: (runId: string) => void | Promise<void>;
 }
 
-export function NewProcessDialog({ open, busy, error, processes, agents, onClose, onSubmit, roles, onPackInstalled, onPackRun }: NewProcessDialogProps) {
+export function NewProcessDialog({ open, busy, error, processes, agents, onClose, onSubmit, roles, canRun, onPackInstalled, onPackRun }: NewProcessDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [source, setSource] = useState("pack");
@@ -127,7 +128,7 @@ export function NewProcessDialog({ open, busy, error, processes, agents, onClose
             <option value="basic">Базовый граф</option>
           </select>
         </label>
-        {source === "pack" && open ? <ProcessPackInstaller roles={roles} onClose={onClose} onInstalled={onPackInstalled} onRun={onPackRun} /> : null}
+        {source === "pack" && open ? <ProcessPackInstaller canExecute={canRun} roles={roles} onClose={onClose} onInstalled={onPackInstalled} onRun={onPackRun} /> : null}
         {source === "catalog" ? (
           catalog ? <ProcessTemplatePicker catalog={catalog} selected={selected} agents={agents} bindings={bindings} disabled={busy}
             onSelect={selectTemplate} onBindingChange={(roleId, agentId) => setBindings((current) => ({ ...current, [roleId]: agentId }))} />

@@ -44,11 +44,12 @@ function Meter({ label, value }: { label: string; value: number }) {
 interface NodesPageProps {
   nodes: ComputeNode[];
   models: string[];
-  roles: string[];
+  canReadWorkerPools: boolean;
+  canManageGlobal: boolean;
   onChanged: () => Promise<void>;
 }
 
-export function NodesPage({ nodes, models, roles, onChanged }: NodesPageProps) {
+export function NodesPage({ nodes, models, canManageGlobal, canReadWorkerPools, onChanged }: NodesPageProps) {
   const recovery = useRecoveryTarget();
   const requirements = [recovery.get("runtime"), recovery.get("profile"), recovery.get("embeddingModel")].filter(Boolean);
   useRecoveryFocus(requirements.length ? "worker-setup" : null);
@@ -58,7 +59,7 @@ export function NodesPage({ nodes, models, roles, onChanged }: NodesPageProps) {
   const [wipeConfirmation, setWipeConfirmation] = useState("");
   const [wipeBusy, setWipeBusy] = useState(false);
   const [wipeError, setWipeError] = useState<string | null>(null);
-  const canWipe = roles.includes("admin");
+  const canWipe = canManageGlobal;
 
   async function copyCommand() {
     try {
@@ -113,7 +114,9 @@ export function NodesPage({ nodes, models, roles, onChanged }: NodesPageProps) {
 
       <section id="worker-setup" tabIndex={-1}>
         {requirements.length ? <p>Для сценария нужен worker с поддержкой: <strong>{requirements.join(", ")}</strong>.</p> : null}
-        <LocalWorkerLauncherPanel nodes={nodes} knownModels={models} />
+        {canReadWorkerPools
+          ? <LocalWorkerLauncherPanel nodes={nodes} knownModels={models} canManage={canManageGlobal} />
+          : <p className="muted">Локальные пулы доступны администратору всех проектов.</p>}
       </section>
 
       {nodes.length === 0 ? (
@@ -192,7 +195,7 @@ export function NodesPage({ nodes, models, roles, onChanged }: NodesPageProps) {
                       className="button button--danger"
                       type="button"
                       disabled={!canWipe || wipeBusy}
-                      title={canWipe ? "Отозвать node credential и стереть managed model" : "Требуется роль admin"}
+                      title={canWipe ? "Отозвать node credential и стереть managed model" : "Требуется право управления узлами"}
                       onClick={() => armWipe(node.id)}
                     >
                       <Icon name="trash" size={14} />Remote wipe
