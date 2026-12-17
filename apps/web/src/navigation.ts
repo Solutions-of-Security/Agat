@@ -82,6 +82,8 @@ export function workspaceCapabilities(user: AuthUser | null) {
     canCancelRuns: base.canCancelRuns && allowed("run"),
     canReplayRuns: base.canReplayRuns && allowed("run"),
     canDesign: base.canDesign && allowed("design"),
+    canReviewExtraction: base.canDesign && allowed("review") && (!scoped || user?.principalKind === "user"),
+    canExportKnowledge: (base.canDesign || roles.includes("auditor")) && allowed("read"),
     canDecideApprovals: base.canDecideApprovals && allowed("approve") && (!scoped || user?.principalKind === "user"),
   };
 }

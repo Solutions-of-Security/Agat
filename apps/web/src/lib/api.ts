@@ -332,6 +332,12 @@ export const api = {
       body: JSON.stringify({ model }),
     }),
   knowledge: (signal?: AbortSignal) => request<KnowledgeSnapshot>("/knowledge", { signal }),
+  collectionDocuments: (id: string, view: "all" | "attention", cursor: string | undefined, signal: AbortSignal) => {
+    const query = new URLSearchParams({view});
+    if (cursor) query.set("cursor", cursor);
+    return request<{ documents: KnowledgeDocument[]; nextCursor: string | null }>(
+      `/knowledge/collections/${encodeURIComponent(id)}/documents?${query}`, {signal, cache: "no-store"});
+  },
   sanitizeData: (payload: SanitizationRequest, signal?: AbortSignal) => request<SanitizationResult>("/data/sanitize", {
     method: "POST", body: JSON.stringify(payload), signal,
   }),

@@ -154,9 +154,10 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/evals/experiments` | Запустить batch candidate runs (`admin/designer/operator`) |
 | `POST` | `/evals/experiments/:id/judge` | Запустить локальный model judge (`admin/designer/operator`) |
 | `POST` | `/evals/items/:id/reviews` | Добавить append-only human rubric review |
-| `GET` | `/knowledge` | Коллекции, документы, состояние индексации и активная память. `collections[].failedDocuments` показывает число документов в состоянии `failed`. Это поле также доступно в `knowledge.collections` ответа `/overview`. Причины проверяют [перед запуском процесса](./scenario-preflight.md#если-документ-нельзя-проиндексировать) |
+| `GET` | `/knowledge` | Коллекции, до 500 последних документов проекта, состояние индексации и активная память. В `collections` и `/overview` поле `failedDocuments` считает документы в состоянии `failed`. Поле `attentionDocuments` учитывает также документы, ожидающие проверки извлечения. Каждый документ учитывается один раз. Причины проверяют [перед запуском процесса](./scenario-preflight.md#если-документ-нельзя-проиндексировать) |
 | `POST` | `/knowledge/collections` | Создать project-scoped collection (`admin/designer`) |
 | `DELETE` | `/knowledge/collections/:id` | Каскадно удалить collection (`admin/designer`) |
+| `GET` | `/knowledge/collections/:id/documents` | До 50 описаний файлов выбранной коллекции без исходного содержимого. Для всех читающих ролей внутри проекта. Параметр `view=all` по умолчанию, `view=attention` для ошибок и проверки извлечения. Порядок `createdAt DESC, id DESC`. Для следующей страницы передайте `nextCursor` как `cursor` с тем же фильтром, `null` означает конец списка. Чужая коллекция возвращает 404, некорректный курсор возвращает 400 |
 | `POST` | `/knowledge/collections/:id/documents` | Добавить `text/*` document (`admin/designer`) |
 | `POST` | `/knowledge/collections/:id/documents/upload` | PDF/DOCX/CSV/XLSX в `contentBase64` до 5 МиБ (`admin/designer`); 201 новый / 200 существующий файл, parser busy 503; [контракт повторной загрузки](./knowledge-file-deduplication.md) |
 | `GET` | `/knowledge/documents/:id` | Предпросмотр: текст, страницы, chunks, hashes и parse error |

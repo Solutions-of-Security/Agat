@@ -49,6 +49,15 @@ test("PDF extraction needs an explicit review of the current revision before ind
   await expect(accept).toBeDisabled();
   await confirmation.check();
   await expect(accept).toBeEnabled();
+  const reason = coverage.getByRole("textbox", { name: "Причина использования этого текста", exact: true });
+  await reason.focus();
+  const other = await request.post("/api/v1/knowledge/collections", { data: { name: name + " соседняя", embeddingModel: "fixture-embedding" } });
+  expect(other.ok()).toBe(true);
+  await expect(page.locator("#knowledge-" + (await other.json()).id)).toBeVisible();
+  await expect(reason).toBeFocused();
+  await expect(reason).toHaveValue("Synthetic QA: use only the extracted text; no business acceptance.");
+  await expect(confirmation).toBeChecked();
+  await expect(accept).toBeEnabled();
   const reviewed = page.waitForResponse(result => result.url().endsWith(`/documents/${document.id}/review-extraction`) && result.request().method() === "POST");
   await accept.click();
   const receipt = await (await reviewed).json();

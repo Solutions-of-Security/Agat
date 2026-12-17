@@ -425,6 +425,10 @@ export interface KnowledgeCollection {
   documentCount: number;
   readyDocuments: number;
   failedDocuments?: number;
+  attentionDocuments?: number;
+  indexingDocuments?: number;
+  documentsUpdatedAt?: string | null;
+  publicationsUpdatedAt?: string | null;
   chunkCount: number;
   embeddedChunks: number;
   pendingJobs: number;

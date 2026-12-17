@@ -1,12 +1,13 @@
-import React, { useEffect, useRef, useState } from "react";
-import { api } from "../lib/api";
-import type { KnowledgeDocumentPreview as Preview } from "../types";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { collectionRevision } from "./CollectionDocuments";
+import { api, ApiError } from "../lib/api";
+import type { KnowledgeCollection, KnowledgeDocumentPreview as Preview } from "../types";
 
 const featureNames: Record<string, string> = { embedded_content: "встроенные изображения или объекты", tracked_changes: "исправления с отслеживанием",
   fields: "поля с вычисляемыми или сохранёнными значениями", math: "математические объекты", table_layout_not_preserved: "таблицы без сохранения геометрии ячеек" };
 
-export function KnowledgeExtractionCoverage({ document, canReview = false, onReviewed }: {
-  document: Preview; canReview?: boolean; onReviewed?: () => Promise<void>;
+export function KnowledgeExtractionCoverage({ document, canReview = false, stale = false, onReviewed }: {
+  document: Preview; canReview?: boolean; stale?: boolean; onReviewed?: () => Promise<void>;
 }) {
   const extraction = document.extraction;
   const [confirmed, setConfirmed] = useState(false);
@@ -18,7 +19,7 @@ export function KnowledgeExtractionCoverage({ document, canReview = false, onRev
     ? <p role="alert">История извлечения неизвестна. Переиндексируйте файл, чтобы получить отчёт разбора и проверить текст.</p> : null;
 
   async function accept() {
-    if (!confirmed || !reason.trim() || !extraction?.revision || !extraction.reportSha256 || !document.originalSha256 || busy) return;
+    if (stale || !confirmed || !reason.trim() || !extraction?.revision || !extraction.reportSha256 || !document.originalSha256 || busy) return;
     setBusy(true); setError(null);
     try {
       await api.reviewKnowledgeExtraction(document.id, { originalSha256: document.originalSha256, contentSha256: document.contentSha256,
@@ -45,7 +46,7 @@ export function KnowledgeExtractionCoverage({ document, canReview = false, onRev
           <label className="knowledge-extraction__confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)} /><span>Я сверил оригинал и разрешаю использовать только извлечённый текст с указанными ограничениями</span></label>
           <label className="field"><span>Причина использования этого текста</span><textarea aria-label="Причина использования этого текста" value={reason} maxLength={1000} rows={2} disabled={busy} onChange={event => setReason(event.target.value)} /></label>
           {error ? <p role="alert" className="form-error">{error}</p> : null}
-          <button type="button" className="button button--primary" disabled={busy || !confirmed || !reason.trim()} onClick={() => void accept()}>{busy ? "Подтверждаем…" : "Подтвердить текст и индексировать"}</button>
+          <button type="button" className="button button--primary" disabled={busy || stale || !confirmed || !reason.trim()} onClick={() => void accept()}>{busy ? "Подтверждаем…" : "Подтвердить текст и индексировать"}</button>
         </div> : <p>Подтвердить использование текста может администратор или проектировщик проекта.</p>}
       </> : null}
   </section>;
@@ -81,9 +82,9 @@ export function KnowledgePreviewContent({ document, chunkId, expectedSha256, pag
   </>;
 }
 
-export function KnowledgeDocumentPreview({ documentId, projectId, requestedProjectId, chunkId, expectedSha256, pageNumber, revision, onClose, canReview = false, onReviewed }: {
+export function KnowledgeDocumentPreview({ documentId, projectId, requestedProjectId, chunkId, expectedSha256, pageNumber, collections, onClose, canReview = false, onReviewed }: {
   documentId: string; projectId: string; requestedProjectId: string | null;
-  chunkId: string | null; expectedSha256: string | null; pageNumber: number; revision: string; onClose: () => void;
+  chunkId: string | null; expectedSha256: string | null; pageNumber: number; collections: KnowledgeCollection[]; onClose: () => void;
   canReview?: boolean; onReviewed?: () => Promise<void>;
 }) {
   const [document, setDocument] = useState<Preview | null>(null);
@@ -92,20 +93,52 @@ export function KnowledgeDocumentPreview({ documentId, projectId, requestedProje
   const [downloading, setDownloading] = useState(false);
   const panel = useRef<HTMLElement>(null);
   const wrongProject = Boolean(requestedProjectId && requestedProjectId !== projectId);
-  useEffect(() => {
-    const controller = new AbortController();
-    setDocument(null);
-    setError(null);
+  const activeRequest = useRef<AbortController | null>(null);
+  const observed = useRef(collections);
+  const [unavailable, setUnavailable] = useState(false);
+
+  // The parent keys the preview by project and document. Keep the form (and
+  // focus) until the extraction revision changes or access to the source ends.
+  const reload = useCallback(async () => {
+    activeRequest.current?.abort();
     if (wrongProject) { setLoading(false); return; }
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const { signal } = controller;
     setLoading(true);
-    void api.knowledgeDocument(documentId, controller.signal).then((value) => {
-      if (!controller.signal.aborted) setDocument(value);
-    }).catch((reason: unknown) => {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Не удалось загрузить предпросмотр");
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [documentId, projectId, wrongProject, revision]);
-  useEffect(() => { panel.current?.focus(); }, [documentId, chunkId, loading]);
+    setError(null);
+    try {
+      const value = await api.knowledgeDocument(documentId, signal);
+      if (!signal.aborted) {
+        setDocument(value);
+        setUnavailable(false);
+      }
+    } catch (reason) {
+      if (!signal.aborted) {
+        if (reason instanceof ApiError && reason.status >= 400 && reason.status < 500) setDocument(null);
+        setUnavailable(true);
+        setError(reason instanceof Error ? reason.message : "Не удалось загрузить предпросмотр");
+      }
+    } finally { if (!signal.aborted) setLoading(false); }
+  }, [documentId, wrongProject]);
+  useEffect(() => {
+    void reload();
+    return () => activeRequest.current?.abort();
+  }, [reload]);
+  // Older files may never appear in the recent documents. Use the collection
+  // returned by the preview itself, also checking changes during the first GET.
+  const source = document?.collectionId;
+  useEffect(() => {
+    if (!source) return;
+    const version = (items: KnowledgeCollection[]) => {
+      const item = items.find(entry => entry.id === source);
+      return item && collectionRevision(item);
+    };
+    const changed = version(observed.current) !== version(collections);
+    observed.current = collections;
+    if (changed) void reload();
+  }, [source, collections, reload]);
+  useEffect(() => { panel.current?.focus(); }, [documentId, chunkId]);
 
   async function download() {
     if (!document) return;
@@ -126,11 +159,13 @@ export function KnowledgeDocumentPreview({ documentId, projectId, requestedProje
     <header><div><h2>{document?.name ?? "Предпросмотр документа"}</h2><p>Извлечённый текст для проверки источника</p></div>
       <button type="button" className="button button--secondary" onClick={onClose}>Закрыть предпросмотр</button></header>
     {wrongProject ? <p role="alert">Источник относится к проекту «{requestedProjectId}». Выберите этот проект в верхней панели.</p> : null}
-    {loading ? <p role="status">Загружаем документ…</p> : null}
+    {loading && !document ? <p role="status">Загружаем документ…</p> : null}
     {error ? <p role="alert">{error}</p> : null}
+    {unavailable ? <button type="button" className="button button--secondary" onClick={() => void reload()}>Обновить предпросмотр</button> : null}
     {document && !wrongProject ? <>
-      <KnowledgeExtractionCoverage key={`${document.id}:${document.extraction?.revision}`} document={document} canReview={canReview} onReviewed={async () => {
-        setDocument(await api.knowledgeDocument(documentId)); await onReviewed?.();
+      <KnowledgeExtractionCoverage key={`${document.id}:${document.extraction?.revision}`} document={document} canReview={canReview} stale={unavailable || loading} onReviewed={async () => {
+        await reload();
+        await onReviewed?.();
       }} />
       <KnowledgePreviewContent key={`${document.id}:${document.updatedAt}:${chunkId}:${pageNumber}`} document={document} chunkId={chunkId} expectedSha256={expectedSha256} pageNumber={pageNumber} />
       <p className="knowledge-preview__hash">SHA-256 текста: <code>{document.contentSha256}</code>{document.originalSha256 ? <><br />SHA-256 файла: <code>{document.originalSha256}</code></> : null}</p>

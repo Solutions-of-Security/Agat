@@ -707,6 +707,154 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps sequential and per-node admission atomic between embedding and stage leases across replicas", () => {
+    const suffix = randomUUID().slice(0, 8), model = "admission-" + suffix;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-admission-lock-"));
+    const first = store(model + "-a", dir), second = store(model + "-b", dir);
+    const previous = first.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(first.getSetting("global_max_concurrency"));
+    const nodes: string[] = [];
+    try {
+      const projects = ["a", "b", "c"].map(part => model + "-" + part);
+      for (const id of projects) first.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const [a, b, c] = projects as [string, string, string];
+      for (const name of ["first", "second"]) nodes.push(first.registerNode({enrollmentToken: "test", name: model + name,
+        platform: "test", models: [model], embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain, maxConcurrency: 1}).id);
+      const primary = nodes[0]!, peer = nodes[1]!;
+      const source = (project: string) => String(first.createKnowledgeCollection({name: "Test", embeddingModel: model}, project).id);
+      const firstId = source(a), secondId = source(b);
+      const agent = first.createAgent({name: "Stage", role: "Test", systemPrompt: "Test", model}, c);
+      const complete = (lease: NonNullable<ReturnType<AgatStore["leaseKnowledgeEmbedding"]>>) =>
+        first.completeKnowledgeEmbedding(primary, lease.leaseId, lease.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      for (const mode of ["sequential", "parallel", "auto"] as const) {
+        first.updateScheduler(mode, 1);
+        first.ingestKnowledgeDocument(firstId, {name: mode, content: "Source " + mode}, a);
+        first.ingestKnowledgeDocument(secondId, {name: mode, content: "Source " + mode}, b);
+        const run = first.createRun({name: mode, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false}, c);
+        const contender = mode === "sequential" ? peer : primary;
+        const lease = first.atomic(() => {
+          const held = first.leaseKnowledgeEmbedding(primary);
+          assert.ok(held);
+          assert.equal(second.leaseKnowledgeEmbedding(contender), null, mode + " concurrent embedding");
+          assert.equal(second.leaseNext(contender), null, mode + " concurrent stage");
+          return held;
+        });
+        assert.equal(second.leaseKnowledgeEmbedding(contender), null);
+        complete(lease);
+        const stage = first.atomic(() => {
+          const held = first.leaseNext(primary);
+          assert.equal(held?.run.id, run.id);
+          assert.equal(second.leaseKnowledgeEmbedding(contender), null, mode + " concurrent with a stage");
+          return held!;
+        });
+        first.completeLease(primary, stage.leaseId, "done");
+        const next = second.leaseKnowledgeEmbedding(primary);
+        assert.ok(next);
+        complete(next);
+      }
+    } finally {
+      first.updateScheduler(previous, max);
+      for (const id of nodes) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(id);
+      first.close(); second.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("rechecks the project quota after a concurrent embedding commits during stage selection", async () => {
+    const id = "stage-quota-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-stage-quota-"));
+    const first = store(id + "-a", dir);
+    const previous = first.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(first.getSetting("global_max_concurrency"));
+    const nodes: string[] = [];
+    let replica: Worker | undefined;
+    try {
+      first.updateScheduler("parallel", 2);
+      first.createProject({id, name: id, maxRunningTasks: 1, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      for (const name of ["index", "stage"]) nodes.push(first.registerNode({enrollmentToken: "test", name: id + name,
+        platform: "test", models: [name === "stage" ? id : id + "-index"], embeddingModels: name === "index" ? [id] : [],
+        region: cellRegion, residencyDomain: cellResidencyDomain}).id);
+      const collection = first.createKnowledgeCollection({name: "Sources", embeddingModel: id}, id);
+      first.ingestKnowledgeDocument(String(collection.id), {name: "Source", content: "Quota test"}, id);
+      const agent = first.createAgent({name: "Agent", role: "Test", systemPrompt: "Test", model: id}, id);
+      const run = first.createRun({name: "Limited", input: "Test", agentIds: [String(agent.id)], approvalRequired: false}, id);
+      const {index, selected} = first.atomic(() => {
+        first.db.prepare("SELECT 1 FROM pg_advisory_xact_lock(hashtext('agat-test-stage-quota'))").get();
+        replica = new Worker(new URL("./project-capacity-replica.mjs", import.meta.url), {
+          workerData: {options: storeOptions(id + "-b", dir), nodeId: nodes[1]},
+        });
+        const selected = Promise.all([once(replica, "message"), once(replica, "exit")]);
+        void selected.catch(() => {});
+        const waiting = first.db.prepare(`SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+          AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1`);
+        const deadline = Date.now() + 12_000;
+        while (!waiting.get()) {
+          assert.ok(Date.now() < deadline, "stage selection did not reach the snapshot barrier");
+          first.db.prepare("SELECT 1 FROM pg_sleep(0.02)").get();
+        }
+        const index = first.leaseKnowledgeEmbedding(nodes[0]!);
+        assert.ok(index);
+        return {index, selected};
+      });
+      const [[competing], [exit]] = await selected;
+      assert.equal(exit, 0);
+      assert.equal(competing, null, "the only project slot is already occupied by the index");
+      first.completeKnowledgeEmbedding(nodes[0]!, index.leaseId, index.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      const retry = first.leaseNext(nodes[1]!);
+      assert.equal(retry?.run.id, run.id);
+      first.completeLease(nodes[1]!, retry!.leaseId, "done");
+    } finally {
+      await replica?.terminate();
+      first.updateScheduler(previous, max);
+      for (const node of nodes) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(node);
+      first.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("skips an unavailable project once when a large embedding backlog precedes eligible work", async () => {
+    const model = "busy-project-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-busy-project-"));
+    const first = store(model + "-first", dir), second = store(model + "-second", dir);
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10000});
+    const prepare = first.db.prepare.bind(first.db);
+    let node: string | undefined;
+    try {
+      await locker.connect();
+      const create = (id: string) => {
+        second.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+        return String(second.createKnowledgeCollection({name: "Queue", embeddingModel: model}, id).id);
+      };
+      const held = create(model), open = create(model + "-open");
+      second.atomic(() => {
+        for (let i = 0; i < 120; i++) second.ingestKnowledgeDocument(held, {name: "Job " + i, content: "Queue " + i}, model);
+        second.db.prepare("UPDATE knowledge_embedding_jobs SET created_at = ? WHERE collection_id = ?")
+          .run("2026-01-01T00:00:00.000Z", held);
+      });
+      const eligible = second.ingestKnowledgeDocument(open, {name: "Other", content: "Now"}, model + "-open");
+      node = first.registerNode({enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [model]);
+      let locks = 0, rollouts = 0;
+      first.db.prepare = sql => {
+        if (/FROM projects WHERE id = . FOR UPDATE SKIP LOCKED/.test(sql)) locks++;
+        if (/FROM worker_rollouts wr/.test(sql)) rollouts++;
+        return prepare(sql);
+      };
+      const lease = first.leaseKnowledgeEmbedding(node);
+      first.db.prepare = prepare;
+      assert.equal(lease?.document.id, eligible.id);
+      assert.equal(locks, 2);
+      assert.ok(rollouts <= 3);
+      second.completeKnowledgeEmbedding(node, lease!.leaseId, lease!.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+    } finally {
+      first.db.prepare = prepare;
+      await locker.end();
+      if (node) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(node);
+      first.close(); second.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("rejects stale report queues after indexing retries run out on another replica", async () => {
     const suffix = randomUUID().slice(0, 8), project = "index-failure-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-report-index-"));
@@ -734,6 +882,14 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const res = await post("/process-packs/internal-report/preflight", options);
         assert.equal(res.status, 200);
         return (await res.json() as ProcessPackPreview).preflight;
+      };
+      const documents = async (id: string, view: "all" | "attention", cursor?: string) => {
+        const res = await fetch(base + "/knowledge/collections/" + id + "/documents?view=" + view + (cursor ? "&cursor=" + cursor : ""), {
+          headers: {"x-agat-admin-token": token, "x-agat-project-id": project}, signal: AbortSignal.timeout(15_000)});
+        assert.equal(res.status, 200);
+        const page = await res.json() as {documents: Array<{id: string; status: string}>; nextCursor: string | null};
+        assert.doesNotMatch(JSON.stringify(page), /Document for a report|"content":|originalBase64/);
+        return page;
       };
       const path = "/processes/" + installation.processId;
       const task = {requestId: randomUUID(), manifestSha256: manifest.manifestSha256, input: manifest.sample.input, startMode: "queue"};
@@ -787,6 +943,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(state.queueable, false);
       assert.ok(state.blockers.some(issue => issue.code === "knowledge_index_failed:" + collection && issue.blocks === "queue"));
       assert.doesNotMatch(JSON.stringify(state.blockers), /Private/);
+      const failed = await documents(collection, "attention");
+      assert.deepEqual(failed.documents.map(row => [row.id, row.status]), [[doc.id, "failed"]]);
+      assert.equal(failed.nextCursor, null);
       for (const response of [await post(path + "/report-tasks", task), await post(path + "/start", start)]) {
         assert.equal(response.status, 409);
         const result = await response.json() as {preflight: ProcessPackPreview["preflight"]};
@@ -803,6 +962,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       assert.deepEqual(first.db.prepare("SELECT id FROM runs WHERE project_id = ?").all(project).map(r => r.id), [instance.runId]);
       await first.reindexKnowledgeDocument(String(doc.id), project);
+      assert.deepEqual((await documents(collection, "attention")).documents, []);
       assert.equal((await check()).queueable, true);
       const lease = second.leaseKnowledgeEmbedding(worker.id)!;
       second.completeKnowledgeEmbedding(worker.id, lease.leaseId, lease.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
@@ -817,6 +977,39 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(attempt.status, 201, JSON.stringify(body));
         assert.ok(first.cancelRun(body.runId, project));
       }
+      const archive = String(first.createKnowledgeCollection({name: "Archive", embeddingModel: model + "-archive"}, project).id);
+      second.atomic(() => {
+        for (let i = 0; i < 51; i++) second.ingestKnowledgeDocument(archive, {name: "Entry " + i, content: "Metadata only " + i}, project);
+      });
+      const page = await documents(archive, "all");
+      assert.equal(page.documents.length, 50);
+      assert.ok(page.nextCursor);
+      const last = await documents(archive, "all", page.nextCursor);
+      assert.equal(last.nextCursor, null);
+      assert.equal(new Set([...page.documents, ...last.documents].map(d => d.id)).size, 51);
+
+      const protectedId = String(first.createKnowledgeCollection({name: "Internal", embeddingModel: model}, project).id);
+      first.protectKnowledgeCollection(protectedId, project, "fixture");
+      second.atomic(() => {
+        for (let i = 0; i < 101; i++) second.ingestKnowledgeDocument(protectedId, {name: "Protected " + i, content: "Source " + i}, project);
+        second.db.prepare("UPDATE knowledge_embedding_jobs SET created_at = ? WHERE collection_id = ?")
+          .run("2026-01-01T00:00:00.000Z", protectedId);
+      });
+      const held = first.ingestKnowledgeDocument(collection, {name: "Locked", content: "First"}, project);
+      first.db.prepare("UPDATE knowledge_embedding_jobs SET created_at = ? WHERE document_id = ?")
+        .run("2026-01-02T00:00:00.000Z", String(held.id));
+      const eligible = first.ingestKnowledgeDocument(collection, {name: "Unlocked", content: "Second"}, project);
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM knowledge_embedding_jobs WHERE document_id = $1 FOR UPDATE", [held.id]);
+      const picked = second.leaseKnowledgeEmbedding(worker.id)!;
+      assert.equal(picked.document.id, eligible.id);
+      await locker.query("COMMIT");
+      first.completeKnowledgeEmbedding(worker.id, picked.leaseId, picked.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+      const earlier = first.leaseKnowledgeEmbedding(worker.id)!;
+      assert.equal(earlier.document.id, held.id);
+      second.completeKnowledgeEmbedding(worker.id, earlier.leaseId, earlier.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+      assert.equal(second.leaseKnowledgeEmbedding(worker.id), null);
+      assert.equal(Number(first.db.prepare("SELECT COUNT(*) AS n FROM knowledge_embedding_jobs WHERE collection_id = ? AND status = 'pending'").get(protectedId)!.n), 101);
     } finally {
       try {
         // Disconnect first, including if setup failed before connect(). This

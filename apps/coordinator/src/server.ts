@@ -2045,6 +2045,17 @@ export function createCoordinatorServer(
       }
 
       const ingestKnowledgeMatch = /^\/api\/v1\/knowledge\/collections\/([^/]+)\/documents$/.exec(pathname);
+      if (request.method === "GET" && ingestKnowledgeMatch?.[1]) {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        if (url.searchParams.getAll("view").length > 1 || url.searchParams.getAll("cursor").length > 1) {
+          throw new HttpError(400, "Параметры списка документов не должны повторяться");
+        }
+        const page = store.listKnowledgeDocuments(decodeURIComponent(ingestKnowledgeMatch[1]), auth.projectId,
+          url.searchParams.get("view") ?? "all", url.searchParams.get("cursor") ?? undefined);
+        if (!page) throw new HttpError(404, "Коллекция не найдена");
+        json(response, 200, page);
+        return;
+      }
       if (request.method === "POST" && ingestKnowledgeMatch?.[1]) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const body = await readJson<IngestKnowledgeDocumentInput>(request, KNOWLEDGE_JSON_LIMIT_BYTES);

@@ -361,6 +361,22 @@ const reportEvidenceErrors: Record<string, string> = {
 export const POSTGRES_SCHEMA_VERSION = 42;
 export const POSTGRES_SCHEMA_CONTRACT = "agat-mcp-lease-v42";
 
+// Metadata for lists and revision checks. Do not select document content or file bytes.
+const KNOWLEDGE_DOCUMENT_METADATA = `SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
+  d.status, d.error, d.parse_error, d.original_sha256, d.pages_json, d.chunk_count, d.embedded_count,
+  d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision, d.created_at, d.updated_at,
+  c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
+  ${DOCUMENTS_WITH_PUBLICATION}`;
+const EXTRACTION_NEEDS_REVIEW = `(d.status = 'review_required' OR (d.original_sha256 IS NOT NULL AND d.extraction_state IN ('legacy_unknown', 'review_required', 'unavailable')))`;
+const PROJECT_HAS_CAPACITY = `(
+  (SELECT COUNT(*) FROM stages active_stage
+    JOIN runs active_run ON active_run.id = active_stage.run_id
+    WHERE active_run.project_id = p.id AND active_stage.status = 'running')
+  + (SELECT COUNT(*) FROM knowledge_embedding_jobs active_job
+    WHERE active_job.project_id = p.id AND active_job.status = 'running')
+) < p.max_running_tasks`;
+const DOCUMENT_NEEDS_ATTENTION = `(d.status = 'failed' OR ${EXTRACTION_NEEDS_REVIEW})`;
+
 // Prepared file bytes belong only to the sanitization, approval and replay paths.
 const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
   pi.status, pi.current_node_id, pi.loop_counts_json, pi.transition_count, pi.error, pi.runtime, pi.workflow_id,
@@ -9205,6 +9221,12 @@ export class AgatStore {
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS document_count,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'ready') AS ready_documents,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'failed') AS failed_documents,
+        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'indexing') AS indexing_documents,
+        (SELECT MAX(d.updated_at) FROM knowledge_documents d WHERE d.collection_id = c.id) AS documents_updated_at,
+        (SELECT MAX(pub.updated_at) FROM knowledge_document_publications pub
+          JOIN knowledge_documents d ON d.id = pub.document_id
+          WHERE d.collection_id = c.id AND pub.project_id = c.project_id) AS publications_updated_at,
+        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND ${DOCUMENT_NEEDS_ATTENTION}) AS attention_documents,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunk_count,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id AND ch.embedding_json IS NOT NULL) AS embedded_chunks,
         (SELECT COUNT(*) FROM knowledge_embedding_jobs j WHERE j.collection_id = c.id AND j.status IN ('pending', 'running')) AS pending_jobs
@@ -9230,6 +9252,10 @@ export class AgatStore {
       documentCount: Number(row.document_count),
       readyDocuments: Number(row.ready_documents),
       failedDocuments: Number(row.failed_documents),
+      attentionDocuments: Number(row.attention_documents),
+      indexingDocuments: Number(row.indexing_documents),
+      documentsUpdatedAt: row.documents_updated_at ?? null,
+      publicationsUpdatedAt: row.publications_updated_at ?? null,
       chunkCount: Number(row.chunk_count),
       embeddedChunks: Number(row.embedded_chunks),
       pendingJobs: Number(row.pending_jobs),
@@ -9257,18 +9283,44 @@ export class AgatStore {
     };
   }
 
+  listKnowledgeDocuments(collectionId: string, projectId = "default", view = "all", cursor?: string) {
+    const project = this.requireProject(projectId);
+    if (view !== "all" && view !== "attention") throw new Error("Неизвестный режим списка документов");
+    if (!this.db.prepare("SELECT 1 FROM knowledge_collections WHERE id = ? AND project_id = ?").get(collectionId, project)) return null;
+    // Resume by immutable sort keys even if the boundary document has already
+    // been deleted or moved out of the filter by a successful retry.
+    const pageSize = 50;
+    const params = [project, collectionId];
+    const token = (time: string, id: string) => Buffer.from(JSON.stringify([collectionId, view, time, id])).toString("base64url");
+    if (cursor !== undefined) {
+      const invalid = new Error("Обновите список документов с первой страницы");
+      if (cursor.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw invalid;
+      const value: unknown = parseJson(Buffer.from(cursor, "base64url").toString(), null);
+      if (!Array.isArray(value)) throw invalid;
+      const [, , time, id] = value;
+      if (typeof time !== "string" || !Number.isFinite(Date.parse(time)) || time !== new Date(time).toISOString() ||
+        typeof id !== "string" || !id || /\p{Cc}/u.test(id) || token(time, id) !== cursor) throw invalid;
+      params.push(time, time, id);
+    }
+    const rows = this.db.prepare(`${KNOWLEDGE_DOCUMENT_METADATA}
+      WHERE c.project_id = ? AND d.collection_id = ?
+        ${view === "attention" ? "AND " + DOCUMENT_NEEDS_ATTENTION : ""}
+        ${cursor ? "AND (d.created_at < ? OR (d.created_at = ? AND d.id < ?))" : ""}
+      ORDER BY d.created_at DESC, d.id DESC LIMIT ${pageSize + 1}`).all(...params) as Row[];
+    const last = rows[pageSize - 1];
+    return {
+      documents: rows.slice(0, pageSize).map(row => this.knowledgeDocumentDto(row)),
+      nextCursor: rows.length > pageSize && last ? token(String(last.created_at), String(last.id)) : null,
+    };
+  }
+
   getKnowledgeSnapshot(projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const overview = this.knowledgeOverview(project);
     const documents = (this.db.prepare(`
-      SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
-        d.status, d.error, d.parse_error, d.original_sha256, d.pages_json,
-        d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision,
-        d.chunk_count, d.embedded_count, d.created_at, d.updated_at, c.name AS collection_name, c.embedding_model,
-        ${PUBLICATION_COLUMNS}
-      ${DOCUMENTS_WITH_PUBLICATION}
+      ${KNOWLEDGE_DOCUMENT_METADATA}
       WHERE c.project_id = ?
-      ORDER BY d.created_at DESC
+      ORDER BY d.created_at DESC, d.id DESC
       LIMIT 500
     `).all(project) as Row[]).map((row) => this.knowledgeDocumentDto(row));
     const memory = (this.db.prepare(`
@@ -9434,11 +9486,7 @@ export class AgatStore {
   }
 
   private knowledgeDocumentMetadataRow(documentId: string, projectId: string, lock = false): Row | undefined {
-    return this.db.prepare(`SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
-      d.status, d.error, d.parse_error, d.original_sha256, d.pages_json, d.chunk_count, d.embedded_count,
-      d.extraction_state, d.extraction_report_json, d.extraction_review_json, d.extraction_revision, d.created_at, d.updated_at,
-      c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
-      ${DOCUMENTS_WITH_PUBLICATION}
+    return this.db.prepare(`${KNOWLEDGE_DOCUMENT_METADATA}
       WHERE d.id = ? AND c.project_id = ?${lock && this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF d" : ""}`).get(documentId, projectId) as Row | undefined;
   }
 
@@ -9788,33 +9836,41 @@ export class AgatStore {
     };
   }
 
-  leaseKnowledgeEmbedding(nodeId: string): KnowledgeEmbeddingLease | null {
-    this.cleanupExpiredKnowledgeLeases();
-    return this.transaction(() => {
-      const node = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
-      if (!node) throw new Error("Узел не найден");
-      if (String(node.credential_state ?? "active") !== "active" || node.status !== "online") return null;
-      if (node.region !== this.region || node.residency_domain !== this.residencyDomain) return null;
-      if (node.trust_kind === "hardware_attested") return null;
-      if (!this.workerStoredReleaseFresh(node) || !this.workerRuntimeAttestationFresh(node)) return null;
-      const embeddingModels = normalizeEmbeddingModels(parseJson<unknown>(node.embedding_models_json, []));
-      if (embeddingModels.length === 0) return null;
-      const used = Number((this.db.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM stages WHERE node_id = ? AND status = 'running')
-          + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE node_id = ? AND status = 'running') AS count
-      `).get(nodeId, nodeId) as Row).count);
-      if (used >= Number(node.max_concurrency)) return null;
-      const schedulerMode = (this.getSetting("scheduler_mode") ?? "sequential") as SchedulerMode;
-      const globalActive = Number((this.db.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM stages WHERE status = 'running')
-          + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running') AS count
-      `).get() as Row).count);
-      const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
-      if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
-      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
-      const jobs = this.db.prepare(`
+  /** Hold the capacity locks until the lease is recorded. Both stage and
+   * embedding workers enter here before counting either kind of assignment. */
+  private schedulingNode(nodeId: string): {node: Row; schedulerMode: SchedulerMode} | null {
+    const postgres = this.stateStoreDriver === "postgresql";
+    const mode = this.db.prepare(`SELECT value FROM settings WHERE key = 'scheduler_mode'
+      ${postgres ? "FOR SHARE SKIP LOCKED" : ""}`).get();
+    if (postgres && !mode) return null;
+    const schedulerMode = (mode?.value ?? "sequential") as SchedulerMode;
+    if (postgres && schedulerMode === "sequential" && !this.db.prepare(
+      "SELECT key FROM settings WHERE key = 'global_max_concurrency' FOR NO KEY UPDATE SKIP LOCKED").get()) return null;
+    const node = this.db.prepare(`SELECT * FROM nodes WHERE id = ?${postgres ? " FOR NO KEY UPDATE SKIP LOCKED" : ""}`)
+      .get(nodeId) as Row | undefined;
+    if (!node) {
+      if (postgres && this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId)) return null;
+      throw new Error("Узел не найден");
+    }
+    const count = this.db.prepare(`SELECT
+      (SELECT COUNT(*) FROM stages WHERE node_id = ? AND status = 'running')
+      + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE node_id = ? AND status = 'running') AS active`).get(nodeId, nodeId)!;
+    if (Number(count.active) >= Number(node.max_concurrency)) return null;
+    if (schedulerMode === "sequential") {
+      const total = this.db.prepare(`SELECT (SELECT COUNT(*) FROM stages WHERE status = 'running')
+        + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running') AS active`).get()!;
+      if (Number(total.active) >= Number(this.getSetting("global_max_concurrency") ?? "1")) return null;
+    }
+    if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
+    return {node, schedulerMode};
+  }
+
+  private nextEmbeddingJob(node: Row, models: string[]): Row | null {
+    // Bound each poll to the queue observed at its start, including ties.
+    const last = this.db.prepare(`SELECT created_at, id FROM knowledge_embedding_jobs
+      WHERE status = 'pending' ORDER BY created_at DESC, id DESC LIMIT 1`).get();
+    if (!last) return null;
+    const base = `
         SELECT j.*, c.name AS collection_name, c.embedding_model,
           d.name AS document_name, p.allowed_regions_json, p.max_running_tasks
         FROM knowledge_embedding_jobs j
@@ -9824,25 +9880,70 @@ export class AgatStore {
         WHERE j.status = 'pending' AND j.failures < j.max_failures
           AND (d.original_sha256 IS NULL OR d.extraction_state IN ('scope_recorded', 'accepted_text'))
           AND p.home_region = ? AND p.residency_domain = ?
-          AND (
-            (SELECT COUNT(*) FROM stages active_stage
-              JOIN runs active_run ON active_run.id = active_stage.run_id
-              WHERE active_run.project_id = p.id AND active_stage.status = 'running')
-            + (SELECT COUNT(*) FROM knowledge_embedding_jobs active_job
-              WHERE active_job.project_id = p.id AND active_job.status = 'running')
-          ) < p.max_running_tasks
-        ORDER BY j.created_at ASC
-        LIMIT 100
-        ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF p, j SKIP LOCKED" : ""}
-      `).all(this.region, this.residencyDomain) as Row[];
-      const job = jobs.find((candidate) =>
-        embeddingModels.includes(String(candidate.embedding_model))
-        && (!this.dataPolicies.collectionProtected(String(candidate.collection_id)) ||
-          (parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy === "sensitive-v1"
-            && this.dataPolicies.internal(nodeId, String(candidate.embedding_model))))
-        && parseJson<string[]>(candidate.allowed_regions_json, []).includes(String(node.region))
-        && this.workerEligibleForRollout(node, String(candidate.project_id))
-      );
+          AND c.embedding_model IN (${models.map(() => "?").join(",")})
+          AND ${PROJECT_HAS_CAPACITY}`;
+    const params = [this.region, this.residencyDomain, ...models];
+    const sensitive = parseJson<Record<string, string>>(node.labels_json, {}).dataPolicy === "sensitive-v1";
+    const eligible = (job: Row) =>
+      parseJson<string[]>(job.allowed_regions_json, []).includes(String(node.region))
+      && this.workerEligibleForRollout(node, String(job.project_id))
+      && (!this.dataPolicies.collectionProtected(String(job.collection_id)) ||
+        (sensitive && this.dataPolicies.internal(String(node.id), String(job.embedding_model))));
+    const postgres = this.stateStoreDriver === "postgresql";
+    const limit = 100;
+    let after: string[] = [];
+    const unavailableProjects = new Set<string>();
+    const lockedProjects = new Set<string>();
+    for (;;) {
+      // Filter by advertised model before paging. A page of protected or
+      // otherwise ineligible collections must not hide later eligible work.
+      const page = this.db.prepare(`${base}
+        AND (j.created_at, j.id) <= (?, ?)
+        ${after.length ? "AND (j.created_at, j.id) > (?, ?)" : ""}
+        ORDER BY j.created_at, j.id LIMIT ${limit}`
+      ).all(...params, String(last.created_at), String(last.id), ...after) as Row[];
+      const denied = new Set<string>();
+      for (const job of page) {
+        const collection = String(job.collection_id);
+        const project = String(job.project_id);
+        if (unavailableProjects.has(project) || denied.has(collection)) continue;
+        if (!eligible(job)) { denied.add(collection); continue; }
+        if (!postgres) return job;
+        // Browsing the queue must not lock unrelated projects. Claim one
+        // candidate, then recheck quota, rollout and collection protection
+        // under the same project lock as protectKnowledgeCollection.
+        const id = String(job.id);
+        if (!lockedProjects.has(project)) {
+          if (!this.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE SKIP LOCKED").get(project)) {
+            unavailableProjects.add(project);
+            continue;
+          }
+          lockedProjects.add(project);
+        }
+        if (!this.db.prepare(`SELECT id FROM knowledge_embedding_jobs WHERE id = ? AND project_id = ?
+          AND status = 'pending' FOR UPDATE SKIP LOCKED`).get(id, project)) continue;
+        const fresh = this.db.prepare(base + " AND j.id = ?").get(...params, id) as Row | undefined;
+        if (fresh && eligible(fresh)) return fresh;
+      }
+      if (page.length < limit) return null;
+      const end = page.at(-1)!;
+      after = [String(end.created_at), String(end.id)];
+    }
+  }
+
+  leaseKnowledgeEmbedding(nodeId: string): KnowledgeEmbeddingLease | null {
+    this.cleanupExpiredKnowledgeLeases();
+    return this.transaction(() => {
+      const slot = this.schedulingNode(nodeId);
+      if (!slot) return null;
+      const {node} = slot;
+      if (String(node.credential_state ?? "active") !== "active" || node.status !== "online") return null;
+      if (node.region !== this.region || node.residency_domain !== this.residencyDomain) return null;
+      if (node.trust_kind === "hardware_attested") return null;
+      if (!this.workerStoredReleaseFresh(node) || !this.workerRuntimeAttestationFresh(node)) return null;
+      const embeddingModels = normalizeEmbeddingModels(parseJson<unknown>(node.embedding_models_json, []));
+      if (embeddingModels.length === 0) return null;
+      const job = this.nextEmbeddingJob(node, embeddingModels);
       if (!job) return null;
       const chunks = this.db.prepare(`
         SELECT id, ordinal, content FROM knowledge_chunks
@@ -10969,7 +11070,7 @@ export class AgatStore {
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS documents,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status <> 'ready') AS unready,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'failed') AS failed,
-        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND (d.status = 'review_required' OR (d.original_sha256 IS NOT NULL AND d.extraction_state IN ('legacy_unknown', 'review_required', 'unavailable')))) AS extraction_review,
+        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND ${EXTRACTION_NEEDS_REVIEW}) AS extraction_review,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunks,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id AND ch.embedding_json IS NOT NULL AND ch.embedding_model = c.embedding_model) AS embedded
       FROM knowledge_collections c WHERE c.project_id = ? AND c.id IN (${ids.map(() => "?").join(",")}) ORDER BY c.id
@@ -13319,33 +13420,12 @@ export class AgatStore {
       return this.transaction(() => {
       this.completeAutomaticWaitStages();
       this.cleanupExpiredLeases();
-      const node = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as Row | undefined;
-      if (!node) throw new Error("Узел не найден");
+      const slot = this.schedulingNode(nodeId);
+      if (!slot) return null;
+      const {node, schedulerMode} = slot;
       if (!serverModel && (String(node.credential_state ?? "active") !== "active" || node.status !== "online"
         || !Number.isFinite(Date.parse(String(node.last_seen))) || Date.now() - Date.parse(String(node.last_seen)) > 90_000
         || !this.workerStoredReleaseFresh(node) || !this.workerRuntimeAttestationFresh(node))) return null;
-
-      const nodeActive = Number(
-        (this.db.prepare(`
-          SELECT
-            (SELECT COUNT(*) FROM stages WHERE node_id = ? AND status = 'running')
-            + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE node_id = ? AND status = 'running') AS count
-        `).get(nodeId, nodeId) as Row).count,
-      );
-      if (nodeActive >= Number(node.max_concurrency)) return null;
-
-      const schedulerMode = (this.getSetting("scheduler_mode") ?? "sequential") as SchedulerMode;
-      const globalActive = Number(
-        (this.db.prepare(`
-          SELECT
-            (SELECT COUNT(*) FROM stages WHERE status = 'running')
-            + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running') AS count
-        `).get() as Row).count,
-      );
-      const globalMax = Number(this.getSetting("global_max_concurrency") ?? "1");
-      if (schedulerMode === "sequential" && globalActive >= globalMax) return null;
-
-      if (schedulerMode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(node.metrics_json, {}))) return null;
 
       const models = new Set(parseJson<string[]>(node.models_json, []));
       const agentRuntimes = new Set(
@@ -13407,13 +13487,7 @@ export class AgatStore {
             AND r.residency_domain = p.residency_domain
             AND p.home_region = ?
             AND p.residency_domain = ?
-            AND (
-              (SELECT COUNT(*) FROM stages active_stage
-                JOIN runs active_run ON active_run.id = active_stage.run_id
-                WHERE active_run.project_id = p.id AND active_stage.status = 'running')
-              + (SELECT COUNT(*) FROM knowledge_embedding_jobs active_job
-                WHERE active_job.project_id = p.id AND active_job.status = 'running')
-            ) < p.max_running_tasks
+            AND ${PROJECT_HAS_CAPACITY}
             AND (s.process_node_id IS NOT NULL OR NOT EXISTS (
               SELECT 1 FROM stages previous
               WHERE previous.run_id = s.run_id
@@ -13426,6 +13500,16 @@ export class AgatStore {
         `)
         .all(nowIso(), this.region, this.residencyDomain) as Row[];
 
+      // READ COMMITTED takes a snapshot before LockRows. A competing lease
+      // may commit after that snapshot but before we lock its project. Query
+      // all locked projects again in one statement while we still own p.
+      let availableProjects: Set<string> | undefined;
+      if (this.stateStoreDriver === "postgresql" && candidates.length) {
+        const projects = [...new Set(candidates.map(row => String(row.project_id)))];
+        const available = this.db.prepare(`SELECT p.id FROM projects p
+          WHERE p.id IN (${projects.map(() => "?").join(",")}) AND ${PROJECT_HAS_CAPACITY}`).all(...projects);
+        availableProjects = new Set(available.map(row => String(row.id)));
+      }
       const modelRouterPolicy = this.getModelRouterPolicy();
       const routingNodes = modelRouterPolicy.enabled || candidates.some(row => row.protected_run_id) ? this.availableRoutingNodes().filter(item =>
         String(item.row.credential_state ?? "active") === "active"
@@ -13438,6 +13522,7 @@ export class AgatStore {
       const hardwareAttestedEdge = node.trust_kind === "hardware_attested";
       const nodeRegion = String(node.region ?? this.region);
       const candidate = candidates.find((row) => {
+        if (availableProjects && !availableProjects.has(String(row.project_id))) return false;
         const binding = parseAgentSnapshot(row.agent_snapshot_json);
         const requiredTools = parseJson<ProcessGraph>(row.process_graph_json, { nodes: [], edges: [] })?.requiredTools ?? [];
         if (serverModel) return row.stage_kind === "agent" && !row.protected_run_id && isBinding(binding?.model)

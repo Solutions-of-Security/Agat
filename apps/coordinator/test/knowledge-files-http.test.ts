@@ -18,7 +18,14 @@ test("knowledge HTTP uploads and previews DOCX, persists parse errors, authorize
     const base = `http://127.0.0.1:${address.port}/api/v1`;
     const headers = { "content-type": "application/json", "x-agat-admin-token": "knowledge-http-test", "x-agat-project-id": "isolated" };
     const request = (url: string, method = "GET", body?: unknown, overrides = {}) => fetch(base + url, { method, headers: { ...headers, ...overrides }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    const uploadUrl = `/knowledge/collections/${collection.id}/documents/upload`;
+    const listUrl = `/knowledge/collections/${collection.id}/documents`;
+    const uploadUrl = listUrl + "/upload";
+    assert.deepEqual(await (await request(listUrl)).json(), { documents: [], nextCursor: null });
+    assert.equal((await request(listUrl, "GET", undefined, {"x-agat-project-id": "default"})).status, 404);
+    assert.equal((await request(listUrl, "GET", undefined, {"x-agat-admin-token": "wrong"})).status, 401);
+    for (const query of ["view=private", "cursor=invalid", "cursor=", "view=all&view=attention"]) {
+      assert.equal((await request(listUrl + "?" + query)).status, 400);
+    }
     const originalFile = docxFile();
     const input = { name: "Policy.docx", mediaType: KNOWLEDGE_DOCX_MEDIA_TYPE, contentBase64: originalFile.toString("base64") };
     assert.equal((await request(uploadUrl, "POST", input, { "x-agat-admin-token": "wrong" })).status, 401);
@@ -31,11 +38,15 @@ test("knowledge HTTP uploads and previews DOCX, persists parse errors, authorize
     const reused = await repeated.json() as Record<string, unknown>;
     assert.equal(reused.id, document.id); assert.equal(reused.name, "Policy.docx");
     assert.deepEqual(reused.upload, { disposition: "existing", requestedName: "Renamed.docx" });
+    const awaiting = await (await request(listUrl + "?view=attention")).json() as {documents: Record<string, unknown>[]};
+    assert.deepEqual(awaiting.documents.map(d => d.id), [document.id]);
+    assert.doesNotMatch(JSON.stringify(awaiting.documents), /Проверенный факт|originalBase64|"content":|"chunks":/);
     assert.equal((await request(uploadUrl, "POST", { ...input, name: "Foreign.docx" }, { "x-agat-project-id": "default" })).status, 400);
     const documentUrl = `/knowledge/documents/${document.id}`;
     assert.equal((await request(`${documentUrl}/review-extraction`, "POST", fixtureExtractionReview(document), { "x-agat-admin-token": "wrong" })).status, 401);
     assert.equal((await request(`${documentUrl}/review-extraction`, "POST", fixtureExtractionReview(document), { "x-agat-project-id": "default" })).status, 404);
     assert.equal((await request(`${documentUrl}/review-extraction`, "POST", fixtureExtractionReview(document))).status, 200);
+    assert.deepEqual(await (await request(listUrl + "?view=attention")).json(), { documents: [], nextCursor: null });
     const preview = await (await request(documentUrl)).json() as { content: string; chunks: unknown[]; originalBase64?: string };
     assert.match(preview.content, /Проверенный факт/);
     assert.equal(preview.chunks.length, 1);

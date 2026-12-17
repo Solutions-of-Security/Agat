@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
 import { knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
+import type { workspaceCapabilities } from "../navigation";
+import { CollectionDocuments, collectionRevision } from "./CollectionDocuments";
 import { KnowledgeDocumentPreview } from "./KnowledgeDocumentPreview";
 import { DataSanitizationPanel } from "./DataSanitizationPanel";
 import { api } from "../lib/api";
 import type {
   Agent,
-  AgatRole,
   ComputeNode,
   KnowledgeDocument,
   KnowledgeOverview,
@@ -22,7 +23,7 @@ interface KnowledgePageProps {
   projectId: string;
   agents: Agent[];
   nodes: ComputeNode[];
-  roles: AgatRole[];
+  access: Pick<ReturnType<typeof workspaceCapabilities>, "canDesign" | "canCreateRuns" | "canReviewExtraction" | "canExportKnowledge">;
   onChanged: () => Promise<void>;
 }
 
@@ -56,17 +57,15 @@ function downloadBlob(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-function accessAllowed(roles: AgatRole[], allowed: AgatRole[]): boolean {
-  return roles.some((role) => allowed.includes(role));
-}
-
-export function KnowledgePage({ overview, projectId, agents, nodes, roles, onChanged }: KnowledgePageProps) {
+export function KnowledgePage({ overview, projectId, agents, nodes, access, onChanged }: KnowledgePageProps) {
   const recovery = useRecoveryTarget();
   const requestAction = useActionDialog();
   const [snapshot, setSnapshot] = useState<KnowledgeSnapshot | null>(null);
   const [snapshotProjectId, setSnapshotProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [writing, setWriting] = useState(false);
+  const [awaitingSnapshot, setAwaitingSnapshot] = useState(false);
+  const busy = writing || awaitingSnapshot;
   const [publicationPending, setPublicationPending] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{ projectId: string; message: string } | null>(null);
@@ -82,54 +81,53 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
   const [documentMediaType, setDocumentMediaType] = useState("text/plain");
   useRecoveryFocus(recovery.get("collectionId") ? `knowledge-${recovery.get("collectionId")}` : null, snapshot);
 
-  const revision = `${overview.counts.collections}:${overview.counts.documents}:${overview.counts.embeddedChunks}:${overview.counts.pendingJobs}:${overview.counts.activeMemory}:${overview.collections.map((collection) => collection.updatedAt).join(",")}`;
+  const revision = `${overview.counts.collections}:${overview.counts.documents}:${overview.counts.embeddedChunks}:${overview.counts.pendingJobs}:${overview.counts.activeMemory}:${overview.collections.map(collectionRevision).join(",")}`;
   const embeddingModels = useMemo(
     () => [...new Set(nodes.flatMap((node) => node.embeddingModels))].sort(),
     [nodes],
   );
-  const canManage = accessAllowed(roles, ["admin", "designer"]);
-  const canSaveMemory = accessAllowed(roles, ["admin", "designer", "operator"]);
-  const canExport = accessAllowed(roles, ["admin", "designer", "auditor"]);
+  const { canDesign: canManage, canCreateRuns: canSaveMemory, canExportKnowledge: canExport } = access;
+  const activeRequest = useRef<AbortController | null>(null);
+  const refreshDetailed = useCallback(async () => {
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const { signal } = controller;
+    setLoading(true);
+    try {
+      const next = await api.knowledge(signal);
+      if (signal.aborted) return;
+      setSnapshot(next);
+      setAwaitingSnapshot(false);
+      setSnapshotProjectId(projectId);
+      setError(null);
+    } catch (requestError) {
+      if (!signal.aborted) setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить базу знаний");
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [projectId]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    void api.knowledge(controller.signal)
-      .then((next) => {
-        if (!controller.signal.aborted) {
-          setSnapshot(next);
-          setSnapshotProjectId(projectId);
-          setError(null);
-        }
-      })
-      .catch((requestError: unknown) => {
-        if (requestError instanceof DOMException && requestError.name === "AbortError") return;
-        setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить knowledge base");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [projectId, revision]);
-
-  async function refreshDetailed() {
-    const next = await api.knowledge();
-    setSnapshot(next);
-    setSnapshotProjectId(projectId);
-  }
+    void refreshDetailed();
+    return () => activeRequest.current?.abort();
+  }, [refreshDetailed, revision]);
 
   async function mutate(action: () => Promise<unknown>, after?: () => void) {
-    setBusy(true);
+    setWriting(true);
     setError(null);
     setUploadNotice(null);
     try {
       await action();
+      // A newer overview can abort our refresh and start another one.
+      // Only a successful post-write snapshot makes old actions safe again.
+      setAwaitingSnapshot(true);
       after?.();
       await Promise.all([refreshDetailed(), onChanged()]);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Операция knowledge base завершилась ошибкой");
     } finally {
-      setBusy(false);
+      setWriting(false);
     }
   }
 
@@ -271,7 +269,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
   }
 
   async function exportKnowledge() {
-    setBusy(true);
+    setWriting(true);
     setError(null);
     try {
       const blob = await api.exportKnowledge();
@@ -279,13 +277,14 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Не удалось экспортировать knowledge base");
     } finally {
-      setBusy(false);
+      setWriting(false);
     }
   }
 
   const data = snapshot && snapshotProjectId === projectId
     ? snapshot
     : { ...overview, documents: [], memory: [] };
+  const previewId = recovery.get("documentId");
 
   return (
     <main className="main-column section-page knowledge-page" id="knowledge">
@@ -327,12 +326,17 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
       </section>
 
       {error ? <button className="connection-toast knowledge-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
+      {awaitingSnapshot && !loading ? <div className="knowledge-pages" role="status">
+        Изменения сохранены. Чтобы продолжить, обновите список документов.
+        <button className="button button--secondary" type="button" onClick={() => void refreshDetailed()}>Повторить обновление списка</button>
+      </div> : null}
       {uploadNotice?.projectId === projectId ? <p role="status">{uploadNotice.message}</p> : null}
 
-      {recovery.get("documentId") ? <KnowledgeDocumentPreview
-        key={`${projectId}:${recovery.get("documentId")}`} documentId={recovery.get("documentId")!} projectId={projectId}
+      {previewId ? <KnowledgeDocumentPreview
+        key={JSON.stringify([projectId, recovery.get("projectId"), previewId])} documentId={previewId} projectId={projectId}
         requestedProjectId={recovery.get("projectId")} chunkId={recovery.get("chunkId")} expectedSha256={recovery.get("sha256")}
-        pageNumber={Number(recovery.get("page") || 1)} revision={revision} canReview={canManage}
+        pageNumber={Number(recovery.get("page") || 1)} collections={data.collections}
+        canReview={access.canReviewExtraction}
         onReviewed={async () => { await Promise.all([refreshDetailed(), onChanged()]); }}
         onClose={() => { window.location.hash = "#knowledge"; }} /> : null}
 
@@ -420,12 +424,12 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                   </form>
                 ) : null}
 
-                <div className="knowledge-documents">
-                  {documents.length === 0 ? <p>Документов пока нет.</p> : documents.map((document) => (
+                <CollectionDocuments key={projectId} collection={collection} recent={documents} busy={busy}>
+                  {(document, refreshing) => (
                     <div className="knowledge-document" key={document.id}>
                       <span className={`knowledge-document__status is-${document.status}`}><i />{documentStatusCopy[document.status]}</span>
                       <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}
-                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy || (!document.publication?.isPublic && !document.publication?.revisionSha256)} onChange={event => {
+                        <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy || refreshing || (!document.publication?.isPublic && !document.publication?.revisionSha256)} onChange={event => {
                           const isPublic = event.target.checked;
                           setPublicationPending(current => ({ ...current, [document.id]: isPublic }));
                           void mutate(() => api.setDocumentPublication(document.id, isPublic, document.publication?.revisionSha256)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
@@ -434,11 +438,11 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
                       </div>
                       <span>{document.embeddedCount}/{document.chunkCount} chunks</span>
                       <time>{formatDate(document.updatedAt)}</time>
-                      <button className="button button--secondary" type="button" disabled={!canManage || busy} onClick={() => void mutate(() => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>
-                      <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeDocument(document)} aria-label={`Удалить документ ${document.name}`}><Icon name="trash" size={15} /></button>
+                      <button className="button button--secondary" type="button" disabled={!canManage || busy || refreshing} onClick={() => void mutate(() => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>
+                      <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy || refreshing} onClick={() => void removeDocument(document)} aria-label={`Удалить документ ${document.name}`}><Icon name="trash" size={15} /></button>
                     </div>
-                  ))}
-                </div>
+                  )}
+                </CollectionDocuments>
               </article>
             );
           })}
