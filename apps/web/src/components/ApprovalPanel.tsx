@@ -140,7 +140,7 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
           </span>
           <span className={`approval-state approval-state--${item.status}`}>{statusCopy[item.status]}</span>
         </div>
-        <h2 id="approval-detail-title">{item.action}</h2>
+        <h2 id="approval-detail-title" tabIndex={-1}>{item.action}</h2>
         <p>{item.kindLabel} · запуск «{item.runName}»</p>
       </header>
 

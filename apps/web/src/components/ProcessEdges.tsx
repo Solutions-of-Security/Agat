@@ -20,7 +20,7 @@ export interface ProcessEdgeData extends Record<string, unknown> {
 
 export type ProcessFlowEdge = Edge<ProcessEdgeData, "process">;
 
-const branchLabels: Record<ProcessBranch, string> = {
+export const branchLabels: Record<ProcessBranch, string> = {
   default: "",
   true: "да",
   false: "нет",

@@ -21,7 +21,7 @@ test("insert sanitizer, configure input and output, preview, publish and produce
   await page.goto(`/#processes?processId=${process.id}`);
   await expect(page.getByRole("button", { name: "Вставить шаг в соединение", exact: true })).toHaveCount(2);
   await page.getByRole("button", { name: "Вставить шаг в соединение", exact: true }).nth(1).click();
-  const picker = page.getByRole("region", { name: "Добавление шага" });
+  const picker = page.getByRole("dialog", { name: "Добавление шага" });
   await picker.getByLabel("Поиск шага").fill("санитизация");
   await picker.getByRole("button", { name: /Санитизация данных/ }).click();
   const inspector = page.locator(".process-inspector");
@@ -36,6 +36,11 @@ test("insert sanitizer, configure input and output, preview, publish and produce
   await inspector.getByLabel("Декоммерциализация", { exact: true }).check();
   await expect.poll(async () => (await readNode())?.config.sanitization.commercialDictionary).toBe("ООО «Пример» | Пример");
   await expect.poll(async () => (await readNode())?.config.sanitization.personal).toBe(true);
+  const inserted = await readNode();
+  for (const step of process.draftGraph.nodes) {
+    expect(Math.abs(step.position.x - inserted.position.x) >= 208
+      || Math.abs(step.position.y - inserted.position.y) >= 124).toBe(true);
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("process-sanitization-settings.png"), fullPage: false });
   await inspector.getByRole("tab", { name: "Тест", exact: true }).click();

@@ -178,6 +178,176 @@ async function rejectWithKeyboard(page, store, origin, runId, isMobile, info) {
   expect(history()).toHaveLength(1);
 }
 
+async function checkDiagramFit(page) {
+  // React Flow measures nodes and applies the viewport on separate animation frames.
+  await expect.poll(() => page.locator(".process-page").evaluate(layout => {
+    const rail = layout.querySelector(".process-canvas-rail").getBoundingClientRect();
+    const zoom = layout.querySelector(".react-flow__controls").getBoundingClientRect();
+    const canvas = layout.querySelector(".react-flow").getBoundingClientRect();
+    const tiles = [...layout.querySelectorAll(".process-node--tile")];
+    return {
+      count: tiles.length,
+      outside: tiles.flatMap(tile => {
+        const { top, bottom, left, right, width } = tile.getBoundingClientRect();
+        return top < rail.bottom || bottom > zoom.top || left < canvas.left || right > canvas.right || !width
+          ? [{ id: tile.closest("[data-id]")?.dataset.id, top, bottom, left, right, range: [rail.bottom, zoom.top, canvas.left, canvas.right], viewport: [innerWidth, innerHeight] }]
+          : [];
+      }),
+    };
+  })).toEqual({ count: 5, outside: [] });
+}
+
+async function checkOutline(page, canDesign, info, screenshot) {
+  const trigger = button(page, "Шаги и связи");
+  const dialog = page.getByRole("dialog", { name: "Шаги и связи" });
+  const misses = await page.locator(".process-canvas-rail button:enabled, .react-flow__controls button:enabled").evaluateAll(elements =>
+    elements.filter(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.width < 44 || rect.height < 44 || rect.bottom > innerHeight || !el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.bottom - 3));
+    }).map(el => el.getAttribute("aria-label") || el.title));
+  expect.soft(misses).toEqual([]);
+  const layout = page.locator(".process-page");
+  await expect(layout.locator(".process-executions-toggle")).toBeInViewport({ ratio: 0.99 });
+  await checkDiagramFit(page);
+  const size = page.viewportSize();
+  if (size.width === 1440) {
+    const transform = () => layout.locator(".react-flow__viewport").evaluate(el => {
+      const { a, e, f } = new DOMMatrix(getComputedStyle(el).transform);
+      return { zoom: a, x: e, y: f };
+    });
+    const zoom = async () => (await transform()).zoom;
+    const resizeManual = async height => {
+      const before = await transform();
+      const previous = await layout.locator(".react-flow").boundingBox();
+      await page.setViewportSize({ width: size.width, height });
+      await expect.poll(async () => (await layout.locator(".react-flow").boundingBox()).height).not.toBe(previous.height);
+      // Wait through the ResizeObserver, fit request and React Flow's node queue.
+      await page.evaluate(async () => {
+        for (let i = 0; i < 5; i++) await new Promise(done => requestAnimationFrame(done));
+      });
+      expect(await transform()).toEqual(before);
+    };
+    const initial = await zoom();
+    await button(layout, "Увеличить схему").click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await resizeManual(800);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    const fitted = await zoom();
+    await layout.locator(".react-flow__minimap-svg").hover();
+    await page.mouse.wheel(0, -160);
+    await expect.poll(zoom).toBeGreaterThan(fitted);
+    await resizeManual(820);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    const beforePan = await transform();
+    await layout.locator(".react-flow__pane").hover({ position: { x: 15, y: 15 } });
+    await page.mouse.wheel(0, 100);
+    await expect.poll(async () => (await transform()).y).not.toBe(beforePan.y);
+    await resizeManual(780);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    await layout.locator(".react-flow__pane").click({ position: { x: 15, y: 15 } });
+    for (const height of [680, size.height]) {
+      await page.setViewportSize({ width: size.width, height });
+      await expect.poll(() => page.evaluate(() => innerHeight)).toBe(height);
+      await expect(layout.locator(".process-executions-toggle")).toBeInViewport({ ratio: 0.99 });
+      await checkDiagramFit(page);
+    }
+    await expect.poll(zoom).toBeCloseTo(initial);
+    await button(layout, "Увеличить схему").click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await layout.getByRole("tab", { name: "Выполнения", exact: true }).click();
+    await layout.getByRole("tab", { name: "Схема", exact: true }).click();
+    await checkDiagramFit(page);
+    await layout.getByRole("button", { name: "Увеличить схему", exact: true }).click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const columns = () => layout.locator(".process-node--tile").evaluateAll(nodes =>
+      new Set(nodes.map(node => Math.round(node.getBoundingClientRect().left))).size);
+    await expect.poll(columns).toBe(1);
+    await checkDiagramFit(page);
+    await page.setViewportSize(size);
+    await expect.poll(columns).toBe(4);
+    await expect.poll(zoom).toBeCloseTo(initial);
+    await checkDiagramFit(page);
+  }
+  await page.locator("#process-workspace-panel-schema").focus();
+  await page.keyboard.press("Tab");
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(button(dialog, "Закрыть список шагов")).toBeFocused();
+  await expect(dialog.locator(".process-outline__node")).toHaveCount(5);
+  await expect(dialog.locator(".process-outline__edge")).toHaveCount(5);
+  await expect(dialog.locator(".process-outline__edge").filter({ hasText: "да →" })).toContainText("Проверка");
+  await expect(dialog.locator(".process-outline__edge").filter({ hasText: "нет →" })).toContainText("Сохранить");
+  await expect(dialog.getByRole("button", { name: /^Вставить шаг после/ })).toHaveCount(canDesign ? 5 : 0);
+  const { smallTargets, smallText } = await measure(page);
+  expect.soft(smallTargets).toEqual([]);
+  expect.soft(smallText).toEqual([]);
+  expect.soft(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  if (screenshot) await page.screenshot({ path: info.outputPath(screenshot), scale: "css" });
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(dialog.locator(".process-outline__node").first()).toBeFocused();
+  const choose = dialog.locator(".process-outline__node").filter({ hasText: "Есть расхождения?" });
+  await tabTo(page, choose);
+  await page.keyboard.press("Enter");
+  const close = button(page, "Закрыть настройки");
+  await expect(close).toBeFocused();
+  await expect(page.locator(".process-inspector h2")).toHaveText("Есть расхождения?");
+  if (size.width >= 1280) await checkDiagramFit(page);
+  await page.keyboard.press("Enter");
+  await expect(trigger).toBeFocused();
+  return { nodes: 5, connections: 5, canDesign, misses };
+}
+
+async function insertFromOutline(page, store, processId) {
+  const original = store.getProcess(processId).draftGraph;
+  await button(page, "Шаги и связи").press("Enter");
+  const outline = page.getByRole("dialog", { name: "Шаги и связи" });
+  const insert = outline.getByRole("button", { name: /Вставить шаг после .*нет →/ });
+  await tabTo(page, insert);
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Поиск шага")).toBeFocused();
+  const picker = page.getByRole("dialog", { name: "Добавление шага" });
+  await page.keyboard.press("Shift+Tab");
+  await expect(picker.getByRole("button").last()).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Поиск шага")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(button(page, "Шаги и связи")).toBeFocused();
+  expect(store.getProcess(processId).draftGraph).toEqual(original);
+  await page.keyboard.press("Enter");
+  await tabTo(page, insert);
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Поиск шага")).toBeFocused();
+  await page.keyboard.insertText("Преобразование");
+  await page.keyboard.press("Enter");
+  await expect(button(page, "Закрыть настройки")).toBeFocused();
+  await expect.poll(() => store.getProcess(processId).draftGraph.nodes.length).toBe(6);
+  const graph = store.getProcess(processId).draftGraph;
+  const next = graph.edges.find(edge => edge.source === "check" && edge.branch === "false").target;
+  expect(graph.nodes.find(node => node.id === next)?.type).toBe("transform");
+  expect(graph.edges).toEqual(expect.arrayContaining([
+    expect.objectContaining({ source: "check", target: "approve", branch: "true" }),
+    expect.objectContaining({ source: next, target: "skip", branch: "default" }),
+  ]));
+  expect(graph.edges).toHaveLength(6);
+  expect(graph.edges.slice(0, 5).map(edge => edge.id)).toEqual(original.edges.map(edge => edge.id));
+  for (const node of original.nodes) {
+    expect(graph.nodes.find(candidate => candidate.id === node.id).position).toEqual(node.position);
+  }
+  for (const [index, node] of graph.nodes.entries()) {
+    for (const other of graph.nodes.slice(index + 1)) {
+      expect(Math.abs(node.position.x - other.position.x) >= 208 || Math.abs(node.position.y - other.position.y) >= 124).toBe(true);
+    }
+  }
+}
+
 async function checkMenu(page, allowed) {
   const mobile = page.locator(".bottom-nav");
   const more = mobile.locator("[aria-controls='mobile-navigation-sheet']");
@@ -307,7 +477,7 @@ test("all local roles can use the populated operator workspace at supported widt
               }
             }
             const metrics = await measure(page);
-            measurements.push({ role, view, viewport: width, ...metrics });
+
             expect.soft(metrics.width).toBe(width);
             expect.soft(metrics.documentWidth).toBeLessThanOrEqual(width);
             expect.soft(metrics.clipped).toEqual([]);
@@ -318,6 +488,9 @@ test("all local roles can use the populated operator workspace at supported widt
             if (role === "admin" && (["evals", "processes", "approvals"].includes(view) || metrics.documentWidth > width)) {
               await page.screenshot({ path: info.outputPath(view + "-" + width + ".png"), scale: "css", animations: "disabled" });
             }
+            const outline = view === "processes"
+              ? await checkOutline(page, true, info, role === "admin" ? "outline-" + width + ".png" : null) : undefined;
+            measurements.push({ role, view, viewport: width, ...metrics, outline });
           });
         }
         if (role !== "admin") {
@@ -347,7 +520,7 @@ test("all local roles can use the populated operator workspace at supported widt
 
     // The same project role can have different operations on each personal key.
     const designer = provider.createPrincipal({ username: "limited", kind: "user", roles: ["designer"], projectIds: ["default"] });
-    for (const capability of ["design", "run"]) {
+    for (const capability of ["run", "design"]) {
       const key = provider.issueCredential(designer.subject, { label: capability, purpose: "personal", application: "agat-web",
         roles: ["designer"], scopes: ["read", capability], projectIds: ["default"], expiresAt: new Date(Date.now() + 3600000).toISOString() });
       const context = await browser.newContext({ isMobile, viewport: { width: isMobile ? 390 : 1280, height: 844 } });
@@ -367,6 +540,9 @@ test("all local roles can use the populated operator workspace at supported widt
         await expect(branches.filter({ hasText: /^нет$/ })).toBeVisible();
         await expect(page.locator(".process-edge-controls > button").first()).toBeVisible({ visible: capability === "design" });
         await expect(page.locator(".process-delete-step")).toBeEnabled({ enabled: capability === "design" });
+        await button(page, "Закрыть настройки").press("Enter");
+        if (capability === "run") await checkOutline(page, false, info);
+        else await insertFromOutline(page, store, processDefinition.id);
         await page.goto(origin + "/#tools?credentials=1");
         await expect(page.locator("main#tools")).toBeVisible();
         await expect(page.locator(".credentials-dialog[open]")).toHaveCount(0);

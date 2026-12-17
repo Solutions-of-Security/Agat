@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from "./agentMarketplace";
-import { approvalIdentity, type ApprovalInboxItem } from "./approvalInbox";
+import { approvalIdentity } from "./approvalInbox";
 import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
@@ -104,8 +104,8 @@ export default function App() {
       setError(null);
       const route = routeFromLocation();
       setSelectedRunId((current) => {
-        // A deep-linked approval can outlive the runs in the current overview window.
-        if (route.view === "approvals" && route.runId) return route.runId;
+        // A link may point to a new run or one older than this overview window.
+        if (route.runId) return route.runId;
         if (current && next.runs.some((run) => run.id === current)) return current;
         return next.runs.find((run) => run.status === "running")?.id ?? next.runs[0]?.id ?? null;
       });
@@ -240,14 +240,15 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [overview?.approvals, overview?.runs, selectedApprovalId]);
 
-  const openRun = useCallback(async (runId: string, view: "runs" | "approvals" = "runs") => {
+  const openRun = useCallback(async (runId: string, approvalId: string | null = null) => {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    const view = approvalId ? "approvals" : "runs";
     setSelectedRunId(runId);
-    setSelectedApprovalId(null);
+    setSelectedApprovalId(approvalId);
     setRunDetailOpen(true);
     setApprovalHistory(false);
     setActiveView(view);
-    window.history.pushState(null, "", formatAppRoute(view, runId));
+    window.history.pushState(null, "", formatAppRoute(view, runId, approvalId));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
@@ -259,29 +260,10 @@ export default function App() {
     await openRun(runId);
   }
 
-  const openApproval = useCallback(async (item: ApprovalInboxItem) => {
-    if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
-    setSelectedRunId(item.approval.runId);
-    setSelectedApprovalId(item.id);
-    setRunDetailOpen(true);
-    setApprovalHistory(false);
-    setActiveView("approvals");
-    window.history.pushState(null, "", formatAppRoute("approvals", item.approval.runId, item.id));
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, []);
-
   const selectedRun = useMemo(
     () => overview?.runs.find((run) => run.id === selectedRunId) ?? null,
     [overview?.runs, selectedRunId],
   );
-
-  useEffect(() => {
-    if (!overview || !runDetailOpen) return;
-    const route = routeFromLocation();
-    if (route.view === "approvals" || !route.runId || overview.runs.some((run) => run.id === route.runId)) return;
-    setRunDetailOpen(false);
-    window.history.replaceState(null, "", formatAppRoute(route.view));
-  }, [overview, runDetailOpen]);
 
   const activeApproval = overview?.approvals.find((approval) => approval.runId === selectedRunId) ?? null;
   const notifications = useMemo(() => overview ? buildNotifications(overview) : [], [overview]);
@@ -316,13 +298,14 @@ export default function App() {
   }
 
   async function createRun(payload: CreateRunRequest) {
+    const route = window.location.hash;
     setBusy(true);
     setRunFormError(null);
     try {
       const created = await api.createRun(payload);
       setRunDialogOpen(false);
       await refresh();
-      openRun(created.id);
+      if (currentProjectId === activeProjectId() && window.location.hash === route) await openRun(created.id);
     } catch (requestError) {
       setRunFormError(requestError instanceof Error ? requestError.message : "Не удалось создать запуск");
     } finally {
@@ -331,12 +314,13 @@ export default function App() {
   }
 
   async function replayRun(runId: string, payload: ReplayRunRequest) {
+    const route = window.location.hash;
     setBusy(true);
     try {
       const replay = await api.replayRun(runId, payload);
       await refresh();
       const firstRun = replay.runs[0];
-      if (firstRun) openRun(firstRun.id);
+      if (firstRun && currentProjectId === activeProjectId() && window.location.hash === route) await openRun(firstRun.id);
     } finally {
       setBusy(false);
     }
@@ -457,7 +441,7 @@ export default function App() {
       const instance = await api.startProcess(startingProcess.id, payload);
       setStartingProcess(null);
       await refresh();
-      setSelectedRunId(instance.runId);
+      if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
     } catch (requestError) {
       setProcessError(requestError instanceof Error ? requestError.message : "Не удалось запустить процесс");
     } finally {
@@ -494,7 +478,7 @@ export default function App() {
     try {
       const instance = await api.replayProcessInstance(instanceId, mode);
       await refresh();
-      setSelectedRunId(instance.runId);
+      if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
     } catch (requestError) {
       setProcessError(requestError instanceof Error ? requestError.message : "Не удалось повторить экземпляр процесса");
     } finally {
@@ -585,8 +569,12 @@ export default function App() {
   }
 
   function openNotification(notification: AppNotification) {
-    if (notification.runId && (notification.targetView === "runs" || notification.targetView === "approvals")) {
-      openRun(notification.runId, notification.targetView);
+    if (notification.runId && notification.targetView === "approvals" && notification.approvalId) {
+      void openRun(notification.runId, notification.approvalId);
+      return;
+    }
+    if (notification.runId && notification.targetView === "runs") {
+      void openRun(notification.runId);
       return;
     }
     navigate(notification.targetView);
@@ -674,7 +662,7 @@ export default function App() {
               selectedRunId={selectedRunId}
               detailOpen={runDetailOpen}
               busy={busy}
-              onSelect={openApproval}
+              onSelect={item => void openRun(item.approval.runId, item.id)}
               onBack={() => navigate("approvals")}
               onDecision={decideApproval}
             />
@@ -771,7 +759,7 @@ export default function App() {
                 canInvoke={canCreateRuns}
                 createRequest={a2aCreateRequest}
                 onChanged={refresh}
-                onOpenRun={(runId) => { setSelectedRunId(runId); navigate("runs"); }}
+                onOpenRun={(runId) => void openRun(runId)}
               />
             </Suspense>
           ) : null}

@@ -79,7 +79,11 @@ export function useModalFocus<T extends HTMLElement>(
       document.body.style.overflow = previousOverflow;
       const returnTarget = returnFocusRef.current;
       window.requestAnimationFrame(() => {
-        if (returnTarget?.isConnected) returnTarget.focus();
+        // A navigation action can already have moved focus to the new page.
+        const current = document.activeElement;
+        if (returnTarget?.isConnected && (!current || current === document.body || container.contains(current))) {
+          returnTarget.focus();
+        }
       });
     };
   }, [containerRef, open]);

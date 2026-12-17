@@ -32,6 +32,8 @@ test("notification feed объединяет согласования и важ�
   assert.deepEqual(notifications.map((notification) => notification.id), ["event:11", "approval:stage-1"]);
   assert.equal(notifications[0]?.targetView, "runs");
   assert.equal(notifications[1]?.targetView, "approvals");
+  assert.equal(notifications[0]?.approvalId, undefined);
+  assert.equal(notifications[1]?.approvalId, "stage:stage-1");
   assert.match(notifications[1]?.message ?? "", /Редактор/u);
 });
 

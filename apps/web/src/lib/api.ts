@@ -59,6 +59,7 @@ import type {
   ReplayRunRequest,
   ReplayRunResponse,
   PromptRegistryEntry,
+  Run,
   RunTrace,
   SaveMemoryRequest,
   SaveA2AEndpointRequest,
@@ -334,6 +335,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getRun: (runId: string, signal?: AbortSignal) =>
+    request<Run>(`/runs/${encodeURIComponent(runId)}`, { signal }),
   runTrace: (runId: string, signal?: AbortSignal) =>
     request<RunTrace>(`/runs/${encodeURIComponent(runId)}/trace`, { signal }),
   replayRun: (runId: string, payload: ReplayRunRequest) =>
