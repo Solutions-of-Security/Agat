@@ -7,6 +7,7 @@ import { Icon } from "./Icon";
 import { RunDetail } from "./RunDetail";
 import { RunQueue } from "./RunQueue";
 
+const ReportSetupDialog = lazy(() => import("./ReportSetupDialog").then(module => ({ default: module.ReportSetupDialog })));
 const ReportLaunchDialog = lazy(() => import("./ReportLaunchDialog").then(module => ({ default: module.ReportLaunchDialog })));
 const ChatDialog = lazy(() => import("./ChatDialog").then(module => ({ default: module.ChatDialog })));
 
@@ -114,9 +115,13 @@ export function RunsPage({
   const { canCreateRuns, canCancelRuns, canDecideApprovals, canManageScheduler, canReplayRuns } = access;
   const approvalRunIds = overview.approvals.map((item) => item.runId);
   const [report, setReport] = useState<{ projectId: string; pack: ProcessPackInstallation } | null>(null);
+  const [setup, setSetup] = useState<string | null>(null);
   const canStart = canCreateRuns && onReportRun;
   const canViewMetrics = roles.some(role => ["admin", "designer", "auditor"].includes(role));
   const pack = mode === "runs" && (canStart || canViewMetrics) ? overview.reportPack : null;
+  const canSetup = mode === "runs" && overview.reportPack === null && (access.canDesign || Boolean(canStart))
+    && overview.project?.id === projectId;
+  if (setup && (!canSetup || setup !== projectId)) setSetup(null);
   const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [chatOpen, setChatOpen] = useState(false);
@@ -130,8 +135,8 @@ export function RunsPage({
           <p>{mode === "approvals" ? "Действия, для которых требуется решение оператора" : "Очередь, цепочки, события и результаты выполнения"}</p>
         </div>
         <div className="runs-page__tools">
-          {pack ? <button type="button" className="button button--secondary report-launch__open"
-            onClick={() => setReport({ projectId, pack })}>Отчёты</button> : null}
+          {pack || canSetup ? <button type="button" className="button button--secondary report-launch__open"
+            onClick={() => pack ? setReport({ projectId, pack }) : setSetup(projectId)}>Отчёты</button> : null}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
           {canCreateRuns && mode === "runs" ? (
             <button className="button button--primary page-title__action" type="button" onClick={onCreate}>
@@ -140,6 +145,10 @@ export function RunsPage({
           ) : null}
         </div>
       </div>
+      {setup === projectId && canSetup && <Suspense fallback={<span role="status">Загружаем подсказки…</span>}>
+        <ReportSetupDialog canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
+          onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />
+      </Suspense>}
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>
         <ReportLaunchDialog key={projectId} projectId={projectId} roles={roles} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
           onClose={() => setReport(null)} onRun={canStart || undefined} usageEnabled={overview.reportUsageEnabled} />

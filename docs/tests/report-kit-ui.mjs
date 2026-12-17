@@ -9,6 +9,8 @@ import { chromium } from "playwright";
 import { expect } from "@playwright/test";
 import { kitRuntime } from "./report-kit-runtime.mjs";
 
+const fromV1 = process.argv[3] === "--from-v1";
+const fromRuns = fromV1 || process.argv[3] === "--from-runs";
 const project = "fixture-report", title = "Учебный отдел", collection = "Учебные заявки";
 const model = "qwen3:8b", embedding = "embeddinggemma";
 const csv = "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
@@ -62,9 +64,46 @@ async function grant(owner) {
   return token;
 }
 
-async function prepare(owner, runtime) {
+async function setup(page) {
+  await button(page.getByRole("navigation", {name: "Основная навигация"}), "Запуски").click();
+  await button(page, "Отчёты").click();
+  const dialog = page.getByRole("dialog", {name: "Отчёты по документам", exact: true});
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+async function sample(owner, operator) {
+  mark("handoff");
+  const help = await setup(operator);
+  await expect(help.getByRole("link")).toHaveCount(0);
+  await expect(help.getByText("Попробовать на учебной таблице")).toHaveCount(0);
+  await help.getByText("Передать вопрос администратору", {exact: true}).click();
+  const message = field(help, "Описание для администратора");
+  await expect(message).toHaveValue(/нет прав на настройку пакета/);
+  for (const word of [project, title, "fixture-operator", "agat_personal_"]) {
+    assert.equal((await message.inputValue()).includes(word), false);
+  }
+  await message.focus();
+  mark("sample");
+  const dialog = await setup(owner);
+  await expect(dialog.locator('[aria-current="step"]')).toContainText("Создайте коллекцию");
+  await dialog.getByText("Попробовать на учебной таблице", {exact: true}).click();
+  await expect(dialog.getByText("Используйте отдельный учебный проект.", {exact: true})).toBeVisible();
+  const [file] = await Promise.all([
+    owner.waitForEvent("download"),
+    dialog.getByRole("link", {name: "Скачать пример CSV", exact: true}).click(),
+  ]);
+  assert.equal(file.suggestedFilename(), "requests.csv");
+  const input = readFileSync(await file.path());
+  assert.ok(input.equals(Buffer.from(csv)));
+  await dialog.getByRole("link", {name: "Открыть знания"}).click();
+  return input;
+}
+
+async function prepare(owner, runtime, operator) {
+  const input = fromRuns ? await sample(owner, operator) : Buffer.from(csv);
   mark("collection");
-  await owner.goto(runtime.origin + "/#knowledge");
+  if (!fromRuns) await owner.goto(runtime.origin + "/#knowledge");
   await button(owner, "Коллекция").click();
   const form = owner.locator("form.knowledge-form").filter({hasText: "Новая коллекция"});
   await field(form, "Название").fill(collection);
@@ -73,23 +112,65 @@ async function prepare(owner, runtime) {
   const card = owner.locator("article.knowledge-collection").filter({has: owner.getByRole("heading", {name: collection})});
   await button(card, "Документ").click();
   const upload = card.locator("form.knowledge-ingest");
-  await upload.locator('input[type="file"]').setInputFiles({name: "requests.csv", mimeType: "text/csv", buffer: Buffer.from(csv)});
+  await upload.locator('input[type="file"]').setInputFiles({name: "requests.csv", mimeType: "text/csv", buffer: input});
   await button(upload, "Загрузить и разобрать").click();
   const preview = region(owner, "Предпросмотр документа");
   await expect(preview).toContainText('"CSV"!C5 [text] = "10"');
-  mark("install");
-  await owner.goto(runtime.origin + "/#processes?packId=internal-report");
+  mark(fromRuns ? "index" : "install");
+  if (fromRuns) {
+    await owner.reload();
+    const guide = await setup(owner);
+    await expect(guide.locator('[aria-current="step"]')).toContainText("Пакет", {timeout: 45000});
+    const note = field(operator, "Описание для администратора");
+    await expect(note).toHaveValue(/Есть проиндексированная коллекция/, {timeout: 45000});
+    await expect(note).toBeFocused();
+    assert.equal((await note.inputValue()).includes(collection), false);
+    await guide.getByRole("link", {name: "Выбрать пакет"}).click();
+  } else await owner.goto(runtime.origin + "/#processes?packId=internal-report");
   const dialog = owner.getByRole("dialog", {name: "Новый процесс"});
+  if (fromV1) {
+    mark("legacy");
+    await field(dialog, "Версия пакета").selectOption("1");
+    await button(dialog, "Установить пакет").click();
+    await expect(dialog.getByText(/Активная версия пакета: v1/)).toBeVisible();
+    await button(dialog, "Закрыть").click();
+    await owner.reload();
+    const guide = await setup(owner);
+    await expect(guide.getByText(/Если активна учебная v1/)).toBeVisible();
+    await guide.getByRole("link", {name: "Выбрать пакет"}).click();
+    await expect(field(dialog, "Версия пакета")).toHaveValue("1");
+  }
   await field(dialog, "Версия пакета").selectOption("4");
+  if (fromRuns) await expect(dialog.getByText(/После установки v4 модель и набор коллекций/)).toBeVisible();
   await dialog.getByRole("checkbox", {name: new RegExp(collection)}).check();
   await field(dialog, "Локальная модель автора отчёта").fill(model);
+  if (fromRuns) {
+    await expect(button(dialog, "Установить пакет")).toBeEnabled();
+    mark("install");
+  }
   await button(dialog, "Установить пакет").click();
+  if (fromRuns) {
+    await expect(dialog.getByText(/Пакет установлен в текущем проекте/)).toBeVisible();
+    mark("installed");
+    if (fromV1) {
+      await expect(dialog.getByText(/Активная версия пакета: v1/)).toBeVisible();
+      await expect(field(operator, "Описание для администратора")).toBeVisible();
+      await expect(button(dialog, "Переключить на v4")).toBeEnabled({timeout: 30000});
+      mark("activate");
+      await button(dialog, "Переключить на v4").click();
+    }
+  }
   await expect(dialog.getByText(/Активная версия пакета: v4/)).toBeVisible();
+  if (fromRuns) mark("active");
   await expect.poll(() => runtime.observe(project, "health").ready, {timeout: 60000, intervals: [500, 1000, 2000]}).toBe(true);
   const health = runtime.observe(project, "health");
   assert.equal(health.ready, true);
   assert.ok(/^[0-9a-f]{64}$/.test(health.activeSha256));
   assert.equal(runtime.observe("default", "health").ready, false);
+  if (fromRuns) {
+    await button(dialog, "Закрыть").click();
+    await expect(operator.getByRole("dialog", {name: "Отчёты по документам"})).toHaveCount(0, {timeout: 45000});
+  }
   return health.activeSha256;
 }
 
@@ -97,7 +178,7 @@ async function requestReport(page, runtime, repeat = false) {
   mark(repeat ? "repeat" : "request");
   if (repeat) await button(page, "Следующий отчёт").click();
   else {
-    await page.goto(runtime.origin + "/#runs");
+    if (!fromRuns) await page.goto(runtime.origin + "/#runs");
     await button(page, "Отчёты").click();
   }
   const form = region(page, "Задание для отчёта");
@@ -210,7 +291,7 @@ async function revoke(owner, operator, key) {
 }
 
 async function main() {
-  assert.equal(process.argv.length, 3);
+  assert.equal(process.argv.length, fromRuns ? 4 : 3);
   const runtime = await kitRuntime(process.argv[2]);
   let browser, summary;
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
@@ -249,8 +330,8 @@ async function main() {
     const operator = await page();
     await login(operator, runtime.origin, token, project);
     await expect(field(operator, "Активный проект").locator("option")).toHaveText([title]);
-    const pack = await prepare(owner, runtime);
-    await operator.reload();
+    const pack = await prepare(owner, runtime, operator);
+    if (!fromRuns) await operator.reload();
     const first = await requestReport(operator, runtime);
     const {saved, downloads} = await confirmFixture(operator, runtime, first);
     mark("restart");
@@ -277,7 +358,7 @@ async function main() {
     assert.deepEqual(errors, []);
     assert.deepEqual(runtime.diagnostics(), platform);
     summary = {revision: runtime.meta.revision, ...platform, chrome: browser.version(), pack, csvSha256: hash(csv),
-      times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
+      ...(fromRuns && {entry: "runs", initialVersion: fromV1 ? 1 : null}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
   } finally {
     try {
       try { await browser?.close(); } finally { await runtime.close(); }

@@ -147,7 +147,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     </div>
     {ownDocuments ? <fieldset className="process-pack__sources" disabled={busy || Boolean(installation)}
       onChangeCapture={() => { if (!usage?.started()) void usage?.ensure(); }}><legend>Документы для отчёта</legend>
-      <p>Выберите от 1 до 20 коллекций текущего проекта.</p>
+      {!installation && <p>Выберите от 1 до 20 коллекций текущего проекта. После установки v{pack.version} модель и набор коллекций этой версии изменить нельзя. Для примера используйте отдельный учебный проект.</p>}
       {collections.length ? collections.map(collection => <label key={collection.id} className="process-pack__collection">
         <input type="checkbox" checked={collectionIds.includes(collection.id)} onChange={event => setCollectionIds(current => event.target.checked ? [...current, collection.id].sort() : current.filter(id => id !== collection.id))} />
         <span><strong>{collection.name}</strong><small>{collection.documentCount} документов · готово {collection.readyDocuments} · поисковый индекс {collection.embeddedChunks}/{collection.chunkCount}</small></span>

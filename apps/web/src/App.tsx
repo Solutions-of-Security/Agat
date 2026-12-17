@@ -283,7 +283,7 @@ export default function App() {
     if (currentProjectId !== activeProjectId()) return;
     await refresh();
     if (currentProjectId !== activeProjectId()) return;
-    setProcessDialogOpen(false);
+    closeProcessDialog();
     await openRun(runId);
   }
 
@@ -312,6 +312,17 @@ export default function App() {
     setAgentTemplateRequest(template ? createAgentRequestFromTemplate(template) : null);
     setAgentFormError(null);
     setAgentDialogOpen(true);
+  }
+
+  function closeProcessDialog() {
+    setProcessDialogOpen(false);
+    setProcessError(null);
+    const [path, query] = window.location.hash.split("?", 2);
+    const params = new URLSearchParams(query);
+    if (path && parseAppRoute(path).view === "processes" && params.get("packId") === "internal-report") {
+      params.delete("packId");
+      window.history.replaceState(window.history.state, "", params.size ? path + "?" + params : path);
+    }
   }
 
   function openProcessDialog() {
@@ -414,7 +425,7 @@ export default function App() {
     setProcessError(null);
     try {
       const created = await api.createProcess(payload);
-      setProcessDialogOpen(false);
+      closeProcessDialog();
       await refresh();
       setCreatedProcessId(created.id);
       navigate("processes");
@@ -889,7 +900,7 @@ export default function App() {
         agents={overview.agents}
         busy={busy}
         error={processError}
-        onClose={() => { setProcessDialogOpen(false); setProcessError(null); }}
+        onClose={closeProcessDialog}
         onSubmit={(payload) => void createProcess(payload)}
       />
       <StartProcessDialog
