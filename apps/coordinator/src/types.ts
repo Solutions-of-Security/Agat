@@ -1380,6 +1380,7 @@ export interface LeasePayload {
   mcpTools: McpLeaseTool[];
   knowledge: {
     memoryLimited?: true;
+    inputFromLastTransform?: true;
     embeddingProtection?: { version: 1; endpoint: string; models: string[] };
     groups: Array<{
       embeddingModel: string;

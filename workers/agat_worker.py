@@ -817,6 +817,15 @@ class LocalModelClient:
                 raise ContextLimitExceeded("retrieval_query")
             validated: list[tuple[str, list[str], int]] = []
             protection = knowledge.get("embeddingProtection")
+            # A process transform may have supplied both the stage input and
+            # the last history item. Validate the complete context first; only
+            # the embedding query may use one copy. Keep both for generation.
+            if (knowledge.get("inputFromLastTransform") is True
+                    and "dataPolicy" not in lease and "embeddingProtection" not in knowledge
+                    and getattr(self._tool_context, "data_guard", None) is None
+                    and len(query_parts) > 1 and query_parts[0].strip()
+                    and query_parts[-1] == query_parts[0]):
+                query_text = "\n\n".join(part for part in query_parts[:-1] if part).strip()
             for raw_group in groups:
                 check_cancelled()
                 if not isinstance(raw_group, dict):
