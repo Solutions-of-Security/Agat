@@ -791,6 +791,22 @@ Embedding lease:
 }
 ```
 
+Для `POST /api/v1/workers/knowledge/leases/:id/fail` требуется непустая строка `error`.
+По умолчанию координатор сохраняет прежний порядок повторов. Если текущий
+воркер не может передать целый фрагмент, он указывает единственный
+допустимый для этого маршрута код `contextLimit`.
+
+```json
+{"error":"Context limit exceeded: embedding_input","contextLimit":"embedding_input"}
+```
+
+Координатор возвращает `{"retrying":false}`, помечает документ как не
+проиндексированный и сохраняет фиксированную подсказку без исходного
+текста ошибки. В журнале защищённой коллекции сохраняется код причины.
+Неподдерживаемый код даёт HTTP 400. Для стадии поиска тот же код
+передаётся в `POST /api/v1/leases/:id/fail`. Сначала обновите координатор,
+потом воркеры. Старый координатор может повторить неизменённое задание.
+
 Для retrieval worker локально embedding-ит вход и отправляет один query на каждую группу модели:
 
 ```json
@@ -1231,9 +1247,12 @@ Outbound invoke разрешён `admin/designer/operator`, polling — всем
 
 ```http
 POST /api/v1/a2a/remotes/:remoteId/message:send
+GET  /api/v1/a2a/outbound-tasks/:outboundTaskId
 GET  /api/v1/a2a/remotes/:remoteId/outbound-tasks/:outboundTaskId
 POST /api/v1/a2a/remotes/:remoteId/outbound-tasks/:outboundTaskId:cancel
 ```
+
+Путь `/api/v1/a2a/outbound-tasks/:outboundTaskId` читает только [сохранённые сведения своего проекта](./a2a-agent.md#сверка-вызова) без связи с поставщиком. Для внешнего опроса нужен путь с `/remotes/:remoteId/`.
 
 При delegated mode OIDC bearer текущего пользователя используется как RFC 8693 `subject_token` только в памяти вызова. Legacy local-admin invoke такого peer получает `403`.
 

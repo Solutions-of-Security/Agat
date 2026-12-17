@@ -59,12 +59,13 @@ async function api(resource, data) {
   return (await request(resource, data)).json();
 }
 
-async function work(stopWhenHeld, profile) {
+async function work(stopWhenHeld, profile, embeddingProfile) {
   const args = ["workers/agat_worker.py", "--coordinator", base, "--name", "ollama-browser",
     "--credentials", path.join(root, "worker.json"),
     "--model-url", ollama.endpoint, "--models", chatModel, "--embedding-models", embeddingModel,
     "--model-discovery", "off", "--poll-interval", "0.2", "--no-web", "--once"];
   if (profile) args.push("--model-profiles-json", JSON.stringify({ [chatModel]: profile }));
+  if (embeddingProfile) args.push("--embedding-profiles-json", JSON.stringify({ [embeddingModel]: embeddingProfile }));
   const pending = promisify(execFile)("python3", args, {
     timeout: 180_000, killSignal: "SIGKILL",
     env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PYTHONDONTWRITEBYTECODE: "1",
@@ -167,12 +168,56 @@ async function launch(page, profile, setup, input = question) {
   return id;
 }
 
+async function exerciseDefaultChunks() {
+  if (embeddingModel.split("/").at(-1).split(":")[0].toLowerCase() !== "embeddinggemma") return;
+  const collection = await api("/knowledge/collections", { name: "Границы Unicode", embeddingModel });
+  assert.equal(collection.chunkSize, 1200);
+  const content = "漢".repeat(679) + "🙂" + "я".repeat(519) + "字".repeat(680);
+  const doc = await api(`/knowledge/collections/${collection.id}/documents`, {
+    name: "Проверка позиций", mediaType: "text/plain", content,
+  });
+  const before = ollama.calls.length;
+  await work();
+  const saved = await api("/knowledge/documents/" + doc.id);
+  assert.equal(saved.status, "ready");
+  assert.equal(saved.content, content);
+  assert.equal(saved.chunks.length, 3);
+  assert.equal(saved.chunks[0].charEnd, 679);
+  for (const chunk of saved.chunks) {
+    assert.ok(Buffer.byteLength(chunk.content) <= 2040);
+    assert.equal(chunk.content, content.slice(chunk.charStart, chunk.charEnd));
+    assert.equal(chunk.content, Buffer.from(chunk.content).toString());
+    assert.equal(chunk.contentSha256, sha(chunk.content));
+  }
+  assert.deepEqual(ollama.calls.slice(before), [embeddingRequest]);
+  console.log("Indexed Unicode with exact boundaries", saved.chunks.length);
+}
+
+async function exerciseEmbeddingLimit() {
+  const collection = await api("/knowledge/collections", { name: "Граница индексации", embeddingModel, chunkSize: 1200, chunkOverlap: 0 });
+  const doc = await api(`/knowledge/collections/${collection.id}/documents`, {
+    name: "Длинный фрагмент", mediaType: "text/plain", content: "я".repeat(1200),
+  });
+  const before = ollama.calls.length;
+  await work(undefined, undefined, { contextWindow: 1024 });
+  const saved = await api("/knowledge/documents/" + doc.id);
+  assert.equal(saved.status, "failed");
+  assert.match(saved.error, /окно модели эмбеддингов/);
+  assert.equal(ollama.calls.length, before);
+  const events = store.listEvents(0, 100).filter(event => event.data?.documentId === doc.id);
+  assert.equal(events.some(event => event.type === "knowledge.embedding.retrying"), false);
+  assert.equal(events.filter(event => event.type === "knowledge.embedding.failed" && event.data.contextLimit === "embedding_input").length, 1);
+  console.log("Index input rejected before sending the first batch");
+}
+
 async function exerciseContextLimit(page, profile, setup, code, reason, budget) {
   const name = profile + "-" + code;
-  const id = await launch(page, name, setup, budget ? question : "слово ".repeat(8_333) + "конец");
+  const limitedEmbedding = code === "embedding_input";
+  const input = limitedEmbedding ? "тест ".repeat(3_000) + "35673312" : budget ? question : "слово ".repeat(8_333) + "конец";
+  const id = await launch(page, name, setup, input);
   const start = ollama.calls.length;
   const generation = ollama.generations.length;
-  await work(undefined, budget);
+  await work(undefined, budget, limitedEmbedding ? { contextWindow: 2048 } : undefined);
   const limitedOutput = code === "model_output";
   assert.deepEqual(ollama.calls.slice(start), limitedOutput ? [embeddingRequest, generationRequest] : budget ? [embeddingRequest] : []);
   assert.deepEqual(ollama.generations.slice(generation), limitedOutput ? [{ reserve: 1, finish: "length" }] : []);
@@ -471,7 +516,9 @@ try {
   base = "http://127.0.0.1:" + server.address().port;
   ollama = await localOllama({ port, chatModel, embeddingModel });
   const setup = await prepare();
+  if (recovery) await exerciseEmbeddingLimit();
   assert.deepEqual(ollama.calls, [embeddingRequest]);
+  if (recovery) await exerciseDefaultChunks();
   browser = await chromium.launch({ headless: true, executablePath, args: ["--no-proxy-server"] });
   for (const [profile, width, height] of [["desktop", 1440, 1000], ["mobile", 390, 844]]) {
     const context = await browser.newContext({ viewport: { width, height }, acceptDownloads: true, serviceWorkers: "block" });
@@ -489,6 +536,7 @@ try {
     try {
       if (recovery) {
         await exerciseContextLimit(page, profile, setup, "retrieval_query", "Запрос поиска с результатами предыдущих этапов превысил 50 000 символов");
+        await exerciseContextLimit(page, profile, setup, "embedding_input", "не помещается в окно модели эмбеддингов");
         await exerciseContextLimit(page, profile, setup, "model_input", "не помещаются вместе с резервом для ответа",
           { contextWindow: 1024, maxOutputTokens: 256 });
         await exerciseContextLimit(page, profile, setup, "model_output", "Ответ исчерпал лимит генерации",

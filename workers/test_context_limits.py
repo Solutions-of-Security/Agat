@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 from agat_worker import ApiError, ContextLimitExceeded, CoordinatorClient, LocalModelClient, execute_lease
 from embedding_http import HttpResponseError
+from model_budget import EmbeddingBudget
 from data_policy import protected_context
 
 
@@ -55,6 +56,8 @@ class ContextLimitTests(unittest.TestCase):
         self.coordinator.knowledge_search.assert_not_called()
 
     def test_query_counts_prior_results_and_separators_and_rejects_the_next_character(self):
+        # Isolate the retrieval limit from the per-model admission check.
+        self.model.embedding_budgets["embed"] = EmbeddingBudget.for_model("embed", 65_536)
         self.lease["context"] = [{"output": "x" * 49997}]
         self.retrieve()
         self.assertEqual(self.model.embed.call_args.args[1], ["q\n\n" + "x" * 49997])

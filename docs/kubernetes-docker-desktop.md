@@ -196,6 +196,8 @@ python3 workers/agat_worker.py
 
 То же относится к `AGAT_EMBEDDING_MODELS`. `k8s:up` по умолчанию передаёт `embeddinggemma` базовому worker и управляемым пулам; модель должна быть установлена в Ollama. Переопределить или отключить можно через `AGAT_EMBEDDING_MODELS=...` и `AGAT_LOCAL_WORKER_EMBEDDING_MODELS=...`. Статус индексации и наличие подходящего worker видны в разделе **Knowledge**.
 
+При каждом `k8s:up` можно передать [окна моделей](./local-rag-and-memory.md#окно-модели-эмбеддингов) через `AGAT_EMBEDDING_PROFILES_JSON`. Скрипт записывает значение в общий ConfigMap. Например, `AGAT_EMBEDDING_PROFILES_JSON='{"embeddinggemma":{"contextWindow":512}}'` задаёт уменьшенное окно для проверки отказа. Пустая переменная возвращает стандартные пределы. Имена в настройке должны быть объявлены во всех пулах, использующих ConfigMap. Изменения вступают в силу при перезапуске соответствующих подов.
+
 ## Embedding transport и idle timeout
 
 `k8s:up` передаёт `AGAT_EMBEDDING_TRANSPORT`, `AGAT_EMBEDDING_TIMEOUT` и `AGAT_EMBEDDING_IDLE_TIMEOUT` в общий `agat-worker-config`. Его используют базовый worker и новые управляемые worker-пулы через `envFrom`. Скрипт получает эти значения из environment команды; `.env` Compose автоматически не читается:

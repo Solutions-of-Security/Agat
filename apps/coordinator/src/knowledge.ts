@@ -4,6 +4,7 @@ import type {
   MemoryKind,
   SaveMemoryInput,
 } from "./types.js";
+import { checkStoredText } from "./stored-text.js";
 
 export const KNOWLEDGE_MAX_DOCUMENT_CHARACTERS = 2_000_000;
 export const KNOWLEDGE_MAX_VECTOR_DIMENSIONS = 4_096;
@@ -52,6 +53,7 @@ export interface KnowledgeTextChunk {
 function requiredText(value: unknown, label: string, maximum: number): string {
   if (typeof value !== "string") throw new Error(`${label} должно быть строкой`);
   const normalized = value.trim();
+  checkStoredText(normalized, label);
   if (!normalized) throw new Error(`${label} обязательно`);
   if (normalized.length > maximum) throw new Error(`${label}: максимум ${maximum} символов`);
   return normalized;
@@ -141,11 +143,34 @@ export function normalizeKnowledgeCollectionIds(value: unknown): string[] {
   return ids;
 }
 
-export function chunkKnowledgeText(content: string, chunkSize: number, overlap: number): KnowledgeTextChunk[] {
+export function embeddingChunkByteLimit(model: string): number {
+  const family = model.trim().split("/").at(-1)?.split(":")[0]?.toLowerCase();
+  // Same upper bound as EmbeddingBudget. A worker can still have a smaller window.
+  return family === "embeddinggemma" ? 2048 - 8 : Infinity;
+}
+
+export function chunkKnowledgeText(content: string, chunkSize: number, overlap: number, maxBytes = Infinity): KnowledgeTextChunk[] {
+  checkStoredText(content, "Содержимое документа");
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 2 || !Number.isSafeInteger(overlap) || overlap < 0 || overlap >= chunkSize) {
+    throw new Error("Некорректный размер или перекрытие фрагментов");
+  }
+  const insidePair = (offset: number) => {
+    const code = content.charCodeAt(offset);
+    return code >= 0xdc00 && code <= 0xdfff;
+  };
+  if (maxBytes !== Infinity && (!Number.isSafeInteger(maxBytes) || maxBytes < 4)) throw new Error("Недостаточный размер фрагмента");
+  const buffer = maxBytes < chunkSize * 3 ? new Uint8Array(maxBytes) : null;
+  const encoder = new TextEncoder();
   const chunks: KnowledgeTextChunk[] = [];
   let start = 0;
   while (start < content.length) {
     let end = Math.min(content.length, start + chunkSize);
+    if (insidePair(end)) end--;
+    // encodeInto.read counts complete UTF-16 units that fit without splitting
+    // the final Unicode code point. Slice the original input, never decoded bytes.
+    const fitted = buffer ? start + encoder.encodeInto(content.slice(start, end), buffer).read : end;
+    const byteLimited = fitted < end;
+    end = fitted;
     if (end < content.length) {
       const window = content.slice(start, end);
       const minimumBreak = Math.floor(window.length * 0.6);
@@ -164,8 +189,11 @@ export function chunkKnowledgeText(content: string, chunkSize: number, overlap: 
       chunks.push({ ordinal: chunks.length, content: text, charStart: chunkStart, charEnd: chunkEnd });
     }
     if (end >= content.length) break;
-    const next = Math.max(start + 1, end - overlap);
-    start = next;
+    // A byte-limited chunk may be shorter than the configured overlap.
+    const retained = byteLimited ? Math.min(overlap, Math.floor(text.length / 2)) : overlap;
+    const next = Math.max(start + 1, end - retained);
+    // In the overlap the complete pair is already in the preceding chunk.
+    start = insidePair(next) ? next + 1 : next;
     while (start < content.length && /\s/u.test(content[start] ?? "")) start += 1;
   }
   return chunks;

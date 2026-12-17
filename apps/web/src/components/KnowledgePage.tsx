@@ -140,7 +140,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
       name: String(data.get("name") ?? ""),
       description: String(data.get("description") ?? ""),
       embeddingModel: String(data.get("embeddingModel") ?? ""),
-      chunkSize: Number(data.get("chunkSize") ?? 1_200),
+      ...(data.get("chunkSize") ? { chunkSize: Number(data.get("chunkSize")) } : {}),
       chunkOverlap: Number(data.get("chunkOverlap") ?? 160),
       topK: Number(data.get("topK") ?? 6),
     }), () => setCreateOpen(false));
@@ -342,10 +342,11 @@ export function KnowledgePage({ overview, projectId, agents, nodes, roles, onCha
           <div className="knowledge-form__grid">
             <label className="field"><span>Название</span><input name="name" required maxLength={120} autoFocus placeholder="Product handbook" /></label>
             <label className="field"><span>Embedding-модель</span><input name="embeddingModel" required maxLength={200} defaultValue={embeddingModels[0] ?? "embeddinggemma"} list="embedding-model-options" /></label>
-            <label className="field"><span>Chunk size, символов</span><input name="chunkSize" type="number" min={400} max={4_000} defaultValue={1_200} /></label>
-            <label className="field"><span>Overlap, символов</span><input name="chunkOverlap" type="number" min={0} max={1_000} defaultValue={160} /></label>
+            <label className="field"><span>Размер фрагмента</span><input name="chunkSize" type="number" min={400} max={4_000} defaultValue={1_200} placeholder="1 200" aria-describedby="chunk-size-hint" /></label>
+            <label className="field"><span>Перекрытие</span><input name="chunkOverlap" type="number" min={0} max={1_000} defaultValue={160} aria-describedby="chunk-size-hint" /></label>
             <label className="field"><span>Top K</span><input name="topK" type="number" min={1} max={20} defaultValue={6} /></label>
           </div>
+          <small id="chunk-size-hint">Размер и перекрытие указаны в единицах UTF-16. Для EmbeddingGemma каждый фрагмент дополнительно ограничен 2 040 байтами UTF-8.</small>
           <label className="field"><span>Описание</span><textarea name="description" rows={2} maxLength={1_000} placeholder="Какие знания входят и для каких задач" /></label>
           <footer><button className="button button--primary" type="submit" disabled={busy}>{busy ? "Создаём…" : "Создать коллекцию"}</button></footer>
           <datalist id="embedding-model-options">{embeddingModels.map((model) => <option value={model} key={model} />)}</datalist>

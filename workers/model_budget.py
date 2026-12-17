@@ -16,7 +16,7 @@ class ContextLimitExceeded(RuntimeError):
     """Only bounded reason codes may cross the protected execution boundary."""
 
     CODES = frozenset({
-        "retrieval_groups", "retrieval_candidates", "retrieval_query", "retrieval_hits", "memory",
+        "retrieval_groups", "retrieval_candidates", "retrieval_query", "retrieval_hits", "memory", "embedding_input",
         "model_input", "tool_context", "model_output", "incomplete_output",
     })
 
@@ -120,6 +120,61 @@ class ModelBudget:
         if completion is not None and completion > self.output:
             raise ContextLimitExceeded("model_output")
         return message, {"prompt_tokens": prompt, "completion_tokens": completion}
+
+
+# Conservative defaults for the OpenAI-compatible endpoint. A profile is
+# per input, not a sum over all rows in the batch. Never slice evidence.
+DEFAULT_EMBEDDING_WINDOW = 8_192
+EMBEDDING_SPECIAL_TOKENS = 8
+
+
+@dataclass(frozen=True)
+class EmbeddingBudget:
+    window: int
+
+    @classmethod
+    def for_model(cls, model: str, window: int | None = None) -> EmbeddingBudget:
+        family = model.rsplit("/", 1)[-1].partition(":")[0].casefold()
+        known_limit = 2048 if family == "embeddinggemma" else None
+        limit = window if window is not None else known_limit or DEFAULT_EMBEDDING_WINDOW
+        if (type(limit) is not int or not EMBEDDING_SPECIAL_TOKENS < limit <= MAX_CONTEXT_WINDOW
+                or (known_limit is not None and limit > known_limit)):
+            raise ValueError("Invalid embedding contextWindow for model")
+        return cls(limit)
+
+    def check_inputs(self, inputs: list[str]) -> None:
+        for value in inputs:
+            try:
+                size = len(value.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ContextLimitExceeded("embedding_input") from None
+            if size + EMBEDDING_SPECIAL_TOKENS > self.window:
+                raise ContextLimitExceeded("embedding_input")
+
+
+def parse_embedding_profiles(raw: str, models: tuple[str, ...]) -> dict[str, EmbeddingBudget]:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate field in AGAT_EMBEDDING_PROFILES_JSON")
+        return values
+
+    try:
+        mapping = json.loads(raw, object_pairs_hook=unique) if raw.strip() else {}
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("Invalid AGAT_EMBEDDING_PROFILES_JSON") from error
+    if not isinstance(mapping, dict) or not set(mapping).issubset(models):
+        raise ValueError("AGAT_EMBEDDING_PROFILES_JSON must map declared embedding models to profiles")
+    result: dict[str, EmbeddingBudget] = {}
+    for model in models:
+        if model not in mapping:
+            result[model] = EmbeddingBudget.for_model(model)
+            continue
+        profile = mapping[model]
+        if not isinstance(profile, dict) or set(profile) != {"contextWindow"} or type(profile["contextWindow"]) is not int:
+            raise ValueError("Embedding profile requires one integer contextWindow")
+        result[model] = EmbeddingBudget.for_model(model, profile["contextWindow"])
+    return result
 
 
 def execution_budgets(

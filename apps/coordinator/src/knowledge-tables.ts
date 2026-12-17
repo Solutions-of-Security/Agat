@@ -51,19 +51,30 @@ function outputBuilder() {
 }
 
 /** Preserve whole labeled values/parts and exact offsets into the extracted document. */
-export function chunkTabularKnowledgeText(content: string, chunkSize: number, overlap: number): KnowledgeTextChunk[] {
-  const lines = [...content.matchAll(/[^\n]*\n|[^\n]+$/g)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
+export function chunkTabularKnowledgeText(content: string, chunkSize: number, overlap: number, maxBytes = Infinity): KnowledgeTextChunk[] {
+  const lines = [...content.matchAll(/[^\n]*\n|[^\n]+$/g)].map((match) => ({
+    start: match.index, end: match.index + match[0].length,
+    bytes: Buffer.byteLength(match[0]) - (match[0].endsWith("\n") ? 1 : 0),
+  }));
   const chunks: KnowledgeTextChunk[] = [];
   let line = 0;
   while (line < lines.length) {
     const start = line; const charStart = lines[start]!.start;
-    if (lines[line]!.end - charStart > chunkSize) throw new Error("Строка таблицы превышает размер фрагмента");
-    while (line < lines.length && lines[line]!.end - charStart <= chunkSize) line++;
+    let bytes = 0;
+    let byteLimited = false;
+    while (line < lines.length && lines[line]!.end - charStart <= chunkSize) {
+      // The final newline is outside charEnd and only counts between lines.
+      bytes += lines[line]!.bytes + (line > start ? 1 : 0);
+      if (bytes > maxBytes) { byteLimited = true; break; }
+      line++;
+    }
+    if (line === start) throw new Error("Строка таблицы превышает размер фрагмента");
     const charEnd = lines[line - 1]!.end - (content[lines[line - 1]!.end - 1] === "\n" ? 1 : 0);
     chunks.push({ ordinal: chunks.length, content: content.slice(charStart, charEnd), charStart, charEnd });
     if (line === lines.length) break;
     const end = line;
-    while (line > start + 1 && lines[end - 1]!.end - lines[line - 1]!.start <= overlap) line--;
+    const retained = byteLimited ? Math.min(overlap, Math.floor((charEnd - charStart) / 2)) : overlap;
+    while (line > start + 1 && lines[end - 1]!.end - lines[line - 1]!.start <= retained) line--;
   }
   return chunks;
 }
