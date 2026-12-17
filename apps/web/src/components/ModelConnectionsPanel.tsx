@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
+import { outboundTaskRoute } from "../navigation";
 import type { ModelRegistry } from "../types";
 import "./model-connections.css";
 
@@ -89,7 +90,11 @@ function ModelCallHistory({ registry, refresh, busy }: { registry: ModelRegistry
           {info.totalTokens != null && <span>Всего {number.format(info.totalTokens)} токенов</span>}
           {info.budget && <small>Окно {number.format(info.budget.contextWindow)} · лимит ответа {number.format(info.budget.maxTokens)}</small>}
         </div>
-        <a href={"#runs/" + encodeURIComponent(call.run_id)}>К запуску</a>
+        <div>
+          {info.provider === "a2a" && info.requestId &&
+            <a href={outboundTaskRoute(info.requestId)}>Сверить вызов</a>}
+          <a href={"#runs/" + encodeURIComponent(call.run_id)}>К запуску</a>
+        </div>
       </article>;
     })}
   </details>;

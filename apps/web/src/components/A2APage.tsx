@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
+import { outboundTaskRoute } from "../navigation";
+import { A2AReceipt, stateCopy } from "./A2AReceipt";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -8,7 +10,6 @@ import type {
   A2ARemote,
   A2ARemoteAuthMode,
   A2ASnapshot,
-  A2ATaskState,
   Agent,
   KnowledgeCollection,
   SaveA2AEndpointRequest,
@@ -19,6 +20,8 @@ import { Icon } from "./Icon";
 import { ModalLayer } from "./ModalLayer";
 
 interface A2APageProps {
+  outboundTaskId?: string | null;
+  canViewModels: boolean;
   projectId: string;
   agents: Agent[];
   collections: KnowledgeCollection[];
@@ -72,18 +75,6 @@ interface RemoteForm {
   allowFileArtifacts: boolean;
   maxResponseBytes: number;
 }
-
-const stateCopy: Record<A2ATaskState, string> = {
-  TASK_STATE_UNSPECIFIED: "Неизвестно",
-  TASK_STATE_SUBMITTED: "В очереди",
-  TASK_STATE_WORKING: "Выполняется",
-  TASK_STATE_COMPLETED: "Завершён",
-  TASK_STATE_FAILED: "Ошибка",
-  TASK_STATE_CANCELED: "Отменён",
-  TASK_STATE_INPUT_REQUIRED: "Нужен ввод",
-  TASK_STATE_REJECTED: "Отклонён",
-  TASK_STATE_AUTH_REQUIRED: "Нужно решение",
-};
 
 function emptyForm(agent: Agent | undefined): EndpointForm {
   return {
@@ -229,7 +220,12 @@ function shortId(value: string): string {
   return value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
 }
 
-export function A2APage({
+export function A2APage(props: A2APageProps) {
+  return props.outboundTaskId === undefined ? <A2ARegistry {...props} /> :
+    <A2AReceipt key={props.outboundTaskId ?? "invalid"} id={props.outboundTaskId} canViewModels={props.canViewModels} />;
+}
+
+function A2ARegistry({
   projectId,
   agents,
   collections,
@@ -252,29 +248,38 @@ export function A2APage({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const reading = useRef<AbortController | null>(null);
+  const load = useCallback(async () => {
+    reading.current?.abort();
+    const controller = new AbortController();
+    reading.current = controller;
     try {
-      const next = await api.a2a(signal);
+      const next = await api.a2a(controller.signal);
+      if (controller.signal.aborted) return;
       setSnapshot(next);
       setError(null);
     } catch (requestError) {
-      if (requestError instanceof DOMException && requestError.name === "AbortError") return;
+      if (controller.signal.aborted || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
+      if (requestError instanceof ApiError && [401, 403, 404].includes(requestError.status)) setSnapshot(null);
       setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить A2A adapter");
+    } finally {
+      if (reading.current === controller) reading.current = null;
     }
   }, [projectId]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    const interval = window.setInterval(() => void load(), 10_000);
+    void load();
+    const interval = window.setInterval(() => { if (!reading.current) void load(); }, 10_000);
     return () => {
-      controller.abort();
+      reading.current?.abort();
       window.clearInterval(interval);
     };
   }, [load]);
 
+  const seenCreateRequest = useRef(0);
   useEffect(() => {
-    if (createRequest <= 0 || !canDesign) return;
+    if (seenCreateRequest.current === createRequest || !canDesign) return;
+    seenCreateRequest.current = createRequest;
     setEditor({ endpointId: null, form: emptyForm(agents[0]) });
   }, [agents, canDesign, createRequest]);
 
@@ -557,19 +562,20 @@ export function A2APage({
         </div> : <p className="a2a-tasks__empty">Внешних tasks ещё не было. Для smoke test используйте URL interface и token из созданного endpoint.</p>}
       </section>
 
-      <section className="a2a-tasks" aria-label="Последние outbound A2A tasks">
-        <header><div><span>Delegation trace</span><h2>Outbound task mirrors</h2></div><small>{snapshot?.outboundTasks.length ?? 0} из последних 100</small></header>
-        {snapshot?.outboundTasks.length ? <div className="a2a-task-list">
+      <section className="a2a-tasks a2a-outbound" aria-label="Последние исходящие вызовы A2A">
+        <header><div><span>A2A</span><h2>Исходящие вызовы</h2></div>{snapshot && <small>{snapshot.outboundTasks.length} из последних 100</small>}</header>
+        {!snapshot ? <p className="a2a-tasks__empty" role="status">{error ? "Список вызовов недоступен." : "Загружаем вызовы…"}</p>
+        : snapshot.outboundTasks.length ? <div className="a2a-task-list">
           {snapshot.outboundTasks.map((task) => (
             <article key={task.id}>
               <time>{shortDate(task.updatedAt)}</time>
               <div><strong>{task.remoteName}</strong><small>{shortId(task.clientMessageId)} · {task.actor}</small></div>
               <span className={`a2a-task-state a2a-task-state--${task.state.toLowerCase().replace("task_state_", "")}`}>{stateCopy[task.state] ?? task.state}</span>
               <code title={task.traceId}>{shortId(task.traceId)}{task.delegated ? " OAuth↗" : ""}</code>
-              <span className="a2a-live"><i />{task.remoteTaskId ? shortId(task.remoteTaskId) : "message"}</span>
+              <a href={outboundTaskRoute(task.id)} aria-label={"Сверить вызов " + task.id}>Сверить</a>
             </article>
           ))}
-        </div> : <p className="a2a-tasks__empty">Outbound вызовов ещё не было. Invoke сохраняет только redacted task mirror и audit correlation.</p>}
+        </div> : <p className="a2a-tasks__empty">В этом проекте пока нет исходящих вызовов.</p>}
       </section>
 
       {editor ? <ModalLayer className="eval-modal" labelledBy="a2a-editor-title" onClose={() => setEditor(null)}>

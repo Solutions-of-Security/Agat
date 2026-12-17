@@ -1375,7 +1375,26 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const task = b.db.prepare("SELECT state FROM a2a_outbound_tasks WHERE id=?").get(failed.details.requestId);
       assert.equal(task?.state,"AGAT_OUTCOME_UNKNOWN");
       runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const exact = a.getA2AOutboundTask(failed.details.requestId, project)!;
+        assert.equal(exact.state, "AGAT_OUTCOME_UNKNOWN");
+        const remote = a.getA2ARemoteConnection(String(exact.remoteId), project)!;
+        // Payloads together exceed the PostgreSQL bridge's 32 MiB limit.
+        // Neither the registry nor an old receipt needs the encrypted bodies.
+        const message = { role:"ROLE_AGENT", parts:[{text:"x".repeat(300_000)}] };
+        a.atomic(()=>{
+          for (let i=0; i<101; i++) a.recordA2AOutboundTask(remote, {message:{messageId:"newer-"+i}},
+            {message}, {subject:"fixture", display:"fixture"}, false);
+        });
+        const recent = b.listRecentA2AOutboundTasks(project);
+        assert.equal(recent.length, 100);
+        assert.equal(recent.some(item => item.id === exact.id), false);
+        assert.deepEqual(b.getA2AOutboundTask(failed.details.requestId, project), exact);
+      });
+      runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope("default");
+        assert.equal(a.getA2AOutboundTask(failed.details.requestId, project), null);
+        assert.deepEqual(b.listRecentA2AOutboundTasks(project), []);
         const foreign = a.modelConnections.summary(project);
         assert.deepEqual(foreign.remotes,[]);
         assert.deepEqual(foreign.calls,[]);

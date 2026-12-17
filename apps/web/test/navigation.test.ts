@@ -11,6 +11,7 @@ import {
   getRoleCapabilities,
   workspaceCapabilities,
   parseAppRoute,
+  outboundTaskRoute,
 } from "../src/navigation.ts";
 import type { AgatRole, AuthUser, ViewId } from "../src/types.ts";
 
@@ -153,4 +154,15 @@ test("navigation ids не дублируются, breadcrumbs сохраняют
   assert.deepEqual(getBreadcrumbs("overview"), ["Обзор"]);
   assert.deepEqual(getBreadcrumbs("processes"), ["Обзор", "Создание", "Процессы"]);
   assert.deepEqual(getBreadcrumbs("fleet"), ["Обзор", "Администрирование", "Инфраструктура", "Fleet / HA"]);
+});
+
+test("A2A receipts target exactly one local task and never infer a task from a broken link", () => {
+  const id = "f22ba5a4-26e6-46d4-96b6-be47865dc5dc";
+  assert.deepEqual(parseAppRoute(outboundTaskRoute(id)), { view: "a2a", runId: null, approvalId: null, outboundTaskId: id });
+  assert.equal(parseAppRoute("#a2a").outboundTaskId, undefined);
+  assert.equal(parseAppRoute("#models?outbound=" + id).outboundTaskId, undefined);
+  for (const link of ["#a2a?outbound=", "#a2a?outbound=..%2Fsecret", "#a2a?outbound=" + id + "?bad",
+    "#a2a/other?outbound=" + id, outboundTaskRoute(id) + "&outbound=" + id, "#a2a?outbound=%E0%A4%A"]) {
+    assert.equal(parseAppRoute(link).outboundTaskId, null);
+  }
 });

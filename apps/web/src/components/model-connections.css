@@ -28,7 +28,7 @@
   padding: 15px 0; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .connection-call > div { display: grid; min-width: 0; gap: 4px; }
 .connection-call time, .connection-call small { color: var(--muted-strong); font-size: 12px; }
-.connection-call a { color: var(--lime-dark); font-weight: 600; }
+.connection-call a { display: inline-flex; align-items: center; min-height: 44px; color: var(--lime-dark); font-weight: 600; }
 @media(max-width: 900px) {
   .connection-call { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }

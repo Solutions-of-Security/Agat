@@ -16,8 +16,10 @@ for (const statusOnly of [false,true]) test(statusOnly
   const origin = "http://127.0.0.1:"+port;
   const shutdown = new AbortController();
   const sent = [];
+  let peerRequests = 0;
   let base, store, server;
   const peer = http.createServer(async (req,res) => {
+    peerRequests++;
     res.setHeader("content-type","application/json");
     if (req.url==="/card") {
       res.end(JSON.stringify({
@@ -47,6 +49,7 @@ for (const statusOnly of [false,true]) test(statusOnly
     base = "http://127.0.0.1:"+peer.address().port;
     store = new AgatStore(":memory:",{ seedDemo:false, artifactsDir:directory, credentialsKey:"test-local-only-a2a-browser",
       modelEndpoints:[base+"/a2a"], modelA2APolicy:{allowLoopback:true,timeoutMs:3000,maxResponseBytes:65536} });
+    store.createProject({name:"Другой проект",id:"isolated"});
     server = createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port,authMode:"legacy",deploymentProfile:"single-user",
       adminToken:"",serveWeb:true,allowedOrigins:[origin],oidcEnabled:false,mcpEnabled:false,
       a2aEnabled:true,a2aOutboundEnabled:true,a2aAllowLoopbackOutbound:true,temporalEnabled:false,
@@ -62,6 +65,14 @@ for (const statusOnly of [false,true]) test(statusOnly
     for (const skillId of ["abstract","outline","image"]) {
       remotes[skillId] = await post("a2a/remotes",{agentCardUrl:base+"/card",skillId,auth:{mode:"none"},allowFileArtifacts:false});
     }
+    const isolated = await request.post(origin+"/api/v1/a2a/remotes",{
+      headers:{"x-agat-project-id":"isolated"},
+      data:{name:"Второй поставщик",agentCardUrl:base+"/card",skillId:"abstract",auth:{mode:"none"},allowFileArtifacts:false},
+    });
+    expect(isolated.ok(),await isolated.text()).toBe(true);
+    const isolatedRemote = store.getA2ARemoteConnection((await isolated.json()).id,"isolated");
+    const otherTask = store.recordA2AOutboundTask(isolatedRemote,{message:{messageId:"different-project"}},
+      {task:{id:"isolated-task",status:{state:"TASK_STATE_WORKING"}}},{subject:"fixture",display:"fixture"},false);
     store.modelConnections.limits("default",{budgetMicros:100000,runMicros:500},"test");
     await page.goto(origin+"/#models");
     const panel = page.getByRole("region",{name:"Подключения проекта"});
@@ -140,10 +151,60 @@ for (const statusOnly of [false,true]) test(statusOnly
     await expect(receipt).not.toContainText(/лимит ответа|Нет данных о токенах/);
     await expect(receipt).toContainText("Цена за черновик 0,0005");
     await expect(receipt).toContainText("Навык abstract");
-    await expect(receipt.getByRole("link")).toHaveAttribute("href","#runs/"+id);
+    await expect(receipt.getByRole("link",{name:"К запуску"})).toHaveAttribute("href","#runs/"+id);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
     await panel.evaluate(e=>e.scrollIntoView({block:"center",behavior:"instant"}));
-    await panel.screenshot({path:info.outputPath(statusOnly?"a2a-unknown.png":"a2a-draft.png"),scale:"css"});
+    await receipt.screenshot({path:info.outputPath(statusOnly?"a2a-unknown.png":"a2a-draft.png"),scale:"css"});
+    const task = tasks[0];
+    const storedReceipt = store.getA2AOutboundTask(task.id);
+    const before = peerRequests;
+    if (statusOnly) {
+      // A task older than the registry page must still resolve by exact ID.
+      const remote = store.getA2ARemoteConnection(remotes.abstract.id, "default");
+      store.atomic(()=>{
+        for (let i=0; i<101; i++) store.recordA2AOutboundTask(remote,{message:{messageId:"recent-"+i}},
+          {task:{id:"other-"+i,status:{state:"TASK_STATE_COMPLETED"}}}, {subject:"fixture",display:"fixture"},false);
+      });
+      expect(store.listRecentA2AOutboundTasks().some(row=>row.id===task.id)).toBe(false);
+    }
+    const link = receipt.getByRole("link",{name:"Сверить вызов"});
+    const route = "#a2a?outbound="+task.id;
+    await expect(link).toHaveAttribute("href",route);
+    await link.click();
+    const recorded = page.getByRole("region",{name:"Сверка вызова"});
+    await expect(page.getByRole("heading",{name:"Исходящий вызов A2A"})).toBeFocused();
+    for (const value of [task.id, task.traceId, task.clientMessageId, task.remoteId]) await expect(recorded).toContainText(value);
+    await expect(recorded).toContainText(statusOnly?"Исход неизвестен":"Завершён");
+    if (statusOnly) await expect(recorded).toContainText("До повторной отправки");
+    await expect(recorded).not.toContainText(/status-only-text|Сводка за неделю|recent-/);
+    await expect(page.locator(".a2a-outbound")).toHaveCount(0);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    await recorded.screenshot({path:info.outputPath(statusOnly?"a2a-check-unknown.png":"a2a-check.png"),scale:"css"});
+    await recorded.getByRole("button",{name:"Обновить запись"}).click();
+    await expect(recorded).toContainText(task.clientMessageId);
+    await page.getByRole("link",{name:"Все вызовы A2A"}).click();
+    const list = page.getByRole("region",{name:"Последние исходящие вызовы A2A"});
+    await expect(list.getByRole("link")).toHaveCount(statusOnly?100:1);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    if (statusOnly) {
+      await list.getByRole("link").first().click();
+      await expect(recorded).toContainText("other-");
+      await expect(recorded).not.toContainText(task.clientMessageId);
+      await page.goto(origin+"/"+route);
+    } else {
+      await list.getByRole("link",{name:"Сверить вызов "+task.id}).click();
+    }
+    await expect(recorded).toContainText(task.clientMessageId);
+    await page.getByLabel("Активный проект").selectOption("isolated");
+    await expect(recorded).toHaveCount(0);
+    await expect(list.getByRole("link",{name:"Сверить вызов "+otherTask.id})).toHaveCount(1);
+    await expect(list.getByRole("link")).toHaveCount(1);
+    await expect(list.getByRole("link",{name:"Сверить вызов "+task.id})).toHaveCount(0);
+    await page.goto(origin+"/"+route);
+    await expect(recorded).toContainText("Вызов недоступен");
+    await expect(recorded).not.toContainText(task.clientMessageId);
+    expect(peerRequests).toBe(before);
+    expect(store.getA2AOutboundTask(task.id)).toEqual(storedReceipt);
     expect(sent).toHaveLength(1);
   } finally {
     shutdown.abort();
@@ -154,4 +215,94 @@ for (const statusOnly of [false,true]) test(statusOnly
     store?.close();
     await rm(directory,{recursive:true,force:true});
   }
+});
+
+test("a local A2A receipt ignores late and mismatched replies, supports explicit retry and never replays the request", async ({page}) => {
+  const first = "7479d8cb-82fe-43c7-93ee-d69ab04cb4f5";
+  const second = "a402e9e4-9f9e-4f6e-94cd-f0ebe7aa7d2c";
+  const url = id => "/#a2a?outbound=" + id;
+  const make = id => ({
+    id, remoteName:"Поставщик "+id, remoteId:first, traceId:"f".repeat(32), clientMessageId:"message-"+id,
+    remoteTaskId:"remote-" + id, state:"TASK_STATE_WORKING", createdAt:"2026-10-28T11:10:20Z", updatedAt:"2026-10-28T11:15:33Z",
+  });
+  const observed = [];
+  let reply = { json: make(second) };
+  let finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  await page.addInitScript(() => Object.defineProperty(navigator,"clipboard", {
+    value:{writeText: async text => { window.copiedId = text; }},
+  }));
+  await page.route("**/api/v1/a2a/**", async route => {
+    const {pathname} = new URL(route.request().url());
+    observed.push([route.request().method(),pathname]);
+    if (pathname.endsWith("/"+first)) {
+      await delayed;
+      await route.fulfill({json:make(first)}).catch(()=>{}); // aborted after navigation
+    } else await route.fulfill(reply);
+  });
+  await page.goto(url(first));
+  const region = page.getByRole("region",{name:"Сверка вызова"});
+  const reload = region.getByRole("button",{name:"Обновить запись"});
+  await expect.poll(()=>observed.length).toBeGreaterThan(0);
+  await page.goto(url(second));
+  await expect(region).toContainText("message-"+second);
+  finish();
+  await expect(region.locator("time").first()).toHaveAttribute("datetime",make(second).createdAt);
+  await expect(region.locator("time").last()).toHaveAttribute("datetime",make(second).updatedAt);
+  await region.getByRole("button",{name:"Скопировать ID сообщения"}).click();
+  await expect(region).toContainText("Идентификатор сообщения скопирован");
+  expect(await page.evaluate(()=>window.copiedId)).toBe("message-"+second);
+  await expect(region).not.toContainText("message-"+first);
+
+  for (const [next, notice] of [
+    [{json:make(first)},"подтвердить запись"],
+    [{json:{...make(second),state:["TASK_STATE_COMPLETED"]}},"подтвердить запись"],
+    [{json:{...make(second),clientMessageId:" "}},"подтвердить запись"],
+    [{json:{...make(second),remoteTaskId:""}},"подтвердить запись"],
+    [{status:206,json:make(second)},"Попробуйте ещё раз"],
+    [{headers:{"Content-Range":"bytes 0-99/100"},json:make(second)},"Попробуйте ещё раз"],
+    [{status:403, json:{error:"private-error"}},"недоступен"],
+    [{status:503, json:{error:"private-error"}},"Попробуйте ещё раз"],
+  ]) {
+    reply=next;
+    await reload.click();
+    await expect(region.getByRole("alert")).toContainText(notice);
+    await expect(reload).toBeFocused();
+    await expect(region).not.toContainText(/message-|remote-|private-error/);
+  }
+  reply={json:make(second)};
+  await reload.click();
+  await expect(region).toContainText("message-"+second);
+  await expect(reload).toBeFocused();
+  await expect(region.getByRole("status").filter({hasText:"Запись получена"})).toContainText("Выполняется");
+  const count = observed.length;
+  await page.goto(url(second)+"&outbound="+second);
+  await expect(region.getByRole("alert")).toContainText("нет корректного идентификатора");
+  await expect(region).not.toContainText("message-"+second);
+  await expect(reload).toHaveCount(0);
+  expect(observed).toHaveLength(count);
+  expect(observed.every(([method,path])=>method==="GET" &&
+    [first,second].some(id=>path==="/api/v1/a2a/outbound-tasks/"+id))).toBe(true);
+});
+
+test("opening the A2A form while its page loads works once and does not reopen it on return", async ({page}) => {
+  await page.setViewportSize({width:1280,height:850});
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route("**/assets/A2APage-*.js", async route => { await gate; await route.continue(); });
+  try {
+    await page.goto("/#a2a",{waitUntil:"domcontentloaded"});
+    await expect(page.getByText("Загружаем A2A adapter")).toBeVisible();
+    await page.getByRole("button",{name:"A2A endpoint",exact:true}).click();
+  } finally {
+    release();
+  }
+  const editor = page.getByRole("dialog",{name:"Новый A2A endpoint"});
+  await expect(editor).toBeVisible();
+  await editor.getByRole("button",{name:"Закрыть"}).click();
+  await page.goto("/#a2a?outbound=invalid");
+  await expect(page.getByRole("region",{name:"Сверка вызова"})).toContainText("нет корректного идентификатора");
+  await page.getByRole("link",{name:"Все вызовы A2A"}).click();
+  await expect(page.getByRole("heading",{name:"A2A adapter"})).toBeVisible();
+  await expect(editor).toHaveCount(0);
 });

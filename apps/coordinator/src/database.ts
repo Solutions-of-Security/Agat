@@ -7770,10 +7770,17 @@ export class AgatStore {
     };
   }
 
+  // Keep encrypted message bodies out of metadata reads. A single page of
+  // otherwise valid responses can exceed the PostgreSQL bridge's byte limit.
+  private static readonly outboundTaskSummarySql = `
+    SELECT t.id, t.remote_id, t.remote_task_id, t.context_id, t.client_message_id, t.state,
+           t.trace_id, t.delegated, t.actor_display, t.created_at, t.updated_at, r.name AS remote_name
+    FROM a2a_outbound_tasks t
+    JOIN a2a_remotes r ON r.id = t.remote_id AND r.project_id = t.project_id`;
+
   getA2AOutboundTask(id: string, projectId = "default"): Record<string, unknown> | null {
     const row = this.db.prepare(`
-      SELECT t.*, r.name AS remote_name FROM a2a_outbound_tasks t
-      JOIN a2a_remotes r ON r.id = t.remote_id
+      ${AgatStore.outboundTaskSummarySql}
       WHERE t.id = ? AND t.project_id = ?
     `).get(id, normalizeProjectId(projectId)) as Row | undefined;
     return row ? { ...this.a2aOutboundTaskDto(row), remoteName: row.remote_name } : null;
@@ -7782,9 +7789,8 @@ export class AgatStore {
   listRecentA2AOutboundTasks(projectId = "default", limit = 100): Array<Record<string, unknown>> {
     const project = normalizeProjectId(projectId);
     return (this.db.prepare(`
-      SELECT t.*, r.name AS remote_name FROM a2a_outbound_tasks t
-      JOIN a2a_remotes r ON r.id = t.remote_id
-      WHERE t.project_id = ? ORDER BY t.updated_at DESC LIMIT ?
+      ${AgatStore.outboundTaskSummarySql}
+      WHERE t.project_id = ? ORDER BY t.updated_at DESC, t.id DESC LIMIT ?
     `).all(project, Math.max(1, Math.min(500, Math.trunc(limit)))) as Row[]).map((row) => ({
       ...this.a2aOutboundTaskDto(row),
       remoteName: row.remote_name,
