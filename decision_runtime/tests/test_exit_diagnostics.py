@@ -32,8 +32,10 @@ PRIVATE = "PRIVATE REQUEST AND MODEL EXCEPTION"
 
 def fixture_cli(mode, directory, retire):
     """Replace weights only; process, HTTP, cancellation and CLI remain real."""
-    config = {"mode": "hang" if mode in {"timeout", "cancel"} else mode,
-              "ignore_term": mode in {"timeout", "cancel"},
+    stalled = mode in {"timeout", "cancel", "after-health"}
+    backend_mode = "normal" if mode == "during-dispatch" else mode
+    config = {"mode": "hang" if stalled else backend_mode,
+              "ignore_term": stalled,
               "entered": str(directory / "entered")}
 
     def backend(_factory, _config, **options):
@@ -41,6 +43,39 @@ def fixture_cli(mode, directory, retire):
 
     def server(engine, port, **options):
         service = make_server(engine, port, **options)
+        if mode == "during-dispatch":
+            dispatch = service.process_request
+
+            def interrupt_dispatch(connection, address):
+                # Deliver the real signal inside the accept loop. Raising from the
+                # signal handler here can strand the accepted socket or thread.
+                signal.raise_signal(signal.SIGTERM)
+                dispatch(connection, address)
+                (directory / "dispatched").touch()
+
+            service.process_request = interrupt_dispatch
+        elif mode == "after-health":
+            dispatch = service.process_request
+            handler = service.process_request_thread
+            health_finished = threading.Event()
+
+            def finish_handler(connection, address):
+                if engine.backend.is_available():
+                    return handler(connection, address)
+                try:
+                    handler(connection, address)
+                finally:
+                    health_finished.set()
+
+            def terminate_after_reply(connection, address):
+                health = not engine.backend.is_available()
+                dispatch(connection, address)
+                if health and health_finished.wait(3):
+                    signal.raise_signal(signal.SIGTERM)
+                    (directory / "dispatched").touch()
+
+            service.process_request_thread = finish_handler
+            service.process_request = terminate_after_reply
         ready = {"port": service.server_port, "childPid": engine.backend.diagnostics()["childPid"],
                  "profileSha256": fingerprint(engine.profile())}
         (directory / "ready.tmp").write_text(json.dumps(ready))
@@ -48,7 +83,7 @@ def fixture_cli(mode, directory, retire):
         return service
 
     args = ["decision_runtime", "serve", "--manifest", PRIVATE,
-            "--inference-timeout-ms", "100" if mode == "timeout" else "10000", "--port", "0"]
+            "--inference-timeout-ms", "100" if mode in {"timeout", "after-health"} else "10000", "--port", "0"]
     if retire:
         args.append("--exit-on-backend-unavailable")
     with patch.object(sys, "argv", args), \
@@ -122,6 +157,37 @@ class ExitDiagnosticsTest(unittest.TestCase):
             "runtimeVersion": VERSION, "profileSha256": expected_profile, "exitCode": 75,
             "reason": "inference_timeout", "childPid": 123, "childExitCode": -9,
         })
+
+    def test_sigterm_during_retirement_prefers_clean_stop_over_restart(self):
+        for phase in ("serve", "drain", "close"):
+            with self.subTest(phase=phase):
+                sequence = []
+
+                def point(name):
+                    sequence.append(name)
+                    if name == phase:
+                        signal.raise_signal(signal.SIGTERM)
+
+                class Stopped:
+                    server_port = 0
+                    backend_failed = threading.Event()
+                    def __enter__(self): return self
+                    def __exit__(self, *_): point("drain")
+                    def serve_forever(self):
+                        self.backend_failed.set()
+                        point("serve")
+
+                backend = Backend()
+                backend.close = lambda: point("close")
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["decision_runtime", "serve", "--manifest", "fixture",
+                                               "--inference-timeout-ms", "100", "--exit-on-backend-unavailable"]), \
+                     patch("decision_runtime.isolated.IsolatedBackend", return_value=backend), \
+                     patch("decision_runtime.__main__.make_server", return_value=Stopped()), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(output):
+                    self.assertEqual(main(), 130)
+                self.assertEqual(sequence, ["serve", "drain", "close"])
+                self.assertEqual(output.getvalue(), "")
 
     def test_failed_http_drain_does_not_claim_exit_75(self):
         backend = Backend(); backend.close = lambda: None
@@ -237,6 +303,21 @@ class ExitDiagnosticsTest(unittest.TestCase):
             self.assertEqual(self.call(ready, {**request(), "state": "oversized"})[0], 422)
             self.assertEqual(self.call(ready)[0], 200)
             process.terminate(); self.assertEqual(process.wait(timeout=5), 130)
+            self.assertEqual((directory / "stderr").read_text(), "")
+
+    def test_sigterm_defers_exit_until_accepted_request_is_dispatched(self):
+        with self.runtime("during-dispatch", retire=True) as (process, directory, ready):
+            self.assertEqual(self.call(ready, method="GET")[0], 200)
+            self.assertEqual(process.wait(timeout=5), 130)
+            self.assertTrue((directory / "dispatched").is_file())
+            self.assertEqual((directory / "stderr").read_text(), "")
+
+    def test_default_sigterm_after_503_preserves_dispatch_and_shutdown(self):
+        with self.runtime("after-health", retire=False) as (process, directory, ready):
+            self.assertEqual(self.call(ready)[0], 504)
+            self.assertEqual(self.call(ready, method="GET")[0], 503)
+            self.assertEqual(process.wait(timeout=5), 130)
+            self.assertTrue((directory / "dispatched").is_file())
             self.assertEqual((directory / "stderr").read_text(), "")
 
     def test_real_default_mode_keeps_unavailable_service_online_without_retirement(self):

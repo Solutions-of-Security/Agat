@@ -49,8 +49,14 @@ def make_server(engine: DecisionEngine, port: int = 8766, *, exit_on_backend_una
         # A failed backend can be noticed while a handler is still constructing
         # its error response. server_close must drain that handler before exit.
         daemon_threads = not exit_on_backend_unavailable
+        termination_requested = False
+
+        def verify_request(self, request, client_address):
+            return not self.termination_requested and super().verify_request(request, client_address)
 
         def service_actions(self):
+            if self.termination_requested:
+                raise KeyboardInterrupt
             if exit_on_backend_unavailable and not backend_failed.is_set() and not available():
                 backend_failed.set()
                 # service_actions also runs during idle polls. shutdown must run

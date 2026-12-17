@@ -25,6 +25,7 @@ from .server import make_server
 def main() -> int:
     backend = None
     old_sigterm = None
+    active_server = None
     retired_profile = None
     parser = argparse.ArgumentParser(description="Agat local typed decisions (experimental shadow runtime)")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -168,7 +169,11 @@ def main() -> int:
         if args.inference_timeout_ms is not None:
             from .isolated import IsolatedBackend, mlx_factory
             def stop_runtime(_signal, _frame):
-                raise KeyboardInterrupt
+                if active_server is None:
+                    raise KeyboardInterrupt
+                # Do not unwind a thread start, log write, or backend lock.
+                # The server checks this flag between dispatches and while idle.
+                active_server.termination_requested = True
             old_sigterm = signal.signal(signal.SIGTERM, stop_runtime)
             backend = IsolatedBackend(mlx_factory, {"manifest": str(args.manifest.resolve()),
                                       "max_tokens": args.max_tokens, "cache_limit_mib": args.cache_limit_mib,
@@ -200,13 +205,13 @@ def main() -> int:
                                   "optionOrder": report.get("optionOrder"), "qualityGate": report["qualityGate"]}))
             return int(bool(report["metrics"]["backendErrors"] or report.get("optionOrder", {}).get("reversedBackendErrors")))
         with make_server(engine, args.port, exit_on_backend_unavailable=args.exit_on_backend_unavailable) as server:
+            active_server = server
             print(f"Agat decision runtime: http://127.0.0.1:{server.server_port} (shadow)", flush=True)
             server.serve_forever()
             backend_failed = args.exit_on_backend_unavailable and server.backend_failed.is_set()
         # The context has drained accepted handlers before retirement is recorded.
         if backend_failed:
             retired_profile = fingerprint(engine.profile())
-            return 75
     except KeyboardInterrupt:
         return 130
     except (DecisionError, ValueError, OSError, ImportError, RuntimeError) as exc:
@@ -218,8 +223,13 @@ def main() -> int:
             backend.close()
         if old_sigterm is not None:
             signal.signal(signal.SIGTERM, old_sigterm)
-        if retired_profile is not None:
-            log_retirement(backend, retired_profile)
+    # A termination request during HTTP drain or backend cleanup still takes
+    # precedence over restart and must not produce a false retirement record.
+    if getattr(active_server, "termination_requested", False):
+        return 130
+    if retired_profile is not None:
+        log_retirement(backend, retired_profile)
+        return 75
     return 0
 
 
