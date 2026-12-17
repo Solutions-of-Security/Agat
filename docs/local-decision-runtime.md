@@ -47,15 +47,6 @@ observer зарегистрирован и idle до следующего user l
 
 В `0.12.1` [причина retirement](./qualification/local-decisions/performance/decision-exit-diagnostics.md) записывается в stderr после завершения HTTP-обработчиков и cleanup backend. Timeout, cancellation, смерть ребёнка и явный restart проверены на настоящих весах; новый fingerprint требует отдельной применимой qualification.
 
-В изолированном режиме `serve` запрос на остановку через `SIGTERM`
-проверяется между передачей запросов обработчикам и в простое.
-Сигнал во время закрытия обработчиков или освобождения модели сохраняет
-код 130 без сообщения об аварийном выходе. Если произошёл отказ модели
-без сигнала, с `--exit-on-backend-unavailable` сохраняется выход 75
-после завершения принятых обработчиков. В обычном режиме потоки
-обработчиков остаются фоновыми. При остановке не гарантируется доставка
-всех ответов, уже находящихся в работе.
-
 В `0.12.2` [исправлено освобождение HTTP admission](./qualification/local-decisions/performance/http-admission-release.md): после завершения вычисления и cancellation watcher слот освобождается до записи ответа. Следующий последовательный запрос больше не получает `busy` из-за незавершённого response writer; настоящая конкуренция во время inference по-прежнему отвергается. Новый профиль закреплён отдельно; [полный двухчасовой повтор](./qualification/local-decisions/performance/continuous-soak-0.12.2.md) и [Temporal/PostgreSQL/RAG gate](./qualification/local-decisions/performance/temporal-runtime-0.12.2.md) прошли.
 
 Отдельный offline [baseline по заголовкам заявок](./qualification/local-decisions/baselines/rules.md) сравнили на тех же 15 development-входах: 2 правильные метки, один принятый ответ. Покрытие недостаточно; правила не подключены к serving.
