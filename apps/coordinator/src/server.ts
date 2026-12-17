@@ -684,6 +684,7 @@ export function createCoordinatorServer(
     store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_sessions'").get())
     ? new ChatService(store, localIdentities, config.chat ?? { enabled: false }) : null;
   const eventStreams = new Set<ServerResponse>();
+  const awaitingFirstRequest = new Set<IncomingMessage["socket"]>();
   const localEventStreams = new Map<ServerResponse, { request: IncomingMessage; projectId: string }>();
   const closeInvalidIdentityStreams = (): void => {
     if (!localIdentities) return;
@@ -701,7 +702,11 @@ export function createCoordinatorServer(
     eventStreams.add(response);
     response.once("close", () => { eventStreams.delete(response); localEventStreams.delete(response); });
   };
-  const closeEventStreams = (): void => {
+  const drainConnections = (): void => {
+    // Browser preconnects have no HTTP request or keep-alive timeout yet.
+    // Once Node dispatches a request its connection belongs to the HTTP drain.
+    for (const socket of awaitingFirstRequest) socket.destroy();
+    awaitingFirstRequest.clear();
     for (const response of eventStreams) {
       const socket = response.socket;
       response.shouldKeepAlive = false;
@@ -711,7 +716,7 @@ export function createCoordinatorServer(
     }
     eventStreams.clear();
   };
-  shutdownSignal?.addEventListener("abort", closeEventStreams, { once: true });
+  shutdownSignal?.addEventListener("abort", drainConnections, { once: true });
   const deploymentStatus = (projectId?: string) => deploymentSnapshot(config, { runtime: processRuntime.snapshot(), sandbox: mcpGateway.sandboxSnapshot(),
     projectId,
     managedTools: projectId && mcpGateway.sandboxSnapshot()?.available ? managedTools(mcpGateway.listServers(projectId)) : undefined,
@@ -738,6 +743,7 @@ export function createCoordinatorServer(
     maxResponseBytes: config.a2aMaxResponseBytes,
   };
   const server = http.createServer((request, response) => {
+    awaitingFirstRequest.delete(request.socket);
     const requestTask = withLocalIdentityScope(() => runWithPostgresSystemScope(async () => {
     setSecurityHeaders(response, config);
     const corsAllowed = setCors(request, response, config);
@@ -3394,6 +3400,12 @@ export function createCoordinatorServer(
       .finally(() => { providerBusy = false; });
   }, 500) : undefined;
   providerTimer?.unref();
+  if (shutdownSignal) {
+    server.on("connection", socket => {
+      awaitingFirstRequest.add(socket);
+      socket.once("close", () => awaitingFirstRequest.delete(socket));
+    });
+  }
   server.once("close", () => { clearInterval(providerTimer); providerStop.abort(); });
 
   let pushPumpRunning = false;
@@ -3420,7 +3432,7 @@ export function createCoordinatorServer(
   pushTimer.unref();
   server.once("close", () => {
     clearInterval(pushTimer);
-    shutdownSignal?.removeEventListener("abort", closeEventStreams);
+    shutdownSignal?.removeEventListener("abort", drainConnections);
   });
   if (chat) {
     const timer = setInterval(() => {
