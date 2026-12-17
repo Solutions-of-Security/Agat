@@ -277,8 +277,11 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
         const windowVerified = contextWindow === plan.limits.contextWindow;
         const claims = citations ? trialCitations(final?.output, context.tableEvidence) : undefined;
         const metrics = usage(final?.metrics);
+        const transformInputReferenced = Boolean(final?.attempt && trace.events.some(e => e.type === "worker.log"
+          && e.stageId === final.id && e.data?.attempt === final.attempt && e.data?.transformInputReferenced === true));
         comparison = { rules, sourceChunks, verifiedSources, contextWindow, windowVerified,
-          ...(claims ? { citations: claims, stageAttempt: final?.attempt ?? null, usage: metrics, readyBeforeExtraChecks: passed } : {}) };
+          ...(claims ? { citations: claims, stageAttempt: final?.attempt ?? null, transformInputReferenced,
+            usage: metrics, readyBeforeExtraChecks: passed } : {}) };
         if (claims && (!claims.coversValues || !rules.passed || metrics.toolCalls !== 0)) passed = false;
         if (!windowVerified || !verifiedSources) passed = false;
         if (!rules.passed || !windowVerified) failures.push("comparison/" + trial);

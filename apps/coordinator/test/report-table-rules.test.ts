@@ -197,7 +197,8 @@ for (const format of ["csv", "xlsx"] as const) {
       }
     }
 
-    for (const [file, mode] of [["citation", "guided"], ["citation", "brief"], ["retrieval", "guided"]] as const) {
+    for (const [file, mode] of [["citation", "guided"], ["citation", "brief"],
+      ["retrieval", "guided"], ["generation", "guided"]] as const) {
       const citations = JSON.parse(readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-17/" + file + "-results.json",
         import.meta.url), "utf8"));
       assert.equal(citations.qualification, false);
@@ -211,23 +212,43 @@ for (const format of ["csv", "xlsx"] as const) {
       assert.equal(setup.sourceSha256, hash(sample.bytes));
       assert.deepEqual(setup.inventoryBefore, models);
       const summary = citationSummary(schedule, trials);
-      if (file === "retrieval") {
+      if (file !== "citation") {
         assert.ok(summary.pairs.every(pair => pair.sameEvidence === (format === "csv")));
-        assert.equal(summary.control.passed + summary.guided.passed, 0);
+        assert.equal(summary.control.passed, 0);
+        assert.equal(summary.guided.passed, file === "generation" && format === "xlsx" ? 3 : 0);
       }
       for (const [i, trial] of trials.entries()) {
-        if (file === "retrieval") {
+        if (file === "generation") {
+          const guided = trial.arm === "guided", ready = guided && format === "xlsx";
+          const stopped = format === "csv" ? i === 1 : i === 5;
+          assert.equal(trial.transformInputReferenced, guided);
+          assert.equal(trial.readyBeforeExtraChecks, ready);
+          assert.equal(trial.passed, ready);
+          assert.equal(trial.status, ready ? "waiting_approval" : "failed");
+          assert.equal(trial.windowVerified, true);
+          assert.equal(trial.contextLimit, stopped ? "model_output" : undefined);
+          assert.equal(trial.matched, !stopped);
+          assert.equal(trial.usage.modelCalls, stopped ? null : 1);
+          assert.deepEqual(trial.codes, ready || stopped ? [] : [guided ? "schema_invalid" : "table_citation_mismatch"]);
+          if (ready) {
+            assert.deepEqual([...trial.citations.claimRefs].sort(), ["K2", "K3"]);
+            assert.deepEqual([...trial.citations.calculationRefs].sort(), ["K1", "K2", "K3"]);
+          }
+        }
+        if (file !== "citation") {
           assert.equal(trial.stageAttempt, 1);
           assert.equal(trial.fullEvidence, true);
           assert.equal(trial.verifiedSources, true);
+          assert.deepEqual(trial.chunkOrdinals, format === "csv" ? [0, 49, 147]
+            : trial.arm === "control" ? [0, 62, 184] : [0, 184, 62]);
+        }
+        if (file === "retrieval") {
           assert.equal(trial.status, "failed");
           assert.equal(trial.windowVerified, format === "csv" || i !== 0);
           const limit = trial.arm === "guided" ? "model_input" : format === "xlsx" && i === 1 ? "model_output" : undefined;
           assert.equal(trial.contextLimit, limit);
           assert.equal(trial.matched, !limit);
           assert.deepEqual(trial.codes, limit ? [] : ["table_citation_mismatch"]);
-          assert.deepEqual(trial.chunkOrdinals, format === "csv" ? [0, 49, 147]
-            : trial.arm === "control" ? [0, 62, 184] : [0, 184, 62]);
           if (!limit) {
             assert.equal(trial.citations.coversValues, true);
             assert.deepEqual([...trial.citations.calculationRefs].sort(), ["K2", "K3"]);

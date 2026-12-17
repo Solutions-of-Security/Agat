@@ -83,6 +83,103 @@ class ModelBudgetTests(unittest.TestCase):
                 self.model._chat("local", messages, with_tools=False)
             send.assert_called_once()
 
+    @staticmethod
+    def shared_input():
+        raw = 'Точный "вход"\n' + "🎲" * 400
+        task = lease(text=raw)
+        task["knowledge"] = {"groups": [{"embeddingModel": "embed"}], "inputFromLastTransform": True}
+        task["context"] = [{"agentName": "early", "output": "old context"},
+                           {"agentName": "transform", "output": raw}]
+        task["stage"] = {"attempt": 2}
+        return task
+
+    def test_only_an_oversized_prompt_references_its_unchanged_input(self):
+        task = self.shared_input()
+        raw = task["run"]["input"]
+        original = json.dumps(task)
+        evidence = "[K1] Первая строка\n[K2] Итого 🔵"
+        def complete():
+            return self.model.complete(task, "local", knowledge_context=evidence)
+
+        def cost(payload):
+            return 512 + 32 + payload["max_tokens"] + len(json.dumps(payload, ensure_ascii=False).encode())
+
+        with patch("agat_worker.request_model_response", return_value=response()) as send:
+            self.model.model_budgets["local"] = ModelBudget(16384, 111)
+            self.assertEqual(complete(), "done")
+            full = send.call_args.args[1]
+            user = full["messages"][-1]["content"]
+            self.assertEqual(user.count(raw), 2)
+            self.model.model_budgets["local"] = ModelBudget(cost(full), 111)
+            self.assertEqual(complete(), "done")
+            self.assertEqual(send.call_args.args[1], full)
+            self.api.event.assert_not_called()
+            self.model.model_budgets["local"] = ModelBudget(cost(full) - 1, 111)
+            self.assertEqual(complete(), "done")
+            compact = send.call_args.args[1]
+            self.assertEqual(compact["messages"][0], full["messages"][0])
+            self.assertEqual(compact["max_tokens"], 111)
+            self.assertEqual(compact["messages"][-1]["content"], user.replace(
+                "«transform»:\n" + raw, "«transform»:\nСовпадает с входными данными выше."))
+            self.assertEqual(json.dumps(task), original)
+            self.api.event.assert_called_once()
+            self.assertEqual(self.api.event.call_args.kwargs["data"],
+                             {"kind": "context", "phase": "prepared", "attempt": 2, "transformInputReferenced": True})
+            self.assertNotIn(raw, str(self.api.event.call_args))
+            self.model.model_budgets["local"] = ModelBudget(cost(compact), 111)
+            complete()
+            self.model.model_budgets["local"] = ModelBudget(cost(compact) - 1, 111)
+            with self.assertRaisesRegex(ContextLimitExceeded, "model_input"):
+                complete()
+            self.assertEqual(send.call_count, 4)
+            self.assertEqual(self.api.event.call_count, 2)
+
+    def test_a_model_or_provider_failure_cannot_trigger_a_second_call(self):
+        task = self.shared_input()
+        for reason, usage, code in [("stop", {"prompt_tokens": 20000}, "model_input"), ("length", None, "model_output")]:
+            with patch("agat_worker.request_model_response", return_value=response(reason, usage=usage)) as send:
+                with self.assertRaisesRegex(ContextLimitExceeded, code):
+                    self.model.complete(task, "local", knowledge_context="evidence")
+                send.assert_called_once()
+                self.api.event.assert_not_called()
+
+    def test_missing_history_is_optional_but_malformed_history_blocks_generation(self):
+        with patch("agat_worker.request_model_response", return_value=response()) as send:
+            for context in (None, False, 0, "", {}, [None], [{"output": "unknown"}],
+                            [{"agentName": "prior", "output": False}]):
+                with self.subTest(context=context), self.assertRaisesRegex(RuntimeError, "Malformed agent context"):
+                    self.model.complete({**lease(), "context": context}, "local")
+            self.api.event.assert_not_called()
+            send.assert_not_called()
+            self.assertEqual(self.model.complete(lease(), "local"), "done")
+            send.assert_called_once()
+
+    def test_no_reference_for_unconfirmed_context_or_other_execution_modes(self):
+        self.model.model_budgets["local"] = ModelBudget(3550, 111)
+        with patch("agat_worker.request_model_response", return_value=response()) as send:
+            for flag in (None, False, 1, "true", "different", "protected", "tools"):
+                task = self.shared_input()
+                if flag is None:
+                    del task["knowledge"]["inputFromLastTransform"]
+                elif flag == "different":
+                    task["context"][-1]["output"] += " "
+                elif flag == "protected":
+                    task["knowledge"]["embeddingProtection"] = {}
+                elif flag == "tools":
+                    task["mcpTools"] = tools_lease()["mcpTools"]
+                else:
+                    task["knowledge"]["inputFromLastTransform"] = flag
+                with self.subTest(flag=flag), self.assertRaisesRegex(ContextLimitExceeded,
+                        "tool_context" if flag == "tools" else "model_input"):
+                    self.model.complete(task, "local", knowledge_context="")
+            task = self.shared_input()
+            task["agent"]["runtime"] = "langgraph"
+            with patch.object(self.model, "_complete_langgraph", return_value="done") as graph:
+                self.model.complete(task, "local", knowledge_context="")
+                self.assertEqual(graph.call_args.args[1][-1]["content"].count(task["run"]["input"]), 2)
+            send.assert_not_called()
+            self.api.event.assert_not_called()
+
     def test_clipped_or_ambiguous_completion_cannot_become_a_result(self):
         for reason, usage, code in [
             ("length", None, "model_output"), ("max_tokens", None, "model_output"),
