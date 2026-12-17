@@ -943,6 +943,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
     });
     let workerId: string | undefined;
+    let runId: string | undefined;
     try {
       upstream.listen(0, "127.0.0.1");
       await once(upstream, "listening");
@@ -962,7 +963,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
         maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
       workerId = worker.id;
-      owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+      runId = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
       const lease = owner.leaseNext(worker.id)!;
       const invoke = async (index: number, publicName: string, clientCallId: string, args: unknown) => {
         const response = await fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/leases/${lease.leaseId}/mcp/tools/call`, {
@@ -1030,8 +1031,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       await Promise.all(children.map(child => child.stop()));
       upstream.closeAllConnections();
       upstream.close();
-      if (workerId) owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
-      owner.close();
+      try {
+        // The expired read lease is retryable. Do not leave its job for a later wildcard worker.
+        if (runId) {
+          assert.ok(owner.cancelRun(runId, project));
+          assert.equal(owner.db.prepare("SELECT status FROM runs WHERE id = ?").get(runId)?.status, "cancelled");
+        }
+        if (workerId) owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      } finally {
+        owner.close();
+      }
       fs.rmSync(artifacts, { recursive: true, force: true });
     }
   });
