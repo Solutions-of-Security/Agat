@@ -104,8 +104,8 @@ export default function App() {
       setError(null);
       const route = routeFromLocation();
       setSelectedRunId((current) => {
-        // A deep-linked approval can outlive the runs in the current overview window.
-        if (route.view === "approvals" && route.runId) return route.runId;
+        // A link may point to a new run or one older than this overview window.
+        if (route.runId) return route.runId;
         if (current && next.runs.some((run) => run.id === current)) return current;
         return next.runs.find((run) => run.status === "running")?.id ?? next.runs[0]?.id ?? null;
       });
@@ -265,14 +265,6 @@ export default function App() {
     [overview?.runs, selectedRunId],
   );
 
-  useEffect(() => {
-    if (!overview || !runDetailOpen) return;
-    const route = routeFromLocation();
-    if (route.view === "approvals" || !route.runId || overview.runs.some((run) => run.id === route.runId)) return;
-    setRunDetailOpen(false);
-    window.history.replaceState(null, "", formatAppRoute(route.view));
-  }, [overview, runDetailOpen]);
-
   const activeApproval = overview?.approvals.find((approval) => approval.runId === selectedRunId) ?? null;
   const notifications = useMemo(() => overview ? buildNotifications(overview) : [], [overview]);
   const health = useMemo(() => {
@@ -306,13 +298,14 @@ export default function App() {
   }
 
   async function createRun(payload: CreateRunRequest) {
+    const route = window.location.hash;
     setBusy(true);
     setRunFormError(null);
     try {
       const created = await api.createRun(payload);
       setRunDialogOpen(false);
       await refresh();
-      openRun(created.id);
+      if (currentProjectId === activeProjectId() && window.location.hash === route) await openRun(created.id);
     } catch (requestError) {
       setRunFormError(requestError instanceof Error ? requestError.message : "Не удалось создать запуск");
     } finally {
@@ -321,12 +314,13 @@ export default function App() {
   }
 
   async function replayRun(runId: string, payload: ReplayRunRequest) {
+    const route = window.location.hash;
     setBusy(true);
     try {
       const replay = await api.replayRun(runId, payload);
       await refresh();
       const firstRun = replay.runs[0];
-      if (firstRun) openRun(firstRun.id);
+      if (firstRun && currentProjectId === activeProjectId() && window.location.hash === route) await openRun(firstRun.id);
     } finally {
       setBusy(false);
     }
@@ -447,7 +441,7 @@ export default function App() {
       const instance = await api.startProcess(startingProcess.id, payload);
       setStartingProcess(null);
       await refresh();
-      setSelectedRunId(instance.runId);
+      if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
     } catch (requestError) {
       setProcessError(requestError instanceof Error ? requestError.message : "Не удалось запустить процесс");
     } finally {
@@ -484,7 +478,7 @@ export default function App() {
     try {
       const instance = await api.replayProcessInstance(instanceId, mode);
       await refresh();
-      setSelectedRunId(instance.runId);
+      if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
     } catch (requestError) {
       setProcessError(requestError instanceof Error ? requestError.message : "Не удалось повторить экземпляр процесса");
     } finally {
@@ -765,7 +759,7 @@ export default function App() {
                 canInvoke={canCreateRuns}
                 createRequest={a2aCreateRequest}
                 onChanged={refresh}
-                onOpenRun={(runId) => { setSelectedRunId(runId); navigate("runs"); }}
+                onOpenRun={(runId) => void openRun(runId)}
               />
             </Suspense>
           ) : null}

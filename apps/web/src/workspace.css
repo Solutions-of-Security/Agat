@@ -787,3 +787,12 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .local-access__credentials li > div:last-child { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
 .local-access__credentials p { margin: 6px 0; }
 @media (max-width: 700px) { .local-access-dialog { padding: 16px; } .local-access__columns { grid-template-columns: minmax(0, 1fr); gap: 20px; } .local-access__credentials li { flex-direction: column; } .local-login { padding: 16px; } .local-login__card { padding: 24px; box-sizing: border-box; } }
+
+.runs-master-detail > .run-link-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 24px;
+  overflow-wrap: anywhere;
+}

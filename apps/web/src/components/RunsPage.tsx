@@ -1,4 +1,5 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError } from "../lib/api";
 import type { ProcessPackInstallation } from "../processPacks";
 import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
 import type { RoleCapabilities } from "../navigation";
@@ -31,6 +32,64 @@ interface RunsPageProps {
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }
 
+function useLinkedRun(id: string | null, projectId: string, listed: Run | null) {
+  type Lookup = { id: string; projectId: string; run?: Run; error?: string; pending?: boolean };
+  const [loaded, setLoaded] = useState<Lookup | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const target = useMemo(() => ({ id, projectId }), [id, projectId]);
+  const active = useRef<typeof target | null>(null);
+  useLayoutEffect(() => {
+    active.current = target;
+    return () => { active.current = null; };
+  }, [target]);
+
+  useEffect(() => {
+    if (!id) {
+      // Keep an already mounted form while its run slides out of the overview.
+      // The first direct read revalidates this snapshot before actions resume.
+      setLoaded(listed ? { id: listed.id, projectId, run: listed, pending: true } : null);
+      return;
+    }
+    if (id === "." || id === ".." || id.length > 200) {
+      setLoaded({ id, projectId, error: "Запуск недоступен в этом проекте." });
+      return;
+    }
+    const controller = new AbortController();
+    let timer: number | undefined;
+    async function load(runId: string) {
+      try {
+        const run = await api.getRun(runId, controller.signal);
+        if (controller.signal.aborted) return;
+        if (run.id !== runId) throw new Error("Unexpected run");
+        setLoaded({ id: runId, projectId, run });
+        if (["completed", "failed", "cancelled"].includes(run.status)) return;
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          setLoaded({ id: runId, projectId, error: "Запуск недоступен в этом проекте." });
+          return;
+        }
+        // Keep the same form mounted on a transient refresh error, but suspend its actions.
+        setLoaded(previous => previous?.id === runId && previous.projectId === projectId && previous.run
+          ? { id: runId, projectId, run: previous.run, error: "Не удалось обновить статус. Показаны последние полученные данные." }
+          : { id: runId, projectId, error: "Не удалось загрузить запуск." });
+      }
+      timer = window.setTimeout(() => void load(runId), 15_000);
+    }
+    void load(id);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [id, projectId, attempt, listed]);
+  function retry() {
+    // Completion of an action on A must not reset an already opened form for B.
+    if (!id || active.current !== target) return;
+    setLoaded(previous => previous?.id === id && previous.projectId === projectId
+      ? { ...previous, pending: true } : previous);
+    setAttempt(n => n + 1);
+  }
+  const current = loaded && loaded.id === id && loaded.projectId === projectId ? loaded : null;
+  return { ...current, retry };
+}
+
 export function RunsPage({
   projectId = "default",
   mode,
@@ -58,6 +117,8 @@ export function RunsPage({
   const canStart = canCreateRuns && onReportRun;
   const canViewMetrics = roles.some(role => ["admin", "designer", "auditor"].includes(role));
   const pack = mode === "runs" && (canStart || canViewMetrics) ? overview.reportPack : null;
+  const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
+  const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [chatOpen, setChatOpen] = useState(false);
   const chatEnabled = canCreateRuns && mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
 
@@ -94,28 +155,36 @@ export function RunsPage({
           approvalRunIds={approvalRunIds}
           onSelect={onSelect}
         />
-        <RunDetail
+        {missingId && !linked.run ? (
+          <section className="run-detail run-link-status" id="active-run">
+            <p role={linked.error ? "alert" : "status"}>{linked.error ?? "Загружаем запуск…"}</p>
+            {linked.error && <button className="button button--primary" type="button" disabled={linked.pending} onClick={linked.retry}>Повторить</button>}
+            <button className="button button--secondary" type="button" onClick={onBack}>Все запуски</button>
+          </section>
+        ) : <RunDetail
           projectId={projectId}
           usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
           canPrepareEval={access.canDesign}
-          run={selectedRun}
+          run={selectedRun ?? linked.run ?? null}
           events={overview.events as AgatEvent[]}
           schedulerMode={overview.scheduler.mode}
           approval={approval}
-          busy={busy}
+          busy={busy || !!linked.pending || !!linked.error}
+          staleMessage={linked.error}
+          onRefresh={linked.retry}
           canManageScheduler={canManageScheduler}
           canDecideApproval={canDecideApprovals}
           canReplayRuns={canReplayRuns}
           canCancelRuns={canCancelRuns}
           onBack={onBack}
-          onCancel={onCancel}
+          onCancel={async id => { await onCancel(id); linked.retry(); }}
           onSchedulerChange={onSchedulerChange}
-          onApproval={onApproval}
+          onApproval={async (item, decision) => { await onApproval(item, decision); linked.retry(); }}
           models={overview.models}
           onReplay={onReplay}
-        />
+        />}
       </div>
     </main>
   );

@@ -508,6 +508,8 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 
 interface RunDetailProps {
   projectId?: string;
+  staleMessage?: string | undefined;
+  onRefresh?: () => void;
   usageEnabled?: boolean;
   canPrepareEval?: boolean;
   canSaveReportFacts?: boolean;
@@ -543,6 +545,8 @@ function ReportOpening({ artifactId, project }: { artifactId: string; project: s
 
 export function RunDetail({
   projectId = "default",
+  staleMessage,
+  onRefresh,
   usageEnabled,
   canPrepareEval = false,
   canSaveReportFacts,
@@ -567,7 +571,7 @@ export function RunDetail({
   const [technicalOpen, setTechnicalOpen] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [trace, setTrace] = useState<RunTrace | null>(null);
+  const [loadedTrace, setTrace] = useState<RunTrace | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
   const [traceError, setTraceError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -579,7 +583,7 @@ export function RunDetail({
   const [officeAction, setOfficeAction] = useState<{ runId: string; key: string; busy: boolean; error: string | null } | null>(null);
   const runId = run?.id ?? null;
   const runUpdatedAt = run?.updatedAt ?? null;
-  const eventRevision = events.at(-1)?.id ?? 0;
+  const eventRevision = events.filter(event => event.runId === runId).at(-1)?.id ?? 0;
   const officeEligible = run?.status === "completed";
   useEffect(() => {
     if (!runId || !officeEligible) return;
@@ -591,7 +595,9 @@ export function RunDetail({
     });
     return () => controller.abort();
   }, [runId, runUpdatedAt, officeEligible, officeRetry]);
-  const requiresFileArtifact = Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
+  // A linked run can outlive every sanitization event in the recent overview.
+  const requiresFileArtifact = run?.stages.some(stage => stage.kind === "data_sanitization")
+    || Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
   const [sourceState, setSourceState] = useState<{ runId: string; sources: KnowledgeSource[]; error: string | null } | null>(null);
   const [sourceLoading, setSourceLoading] = useState(true);
   const [sourceRetry, setSourceRetry] = useState(0);
@@ -620,11 +626,15 @@ export function RunDetail({
   }, [runId, projectId]);
 
   useEffect(() => {
-    if (!runId || (!technicalOpen && !requiresFileArtifact)) return;
+    if (!runId || (!technicalOpen && !requiresFileArtifact)) {
+      setTraceLoading(false);
+      return;
+    }
     const controller = new AbortController();
     setTraceLoading(true);
     api.runTrace(runId, controller.signal)
       .then((next) => {
+        if (controller.signal.aborted || next.run.id !== runId) return;
         setTrace(next);
         setTraceError(null);
       })
@@ -642,17 +652,19 @@ export function RunDetail({
     return <section className="run-detail empty-state" id="active-run">Выберите запуск, чтобы увидеть цепочку агентов.</section>;
   }
 
-  const detailedRun = trace?.run.id === run.id ? trace.run : run;
+  const trace = loadedTrace?.run.id === run.id && (loadedTrace.run.updatedAt > run.updatedAt
+    || (loadedTrace.run.updatedAt === run.updatedAt && loadedTrace.run.status === run.status)) ? loadedTrace : null;
+  const detailedRun = trace?.run ?? run;
   const reportFiles = officeFiles?.runId === run.id ? officeFiles.artifacts.filter(artifact => artifact.rendering?.format === "business-report-markdown.v1"
     && artifact.rendering.contentSha256 === artifact.sha256) : [];
   const reportArtifact = [...reportFiles].sort((a, b) => (detailedRun.stages.find(stage => stage.id === a.stageId)?.position ?? 0)
     - (detailedRun.stages.find(stage => stage.id === b.stageId)?.position ?? 0)).at(-1);
   const currentOfficeAction = officeAction?.runId === run.id ? officeAction : null;
   const sources = sourceState?.runId === run.id ? sourceState.sources : [];
-  const sourcesReady = sourceState?.runId === run.id && !sourceState.error && !sourceLoading;
+  const sourcesReady = sourceState?.runId === run.id && !sourceState.error && !sourceLoading && (!requiresFileArtifact || !!trace);
   const fallbackEvents = events.filter((event) => event.runId === run.id);
   const traceEvents = trace?.run.id === run.id ? trace.events : fallbackEvents;
-  const fileOutput = sanitizedFileDownload(trace?.run.id === run.id ? trace.artifacts : [], traceEvents);
+  const fileOutput = sanitizedFileDownload(trace?.artifacts ?? (officeFiles?.runId === run.id ? officeFiles.artifacts : []), traceEvents);
   const sanitationNotices = sanitizationWarnings(traceEvents);
   const detailTabs: readonly TabDefinition<DetailTab>[] = [
     { id: "trace", label: <><Icon name="terminal" size={15} />Ход и логи <span>{traceEvents.length}</span></> },
@@ -796,6 +808,7 @@ export function RunDetail({
       <button className="run-detail__back" type="button" onClick={onBack}>
         <Icon name="back" size={18} />Все запуски
       </button>
+      {staleMessage && <div role="alert">{staleMessage} <button type="button" className="button button--secondary" onClick={onRefresh}>Повторить</button></div>}
       <div className="run-detail__header">
         <div>
           <h2 id="active-run-title">{detailedRun.name}</h2>
@@ -912,6 +925,7 @@ export function RunDetail({
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
+        {requiresFileArtifact && traceError && !trace && <p role="alert">Не удалось проверить выходные файлы. <button type="button" onClick={() => setOfficeRetry(n => n + 1)}>Повторить проверку</button></p>}
         {sanitationNotices.length ? <div className="run-result__notice" role="note">{sanitationNotices.map(notice => <p key={notice}>{notice}</p>)}</div> : null}
         {reportArtifact ? <div className="report-export" role="group" aria-label="Экспорт сохранённого отчёта">
           <p><strong>{reportArtifact.name}</strong><span>DOCX и PDF сохраняют содержание этого файла и ссылки на источники.</span></p>
