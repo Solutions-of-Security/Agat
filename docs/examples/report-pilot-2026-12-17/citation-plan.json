@@ -1,0 +1,51 @@
+{
+  "schemaVersion": "report-pilot.citations.v1",
+  "dataset": "development",
+  "exposure": "public_synthetic",
+  "comparisonPlanSha256": "391dca684d9694e998a16ae87f53c32d393a84e90283a7762188543b4723263b",
+  "inputs": [
+    {
+      "suite": "table-csv",
+      "control": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+      "guided": "bb558afc153a58a242575a30d243316b52dd21bd27082ee7bd6b21782d98d996",
+      "order": [
+        "control",
+        "guided",
+        "guided",
+        "control",
+        "control",
+        "guided"
+      ]
+    },
+    {
+      "suite": "table-xlsx",
+      "control": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+      "guided": "759c66a2e7b9d39726268138373631313ab7520533dfd71a771297406b1d4858",
+      "order": [
+        "guided",
+        "control",
+        "control",
+        "guided",
+        "guided",
+        "control"
+      ]
+    }
+  ],
+  "appendRequirement": "В готовом отчёте составь два списка sourceRefs. В claims[0] включи только маркеры фрагментов со значениями показателя за оба периода. В calculations[0] добавь к этим маркерам маркер фрагмента с заголовками. Если заголовки отдельно, не указывай их в claims[0]. Каждый маркер пиши один раз без скобок внутри строки JSON.",
+  "pairedBy": "format_and_repetition",
+  "matchEvidence": "equal_ordered_marker_and_chunk_digests_with_verified_source_and_window",
+  "primary": "verified_arithmetic_ready_for_approval_one_claim_citing_both_values_no_header_only_marker",
+  "secondary": [
+    "matched_pairs",
+    "at_least_one",
+    "all_three",
+    "validation_code",
+    "reported_tokens",
+    "elapsed_ms"
+  ],
+  "allAttemptsInDenominator": true,
+  "stopAfterPairsPerFormat": 3,
+  "humanReview": false,
+  "qualification": false,
+  "automaticPromotion": false
+}
