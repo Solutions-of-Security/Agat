@@ -1,0 +1,86 @@
+{
+  "revision": "777e4459a3e8eac3bec1d31013af129dea38dd60",
+  "node": "v24.24.0",
+  "python": "3.12.16",
+  "platform": "darwin",
+  "arch": "arm64",
+  "ollama": "0.40.22",
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+    },
+    {
+      "name": "embeddinggemma:latest",
+      "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+    }
+  ],
+  "runtimeSha256": "82e1c4c7dff88e50aa98a036c6a335fb5f9d9ee50d6ef1e7f16e6b3c880439aa",
+  "schema": 42,
+  "chrome": "159.0.8154.107",
+  "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+  "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+  "times": {
+    "preflight": 1,
+    "setup": 541,
+    "login": 1605,
+    "grant": 2089,
+    "operator": 2527,
+    "collection": 2739,
+    "install": 3773,
+    "request": 6222,
+    "generation": 6555,
+    "draft": 26397,
+    "allowSave": 26397,
+    "downloads": 27609,
+    "decision": 28090,
+    "restart": 29207,
+    "repeat": 30650,
+    "secondGeneration": 32452,
+    "secondDraft": 47187,
+    "revoke": 47187,
+    "stored": 48553
+  },
+  "usage": [
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 673,
+      "hits": 1,
+      "dimensions": 768
+    },
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 599,
+      "hits": 1,
+      "dimensions": 768
+    }
+  ],
+  "downloads": {
+    "docx": "b53615c75b14f46440e933bcaa376f858df8747e96e3ad2ffffe85bcaeb848ff",
+    "pdf": "71d15485749faf59cbcc17de096ca182f495ba6e3af1c34a651970125a2fd324"
+  },
+  "saved": "9059995029b9455ab298c3216239c72232a8c8f1e0c8670dfb0d1c9bad9a0d78",
+  "revoked": "cancelled",
+  "synthetic": true,
+  "humanReview": false,
+  "archiveSha256": "ddbecea8a23561c92ade2861d6162740316aca8072b683c8f578ed32087fe3d3",
+  "interrupts": [
+    {
+      "phase": "setup",
+      "signal": "SIGTERM",
+      "profileRemoved": true
+    },
+    {
+      "phase": "grant",
+      "signal": "SIGINT",
+      "profileRemoved": true
+    },
+    {
+      "phase": "collection",
+      "signal": "SIGHUP",
+      "profileRemoved": true
+    }
+  ]
+}

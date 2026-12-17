@@ -1,0 +1,295 @@
+// The browser is the sole writer of fixture users, data and report tasks.
+// The synthetic accounts below never access an existing installation.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { unzipSync } from "fflate";
+import { setTimeout as delay } from "node:timers/promises";
+import { chromium } from "playwright";
+import { expect } from "@playwright/test";
+import { kitRuntime } from "./report-kit-runtime.mjs";
+
+const project = "fixture-report", title = "Учебный отдел", collection = "Учебные заявки";
+const model = "qwen3:8b", embedding = "embeddinggemma";
+const csv = "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
+  + "Бухгалтерия,Февраль,10\nПродажи,Февраль,50\nИтого,Февраль,60\n";
+const button = (root, name) => root.getByRole("button", {name, exact: true});
+const field = (root, name) => root.getByLabel(name, {exact: true});
+const region = (root, name) => root.getByRole("region", {name, exact: true});
+const hash = value => createHash("sha256").update(value).digest("hex");
+const started = performance.now();
+const links = {};
+let interrupted = false;
+const times = {};
+let phase = "initial";
+function mark(step) {
+  assert.ok(!interrupted, "Interrupted");
+  phase = step;
+  times[step] = Math.round(performance.now() - started);
+  console.log(JSON.stringify({step, elapsedMs: times[step]}));
+}
+
+async function login(page, base, key, id) {
+  await page.goto(base);
+  await field(page, "Персональный ключ").fill(key);
+  await button(page, "Войти").click();
+  await expect(field(page, "Активный проект")).toHaveValue(id, {timeout: 15000});
+}
+
+async function grant(owner) {
+  await field(owner, "Создать проект").click();
+  const form = owner.getByRole("dialog", {name: "Новый проект"});
+  await field(form, "Название").fill(title);
+  await field(form, "ID проекта").fill(project);
+  await button(form, "Создать").click();
+  await expect(field(owner, "Активный проект")).toHaveValue(project);
+  await expect(field(owner, "Активный проект").locator("option")).toHaveCount(2);
+  await field(owner, "Открыть меню профиля").click();
+  await button(owner, "Пользователи и доступ").click();
+  const access = owner.getByRole("dialog", {name: "Пользователи и доступ"});
+  await field(access, "Имя субъекта").fill("fixture-operator");
+  await access.getByRole("combobox", {name: "Роль", exact: true}).selectOption("operator");
+  await access.getByRole("listbox", {name: "Проекты субъекта", exact: true}).selectOption([project]);
+  await button(access, "Создать субъекта").click();
+  await expect(access.getByRole("combobox", {name: "Выбранный субъект", exact: true}).locator("option:checked")).toHaveText("fixture-operator");
+  await field(access, "Название ключа").fill("Учебный вход");
+  await button(access, "Выдать ключ").click();
+  const token = await field(access, "Новый индивидуальный ключ").inputValue();
+  assert.ok(token.startsWith("agat_personal_"));
+  await button(access, "Скрыть ключ").click();
+  await expect(field(access, "Новый индивидуальный ключ")).toHaveCount(0);
+  await field(access, "Закрыть управление доступом").click();
+  return token;
+}
+
+async function prepare(owner, runtime) {
+  mark("collection");
+  await owner.goto(runtime.origin + "/#knowledge");
+  await button(owner, "Коллекция").click();
+  const form = owner.locator("form.knowledge-form").filter({hasText: "Новая коллекция"});
+  await field(form, "Название").fill(collection);
+  await field(form, "Embedding-модель").fill(embedding);
+  await button(form, "Создать коллекцию").click();
+  const card = owner.locator("article.knowledge-collection").filter({has: owner.getByRole("heading", {name: collection})});
+  await button(card, "Документ").click();
+  const upload = card.locator("form.knowledge-ingest");
+  await upload.locator('input[type="file"]').setInputFiles({name: "requests.csv", mimeType: "text/csv", buffer: Buffer.from(csv)});
+  await button(upload, "Загрузить и разобрать").click();
+  const preview = region(owner, "Предпросмотр документа");
+  await expect(preview).toContainText('"CSV"!C5 [text] = "10"');
+  mark("install");
+  await owner.goto(runtime.origin + "/#processes?packId=internal-report");
+  const dialog = owner.getByRole("dialog", {name: "Новый процесс"});
+  await field(dialog, "Версия пакета").selectOption("4");
+  await dialog.getByRole("checkbox", {name: new RegExp(collection)}).check();
+  await field(dialog, "Локальная модель автора отчёта").fill(model);
+  await button(dialog, "Установить пакет").click();
+  await expect(dialog.getByText(/Активная версия пакета: v4/)).toBeVisible();
+  await expect.poll(() => runtime.observe(project, "health").ready, {timeout: 60000, intervals: [500, 1000, 2000]}).toBe(true);
+  const health = runtime.observe(project, "health");
+  assert.equal(health.ready, true);
+  assert.ok(/^[0-9a-f]{64}$/.test(health.activeSha256));
+  assert.equal(runtime.observe("default", "health").ready, false);
+  return health.activeSha256;
+}
+
+async function requestReport(page, runtime, repeat = false) {
+  mark(repeat ? "repeat" : "request");
+  if (repeat) await button(page, "Следующий отчёт").click();
+  else {
+    await page.goto(runtime.origin + "/#runs");
+    await button(page, "Отчёты").click();
+  }
+  const form = region(page, "Задание для отчёта");
+  for (const [label, value] of [
+    ["Вопрос для отчёта", "Как изменилось число заявок в бухгалтерии с января по февраль?"],
+    ["Столбец группы", "Отдел"], ["Группа", "Бухгалтерия"], ["Столбец периода", "Месяц"],
+    ["Столбец показателя", "Заявки"], ["Первый период", "Январь"], ["Второй период", "Февраль"],
+    ["Требования к отчёту", "Рассчитай изменение в процентах только для бухгалтерии.\nУкажи источники и пределы выводов"],
+  ]) await field(form, label).fill(value);
+  assert.equal(await field(form, "Лист").inputValue(), "CSV");
+  await form.getByRole("combobox", {name: "Операция", exact: true}).selectOption("percent_change");
+  const previous = page.url();
+  await button(form, "Запустить отчёт").click();
+  await page.waitForURL(url => url.href !== previous && url.hash.startsWith("#runs/"));
+  const run = new URL(page.url()).hash.split("/")[1];
+  assert.match(run, /^[0-9a-f-]{36}$/);
+  mark(repeat ? "secondGeneration" : "generation");
+  const deadline = Date.now() + 300000;
+  let result;
+  do {
+    result = runtime.observe(project, "status", run);
+    if (["failed", "cancelled", "waiting_approval", "completed"].includes(result.status)) break;
+    await delay(1800);
+  } while (Date.now() < deadline);
+  assert.equal(result.status, "waiting_approval");
+  assert.ok(result.approvalId && !result.artifactId);
+  const draft = region(page, "Черновик отчёта");
+  const comparison = region(draft, "Параметры сравнения");
+  await expect(comparison.locator("code")).toHaveText(["C2", "C5"], {timeout: 20000});
+  await expect(comparison.locator("tbody strong")).toHaveText(["8", "10"]);
+  await expect(draft.getByText("(10 − 8) / |8| × 100 = 25 %", {exact: true})).toBeVisible();
+  await expect(draft.locator("a[href^='#knowledge?']").first()).toBeVisible();
+  links[run] = await draft.locator("a[href^='#knowledge?']").evaluateAll(nodes => nodes.map(a => a.getAttribute("href")));
+  mark(repeat ? "secondDraft" : "draft");
+  return run;
+}
+
+async function exportText(bytes, format) {
+  if (format === "docx") {
+    return Buffer.from(unzipSync(bytes)["word/document.xml"]).toString().replace(/<[^>]+>/g, "");
+  }
+  assert.equal(bytes.subarray(0, 5).toString(), "%PDF-");
+  const {getDocument} = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = getDocument({data: Uint8Array.from(bytes), disableFontFace: true, useSystemFonts: false, stopAtErrors: true, verbosity: 0});
+  try {
+    const pdf = await task.promise;
+    const text = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const data = await (await pdf.getPage(i)).getTextContent();
+      text.push(data.items.map(item => "str" in item ? item.str : "").join(""));
+    }
+    return text.join("\n");
+  } finally { await task.destroy(); }
+}
+
+async function confirmFixture(page, runtime, run) {
+  // Synthetic decisions are made only after matching the fixture's
+  // expected operands, source addresses and operation in the UI.
+  mark("allowSave");
+  await button(page, "Разрешить продолжение").click();
+  await expect.poll(() => runtime.observe(project, "status", run).status, {timeout: 45000}).toBe("completed");
+  const result = page.locator("#run-result");
+  await button(result, "Форматированный").click({timeout: 30000});
+  await expect(result.locator(".report-markdown table").first()).toBeVisible();
+  const source = runtime.observe(project, "status", run);
+  assert.ok(source.artifactId && source.revision === 0 && !source.decisionId);
+  mark("downloads");
+  const office = result.getByRole("group", {name: "Экспорт сохранённого отчёта"});
+  const downloads = {};
+  for (const format of ["docx", "pdf"]) {
+    const [file] = await Promise.all([
+      page.waitForEvent("download", {timeout: 45000}), button(office, "Скачать " + format.toUpperCase()).click(),
+    ]);
+    assert.equal(file.suggestedFilename(), "internal-report." + format);
+    const bytes = readFileSync(await file.path());
+    downloads[format] = hash(bytes);
+    const rendered = (await exportText(bytes, format)).replace(/\s/g, "");
+    for (const term of ["Бухгалтерия", "Январь—C2=8", "Февраль—C5=10", "(10−8)/abs(8)×100,%25[K", source.sha256, source.artifactId]) {
+      assert.ok(rendered.includes(term), "Invalid " + format + " evidence");
+    }
+  }
+  mark("decision");
+  const review = region(page, "Решение о результате");
+  await button(review, "Принять отчёт").click();
+  const form = review.getByRole("form", {name: "Принять отчёт", exact: true});
+  await field(form, "Комментарий (необязательно)").fill("Автоматическая проверка на учебных данных.");
+  await button(form, "Сохранить решение").click();
+  await expect(review.locator('[data-decision="accepted"]')).toBeVisible();
+  const saved = runtime.observe(project, "status", run);
+  assert.equal(saved.artifactId, source.artifactId);
+  assert.equal(saved.sha256, source.sha256);
+  assert.equal(saved.revision, 1);
+  assert.ok(saved.decisionId);
+  return {saved, downloads};
+}
+
+async function revoke(owner, operator, key) {
+  mark("revoke");
+  await field(owner, "Открыть меню профиля").click();
+  await button(owner, "Пользователи и доступ").click();
+  const access = owner.getByRole("dialog", {name: "Пользователи и доступ"});
+  await access.getByRole("combobox", {name: "Выбранный субъект", exact: true}).selectOption({label: "fixture-operator"});
+  const entry = access.getByRole("listitem").filter({hasText: "Учебный вход"});
+  await button(entry, "Отозвать ключ").click();
+  await expect(entry).toContainText("отозван");
+  await operator.reload();
+  await expect(operator.getByRole("heading", {name: "Вход в Агат"})).toBeVisible();
+  await field(operator, "Персональный ключ").fill(key);
+  await button(operator, "Войти").click();
+  await expect(operator.getByRole("alert")).toContainText("недействительны");
+  await expect(field(operator, "Персональный ключ")).toHaveValue("");
+}
+
+async function main() {
+  assert.equal(process.argv.length, 3);
+  const runtime = await kitRuntime(process.argv[2]);
+  let browser, summary;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const stopOnSignal = () => {
+    interrupted = true;
+    void browser?.close().catch(() => {});
+    void runtime.close().catch(() => {});
+  };
+  for (const name of signals) process.on(name, stopOnSignal);
+  try {
+    mark("preflight");
+    const platform = runtime.diagnostics();
+    mark("setup");
+    await runtime.start(true);
+    mark("login");
+    browser = await chromium.launch({headless: true, executablePath: process.env.AGAT_BROWSER_PATH,
+      handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, args: ["--no-proxy-server"]});
+    assert.ok(!interrupted);
+    const errors = [];
+    const page = async () => {
+      const context = await browser.newContext({viewport: {width: 1440, height: 1000}, acceptDownloads: true, serviceWorkers: "block"});
+      context.setDefaultTimeout(15000);
+      context.on("weberror", () => errors.push("page_error"));
+      await context.route("**/*", route => {
+        if (new URL(route.request().url()).origin === runtime.origin) return route.continue();
+        errors.push("external");
+        return route.abort();
+      });
+      return context.newPage();
+    };
+    const owner = await page();
+    await login(owner, runtime.origin, runtime.ownerKey(), "default");
+    mark("grant");
+    const token = await grant(owner);
+    mark("operator");
+    const operator = await page();
+    await login(operator, runtime.origin, token, project);
+    await expect(field(operator, "Активный проект").locator("option")).toHaveText([title]);
+    const pack = await prepare(owner, runtime);
+    await operator.reload();
+    const first = await requestReport(operator, runtime);
+    const {saved, downloads} = await confirmFixture(operator, runtime, first);
+    mark("restart");
+    await runtime.stop();
+    await runtime.start();
+    await operator.reload();
+    await owner.goto(runtime.origin + "/#runs");
+    await owner.reload();
+    await expect(field(operator, "Активный проект")).toHaveValue(project);
+    assert.deepEqual(runtime.observe(project, "status", first), saved);
+    const next = await requestReport(operator, runtime, true);
+    assert.notEqual(next, first);
+    await revoke(owner, operator, token);
+    assert.deepEqual(runtime.observe(project, "status", first), saved);
+    const afterRevoke = runtime.observe(project, "status", next);
+    assert.equal(afterRevoke.status, "cancelled");
+    assert.ok(!afterRevoke.artifactId);
+    for (const tab of [operator, owner]) {
+      assert.equal(await tab.evaluate(() => /agat_personal_/.test(JSON.stringify([localStorage, sessionStorage]))), false);
+    }
+    mark("stored");
+    await runtime.stop();
+    const usage = runtime.verifyStored({project, first, next, saved, downloads, pack, links, csvSha256: hash(csv), model, embedding});
+    assert.deepEqual(errors, []);
+    assert.deepEqual(runtime.diagnostics(), platform);
+    summary = {revision: runtime.meta.revision, ...platform, chrome: browser.version(), pack, csvSha256: hash(csv),
+      times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
+  } finally {
+    try {
+      try { await browser?.close(); } finally { await runtime.close(); }
+    } finally { for (const name of signals) process.off(name, stopOnSignal); }
+  }
+  assert.ok(!interrupted);
+  console.log(JSON.stringify(summary));
+}
+
+main().catch(error => {
+  console.error(JSON.stringify({failedStep: phase, type: error.name, site: error.stack?.split("\n").filter(l => l.includes("report-kit-")).map(l => l.match(/mjs:(\d+)/)?.[1])}));
+  process.exitCode = interrupted ? 130 : 1;
+});
