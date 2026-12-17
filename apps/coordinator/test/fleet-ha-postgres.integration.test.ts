@@ -932,6 +932,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(new Set(events.map(row => row.taskId)).size, 1);
         assert.equal(new Set(events.map(row => row.eventId)).size, 3);
         for (const event of events.filter(row => row.name === "readiness_blocked")) assert.deepEqual(event.data, {categories});
+        // A peer may deactivate the installation after the client attached
+        // its old observation ID. History-only checks cannot extend the pilot.
+        const old = getInternalReportPack(1);
+        second.installProcessPack(old.id, {version: 1, manifestSha256: old.manifestSha256, model: old.defaults.model}, project);
+        second.activateProcessPack(old.id, {version: 1, manifestSha256: old.manifestSha256,
+          expectedActiveManifestSha256: manifest.manifestSha256}, project);
+        await check(requestId);
+        assert.equal(facts().length, events.length);
+        second.activateProcessPack(manifest.id, {version: 4, manifestSha256: manifest.manifestSha256,
+          expectedActiveManifestSha256: old.manifestSha256}, project);
       } finally {
         try { await hold.end(); } finally { await child.stop(); }
       }

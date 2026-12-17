@@ -8,6 +8,7 @@ import { scenarioStartAllowed } from "../scenarioPreflight";
 import { sameInstallation } from "../reportTasks";
 import { missingReportSettings, unavailableReportNote } from "../reportSetup";
 import { ReportHandoff, useReportRecovery } from "./ReportHandoff";
+import { useActionDialog } from "./ActionDialog";
 import { ReportMetrics } from "./ReportMetrics";
 import { ReportTaskForm } from "./ReportTaskForm";
 import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
@@ -28,20 +29,24 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   const [collectionIds, setCollectionIds] = useState<string[]>([]);
   const [hasDraft, setHasDraft] = useState(false);
   const recover = useReportRecovery(hasDraft, onClose);
+  const requestAction = useActionDialog();
+  const [submitting, setSubmitting] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [response, setResponse] = useState<{ key: string; value: ProcessPackPreview } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const [catalogState, setCatalogState] = useState<"loading" | "ready" | "failed">("loading");
+  const busy = working || catalogState === "loading";
   const [startMode, setStartMode] = useState<"now" | "queue">("now");
   const releases = catalog?.releases ?? [];
   const pack = releases.find(release => release.version === version) ?? null;
   const ownDocuments = pack?.knowledge.mode === "project_collections";
   const canPreview = Boolean(pack && model.trim() && (!ownDocuments || (collectionIds.length > 0 && collectionIds.length <= 20)));
   const key = JSON.stringify([pack?.id, pack?.version, pack?.manifestSha256, model, collectionIds, attempt]);
-  const preview = response?.key === key ? response.value : null;
+  const preview = catalogState === "ready" && response?.key === key ? response.value : null;
   const installation = preview?.installation ?? pack?.installation;
-  const active = preview?.activeInstallation ?? catalog?.activeInstallation;
+  const active = preview ? preview.activeInstallation : catalog?.activeInstallation;
   const selectedIsActive = sameInstallation(installation, active);
   const single = pack?.roles.length === 1;
   const modelLabel = single ? "Локальная модель автора отчёта" : "Локальная модель для трёх ролей";
@@ -51,54 +56,86 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     ? reportObservation(project, pack.manifestSha256, undefined, "pack", api.reportUsageStart, activeProjectId)
     : undefined, [catalog?.usageEnabled, ownDocuments, canExecute, project, pack?.manifestSha256]);
 
+  function refreshCatalog() {
+    if (busy || submitting) return;
+    setCatalogState("loading");
+    setResponse(null);
+    setCatalogAttempt(value => value + 1);
+  }
+
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
     void Promise.all([api.processPacks(controller.signal), api.knowledge(controller.signal), api.processPackHistory("internal-report", controller.signal)]).then(([value, knowledge, records]) => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || project !== activeProjectId()) return;
       const supported = value.releases.filter(release => release.id === "internal-report"
         && (release.version === 1 || isDocumentReportVersion(release.version)));
       const selected = supported.find(release => release.version === (version ?? value.activeInstallation?.version ?? 2)) ?? supported[0];
       if (!selected) throw new Error("В каталоге нет поддерживаемых версий пакета");
+      if (installation && !sameInstallation(selected.installation, installation)) {
+        throw new Error("Не удалось подтвердить выбранную установку. Проверьте версию и источники ещё раз.");
+      }
+      setCatalogState("ready");
       setCatalog({ ...value, releases: supported }); setCollections(knowledge.collections); setHistory(records.history); setVersion(selected.version);
       setAttempt(current => current + 1);
       if (!catalog || selected.installation) {
         setModel(selected.installation?.model ?? selected.defaults.model);
         setCollectionIds(selected.knowledge.mode === "project_collections" ? selected.installation?.knowledgeCollectionIds ?? [] : []);
       }
-    }).catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Не удалось загрузить пакет и источники"); });
+    }).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setCatalogState("failed");
+      setError(cause instanceof Error ? cause.message : "Не удалось загрузить пакет и источники");
+    });
     return () => controller.abort();
   }, [catalogAttempt]);
 
   useEffect(() => {
     const controller = new AbortController();
+    if (catalogState !== "ready") return;
     setResponse(null); setError(null);
     if (!pack || !canPreview) return () => controller.abort();
     void (async () => {
-      const usageRequestId = usage?.started() ? await usage.ensure() : undefined;
+      const usageRequestId = (!installation || selectedIsActive) && usage?.started() ? await usage.ensure() : undefined;
       if (controller.signal.aborted || project !== activeProjectId()) return;
       const value = await api.previewProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256, model,
         ...(ownDocuments ? { knowledgeCollectionIds: collectionIds, usageRequestId } : {}) }, controller.signal);
       if (!controller.signal.aborted) {
-        setResponse({ key, value });
-        setCatalog(current => current ? { ...current, activeInstallation: value.activeInstallation } : current);
+        rememberPreview(value);
       }
     })().catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Проверка пакета недоступна"); });
     return () => controller.abort();
-  }, [key, usage, project]);
+  }, [key, usage, project, catalogState]);
 
-  function selectVersion(nextVersion: number) {
+  async function selectVersion(nextVersion: number, selector: HTMLSelectElement) {
     const next = releases.find(release => release.version === nextVersion);
-    if (!next) return;
+    if (!next || next.version === version || busy || submitting) return;
+    if (hasDraft) {
+      const {confirmed} = await requestAction({
+        title: "Сменить версию и очистить поля?",
+        description: `Откроется форма v${next.version}.`,
+        impact: "Введённые поля не сохранятся.",
+        recovery: "Чтобы продолжить с этим заданием, останьтесь в форме.",
+        confirmLabel: "Сменить версию", cancelLabel: "Остаться в форме", tone: "warning",
+      });
+      if (!confirmed || !selector.isConnected || project !== activeProjectId()) return;
+    }
+    if (catalogState === "failed") setCatalogState("ready");
     setVersion(next.version); setModel(next.installation?.model ?? next.defaults.model);
     setCollectionIds(next.knowledge.mode === "project_collections" ? next.installation?.knowledgeCollectionIds ?? [] : []);
     setResponse(null); setError(null);
   }
 
-  function applyPreview(value: ProcessPackPreview) {
+  // A peer can install this exact configuration after the catalog was loaded.
+  // Keep it mounted during a new check, with submission disabled until it returns.
+  function rememberPreview(value: ProcessPackPreview) {
     setCatalog(current => current ? { ...current, activeInstallation: value.activeInstallation,
       releases: current.releases.map(release => release.version === value.manifest.version ? { ...release, installation: value.installation } : release) } : current);
     setResponse({ key, value });
+  }
+
+  function applyPreview(value: ProcessPackPreview) {
+    rememberPreview(value);
     if (value.installation) setHistory(current => current.some(entry => entry.installation.version === value.installation!.version) ? current
       : [...current, { manifest: value.manifest, installation: value.installation! }].sort((a, b) => b.installation.version - a.installation.version));
     onInstalled();
@@ -118,7 +155,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   }
 
   async function activate() {
-    if (!pack || !installation || !preview || busy) return;
+    if (!pack || !installation || !preview || busy || submitting) return;
     setBusy(true); setError(null);
     try { applyPreview(await api.activateProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256,
       expectedActiveManifestSha256: preview.activeInstallation?.manifestSha256 ?? null })); }
@@ -137,10 +174,10 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     finally { setBusy(false); }
   }
 
-  if (!pack) return <section aria-label="Установка пакета">{error ? <><p role="alert" className="form-error">{error}</p><button type="button" className="button" onClick={() => setCatalogAttempt(value => value + 1)}>Повторить загрузку пакета</button><ReportHandoff note={unavailableReportNote} /></> : <p role="status">Загружаем пакет и источники…</p>}</section>;
+  if (!pack) return <section aria-label="Установка пакета">{error ? <><p role="alert" className="form-error">{error}</p><button type="button" className="button" onClick={refreshCatalog}>Повторить загрузку пакета</button><ReportHandoff note={unavailableReportNote} /></> : <p role="status">Загружаем пакет и источники…</p>}</section>;
   return <section className="process-pack" aria-label="Установка пакета">
     <header><h3>{pack.name} <small>v{pack.version}</small></h3><p>{ownDocuments && pack.version !== 4 ? "Ваши документы → отчёт с источниками → проверка человеком → файл отчёта." : pack.description}</p><p className="muted">{ownDocuments ? single ? "Локальное выполнение · один автор" : "Локальное выполнение · три роли" : pack.execution}</p></header>
-    <label className="field"><span>Версия пакета</span><select aria-label="Версия пакета" value={pack.version} disabled={busy} onChange={event => selectVersion(Number(event.target.value))}>
+    <label className="field"><span>Версия пакета</span><select aria-label="Версия пакета" value={pack.version} disabled={busy || submitting} onChange={event => void selectVersion(Number(event.target.value), event.currentTarget)}>
       {releases.map(release => <option key={release.version} value={release.version}>v{release.version} — {release.name}{release.installation ? " · установлена" : ""}</option>)}
     </select></label>
     {active ? <p role="status">Активная версия пакета: v{active.version}.{selectedIsActive ? " Выбрана для новых задач." : ` Сейчас просматривается v${pack.version}.`}</p> : null}
@@ -158,7 +195,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       </label>) : <p>Коллекций пока нет. Добавьте документы в разделе «Знания», затем вернитесь к установке.</p>}
       {installation?.knowledgeCollectionIds.filter(id => !collections.some(collection => collection.id === id)).map(id => <p className="form-error" key={id}>Коллекция {id} недоступна. Восстановите источник или опубликуйте исправленный процесс.</p>)}
     </fieldset> : null}
-    {ownDocuments ? <div className="process-pack__source-actions"><a className="button button--secondary" href="#knowledge" onClick={recover}>Добавить документы</a><button type="button" className="button button--secondary" disabled={busy} onClick={() => setCatalogAttempt(value => value + 1)}>Обновить список источников</button></div> : null}
+    {ownDocuments ? <div className="process-pack__source-actions"><a className="button button--secondary" href="#knowledge" onClick={recover}>Добавить документы</a><button type="button" className="button button--secondary" disabled={busy || submitting} onClick={refreshCatalog}>Обновить список источников</button></div> : null}
     <details><summary>Правила и границы пакета</summary><ul>{pack.policies.map(policy => <li key={policy}>{policy}</li>)}</ul><p>{pack.id === "internal-report" && pack.version === 4
       ? "Экспериментальный профиль. Заголовки нужны в первой строке. Для каждого периода нужна одна строка по группе. Модель должна сослаться на найденные фрагменты. Координатор дополнительно проверит выбранные таблицы на дубликаты."
       : pack.limitations}</p></details>
@@ -170,7 +207,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       <p>Обновление создаёт отдельный процесс. Работающие задачи и ваши черновики сохраняются.</p>
       <details><summary>Точные значения до и после</summary>{preview.changes.map(change => <section key={change.section}><h5>{changeNames[change.section] ?? change.section}</h5><p>Было</p><pre>{JSON.stringify(change.before, null, 2)}</pre><p>Будет</p><pre>{change.after === null && change.section === "knowledgeCollectionIds" ? "Учебная коллекция будет создана при установке" : JSON.stringify(change.after, null, 2)}</pre></section>)}</details>
     </section> : null}
-    {canPreview ? <ScenarioPreflightPanel report={ownDocuments} result={preview?.preflight ?? null} error={error} roles={roles} onRefresh={() => setAttempt(value => value + 1)} onRecover={(event, href) => {
+    {canPreview ? <ScenarioPreflightPanel report={ownDocuments} refreshDisabled={busy || submitting} result={preview?.preflight ?? null} error={error} roles={roles} onRefresh={() => catalogState === "failed" ? refreshCatalog() : setAttempt(value => value + 1)} onRecover={(event, href) => {
       if (href.includes("packId=")) { event.preventDefault(); document.getElementById("install-report-pack")?.focus(); }
       else void recover(event, href);
     }} /> : <p role={error ? "alert" : "status"} className={error ? "form-error" : "muted"}>{error ?? (!model.trim() ? "Укажите модель для проверки готовности." : "Выберите от 1 до 20 коллекций для проверки готовности.")}</p>}
@@ -179,15 +216,16 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     <div className="dialog-actions">
       {!installation ? <button id="install-report-pack" className="button button--primary" type="button" disabled={busy || !preview || !canManage} onClick={() => void install()}>{busy ? "Устанавливаем…" : "Установить пакет"}</button> : <>
         <a className="button button--secondary" href={`#processes?processId=${encodeURIComponent(installation.processId)}&tab=readiness`} onClick={recover}>Открыть процесс</a>
-        {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || !canManage || !preview?.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
+        {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || submitting || !canManage || !preview?.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
       </>}
     </div>
     {installation && ownDocuments && !canExecute ? <p>Для запуска отчёта нужен оператор с правом запуска задач.</p> : null}
     {installation && ownDocuments && (canManage || roles.includes("auditor"))
       ? <ReportMetrics key={installation.processId} processId={installation.processId} /> : null}
     {installation && canExecute ? ownDocuments
-      ? <ReportTaskForm onDraftChange={setHasDraft} key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
-          example={preview?.example} onExamplePreview={value => setResponse({key, value})}
+      ? <ReportTaskForm onDraftChange={setHasDraft} key={JSON.stringify([project, installation.processId, installation.manifestSha256])} installation={installation} tracked={selectedIsActive}
+          onSubmitting={setSubmitting} onPackChanged={() => setAttempt(value => value + 1)}
+          example={preview?.example} onExamplePreview={rememberPreview}
           onRejected={result => setResponse(current => current && current.value === preview
             ? { key, value: { ...current.value, preflight: result } } : current)}
           preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} observation={usage} />

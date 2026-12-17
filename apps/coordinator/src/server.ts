@@ -2221,7 +2221,12 @@ export function createCoordinatorServer(
           json(response, result.created ? 201 : 200, result);
         } else {
           const preview = store.preflightProcessPack(id, body, auth.projectId, context);
-          if (typeof usageRequestId === "string") reportBlocked(store, auth, usageRequestId, preview.manifest.version, preview.preflight);
+          // A previously active installation may now be history-only. Its
+          // checks must not accrue to a draft started before the switch.
+          if (typeof usageRequestId === "string" && (!preview.installation ||
+            preview.activeInstallation?.processId === preview.installation.processId)) {
+            reportBlocked(store, auth, usageRequestId, preview.manifest.version, preview.preflight);
+          }
           json(response, 200, preview);
         }
         return;

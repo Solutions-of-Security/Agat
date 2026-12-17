@@ -7,10 +7,11 @@ import { readOnlyReportNote, reportReadinessNote } from "../reportSetup";
 import { ReportHandoff } from "./ReportHandoff";
 import { DeploymentStatus } from "./DeploymentStatus";
 
-export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, roles, report = false, sourcesMissing }: {
+export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, roles, report = false, sourcesMissing, refreshDisabled }: {
   result: ScenarioPreflight | null;
   error: string | null;
   onRefresh: () => void;
+  refreshDisabled?: boolean;
   onRecover?: (event: MouseEvent<HTMLAnchorElement>, href: string) => void;
   roles?: AgatRole[];
   report?: boolean;
@@ -37,7 +38,7 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
     ["Можно выполнить сейчас", result.runnableNow], ["Проверено на сценарии", result.scenarioVerified],
   ] as const : [];
   return <section className="scenario-preflight" aria-label="Готовность сценария" aria-busy={!result && !error}>
-    <header><h3>Готовность сценария</h3><button type="button" className="button button--secondary" onClick={onRefresh}>Проверить снова</button></header>
+    <header><h3>Готовность сценария</h3><button type="button" className="button button--secondary" onClick={onRefresh} disabled={refreshDisabled}>Проверить снова</button></header>
     {error ? <p role="alert" className="form-error">{error}. Повторите проверку перед запуском.</p> : !result ? <p role="status">Проверяем сценарий…</p> : <>
       <ul className="scenario-preflight__states" aria-label="Состояния сценария">{states.map(([label, ready]) => <li key={label} data-ready={ready}><strong>{label}</strong><span>{ready ? "Да" : "Нет"}</span></li>)}</ul>
       {result.version ? <p>Для процесса проверена закреплённая версия v{result.version}.</p> : null}
