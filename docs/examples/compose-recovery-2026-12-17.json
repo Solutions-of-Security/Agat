@@ -1,0 +1,76 @@
+{
+  "scope": "isolated-compose-ha-postgresql",
+  "previousCommit": "dd7ec83ace86edced4cbd886042dfc45ebd66163",
+  "baseCommit": "db9c83d17d80b1c8e80ea757e448514f8b722bed",
+  "fixture": "business-report-office",
+  "simulatedDecision": true,
+  "realUsers": false,
+  "productionQualification": false,
+  "command": "npm run test:compose-ha-recovery",
+  "records": [
+    {
+      "action": "seed",
+      "schema": 41,
+      "digest": "0e10e27e19bfe803df55143ed3177525646c07d0a3f7f5aeb7c1995bbf8f75d6",
+      "events": 27,
+      "bytes": 2182,
+      "marker": null
+    },
+    {
+      "inventory": {
+        "schema": 41,
+        "artifacts": 3,
+        "bytes": 4377,
+        "inventorySha256": "17397e7a64a01d66b53a8a57a41c6e172721dcf80065a14d19c06f7c12a5a093"
+      },
+      "format": "agat-compose-postgresql.v1",
+      "project": "agat-drill-202d65aff27cbaee",
+      "databaseImage": "sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94",
+      "coordinatorImage": "sha256:8351f6b76f9be057ff4a92903fe59a5fe22f242c2f5d6e29fa285b6fc70709ea",
+      "created": "2026-12-17T10:14:05.009Z",
+      "size": 53811200,
+      "sha256": "bfcc076d998c921304cfe4c4bc24e2ac5bebc9daadc4d6f17d101907bb359e34",
+      "manifestSha256": "a1d46810d6f471ee372f3374395adb6fec9b87e10badae90df8da15556bdedd9"
+    },
+    {
+      "action": "upgraded",
+      "schema": 42,
+      "digest": "0e10e27e19bfe803df55143ed3177525646c07d0a3f7f5aeb7c1995bbf8f75d6",
+      "events": 27,
+      "bytes": 2182,
+      "marker": "06356482-a341-4bc3-819c-20a7f0686d1f"
+    },
+    {
+      "inventory": {
+        "schema": 42,
+        "artifacts": 3,
+        "bytes": 4377,
+        "inventorySha256": "17397e7a64a01d66b53a8a57a41c6e172721dcf80065a14d19c06f7c12a5a093"
+      },
+      "format": "agat-compose-postgresql.v1",
+      "project": "agat-drill-202d65aff27cbaee",
+      "databaseImage": "sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94",
+      "coordinatorImage": "sha256:369089292788c7714ca96135bd0f13402786ae48abc1fbc72ec4697669df5c3a",
+      "created": "2026-12-17T10:14:26.063Z",
+      "size": 70721024,
+      "sha256": "d1641a2d360bbbe6d9a2f095b39cd08f320998ac2bef70710d48e70ec2dfd72f",
+      "manifestSha256": "d99b77d0fd6735b446c66d890b9298ab5ac93329163cf3b7a7f0f8ac3956ee41"
+    },
+    {
+      "action": "restored",
+      "schema": 42,
+      "digest": "0e10e27e19bfe803df55143ed3177525646c07d0a3f7f5aeb7c1995bbf8f75d6",
+      "events": 27,
+      "bytes": 2182,
+      "marker": "06356482-a341-4bc3-819c-20a7f0686d1f"
+    },
+    {
+      "action": "restored",
+      "schema": 41,
+      "digest": "0e10e27e19bfe803df55143ed3177525646c07d0a3f7f5aeb7c1995bbf8f75d6",
+      "events": 27,
+      "bytes": 2182,
+      "marker": null
+    }
+  ]
+}
