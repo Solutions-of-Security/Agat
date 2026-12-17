@@ -150,7 +150,7 @@ export function RunsPage({
           onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />
       </Suspense>}
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>
-        <ReportLaunchDialog key={projectId} projectId={projectId} roles={roles} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
+        <ReportLaunchDialog key={projectId} projectId={projectId} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
           onClose={() => setReport(null)} onRun={canStart || undefined} usageEnabled={overview.reportUsageEnabled} />
       </Suspense>}
       {chatEnabled && chatOpen && <Suspense fallback={<span role="status">Загрузка…</span>}>

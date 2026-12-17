@@ -4,7 +4,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ScenarioPreflightPanel } from "../src/components/ScenarioPreflightPanel.tsx";
 import { scenarioStartAllowed, recoveryTarget, type ScenarioPreflight } from "../src/scenarioPreflight.ts";
-import { parseAppRoute } from "../src/navigation.ts";
+import { parseAppRoute, workspaceCapabilities } from "../src/navigation.ts";
+import { canRecoverReport, ReportRecoveryAccess } from "../src/reportRecovery.ts";
 
 const ready: ScenarioPreflight = { checkedAt: "2026-09-18T10:00:00Z", processId: "process/one", version: 2, saved: true, queueable: true,
   runnableNow: true, scenarioVerified: false, verification: null, fingerprint: "test", blockers: [], notices: [] };
@@ -41,7 +42,8 @@ test("each blocker shows its reason, queue impact, and exact navigable recovery 
   const html = render(result);
   assert.match(html, /Назначьте агента этапу review step/);
   assert.match(html, /Блокирует постановку в очередь/);
-  assert.match(html, /можно ожидать в очереди/);
+  assert.doesNotMatch(html, /можно ожидать в очереди/i);
+  assert.match(render({...result, queueable: true, blockers: result.blockers.slice(1)}), /можно ожидать в очереди/i);
   assert.match(html, /href="#knowledge\?collectionId=evidence"/);
   assert.equal(parseAppRoute(href).view, "processes");
   assert.equal(recoveryTarget(href).get("processId"), "process/one");
@@ -64,4 +66,61 @@ test("a designer gets a precise admin recovery link instead of navigation to a f
   assert.match(html, /Нужен администратор/);
   assert.match(html, /data-recovery-href="#nodes\?runtime=langgraph"/);
   assert.doesNotMatch(html, /<a href="#nodes/);
+});
+
+test("report recovery shares fixed guidance and keeps role-specific actions local", () => {
+  const secret = "Project-999";
+  const model = {code: "model:" + secret, category: "model", blocks: "run", message: secret,
+    recovery: {href: "#nodes?model=" + secret, label: "Настроить узел " + secret}} as const;
+  const sources = {...model, category: "knowledge", code: "collection:" + secret, blocks: "queue",
+    recovery: {href: "#knowledge?collectionId=" + secret, label: "Исправить " + secret}} as const;
+  const result: ScenarioPreflight = {...ready, processId: secret, runnableNow: false, queueable: false, notices: [secret],
+    blockers: [model, {...model, code: "other"}, sources]};
+  function renderPanel(roles?: ("operator" | "admin" | "designer")[], scopes?: string[], value = result) {
+    const access = roles ? workspaceCapabilities({roles, scopes, projectIds: [], activeProjectId: "current", subject: "test",
+      username: "test", email: null, local: !!scopes, authenticationMode: scopes ? "local" : "oidc"}) : null;
+    // Follow-up and start both resolve rights from the current workspace.
+    return renderToStaticMarkup(createElement(ReportRecoveryAccess.Provider, {value: access},
+      createElement(ScenarioPreflightPanel, {result: value, error: null, onRefresh() {}, report: true})));
+  }
+  const copy = (html: string) => html.match(/<textarea[^>]*>([^<]*)<\/textarea>/)?.[1];
+  const note = copy(renderPanel(["operator"]));
+  assert.ok(note);
+  assert.equal(note, copy(renderPanel(["admin"])));
+  assert.equal(note, copy(renderPanel()));
+  assert.doesNotMatch(note, /Project-999|Настроить|Исправить|https?:|#nodes|model:|other/);
+  assert.equal(note.match(/выбранной модели/g)?.length, 1);
+  assert.match(note, /очередь недоступна/);
+  assert.match(note, /доступность выбранных коллекций/);
+  assert.doesNotMatch(renderPanel(), /href=|data-recovery-href|Скопировать ссылку/);
+  assert.doesNotMatch(renderPanel(["operator"]), /href=|data-recovery-href|Скопировать ссылку/);
+  assert.doesNotMatch(renderPanel(["admin"], ["read", "run"]), /href=|Скопировать ссылку/);
+  const designer = renderPanel(["designer"], ["read", "design"]);
+  assert.match(designer, /href="#knowledge/);
+  assert.match(copy(designer)!, /нужен оператор/);
+  assert.match(copy(renderPanel(["designer"], ["read", "design"], ready))!, /кто сможет запустить/);
+  const tools = {...model, category: "scopes", recovery: {href: "#tools?credentials=abc", label: "Настроить"}} as const;
+  const access = {canCreateRuns: true, canManageCredentials: false, canManageGlobal: false, canDesign: true, canManageProject: false};
+  assert.equal(canRecoverReport(access, tools), false);
+  assert.equal(canRecoverReport({...access, canManageCredentials: true}, tools), true);
+  assert.match(renderPanel(["admin"]), /href="#nodes\?model=Project-999"/);
+  assert.match(renderPanel(["designer"]), /href="#knowledge\?collectionId=Project-999"/);
+  assert.doesNotMatch(renderPanel(["designer"]), /href="#nodes/);
+  const link = (href: string) => renderPanel(["admin"], undefined,
+    {...result, blockers: [{...model, recovery: {...model.recovery, href}}]});
+  assert.doesNotMatch(link("https://example.invalid/view"), /href=/);
+  assert.doesNotMatch(link("#unknown"), /href=/);
+});
+
+test("a report handoff clears on pending and healthy checks and strips failed responses", () => {
+  const panel = (result: ScenarioPreflight | null, error: string | null) => renderToStaticMarkup(
+    createElement(ScenarioPreflightPanel, {result, error, onRefresh() {}, report: true, roles: ["operator"]}));
+  assert.doesNotMatch(panel(null, null), /textarea|Передать вопрос/);
+  assert.doesNotMatch(panel(ready, null), /textarea|Передать вопрос/);
+  const unavailable = panel(null, "PRIVATE-REQUEST");
+  assert.match(unavailable, /PRIVATE-REQUEST/);
+  assert.match(unavailable, /Не удалось подтвердить готовность/);
+  assert.doesNotMatch(unavailable.split("<textarea")[1]!, /PRIVATE-REQUEST/);
+  assert.match(panel({...ready, runnableNow: false, blockers: []}, null), /Проверьте готовность сценария/);
+  assert.match(panel({...ready, runnableNow: false, blockers: []}, null), /Можно поставить отчёт в очередь/);
 });

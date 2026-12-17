@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 
 import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from "./agentMarketplace";
 import { approvalIdentity } from "./approvalInbox";
+import { ReportRecoveryAccess } from "./reportRecovery";
 import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
@@ -623,6 +624,7 @@ export default function App() {
   }
 
   return (
+    <ReportRecoveryAccess.Provider value={access}>
     <div className={`app-shell${activeView === "processes" ? " app-shell--processes" : ""}`}>
       <a
         className="skip-link"
@@ -916,5 +918,6 @@ export default function App() {
       />
       {error ? <button className="connection-toast" type="button" onClick={() => { setError(null); void refresh(); }}>{error}</button> : null}
     </div>
+    </ReportRecoveryAccess.Provider>
   );
 }

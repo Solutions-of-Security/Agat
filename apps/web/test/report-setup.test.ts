@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { reportPackRequest } from "../src/processPacks.ts";
-import { emptyReportTable, trialReport, unchangedReportFields, reportSample, reportSourceState, reportSetupProgress } from "../src/reportSetup.ts";
+import { missingReportSettings, reportReadinessNote, emptyReportTable, trialReport, unchangedReportFields, reportSample, reportSourceState, reportSetupProgress } from "../src/reportSetup.ts";
 
 const source = {documentCount: 1, readyDocuments: 1, chunkCount: 1, embeddedChunks: 1, pendingJobs: 0,
   name: "Private title", embeddingModel: "PRIVATE-MODEL", description: "https://server.invalid/report", id: "private-id"};
@@ -46,4 +46,26 @@ test("the example uses the normal report request and cannot overwrite an edited 
   }
   assert.equal(unchangedReportFields(" ", "", emptyReportTable), false);
   assert.equal(unchangedReportFields("", "custom", emptyReportTable), false);
+});
+
+test("readiness handoff enumerates only known categories with no values copied from the server", () => {
+  const result = {runnableNow: false, queueable: true, blockers: [
+    "model", "knowledge", "model", "scopes", "graph", "version", "team", "runtime", "trigger", "tools", "embeddings", "capacity",
+    "private-filename", "__proto__", "constructor", "toString",
+  ].map(category => ({category, message: "PRIVATE"}))} as unknown as NonNullable<Parameters<typeof reportReadinessNote>[0]>;
+  const note = reportReadinessNote(result, false)!;
+  assert.equal(note, reportReadinessNote({...result, blockers: [...result.blockers].reverse()}, false));
+  assert.equal(note.split("\n").length, 14);
+  assert.doesNotMatch(note, /PRIVATE|private|__proto__|constructor|toString/);
+  assert.match(note, /готовность сценария/);
+  assert.match(note, /проектировщика/);
+  assert.match(note, /разрешения/);
+  assert.match(note, /состояние служб/);
+  assert.match(note, /индексацию/);
+  assert.doesNotMatch(reportReadinessNote(result, true)!, /индексацию|проектировщика/);
+  assert.match(reportReadinessNote(null, false, true)!, /нет части выбранных коллекций/);
+  assert.doesNotMatch(reportReadinessNote(result, false, true)!, /Можно поставить/);
+  assert.match(missingReportSettings(true, false), /имя локальной модели/);
+  assert.doesNotMatch(missingReportSettings(false, true), /имя локальной модели/);
+  assert.match(missingReportSettings(true, true), /от 1 до 20/);
 });

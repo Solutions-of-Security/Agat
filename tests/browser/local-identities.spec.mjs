@@ -107,6 +107,23 @@ test("local identity login, access management, restart and logout on desktop/mob
     await expect(setup.getByText(/попросите оператора запустить отчёт/)).toBeVisible();
     await setup.getByText("Передать вопрос администратору").click();
     await expect(setup.getByLabel("Описание для администратора")).toHaveValue(/нужен оператор/);
+    store.createKnowledgeCollection({name: "Designer sources", embeddingModel: "embeddinggemma"}, "alpha");
+    await setup.getByRole("link", {name: "Выбрать пакет"}).click();
+    const installer = page.getByRole("dialog", {name: "Новый процесс"});
+    await installer.getByLabel("Версия пакета").selectOption("4");
+    await installer.getByRole("checkbox", {name: /Designer sources/}).check();
+    await installer.getByRole("button", {name: "Установить пакет", exact: true}).click();
+    await expect(installer.getByText(/Пакет установлен в текущем проекте/)).toBeVisible();
+    await expect(installer.getByText("Для запуска отчёта нужен оператор с правом запуска задач.", {exact: true})).toBeVisible();
+    await expect(installer.getByRole("region", {name: "Задание для отчёта"})).toHaveCount(0);
+    await installer.getByText("Передать вопрос администратору", {exact: true}).click();
+    await expect(installer.getByLabel("Описание для администратора")).toHaveValue(/нужен оператор/);
+    await installer.getByRole("button", {name: "Закрыть", exact: true}).click();
+    await page.goto(origin + "/#runs");
+    await page.getByRole("button", {name: "Отчёты", exact: true}).click();
+    await expect(setup.getByText(/В этом режиме можно посмотреть показатели/)).toBeVisible();
+    await setup.getByText("Передать вопрос администратору").click();
+    await expect(setup.getByLabel("Описание для администратора")).toHaveValue(/кто сможет запустить/);
     expect(errors).toEqual([]);
   } finally { await stop(); await rm(directory, { recursive: true, force: true }); }
 });

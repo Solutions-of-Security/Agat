@@ -4,14 +4,17 @@ import { api } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
 import type { ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import { matchesDecision, sameInstallation } from "../reportTasks";
-import type { AgatRole, ReportDecisionRecord } from "../types";
+import type { ReportDecisionRecord } from "../types";
+import { useReportRecovery } from "./ReportHandoff";
 import { ReportTaskForm } from "./ReportTaskForm";
 import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
 
-export function ActiveReportTask({ projectId, decision, installation, roles, disabled, open, onRun, onRecover, usageEnabled }: {
-  projectId: string; decision?: ReportDecisionRecord; installation?: ProcessPackInstallation; roles?: AgatRole[];
-  disabled?: boolean; open: boolean; onRun: (runId: string) => Promise<void>; onRecover?: () => void; usageEnabled?: boolean;
+export function ActiveReportTask({ projectId, decision, installation, disabled, sourcesMissing, open, onRun, onRecover, usageEnabled }: {
+  projectId: string; decision?: ReportDecisionRecord; installation?: ProcessPackInstallation;
+  disabled?: boolean; sourcesMissing?: boolean; open: boolean; onRun: (runId: string) => Promise<void>; onRecover?: () => void; usageEnabled?: boolean;
 }) {
+  const [hasDraft, setHasDraft] = useState(false);
+  const recover = useReportRecovery(hasDraft, onRecover);
   const [attempt, setAttempt] = useState(0);
   const [preview, setPreview] = useState<ProcessPackPreview | null>(null);
   const [checking, setChecking] = useState(true);
@@ -50,8 +53,8 @@ export function ActiveReportTask({ projectId, decision, installation, roles, dis
     return () => controller.abort();
   }, [attempt, open, projectId, decision, installation, usageEnabled]);
   return <>
-      {open ? <ScenarioPreflightPanel roles={roles} onRecover={onRecover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={() => { setChecking(true); setAttempt(n => n + 1); }} /> : null}
-      {preview?.installation ? <ReportTaskForm installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || !open || checking || Boolean(error)}
+      {open ? <ScenarioPreflightPanel report sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={() => { setChecking(true); setAttempt(n => n + 1); }} /> : null}
+      {preview?.installation ? <ReportTaskForm onDraftChange={setHasDraft} installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || sourcesMissing || !open || checking || Boolean(error)}
         previous={decision} onRun={onRun} observation={usage} /> : null}
   </>;
 }

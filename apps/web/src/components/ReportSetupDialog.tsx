@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
+import { ReportHandoff } from "./ReportHandoff";
 import { reportSample, reportSetupProgress } from "../reportSetup";
 import type { KnowledgeCollection } from "../types";
 import { Icon } from "./Icon";
@@ -11,29 +12,6 @@ type Props = {
   onlineNodes: number;
   onClose: () => void;
 };
-
-function Handoff({note}: {note: string}) {
-  const [feedback, setFeedback] = useState<{note: string; message: string} | null>(null);
-  const text = useRef<HTMLTextAreaElement>(null);
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(note);
-      if (text.current?.value === note) setFeedback({note, message: "Текст скопирован."});
-    } catch {
-      if (text.current?.value !== note) return;
-      text.current.focus();
-      text.current.select();
-      setFeedback({note, message: "Скопируйте выделенный текст вручную."});
-    }
-  }
-  return <details className="report-setup__help">
-    <summary>Передать вопрос администратору</summary>
-    <p>Скопируйте описание и отправьте его по рабочему каналу. Агат ничего не отправит автоматически.</p>
-    <textarea ref={text} aria-label="Описание для администратора" rows={6} readOnly value={note} />
-    <button className="button button--secondary" type="button" onClick={() => void copy()}>Скопировать описание</button>
-    <span role="status">{feedback?.note === note ? feedback.message : ""}</span>
-  </details>;
-}
 
 function TableExample() {
   return <details className="report-setup__example">
@@ -92,7 +70,7 @@ export function ReportSetupDialog({allowExample, canDesign, canStart, collection
         <a href="#processes?packId=internal-report" className={"button button--" + (indexed ? "primary" : "secondary")} onClick={onClose}>Выбрать пакет</a>
       </div>}
       {canDesign && (allowExample ? <TableExample /> : <p>Для учебной таблицы выберите отдельный проект вне пилота.</p>)}
-      <Handoff note={note} />
+      <ReportHandoff note={note} />
     </div>
   </dialog>;
 }

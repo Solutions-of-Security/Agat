@@ -11,7 +11,8 @@ import { kitRuntime } from "./report-kit-runtime.mjs";
 
 const fromV1 = process.argv[3] === "--from-v1";
 const changeExample = process.argv[3] === "--change-example";
-const fillExample = changeExample || process.argv[3] === "--fill-example";
+const recoverEmpty = process.argv[3] === "--recover-empty";
+const fillExample = recoverEmpty || changeExample || process.argv[3] === "--fill-example";
 const fromRuns = fromV1 || fillExample || process.argv[3] === "--from-runs";
 const project = "fixture-report", title = "Учебный отдел", collection = "Учебные заявки";
 const model = "qwen3:8b", embedding = "embeddinggemma";
@@ -111,15 +112,13 @@ async function prepare(owner, runtime, operator) {
   await field(form, "Название").fill(collection);
   await field(form, "Embedding-модель").fill(embedding);
   await button(form, "Создать коллекцию").click();
-  const card = owner.locator("article.knowledge-collection").filter({has: owner.getByRole("heading", {name: collection})});
-  await button(card, "Документ").click();
-  const upload = card.locator("form.knowledge-ingest");
-  await upload.locator('input[type="file"]').setInputFiles({name: "requests.csv", mimeType: "text/csv", buffer: input});
-  await button(upload, "Загрузить и разобрать").click();
-  const preview = region(owner, "Предпросмотр документа");
-  await expect(preview).toContainText('"CSV"!C5 [text] = "10"');
-  mark(fromRuns ? "index" : "install");
-  if (fromRuns) {
+  if (!recoverEmpty) await uploadSource(owner, input);
+  else await expect(owner.getByRole("heading", {name: collection})).toBeVisible();
+  if (recoverEmpty) {
+    const guide = await setup(owner);
+    await guide.getByRole("link", {name: "Выбрать пакет"}).click();
+  } else if (fromRuns) {
+    mark("index");
     await owner.reload();
     const guide = await setup(owner);
     await expect(guide.locator('[aria-current="step"]')).toContainText("Пакет", {timeout: 45000});
@@ -128,7 +127,10 @@ async function prepare(owner, runtime, operator) {
     await expect(note).toBeFocused();
     assert.equal((await note.inputValue()).includes(collection), false);
     await guide.getByRole("link", {name: "Выбрать пакет"}).click();
-  } else await owner.goto(runtime.origin + "/#processes?packId=internal-report");
+  } else {
+    mark("install");
+    await owner.goto(runtime.origin + "/#processes?packId=internal-report");
+  }
   const dialog = owner.getByRole("dialog", {name: "Новый процесс"});
   if (fromV1) {
     mark("legacy");
@@ -164,16 +166,82 @@ async function prepare(owner, runtime, operator) {
   }
   await expect(dialog.getByText(/Активная версия пакета: v4/)).toBeVisible();
   if (fromRuns) mark("active");
+  if (recoverEmpty) {
+    assert.equal(runtime.observe(project, "health").ready, false);
+    await expect(dialog.getByText("Передать вопрос администратору", {exact: true})).toBeVisible();
+    await closeInstaller(dialog, operator);
+    await recoverSources(owner, operator, runtime, input);
+  }
   await expect.poll(() => runtime.observe(project, "health").ready, {timeout: 60000, intervals: [500, 1000, 2000]}).toBe(true);
   const health = runtime.observe(project, "health");
   assert.equal(health.ready, true);
   assert.ok(/^[0-9a-f]{64}$/.test(health.activeSha256));
   assert.equal(runtime.observe("default", "health").ready, false);
-  if (fromRuns) {
-    await button(dialog, "Закрыть").click();
-    await expect(operator.getByRole("dialog", {name: "Отчёты по документам"})).toHaveCount(0, {timeout: 45000});
-  }
+  if (fromRuns && !recoverEmpty) await closeInstaller(dialog, operator);
   return health.activeSha256;
+}
+
+async function closeInstaller(dialog, operator) {
+  await button(dialog, "Закрыть").click();
+  await expect(operator.getByRole("dialog", {name: "Отчёты по документам"})).toHaveCount(0, {timeout: 45000});
+}
+
+async function uploadSource(owner, input) {
+  const card = owner.locator("article.knowledge-collection").filter({has: owner.getByRole("heading", {name: collection})});
+  await button(card, "Документ").click();
+  const upload = card.locator("form.knowledge-ingest");
+  await upload.locator('input[type="file"]').setInputFiles({name: "requests.csv", mimeType: "text/csv", buffer: input});
+  await button(upload, "Загрузить и разобрать").click();
+  const preview = region(owner, "Предпросмотр документа");
+  await expect(preview).toContainText('"CSV"!C5 [text] = "10"');
+}
+
+const fields = [
+  ["Вопрос для отчёта", "Как изменилось число заявок в бухгалтерии с января по февраль?"],
+  ["Столбец группы", "Отдел"], ["Группа", "Бухгалтерия"], ["Столбец периода", "Месяц"],
+  ["Столбец показателя", "Заявки"], ["Первый период", "Январь"], ["Второй период", "Февраль"],
+  ["Требования к отчёту", "Рассчитай изменение в процентах только для бухгалтерии.\nУкажи источники и пределы выводов"],
+];
+
+async function recoverSources(owner, operator, runtime, input) {
+  mark("blocked");
+  await button(operator, "Отчёты").click();
+  const panel = region(operator, "Готовность сценария");
+  await expect(panel.getByText(/нет индексированных документов/)).toBeVisible();
+  const help = panel.getByText("Передать вопрос администратору", {exact: true});
+  await help.click();
+  const message = field(panel, "Описание для администратора");
+  await expect(message).toHaveValue(/доступность выбранных коллекций/);
+  await expect(message).toHaveValue(/Можно поставить отчёт в очередь/);
+  for (const word of [project, title, collection, model, embedding, "fixture-operator", "agat_personal_", "#", "http"]) {
+    assert.equal((await message.inputValue()).includes(word), false);
+  }
+  await expect(button(panel, "Скопировать ссылку администратору")).toHaveCount(0);
+  const form = region(operator, "Задание для отчёта");
+  await expect(panel.getByRole("link", {name: "Добавить документы"})).toHaveCount(0);
+  for (const [label, value] of fields) await field(form, label).fill(value);
+  await form.getByRole("combobox", {name: "Операция", exact: true}).selectOption("percent_change");
+  await expect(button(form, "Запустить отчёт")).toBeDisabled();
+  const mode = form.getByRole("combobox", {name: "Режим запуска отчёта", exact: true});
+  await mode.selectOption("queue");
+  await expect(button(form, "Поставить отчёт в очередь")).toBeEnabled();
+  await mode.selectOption("now");
+  await expect(button(form, "Запустить отчёт")).toBeDisabled();
+  await expect(button(form, "Заполнить пример")).toHaveCount(0);
+  await owner.goto(runtime.origin + "/#knowledge");
+  mark("uploadAfterInstall");
+  await uploadSource(owner, input);
+  mark("index");
+  await expect.poll(() => runtime.observe(project, "health").ready, {timeout: 60000, intervals: [500, 1000, 2000]}).toBe(true);
+  await button(panel, "Проверить снова").click();
+  await expect(panel.getByText("Блокирующих причин сейчас нет.")).toBeVisible();
+  await expect(help).toHaveCount(0);
+  for (const [label, value] of fields) await expect(field(form, label)).toHaveValue(value);
+  await expect(button(form, "Запустить отчёт")).toBeEnabled();
+  await expect(button(form, "Заполнить пример")).toHaveCount(0);
+  for (const [label] of fields) await field(form, label).clear();
+  await expect(button(form, "Заполнить пример")).toBeEnabled();
+  mark("recovered");
 }
 
 // Only the synthetic second document in this disposable profile is removed.
@@ -201,17 +269,11 @@ async function addControl(owner, runtime, name) {
 async function requestReport(page, runtime, repeat = false, owner) {
   mark(repeat ? "repeat" : "request");
   if (repeat) await button(page, "Следующий отчёт").click();
-  else {
+  else if (!recoverEmpty) {
     if (!fromRuns) await page.goto(runtime.origin + "/#runs");
     await button(page, "Отчёты").click();
   }
   const form = region(page, "Задание для отчёта");
-  const fields = [
-    ["Вопрос для отчёта", "Как изменилось число заявок в бухгалтерии с января по февраль?"],
-    ["Столбец группы", "Отдел"], ["Группа", "Бухгалтерия"], ["Столбец периода", "Месяц"],
-    ["Столбец показателя", "Заявки"], ["Первый период", "Январь"], ["Второй период", "Февраль"],
-    ["Требования к отчёту", "Рассчитай изменение в процентах только для бухгалтерии.\nУкажи источники и пределы выводов"],
-  ];
   const operation = form.getByRole("combobox", {name: "Операция", exact: true});
   const fill = button(form, "Заполнить пример");
   if (fillExample && !repeat) {
@@ -425,7 +487,7 @@ async function main() {
     assert.deepEqual(runtime.diagnostics(), platform);
     summary = {revision: runtime.meta.revision, ...platform, chrome: browser.version(), pack, csvSha256: hash(csv),
       ...(fromRuns && {entry: "runs", initialVersion: fromV1 ? 1 : null}), ...(fillExample && {example: "requests-csv.v1"}),
-      ...(changeExample && {conflict: "report_example_changed"}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
+      ...(recoverEmpty && {recovered: "empty-collection"}), ...(changeExample && {conflict: "report_example_changed"}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
   } finally {
     try {
       try { await browser?.close(); } finally { await runtime.close(); }

@@ -20,6 +20,7 @@ type Props = {
   disabled?: boolean;
   tracked?: boolean;
   observation?: ReportObservation;
+  onDraftChange?: (hasDraft: boolean) => void;
 };
 
 type PendingDelivery = { requestId: string; submissionId?: string; expectedExample?: "requests-csv.v1" };
@@ -72,7 +73,7 @@ function ReportTableFields({ table, onChange, disabled }: { table: ReportTable; 
 }
 
 // Mount a distinct form for each installation and decision. Never persist the request text.
-export function ReportTaskForm({ installation, example, onExamplePreview, preflight, previous, disabled, tracked = true, onRun, observation }: Props) {
+export function ReportTaskForm({ installation, example, onExamplePreview, preflight, previous, disabled, tracked = true, onRun, observation, onDraftChange }: Props) {
   const { processId } = installation;
   const [project] = useState(activeProjectId);
   const key = `agat.pending-report.v1:${project}:${processId}:${previous?.id ?? "new"}`;
@@ -114,9 +115,15 @@ export function ReportTaskForm({ installation, example, onExamplePreview, prefli
   const sourceChanged = usedExample && !matchesExample;
   const ready = !frozen && !sourceChanged && !refreshRequired && request.input && scenarioStartAllowed(preflight, mode);
   const restoringExample = usedExample && pending?.expectedExample === "requests-csv.v1" && !checking && !uncertain;
+  const untouched = unchangedReportFields(question, requirements, table);
+  const hasDraft = !runId && (!untouched || Boolean(period || sourceTerms));
+  useEffect(() => {
+    onDraftChange?.(hasDraft);
+    return () => onDraftChange?.(false);
+  }, [hasDraft, onDraftChange]);
   const offerExample = matchesExample && !refreshRequired && tracked && !previous && !runId
     && ((!usedExample && !requestId) || restoringExample)
-    && unchangedReportFields(question, requirements, table);
+    && untouched;
 
   async function fillExample() {
     if (!offerExample || frozen || !preflight || project !== activeProjectId() || exampleCheck.current) return;

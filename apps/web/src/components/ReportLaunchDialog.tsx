@@ -1,12 +1,14 @@
 import { useEffect, useRef } from "react";
 import { isDocumentReportVersion, type ProcessPackInstallation } from "../processPacks";
-import type { AgatRole, KnowledgeCollection } from "../types";
+import type { KnowledgeCollection } from "../types";
 import { ActiveReportTask } from "./ActiveReportTask";
 import { Icon } from "./Icon";
+import { readOnlyReportNote, unsupportedReportNote } from "../reportSetup";
+import { ReportHandoff } from "./ReportHandoff";
 import { ReportMetrics } from "./ReportMetrics";
 
-export function ReportLaunchDialog({ installation, collections, roles, projectId, canViewMetrics, onRun, onClose, usageEnabled }: {
-  installation: ProcessPackInstallation; collections: KnowledgeCollection[]; roles: AgatRole[]; projectId: string; canViewMetrics: boolean;
+export function ReportLaunchDialog({ installation, collections, projectId, canViewMetrics, onRun, onClose, usageEnabled }: {
+  installation: ProcessPackInstallation; collections: KnowledgeCollection[]; projectId: string; canViewMetrics: boolean;
   onRun?: (runId: string) => Promise<void>; onClose: () => void; usageEnabled?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -27,12 +29,15 @@ export function ReportLaunchDialog({ installation, collections, roles, projectId
         <button className="icon-button" type="button" aria-label="Закрыть" onClick={onClose}><Icon name="close" /></button>
       </div>
       {canViewMetrics ? <ReportMetrics processId={installation.processId} /> : null}
-      {!supported ? <p role="alert">Для этой версии отчёта обновите приложение.</p> : onRun ? <>
+      {!supported ? <><p role="alert">Для этой версии отчёта обновите приложение.</p><ReportHandoff note={unsupportedReportNote} /></> : onRun ? <>
         {missing ? <p role="alert">Часть коллекций недоступна. Обратитесь к проектировщику.</p>
           : <p className="report-launch__sources">Источники · {sources.join(", ")}</p>}
-        <ActiveReportTask projectId={projectId} installation={installation} roles={roles} open disabled={missing} onRecover={onClose} usageEnabled={usageEnabled}
+        <ActiveReportTask projectId={projectId} installation={installation} open sourcesMissing={missing} onRecover={onClose} usageEnabled={usageEnabled}
           onRun={async id => { await onRun(id); onClose(); }} />
-      </> : null}
+      </> : <>
+        <p>В этом режиме можно посмотреть показатели. Для запуска отчёта нужен оператор с правом запуска задач.</p>
+        <ReportHandoff note={readOnlyReportNote} />
+      </>}
     </form>
   </dialog>;
 }
