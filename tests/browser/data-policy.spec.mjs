@@ -46,10 +46,22 @@ test("deployment permissions, document publication and protected start are expli
   const agent = await createdAgent.json();
   const createdProcess = await request.post("/api/v1/processes", { data: { name: `Обработка запросов ${suffix}`, catalogTemplateId: "request-processing", catalogTemplateVersion: 1, templateBindings: { classifier: agent.id, responder: agent.id } } });
   expect(createdProcess.ok(), await createdProcess.text()).toBe(true); const process = await createdProcess.json();
-  expect((await request.post(`/api/v1/processes/${process.id}/publish`)).ok()).toBe(true);
+  const processPublication = await request.post(`/api/v1/processes/${process.id}/publish`);
+  expect(processPublication.ok(), await processPublication.text()).toBe(true);
+  const published = await processPublication.json();
+  expect(published.publishedVersion).toBe(1);
+  // A hash change would reuse an overview fetched between create and publish.
+  // Open the editor from a fresh document after the external setup is complete.
+  await page.goto("about:blank");
+  const snapshot = page.waitForResponse(r => r.url().endsWith("/api/v1/overview") && r.ok());
   await page.goto(`/#processes?processId=${process.id}`);
+  const current = (await (await snapshot).json()).processes.find(item => item.id === process.id);
+  expect(current).toMatchObject({ publishedVersion: 1, draftRevision: published.draftRevision });
   await expect(page.getByLabel("Название процесса", { exact: true })).toHaveValue(process.name);
-  await page.getByRole("button", { name: "Запустить процесс", exact: true }).click();
+  await expect(page.locator(".process-draft-conflict")).toHaveCount(0);
+  const start = page.getByRole("button", { name: "Запустить процесс", exact: true });
+  await expect(start).toBeEnabled();
+  await start.click();
   const dialog = page.getByRole("dialog", { name: "Запустить процесс", exact: true });
   await dialog.getByPlaceholder("Задача, исходные данные, ограничения и критерии результата").fill("Объясни радугу");
   await expect(dialog.getByLabel("Подтверждаю, что запрос и содержимое файлов общедоступны")).not.toBeChecked();
