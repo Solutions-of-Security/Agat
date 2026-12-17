@@ -1,3 +1,4 @@
+import { contextLimitHints, isContextLimit } from "../../coordinator/src/context-limits";
 import type { AgatEvent, Run, Stage } from "./types";
 
 type OutcomeStage = Pick<Stage, "id" | "attempt" | "maxAttempts" | "status">;
@@ -15,6 +16,9 @@ export function explainFailure(stage: OutcomeStage | undefined, event: AgatEvent
   if (!stage || !event) return null;
   if (event.data?.sideEffectGuard === true) {
     return "Результат внешнего действия неизвестен. Перед повтором попросите администратора сверить его в целевой системе.";
+  }
+  if (event.type === "stage.failed" && isContextLimit(event.data?.contextLimit)) {
+    return contextLimitHints[event.data.contextLimit];
   }
   const message = event.message.replace(/^(RuntimeError|HttpResponseError): /, "");
   const status = /^(?:Embedding|Model) endpoint returned HTTP (\d{3})\b/.exec(message)?.[1];

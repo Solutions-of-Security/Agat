@@ -9,10 +9,10 @@ import { createCoordinatorServer } from "../src/server.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError } from "../src/knowledge-search-executor.js";
 import type { KnowledgeSearchRequest } from "../src/types.js";
 
-async function fixture(count = 1, timeoutMs = 30_000) {
+async function fixture(count = 1, timeoutMs = 30_000, overBudget = false) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-search-executor-"));
   const dbPath = path.join(directory, "state.sqlite");
-  const options = { seedDemo: false, artifactsDir: path.join(directory, "artifacts"), coordinatorInstanceId: "executor-test" };
+  const options = { seedDemo: false, ...(overBudget && { knowledgeSearchMaxCandidates: 1 }), artifactsDir: path.join(directory, "artifacts"), coordinatorInstanceId: "executor-test" };
   const store = new AgatStore(dbPath, options);
   let executor: KnowledgeSearchExecutor | undefined;
   try {
@@ -20,7 +20,7 @@ async function fixture(count = 1, timeoutMs = 30_000) {
     const nodes = Array.from({ length: count }, (_, i) => store.registerNode({ enrollmentToken: "unused", name: `executor-${i}`,
       platform: "test", models: ["test-model"], embeddingModels: ["embed"], maxConcurrency: 1 }));
     const collection = String(store.createKnowledgeCollection({ name: "Executor", embeddingModel: "embed" }).id);
-    const document = store.ingestKnowledgeDocument(collection, { name: "Fact", content: "Checked source." });
+    const document = store.ingestKnowledgeDocument(collection, { name: "Fact", content: overBudget ? "word ".repeat(320) : "Checked source." });
     const embedding = store.leaseKnowledgeEmbedding(nodes[0]!.id)!; assert.ok(embedding);
     store.completeKnowledgeEmbedding(nodes[0]!.id, embedding.leaseId, embedding.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
     const leases = nodes.map(node => {
@@ -138,4 +138,25 @@ test("an executor retains the supplied signed-release policy instead of trusting
     assert.equal(f.store.getRunKnowledgeSources(f.leases[0]!.run.id)!.length, 0);
     assert.equal((await f.search()).hits[0]!.marker, "K1");
   } finally { await strict?.close(); await f.close(); }
+});
+
+for (const isolated of [false, true]) test(`candidate limit reaches worker HTTP without a partial retrieval (isolated=${isolated})`, async () => {
+  const f = await fixture(1, 30_000, true);
+  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false,
+    oidcEnabled: false, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false },
+  f.store, undefined, undefined, undefined, undefined, isolated ? f.executor : undefined);
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address(); assert.ok(address && typeof address === "object");
+    const route = `http://127.0.0.1:${address.port}/api/v1/leases/${f.leases[0]!.leaseId}/knowledge/search`;
+    const response = await fetch(route, { method: "POST", headers: { authorization: "Bearer " + f.nodes[0]!.token,
+      "content-type": "application/json" }, body: JSON.stringify(f.request) });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json() as { contextLimit?: string }).contextLimit, "retrieval_candidates");
+    assert.deepEqual(f.store.getRunKnowledgeSources(f.leases[0]!.run.id), []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await f.close();
+  }
 });

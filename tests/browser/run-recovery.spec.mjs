@@ -95,6 +95,17 @@ test("a failed run keeps the intermediate answer distinct even after its error l
     await expect(result).toContainText("Последний этап завершён без ответа.");
     await expect(result.getByRole("button", { name: /Скачать/ })).toHaveCount(0);
     await expect(result).not.toContainText("Ещё один ответ");
+    const limited = create("Проверка объёма данных");
+    expect(store.failLease(worker.id, store.leaseNext(worker.id).leaseId, "private-document", "retrieval_query").retrying).toBe(false);
+    await page.goto(base + "/#runs/" + limited.id);
+    await expect(summary).toContainText("Сократите задание или разбейте процесс на части.");
+    await expect(summary).not.toContainText("Следующая попытка");
+    await expect(result.getByRole("alert")).toContainText("50 000 символов");
+    await expect(result.getByRole("button", { name: /Скачать/ })).toHaveCount(0);
+    await expect(detail).not.toContainText("private-document");
+    await summary.scrollIntoViewIfNeeded();
+    expect(await summary.evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
+    await page.screenshot({ path: info.outputPath("run-context-limit.png") });
   } finally {
     await page.close();
     shutdown.abort();

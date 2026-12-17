@@ -1375,6 +1375,7 @@ export interface LeasePayload {
   routing: ModelRoutingDecision | null;
   mcpTools: McpLeaseTool[];
   knowledge: {
+    memoryLimited?: true;
     embeddingProtection?: { version: 1; endpoint: string; models: string[] };
     groups: Array<{
       embeddingModel: string;

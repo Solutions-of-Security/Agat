@@ -1483,9 +1483,18 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           templateBindings: { classifier: String(agent.id), responder: String(agent.id) } }, project);
         first.publishProcess(String(process.id), project);
         const instance = first.startProcess(String(process.id), { input: "password=SYNTHETIC_ONLY", inputIsPublic: true, dataCategories: ["commercial"], knowledgeCollectionIds: [collectionId] }, project)!;
-        const classify = first.leaseNext(node.id)!; assert.ok(classify?.dataPolicy);
-        first.searchKnowledge(node.id, classify.leaseId, { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] });
+        const firstAttempt = first.leaseNext(node.id)!; assert.ok(firstAttempt?.dataPolicy);
+        const query = { queries: [{ collectionIds: [collectionId], embeddingModel: model, vector: [1, 0], topK: 3 }] };
+        first.searchKnowledge(node.id, firstAttempt.leaseId, query);
+        first.db.prepare("UPDATE knowledge_retrievals SET created_at = ? WHERE stage_id = ?")
+          .run(new Date(Date.now() + 60000).toISOString(), firstAttempt.stage.id);
+        assert.ok(first.failLease(node.id, firstAttempt.leaseId, "connection lost").retrying);
+        const classify = second.leaseNext(node.id)!; assert.ok(classify?.dataPolicy);
+        assert.throws(() => second.prepareDataContext(node.id, classify.leaseId), /новый поиск/);
+        second.searchKnowledge(node.id, classify.leaseId, query);
         const prepared = first.prepareDataContext(node.id, classify.leaseId);
+        assert.match(prepared.messages[1]!.content, /\[K2\]/);
+        assert.doesNotMatch(prepared.messages[1]!.content, /\[K1\]/);
         first.completeLease(node.id, classify.leaseId, JSON.stringify({ contextSha256: prepared.contextSha256, categories: [], uncertain: false }));
         second.close();
         second = store(`data-restarted-${suffix}`, artifacts);
@@ -2029,7 +2038,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         runId = run.id;
         const lease = configured.leaseNext(node)!;
         const query = (ids: string[]) => ({ embeddingModel: model, collectionIds: ids, vector: [1, 0], topK: 1, maxCandidates: 10000 });
-        assert.throws(() => standard.searchKnowledge(node, lease.leaseId, { queries: [query([main])] }), /retrieval.*5000/);
+        assert.throws(() => standard.searchKnowledge(node, lease.leaseId, { queries: [query([main])] }),
+          { code: "AGAT_RETRIEVAL_CANDIDATES", message: /retrieval.*5000/ });
         assert.equal(configured.getRunKnowledgeSources(run.id, projectId)!.length, 0);
         const result = configured.searchKnowledge(node, lease.leaseId, { queries: [query([main])] });
         assert.equal(result.hits[0]!.provenance.documentId, target.id);

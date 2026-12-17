@@ -159,7 +159,11 @@ class EdgeWorkerService : Service() {
                 builder.append(item.optString("agentName")).append(": ").append(item.optString("output")).append('\n')
             }
         }
-        val memory = lease.optJSONObject("knowledge")?.optJSONArray("memory")
+        val knowledge = lease.optJSONObject("knowledge")
+        if (knowledge?.optBoolean("memoryLimited", false) == true) {
+            builder.append("Передана только часть доступной памяти. Не делай выводов об остальных записях.\n")
+        }
+        val memory = knowledge?.optJSONArray("memory")
         if (memory != null) {
             for (index in 0 until memory.length()) builder.append("memory: ").append(memory.getJSONObject(index).optString("content")).append('\n')
         }

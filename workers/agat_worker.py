@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
-from data_policy import authorize_call, execute_protected, protected_context
+from data_policy import ContextLimitExceeded, authorize_call, execute_protected, protected_context
 from embedding_http import HttpResponseError, request_coordinator_response, request_knowledge_response, request_model_response, request_embedding_response, validate_timeout as validate_embedding_timeout
 from embedding_transport import validate_idle_timeout as validate_embedding_idle_timeout
 from local_decisions import LocalDecisionClient, PROFILE as DECISION_SHADOW_PROFILE, unavailable as decision_unavailable, validate_decision_url
@@ -490,6 +490,8 @@ class CoordinatorClient:
         except HttpResponseError as error:
             try:
                 parsed = json.loads(error.detail)
+                if error.status == 400 and isinstance(parsed, dict) and parsed.get("contextLimit") == "retrieval_candidates":
+                    raise ContextLimitExceeded("retrieval_candidates") from None
                 message = parsed.get("error", error.detail) if isinstance(parsed, dict) else error.detail
             except json.JSONDecodeError:
                 message = error.detail or str(error)
@@ -530,8 +532,11 @@ class CoordinatorClient:
             payload["metrics"] = metrics
         self.request("POST", f"/api/v1/leases/{lease_id}/complete", payload)
 
-    def fail(self, lease_id: str, error: str) -> None:
-        self.request("POST", f"/api/v1/leases/{lease_id}/fail", {"error": error})
+    def fail(self, lease_id: str, error: str, *, context_limit: str | None = None) -> None:
+        body = {"error": error}
+        if context_limit is not None:
+            body["contextLimit"] = context_limit
+        self.request("POST", f"/api/v1/leases/{lease_id}/fail", body)
 
     def record_decision_shadow(self, lease_id: str, observation: dict[str, Any]) -> None:
         self.request("POST", f"/api/v1/leases/{lease_id}/decision-shadow", observation, timeout=5)
@@ -667,34 +672,57 @@ class LocalModelClient:
     def retrieve_knowledge(self, lease: dict[str, Any], *, dry_run: bool = False,
                            cancelled: threading.Event | None = None) -> str:
         knowledge = lease.get("knowledge")
-        if not isinstance(knowledge, dict):
+        if knowledge is None:
             return ""
+        if not isinstance(knowledge, dict):
+            raise RuntimeError("Malformed knowledge lease")
 
         def check_cancelled() -> None:
             if cancelled is not None and cancelled.is_set():
                 raise RuntimeError("Knowledge retrieval cancelled")
 
         check_cancelled()
-        raw_groups = knowledge.get("groups")
-        groups = raw_groups if isinstance(raw_groups, list) else []
-        raw_memory = knowledge.get("memory")
-        memory = raw_memory if isinstance(raw_memory, list) else []
+        groups = knowledge.get("groups", [])
+        memory = knowledge.get("memory", [])
+        if not isinstance(groups, list) or not isinstance(memory, list):
+            raise RuntimeError("Malformed knowledge groups or memory")
+        if len(groups) > 8:
+            raise ContextLimitExceeded("retrieval_groups")
+        if len(memory) > 40:
+            raise ContextLimitExceeded("memory")
+        formatted_memory: list[str] = []
+        memory_units = 0
+        for index, item in enumerate(memory, start=1):
+            if (not isinstance(item, dict) or not isinstance(item.get("content"), str)
+                    or not item["content"].strip() or item.get("kind") not in ("working", "episodic")):
+                raise RuntimeError("Malformed knowledge memory entry")
+            # The coordinator budgets raw memory in UTF-16 units, excluding presentation.
+            memory_units += len(item["content"].encode("utf-16-le")) // 2
+            if memory_units > 20_000:
+                raise ContextLimitExceeded("memory")
+            kind = "эпизодическая" if item["kind"] == "episodic" else "рабочая"
+            formatted_memory.append(f"[M{index}] ({kind} память) {item['content']}")
 
         hits: list[dict[str, Any]] = []
         if groups:
             if self.coordinator_client is None:
                 raise RuntimeError("Knowledge retrieval requires a coordinator client")
             run = lease.get("run") if isinstance(lease.get("run"), dict) else {}
-            context = lease.get("context") if isinstance(lease.get("context"), list) else []
-            query_parts = [str(run.get("input", ""))]
+            context = lease.get("context", [])
+            if not isinstance(context, list) or not isinstance(run.get("input", ""), str):
+                raise RuntimeError("Malformed retrieval query context")
+            query_parts = [run.get("input", "")]
             for item in context:
-                if isinstance(item, dict) and isinstance(item.get("output"), str):
-                    query_parts.append(item["output"])
-            query_text = "\n\n".join(part for part in query_parts if part).strip()[:50_000]
+                if not isinstance(item, dict) or not isinstance(item.get("output"), str):
+                    raise RuntimeError("Malformed retrieval query output")
+                query_parts.append(item["output"])
+            query_text = "\n\n".join(part for part in query_parts if part).strip()
             if not query_text:
-                query_text = str(run.get("name", "AGAT knowledge retrieval"))[:50_000]
-            queries: list[dict[str, Any]] = []
-            for raw_group in groups[:8]:
+                query_text = str(run.get("name", "AGAT knowledge retrieval"))
+            if len(query_text) > 50_000:
+                raise ContextLimitExceeded("retrieval_query")
+            validated: list[tuple[str, list[str], int]] = []
+            for raw_group in groups:
                 check_cancelled()
                 if not isinstance(raw_group, dict):
                     raise RuntimeError("Knowledge lease contains a malformed group")
@@ -707,9 +735,14 @@ class LocalModelClient:
                     or not isinstance(collection_ids, list)
                     or not collection_ids
                     or any(not isinstance(item, str) or not item for item in collection_ids)
-                    or not isinstance(top_k, int)
+                    or type(top_k) is not int or not 1 <= top_k <= 20
                 ):
                     raise RuntimeError("Knowledge lease contains invalid retrieval parameters")
+                validated.append((embedding_model, collection_ids, top_k))
+
+            queries: list[dict[str, Any]] = []
+            for embedding_model, collection_ids, top_k in validated:
+                check_cancelled()
                 protection = knowledge.get("embeddingProtection")
                 if isinstance(protection, dict) and embedding_model in protection.get("models", []) and not getattr(self._tool_context, "data_guard", None):
                     if dry_run:
@@ -722,26 +755,34 @@ class LocalModelClient:
                     {
                         "embeddingModel": embedding_model,
                         "collectionIds": collection_ids,
-                        "topK": max(1, min(20, top_k)),
+                        "topK": top_k,
                         "vector": vector,
                     }
                 )
             check_cancelled()
             result = self.coordinator_client.knowledge_search(str(lease["leaseId"]), queries, cancelled=cancelled)
             check_cancelled()
-            raw_hits = result.get("hits")
+            raw_hits = result.get("hits") if isinstance(result, dict) else None
             if not isinstance(raw_hits, list):
                 raise RuntimeError("Coordinator returned malformed knowledge hits")
-            hits = [item for item in raw_hits if isinstance(item, dict)][:20]
+            if len(raw_hits) > 20:
+                raise ContextLimitExceeded("retrieval_hits")
+            hits = raw_hits
 
         sections: list[str] = []
         if hits:
             formatted_hits: list[str] = []
-            total_characters = 0
-            for index, hit in enumerate(hits, start=1):
-                marker = hit.get("marker") if isinstance(hit.get("marker"), str) else f"K{index}"
-                content = hit.get("content") if isinstance(hit.get("content"), str) else ""
-                provenance = hit.get("provenance") if isinstance(hit.get("provenance"), dict) else {}
+            markers: set[str] = set()
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    raise RuntimeError("Coordinator returned a malformed knowledge hit")
+                marker, content, provenance = hit.get("marker"), hit.get("content"), hit.get("provenance")
+                if (not isinstance(marker, str) or not re.fullmatch(r"K[1-9][0-9]*", marker) or marker in markers
+                        or not isinstance(content, str) or not content.strip() or not isinstance(provenance, dict)):
+                    raise RuntimeError("Coordinator returned invalid knowledge evidence")
+                markers.add(marker)
+                if len(content) > 8_000:
+                    raise ContextLimitExceeded("retrieval_hits")
                 document_name = str(provenance.get("documentName") or "Локальный документ")
                 source_uri = provenance.get("sourceUri")
                 source = f" · {source_uri}" if isinstance(source_uri, str) and source_uri else ""
@@ -756,28 +797,16 @@ class LocalModelClient:
                         f"дополнительных текстовых частей вне извлечения: {omitted_parts if omitted_parts is not None else 'не оценивалось'}. "
                         "Не делай выводов о пропущенных страницах, изображениях или частях документа."
                     )
-                snippet = f"[{marker}] {document_name}{source}{extraction_notice}\n{content[:8_000]}".strip()
-                if total_characters + len(snippet) > 50_000:
-                    break
-                formatted_hits.append(snippet)
-                total_characters += len(snippet)
-            if formatted_hits:
-                sections.append("Локальная база знаний:\n\n" + "\n\n".join(formatted_hits))
+                formatted_hits.append(f"[{marker}] {document_name}{source}{extraction_notice}\n{content}")
+            knowledge_text = "\n\n".join(formatted_hits)
+            if len(knowledge_text) > 50_000:
+                raise ContextLimitExceeded("retrieval_hits")
+            sections.append("Локальная база знаний:\n\n" + knowledge_text)
 
-        if memory:
-            formatted_memory: list[str] = []
-            total_characters = 0
-            for index, item in enumerate(memory[:40], start=1):
-                if not isinstance(item, dict) or not isinstance(item.get("content"), str):
-                    continue
-                kind = "эпизодическая" if item.get("kind") == "episodic" else "рабочая"
-                entry = f"[M{index}] ({kind} память) {item['content'][:4_000]}"
-                if total_characters + len(entry) > 20_000:
-                    break
-                formatted_memory.append(entry)
-                total_characters += len(entry)
-            if formatted_memory:
-                sections.append("Локальная память:\n\n" + "\n\n".join(formatted_memory))
+        if knowledge.get("memoryLimited") is True:
+            formatted_memory.insert(0, "Передана только часть доступной памяти. Не делай выводов об остальных записях.")
+        if formatted_memory:
+            sections.append("Локальная память:\n\n" + "\n\n".join(formatted_memory))
         return "\n\n".join(sections)
 
     def complete(
@@ -3052,7 +3081,10 @@ def _execute_lease_body(
             except ApiError:
                 pass
         try:
-            client.fail(lease_id, message)
+            if isinstance(error, ContextLimitExceeded):
+                client.fail(lease_id, message, context_limit=error.code)
+            else:
+                client.fail(lease_id, message)
         except ApiError as report_error:
             print(f"Could not report failure: {report_error}", file=sys.stderr, flush=True)
         raise

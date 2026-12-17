@@ -30,7 +30,8 @@ export class KnowledgeCandidateRanker {
 
   add(candidate: Record<string, unknown>): void {
     if (++this.count > this.maxCandidates) {
-      throw new Error(`Лимит локального retrieval — ${this.maxCandidates} готовых фрагментов на query; сузьте набор коллекций или измените операторский бюджет поиска`);
+      throw Object.assign(new Error(`Лимит локального retrieval — ${this.maxCandidates} готовых фрагментов на query; сузьте набор коллекций или измените операторский бюджет поиска`),
+        { code: "AGAT_RETRIEVAL_CANDIDATES" });
     }
     let storedVector: number[];
     try {

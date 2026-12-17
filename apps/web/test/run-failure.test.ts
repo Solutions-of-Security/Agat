@@ -46,3 +46,11 @@ test("retry feedback and exhausted leases never suggest retrying an uncertain ex
   assert.match(blocked, /внешнего действия неизвестен/);
   assert.doesNotMatch(blocked, /попытка|503/);
 });
+
+test("only a known terminal context limit produces a static handoff and side effects take priority", () => {
+  const limited = { ...failure, message: "private text", data: { attempt: 1, contextLimit: "retrieval_query" } };
+  assert.match(explainFailure(stage, limited)!, /50 000/);
+  assert.equal(explainFailure(stage, { ...limited, data: { contextLimit: "__proto__" } }), null);
+  assert.equal(explainFailure(stage, { ...limited, type: "stage.retrying" }), null);
+  assert.match(explainFailure(stage, { ...limited, data: { ...limited.data, sideEffectGuard: true } })!, /внешнего действия/);
+});

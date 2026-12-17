@@ -66,6 +66,15 @@ final class AgatEdgeCoreTests: XCTestCase {
         let lease = try decoder.decode(EdgeLease.self, from: data)
         let expected = "<|system|>\nReview\n<|context|>\nCollector: Outline\nmemory: Пиши кратко\n<|user|>\nSummarize\n<|assistant|>\n"
         XCTAssertEqual(try LeasePromptBuilder.build(lease), expected)
+        let partial = String(decoding: data, as: UTF8.self).replacingOccurrences(
+            of: #""memory":"#, with: #""memoryLimited": true, "memory":"#)
+        let limited = try decoder.decode(EdgeLease.self, from: Data(partial.utf8))
+        let partialPrompt = try LeasePromptBuilder.build(limited)
+        XCTAssertTrue(partialPrompt.contains("часть доступной памяти"))
+        XCTAssertTrue(partialPrompt.contains("Пиши кратко"))
+        XCTAssertThrowsError(try LeasePromptBuilder.build(limited, maximumUTF8Bytes: expected.utf8.count)) { error in
+            XCTAssertEqual(error as? LeasePromptError, .tooLarge)
+        }
         XCTAssertThrowsError(try LeasePromptBuilder.build(lease, maximumUTF8Bytes: expected.utf8.count - 1)) { error in
             XCTAssertEqual(error as? LeasePromptError, .tooLarge)
         }
