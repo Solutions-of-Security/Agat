@@ -1,4 +1,4 @@
-import { dispatchA2A, requireA2AAgent } from "./a2a-agent.js";
+import { dispatchA2A, prepareA2ADraft, requireA2AAgent, supportsDraft } from "./a2a-agent.js";
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { randomUUID } from "node:crypto";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS model_audit (
 );`;
 
 type Fields = Record<string,unknown>;
-type ModelConfig = (ProviderConfig | (Omit<ProviderConfig,"provider"> & {provider:"a2a"})) & {
+type ModelConfig = (ProviderConfig | (Omit<ProviderConfig,"provider"> & {provider:"a2a";skillId?:string;tenant?:string|null})) & {
   inputMicros: number; outputMicros: number; priceMicros: number;
 };
 function integer(x: unknown, min = 0, max = 2_000_000_000) {
@@ -65,10 +65,15 @@ function generationSettings(body: Fields, previous?: Pick<ProviderConfig, "maxTo
   }
   return { contextWindow, maxTokens };
 }
+function describeRecipient(config: ModelConfig) {
+  const skill = config.provider === "a2a" ? [config.skillId, config.tenant] : [];
+  return [config.provider, ...skill, config.upstream, config.model, new URL(config.endpoint).host].filter(Boolean).join(" · ");
+}
+
 function decode(row: Fields) {
   const config = JSON.parse(String(row.config_json)) as ModelConfig;
   if (config.provider !== "a2a" && config.contextWindow === undefined) config.contextWindow = DEFAULT_SERVER_WINDOW;
-  const recipient = [config.provider, config.upstream, config.model, new URL(config.endpoint).host].filter(Boolean).join(" · ");
+  const recipient = describeRecipient(config);
   return { ...config, recipient, id: String(row.id), reference: "connection:" + row.id, name: String(row.name),
     revision: Number(row.revision), enabled: Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
     local: config.provider !== "a2a" && isLocal(config.endpoint), budgetMicros: Number(row.budget_micros), spentMicros: Number(row.spent ?? 0),
@@ -90,18 +95,35 @@ export class ModelConnections {
     this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(randomUUID(),project,target,actor,action,revision,new Date().toISOString());
   }
+  // Legacy rows carry the immutable peer id and card hash. Enrich a transient
+  // view for consent and settings without changing config_json or its revision.
+  private present(project: string, rows: Fields[]): Connection[] {
+    const connections = rows.map(decode);
+    const legacy = connections.filter(c => c.provider === "a2a" && c.skillId === undefined);
+    if (!legacy.length) return connections;
+    const registrations = new Map(this.db.prepare(`SELECT id, skill_id, tenant, interface_url, card_sha256
+      FROM a2a_remotes WHERE project_id=?`).all(project).map(row => [String(row.id),row]));
+    for (const c of legacy) {
+      const peer = registrations.get(c.model);
+      if (c.provider !== "a2a" || !peer || peer.interface_url !== c.endpoint || peer.card_sha256 !== c.upstream) continue;
+      c.skillId = String(peer.skill_id);
+      c.tenant = typeof peer.tenant === "string" && peer.tenant ? peer.tenant : null;
+      c.recipient = describeRecipient(c);
+    }
+    return connections;
+  }
   list(project: string) {
-    return this.db.prepare(`SELECT c.*, COALESCE((SELECT SUM(charged_micros) FROM model_calls x
+    return this.present(project, this.db.prepare(`SELECT c.*, COALESCE((SELECT SUM(charged_micros) FROM model_calls x
       WHERE x.project_id = c.project_id AND x.connection_id = c.id),0) AS spent
-      FROM model_connections c WHERE c.project_id = ? ORDER BY c.name`).all(project).map(decode);
+      FROM model_connections c WHERE c.project_id = ? ORDER BY c.name`).all(project));
   }
   summary(project: string) {
     const budget = this.db.prepare("SELECT * FROM model_budgets WHERE project_id = ?").get(project);
     const connections = this.list(project);
     const remotes = this.a2aPolicy ? this.store.listA2ARemotes(project).flatMap(r=>{
-      if (!r.enabled || r.allowFileArtifacts || !["none","bearer"].includes(String(r.authMode))
-        || !this.allowlist.includes(String(r.interfaceUrl))) return [];
-      return [{ id:r.id, name:r.name, skill:r.skillName, endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
+      if (!supportsDraft(r) || !this.allowlist.includes(r.interfaceUrl)) return [];
+      return [{ id:r.id, name:r.name, skill:r.skillName, skillId:r.skillId, tenant:r.tenant,
+        endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
     return { connections, remotes, budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
       spentMicros: connections.reduce((n,c)=>n+c.spentMicros,0),
@@ -140,14 +162,22 @@ export class ModelConnections {
       priceMicros: a2a ? integer(body.priceMicros,1) : 0,
       inputMicros: local || a2a ? 0 : integer(body.inputMicros,1,1000000),
       outputMicros: local || a2a ? 0 : integer(body.outputMicros,1,1000000) };
-    if (a2a) requireA2AAgent(this.store,project,config);
     const id = randomUUID();
     return this.store.atomic(()=>{
+      if (config.provider === "a2a") {
+        const remote = requireA2AAgent(this.store,project,config);
+        if ((body.skillId !== undefined && body.skillId !== remote.skillId) ||
+            (body.tenant !== undefined && body.tenant !== remote.tenant)) {
+          throw new Error("Навык или получатель A2A не совпадает с регистрацией");
+        }
+        config.skillId = remote.skillId;
+        config.tenant = remote.tenant;
+      }
       this.db.prepare(`INSERT INTO model_connections(id,project_id,revision,name,config_json,secret_blob,enabled,budget_micros,updated_at)
         VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a),
           local ? 0 : integer(body.budgetMicros,1),new Date().toISOString());
       this.audit(project,actor,"create",id,1);
-      return decode(this.row(project,id));
+      return this.present(project, [this.row(project,id)])[0]!;
     });
   }
   update(project: string, id: string, body: Fields, actor: string) {
@@ -169,7 +199,7 @@ export class ModelConnections {
           new Date().toISOString(),id,project,c.revision);
       if (Number(changed.changes)!==1) throw new ModelRevisionConflict();
       this.audit(project,actor,body.apiKey !== undefined ? "rotate" : body.enabled === false ? "disable" : "update",id,c.revision+1);
-      return decode(this.row(project,id));
+      return this.present(project, [this.row(project,id)])[0]!;
     });
   }
   resolve(project: string, reference: string) {
@@ -177,7 +207,12 @@ export class ModelConnections {
     if (!c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
     if (c.provider==="a2a") {
       if (!this.a2aPolicy) throw new Error("A2A выключен");
-      requireA2AAgent(this.store,project,c);
+      const peer = requireA2AAgent(this.store,project,c);
+      if (c.skillId === undefined) {
+        c.skillId = peer.skillId;
+        c.tenant = peer.tenant;
+        c.recipient = describeRecipient(c);
+      }
     }
     approvedEndpoint(c.provider==="a2a" ? "openai-compatible" : c.provider,c.endpoint,this.allowlist);
     return c;
@@ -234,6 +269,17 @@ export class ModelConnections {
           contextSha256(messages),amount,JSON.stringify({ budget }),new Date().toISOString());
     });
   }
+  private reserveDraft(project: string, lease: LeasePayload, c: Connection, register: () => string) {
+    return this.store.atomic(() => {
+      const requestId = register();
+      const details = { model:c.model, provider:c.provider, skillId:c.provider === "a2a" ? c.skillId : undefined, requestId };
+      const changed = this.db.prepare(`UPDATE model_calls SET details_json=?
+        WHERE id=? AND project_id=? AND run_id=? AND stage_id=? AND connection_id=? AND revision=? AND status='reserved'`)
+        .run(JSON.stringify(details),lease.leaseId,project,lease.run.id,lease.stage.id,c.id,c.revision);
+      if (Number(changed.changes) !== 1) throw new Error("Нет резерва для отправки черновика A2A");
+      return requestId;
+    });
+  }
   private settle(project: string, lease: LeasePayload, c: Connection, budget: GenerationBudget | undefined,
     receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked", failure?: unknown) {
     const cost = outcome === "blocked" || c.local ? 0 : receipt?.costMicros ??
@@ -243,7 +289,8 @@ export class ModelConnections {
     const status = outcome === "blocked" ? "blocked"
       : outcome === "failed" ? known === null || !receipt ? "failed_unknown" : "failed_settled"
       : known === null ? "unknown" : "settled";
-    const details = { model: c.model, provider: c.provider, actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
+    const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
+      actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=COALESCE(?,charged_micros),details_json=?
@@ -267,6 +314,7 @@ export class ModelConnections {
     const key = this.keyFor(project,c);
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
     const generation = c.provider === "a2a" ? null : prepareGeneration(c, messages);
+    const draft = c.provider === "a2a" ? prepareA2ADraft(c.skillId, messages) : null;
     this.reserve(project,lease,c,messages,generation?.budget);
     let sent = false;
     let receipt: ModelReceipt | undefined;
@@ -274,10 +322,15 @@ export class ModelConnections {
       const beforeSend = () => {
         this.store.enforceRunIdentities();
         this.authorize(project,lease,c);
-        sent = true;
+        if (c.provider !== "a2a") sent = true;
       };
       const answer = c.provider === "a2a"
-        ? await dispatchA2A(this.store,project,c,lease,messages,beforeSend,signal,this.a2aPolicy!)
+        ? await dispatchA2A(this.store,project,c,lease,draft!,beforeSend,signal,this.a2aPolicy!,register => {
+            const requestId = this.reserveDraft(project,lease,c,register);
+            sent = true;
+            receipt = { provider:"a2a", requestId };
+            return requestId;
+          })
         : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal), usage => {
             if (key && JSON.stringify(usage).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
             receipt = usage;
@@ -287,8 +340,11 @@ export class ModelConnections {
       this.settle(project,lease,c,generation?.budget,answer,"completed");
       return { answer, c };
     } catch(error) {
-      this.settle(project,lease,c,generation?.budget,receipt,sent ? "failed" : "blocked",error);
-      throw error;
+      // Once sent, a missing, ambiguous or rejected draft requires manual
+      // reconciliation. Never pass peer content to the operator as an error.
+      const failure = c.provider === "a2a" && sent ? new ModelContextError("a2a_output") : error;
+      this.settle(project,lease,c,generation?.budget,receipt,sent ? "failed" : "blocked",failure);
+      throw failure;
     }
   }
 }

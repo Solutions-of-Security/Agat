@@ -1,9 +1,10 @@
+import { parseStrictJson } from "./strict-json.js";
 import { contextLimitHints } from "./context-limits.js";
 
 export const DEFAULT_SERVER_WINDOW = 16_384;
 export const MAX_SERVER_WINDOW = 2_000_000;
 
-type GenerationLimit = "model_input" | "model_output" | "incomplete_output";
+type GenerationLimit = "model_input" | "model_output" | "incomplete_output" | "a2a_input" | "a2a_output";
 
 export class ModelContextError extends Error {
   constructor(readonly limit: GenerationLimit) {
@@ -66,31 +67,9 @@ export function checkGenerationUsage(budget: GenerationBudget, usage: {
   }
 }
 
-// JSON.parse keeps only the last value for repeated fields. Once syntax is
-// validated, walk the original keys to reject ambiguous stop/usage receipts.
 export function parseModelJson(body: Uint8Array): unknown {
   try {
-    const source = new TextDecoder("utf-8", { fatal: true }).decode(body);
-    const value: unknown = JSON.parse(source);
-    const objects: Set<string>[] = [];
-    for (let i = 0; i < source.length; i++) {
-      if (source[i] === "{") objects.push(new Set());
-      else if (source[i] === "}") objects.pop();
-      else if (source[i] === '"') {
-        const start = i;
-        while (source[++i] !== '"') {
-          if (source[i] === "\\") i++;
-        }
-        let next = i + 1;
-        while (" \r\n\t".includes(source[next] ?? "\0")) next++;
-        if (source[next] !== ":") continue;
-        const key: string = JSON.parse(source.slice(start, i + 1));
-        const keys = objects.at(-1)!;
-        if (keys.has(key)) incomplete();
-        keys.add(key);
-      }
-    }
-    return value;
+    return parseStrictJson(body);
   } catch {
     return incomplete();
   }

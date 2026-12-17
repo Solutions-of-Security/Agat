@@ -10,7 +10,7 @@ const failure = (e:unknown) => e instanceof Error ? e.message : "Не удало
 
 type Connection = ModelRegistry["connections"][number];
 const remoteKey = (remote: ModelRegistry["remotes"][number]) =>
-  JSON.stringify([remote.id, remote.cardSha256, remote.endpoint, remote.skill]);
+  JSON.stringify([remote.id, remote.cardSha256, remote.endpoint, remote.skillId, remote.tenant, remote.skill]);
 function addresses(registry: ModelRegistry | undefined, provider: string) {
   return (registry?.endpoints ?? []).filter(url => URL.canParse(url)
     && (fixed[provider] ? url === fixed[provider] : !Object.values(fixed).includes(url)));
@@ -65,6 +65,7 @@ function ModelCallHistory({ registry, refresh, busy }: { registry: ModelRegistry
       const reserved = ["reserved", "failed_unknown", "unknown"].includes(call.status);
       const failure = info.contextLimit === "model_input" ? "Превышено окно контекста"
         : info.contextLimit === "model_output" ? "Исчерпан лимит ответа"
+        : info.contextLimit === "a2a_output" ? "Черновик не подтверждён. Сверьте исходящую задачу."
         : info.contextLimit === "incomplete_output" ? "Неполный ответ" : null;
       return <article className="connection-call" key={call.id}>
         <div className="connection-call__main">
@@ -77,9 +78,14 @@ function ModelCallHistory({ registry, refresh, busy }: { registry: ModelRegistry
           <strong>{connection?.local ? "Локальный вызов" : (reserved ? "Резерв " : "") + usd(Number(call.charged_micros))}</strong>
         </div>
         <div>
-          {info.inputTokens != null || info.outputTokens != null
+          {(connection?.provider ?? info.provider) === "a2a" ?
+            <span>{connection?.priceMicros && connection.revision === call.revision
+              ? "Цена за черновик " + usd(connection.priceMicros) : "Черновик A2A"}</span>
+            : info.inputTokens != null || info.outputTokens != null
             ? <span>Вход {info.inputTokens == null ? "—" : number.format(info.inputTokens)} · ответ {info.outputTokens == null ? "—" : number.format(info.outputTokens)}</span>
             : info.totalTokens == null && <span>Нет данных о токенах</span>}
+          {info.provider === "a2a" && (info.actualModel ?? info.skillId) && <small>Навык {info.actualModel ?? info.skillId}</small>}
+          {info.provider === "a2a" && info.requestId && <small>Исходящий вызов {info.requestId}</small>}
           {info.totalTokens != null && <span>Всего {number.format(info.totalTokens)} токенов</span>}
           {info.budget && <small>Окно {number.format(info.budget.contextWindow)} · лимит ответа {number.format(info.budget.maxTokens)}</small>}
         </div>
@@ -162,6 +168,7 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
     void perform(async()=>{
       await api.saveModelConnection({name:data.get("name"),provider,model:a2a ? remote?.id : data.get("model"),endpoint:address,
         apiKey:data.get("key"),upstream:a2a ? remote?.cardSha256 : data.get("upstream"),
+        ...(a2a && remote ? {skillId:remote.skillId, tenant:remote.tenant} : {}),
         contextWindow:a2a?undefined:Number(data.get("contextWindow")),
         maxTokens:a2a?undefined:Number(data.get("maxTokens")),priceMicros:micros(data,"price"),
         inputMicros:Number(data.get("input")),outputMicros:Number(data.get("output")),budgetMicros:micros(data,"budget")});
@@ -186,7 +193,7 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       {a2a ? registry?.remotes.length ? <label className="field"><span>Внешний агент и навык</span>
         <select value={remote && endpoint ? endpoint : ""} disabled={busy} required onChange={event=>setEndpoint(event.target.value)}>
           <option value="" disabled>Выберите агента</option>
-          {registry.remotes.map(r=><option value={remoteKey(r)} key={r.id}>{r.name} · {r.skill} · {r.endpoint}</option>)}
+          {registry.remotes.map(r=><option value={remoteKey(r)} key={r.id}>{[r.name, r.skill, r.skillId, r.tenant, r.endpoint].filter(Boolean).join(" · ")}</option>)}
         </select></label> : <p>Добавьте текстового агента в разделе A2A и разрешите его адрес в AGAT_MODEL_ENDPOINTS.</p>
         : endpoints.length ? <label className="field"><span>Разрешённый адрес</span><select value={address} disabled={busy} required onChange={event=>setEndpoint(event.target.value)}>
         {!address && <option value="" disabled>Выберите адрес</option>}
@@ -213,7 +220,9 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
     {notice && <p role="status">{notice}</p>}
     {(!registry || outdated) && error && <button className="button button--secondary" disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>}
     {registry?.connections.map(c=><div className="connection-row" key={c.id}>
-      <div><strong>{c.name}</strong><small>{c.provider} · {c.model} · версия {c.revision} · {c.enabled?"включено":"отключено"}</small>
+      <div><strong>{c.name}</strong><small>{c.provider === "a2a" ? "A2A · " + (c.skillId ? c.endpoint : c.model) : c.provider + " · " + c.model} · версия {c.revision} · {c.enabled?"включено":"отключено"}</small>
+        {c.provider === "a2a" && c.skillId && <small>Навык {c.skillId}{c.tenant ? " · "+c.tenant : ""}</small>}
+        {c.provider === "a2a" && c.priceMicros != null && <small>Цена за черновик {usd(c.priceMicros)}</small>}
         {c.provider !== "a2a" && <small>Окно {number.format(c.contextWindow ?? 16384)} · лимит ответа {number.format(c.maxTokens)} токенов</small>}
         {c.provider !== "a2a" && c.maxTokens >= (c.contextWindow ?? 16384) &&
           <small className="connection-call__failure">Ответ занимает всё окно. Исправьте лимиты до запуска.</small>}

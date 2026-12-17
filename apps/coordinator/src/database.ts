@@ -854,11 +854,17 @@ function normalizeProjectId(value: unknown): string {
   return value;
 }
 
+// Reject text that would be changed on the way through SQLite or PostgreSQL.
+function checkStoredText(value: string, field: string): void {
+  if (/[\u0000\uD800-\uDFFF]/u.test(value)) throw new Error(`Некорректный текст в поле «${field}»`);
+}
+
 function requiredAgentText(value: unknown, field: string, maxLength: number): string {
   if (typeof value !== "string") throw new Error(`${field} должен быть строкой`);
   const normalized = value.trim();
   if (!normalized) throw new Error(`${field} обязателен`);
   if (normalized.length > maxLength) throw new Error(`${field}: максимум ${maxLength} символов`);
+  checkStoredText(normalized, field);
   return normalized;
 }
 
@@ -7474,7 +7480,7 @@ export class AgatStore {
     return row ? decryptJson(row.auth_blob, this.credentialsKey) as A2ARemoteAuthMaterial : null;
   }
 
-  listA2ARemotes(projectId = "default"): Array<Record<string, unknown>> {
+  listA2ARemotes(projectId = "default") {
     const project = normalizeProjectId(projectId);
     return (this.db.prepare(`
       SELECT r.*,
@@ -11469,6 +11475,7 @@ export class AgatStore {
       const processInput = input.input.trim();
       if (!processInput) throw new Error("Входные данные процесса обязательны");
       if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
+      checkStoredText(processInput, "Входные данные процесса");
       const knowledgeCollectionIds = options.knowledgeCollectionIds;
       const process = this.db.prepare("SELECT * FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
       if (!process) return null;
@@ -12081,6 +12088,7 @@ export class AgatStore {
     if (!name || !runInput) throw new Error("Название и входные данные обязательны");
     if (name.length > 120) throw new Error("Название запуска: максимум 120 символов");
     if (runInput.length > 100_000) throw new Error("Входные данные запуска: максимум 100000 символов");
+    checkStoredText(runInput, "Входные данные запуска");
 
     const requestedAgentIds = input.agentIds?.length ? input.agentIds : ["collector", "analyst", "editor"];
     const knownAgents = this.knownAgentIds(project);

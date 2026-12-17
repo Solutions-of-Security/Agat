@@ -5,6 +5,7 @@ import http, { type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   buildA2AAgentCard,
@@ -21,6 +22,7 @@ import {
 } from "../src/a2a-transport.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
+import { runServerModel } from "../src/model-executor.js";
 import { createCoordinatorServer } from "../src/server.js";
 import type { A2ARemoteConnection } from "../src/types.js";
 
@@ -57,13 +59,15 @@ afterEach(async () => {
   while (artifactDirs.length) fs.rmSync(artifactDirs.pop()!, { recursive: true, force: true });
 });
 
-function createStore(): AgatStore {
+function createStore(modelEndpoints: string[] = []): AgatStore {
   const artifactsDir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-a2a-interop-"));
   artifactDirs.push(artifactsDir);
   const store = new AgatStore(":memory:", {
     seedDemo: false,
     artifactsDir,
     credentialsKey: "a2a-interop-test-key",
+    modelEndpoints,
+    modelA2APolicy: loopbackPolicy,
   });
   stores.push(store);
   return store;
@@ -87,6 +91,70 @@ const loopbackPolicy: A2AOutboundPolicy = {
 };
 
 describe("A2A 1.4 interoperability", () => {
+  it("delivers one complete paid draft between Agat stores without echoing large history", async () => {
+    const peer = createStore();
+    const { endpoint, accessToken } = peer.createA2AEndpoint({
+      agentId: "collector", inputModes: ["text/plain"], outputModes: ["text/plain"],
+      approvalRequired: false, maxInputCharacters: 100_000,
+    });
+    const listener = http.createServer();
+    servers.push(listener);
+    const port = await listen(listener);
+    const origin = "http://127.0.0.1:" + port;
+    const receiver = createCoordinatorServer({
+      ...loadConfig(), host: "127.0.0.1", port, serveWeb: false, adminToken: "",
+      authMode: "legacy", deploymentProfile: "single-user", oidcEnabled: false, mcpEnabled: false,
+      a2aEnabled: true, a2aPublicBaseUrl: origin, a2aOutboundEnabled: false,
+      temporalEnabled: false, localWorkerLauncherEnabled: false,
+    }, peer);
+    servers.push(receiver);
+    const polls: string[] = [];
+    listener.on("request", (request, response) => {
+      if (request.method === "GET" && request.url?.includes("/tasks/")) polls.push(request.url);
+      receiver.emit("request", request, response);
+    });
+    const card = await discoverA2ARemote(origin + "/a2a/v1/endpoints/" + (endpoint as {id:string}).id +
+      "/agent-card.json", undefined, loopbackPolicy);
+    const caller = createStore([card.interfaceUrl]);
+    const remote = caller.createA2ARemote({
+      agentCardUrl: card.agentCardUrl, auth: {mode:"bearer", bearerToken: accessToken},
+    }, card);
+    caller.modelConnections.limits("default", { budgetMicros: 5000, runMicros: 100 }, "owner");
+    const connection = caller.modelConnections.create("default", {
+      provider: "a2a", name: "Peer", model: String(remote.id), endpoint: card.interfaceUrl,
+      upstream: String(remote.cardSha256), priceMicros: 50, budgetMicros: 5000,
+    }, "owner");
+    const writer = caller.createAgent({name:"Writer", model:connection.reference, role:"Editor", systemPrompt:"Draft"});
+    const run = caller.createRun({name:"Draft", input:"я".repeat(99_000), approvalRequired:false,
+      agentIds:[String(writer.id)], publicModelContext:[connection.reference + ":1"]});
+    const worker = peer.registerNode({enrollmentToken:"", name:"Peer", platform:"test", models:["test-model"]});
+    const shutdown = new AbortController();
+    const pending = runServerModel(caller, shutdown.signal);
+    try {
+      let lease = peer.leaseNext(worker.id);
+      for (let i = 0; !lease && i < 200; i++) {
+        await delay(10);
+        lease = peer.leaseNext(worker.id);
+      }
+      assert.ok(lease, "peer did not receive the draft");
+      assert.ok(lease.run.input.includes("я".repeat(99_000)));
+      const text = "Финал🙂".padEnd(900_000, "x");
+      peer.completeLease(worker.id, lease.leaseId, text);
+      assert.equal((await pending)?.reason, "lease.completed");
+      assert.ok(polls.length && polls.every(url => url.endsWith("?historyLength=0")));
+      assert.ok(caller.db.prepare("SELECT output FROM stages WHERE run_id = ?").get(run.id)?.output === text);
+      const [task] = caller.listRecentA2AOutboundTasks();
+      assert.equal(caller.listRecentA2AOutboundTasks().length, 1);
+      const calls = caller.modelConnections.summary("default").calls;
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].details.requestId, task.id);
+      assert.equal(calls[0].status, "settled");
+    } finally {
+      shutdown.abort();
+      await pending;
+    }
+  });
+
   it("persists bounded inline files and publishes binary worker artifacts without URL dereference", () => {
     const store = createStore();
     const created = store.createA2AEndpoint({
