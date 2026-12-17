@@ -47,6 +47,7 @@
     "test:developer": "python3 -B -m unittest discover -s sandbox -p test_developer.py",
     "test:ollama-providers": "node --import tsx --test apps/coordinator/test/integration/model-providers.test.ts",
     "test:report-assessment": "node --import tsx --test apps/coordinator/test/integration/report-assessment.test.ts",
+    "test:ollama-table-recall": "node --import tsx --test apps/coordinator/test/integration/report-table-recall.test.ts",
     "test:ollama-report": "node --import tsx --test apps/coordinator/test/integration/report-pilot-ollama.test.ts",
     "test:ollama-routing": "node --import tsx --test apps/coordinator/test/integration/data-policy-ollama.test.ts",
     "test:temporal": "npm run test --workspace @agat/temporal-worker",

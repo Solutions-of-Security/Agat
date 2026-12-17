@@ -1,0 +1,220 @@
+{
+  "model": "embeddinggemma:latest",
+  "modelSha256": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1",
+  "chunkSize": 1200,
+  "overlap": 160,
+  "candidates": "synthetic",
+  "generation": false,
+  "observations": [
+    {
+      "format": "csv",
+      "rows": 401,
+      "chunks": 50,
+      "cellRanks": {
+        "A1": 11,
+        "B1": 11,
+        "C1": 11,
+        "A125": 6,
+        "B125": 6,
+        "C125": 6,
+        "A370": 29,
+        "B370": 29,
+        "C370": 29
+      },
+      "extractionSha256": "18ed725b312d1698c2e481031db59719eeda1ffe079d86c4f4fc021428dad278",
+      "querySha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+      "dimensions": 768,
+      "vectorsSha256": "119db789fc135e4838a859fb1192731f3bddd4335263abdc042a46d8563251d6",
+      "trials": [
+        {
+          "topK": 2,
+          "cosine": {
+            "ordinals": [
+              12,
+              49
+            ],
+            "cells": []
+          },
+          "selected": {
+            "ordinals": [
+              12,
+              49
+            ],
+            "cells": []
+          }
+        },
+        {
+          "topK": 3,
+          "cosine": {
+            "ordinals": [
+              12,
+              49,
+              11
+            ],
+            "cells": []
+          },
+          "selected": {
+            "ordinals": [
+              0,
+              14,
+              45
+            ],
+            "cells": [
+              "A1",
+              "B1",
+              "C1",
+              "A125",
+              "B125",
+              "C125",
+              "A370",
+              "B370",
+              "C370"
+            ]
+          }
+        },
+        {
+          "topK": 6,
+          "cosine": {
+            "ordinals": [
+              12,
+              49,
+              11,
+              15,
+              24,
+              14
+            ],
+            "cells": [
+              "A125",
+              "B125",
+              "C125"
+            ]
+          },
+          "selected": {
+            "ordinals": [
+              0,
+              14,
+              45,
+              12,
+              49,
+              11
+            ],
+            "cells": [
+              "A1",
+              "B1",
+              "C1",
+              "A125",
+              "B125",
+              "C125",
+              "A370",
+              "B370",
+              "C370"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "format": "xlsx",
+      "rows": 401,
+      "chunks": 62,
+      "cellRanks": {
+        "A1": 61,
+        "B1": 61,
+        "C1": 61,
+        "A125": 22,
+        "B125": 22,
+        "C125": 22,
+        "A370": 12,
+        "B370": 12,
+        "C370": 12
+      },
+      "extractionSha256": "03d47da70617103924b8efd009bb9a33e925d5d6241c22549464e203d3e40982",
+      "querySha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+      "dimensions": 768,
+      "vectorsSha256": "bfdc044287b732e740a543dd749b72d2f3e2ef3486db98d76280f67f57f88aa7",
+      "trials": [
+        {
+          "topK": 2,
+          "cosine": {
+            "ordinals": [
+              15,
+              19
+            ],
+            "cells": []
+          },
+          "selected": {
+            "ordinals": [
+              15,
+              19
+            ],
+            "cells": []
+          }
+        },
+        {
+          "topK": 3,
+          "cosine": {
+            "ordinals": [
+              15,
+              19,
+              14
+            ],
+            "cells": []
+          },
+          "selected": {
+            "ordinals": [
+              0,
+              18,
+              56
+            ],
+            "cells": [
+              "A1",
+              "B1",
+              "C1",
+              "A125",
+              "B125",
+              "C125",
+              "A370",
+              "B370",
+              "C370"
+            ]
+          }
+        },
+        {
+          "topK": 6,
+          "cosine": {
+            "ordinals": [
+              15,
+              19,
+              14,
+              47,
+              55,
+              31
+            ],
+            "cells": []
+          },
+          "selected": {
+            "ordinals": [
+              0,
+              18,
+              56,
+              15,
+              19,
+              14
+            ],
+            "cells": [
+              "A1",
+              "B1",
+              "C1",
+              "A125",
+              "B125",
+              "C125",
+              "A370",
+              "B370",
+              "C370"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

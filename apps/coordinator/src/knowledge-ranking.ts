@@ -1,19 +1,24 @@
 import { cosineSimilarity, normalizeEmbeddingVector, normalizeKnowledgeSearchMaxCandidates } from "./knowledge.js";
+import type { TableComparison } from "./business-report-table.js";
+import { TableCandidateSelection } from "./knowledge-table-ranking.js";
 
 export interface KnowledgeRankingOptions {
   vector: number[];
   topK: number;
   maxCandidates?: number;
+  table?: TableComparison;
 }
 
 export interface RankedKnowledgeCandidate {
   candidate: Record<string, unknown>;
   score: number;
+  tableCell?: true;
 }
 
 /** Same float64 scorer for SQLite and the PostgreSQL I/O worker. */
 export class KnowledgeCandidateRanker {
-  readonly results: RankedKnowledgeCandidate[] = [];
+  private readonly ranked: RankedKnowledgeCandidate[] = [];
+  private readonly table?: TableCandidateSelection;
   private readonly vector: number[];
   private readonly topK: number;
   private readonly maxCandidates: number;
@@ -26,6 +31,11 @@ export class KnowledgeCandidateRanker {
       throw new Error("Retrieval topK должен быть целым числом от 1 до 20");
     }
     this.topK = options.topK;
+    if (options.table) this.table = new TableCandidateSelection(options.table);
+  }
+
+  get results(): RankedKnowledgeCandidate[] {
+    return this.table?.select(this.ranked) ?? this.ranked;
   }
 
   add(candidate: Record<string, unknown>): void {
@@ -48,11 +58,15 @@ export class KnowledgeCandidateRanker {
       throw new Error("Индекс embeddings не позволяет вычислить сходство запроса");
     }
     // Validate even candidates outside topK. Equal scores retain cursor order.
-    if (this.results.length === this.topK && score <= this.results[this.results.length - 1]!.score) return;
+    const outside = this.ranked.length === this.topK && score <= this.ranked[this.ranked.length - 1]!.score;
+    if (!this.table && outside) return;
     const { embedding_json: _embedding, ...metadata } = candidate;
-    const before = this.results.findIndex(current => current.score < score);
-    this.results.splice(before < 0 ? this.results.length : before, 0, { candidate: metadata, score });
-    if (this.results.length > this.topK) this.results.pop();
+    const hit = { candidate: metadata, score };
+    this.table?.add(hit);
+    if (outside) return;
+    const before = this.ranked.findIndex(current => current.score < score);
+    this.ranked.splice(before < 0 ? this.ranked.length : before, 0, hit);
+    if (this.ranked.length > this.topK) this.ranked.pop();
   }
 }
 

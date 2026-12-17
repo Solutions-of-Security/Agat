@@ -1,13 +1,10 @@
-import type { TableDocument } from "./business-report-table.js";
+import { TABLE_MAX_CHARACTERS, TABLE_MAX_FILES, type TableDocument } from "./business-report-table.js";
 import type { KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
 import { KNOWLEDGE_CSV_MEDIA_TYPE, KNOWLEDGE_XLSX_MEDIA_TYPE } from "./knowledge-tables.js";
 import type { DatabaseValue, SyncDatabase } from "./sync-database.js";
 
 // Bound synchronous work in the validation transaction. Exceeding either
 // bound rejects the result instead of checking just a prefix of the scope.
-const maxFiles = 64;
-const maxCharacters = 4_000_000;
-
 export function* tableDocuments(db: SyncDatabase, projectId: string, ids: string[], sheet: string,
   provenance: (row: Record<string, DatabaseValue>) => KnowledgeExtractionProvenance): Generator<TableDocument | null> {
   if (!ids.length) { yield null; return; }
@@ -23,8 +20,8 @@ export function* tableDocuments(db: SyncDatabase, projectId: string, ids: string
     JOIN knowledge_collections c ON c.id = d.collection_id
     WHERE c.project_id = ? AND d.collection_id IN (${placeholders})
       AND (d.original_sha256 IS NOT NULL OR d.original_base64 IS NOT NULL) AND d.media_type IN (${types.map(() => "?").join(",")})
-    ORDER BY d.id LIMIT ${maxFiles + 1} ${db.dialect === "postgresql" ? "FOR SHARE OF d" : ""}`).all(projectId, ...ids, ...types);
-  if (files.length > maxFiles) { yield null; return; }
+    ORDER BY d.id LIMIT ${TABLE_MAX_FILES + 1} ${db.dialect === "postgresql" ? "FOR SHARE OF d" : ""}`).all(projectId, ...ids, ...types);
+  if (files.length > TABLE_MAX_FILES) { yield null; return; }
 
   // Read at most one extracted file at a time. Never load original bytes.
   const read = db.prepare(`SELECT d.id, d.media_type, d.content, d.content_sha256, d.original_sha256,
@@ -33,7 +30,7 @@ export function* tableDocuments(db: SyncDatabase, projectId: string, ids: string
     WHERE c.project_id = ? AND d.collection_id = ? AND d.id = ? AND d.status = 'ready'
       AND d.original_base64 IS NOT NULL AND d.original_base64 <> ''
       AND d.extraction_state IN ('scope_recorded', 'accepted_text')`);
-  let remaining = maxCharacters;
+  let remaining = TABLE_MAX_CHARACTERS;
   for (const file of files) {
     const collectionId = String(file.collection_id), documentId = String(file.id);
     const row = read.get(projectId, collectionId, documentId) as Record<string, DatabaseValue> | undefined;
