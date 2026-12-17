@@ -55,9 +55,13 @@ npm run k8s:up
 1. проверит `docker-desktop` и готовность node;
 2. создаст namespace, application Secret с отдельными Artifact Store keys и coordinator PostgreSQL Secret при первом запуске;
 3. соберёт пять образов под архитектуру Kubernetes node: coordinator/web, model worker, Temporal worker, WASI sandbox и MinIO;
-4. при upgrade остановит coordinator replicas, применит Kustomize, после пересборки перезапустит существующий MinIO, дождётся его readiness и bucket/role-bootstrap/schema/admission Jobs;
-5. только после schema v25 marker и versioned bucket поднимет PostgreSQL runtime, Keycloak, Temporal, coordinator, Temporal worker, SearXNG, model worker и Kong;
+4. при обновлении остановит координатор и дождётся удаления его подов. Применит временные манифесты с нулём реплик координатора. Запустит службы хранения и задания подготовки хранилища, ролей и базы данных.
+5. дождётся допуска [текущей схемы](./postgresql-migration-job-runtime-role.md) и включения версий в хранилище. Применит образ и настройки координатора, затем выставит нужное число реплик. Если задание не завершится успешно, координатор останется остановленным.
 6. проверит Kong `/api/v1/health`, OIDC discovery и Temporal UI через localhost.
+
+Для обновления используйте `npm run k8s:up`. При прямом применении исходного Deployment две реплики могут увидеть допуск от предыдущей установки той же версии до старта задания миграции.
+
+Суффикс `v25` входит в имя задания Kubernetes. Номер схемы берётся из последней записи `agat_schema_migrations`. Перед стартом проверяются версия, контракт и статус `passed`. Старая успешная запись при более новой миграции не даёт допуска.
 
 Чистый namespace сразу использует PostgreSQL и две coordinator replicas. При обнаружении существующего SQLite coordinator скрипт завершится до apply/build: state migrator существует, но намеренно не запускается автоматически без maintenance/reconciliation. После [offline migration](./sqlite-postgresql-migration.md) можно подтвердить authority cutover:
 

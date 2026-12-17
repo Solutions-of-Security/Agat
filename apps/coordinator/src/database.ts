@@ -17,6 +17,7 @@ import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { SyncDatabase } from "./sync-database.js";
+import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
   unavailableDecision, validateDecisionShadowResult, type DecisionShadowLease,
   type DecisionShadowConfig, type DecisionShadowObservation } from "./local-decisions.js";
@@ -291,8 +292,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 40;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-report-usage-receipts-v40";
+export const POSTGRES_SCHEMA_VERSION = 41;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-project-names-v41";
 
 // Prepared file bytes belong only to the sanitization, approval and replay paths.
 const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
@@ -1345,6 +1346,7 @@ export class AgatStore {
         if (this.postgresSchemaMode === "migration") {
           this.transaction(() => {
             this.db.exec("SELECT pg_advisory_xact_lock(867530901);");
+            this.checkPostgresSchemaVersion();
             this.migrate();
             this.migrateFleetHa();
           });
@@ -1353,8 +1355,7 @@ export class AgatStore {
         }
       } else {
         this.configure();
-        this.migrate();
-        this.migrateFleetHa();
+        this.migrateSqlite();
       }
       if (this.artifactStoreDriver === "s3" && !this.artifactObjectStore) {
         this.artifactObjectStore = new S3ArtifactObjectStoreSync(options.artifactS3!);
@@ -1434,6 +1435,27 @@ export class AgatStore {
       this.db.exec("PRAGMA journal_mode = WAL;");
     } catch {
       // In-memory databases and some read-only filesystems do not support WAL.
+    }
+  }
+
+  private migrateSqlite(): void {
+    const rebuild = needsProjectNameMigration(this.db);
+    // The SQLite foreign_keys switch has no effect once a transaction has begun.
+    // Disable cascades only for the legacy parent-table rebuild, then validate before commit.
+    if (rebuild) this.db.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
+    try {
+      this.transaction(() => {
+        const version = Number(this.db.prepare("PRAGMA user_version").get()?.user_version);
+        if (version > POSTGRES_SCHEMA_VERSION) throw new Error(`SQLite schema v${version} новее поддерживаемой версии`);
+        this.migrate();
+        this.migrateFleetHa();
+        verifySqliteProjectIndexes(this.db);
+        if (rebuild && this.db.prepare("PRAGMA foreign_key_check").get()) {
+          throw new Error("Перенос названий по проектам остановлен. Проверьте внешние ключи SQLite");
+        }
+      });
+    } finally {
+      if (rebuild) this.db.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
     }
   }
 
@@ -1603,18 +1625,7 @@ export class AgatStore {
         created_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS processes (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-        description TEXT NOT NULL DEFAULT '',
-        is_template INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT 'draft',
-        draft_graph_json TEXT NOT NULL,
-        published_version INTEGER NOT NULL DEFAULT 0,
-        has_unpublished_changes INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        published_at TEXT
+      CREATE TABLE IF NOT EXISTS processes (${projectTableColumns.processes}
       );
 
       CREATE TABLE IF NOT EXISTS business_report_decisions (
@@ -1796,15 +1807,7 @@ export class AgatStore {
         PRIMARY KEY(webhook_id, idempotency_key)
       );
 
-      CREATE TABLE IF NOT EXISTS credentials (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-        type TEXT NOT NULL,
-        secret_blob TEXT NOT NULL,
-        fields_json TEXT NOT NULL DEFAULT '[]',
-        scope_json TEXT NOT NULL DEFAULT '{"kind":"project","serverNamespaces":[],"toolPatterns":[],"risks":["read","write","destructive","unknown"],"allowCatalog":true,"expiresAt":null}',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS credentials (${projectTableColumns.credentials}
       );
 
       CREATE TABLE IF NOT EXISTS mcp_servers (
@@ -2668,6 +2671,7 @@ export class AgatStore {
   }
 
   private migrateFleetHa(): void {
+    migrateProjectNames(this.db);
     const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as Row[];
     if (!projectColumns.some((column) => column.name === "home_region")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN home_region TEXT NOT NULL DEFAULT 'local';");
@@ -3243,24 +3247,30 @@ export class AgatStore {
     return sha256Text(canonicalJson(rows));
   }
 
-  private validatePostgresSchema(requireAdmission: boolean): void {
+  private checkPostgresSchemaVersion(): Row | undefined {
     const presence = this.db.prepare(`
       SELECT to_regclass(format('%I.%I', current_schema(), 'agat_schema_migrations')) IS NOT NULL AS present
     `).get() as Record<string, unknown> | undefined;
-    if (presence?.present !== true) {
-      throw new Error(`PostgreSQL schema v${POSTGRES_SCHEMA_VERSION} не применена отдельной migration Job`);
-    }
+    if (presence?.present !== true) return undefined;
     const marker = this.db.prepare(`
       SELECT version, contract_id, manifest_sha256, admission_status,
         admission_report_sha256, admission_checked_at
       FROM agat_schema_migrations
-      WHERE version = ?
-    `).get(POSTGRES_SCHEMA_VERSION) as Row | undefined;
-    if (!marker) {
-      throw new Error(`PostgreSQL schema v${POSTGRES_SCHEMA_VERSION} не применена отдельной migration Job`);
+      ORDER BY version DESC LIMIT 1
+    `).get() as Row | undefined;
+    if (marker && Number(marker.version) > POSTGRES_SCHEMA_VERSION) {
+      throw new Error(`PostgreSQL schema v${marker.version} новее поддерживаемой версии`);
     }
-    if (String(marker.contract_id) !== POSTGRES_SCHEMA_CONTRACT) {
+    if (marker && Number(marker.version) === POSTGRES_SCHEMA_VERSION && marker.contract_id !== POSTGRES_SCHEMA_CONTRACT) {
       throw new Error("PostgreSQL schema contract не совпадает с runtime release");
+    }
+    return marker;
+  }
+
+  private validatePostgresSchema(requireAdmission: boolean): void {
+    const marker = this.checkPostgresSchemaVersion();
+    if (!marker || Number(marker.version) !== POSTGRES_SCHEMA_VERSION) {
+      throw new Error(`PostgreSQL schema v${POSTGRES_SCHEMA_VERSION} не применена отдельной migration Job`);
     }
     const actualManifest = this.postgresSchemaManifestSha256();
     if (String(marker.manifest_sha256) !== actualManifest) {
@@ -4343,8 +4353,8 @@ export class AgatStore {
     const postgresSchema = this.stateStoreDriver === "postgresql"
       ? this.db.prepare(`
           SELECT version, contract_id, admission_status, admission_report_sha256, admission_checked_at
-          FROM agat_schema_migrations WHERE version = ?
-        `).get(POSTGRES_SCHEMA_VERSION) as Row | undefined
+          FROM agat_schema_migrations ORDER BY version DESC LIMIT 1
+        `).get() as Row | undefined
       : undefined;
     return {
       driver: this.stateStoreDriver,
@@ -4925,7 +4935,7 @@ export class AgatStore {
         timestamp,
       );
     } catch (error) {
-      if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      if (error instanceof Error && (error.message.includes("UNIQUE constraint failed") || ("code" in error && error.code === "23505"))) {
         throw new Error("Credentials с таким названием уже существуют");
       }
       throw error;
@@ -4966,7 +4976,7 @@ export class AgatStore {
         id,
       );
     } catch (error) {
-      if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+      if (error instanceof Error && (error.message.includes("UNIQUE constraint failed") || ("code" in error && error.code === "23505"))) {
         throw new Error("Credentials с таким названием уже существуют");
       }
       throw error;

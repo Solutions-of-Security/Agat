@@ -15,7 +15,7 @@
 | 5. Пилот | [Показатели, резервирование и восстановление](./report-pilot.md), [испытания на Qwen3](./report-pilot-trials.md). Экспериментальная v4 прошла 8 из 9 попыток на учебном CSV | Корпус из 40 утверждённых заданий, повторные испытания и работа двух команд в течение двух недель |
 | 6. Агенты | [Выбор факта и срока хранения в принятом отчёте](./report-pilot.md), [A2A для черновиков](./a2a-agent.md), [адаптеры моделей](./model-connections.md) | Согласование внешнего исполнителя и подтверждение полезности памяти |
 
-Для этой версии требуется [схема 40](./postgresql-migration-job-runtime-role.md). Схема 39 добавила индекс журнала решений. В схеме 40 появился журнал использования отчётов.
+Для этой версии требуется [схема 41](./postgresql-migration-job-runtime-role.md). Схема 39 добавила индекс журнала решений. В схеме 40 появился журнал использования отчётов. В схеме 41 уникальность имён процессов и реквизитов проверяется в пределах проекта. В [установке Kubernetes](./kubernetes-docker-desktop.md) проверяется допуск последней версии. Скрипт `k8s:up` удерживает ноль реплик координатора до успешного выполнения задания, включая повторную установку той же версии.
 
 ## Основания плана
 
@@ -358,7 +358,7 @@ Web/PWA остаётся control surface и не обещает надёжный
 
 - **Готово, этап 1:** canonical offline SQLite→PostgreSQL migrator, artifact backfill, reconciliation/verify report и rehearsal rollback;
 - **Готово, этап 2:** отдельная migration Job/role, catalog drift gate, DDL-free runtime role и connection admission/load testing;
-- **Готово, этап 3:** managed multi-AZ/PITR evidence gate, DR canaries (введены в v22, текущая schema v25), фактический physical restore/failover rehearsal и HMAC-sealed RPO/RTO/SLO evaluation; каждый production cluster всё равно обязан пройти собственную provider qualification;
+- **Готово, этап 3:** managed multi-AZ/PITR evidence gate, DR canaries (введены в v22, сохранены в последующих схемах), фактический physical restore/failover rehearsal и HMAC-sealed RPO/RTO/SLO evaluation; каждый production cluster всё равно обязан пройти собственную provider qualification;
 - **Готово, этап 4:** versioned S3-compatible artifact authority, conditional PUT/HEAD reconciliation, cross-replica verified cache, retention/legal hold, exact-version delete outbox, safe lifecycle merge и bounded BYTEA backfill;
 - **Готово, этап 5:** residency-aware whole-cell region-loss DR без active-active writes: sealed PostgreSQL/S3/Temporal evidence, residency policy, four-eyes, snapshot-bound activation, monotonic write epoch и safe failback;
 - **Готово, этап 6:** verified OCI/SLSA provenance admission с отдельным trust root, one-time SPIFFE-compatible runtime attestation и refresh; exact SIEM batch acknowledgement, bounded retry, redacted retained DLQ, RBAC replay/resolve и operational retention.
@@ -506,7 +506,7 @@ ID ниже обозначают roadmap-эпики. Перед разработ
 - [x] [Проверка ревизии черновика в API](./api.md#процессы). В SQLite проверены устаревшие запросы и откат, на двух репликах PostgreSQL проверены четыре пары одновременных сохранений и публикаций. Старые клиенты без ревизии остаются без этой защиты.
 - [x] [Конфликт изменения черновика в редакторе](./processes.md#если-черновик-изменили-в-другой-вкладке). Проверены две вкладки, конфликт между сохранением и публикацией, скачивание локальных правок и восстановление после сбоя.
 - [x] [Именованные команды CLI и MCP](./programmatic-access.md#публикация-проверенного-черновика) проверяют ревизию при сохранении и публикации. Проверены вызов с одним ID, роли, два варианта MCP, старый сервер и схема OpenAPI.
-- [ ] Устранить глобальную уникальность названий процессов и реквизитов подключения в SQLite и проверить PostgreSQL. Проверить одинаковые имена в независимых проектах, запрет повтора внутри проекта, сохранность связей и зашифрованных полей при обновлении.
+- [x] [Названия процессов и реквизитов в пределах проекта](./api.md#имена-процессов-и-реквизитов-в-схеме-41). Проверены SQLite, PostgreSQL с RLS, обновление с версии 40, откат и перенос между движками. Сравнение регистра вне ASCII зависит от базы и локали.
 - [ ] Реальные iOS/Android устройства, keyboard-only и screen-reader проходы; проверить все пять ролей, read-only состояния, возврат фокуса и deep links.
 - [ ] Новый запуск через настоящий coordinator/worker/LLM: ввод → знания → генерация → approval → результат/download; отдельно проверить ошибки embeddings/model и исчезновение worker. Существующий `test:ollama-rag` использовать как часть evidence, а не замену проверки полного пользовательского пути.
 - [x] UX-111. Сроки, отказ, продление аренды и два одновременных голоса с разными тестовыми субъектами проверены на стенде.

@@ -4,7 +4,7 @@
 
 Production HA-cell использует внешний managed PostgreSQL 17 как единственный state authority. Release gate принимает endpoint только при свежем provider evidence о нескольких availability zones, хотя бы одном здоровом synchronous standby, automatic failover, private encrypted endpoint и непрерывном PITR. Репозиторий не изображает облачного control plane: provision/failover/restore выполняет выбранный managed provider, а Agat независимо проверяет topology, application schema, фактические canaries и измеренные RPO/RTO/SLO.
 
-Этап включает executable contract, DR canaries, введённые schema v22 и сохранённые в текущей v25, HMAC-sealed evidence, Kubernetes preflight Job и физический disposable rehearsal. Он не объявляет конкретный production cluster квалифицированным без provider snapshot и выполненных именно на нём restore/failover drills. Такой cluster остаётся deployment gate, а не скрытым допущением релиза.
+Этап включает executable contract, DR canaries, введённые schema v22 и сохранённые в текущей версии, HMAC-sealed evidence, Kubernetes preflight Job и физический disposable rehearsal. Он не объявляет конкретный production cluster квалифицированным без provider snapshot и выполненных именно на нём restore/failover drills. Такой cluster остаётся deployment gate, а не скрытым допущением релиза.
 
 ## AS-IS
 
@@ -36,8 +36,8 @@ flowchart LR
 | `apps/coordinator/src/postgres-resilience.ts` | evidence schema v1 | topology/PITR/SLO policy, checkpoint и verification semantics |
 | `deploy/k8s/production/postgres-resilience-policy.json` | policy v1 | production objectives и approval roles |
 | `scripts/test-postgres-physical-dr.sh` | PostgreSQL 17.6 | actual streaming promotion и named restore-point PITR rehearsal |
-| `agat_schema_migrations` | schema v25 | runtime manifest/admission contract |
-| `agat_dr_canaries` | introduced v22, current schema v25 | global, tenant-inaccessible restore/failover checkpoints |
+| `agat_schema_migrations` | [текущая схема](./postgresql-migration-job-runtime-role.md) | runtime manifest/admission contract |
+| `agat_dr_canaries` | introduced v22, current schema | global, tenant-inaccessible restore/failover checkpoints |
 | [PostgreSQL 17 continuous archiving и PITR](https://www.postgresql.org/docs/17/continuous-archiving.html) | проверено 2026-08-30 | base backup + непрерывная WAL sequence, recovery target и timelines |
 | [PostgreSQL 17 recovery targets](https://www.postgresql.org/docs/17/runtime-config-wal.html#RUNTIME-CONFIG-WAL-RECOVERY-TARGET) | проверено 2026-08-30 | named/time/LSN target, target action и timeline |
 | [PostgreSQL 17 replication monitoring](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-REPLICATION-VIEW) | проверено 2026-08-30 | sender state и write/flush/replay observations |
@@ -94,7 +94,7 @@ Provider/IaC adapter формирует bounded JSON без credentials:
 - exact SLO policy digest, change ID и approver subjects/roles;
 - для drill — immutable operation ID, source/target cluster и primary identities, start/completion и recovery target.
 
-Gate дополнительно наблюдает сам runtime endpoint: read-write primary, TLS session, data checksums, `wal_level`, durable `synchronous_commit`, DDL-free role, schema v25/admission marker и `agat_dr_canaries`. Provider assertion не может заменить database observation, а database observation не может доказать provider topology — нужны обе стороны.
+Gate дополнительно наблюдает сам runtime endpoint: read-write primary, TLS session, data checksums, `wal_level`, durable `synchronous_commit`, DDL-free role, версию последней миграции, контракт и результат допуска и `agat_dr_canaries`. Provider assertion не может заменить database observation, а database observation не может доказать provider topology — нужны обе стороны.
 
 `AGAT_DR_ALLOW_INSECURE_LOCAL=true` существует только для disposable CLI integration и принимается лишь для `localhost`, `127.0.0.1` или `::1`. Report сохраняет фактический `databaseObservation.tls=false`; production Job не задаёт override и всегда использует `verify-full` с mounted CA.
 
@@ -109,7 +109,7 @@ HMAC обеспечивает integrity внутри operational trust domain, �
 ## Release preflight runbook
 
 1. Provider/IaC создаёт свежий evidence JSON и SLO approval для exact policy digest.
-2. Runtime schema v25 уже применена отдельной migration Job; coordinator replicas ещё не получают traffic.
+2. [Схема текущей версии](./postgresql-migration-job-runtime-role.md) уже применена отдельной migration Job; coordinator replicas ещё не получают traffic.
 3. Создайте отдельный evidence key и Kubernetes Secrets `agat-postgres-secrets`, `agat-postgres-resilience-evidence`, ConfigMap `agat-production-cell`.
 4. Примените production gate и сохраните immutable Job log/HMAC report в change evidence.
 5. Только passing report разрешает coordinator rollout. `haReady` приложения не заменяет этот gate.
@@ -239,7 +239,7 @@ npm run fleet:postgres-resilience -- evaluate-slo \
 | SLO window/drill stale | SLO report fail | не обнулять error budget; провести drills/получить полное окно |
 | новый policy digest | старое approval недействительно | два distinct approver подтверждают exact digest |
 
-Rollback application release выполняется только на schema-compatible v25 и не откатывает managed failover. После PITR clone production traffic остаётся на source; promote clone в authority относится к отдельному [region-loss/corruption incident runbook](./region-loss-dr.md). Нельзя dual-write source и clone.
+Rollback application release выполняется только на версию, совместимую с установленной схемой и не откатывает managed failover. После PITR clone production traffic остаётся на source; promote clone в authority относится к отдельному [region-loss/corruption incident runbook](./region-loss-dr.md). Нельзя dual-write source и clone.
 
 ## Operations, NFR и observability
 

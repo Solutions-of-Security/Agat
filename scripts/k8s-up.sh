@@ -429,6 +429,9 @@ if ${coordinator_existed}; then
   printf '%s\n' 'Останавливаю coordinator replicas перед exclusive PostgreSQL schema Job...'
   kubectl scale deployment/agat-coordinator --namespace "${namespace}" --replicas=0 >/dev/null
   kubectl rollout status deployment/agat-coordinator --namespace "${namespace}" --timeout=120s >/dev/null
+  # A scaled-down Deployment can still have terminating Pods with live DB connections.
+  kubectl wait --for=delete pod --namespace "${namespace}" --timeout=120s \
+    --selector='app.kubernetes.io/name=agat,app.kubernetes.io/component=coordinator' >/dev/null
 fi
 kubectl delete job/agat-postgres-role-bootstrap-v25 \
   job/agat-postgres-schema-v25 \
@@ -456,6 +459,13 @@ node --input-type=module -e '
   import fs from "node:fs";
   import path from "node:path";
   const [directory, image, replicas] = process.argv.slice(1);
+  // An earlier successful admission for this version must not start new Pods
+  // while the next migration Job is still waiting to run.
+  const deployment = path.join(directory, "coordinator-deployment.yaml");
+  const coordinator = fs.readFileSync(deployment, "utf8");
+  const replicaField = /^  replicas: [0-9]+$/gm;
+  if (coordinator.match(replicaField)?.length !== 1) throw new Error("ожидалось одно поле replicas у координатора");
+  fs.writeFileSync(deployment, coordinator.replace(replicaField, "  replicas: 0"));
   const manifest = path.join(directory, "coordinator-postgres-migration.yaml");
   const source = fs.readFileSync(manifest, "utf8");
   const expected = "image: agat-local/coordinator:1.7.0";

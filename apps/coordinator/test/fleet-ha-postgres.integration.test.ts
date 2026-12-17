@@ -14,8 +14,9 @@ import { once } from "node:events";
 import pg from "pg";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
 
-import { AgatStore, ScheduledStartCancelledError } from "../src/database.js";
+import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
+import { approvalGraph } from "./helpers/programmatic-access.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
@@ -419,9 +420,148 @@ async function embeddingLeaseFixture(replicas = 1, options: { content?: string; 
   }
 }
 
+function deploymentAdmissionQuery() {
+  const deployment = fs.readFileSync(new URL("../../../deploy/k8s/docker-desktop/coordinator-deployment.yaml", import.meta.url), "utf8");
+  const init = deployment.split("- name: wait-for-postgres-schema")[1]?.split("env:")[0];
+  const sql = init?.match(/--command "([^"]+)"/)?.[1];
+  const expected = "SELECT COUNT(*) FROM agat_schema_migrations"
+    + ` WHERE version = ${POSTGRES_SCHEMA_VERSION} AND version = (SELECT MAX(version) FROM agat_schema_migrations)`
+    + ` AND contract_id = '${POSTGRES_SCHEMA_CONTRACT}' AND admission_status = 'passed'`;
+  assert.equal(sql, expected);
+  return expected;
+}
+
+it("waits for the current PostgreSQL admission in the Kubernetes init container", () => {
+  deploymentAdmissionQuery();
+});
+
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("checks the latest PostgreSQL admission before deployment, startup and migration", async () => {
+    const runtime = new pg.Client({ connectionString: systemUrl, ssl: false });
+    // Release the administrative connection before the Job claims its two connections.
+    const changeMarker = async (sql: string, values: (string | number)[]) => {
+      const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
+      try {
+        await migration.connect();
+        assert.equal((await migration.query(sql, values)).rowCount, 1);
+      } finally { await migration.end(); }
+    };
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-admission-"));
+    const contract = "future-" + randomUUID(), future = POSTGRES_SCHEMA_VERSION + 1;
+    const sql = deploymentAdmissionQuery();
+    try {
+      await runtime.connect();
+      const admitted = async () => Number((await runtime.query(sql)).rows[0].count);
+      assert.equal(await admitted(), 1);
+      for (const [version, id, state] of [
+        [35, POSTGRES_SCHEMA_CONTRACT, "passed"],
+        [POSTGRES_SCHEMA_VERSION, "wrong", "passed"],
+        [POSTGRES_SCHEMA_VERSION, POSTGRES_SCHEMA_CONTRACT, "pending"],
+      ]) {
+        const probe = await runtime.query(`WITH agat_schema_migrations(version, contract_id, admission_status)
+          AS (VALUES ($1::integer, $2::text, $3::text)) ${sql}`, [version, id, state]);
+        assert.equal(Number(probe.rows[0].count), 0);
+      }
+      const changeContract = (from: string, to: string) => changeMarker(
+        "UPDATE agat_schema_migrations SET contract_id=$1 WHERE version=$2 AND contract_id=$3",
+        [to, POSTGRES_SCHEMA_VERSION, from],
+      );
+      await changeContract(POSTGRES_SCHEMA_CONTRACT, contract);
+      try {
+        assert.equal(await admitted(), 0);
+        assert.throws(() => store("wrong-contract", artifacts), /schema contract/);
+        await assert.rejects(migratePostgresSchemaAndAdmit(), /schema contract/);
+      } finally {
+        await changeContract(contract, POSTGRES_SCHEMA_CONTRACT);
+      }
+      const observer = new AgatStore(":postgresql:", { ...storeOptions("schema-observer", artifacts), schemaOnly: true });
+      try {
+        await changeMarker(`INSERT INTO agat_schema_migrations
+        (version, contract_id, manifest_sha256, admission_status, applied_at, applied_by)
+        VALUES ($1, $2, $3, 'pending', now(), current_user)`, [future, contract, "f".repeat(64)]);
+        try {
+          const snapshot = observer.stateStoreSnapshot();
+          assert.equal(snapshot.schemaVersion, future);
+          assert.equal(snapshot.schemaContract, contract);
+          assert.equal(snapshot.admissionStatus, "pending");
+          assert.equal(await admitted(), 0);
+          assert.throws(() => store("future-schema", artifacts), /новее поддерживаемой версии/);
+          await assert.rejects(migratePostgresSchemaAndAdmit(), /новее поддерживаемой версии/);
+        } finally {
+          await changeMarker("DELETE FROM agat_schema_migrations WHERE version = $1 AND contract_id = $2", [future, contract]);
+        }
+      } finally {
+        observer.close();
+      }
+      assert.equal(await admitted(), 1);
+    } finally {
+      await runtime.end();
+      fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes process and credential names by tenant after upgrading the v40 constraints", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-names-"));
+    const open = () => new AgatStore(":postgresql:", {
+      ...storeOptions("names-" + suffix, dir), credentialsKey: "names-fixture-" + suffix,
+    });
+    let db: AgatStore | undefined = open();
+    try {
+      const a = "a-" + suffix, b = "b-" + suffix;
+      for (const id of [a, b]) db.createProject({ id, name: id });
+      const proc = { name: "Shared " + suffix, graph: approvalGraph };
+      const credential = { name: "Shared key " + suffix, type: "api_key" as const, data: { apiKey: "synthetic-only" } };
+      const id = String(db.createProcess(proc, a).id);
+      const revision = db.publishProcess(id, a)!.draftRevision;
+      const instance = db.startProcess(id, { input: "Review" }, a)!;
+      const key = String(db.createCredential(credential, a).id);
+      const encrypted = db.db.prepare("SELECT secret_blob FROM credentials WHERE id=?").get(key)?.secret_blob;
+      db.close(); db = undefined;
+      const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
+      try {
+        await migration.connect();
+        await migration.query(`
+          ALTER TABLE processes ADD CONSTRAINT processes_name_key UNIQUE (name);
+          ALTER TABLE credentials ADD CONSTRAINT credentials_name_key UNIQUE (name);
+        `);
+      } finally { await migration.end(); }
+      const upgraded = await migratePostgresSchemaAndAdmit();
+      assert.equal(upgraded.schemaVersion, POSTGRES_SCHEMA_VERSION);
+      assert.equal(upgraded.contractId, POSTGRES_SCHEMA_CONTRACT);
+      db = open();
+      const after = db;
+      assert.equal(after.getProcess(id, a)?.draftRevision, revision);
+      assert.equal(after.getProcessInstance(String(instance.id), a)?.status, "waiting_approval");
+      assert.equal(after.db.prepare("SELECT secret_blob FROM credentials WHERE id=?").get(key)?.secret_blob, encrypted);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(b);
+        assert.equal(after.db.prepare("SELECT id FROM processes WHERE id=?").get(id), undefined);
+        assert.equal(after.db.prepare("SELECT id FROM credentials WHERE id=?").get(key), undefined);
+        assert.notEqual(after.createProcess(proc, b).id, id);
+        assert.notEqual(after.createCredential(credential, b).id, key);
+        assert.throws(() => after.createProcess({ ...proc, name: proc.name.toUpperCase() }, b), /названием/);
+        assert.throws(() => after.createCredential({ ...credential, name: credential.name.toUpperCase() }, b), /названием/);
+      });
+      db.close(); db = undefined;
+      await migratePostgresSchemaAndAdmit();
+      db = open();
+      const copies = db.listProcesses(b), keys = db.listCredentials(b);
+      assert.equal(copies.length, 1);
+      assert.equal(keys.length, 1);
+      assert.equal(copies[0]!.name, proc.name);
+      assert.equal(keys[0]!.name, credential.name);
+      // Leave the fixture compatible with a second run of this legacy DDL test.
+      db.updateProcess(String(copies[0]!.id), { ...proc, name: "Other " + suffix }, b);
+      db.updateCredential(String(keys[0]!.id), { ...credential, name: "Other key " + suffix }, b);
+    } finally {
+      db?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("paginates approval history across replicas within tenant RLS", () => {
