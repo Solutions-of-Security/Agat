@@ -13,13 +13,26 @@ async function create(request) {
 }
 
 async function omitFromList(page, ...ids) {
-  await page.route("**/api/v1/overview", async route => {
-    const response = await route.fetch();
-    const overview = await response.json();
-    overview.runs = overview.runs.filter(run => !ids.includes(run.id));
-    overview.events = overview.events.filter(event => !ids.includes(event.runId));
-    await route.fulfill({ response, json: overview });
-  });
+  // Keep real network requests (including live overview refreshes). Only
+  // narrow the returned window. There is no asynchronous route to tear down.
+  function limitOverview(hidden) {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (response.ok && new URL(response.url).pathname === "/api/v1/overview") {
+        const read = response.json.bind(response);
+        response.json = async () => {
+          const overview = await read();
+          overview.runs = overview.runs.filter(run => !hidden.includes(run.id));
+          overview.events = overview.events.filter(event => !hidden.includes(event.runId));
+          return overview;
+        };
+      }
+      return response;
+    };
+  }
+  await page.addInitScript(limitOverview, ids);
+  if (page.url() !== "about:blank") await page.evaluate(limitOverview, ids);
 }
 
 test("a run link resolves the exact run even when it has not reached the overview", async ({ request, page }) => {
@@ -69,24 +82,35 @@ test("unavailable run links never select a neighbour and a transient failure is 
 test("a late run response cannot replace another link", async ({ request, page }) => {
   const first = await create(request), second = await create(request);
   await omitFromList(page, first.id, second.id);
-  const gate = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  await page.route("**/api/v1/runs/" + first.id, async route => {
-    const response = await route.fetch();
-    started.resolve();
-    await gate.promise;
-    await route.fulfill({ response });
-  });
-  try {
-    await page.goto("/#runs/" + first.id);
-    await started.promise;
-    await expect(page.locator("#active-run")).toContainText("Загружаем запуск");
-    const secondRequest = page.waitForResponse(response => response.url().endsWith("/runs/" + second.id));
-    await page.goto("/#runs/" + second.id);
-    expect((await secondRequest).ok()).toBe(true);
-    await expect(page.locator("#active-run-title")).toHaveText(second.name);
-  } finally { gate.resolve(); }
-  await page.unrouteAll({ behavior: "wait" });
+  // Delay the *decoded* response. A network route can be cancelled when the
+  // effect for A unmounts, which would never test delivery of a late result.
+  await page.addInitScript(id => {
+    const fetch = window.fetch.bind(window);
+    const gate = Promise.withResolvers();
+    window.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (response.ok && new URL(response.url).pathname === "/api/v1/runs/" + id) {
+        const read = response.json.bind(response);
+        response.json = async () => {
+          const run = await read();
+          window.releaseFirst = gate.resolve;
+          await gate.promise;
+          window.deliveredFirst = run.id;
+          return run;
+        };
+      }
+      return response;
+    };
+  }, first.id);
+  await page.goto("/#runs/" + first.id);
+  await page.waitForFunction(() => typeof window.releaseFirst === "function");
+  await expect(page.locator("#active-run")).toContainText("Загружаем запуск");
+  const secondRequest = page.waitForResponse(response => response.url().endsWith("/runs/" + second.id));
+  await page.goto("/#runs/" + second.id);
+  expect((await secondRequest).ok()).toBe(true);
+  await expect(page.locator("#active-run-title")).toHaveText(second.name);
+  await page.evaluate(() => window.releaseFirst());
+  await page.waitForFunction(id => window.deliveredFirst === id, first.id);
   await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   await expect(page.locator("#active-run-title")).toHaveText(second.name);
   await expect(page).toHaveURL(new RegExp("#runs/" + second.id + "$"));
