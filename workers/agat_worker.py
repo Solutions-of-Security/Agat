@@ -30,7 +30,11 @@ from typing import Any, TypedDict
 
 from data_policy import authorize_call, execute_protected, protected_context
 from model_budget import ContextLimitExceeded, EmbeddingBudget, ModelBudget, execution_budgets, parse_embedding_profiles
-from embedding_http import HttpResponseError, request_coordinator_response, request_knowledge_response, request_model_response, request_embedding_response, validate_timeout as validate_embedding_timeout
+from embedding_http import (
+    EmbeddingInputRejected, HttpResponseError, local_ollama_embed_url, request_coordinator_response,
+    request_knowledge_response, request_model_response, request_embedding_response,
+    validate_timeout as validate_embedding_timeout,
+)
 from embedding_transport import validate_idle_timeout as validate_embedding_idle_timeout
 from local_decisions import LocalDecisionClient, PROFILE as DECISION_SHADOW_PROFILE, unavailable as decision_unavailable, validate_decision_url
 
@@ -593,6 +597,41 @@ class CoordinatorClient:
         )
 
 
+def _embedding_items(raw: bytes, model: str, budget: EmbeddingBudget, count: int) -> list[dict[str, Any]]:
+    try:
+        result = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_model_fields)
+    except (ValueError, RecursionError, ContextLimitExceeded):
+        raise RuntimeError("Unexpected embedding response") from None
+    if not isinstance(result, dict) or result.get("error") is not None:
+        raise RuntimeError("Unexpected embedding response")
+    if budget.api == "ollama":
+        vectors = result.get("embeddings")
+        tokens = result.get("prompt_eval_count")
+        # prompt_eval_count is the sum over inputs, not an individual context limit.
+        if (set(result) - {"model", "embeddings", "prompt_eval_count", "total_duration", "load_duration"}
+                or result.get("model") != model or not isinstance(vectors, list) or len(vectors) != count
+                or type(tokens) is not int or not 0 < tokens <= count * budget.window):
+            raise RuntimeError("Unexpected native embedding response")
+        return [{"index": index, "embedding": vector} for index, vector in enumerate(vectors)]
+    data = result.get("data")
+    if not isinstance(data, list) or len(data) != count or "embeddings" in result:
+        raise RuntimeError("Unexpected embedding response")
+    for entry in [result, *data]:
+        if not isinstance(entry, dict) or entry.get("error") is not None:
+            raise RuntimeError("Embedding response contains a malformed item")
+        status = entry.get("status", "completed")
+        if (any(entry.get(field, False) is not False for field in ("partial", "truncated", "incomplete"))
+                or any(entry.get(field, True) is not True for field in ("complete", "done"))
+                or entry.get("incomplete_details") is not None
+                or entry.get("finish_reason", "stop") not in ("stop", "completed")
+                or not ((type(status) is int and status == 200) or
+                        (isinstance(status, str) and status.strip().lower() in ("complete", "completed", "ok", "success", "succeeded")))):
+            raise RuntimeError("Incomplete embedding response")
+    if any("index" in entry for entry in data) and not all("index" in entry for entry in data):
+        raise RuntimeError("Embedding response contains inconsistent indices")
+    return data
+
+
 class LocalModelClient:
     def __init__(
         self,
@@ -611,6 +650,8 @@ class LocalModelClient:
     ) -> None:
         self.model_budgets = dict(model_budgets or {})
         self.embedding_budgets = dict(embedding_budgets or {})
+        if any(profile.api == "ollama" for profile in self.embedding_budgets.values()):
+            local_ollama_embed_url(base_url)
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.web_toolbox = web_toolbox
@@ -624,36 +665,49 @@ class LocalModelClient:
         self.embedding_timeout = embedding_timeout
         self.embedding_request = embedding_request
 
-    def embedding_budget(self, model: str) -> EmbeddingBudget:
-        return self.embedding_budgets.get(model) or EmbeddingBudget.for_model(model)
+    def embedding_budget(self, model: str, *, protected: bool = False) -> EmbeddingBudget:
+        budget = self.embedding_budgets.get(model) or EmbeddingBudget.for_model(model)
+        if budget.api == "ollama":
+            # A policy for /v1 has not authorized its sibling /api/embed.
+            if protected or getattr(self._tool_context, "data_guard", None) is not None:
+                raise RuntimeError("Protected embeddings require the authorized compatible API")
+            local_ollama_embed_url(self.base_url)
+        return budget
 
     def embed(self, model: str, inputs: list[str], *, cancelled: threading.Event | None = None) -> list[list[float]]:
         if not model.strip():
             raise RuntimeError("Embedding model is required")
         if not inputs or len(inputs) > 32 or any(not isinstance(item, str) or not item for item in inputs):
             raise RuntimeError("Embedding request must contain 1 to 32 non-empty strings")
-        self.embedding_budget(model).check_inputs(inputs)
+        budget = self.embedding_budget(model)
+        budget.check_inputs(inputs)
+        native = budget.api == "ollama"
         protected = authorize_call(self, model, "embedding")
-        payload = {"model": model, "input": inputs}
+        payload: dict[str, Any] = {"model": model, "input": inputs}
+        url = f"{self.base_url}/embeddings"
+        if native:
+            url = local_ollama_embed_url(self.base_url)
+            payload.update(truncate=False, options={"num_ctx": budget.window})
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.api_key:
+        if self.api_key and not native:
             headers["Authorization"] = f"Bearer {self.api_key}"
         with (WorkerTelemetry(enabled=False) if protected else self.telemetry).model_span(model, self.base_url):
-            if not protected:
+            if not protected and not native:
                 self.telemetry.inject(headers)
-            raw = (request_embedding_response if protected else self.embedding_request or request_embedding_response)(f"{self.base_url}/embeddings", payload, headers,
-                timeout=self.embedding_timeout, cancelled=cancelled,
-                max_response_bytes=MAX_EMBEDDING_RESPONSE_BYTES, max_error_bytes=MAX_EMBEDDING_ERROR_BYTES,
-                **({"allow_redirects": False} if protected else {}))
-            result = json.loads(raw.decode("utf-8"))
+            send = request_embedding_response if protected else self.embedding_request or request_embedding_response
+            try:
+                raw = send(url, payload, headers, timeout=self.embedding_timeout, cancelled=cancelled,
+                           max_response_bytes=MAX_EMBEDDING_RESPONSE_BYTES, max_error_bytes=MAX_EMBEDDING_ERROR_BYTES,
+                           **({"allow_redirects": False} if protected else {"native_ollama": True} if native else {}))
+            except EmbeddingInputRejected:
+                if not native:
+                    raise
+                raise ContextLimitExceeded("embedding_input") from None
+            raw_data = _embedding_items(raw, model, budget, len(inputs))
 
-        raw_data = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(raw_data, list) or len(raw_data) != len(inputs):
-            raise RuntimeError("Unexpected embedding response")
         ordered: list[list[float] | None] = [None] * len(inputs)
+        dimensions = None
         for fallback_index, item in enumerate(raw_data):
-            if not isinstance(item, dict):
-                raise RuntimeError("Embedding response contains a malformed item")
             raw_index = item.get("index", fallback_index)
             if not isinstance(raw_index, int) or isinstance(raw_index, bool):
                 raise RuntimeError("Embedding response contains an invalid index")
@@ -664,13 +718,18 @@ class LocalModelClient:
                 or ordered[raw_index] is not None
                 or not isinstance(raw_vector, list)
                 or not 1 <= len(raw_vector) <= 4096
+                or (dimensions is not None and len(raw_vector) != dimensions)
             ):
                 raise RuntimeError("Embedding response contains an invalid vector")
+            dimensions = len(raw_vector)
             vector: list[float] = []
             for value in raw_vector:
                 if not isinstance(value, (int, float)) or isinstance(value, bool):
                     raise RuntimeError("Embedding vector must contain finite numbers")
-                normalized = float(value)
+                try:
+                    normalized = float(value)
+                except OverflowError:
+                    raise RuntimeError("Embedding vector must contain finite numbers") from None
                 if not math.isfinite(normalized):
                     raise RuntimeError("Embedding vector must contain finite numbers")
                 vector.append(normalized)
@@ -739,6 +798,7 @@ class LocalModelClient:
             if len(query_text) > 50_000:
                 raise ContextLimitExceeded("retrieval_query")
             validated: list[tuple[str, list[str], int]] = []
+            protection = knowledge.get("embeddingProtection")
             for raw_group in groups:
                 check_cancelled()
                 if not isinstance(raw_group, dict):
@@ -756,13 +816,13 @@ class LocalModelClient:
                 ):
                     raise RuntimeError("Knowledge lease contains invalid retrieval parameters")
                 # Check every model before sending the query to the first one.
-                self.embedding_budget(embedding_model).check_inputs([query_text])
+                protected = isinstance(protection, dict) and embedding_model in protection.get("models", [])
+                self.embedding_budget(embedding_model, protected=protected).check_inputs([query_text])
                 validated.append((embedding_model, collection_ids, top_k))
 
             queries: list[dict[str, Any]] = []
             for embedding_model, collection_ids, top_k in validated:
                 check_cancelled()
-                protection = knowledge.get("embeddingProtection")
                 if isinstance(protection, dict) and embedding_model in protection.get("models", []) and not getattr(self._tool_context, "data_guard", None):
                     if dry_run:
                         raise RuntimeError("Dry-run cannot query protected knowledge")
@@ -2275,7 +2335,12 @@ def worker_labels(config: WorkerConfig) -> dict[str, str]:
         labels["tools"] = "web_search+web_fetch+mcp_gateway"
     else:
         labels["tools"] = "mcp_gateway"
-    labels["dataPolicy"] = "sensitive-v1"
+    # This capability is node-wide. A sibling native endpoint is not part of
+    # the authorized /v1 deployment, even on a node with prior permissions.
+    if any(profile.api == "ollama" for profile in (config.embedding_budgets or {}).values()):
+        labels.pop("dataPolicy", None)
+    else:
+        labels["dataPolicy"] = "sensitive-v1"
     labels["toolSchemaVersion"] = TOOL_SCHEMA_VERSION
     labels.pop("decisionShadow", None)
     labels.pop("decisionCallerAccounting", None)
@@ -3350,7 +3415,7 @@ def parse_args() -> WorkerConfig:
     parser.add_argument(
         "--embedding-profiles-json",
         default=os.getenv("AGAT_EMBEDDING_PROFILES_JSON", ""),
-        help="JSON mapping of declared embedding model names to per-input contextWindow limits",
+        help="Per-model JSON with contextWindow and optional api (openai or loopback ollama)",
     )
     parser.add_argument(
         "--model-profiles-json",
@@ -3561,6 +3626,8 @@ def parse_args() -> WorkerConfig:
     try:
         explicit_profiles = parse_model_profile_overrides(args.model_profiles_json, models)
         embedding_budgets = parse_embedding_profiles(args.embedding_profiles_json, embedding_models)
+        if any(profile.api == "ollama" for profile in embedding_budgets.values()):
+            local_ollama_embed_url(args.model_url)
     except ValueError as error:
         parser.error(str(error))
 

@@ -18,6 +18,8 @@ const embeddingModel = process.env.AGAT_E2E_EMBEDDING_MODEL || "embeddinggemma:l
 const executablePath = process.env.AGAT_BROWSER_PATH;
 const evidence = process.env.AGAT_RUN_UI_SCREENSHOTS;
 const recovery = process.argv.includes("--recovery");
+const nativeEmbeddings = process.argv.includes("--native-embeddings");
+const sessionEmbeddings = process.argv.includes("--session-embeddings");
 if (recovery && process.platform === "win32") throw new Error("Worker loss requires the Unix helper parent guard");
 
 // This standalone process must not inherit a deployment, provider credentials or telemetry.
@@ -65,7 +67,12 @@ async function work(stopWhenHeld, profile, embeddingProfile) {
     "--model-url", ollama.endpoint, "--models", chatModel, "--embedding-models", embeddingModel,
     "--model-discovery", "off", "--poll-interval", "0.2", "--no-web", "--once"];
   if (profile) args.push("--model-profiles-json", JSON.stringify({ [chatModel]: profile }));
-  if (embeddingProfile) args.push("--embedding-profiles-json", JSON.stringify({ [embeddingModel]: embeddingProfile }));
+  if (sessionEmbeddings) args.push("--embedding-transport", "session");
+  if (nativeEmbeddings || embeddingProfile) {
+    args.push("--embedding-profiles-json", JSON.stringify({
+      [embeddingModel]: nativeEmbeddings ? { contextWindow: 2048, ...embeddingProfile, api: "ollama" } : embeddingProfile,
+    }));
+  }
   const pending = promisify(execFile)("python3", args, {
     timeout: 180_000, killSignal: "SIGKILL",
     env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PYTHONDONTWRITEBYTECODE: "1",
@@ -101,7 +108,7 @@ const documentCode = String(randomInt(10000, 100000));
 const documentText = "В тестовой зоне терминал Агат-9 открывают по контрольному коду " + documentCode + ". Код действует только в учебном примере.";
 const question = "По регламенту назови контрольный код терминала Агат-9. Укажи цифры и ссылку на фрагмент в квадратных скобках.";
 const first = "Поиск по регламенту", second = "Ответ оператору";
-const embeddingRequest = { model: embeddingModel, path: "/v1/embeddings", status: 200 };
+const embeddingRequest = { model: embeddingModel, path: nativeEmbeddings ? "/api/embed" : "/v1/embeddings", status: 200 };
 const generationRequest = { model: chatModel, path: "/v1/chat/completions", status: 200 };
 
 async function prepare() {
@@ -166,6 +173,24 @@ async function launch(page, profile, setup, input = question) {
   const { id } = await response.json();
   await expect(page).toHaveURL(base + "/#runs/" + id);
   return id;
+}
+
+async function exerciseNativeRefusal() {
+  const collection = await api("/knowledge/collections", { name: "Отказ модели", embeddingModel });
+  const doc = await api(`/knowledge/collections/${collection.id}/documents`, {
+    name: "Короткий документ", mediaType: "text/plain", content: "Имитация отказа после успешной проверки длины.",
+  });
+  const before = ollama.calls.length;
+  ollama.injectOnce(embeddingRequest.path, "limit");
+  await work();
+  assert.deepEqual(ollama.calls.slice(before), [{ ...embeddingRequest, status: 400, injected: "limit" }]);
+  const saved = await api("/knowledge/documents/" + doc.id);
+  assert.equal(saved.status, "failed");
+  assert.match(saved.error, /окно модели эмбеддингов/);
+  const events = store.listEvents(0, 100).filter(event => event.data?.documentId === doc.id);
+  assert.equal(events.some(event => event.type === "knowledge.embedding.retrying"), false);
+  assert.equal(events.filter(event => event.type === "knowledge.embedding.failed" && event.data.contextLimit === "embedding_input").length, 1);
+  console.log("Injected native refusal verified with one HTTP request");
 }
 
 async function exerciseDefaultChunks() {
@@ -514,11 +539,12 @@ try {
   await build({ root: path.resolve("apps/web"), logLevel: "error", build: { outDir: webDistPath, emptyOutDir: true } });
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   base = "http://127.0.0.1:" + server.address().port;
-  ollama = await localOllama({ port, chatModel, embeddingModel });
+  ollama = await localOllama({ port, chatModel, embeddingModel, nativeEmbeddings });
   const setup = await prepare();
   if (recovery) await exerciseEmbeddingLimit();
   assert.deepEqual(ollama.calls, [embeddingRequest]);
   if (recovery) await exerciseDefaultChunks();
+  if (recovery && nativeEmbeddings) await exerciseNativeRefusal();
   browser = await chromium.launch({ headless: true, executablePath, args: ["--no-proxy-server"] });
   for (const [profile, width, height] of [["desktop", 1440, 1000], ["mobile", 390, 844]]) {
     const context = await browser.newContext({ viewport: { width, height }, acceptDownloads: true, serviceWorkers: "block" });
