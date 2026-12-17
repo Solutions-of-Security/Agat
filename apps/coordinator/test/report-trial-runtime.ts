@@ -69,3 +69,14 @@ export async function observeTrial<T>(actions: {
     return { ok: false, stop: stop ?? "trace_unavailable", traceUnavailable: true } as const;
   }
 }
+
+// A partial trace cannot substantiate an outcome, even on HTTP 200.
+export async function readTrialEvidence<T extends { truncated: boolean }, S>(
+  getTrace: () => Promise<T>, getHistory: () => Promise<S[]>,
+) {
+  const trace = await getTrace();
+  if (trace.truncated !== false) throw new Error("Incomplete trial trace");
+  const history = await getHistory();
+  if (!Array.isArray(history)) throw new Error("Missing trial history");
+  return { trace, history };
+}

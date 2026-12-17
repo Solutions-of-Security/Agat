@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "report-pilot.citations.v1",
+  "dataset": "development",
+  "exposure": "public_synthetic",
+  "comparisonPlanSha256": "391dca684d9694e998a16ae87f53c32d393a84e90283a7762188543b4723263b",
+  "inputs": [
+    {
+      "suite": "table-csv",
+      "control": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+      "guided": "4a2adcd10b55ac66a7e0c26dc4e4db09cf91da2a05231b1bfcb37735722967ef",
+      "order": [
+        "control",
+        "guided",
+        "guided",
+        "control",
+        "control",
+        "guided"
+      ]
+    },
+    {
+      "suite": "table-xlsx",
+      "control": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+      "guided": "bf9fb26b27be465c66d1d8daf5792943b8a92c672f3728d91af9f27b0ca5e39d",
+      "order": [
+        "guided",
+        "control",
+        "control",
+        "guided",
+        "guided",
+        "control"
+      ]
+    }
+  ],
+  "appendRequirement": "В claims ссылайся на оба значения, в calculations ещё и на заголовки.",
+  "pairedBy": "format_and_repetition",
+  "matchEvidence": "equal_ordered_marker_and_chunk_digests_with_verified_source_and_window",
+  "primary": "verified_arithmetic_ready_for_approval_one_claim_citing_both_values_no_header_only_marker",
+  "secondary": [
+    "matched_pairs",
+    "at_least_one",
+    "all_three",
+    "validation_code",
+    "reported_tokens",
+    "elapsed_ms"
+  ],
+  "allAttemptsInDenominator": true,
+  "stopAfterPairsPerFormat": 3,
+  "humanReview": false,
+  "qualification": false,
+  "automaticPromotion": false,
+  "priorPlanSha256": "5e68966867e0514d6b2e0341e9c3b66cbdcb050ec21290b57e8536bed617dc63"
+}

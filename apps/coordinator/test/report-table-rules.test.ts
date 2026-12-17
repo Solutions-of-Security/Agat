@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { getInternalReportPack } from "../src/process-packs.js";
+import { citationPlan } from "./report-citation-trial.js";
 import { selectionSample } from "./knowledge-table-selection-fixtures.js";
 import { activeWindow, observeTrial, waitForTrial } from "./report-trial-runtime.js";
 import { extractCsv, extractXlsx } from "../src/knowledge-tables.js";
@@ -142,6 +143,18 @@ for (const format of ["csv", "xlsx"] as const) {
     assert.ok(evaluateRules(sample.input, hits, sample.bytes, format, collectionId, plan.expected).passed);
     // Replay the public evidence in its recorded order. The mock embeddings
     // above need not rank the exact same set of matches in the same order.
+    const replayEvidence = (trial: { chunkOrdinals: number[]; sourceChunks: unknown; rules: object }, request: string) => {
+      const ranked = trial.chunkOrdinals.map((ordinal: number, j: number) => {
+        const hit = hits.find(s => s.provenance.chunkOrdinal === ordinal);
+        assert.ok(hit);
+        return {...hit, marker: "K" + (j + 1)};
+      }) as KnowledgeSource[];
+      assert.ok(valid(ranked));
+      assert.deepEqual(trial.sourceChunks, ranked.map(s => ({marker: s.marker, sha256: s.provenance.chunkSha256})));
+      const replay = evaluateRules(request, ranked, sample.bytes, format, collectionId, plan.expected);
+      assert.equal(replay.passed, true);
+      assert.deepEqual({ ...trial.rules, computeMs: replay.computeMs }, replay);
+    };
     const archive = JSON.parse(readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-17/comparison-results.json",
       import.meta.url), "utf8"));
     assert.equal(archive.planSha256, plan.planSha256);
@@ -180,19 +193,28 @@ for (const format of ["csv", "xlsx"] as const) {
           assert.equal(trial.verifiedSources, true);
           assert.equal(trial.windowVerified, true);
         }
-        const ranked = trial.chunkOrdinals.map((ordinal: number, j: number) => {
-          const hit = hits.find(s => s.provenance.chunkOrdinal === ordinal);
-          assert.ok(hit);
-          return {...hit, marker: "K" + (j + 1)};
-        }) as KnowledgeSource[];
-        assert.ok(valid(ranked));
-        assert.deepEqual(trial.sourceChunks, ranked.map(s => ({marker: s.marker, sha256: s.provenance.chunkSha256})));
-        const replay = evaluateRules(sample.input, ranked, sample.bytes, format, collectionId, plan.expected);
-        assert.equal(replay.passed, true);
-        assert.deepEqual({ ...trial.rules, computeMs: replay.computeMs }, replay);
+        replayEvidence(trial, sample.input);
       }
     }
 
+    const citations = JSON.parse(readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-17/citation-results.json",
+      import.meta.url), "utf8"));
+    for (const mode of ["guided", "brief"] as const) {
+      const schedule = citationPlan("table-" + format, sample.input, plan.planSha256, mode);
+      const { setup, trials } = citations[mode].find((g: {setup: {suite: string}}) => g.setup.suite === "table-" + format);
+      assert.equal(setup.profile, pack.manifestSha256);
+      assert.equal(setup.sourceSha256, hash(sample.bytes));
+      assert.deepEqual(setup.inventoryBefore, models);
+      for (const [i, trial] of trials.entries()) {
+        if (trial.contextLimit === "embedding_input") {
+          assert.deepEqual(trial.chunkOrdinals, []);
+          assert.deepEqual(trial.sourceChunks, []);
+          assert.deepEqual(trial.rules, { supported: false, passed: false, codes: ["source_mismatch"] });
+        } else {
+          replayEvidence(trial, schedule.attempts[i]!.request);
+        }
+      }
+    }
     assert.ok(!valid(hits.slice(0, 2)));
     assert.ok(!valid([hits[0]!, hits[1]!, hits[1]!]));
     for (const patch of [{documentId: "same fake document"}, {chunkOrdinal: 999999}, {chunkId: "invalid"}]) {

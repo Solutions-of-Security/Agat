@@ -19,7 +19,8 @@ import { AgatStore } from "../../src/database.js";
 import { getInternalReportPack } from "../../src/process-packs.js";
 import type { KnowledgeSource } from "../../src/types.js";
 import { trialValidation, type TrialEvent } from "../report-trial-validation.js";
-import { activeWindow, observeTrial, waitForTrial } from "../report-trial-runtime.js";
+import { activeWindow, observeTrial, readTrialEvidence, waitForTrial } from "../report-trial-runtime.js";
+import { citationPlan, citationSummary, trialCitations, usage, type CitationTrial } from "../report-citation-trial.js";
 import { comparisonPlan, evaluateRules, verifiedTrialSources } from "../report-table-pair.js";
 import { selectionSample } from "../knowledge-table-selection-fixtures.js";
 import { close, listen } from "../helpers/programmatic-access.js";
@@ -30,7 +31,7 @@ const suite = process.env.AGAT_TEST_REPORT_CASES ?? "basic";
 const longFormat = suite === "table-csv" ? "csv" : suite === "table-xlsx" ? "xlsx" : undefined;
 const sample = longFormat && selectionSample(longFormat);
 const compare = process.env.AGAT_TEST_REPORT_COMPARE;
-assert.ok(!compare || (compare === "rules" && sample), "Use rules only with table-csv or table-xlsx");
+assert.ok(!compare || (["rules", "guided", "brief"].includes(compare) && sample), "Use rules, guided or brief only with table-csv or table-xlsx");
 assert.ok(sample || suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
 const version = Number(process.env.AGAT_TEST_REPORT_VERSION ?? "2");
 assert.ok(version === 2 || version === 3 || version === 4);
@@ -89,6 +90,7 @@ interface Trace {
   truncated: boolean;
   run: { id: string; status: string; input: string; stages: Array<{
     id: string; attempt: number; kind: string; processNodeId: string; output: string; status: string;
+    metrics?: Record<string, unknown>;
     agent: { model: string; definitionVersion: string; promptVersion: string };
   }> };
   artifacts: {kind: string}[];
@@ -119,6 +121,8 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   const configRoot = path.join(dir, "profile"), vault = path.join(configRoot, "vault");
   const pack = getInternalReportPack(version);
   const plan = compare && sample ? comparisonPlan(suite, sample.input, sample.bytes, pack.manifestSha256, inventoryBefore) : undefined;
+  const citations = (compare === "guided" || compare === "brief") && plan && sample
+    ? citationPlan(suite, sample.input, plan.planSha256, compare) : undefined;
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !/^(?:AGAT_|OTEL_|(?:https?|all)_proxy$)/i.test(key)));
   const old = { ...process.env };
@@ -184,19 +188,24 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   assert.equal(installed.activeSha256, pack.manifestSha256);
   await waitFor(async () => (await command<{ready:boolean}>("health")).ready, sample ? 180_000 : 80_000);
   const failures: string[] = [];
+  const observed: CitationTrial[] = [];
   const profiles = new Set<string>();
   console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore,
     ...(plan ? { planSha256: plan.planSha256 } : {}), casesSha256: digest(JSON.stringify(fixtures)),
-    sourceSha256: digest(source), humanReview: false, attemptsPerCase: 3 }));
-  for (let trial = 1; trial <= 3; trial++) {
+    sourceSha256: digest(source), humanReview: false, ...(citations
+      ? { citationPlanSha256: citations.citationPlanSha256, pairsPerCase: 3, attemptsPerCase: 6 }
+      : { attemptsPerCase: 3 }) }));
+  const sequence = citations?.attempts ?? [1, 2, 3].map(trial => ({ trial, arm: undefined, position: undefined, request: undefined }));
+  for (const { trial, arm, position, request: variant } of sequence) {
     for (const fixture of fixtures) {
       const scope = "requiredSourceTerms" in fixture ? fixture.requiredSourceTerms : undefined;
       const requirements = [fixture.instruction, "Укажи источники и пределы выводов"];
-      const request = JSON.stringify("table" in fixture
+      const original = JSON.stringify("table" in fixture
         ? { schemaVersion: "report-request.v3", question: fixture.question, requirements, table: fixture.table }
         : { schemaVersion: scope ? "report-request.v2" : "report-request.v1", question: fixture.question, period: fixture.period,
             requirements, requiredSourceTerms: scope });
-      if (sample) assert.equal(request, sample.input);
+      if (sample) assert.equal(original, sample.input);
+      const request = variant ?? original;
       const filename = path.join(dir, "request.json");
       await writeFile(filename, request);
       const started = Date.now(), requestId = randomUUID();
@@ -207,10 +216,10 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
           status: async signal => (await client.request("GET", "/runs/" + id, undefined, signal) as {status:string}).status,
           cancel: () => { assert.ok(db!.cancelRun(id), "Unable to cancel the local trial"); },
         }),
-        read: async id => ({
-          trace: await client.request("GET", "/runs/" + id + "/trace") as Trace,
-          history: (await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]}).sources,
-        }),
+        read: id => readTrialEvidence(
+          async () => await client.request("GET", "/runs/" + id + "/trace") as Trace,
+          async () => (await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]}).sources,
+        ),
         cleanup: () => {
           const receipt = db!.db.prepare("SELECT run_id FROM report_pilot_runs WHERE project_id = 'default' AND request_id = ?").get(requestId);
           if (receipt) assert.ok(db!.cancelRun(String(receipt.run_id)), "Unable to close the local trial");
@@ -218,14 +227,16 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       });
       if (!observation.ok) {
         const { ok, ...reason } = observation;
-        console.log(JSON.stringify({ id: fixture.id, trial, status: "unavailable", passed: false, ...reason,
+        const unavailable = { id: fixture.id, trial, arm, position, status: "unavailable", passed: false, ...reason,
           inputSha256: digest(request), elapsedMs: Date.now() - started,
-          ...(plan ? { rules: { supported: false, passed: false }, verifiedSources: false, windowVerified: false } : {}) }));
-        failures.push(fixture.id + "/" + trial);
+          ...(plan ? { rules: { supported: false, passed: false }, verifiedSources: false, windowVerified: false } : {}) };
+        if (arm && position) observed.push({ ...unavailable, arm, position });
+        console.log(JSON.stringify(unavailable));
+        failures.push([fixture.id, arm, trial].filter(Boolean).join("/"));
         continue;
       }
       const { id, stop, data: { trace, history } } = observation;
-      assert.ok(!trace.truncated && trace.run.id === id && trace.run.input === request);
+      assert.ok(trace.run.id === id && trace.run.input === request);
       assert.ok(!trace.artifacts.some(a => a.kind === "process_artifact"), "An unapproved artifact was created");
       const stages = trace.run.stages.filter(s => s.kind === "agent");
       const sources = sourcesForAttempts(history, stages);
@@ -264,20 +275,26 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
           : { supported: false, passed: false, codes: ["source_mismatch"] };
         const sourceChunks = sources.map(s => ({ marker: s.marker, sha256: s.provenance.chunkSha256 }));
         const windowVerified = contextWindow === plan.limits.contextWindow;
-        comparison = { rules, sourceChunks, verifiedSources, contextWindow, windowVerified };
+        const claims = citations ? trialCitations(final?.output, context.tableEvidence) : undefined;
+        const metrics = usage(final?.metrics);
+        comparison = { rules, sourceChunks, verifiedSources, contextWindow, windowVerified,
+          ...(claims ? { citations: claims, stageAttempt: final?.attempt ?? null, usage: metrics, readyBeforeExtraChecks: passed } : {}) };
+        if (claims && (!claims.coversValues || !rules.passed || metrics.toolCalls !== 0)) passed = false;
         if (!windowVerified || !verifiedSources) passed = false;
         if (!rules.passed || !windowVerified) failures.push("comparison/" + trial);
       }
-      const evidence = { id:fixture.id, trial, status, profile, trajectory, passed, stop, ...validation,
+      const evidence = { id:fixture.id, trial, arm, position, status, profile, trajectory, passed, stop, ...validation,
         ...(!scopeMatched ? { scopeMismatch:true } : {}),
         ...(sample ? { chunkOrdinals:sources.map(s => s.provenance.chunkOrdinal),
           fullEvidence:Boolean(context.tableEvidence && "values" in context.tableEvidence) } : {}),
         inputSha256:digest(request), elapsedMs, ...comparison };
+      if (arm && position) observed.push({ ...evidence, arm, position });
       console.log(JSON.stringify(evidence));
-      if (!passed) failures.push(fixture.id + "/" + trial);
+      if (!passed) failures.push([fixture.id, arm, trial].filter(Boolean).join("/"));
     }
   }
   assert.deepEqual(await inventory(), inventoryBefore);
+  if (citations) console.log(JSON.stringify({ summary: citationSummary(citations, observed) }));
   assert.equal(profiles.size, 1, "Inconsistent agent versions");
   assert.deepEqual(failures, []);
 });
