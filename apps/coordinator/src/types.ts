@@ -191,6 +191,7 @@ export interface CreateProcessInput {
 }
 
 export interface UpdateProcessInput {
+  expectedDraftRevision?: string;
   name: string;
   description?: string;
   graph: ProcessGraph;

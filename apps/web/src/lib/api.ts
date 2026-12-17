@@ -174,6 +174,39 @@ async function requestBlob(path: string): Promise<Blob> {
   return response.blob();
 }
 
+export function hasDraftRevision(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function unsupportedDraft(): never {
+  throw new ApiError(409, "Не удалось проверить ревизию черновика.", null, "PROCESS_DRAFT_UNSUPPORTED");
+}
+
+function readableDraft(process: ProcessDefinition, id: string): boolean {
+  const graph = process?.draftGraph;
+  return process?.id === id && hasDraftRevision(process.draftRevision)
+    && typeof process.name === "string" && typeof process.description === "string" && typeof process.isTemplate === "boolean"
+    && Number.isInteger(process.publishedVersion) && typeof process.hasUnpublishedChanges === "boolean"
+    && typeof process.updatedAt === "string"
+    && Array.isArray(graph?.nodes) && graph.nodes.every(node => typeof node?.id === "string" && typeof node.type === "string"
+      && typeof node.name === "string" && Number.isFinite(node.position?.x) && Number.isFinite(node.position?.y)
+      && node.config !== null && typeof node.config === "object" && !Array.isArray(node.config))
+    && Array.isArray(graph.edges) && graph.edges.every(edge => typeof edge?.id === "string"
+      && typeof edge.source === "string" && typeof edge.target === "string" && typeof edge.branch === "string")
+    && [graph.requiredTools, graph.requiredKnowledgeCollectionIds, graph.mcpToolAllowlist].every(values =>
+      values === undefined || (Array.isArray(values) && values.every(item => typeof item === "string")));
+}
+
+async function requestProcessDraft(id: string, method: "GET" | "PATCH" | "POST", body?: { expectedDraftRevision: string }) {
+  // Never let JSON.stringify silently remove an undefined precondition.
+  if (method !== "GET" && !hasDraftRevision(body?.expectedDraftRevision)) unsupportedDraft();
+  const suffix = method === "POST" ? "/publish" : "";
+  const process = await request<ProcessDefinition>(`/processes/${encodeURIComponent(id)}${suffix}`,
+    { method, body: JSON.stringify(body) });
+  if (!readableDraft(process, id)) unsupportedDraft();
+  return process;
+}
+
 export const api = {
   chat: <T>(path: string, init?: RequestInit) => request<T>(`/chat/${path}`, init),
   localPrincipals: () => request<{ principals: LocalPrincipal[] }>("/auth/principals"),
@@ -468,15 +501,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateProcess: (processId: string, payload: UpdateProcessRequest) =>
-    request<ProcessDefinition>(`/processes/${encodeURIComponent(processId)}`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    }),
-  publishProcess: (processId: string) =>
-    request<ProcessDefinition>(`/processes/${encodeURIComponent(processId)}/publish`, {
-      method: "POST",
-    }),
+  getProcess: (processId: string) => requestProcessDraft(processId, "GET"),
+  updateProcess: (processId: string, payload: UpdateProcessRequest) => requestProcessDraft(processId, "PATCH", payload),
+  publishProcess: (processId: string, expectedDraftRevision: string) => requestProcessDraft(processId, "POST", { expectedDraftRevision }),
   processVersion: (processId: string, version: number | "draft") =>
     request<ProcessVersionDocument>(`/processes/${encodeURIComponent(processId)}/versions/${encodeURIComponent(String(version))}`),
   diffProcessVersions: (processId: string, from: number | "draft", to: number | "draft") =>

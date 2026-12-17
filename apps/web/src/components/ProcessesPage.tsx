@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type DragEvent,
@@ -43,7 +44,8 @@ import type {
   TestProcessNodeResult,
   UpdateProcessRequest,
 } from "../types";
-import { api } from "../lib/api";
+import { api, ApiError, hasDraftRevision } from "../lib/api";
+import { useActionDialog } from "./ActionDialog";
 import { processReadiness } from "../processReadiness";
 import { autoLayout, hasOverlappingSteps, insertionPosition, splitConnection } from "../processLayout";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
@@ -493,6 +495,7 @@ function ProcessCatalogPanel({
 }
 
 interface ProcessesPageProps {
+  discardedDrafts: Set<string>;
   beforeLeaveRef: { current: (() => Promise<boolean>) | null };
   requestedProcessId?: string | null;
   processes: ProcessDefinition[];
@@ -506,8 +509,9 @@ interface ProcessesPageProps {
   busy: boolean;
   error: string | null;
   onCreate: () => void;
+  onClearError: () => void;
   onSave: (processId: string, payload: UpdateProcessRequest) => Promise<ProcessDefinition>;
-  onPublish: (processId: string, payload: UpdateProcessRequest, saveDraft: boolean) => Promise<ProcessDefinition>;
+  onPublish: (processId: string, expectedDraftRevision: string) => Promise<ProcessDefinition>;
   onStart: (process: ProcessDefinition) => void;
   onCancel: (instanceId: string) => void;
   onReplay: (instanceId: string, mode: "safe" | "live") => void;
@@ -517,6 +521,7 @@ interface ProcessesPageProps {
 }
 
 export function ProcessesPage({
+  discardedDrafts,
   beforeLeaveRef,
   requestedProcessId,
   processes,
@@ -525,11 +530,12 @@ export function ProcessesPage({
   credentials,
   collections,
   roles,
-  canDesign,
+  canDesign: designAccess,
   canRun,
   busy,
   error,
   onCreate,
+  onClearError,
   onSave,
   onPublish,
   onStart,
@@ -542,7 +548,8 @@ export function ProcessesPage({
   const recovery = useRecoveryTarget();
   const mobile = useMobileEditor();
   const pendingSaveRef = useRef<Promise<boolean> | null>(null);
-  const latestDraftRef = useRef<{ id: string; payload: UpdateProcessRequest; revision: number; dirty: boolean } | null>(null);
+  const pendingLeaveRef = useRef<Promise<boolean> | null>(null);
+  const requestAction = useActionDialog();
   const agentSignature = agents.map((agent) => `${agent.id}:${agent.name}:${agent.model ?? ""}:${agent.updatedAt}`).join("|");
   const agentsById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agentSignature]);
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(recovery.get("processId") ?? processes[0]?.id ?? null);
@@ -580,7 +587,16 @@ export function ProcessesPage({
   const outlineButton = useRef<HTMLButtonElement>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const fromOutline = useRef(false);
-  const loadedProcessIdRef = useRef<string | null>(null);
+  // Only an explicit load or our own successful write can advance this snapshot.
+  // Overview polling can replace the process in the list while the editor is dirty.
+  const editorRef = useRef<{ base: ProcessDefinition; savedRevision: number; blocked: boolean; loading: boolean } | null>(null);
+  const latestDraftRef = useRef<{ editor: typeof editorRef.current; id: string; payload: UpdateProcessRequest; revision: number } | null>(null);
+  const [blocked, setBlocked] = useState<"conflict" | "unsupported" | "reopen" | null>(null);
+  const conflict = blocked === "conflict";
+  const unsupported = blocked === "unsupported" || (designAccess && !!selectedProcess && !hasDraftRevision(selectedProcess.draftRevision));
+  const canDesign = designAccess && !unsupported && blocked !== "reopen";
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState<string | null>(null);
   const previousMobileRef = useRef(mobile);
   const manualView = useRef(false);
   useEffect(() => {
@@ -657,7 +673,7 @@ export function ProcessesPage({
     if (previousMobile === mobile) return;
     previousMobileRef.current = mobile;
     manualView.current = false;
-    if (!loadedProcessIdRef.current || nodesRef.current.length === 0) return;
+    if (!editorRef.current || nodesRef.current.length === 0) return;
     const graph = graphFromFlow(nodesRef.current, edgesRef.current, previousMobile);
     setGraphState(graph, selectedNodeId);
   }, [mobile, selectedNodeId, setGraphState]);
@@ -667,32 +683,26 @@ export function ProcessesPage({
     setSelectedProcessId(processes[0]?.id ?? null);
   }, [processes, selectedProcessId]);
 
-  useEffect(() => {
-    if (!selectedProcess) {
-      loadedProcessIdRef.current = null;
-      setNodes([]);
-      setEdges([]);
-      setProcessName("");
-      setProcessDescription("");
-      setDirty(false);
-      return;
-    }
-    if (loadedProcessIdRef.current === selectedProcess.id) return;
-    loadedProcessIdRef.current = selectedProcess.id;
+  const loadDraft = useCallback((process: ProcessDefinition, arrange = true) => {
     manualView.current = false;
     setOutlineOpen(false);
     fromOutline.current = false;
     revisionRef.current = 0;
-    const arrangeDraft = canDesign && selectedProcess.publishedVersion === 0 && hasOverlappingSteps(selectedProcess.draftGraph);
-    const graph = arrangeDraft ? autoLayout(selectedProcess.draftGraph) : selectedProcess.draftGraph;
+    const arrangeDraft = arrange && canDesign && process.publishedVersion === 0 && hasOverlappingSteps(process.draftGraph);
+    const invalid = designAccess && !hasDraftRevision(process.draftRevision);
+    const graph = arrangeDraft ? autoLayout(process.draftGraph) : process.draftGraph;
     setGraphState(graph);
     resetHistory(graph);
-    setProcessName(selectedProcess.name);
-    setProcessDescription(selectedProcess.description);
-    setRequiredToolsText((selectedProcess.draftGraph.requiredTools ?? []).join(", "));
-    setRequiredKnowledgeIds(selectedProcess.draftGraph.requiredKnowledgeCollectionIds ?? []);
+    editorRef.current = { base: process, savedRevision: arrangeDraft ? -1 : 0, blocked: invalid, loading: false };
+    setBlocked(invalid ? "unsupported" : null);
+    setReloading(false);
+    setReloadError(null);
+    setProcessName(process.name);
+    setProcessDescription(process.description);
+    setRequiredToolsText((process.draftGraph.requiredTools ?? []).join(", "));
+    setRequiredKnowledgeIds(process.draftGraph.requiredKnowledgeCollectionIds ?? []);
     setDirty(arrangeDraft);
-    setLastSavedAt(selectedProcess.updatedAt);
+    setLastSavedAt(process.updatedAt);
     setEditorNotice(arrangeDraft ? "Шаги черновика расположены с учётом нового размера карточек." : null);
     setSaveFailed(false);
     setChecksOpen(false);
@@ -702,7 +712,34 @@ export function ProcessesPage({
     setExecutionTrace(null);
     setExecutionError(null);
     setTestResult(null);
-  }, [resetHistory, selectedProcess, setGraphState]);
+  }, [canDesign, designAccess, resetHistory, setGraphState]);
+
+  useEffect(() => {
+    if (!selectedProcess) {
+      editorRef.current = null;
+      setNodes([]);
+      setEdges([]);
+      setProcessName("");
+      setProcessDescription("");
+      setDirty(false);
+      setBlocked(null);
+      return;
+    }
+    const editor = editorRef.current;
+    if (editor?.base.id === selectedProcess.id && (designAccess || editor.base.draftRevision === selectedProcess.draftRevision)) {
+      if (designAccess && !hasDraftRevision(selectedProcess.draftRevision)) {
+        editor.blocked = true;
+        setBlocked("unsupported");
+      }
+      return;
+    }
+    const reopen = designAccess && discardedDrafts.has(selectedProcess.id);
+    loadDraft(selectedProcess, !reopen);
+    if (reopen) {
+      setBlocked("reopen");
+      void reloadDraft(true);
+    }
+  }, [designAccess, discardedDrafts, loadDraft, selectedProcess]);
 
   useEffect(() => {
     setNodes((current) => current.map((node) => {
@@ -801,7 +838,7 @@ export function ProcessesPage({
   useEffect(() => setTestResult(null), [selectedNodeId]);
 
   function currentGraph(): ProcessGraph {
-    const graph = { ...selectedProcess?.draftGraph, ...graphFromFlow(nodesRef.current, edgesRef.current, mobile) };
+    const graph = { ...editorRef.current?.base.draftGraph, ...graphFromFlow(nodesRef.current, edgesRef.current, mobile) };
     delete graph.requiredTools;
     if (requiredKnowledgeIds.length || graph.requiredKnowledgeCollectionIds !== undefined) graph.requiredKnowledgeCollectionIds = requiredKnowledgeIds;
     const requiredTools = requiredToolsText.split(/[\s,]+/).filter(Boolean);
@@ -809,8 +846,10 @@ export function ProcessesPage({
   }
 
   function currentPayload(): UpdateProcessRequest | null {
-    if (!selectedProcess) return null;
-    return { name: processName, description: processDescription, graph: currentGraph(), isTemplate: selectedProcess.isTemplate };
+    const base = editorRef.current?.base;
+    if (!base || base.id !== selectedProcess?.id) return null;
+    return { name: processName, description: processDescription, graph: currentGraph(),
+      isTemplate: base.isTemplate, expectedDraftRevision: base.draftRevision };
   }
 
   function pickerAtCanvasCenter(edgeId: string | null = null): PickerState | null {
@@ -855,8 +894,9 @@ export function ProcessesPage({
 
   async function chooseProcess(processId: string) {
     if (processId === selectedProcessId) { setLeftPanel(null); return; }
-    if ((dirty || pendingSaveRef.current) && !await save(true)) return;
-    loadedProcessIdRef.current = null;
+    if (!await mayLeave()) return;
+    editorRef.current = null;
+    onClearError();
     setSelectedProcessId(processId);
     setWorkspaceTab("schema");
     setLeftPanel(null);
@@ -1049,27 +1089,58 @@ export function ProcessesPage({
     }
   }
 
-  latestDraftRef.current = selectedProcess ? {
-    id: selectedProcess.id, payload: currentPayload()!, revision: revisionRef.current, dirty,
-  } : null;
+  const base = editorRef.current?.base;
+  const changed = canDesign && base?.id === selectedProcess?.id && base?.draftRevision !== selectedProcess?.draftRevision;
+  const stale = blocked === "reopen" || conflict || changed || unsupported;
+  const protectCopy = dirty || conflict || (stale && (editorRef.current?.savedRevision ?? 0) > 0);
+  useLayoutEffect(() => {
+    const payload = currentPayload();
+    latestDraftRef.current = selectedProcess && payload
+      ? { editor: editorRef.current, id: selectedProcess.id, payload, revision: revisionRef.current } : null;
+  });
 
-  async function save(quiet = false): Promise<boolean> {
+  async function save(quiet = false, publishAfter = false): Promise<boolean> {
     if (!canDesign) return !dirty;
+    const editor = editorRef.current;
+    if (!editor || editor.loading || editor.blocked) return false;
+    const requestedRevision = revisionRef.current;
     const previous = pendingSaveRef.current;
     const pending = (async () => {
       if (previous) await previous;
       const snapshot = latestDraftRef.current;
-      if (!snapshot || !snapshot.dirty) return true;
+      if (!snapshot || snapshot.editor !== editor || editorRef.current !== editor || editor.loading || editor.blocked
+        || editor.base.id !== snapshot.id || revisionRef.current !== snapshot.revision) return false;
+      if (publishAfter && requestedRevision !== snapshot.revision) return false;
       setSaveFailed(false);
       try {
-        const updated = await onSave(snapshot.id, snapshot.payload);
-        const unchanged = revisionRef.current === snapshot.revision;
-        if (unchanged) setDirty(false);
-        setLastSavedAt(updated.updatedAt);
-        if (!quiet) setEditorNotice("Черновик сохранён");
-        return unchanged;
-      } catch {
-        setSaveFailed(true);
+        if (editor.savedRevision !== snapshot.revision) {
+          const updated = await onSave(snapshot.id, { ...snapshot.payload, expectedDraftRevision: editor.base.draftRevision });
+          if (editorRef.current !== editor) return false;
+          editor.base = updated;
+          editor.savedRevision = snapshot.revision;
+          setLastSavedAt(updated.updatedAt);
+          if (revisionRef.current !== snapshot.revision) return false;
+          setDirty(false);
+          if (!quiet && !publishAfter) setEditorNotice("Черновик сохранён");
+        }
+        if (editor.blocked) return false;
+        if (publishAfter) {
+          // Never publish the current server head implicitly, even after our own PATCH.
+          const published = await onPublish(snapshot.id, editor.base.draftRevision);
+          if (editorRef.current !== editor) return false;
+          editor.base = published;
+          setLastSavedAt(published.updatedAt);
+          setEditorNotice(`Опубликована версия ${published.publishedVersion}`);
+        }
+        return revisionRef.current === snapshot.revision;
+      } catch (failure) {
+        if (editorRef.current !== editor) return false;
+        if (failure instanceof ApiError && failure.status === 409
+          && (failure.code === "PROCESS_DRAFT_CONFLICT" || failure.code === "PROCESS_DRAFT_UNSUPPORTED")) {
+          editor.blocked = true;
+          setBlocked(failure.code === "PROCESS_DRAFT_CONFLICT" ? "conflict" : "unsupported");
+        }
+        setSaveFailed(editor.savedRevision !== snapshot.revision);
         return false;
       }
     })();
@@ -1079,17 +1150,104 @@ export function ProcessesPage({
     return saved;
   }
 
+  function downloadDraft() {
+    const local = currentPayload();
+    if (!local) return;
+    const { name, description, isTemplate, graph } = local;
+    const blob = new Blob([JSON.stringify({ name, description, isTemplate, graph }, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.download = "agat-process-draft.json";
+    link.href = URL.createObjectURL(blob);
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1_000);
+  }
+
+  async function confirmDiscard(reload: boolean) {
+    const result = await requestAction({
+      title: reload ? "Загрузить свежий черновик?" : "Закрыть мою копию?",
+      subject: processName,
+      description: "У вас есть изменения, которых может не быть на сервере.",
+      confirmLabel: reload ? "Заменить мою копию" : "Закрыть без сохранения",
+      impact: reload ? "Текущая схема и история отмены будут заменены версией с сервера."
+        : "При выходе вы потеряете локальные изменения и историю отмены.",
+      recovery: "Чтобы сохранить свои изменения, нажмите «Отмена» и скачайте копию в JSON.",
+      tone: "warning",
+    });
+    return result.confirmed;
+  }
+
+  function mayLeave() {
+    if (pendingLeaveRef.current) return pendingLeaveRef.current;
+    const pending = checkLeave().finally(() => {
+      if (pendingLeaveRef.current === pending) pendingLeaveRef.current = null;
+    });
+    pendingLeaveRef.current = pending;
+    return pending;
+  }
+
+  async function checkLeave() {
+    const editor = editorRef.current;
+    if (editor?.loading) return false;
+    if (pendingSaveRef.current) return save(true);
+    if ((stale || saveFailed) && protectCopy) {
+      const revision = revisionRef.current;
+      if (!await confirmDiscard(false)) return false;
+      if (editorRef.current !== editor || editor?.loading || revision !== revisionRef.current || pendingSaveRef.current) return false;
+      // History can return before an overlapping overview refresh reaches the browser.
+      if (editor && stale) discardedDrafts.add(editor.base.id);
+      onClearError();
+      return true;
+    }
+    if (!dirty && stale && editor) discardedDrafts.add(editor.base.id);
+    return !dirty || save(true);
+  }
+
+  async function reloadDraft(reopening = false) {
+    const editor = editorRef.current;
+    if (!editor || editor.loading || pendingSaveRef.current) return;
+    const revision = revisionRef.current;
+    if (!reopening && protectCopy && !await confirmDiscard(true)) return;
+    if (editorRef.current !== editor || revision !== revisionRef.current || pendingSaveRef.current) return;
+    editor.loading = true;
+    if (reopening) editor.blocked = true;
+    setReloading(true);
+    setReloadError(null);
+    try {
+      const fresh = await api.getProcess(editor.base.id);
+      if (editorRef.current !== editor) return;
+      if (revision !== revisionRef.current) {
+        setReloadError("Во время загрузки вы изменили черновик. Ваша копия сохранена в редакторе.");
+        return;
+      }
+      onClearError();
+      loadDraft(fresh, false);
+      discardedDrafts.delete(fresh.id);
+      setEditorNotice("Загружен свежий черновик.");
+      void onChanged();
+    } catch (failure) {
+      if (editorRef.current !== editor) return;
+      if (failure instanceof ApiError && failure.code === "PROCESS_DRAFT_UNSUPPORTED") {
+        editor.blocked = true;
+        setBlocked("unsupported");
+      }
+      setReloadError(failure instanceof Error ? failure.message : "Не удалось загрузить черновик.");
+    } finally {
+      editor.loading = false;
+      if (editorRef.current === editor) setReloading(false);
+    }
+  }
+
   useEffect(() => {
-    beforeLeaveRef.current = () => dirty || pendingSaveRef.current ? save(true) : Promise.resolve(true);
+    beforeLeaveRef.current = mayLeave;
     return () => { beforeLeaveRef.current = null; };
   });
 
   useEffect(() => {
-    if (!dirty) return;
+    if (!protectCopy) return;
     const protectDraft = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
     window.addEventListener("beforeunload", protectDraft);
     return () => window.removeEventListener("beforeunload", protectDraft);
-  }, [dirty]);
+  }, [protectCopy]);
 
   async function publish() {
     if (!canDesign) return;
@@ -1101,22 +1259,14 @@ export function ProcessesPage({
       setChecksOpen(true);
       return;
     }
-    try {
-      const revision = revisionRef.current;
-      const published = await onPublish(selectedProcess.id, payload, dirty);
-      if (revision === revisionRef.current) setDirty(false);
-      setLastSavedAt(published.updatedAt);
-      setEditorNotice(`Опубликована версия ${published.publishedVersion}`);
-    } catch {
-      // App exposes the actionable server error in the editor banner.
-    }
+    await save(false, true);
   }
 
   useEffect(() => {
-    if (!dirty || busy || saveFailed || !selectedProcess) return;
+    if (!dirty || busy || saveFailed || conflict || reloading || unsupported || !selectedProcess) return;
     const timer = window.setTimeout(() => void save(true), 1_300);
     return () => window.clearTimeout(timer);
-  }, [busy, dirty, edges, nodes, processDescription, processName, requiredToolsText, requiredKnowledgeIds, saveFailed, selectedProcess?.id]);
+  }, [busy, dirty, edges, nodes, processDescription, processName, requiredToolsText, requiredKnowledgeIds, saveFailed, conflict, reloading, unsupported, selectedProcess?.id]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1169,15 +1319,15 @@ export function ProcessesPage({
     );
   }
 
-  const runDisabled = !selectedProcess
+  const runDisabled = stale || !selectedProcess
     || selectedProcess.publishedVersion === 0
     || selectedProcess.hasUnpublishedChanges
     || dirty;
   const publishLabel = selectedProcess?.publishedVersion ? "Новая версия" : "Опубликовать";
-  const canPreviewInput = selectedProcess?.publishedVersion === 0 && !dirty
+  const canPreviewInput = !stale && selectedProcess?.publishedVersion === 0 && !dirty
     && Boolean(selectedProcess.draftGraph.nodes.find((node) => node.type === "start")?.config.inputTemplate);
   const issues = processReadiness(currentGraph(), agents);
-  const savedLabel = !canDesign ? "Только чтение" : dirty
+  const savedLabel = !canDesign ? "Только чтение" : stale && !busy ? (dirty ? "Не сохранено" : "Открыта копия") : dirty
     ? saveFailed ? "Не сохранено" : busy ? "Сохраняем…" : "Есть изменения"
     : lastSavedAt
       ? `Сохранено ${new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(new Date(lastSavedAt))}`
@@ -1215,7 +1365,7 @@ export function ProcessesPage({
           <span className="mono process-version">{selectedProcess?.publishedVersion ? `v${selectedProcess.publishedVersion}` : "Черновик"}</span>
         </div>
         <div className="process-commandbar__actions">
-          <button className="button button--secondary process-save-action" type="button" disabled={!canDesign || busy || !dirty} onClick={() => void save()}>
+          <button className="button button--secondary process-save-action" type="button" disabled={!canDesign || busy || !dirty || conflict || reloading || unsupported} onClick={() => void save()}>
             <Icon name="save" size={16} /><span>Сохранить</span>
           </button>
           <button
@@ -1228,7 +1378,7 @@ export function ProcessesPage({
           >
             <Icon name="play" size={16} /><span>{canPreviewInput ? "Входные данные" : "Запустить"}</span>
           </button>
-          <button className="button button--primary" type="button" aria-label={publishLabel} disabled={!canDesign || busy || !selectedProcess} onClick={() => void publish()}>
+          <button className="button button--primary" type="button" aria-label={publishLabel} disabled={!canDesign || busy || !selectedProcess || conflict || reloading || unsupported} onClick={() => void publish()}>
             <Icon name="publish" size={16} /><span>{publishLabel}</span>
           </button>
         </div>
@@ -1241,10 +1391,33 @@ export function ProcessesPage({
         </button>
       </div>
 
-      {(error || editorNotice) ? (
+      {stale && (!busy || conflict) ? (
+        <div className="process-editor-notice is-error process-draft-conflict">
+          <div role="alert">
+            {blocked === "reopen" ? (reloading ? "Проверяем копию перед повторным открытием." : "Для редактирования загрузите свежую копию.") : unsupported ? "Координатор не поддерживает проверку черновиков. Обновите все реплики перед сохранением."
+              : conflict ? "Черновик изменён в другой сессии. Автосохранение остановлено."
+                : "В списке процессов другая версия черновика. В редакторе открыта ваша копия."}
+            {reloadError && <div>{reloadError}</div>}
+          </div>
+          <div className="process-draft-actions">
+            <button type="button" onClick={downloadDraft}>Скачать мою копию</button>
+            <button type="button" disabled={busy || reloading} onClick={() => void reloadDraft()}>
+              {reloading ? "Загрузка…" : "Загрузить свежую"}
+            </button>
+          </div>
+        </div>
+      ) : saveFailed ? (
+        <div className="process-editor-notice is-error process-draft-conflict">
+          <div role="alert">{error ?? "Не удалось сохранить черновик."}</div>
+          <div className="process-draft-actions">
+            <button type="button" onClick={downloadDraft}>Скачать мою копию</button>
+            <button type="button" disabled={busy} onClick={() => void save()}>Повторить сохранение</button>
+          </div>
+        </div>
+      ) : (error || editorNotice) ? (
         <div className={`process-editor-notice${error ? " is-error" : ""}`} role={error ? "alert" : "status"}>
           <span>{error ?? editorNotice}</span>
-          {saveFailed ? <button type="button" disabled={busy} onClick={() => void save()}>Повторить сохранение</button> : !error ? <button type="button" aria-label="Закрыть сообщение" onClick={() => setEditorNotice(null)}><Icon name="close" size={16} /></button> : null}
+          {!error && <button type="button" aria-label="Закрыть сообщение" onClick={() => setEditorNotice(null)}><Icon name="close" size={16} /></button>}
         </div>
       ) : null}
 
@@ -1454,8 +1627,8 @@ export function ProcessesPage({
             testResult={testResult}
             testBusy={testBusy}
             canDesign={canDesign}
-            canRun={canRun}
-            canRunFrom={Boolean(selectedProcess && selectedProcess.publishedVersion > 0 && !selectedProcess.hasUnpublishedChanges && !dirty)}
+            canRun={canRun && !stale}
+            canRunFrom={!runDisabled}
             onChange={changeSelectedNode}
             onDelete={(nodeId) => deleteNodes([nodeId])}
             onClose={() => {

@@ -124,8 +124,9 @@ export async function runCli(args: string[], env: NodeJS.ProcessEnv = process.en
       if (!item || extra.length) throw new AgatApiError("USAGE", "Unknown command; run agat --help or agat capabilities");
       const needsId = item.inputSchema.required.includes("id");
       const needsBody = item.inputSchema.required.includes("body");
-      if (needsId !== Boolean(id) || !needsBody && payload !== undefined) throw new AgatApiError("USAGE", "Unexpected or missing command arguments");
-      result = await client.call(item.name, { ...(needsId ? { id } : {}), ...(needsBody ? { body: payload === undefined ? {} : payload } : {}) });
+      const allowsBody = Object.hasOwn(item.inputSchema.properties, "body");
+      if (needsId !== Boolean(id) || !allowsBody && payload !== undefined) throw new AgatApiError("USAGE", "Unexpected or missing command arguments");
+      result = await client.call(item.name, { ...(needsId ? { id } : {}), ...(needsBody || payload !== undefined ? { body: payload === undefined ? {} : payload } : {}) });
     }
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;

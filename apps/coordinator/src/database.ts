@@ -302,6 +302,17 @@ const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.ru
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
 
+export class ProcessDraftConflict extends Error {}
+
+// Compare the exact persisted draft and publication state, independent of clock precision,
+// worker activity and instance counts. Include the resource so tokens cannot be swapped.
+function processDraftRevision(row: Row): string {
+  return sha256Text(JSON.stringify([
+    row.project_id, row.id, row.name, row.description, Number(row.is_template),
+    row.draft_graph_json, row.status, Number(row.published_version), Number(row.has_unpublished_changes),
+  ]));
+}
+
 export class ScheduledStartConflictError extends Error {}
 export class ScheduledStartCancelledError extends Error {}
 
@@ -10196,45 +10207,58 @@ export class AgatStore {
     return this.getProcess(processId, project)!;
   }
 
-  updateProcess(processId: string, input: UpdateProcessInput, projectId = "default"): Record<string, unknown> | null {
-    const project = this.requireProject(projectId);
-    const existing = this.db.prepare("SELECT id, is_template, draft_graph_json FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
-    if (!existing) return null;
-    const identity = normalizeProcessIdentity(input.name, input.description);
-    const duplicate = this.db
-      .prepare("SELECT id FROM processes WHERE name = ? COLLATE NOCASE AND id <> ? AND project_id = ?")
-      .get(identity.name, processId, project) as Row | undefined;
-    if (duplicate) throw new Error("Процесс с таким названием уже существует");
-    const graph = normalizeProcessDraftGraph(input.graph, this.knownAgentIds(project));
-    if (parseJson<ProcessGraph>(existing.draft_graph_json, { nodes: [], edges: [] }).dataPolicy && !graph.dataPolicy) throw new Error("Нельзя удалить политику данных из защищённого процесса");
-    const timestamp = nowIso();
-    this.db
-      .prepare(`
-        UPDATE processes
-        SET name = ?, description = ?, is_template = ?, draft_graph_json = ?,
-            has_unpublished_changes = 1, updated_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        identity.name,
-        identity.description,
-        input.isTemplate === undefined ? Number(existing.is_template) : input.isTemplate === true ? 1 : 0,
-        JSON.stringify(graph),
-        timestamp,
-        processId,
-      );
-    this.addEvent(null, null, null, "info", "process.updated", `Сохранён черновик процесса «${identity.name}»`, {
-      processId,
-      nodeCount: graph.nodes.length,
-      edgeCount: graph.edges.length,
-    });
-    return this.getProcess(processId, project)!;
+  private lockProcessDraft(processId: string, project: string, expected?: string): Row | undefined {
+    const lock = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
+    const row = this.db.prepare(`SELECT * FROM processes WHERE id = ? AND project_id = ?${lock}`)
+      .get(processId, project) as Row | undefined;
+    if (row && expected !== undefined) {
+      if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw new Error("Некорректная ревизия черновика");
+      if (processDraftRevision(row) !== expected) throw new ProcessDraftConflict("Черновик изменён в другой сессии. Загрузите свежую версию.");
+    }
+    return row;
   }
 
-  publishProcess(processId: string, projectId = "default"): Record<string, unknown> | null {
+  updateProcess(processId: string, input: UpdateProcessInput, projectId = "default"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
-      const process = this.db.prepare("SELECT * FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
+      const existing = this.lockProcessDraft(processId, project, input.expectedDraftRevision);
+      if (!existing) return null;
+      const identity = normalizeProcessIdentity(input.name, input.description);
+      const duplicate = this.db
+        .prepare("SELECT id FROM processes WHERE name = ? COLLATE NOCASE AND id <> ? AND project_id = ?")
+        .get(identity.name, processId, project) as Row | undefined;
+      if (duplicate) throw new Error("Процесс с таким названием уже существует");
+      const graph = normalizeProcessDraftGraph(input.graph, this.knownAgentIds(project));
+      if (parseJson<ProcessGraph>(existing.draft_graph_json, { nodes: [], edges: [] }).dataPolicy && !graph.dataPolicy) throw new Error("Нельзя удалить политику данных из защищённого процесса");
+      const timestamp = nowIso();
+      this.db
+        .prepare(`
+          UPDATE processes
+          SET name = ?, description = ?, is_template = ?, draft_graph_json = ?,
+              has_unpublished_changes = 1, updated_at = ?
+          WHERE id = ?
+        `)
+        .run(
+          identity.name,
+          identity.description,
+          input.isTemplate === undefined ? Number(existing.is_template) : input.isTemplate === true ? 1 : 0,
+          JSON.stringify(graph),
+          timestamp,
+          processId,
+        );
+      this.addEvent(null, null, null, "info", "process.updated", `Сохранён черновик процесса «${identity.name}»`, {
+        processId,
+        nodeCount: graph.nodes.length,
+        edgeCount: graph.edges.length,
+      });
+      return this.getProcess(processId, project)!;
+    });
+  }
+
+  publishProcess(processId: string, projectId = "default", expectedDraftRevision?: string): Record<string, unknown> | null {
+    const project = this.requireProject(projectId);
+    return this.transaction(() => {
+      const process = this.lockProcessDraft(processId, project, expectedDraftRevision);
       if (!process) return null;
       if (Number(process.published_version) > 0 && Number(process.has_unpublished_changes) === 0) {
         return this.getProcess(processId, project)!;
@@ -16342,6 +16366,7 @@ export class AgatStore {
       isTemplate: Number(row.is_template) === 1,
       status: row.status,
       draftGraph: parseJson<ProcessGraph>(row.draft_graph_json, { nodes: [], edges: [] }),
+      draftRevision: processDraftRevision(row),
       publishedVersion: Number(row.published_version),
       hasUnpublishedChanges: Number(row.has_unpublished_changes) === 1,
       versions: versions.map((version) => ({

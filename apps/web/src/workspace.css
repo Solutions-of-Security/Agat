@@ -459,6 +459,9 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-webhook-list article button { min-width: 38px; min-height: 38px; }
 
 .process-editor-notice button { height: 28px; min-height: 28px; }
+.process-draft-conflict { flex-wrap: wrap; gap: 4px 16px; white-space: normal; overflow-wrap: anywhere; font-size: 14px; }
+.process-draft-actions { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.process-draft-actions button { min-height: 44px; height: auto; text-decoration: underline; text-underline-offset: 3px; }
 .process-inspector__io section header strong, .process-inspector__io section header small { font-size: 12px; text-transform: none; }
 
 @media (max-width: 760px) {

@@ -125,3 +125,52 @@ test("API client bounds responses, preserves auth failures and never retries a m
   await assert.rejects(() => new AgatApiClient({ fetcher: async () => Response.json({ schemaVersion: 1, projectId: "default", operations: [null] }) }).capabilities(),
     (error: unknown) => error instanceof AgatApiError && error.code === "INVALID_RESPONSE");
 });
+
+test("revision checks fail closed before sending a mutation to an old coordinator", async () => {
+  const calls: string[] = [];
+  const client = new AgatApiClient({ url: "http://localhost:8787", projectId: "alpha", fetcher: async (input, init) => {
+    calls.push(String(init?.method) + " " + new URL(String(input)).pathname);
+    return Response.json({ schemaVersion: 1, projectId: "alpha", operations: [
+      { name: "processes.update", inputSchema: { properties: { body: { type: "object" } } } },
+      { name: "processes.publish", inputSchema: { properties: { id: { type: "string" } } } },
+    ] });
+  } });
+  const revision = "a".repeat(64);
+  for (const name of ["processes.update", "processes.publish"]) {
+    const fields = name.endsWith(".update") ? { name: "A", graph: {} } : {};
+    for (const extra of [{ expectedRevision: revision }, ...[undefined, null, false, "", revision.toUpperCase(), revision + "\n"].map(expectedDraftRevision => ({ expectedDraftRevision }))]) {
+      await assert.rejects(client.call(name, { id: "p", body: { ...fields, ...extra } }), { code: "USAGE" });
+    }
+    const body = { ...fields, expectedDraftRevision: revision } as Record<string, unknown>;
+    const pending = client.call(name, { id: "p", body });
+    delete body.expectedDraftRevision;
+    await assert.rejects(pending, { code: "UNSUPPORTED_OPERATION" });
+  }
+  for (const body of [null, {}, [], false]) {
+    await assert.rejects(client.call("processes.publish", { id: "p", body }), { code: "USAGE" });
+  }
+  assert.deepEqual(calls, ["GET /api/v1/capabilities", "GET /api/v1/capabilities"]);
+});
+
+test("draft writes validate and transmit the same snapshot while discovery is pending", async () => {
+  const writes: unknown[] = [];
+  const client = new AgatApiClient({ url: "http://localhost:8787", projectId: "alpha", fetcher: async (input, init) => {
+    if (String(input).endsWith("/capabilities")) return Response.json({ schemaVersion: 1, projectId: "alpha", operations: OPERATIONS });
+    writes.push(JSON.parse(String(init?.body)));
+    return Response.json({ ok: true });
+  } });
+  const original = "a".repeat(64);
+  const save = { name: "First", graph: { nodes: [{ name: "Step" }] }, expectedDraftRevision: original };
+  const publish = { expectedDraftRevision: original };
+  const saving = client.call("processes.update", { id: "p", body: save });
+  save.expectedDraftRevision = "b".repeat(64);
+  save.graph.nodes[0]!.name = "Changed";
+  await saving;
+  const publishing = client.call("processes.publish", { id: "p", body: publish });
+  publish.expectedDraftRevision = "c".repeat(64);
+  await publishing;
+  assert.deepEqual(writes, [
+    { name: "First", graph: { nodes: [{ name: "Step" }] }, expectedDraftRevision: original },
+    { expectedDraftRevision: original },
+  ]);
+});

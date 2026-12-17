@@ -456,6 +456,80 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes process draft saves and publications from two editors without overwriting the winning revision", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "draft-" + suffix, token = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-draft-"));
+    const first = store("draft-store-" + suffix, artifacts);
+    const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    const requests: Promise<unknown>[] = [];
+    try {
+      await locker.connect();
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      for (let i = 0; i < 2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        `draft-${suffix}-${i}`, artifacts, { AGAT_ADMIN_TOKEN: token })));
+      const waitFor = (count: number) => eventually(async () => {
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        // Only include sessions waiting directly or indirectly for this lock holder.
+        // The system role cannot inspect the tenant sessions' SQL.
+        const result = await locker.query(`WITH RECURSIVE waiting(pid) AS (
+          SELECT pg_backend_pid()
+          UNION
+          SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))
+          WHERE a.application_name LIKE $1
+        ) SELECT pid FROM waiting WHERE pid <> pg_backend_pid()`, [`agat-draft-${suffix}-%-tenant`]);
+        return result.rows.length === count;
+      }, "Expected both editors to contend for the same process row");
+      const graph = {
+        nodes: [
+          { id: "start", type: "start" as const, name: "Start", position: { x: 0, y: 0 }, config: {} },
+          { id: "end", type: "end" as const, name: "End", position: { x: 420, y: 0 }, config: {} },
+        ],
+        edges: [{ id: "edge", source: "start", target: "end", branch: "default" as const }],
+      };
+      for (const [a, b] of [["save", "save"], ["save", "publish"], ["publish", "save"], ["publish", "publish"]] as const) {
+        const name = "Draft " + a + " " + b + " " + suffix;
+        const doc = first.createProcess({ name, graph }, project);
+        const id = String(doc.id);
+        const edit = (index: number, action: "save" | "publish") => {
+          const expectedDraftRevision = doc.draftRevision;
+          const url = `http://127.0.0.1:${children[index]!.port}/api/v1/processes/${id}`;
+          const task = fetch(url + (action === "save" ? "" : "/publish"), {
+            method: action === "save" ? "PATCH" : "POST",
+            headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project },
+            body: JSON.stringify(action === "save" ? { name: name + "-" + index, graph, expectedDraftRevision } : { expectedDraftRevision }),
+            signal: AbortSignal.timeout(20_000),
+          }).then(async response => ({ status: response.status, body: await response.json() as Record<string, unknown> }));
+          requests.push(task.catch(() => {}));
+          return task;
+        };
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM processes WHERE id = $1 FOR UPDATE", [id]);
+        const winning = edit(0, a);
+        await waitFor(1);
+        const stale = edit(1, b);
+        await waitFor(2);
+        await locker.query("COMMIT");
+        const [saved, rejected] = await Promise.all([winning, stale]);
+        assert.equal(saved.status, 200, JSON.stringify(saved.body));
+        assert.equal(rejected.status, 409, JSON.stringify(rejected.body));
+        assert.equal(rejected.body.code, "PROCESS_DRAFT_CONFLICT");
+        const current = first.getProcess(id, project)!;
+        assert.notEqual(current.draftRevision, doc.draftRevision);
+        assert.equal(current.draftRevision, saved.body.draftRevision);
+        assert.equal(current.name, a === "save" ? name + "-0" : name);
+        assert.equal(current.publishedVersion, a === "publish" ? 1 : 0);
+        const events = first.listEvents(0, 100, project).filter(event => event.data?.processId === id && event.type !== "process.created");
+        assert.deepEqual(events.map(event => event.type), [a === "save" ? "process.updated" : "process.published"]);
+      }
+    } finally {
+      await releaseResources(
+        () => locker.query("ROLLBACK").catch(() => {}), () => Promise.all(requests), () => locker.end(),
+        ...children.map(child => () => child.stop()), () => first.close(), () => fs.rmSync(artifacts, { recursive: true, force: true }),
+      );
+    }
+  });
+
   it("serializes report completion and cancellation on two replicas without changing a terminal fact", async () => {
     const suffix = randomUUID().slice(0, 8), project = "terminal-" + suffix, token = randomUUID(), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-terminal-"));
