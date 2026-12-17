@@ -125,6 +125,8 @@ docker compose -p agat-report-qualification \
 | `TEMPORAL_POLLER_MISSING`, `OWNED_PROCESS_EXITED` | Проверить совместимость Node и установленного native Temporal SDK; повторить сборку отдельно |
 | `INGESTION_TIMEOUT`, `GENERATION_TIMEOUT` | Проверить ресурсы модели и доступность сервисов; новый прогон после устранения причины |
 | `REQUIRED_SOURCE_NOT_CITED`, `CITATION_UNKNOWN_OR_MISSING`, `REPORT_RUBRIC_FAILED` | Качество Qwen3 не прошло критерии; проверить критерии и исходную конфигурацию, не считать запуск успешным |
+| `PROCESS_FAILED`, `PROCESS_FAILED_<роль>`, `PROCESS_FAILED_<роль>_<лимит>` | Этап остановлен. Уточнение берётся из полной трассы для той же попытки. Например, `PROCESS_FAILED_ANALYST_EMBEDDING_INPUT` указывает на лимит векторизации при работе аналитика. Текст ошибки и ответа в код не входит |
+| `PACK_NOT_VERIFIED` | После восстановления подтверждение пакета должно ссылаться на исходные `instanceId` и `runId` и указывать `temporal` |
 | `RECOVERY_TIMEOUT`, `WORKFLOW_REPLACED`, `DOWNLOAD_CONTENT_MISMATCH` | Ошибка runtime/артефактов: квалификация не пройдена |
 
 Контракты внешних сервисов: [Ollama list models](https://docs.ollama.com/api/tags), [Temporal CLI start-dev](https://docs.temporal.io/cli/command-reference/server). В последнем описаны локальный сервер, привязка порта и хранение истории; production-развёртывание в этот сценарий не входит.

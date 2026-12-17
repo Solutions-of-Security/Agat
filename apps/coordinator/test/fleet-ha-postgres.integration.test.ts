@@ -2401,6 +2401,63 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     });
   });
 
+  it("records one completed Temporal observation for simultaneous tick retries across replicas", async () => {
+    const id = "tick-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-tick-"));
+    const store = new AgatStore(":postgresql:", {...storeOptions(id, dir), temporalProcesses: true});
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    const replicas: Worker[] = [];
+    try {
+      await locker.connect();
+      store.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const process = store.createProcess({name: "Completed before dispatch", graph: {
+        nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+          {id: "end", type: "end", name: "End", position: {x: 200, y: 0}, config: {}}],
+        edges: [{id: "e", source: "start", target: "end", branch: "default"}],
+      }}, id);
+      const processId = String(process.id);
+      store.publishProcess(processId, id);
+      const instance = store.startProcess(processId, {input: "Test", version: 1}, id)!;
+      const evidence = () => store.preflightProcess(processId, {version: 1}, id)!.verification;
+      assert.equal(instance.status, "completed");
+      assert.equal(evidence(), null);
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM process_instances WHERE id = $1 FOR UPDATE", [instance.id]);
+      const names = [id + "-first", id + "-second"];
+      for (const name of names) replicas.push(new Worker(new URL("./temporal-tick-replica.mjs", import.meta.url), {
+        workerData: {options: storeOptions(name, dir), projectId: id, instanceId: instance.id},
+      }));
+      const results = Promise.all(replicas.map(async replica => {
+        const [[state], [code]] = await Promise.all([once(replica, "message"), once(replica, "exit")]);
+        assert.equal(code, 0);
+        return state;
+      }));
+      const barrier = async () => {
+        try {
+          await eventually(async () => {
+            await locker.query("SELECT pg_stat_clear_snapshot()");
+            const waits = await locker.query(`SELECT application_name FROM pg_stat_activity
+              WHERE application_name = ANY($1::text[]) AND wait_event_type = 'Lock' AND query LIKE '%process_instances%'`,
+              [names.map(name => name + "-system")]);
+            return waits.rowCount === 2;
+          }, "both terminal ticks must be waiting for the same process instance");
+          assert.equal(evidence(), null);
+        } finally { await locker.query("ROLLBACK"); }
+      };
+      const [observations] = await Promise.all([results, barrier()]);
+      assert.deepEqual(observations, ["completed", "completed"]);
+      assert.equal(evidence()?.instanceId, instance.id);
+      assert.equal(evidence()?.runtime, "temporal");
+      assert.equal(Number(store.db.prepare(`SELECT COUNT(*) AS n FROM events
+        WHERE type = 'process.scenario.temporal_observed' AND run_id = ?`).get(String(instance.runId))!.n), 1);
+    } finally {
+      await locker.end();
+      await Promise.all(replicas.map(replica => replica.terminate()));
+      store.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("backfills scheduled workflow ownership from the schema 28 column layout with project isolation", async () => {
     await runWithPostgresSystemScope(async () => {
       const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-owner-upgrade-"));

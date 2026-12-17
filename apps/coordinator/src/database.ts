@@ -10978,7 +10978,7 @@ export class AgatStore {
           { knowledgeCollectionIds: [], version },
         );
         if (!instance) throw new Error("Процесс webhook не найден");
-        this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария через webhook", { fingerprint: preflight.fingerprint, processId, version });
+        this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария через webhook", { fingerprint: preflight.fingerprint, processId, version, runtime: instance.runtime });
         result = {
           kind: "start",
           processId: webhook.process_id,
@@ -11534,15 +11534,23 @@ export class AgatStore {
       add("trigger_version", "version", "queue", "Этот trigger запускает последнюю опубликованную версию. Выбранный pin отличается от неё.", "processes", { ...processTarget, tab: "readiness" }, "Проверить текущую версию trigger");
     }
     const documents = ids.length ? this.db.prepare(`SELECT d.id, d.collection_id, d.content_sha256, d.updated_at, d.extraction_revision FROM knowledge_documents d JOIN knowledge_collections c ON c.id = d.collection_id WHERE c.project_id = ? AND d.collection_id IN (${ids.map(() => "?").join(",")}) ORDER BY d.id`).all(project, ...ids) : [];
-    const fingerprint = sha256Text(JSON.stringify({ processId, version, graphs, trigger: context.executionTrigger ?? trigger, ids,
+    // A completed local run does not verify Temporal (or vice versa). Live
+    // connectivity governs admission only and must not reset past evidence.
+    const runtime = context.runtime.mode;
+    const fingerprint = sha256Text(JSON.stringify({ processId, version, runtime, graphs, trigger: context.executionTrigger ?? trigger, ids,
       deployment: context.deployment ? { contractVersion: context.deployment.contractVersion, profile: context.deployment.profile,
         authenticationMode: context.deployment.authentication.mode, stateStore: context.deployment.stateStore } : undefined,
       agents: snapshots.map(({ capturedAt: _captured, source: _source, ...snapshot }) => snapshot),
       knowledge: knowledge.map((row) => ({ id: row.id, model: row.embedding_model, updatedAt: row.updated_at })), documents, tools: tools.signatures, httpCredentials }));
     const evidence = processId && version !== null ? (this.db.prepare(`SELECT e.data_json, pi.id, pi.run_id, pi.completed_at FROM events e JOIN process_instances pi ON pi.run_id = e.run_id
-      JOIN runs r ON r.id = pi.run_id WHERE e.type = 'process.scenario.started' AND r.project_id = ? AND pi.process_id = ? AND pi.process_version = ? AND pi.status = 'completed' ORDER BY pi.completed_at DESC`).all(project, processId, version) as Row[])
+      JOIN runs r ON r.id = pi.run_id WHERE e.type = 'process.scenario.started' AND r.project_id = ? AND pi.process_id = ?
+      AND pi.process_version = ? AND pi.runtime = ? AND pi.status = 'completed'
+      AND (pi.runtime = 'database' OR EXISTS (
+        SELECT 1 FROM events observed WHERE observed.run_id = pi.run_id AND observed.type = 'process.scenario.temporal_observed'
+      )) ORDER BY pi.completed_at DESC`)
+      .all(project, processId, version, runtime) as Row[])
       .find((row) => parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint === fingerprint) : undefined;
-    const verification = evidence ? { instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
+    const verification = evidence ? { runtime, instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
     const queueable = processId !== null && !blockers.some((item) => item.blocks === "queue");
     const externalModels = [...recipients.values()];
@@ -11679,7 +11687,7 @@ export class AgatStore {
       const preflight = this.preflightProcessWrite(processId, version, project, knowledgeCollectionIds, context);
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
       const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
-      if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version });
+      if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version, runtime: instance.runtime });
       return instance;
     });
   }
@@ -12219,7 +12227,24 @@ export class AgatStore {
       if (!owned) return null;
       this.completeDueWaitStages(instanceId);
       this.expireProcessSignals(instanceId);
-      return this.durableProcessState(instanceId, project);
+      const state = this.durableProcessState(instanceId, project);
+      // A short graph can finish inside the start transaction, before
+      // Temporal has even accepted it. Only an authenticated worker tick at
+      // completion counts. The UNIQUE run_id links the receipt to one instance.
+      if (state?.status === "completed") {
+        const completed = this.db.prepare(`SELECT run_id FROM process_instances
+          WHERE id = ? AND runtime = 'temporal' AND status = 'completed'
+          ${this.stateStoreDriver === "postgresql" ? "FOR NO KEY UPDATE" : ""}`).get(instanceId);
+        // Use a fresh statement snapshot after taking the lock so that
+        // concurrent activity retries across replicas produce one receipt.
+        if (completed && this.db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'process.scenario.started'
+          AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = ? AND type = 'process.scenario.temporal_observed') LIMIT 1`)
+          .get(String(completed.run_id), String(completed.run_id))) {
+          this.addEvent(String(completed.run_id), null, null, "info", "process.scenario.temporal_observed",
+            "Воркер Temporal запросил состояние завершённого процесса", {processInstanceId: instanceId});
+        }
+      }
+      return state;
     });
   }
 
@@ -18763,6 +18788,12 @@ export class AgatStore {
     if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
       message = `Защищённая обработка: ${type}`;
       const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
+      // Only this coordinator-generated event carries a configuration
+      // digest. Keep all prompt, tool and process metadata redacted.
+      if (type === "process.scenario.started") {
+        if (typeof data?.fingerprint === "string" && /^[a-f0-9]{64}$/.test(data.fingerprint)) allowed.add("fingerprint");
+        if (data?.runtime === "database" || data?.runtime === "temporal") allowed.add("runtime");
+      }
       if ((type === "stage.failed" && isContextLimit(data?.contextLimit)) ||
           (type === "knowledge.embedding.failed" && data?.contextLimit === "embedding_input")) {
         allowed.add("contextLimit");

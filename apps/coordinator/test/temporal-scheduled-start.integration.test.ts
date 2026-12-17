@@ -83,6 +83,19 @@ test("Temporal scheduled-start retries a lost response with one durable instance
     assert.equal(starts[0]!.key, starts[1]!.key); assert.equal(starts[0]!.dropped, true);
     assert.deepEqual(starts[0]!.body, starts[1]!.body);
     assert.equal(store.listProcessInstances().length, 1);
+    const verify = async (kind: "schedule" | "manual") => {
+      const response = await fetch(`${coordinatorUrl}/api/v1/processes/${process.id}/preflight`, {
+        method: "POST", headers: {"content-type": "application/json"},
+        body: JSON.stringify({version: 1, trigger: {kind}}),
+      });
+      assert.equal(response.status, 200);
+      return await response.json() as {scenarioVerified: boolean; verification?: {instanceId: string; runtime: string}};
+    };
+    const scheduledVerification = await verify("schedule");
+    assert.equal(scheduledVerification.scenarioVerified, true);
+    assert.equal(scheduledVerification.verification?.runtime, "temporal");
+    assert.equal(scheduledVerification.verification?.instanceId, starts[0]!.response.instanceId);
+    assert.equal((await verify("manual")).scenarioVerified, false);
     const history = await handle.fetchHistory();
     assert.ok(history.events?.some(event => Number(event.activityTaskStartedEventAttributes?.attempt) === 2));
     const scheduled = history.events?.find(event => event.activityTaskScheduledEventAttributes)?.activityTaskScheduledEventAttributes;

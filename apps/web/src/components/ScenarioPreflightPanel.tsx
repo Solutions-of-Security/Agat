@@ -46,7 +46,9 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
         <p>{blocker.message}</p><small>{blocker.blocks === "queue" ? "Блокирует постановку в очередь" : result.queueable ? "Блокирует выполнение сейчас. Можно ожидать в очереди" : "Блокирует выполнение сейчас"}</small>
         {recoveryAction(blocker)}
       </li>)}</ul> : <p>Блокирующих причин сейчас нет.</p>}
-      {result.verification ? <p>Сценарий завершён на этой версии и конфигурации. <a href={result.verification.href} onClick={(event) => onRecover?.(event, result.verification!.href)}>Открыть подтверждающий запуск</a></p>
+      {result.verification ? <p>Сценарий завершён на этой версии и конфигурации.{" "}
+        {result.verification.runtime === "temporal" ? "Выполнено в Temporal. " : result.verification.runtime === "database" ? "Выполнено встроенным движком. " : null}
+        <a href={result.verification.href} onClick={(event) => onRecover?.(event, result.verification!.href)}>Открыть подтверждающий запуск</a></p>
         : <p>Сценарий ещё не проверен: нужен полный успешный запуск с текущими агентами, знаниями и инструментами, включая предусмотренные согласования.</p>}
       {result.notices.map((notice) => <p key={notice}>{notice}</p>)}
       <DeploymentStatus deployment={result.deployment} />

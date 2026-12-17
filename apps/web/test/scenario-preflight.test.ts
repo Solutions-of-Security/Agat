@@ -27,10 +27,14 @@ test("panel renders all four independent states without claiming an untested sce
   assert.match(html, /data-ready="false"><strong>Проверено на сценарии/);
   assert.match(html, /Сценарий ещё не проверен/);
   assert.match(html, /закреплённая версия v2/);
-  const verified = render({ ...ready, scenarioVerified: true, runnableNow: false, verification: { instanceId: "instance", runId: "run", completedAt: ready.checkedAt, href: "#runs/run" } });
+  const verified = render({ ...ready, scenarioVerified: true, runnableNow: false, verification: { runtime: "temporal", instanceId: "instance", runId: "run", completedAt: ready.checkedAt, href: "#runs/run" } });
   assert.match(verified, /data-ready="false"><strong>Можно выполнить сейчас/);
   assert.match(verified, /data-ready="true"><strong>Проверено на сценарии/);
   assert.match(verified, /href="#runs\/run"/);
+  assert.match(verified, /Выполнено в Temporal/);
+  const local = render({...ready, scenarioVerified: true, verification: {runtime: "database", instanceId: "local", runId: "run", completedAt: ready.checkedAt, href: "#runs/run"}});
+  assert.match(local, /Выполнено встроенным движком/);
+  assert.doesNotMatch(local, /Выполнено в Temporal/);
 });
 
 test("each blocker shows its reason, queue impact, and exact navigable recovery link", () => {

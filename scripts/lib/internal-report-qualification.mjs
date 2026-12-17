@@ -65,6 +65,24 @@ export function validateIngestion(exported, installation, fixture, dimensions) {
     })) };
   });
 }
+// The trace can contain prompts, errors and model output. Export only
+// known role names and explicit coordinator limit categories, never raw text.
+export function processFailureCode(trace, installation) {
+  const limits = new Set(["retrieval_groups", "retrieval_candidates", "retrieval_query", "retrieval_hits",
+    "embedding_input", "model_input", "tool_context", "model_output", "incomplete_output", "memory"]);
+  if (!Array.isArray(trace?.run?.stages) || trace.truncated !== false) return "PROCESS_FAILED";
+  const failed = trace.run.stages.filter(stage => stage?.status === "failed");
+  if (failed.length !== 1 || !failed[0].id || !failed[0].agent?.id) return "PROCESS_FAILED";
+  const stage = failed[0];
+  const role = ["researcher", "analyst", "reviewer"].find(key => installation?.agentIds?.[key] === stage.agent.id);
+  if (!role) return "PROCESS_FAILED";
+  const prefix = "PROCESS_FAILED_" + role.toUpperCase();
+  const event = Array.isArray(trace.events) && trace.events.findLast(item => item?.type === "stage.failed"
+    && item.stageId === stage.id && Number.isInteger(stage.attempt) && item.data?.attempt === stage.attempt);
+  const code = event?.data?.contextLimit;
+  return limits.has(code) ? prefix + "_" + code.toUpperCase() : prefix;
+}
+
 export function validateCitations(trace, installation, ingestion, model) {
   requireEvidence(trace.truncated === false, "TRACE_TRUNCATED");
   const roles = Object.entries(installation.agentIds);

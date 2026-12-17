@@ -41,7 +41,7 @@ export interface ScenarioPreflight {
   queueable: boolean;
   runnableNow: boolean;
   scenarioVerified: boolean;
-  verification: { instanceId: string; runId: string; completedAt: string; href: string } | null;
+  verification: { instanceId: string; runId: string; runtime: ScenarioPreflightContext["runtime"]["mode"]; completedAt: string; href: string } | null;
   fingerprint: string;
   blockers: ScenarioBlocker[];
   notices: string[];
