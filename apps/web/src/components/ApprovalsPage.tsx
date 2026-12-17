@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   buildApprovalInboxItems,
@@ -8,8 +8,8 @@ import {
   type ApprovalInboxFilters,
   type ApprovalInboxItem,
 } from "../approvalInbox";
-import { approvalHistoryRoute, getRoleCapabilities } from "../navigation";
-import type { AgatRole, Approval, ApprovalDecisionInput, Overview } from "../types";
+import { approvalHistoryRoute } from "../navigation";
+import type { Approval, ApprovalDecisionInput, Overview } from "../types";
 import { ApprovalHistory } from "./ApprovalHistory";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { Icon } from "./Icon";
@@ -17,7 +17,7 @@ import { Icon } from "./Icon";
 interface ApprovalsPageProps {
   projectId: string;
   historyOpen: boolean;
-  roles: AgatRole[];
+  canDecideApprovals: boolean;
   overview: Overview;
   selectedApprovalId: string | null;
   selectedRunId: string | null;
@@ -45,7 +45,7 @@ function statusLabel(item: ApprovalInboxItem) {
 export function ApprovalsPage({
   projectId,
   historyOpen,
-  roles,
+  canDecideApprovals,
   overview,
   selectedApprovalId,
   selectedRunId,
@@ -55,7 +55,30 @@ export function ApprovalsPage({
   onBack,
   onDecision,
 }: ApprovalsPageProps) {
-  const { canDecideApprovals } = getRoleCapabilities(roles);
+  const main = useRef<HTMLElement>(null);
+  const openedFrom = useRef<string | null>(null);
+  useEffect(() => {
+    // The single-column layout hides the queue, including its focused button.
+    // Move focus on navigation only. Background refreshes must not interrupt typing.
+    const root = main.current;
+    if (!root || historyOpen) return;
+    const back = root.querySelector<HTMLButtonElement>(".approval-detail__back, .approval-detail--empty button");
+    if (detailOpen) {
+      openedFrom.current = selectedApprovalId ?? "";
+      if (back?.getClientRects().length) {
+        back.focus({ preventScroll: true });
+        back.scrollIntoView({ block: "center", behavior: "instant" });
+      }
+    } else if (openedFrom.current !== null) {
+      const row = root.querySelector<HTMLButtonElement>(`[data-approval-id="${CSS.escape(openedFrom.current)}"]`)
+        ?? root.querySelector<HTMLButtonElement>('.approval-queue__item[aria-current="true"]')
+        ?? root.querySelector<HTMLAnchorElement>(".approvals-page__title a");
+      openedFrom.current = null;
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "center", behavior: "instant" });
+    }
+  }, [detailOpen, historyOpen, selectedApprovalId]);
+
   const [filters, setFilters] = useState<ApprovalInboxFilters>(defaultFilters);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const items = useMemo(() => buildApprovalInboxItems({
@@ -65,17 +88,30 @@ export function ApprovalsPage({
     generatedAt: overview.generatedAt,
   }), [overview.approvals, overview.events, overview.generatedAt, overview.runs]);
   const filtered = useMemo(() => filterApprovalInboxItems(items, filters), [filters, items]);
-  const selected = filtered.find((item) => item.id === selectedApprovalId)
-    ?? filtered.find((item) => item.approval.runId === selectedRunId)
-    ?? filtered[0]
-    ?? null;
+  // A link identifies a request, even if the queue filter excludes it after a decision.
+  // Never silently substitute an actionable neighbour for a missing or stale request.
+  const selected = detailOpen
+    ? items.find(item => item.approval.runId === selectedRunId && (!selectedApprovalId || item.id === selectedApprovalId)) ?? null
+    : filtered.find(item => item.id === selectedApprovalId)
+      ?? filtered.find(item => item.approval.runId === selectedRunId)
+      ?? filtered[0]
+      ?? null;
   const pending = items.filter((item) => item.status === "pending");
   const highRisk = pending.filter((item) => item.riskTier === "high" || item.riskTier === "critical").length;
   const withoutDeadline = pending.filter((item) => !item.expiresAt).length;
   const filtersChanged = JSON.stringify(filters) !== JSON.stringify(defaultFilters);
 
+  function changeQueue(next: ApprovalInboxFilters) {
+    // Explicit changes return to the filtered queue. A refresh alone must never change the target.
+    if (detailOpen) {
+      openedFrom.current = null;
+      onBack();
+    }
+    setFilters(next);
+  }
+
   function updateFilter<Key extends keyof ApprovalInboxFilters>(key: Key, value: ApprovalInboxFilters[Key]) {
-    setFilters((current) => ({ ...current, [key]: value }));
+    changeQueue({ ...filters, [key]: value });
   }
 
   async function decide(item: ApprovalInboxItem, decision: ApprovalDecisionInput) {
@@ -88,7 +124,7 @@ export function ApprovalsPage({
   }
 
   return (
-    <main className={`main-column section-page approvals-page${detailOpen ? " is-detail-open" : ""}`} id="approvals">
+    <main ref={main} className={`main-column section-page approvals-page${detailOpen ? " is-detail-open" : ""}`} id="approvals">
       <div className="page-title page-title--section approvals-page__title">
         <div>
           <h1>Согласования</h1>
@@ -147,7 +183,7 @@ export function ApprovalsPage({
             <option value="all">Все</option>
           </select>
         </label>
-        {filtersChanged ? <button className="approval-filters__reset" type="button" onClick={() => setFilters(defaultFilters)}>Сбросить</button> : null}
+        {filtersChanged ? <button className="approval-filters__reset" type="button" onClick={() => changeQueue(defaultFilters)}>Сбросить</button> : null}
       </section>
 
       <div className={`approvals-master-detail${detailOpen ? " is-detail-open" : ""}`}>
@@ -164,13 +200,14 @@ export function ApprovalsPage({
                     className={`approval-queue__item approval-queue__item--${item.status}${selected?.id === item.id ? " is-selected" : ""}`}
                     type="button"
                     aria-current={selected?.id === item.id ? "true" : undefined}
+                    data-approval-id={item.id}
                     onClick={() => onSelect(item)}
                   >
                     <span className="approval-queue__topline">
                       <strong>{item.action}</strong>
                       <span className={`approval-risk approval-risk--${item.riskTier}`}><i aria-hidden="true" />{item.riskLabel}</span>
                     </span>
-                    <span className="approval-queue__source">{item.requester} · {item.runName}</span>
+                    <span className="approval-queue__source">{item.runName} · {item.requester}</span>
                     <span className="approval-queue__meta"><span>{item.kindLabel}</span><span>{item.status === "pending" ? `Ждёт ${formatApprovalWait(item.requestedAt)}` : statusLabel(item)}</span></span>
                   </button>
                 </li>
@@ -181,12 +218,14 @@ export function ApprovalsPage({
               <Icon name="check" size={25} />
               <strong>Ничего не найдено</strong>
               <p>Измените фильтры или вернитесь к ожидающим запросам.</p>
-              {filtersChanged ? <button className="button button--secondary" type="button" onClick={() => setFilters(defaultFilters)}>Сбросить фильтры</button> : null}
+              {filtersChanged ? <button className="button button--secondary" type="button" onClick={() => changeQueue(defaultFilters)}>Сбросить фильтры</button> : null}
             </div>
           )}
         </section>
         <ApprovalPanel
+          key={selected?.id}
           item={selected}
+          missingTarget={detailOpen && !selected}
           run={overview.runs.find(run => run.id === selected?.approval.runId)}
           events={overview.events}
           busy={busy}

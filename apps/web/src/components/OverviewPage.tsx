@@ -57,12 +57,14 @@ function RunSnapshot({ run, onOpen }: { run: Run; onOpen: (runId: string) => voi
 
 interface OverviewPageProps {
   overview: Overview;
-  onCreateRun: () => void;
+  onCreateRun?: () => void;
+  canViewAgents: boolean;
+  canViewNodes: boolean;
   onNavigate: (view: ViewId) => void;
   onOpenRun: (runId: string) => void;
 }
 
-export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun }: OverviewPageProps) {
+export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun, canViewAgents, canViewNodes }: OverviewPageProps) {
   const activeRuns = overview.runs
     .filter((run) => ["queued", "running", "waiting_approval"].includes(run.status))
     .slice(0, 6);
@@ -76,9 +78,9 @@ export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun }: O
     <main className="main-column section-page" id="overview">
       <div className="page-title page-title--section">
         <div><h1>Центр управления</h1><p>Живое состояние очереди, агентов и локальных вычислительных узлов</p></div>
-        <button className="button button--primary page-title__action" type="button" onClick={onCreateRun}>
+        {onCreateRun && <button className="button button--primary page-title__action" type="button" onClick={onCreateRun}>
           <Icon name="play" size={17} />Новый запуск
-        </button>
+        </button>}
       </div>
 
       <div className="live-source">
@@ -100,12 +102,12 @@ export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun }: O
           <div className="snapshot-list">
             {activeRuns.length > 0
               ? activeRuns.map((run) => <RunSnapshot run={run} onOpen={onOpenRun} key={run.id} />)
-              : <div className="panel-empty"><Icon name="check" size={22} /><span>Очередь свободна</span><button type="button" onClick={onCreateRun}>Создать запуск</button></div>}
+              : <div className="panel-empty"><Icon name="check" size={22} /><span>Очередь свободна</span>{onCreateRun && <button type="button" onClick={onCreateRun}>Создать запуск</button>}</div>}
           </div>
         </section>
 
         <section className="overview-panel">
-          <header><div><h2>Готовность агентов</h2><p>Модель и runtime сопоставлены с online-узлом</p></div><button type="button" onClick={() => onNavigate("agents")}>Управлять <Icon name="chevron" size={15} /></button></header>
+          <header><div><h2>Готовность агентов</h2><p>Модель и runtime сопоставлены с online-узлом</p></div>{canViewAgents && <button type="button" onClick={() => onNavigate("agents")}>Управлять <Icon name="chevron" size={15} /></button>}</header>
           <div className="readiness-list">
             {overview.agents.slice(0, 6).map((agent) => {
               const ready = isAgentReady(agent, agentsById, overview.nodes);
@@ -134,7 +136,7 @@ export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun }: O
         </section>
 
         <section className="overview-panel overview-panel--infra">
-          <header><div><h2>Инфраструктура</h2><p>Что coordinator видит прямо сейчас</p></div><button type="button" onClick={() => onNavigate("nodes")}>Узлы <Icon name="chevron" size={15} /></button></header>
+          <header><div><h2>Инфраструктура</h2><p>Что coordinator видит прямо сейчас</p></div>{canViewNodes && <button type="button" onClick={() => onNavigate("nodes")}>Узлы <Icon name="chevron" size={15} /></button>}</header>
           <dl className="infra-list">
             <div><dt>Online / всего узлов</dt><dd>{overview.counts.onlineNodes} / {overview.counts.nodes}</dd></div>
             <div><dt>Модели online / всего</dt><dd>{overview.counts.models} / {overview.counts.totalModels}</dd></div>

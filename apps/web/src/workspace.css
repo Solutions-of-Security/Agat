@@ -65,7 +65,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .sidebar__link.is-active { font-weight: 600; background: var(--accent-soft); }
 .sidebar__link.is-active::before { display: none; }
 .sidebar__link--child { padding-left: 14px; }
-.sidebar__group-label { margin: 2px 14px 12px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.sidebar__group-label { margin: 2px 14px 12px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
 .sidebar__group--administration { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); }
 .sidebar__group-toggle { padding: 0 14px; font-weight: 450; }
 .sidebar__footer { padding: 14px 24px; font-size: 12px; }
@@ -134,7 +134,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-canvas-hint { bottom: 24px; margin: 0; padding: 0; color: var(--muted); font-size: 12px; border: 0; box-shadow: none; background: transparent; }
 .process-canvas-hint > span { display: none; }
 .process-canvas-hint button { height: 34px; padding: 0 8px; border: 0; font-size: 12px; background: transparent; box-shadow: none; }
-.process-canvas-hint kbd { background: #fff; border-color: var(--line); font-size: 11px; }
+.process-canvas-hint kbd { background: #fff; border-color: var(--line); font-size: 12px; }
 .process-inspector { max-height: none; top: 0; right: 0; bottom: 48px; width: var(--inspector-width); border: 0; border-left: 1px solid var(--line); border-radius: 0; background: #fff; box-shadow: none; }
 .process-inspector > header { padding: 22px 20px 14px; min-height: 80px; flex-basis: auto; border-bottom: 0; gap: 8px; }
 .process-inspector > header h2 { font-size: 16px; line-height: 1.4; font-weight: 650; overflow-wrap: anywhere; }
@@ -272,8 +272,8 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .agent-directory-row .agent-avatar { width: 40px; height: 40px; flex: 0 0 40px; border: 0; background: #f0eafa; color: #7952b8; border-radius: 10px; }
 .agent-directory-row:nth-of-type(3n) .agent-avatar { background: #e8f3ed; color: var(--accent); }
 .agent-directory-row:nth-of-type(3n + 1) .agent-avatar { background: #eaf1fa; color: #286fb0; }
-.agent-directory-row .agent-card__title h2 { font-size: 15px; font-weight: 650; line-height: 1.5; }
-.agent-directory-row__identity p { font-size: 13px !important; margin-top: 4px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.agent-directory-row .agent-card__title h2 { min-width: 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 650; line-height: 1.5; }
+.agent-directory-row__identity p { font-size: 14px !important; margin-top: 4px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .agent-directory-row__model, .agent-directory-row__status, .agent-directory-row__activity { min-width: 0; }
 .agent-directory-row__main strong { font-size: 13px; font-weight: 550; overflow-wrap: anywhere; }
 .agent-directory-row__main small { display: block; margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.5; }
@@ -284,7 +284,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .agent-directory-row .agent-card__actions .agent-run-action { width: 40px; min-width: 40px; color: var(--accent); padding: 0; }
 .agent-directory-row__details { padding: 0 24px 16px 78px; }
 .agent-directory-row__details summary { width: fit-content; cursor: pointer; font-size: 12px !important; color: var(--muted); }
-.agent-directory-row__details p { max-width: 900px; margin-top: 14px; white-space: pre-wrap; font-size: 13px !important; line-height: 1.7; }
+.agent-directory-row__details p { max-width: 900px; margin-top: 14px; white-space: pre-wrap; font-size: 14px !important; line-height: 1.7; }
 .agent-directory-row__details > small { display: block; margin-top: 12px; color: var(--muted); }
 
 @media (max-width: 1400px) {
@@ -312,7 +312,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   .process-commandbar__identity { height: auto; padding: 0; border: 0; width: 100%; flex-basis: 100%; gap: 8px; }
   .process-title-input { display: block; flex: 1; width: 100%; min-width: 0; font-size: 17px; }
   .process-mobile-select { display: none; }
-  .process-version { display: block; font-size: 11px; }
+  .process-version { display: block; font-size: 12px; }
   .process-commandbar__library { min-width: 36px; min-height: 36px; padding-inline: 6px; }
   .process-commandbar__library svg:last-child { display: none; }
   .process-commandbar__actions { height: auto; flex: 0 0 100%; width: 100%; justify-content: flex-end; gap: 8px; }
@@ -345,6 +345,8 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   .process-executions-page > header { display: block; }
   .process-executions-page > header > span { display: block; margin-top: 10px; }
   .process-editor-notice { padding: 10px 16px; font-size: 12px; }
+}
+@media (max-width: 980px) {
   .agent-workspace .page-title { align-items: flex-start; gap: 16px; }
   .agent-workspace .page-title__action { font-size: 12px; padding-inline: 12px; white-space: nowrap; }
   .agent-directory-toolbar .search-field { max-width: none; min-width: 0; width: 100%; flex-basis: 100%; }

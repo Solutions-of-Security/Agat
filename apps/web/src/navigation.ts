@@ -1,5 +1,5 @@
 import type { IconName } from "./components/Icon";
-import type { AgatRole, ViewId } from "./types";
+import type { AgatRole, AuthUser, ViewId } from "./types";
 
 export interface NavigationItem {
   id: ViewId;
@@ -56,6 +56,31 @@ export function getRoleCapabilities(roles: readonly AgatRole[]): RoleCapabilitie
     canDesign,
     canManageScheduler: roles.includes("admin"),
     canReplayRuns: canCreateRuns,
+  };
+}
+
+// Local credentials can narrow a role to one project or a subset of operations.
+// Keep the coordinator as the authority for each request.
+export function workspaceCapabilities(user: AuthUser | null) {
+  const roles = user?.roles ?? [];
+  const base = getRoleCapabilities(roles);
+  const scoped = user?.authenticationMode === "local";
+  const allowed = (scope: string) => !scoped || !!user?.scopes?.includes(scope);
+  const canManageProject = roles.includes("admin") && allowed("admin");
+  const canManageGlobal = canManageProject && (!scoped || !!user?.globalProjectAccess);
+  return {
+    canManageProject,
+    canManageCredentials: base.canDesign && allowed("credentials"),
+    canPreviewPolicy: base.canDesign && allowed("read"),
+    canManageGlobal,
+    canReadWorkerPools: !!user && (scoped ? roles.includes("admin") && !!user.globalProjectAccess && allowed("read")
+      : canAccessView("nodes", roles)),
+    canManageScheduler: canManageGlobal,
+    canCreateRuns: base.canCreateRuns && allowed("run"),
+    canCancelRuns: base.canCancelRuns && allowed("run"),
+    canReplayRuns: base.canReplayRuns && allowed("run"),
+    canDesign: base.canDesign && allowed("design"),
+    canDecideApprovals: base.canDecideApprovals && allowed("approve") && (!scoped || user?.principalKind === "user"),
   };
 }
 

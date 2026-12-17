@@ -71,11 +71,13 @@ function compactNumber(value: number | null, suffix = ""): string {
 function ModelRouterPolicyCard({
   value,
   stats,
+  canEdit,
   busy,
   onSave,
 }: {
   value: ModelRouterPolicy;
   stats: Omit<ModelsPageProps["modelRouter"], "policy">;
+  canEdit: boolean;
   busy: boolean;
   onSave: (policy: ModelRouterPolicy) => Promise<void>;
 }) {
@@ -94,6 +96,7 @@ function ModelRouterPolicyCard({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!canEdit) return;
     setError(null);
     try {
       await onSave(draft);
@@ -105,6 +108,7 @@ function ModelRouterPolicyCard({
 
   return (
     <form className="model-router-card" onSubmit={(event) => void submit(event)}>
+      <fieldset className="model-router-controls" disabled={!canEdit} aria-label="Настройки выбора модели">
       <div className="model-router-card__head">
         <span className="model-router-card__icon"><Icon name="layers" size={20} /></span>
         <div>
@@ -152,6 +156,7 @@ function ModelRouterPolicyCard({
         </label>
       </div>
 
+      </fieldset>
       <footer>
         <div>
           <span>{stats.profiledModels} профилей</span>
@@ -159,9 +164,9 @@ function ModelRouterPolicyCard({
           <span>{stats.lastBenchmarkAt ? `последний ${new Date(stats.lastBenchmarkAt).toLocaleString("ru-RU")}` : "наблюдений пока нет"}</span>
         </div>
         {error ? <p>{error}</p> : null}
-        <button className="button button--primary" type="submit" disabled={busy || !dirty}>
+        {canEdit ? <button className="button button--primary" type="submit" disabled={busy || !dirty}>
           {busy ? "Сохраняем…" : "Сохранить policy"}
-        </button>
+        </button> : <p>Настройки выбора модели доступны только для чтения.</p>}
       </footer>
     </form>
   );
@@ -219,6 +224,7 @@ export function ModelsPage({ canManageConnections, models, nodes, agents, modelR
         value={modelRouter.policy}
         stats={modelRouter}
         busy={busy}
+        canEdit={canManageDataPolicy}
         onSave={onSavePolicy}
       /></section>
 

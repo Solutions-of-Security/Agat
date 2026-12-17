@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 
 import { api } from "../lib/api";
 import type {
-  AgatRole,
   ComputeNode,
   FleetSnapshot,
   Overview,
@@ -16,7 +15,8 @@ import { useRecoveryFocus, useRecoveryTarget } from "../hooks/useRecoveryTarget"
 interface FleetPageProps {
   projectId: string;
   nodes: ComputeNode[];
-  roles: AgatRole[];
+  canManage: boolean;
+  canManageGlobal: boolean;
   processRuntime: Overview["processRuntime"];
 }
 
@@ -52,7 +52,7 @@ function policyFromSnapshot(snapshot: FleetSnapshot): PolicyDraft {
   return { ...snapshot.policy, allowedRegions: [...snapshot.policy.allowedRegions] };
 }
 
-export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPageProps) {
+export function FleetPage({ projectId, nodes, canManage, canManageGlobal, processRuntime }: FleetPageProps) {
   const requestAction = useActionDialog();
   const [snapshot, setSnapshot] = useState<FleetSnapshot | null>(null);
   const recovery = useRecoveryTarget();
@@ -69,7 +69,6 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
   const [rolloutReleaseId, setRolloutReleaseId] = useState("");
   const [rolloutRing, setRolloutRing] = useState("stable");
   const [rolloutPercentage, setRolloutPercentage] = useState(100);
-  const canManage = roles.includes("admin");
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -128,7 +127,7 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
 
   async function registerRelease(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canManage) return;
+    if (!canManageGlobal) return;
     setBusy(true);
     setError(null);
     try {
@@ -162,7 +161,7 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
   }
 
   async function revokeRelease(releaseId: string) {
-    if (!canManage) return;
+    if (!canManageGlobal) return;
     const decision = await requestAction({
       title: "Немедленно отозвать release?",
       description: "Workers больше не смогут использовать эту подписанную версию.",
@@ -216,7 +215,7 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
   }
 
   async function setRing(nodeId: string, ring: string) {
-    if (!canManage) return;
+    if (!canManageGlobal) return;
     setBusy(true);
     setError(null);
     try {
@@ -321,11 +320,11 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
                 <code title={release.artifactDigest}>{shortId(release.artifactDigest)}</code>
                 <span className={release.provenanceVerified ? "is-ok" : "is-warning"}>{release.provenanceVerified ? "SLSA verified" : "no provenance"}</span>
                 <time>{dateTime(release.issuedAt)}</time>
-                {canManage && release.status === "active" ? <button className="button button--danger" type="button" disabled={busy} onClick={() => void revokeRelease(release.id)}>Revoke</button> : <em>{release.status}</em>}
+                {canManageGlobal && release.status === "active" ? <button className="button button--danger" type="button" disabled={busy} onClick={() => void revokeRelease(release.id)}>Revoke</button> : <em>{release.status}</em>}
               </div>
             )) : <p>Подписанные releases ещё не зарегистрированы.</p>}
           </div>
-          {canManage ? (
+          {canManageGlobal ? (
             <details className="ha-details">
               <summary>Зарегистрировать Ed25519 manifest</summary>
               <form className="ha-register-form" onSubmit={registerRelease}>
@@ -367,7 +366,7 @@ export function FleetPage({ projectId, nodes, roles, processRuntime }: FleetPage
               <span className={node.trustKind === "shared_token" || (node.trustKind === "runtime_attested" && !node.runtimeAttestation?.verified) ? "is-warning" : "is-ok"}>
                 {node.trustKind === "hardware_attested" ? "edge attested" : node.runtimeAttestation?.verified ? "runtime attested" : "shared token"}
               </span>
-              {canManage ? (
+              {canManageGlobal ? (
                 <select aria-label={`Rollout ring ${node.name}`} value={node.release.rolloutRing} disabled={busy} onChange={(event) => void setRing(node.id, event.target.value)}>
                   {[...new Set([node.release.rolloutRing, "canary", "stable"])].map((ring) => <option value={ring} key={ring}>{ring}</option>)}
                 </select>

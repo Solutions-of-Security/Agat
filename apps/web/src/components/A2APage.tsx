@@ -10,7 +10,6 @@ import type {
   A2ASnapshot,
   A2ATaskState,
   Agent,
-  AgatRole,
   KnowledgeCollection,
   SaveA2AEndpointRequest,
   SaveA2ARemoteRequest,
@@ -23,7 +22,10 @@ interface A2APageProps {
   projectId: string;
   agents: Agent[];
   collections: KnowledgeCollection[];
-  roles: AgatRole[];
+  canAdmin: boolean;
+  canDelegate: boolean;
+  canDesign: boolean;
+  canInvoke: boolean;
   createRequest: number;
   onChanged: () => Promise<void>;
   onOpenRun: (runId: string) => void;
@@ -231,7 +233,10 @@ export function A2APage({
   projectId,
   agents,
   collections,
-  roles,
+  canAdmin,
+  canDelegate,
+  canDesign,
+  canInvoke,
   createRequest,
   onChanged,
   onOpenRun,
@@ -246,9 +251,6 @@ export function A2APage({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const canAdmin = roles.includes("admin");
-  const canDesign = roles.includes("admin") || roles.includes("designer");
-  const canInvoke = roles.includes("admin") || roles.includes("designer") || roles.includes("operator");
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -531,7 +533,7 @@ export function A2APage({
               </div>
               <span className={`a2a-live${remote.enabled ? " is-online" : ""}`}><i />{remote.enabled ? "ready" : "disabled"}</span>
               <div className="a2a-endpoint__actions">
-                {canInvoke ? <button className="button button--secondary" type="button" disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => { setInvokeResult(null); setInvokeRemote({ remote, input: "" }); }}><Icon name="publish" size={14} />Invoke</button> : null}
+                {canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate) ? <button className="button button--secondary" type="button" disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => { setInvokeResult(null); setInvokeRemote({ remote, input: "" }); }}><Icon name="publish" size={14} />Invoke</button> : null}
                 {canDesign ? <button className="icon-button" type="button" aria-label={remote.enabled ? "Выключить peer" : "Включить peer"} onClick={() => void toggleRemote(remote)}><Icon name={remote.enabled ? "close" : "play"} size={15} /></button> : null}
                 {canDesign ? <button className="icon-button" type="button" aria-label="Удалить outbound peer" onClick={() => void removeRemote(remote)}><Icon name="trash" size={15} /></button> : null}
               </div>

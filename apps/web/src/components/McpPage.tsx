@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { api } from "../lib/api";
 import type {
-  AgatRole,
   CredentialSummary,
   McpOverview,
   McpPolicyDocument,
@@ -325,18 +324,22 @@ interface McpPageProps {
   mcp: McpOverview;
   credentials: CredentialSummary[];
   onChanged: () => Promise<void>;
-  onManageCredentials: () => void;
+  onManageCredentials?: () => void;
   createRequest: number;
-  roles: AgatRole[];
+  canPreviewPolicy: boolean;
+  canManageMcp: boolean;
+  canManageSandbox: boolean;
+  canEmergencyDeny: boolean;
 }
 
-export function McpPage({ mcp, credentials, onChanged, onManageCredentials, createRequest, roles }: McpPageProps) {
+export function McpPage({ mcp, credentials, onChanged, onManageCredentials, createRequest,
+  canManageMcp, canManageSandbox, canPreviewPolicy, canEmergencyDeny }: McpPageProps) {
   const recovery = useRecoveryTarget();
   const recoveryTool = recovery.get("tool");
   const recoveryCredential = recovery.get("credentials");
   const recoveryToolMissing = recoveryTool && !mcp.servers.some((server) => server.tools.some((tool) => tool.publicName === recoveryTool));
   useRecoveryFocus(recoveryToolMissing ? "mcp-missing-tool" : recoveryTool ? `mcp-tool-${recoveryTool}` : recovery.get("serverId") ? `mcp-server-${recovery.get("serverId")}` : null, mcp.servers);
-  useEffect(() => { if (recoveryCredential) onManageCredentials(); }, [recoveryCredential]);
+  useEffect(() => { if (recoveryCredential) onManageCredentials?.(); }, [recoveryCredential]);
   const requestAction = useActionDialog();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<McpServer | null>(null);
@@ -346,10 +349,6 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   const [policyPreview, setPolicyPreview] = useState<McpPolicyPreview | null>(null);
   const [previewSource, setPreviewSource] = useState("");
 
-  const canManagePolicy = roles.includes("admin") || roles.includes("designer");
-  const canManageMcp = canManagePolicy;
-  const canManageSandbox = roles.includes("admin");
-  const canEmergencyDeny = roles.includes("admin");
 
   useEffect(() => {
     setPolicyText(JSON.stringify(mcp.policy.document, null, 2));
@@ -439,6 +438,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   }
 
   async function toggleEmergencyDeny() {
+    if (!canEmergencyDeny) return;
     const enabling = !mcp.policy.emergencyDeny.enabled;
     const decision = await requestAction({
       title: enabling ? "Включить emergency deny?" : "Снять emergency deny?",
@@ -504,7 +504,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
           {canEmergencyDeny ? <button className={`button ${mcp.policy.emergencyDeny.enabled ? "button--secondary" : "button--danger"}`} type="button" disabled={busyKey !== null} onClick={() => void toggleEmergencyDeny()}><Icon name="warning" size={15} />{mcp.policy.emergencyDeny.enabled ? "Снять emergency deny" : "Emergency deny"}</button> : null}
         </header>
         <div className="mcp-policy-editor">
-          <textarea aria-label="MCP policy JSON" spellCheck={false} value={policyText} readOnly={!canManagePolicy} onChange={(event) => { setPolicyText(event.target.value); setPolicyPreview(null); }} />
+          <textarea aria-label="MCP policy JSON" spellCheck={false} value={policyText} readOnly={!canPreviewPolicy} onChange={(event) => { setPolicyText(event.target.value); setPolicyPreview(null); }} />
           <aside>
             <h3>Risk tiers</h3>
             {(Object.entries(mcp.policy.document.defaults) as Array<[string, { tier: string; effect: string; approvals: number }]>).map(([risk, decision]) => <div key={risk}><code>{risk}</code><span>{decision.tier} · {decision.effect} · {decision.approvals} eyes</span></div>)}
@@ -518,7 +518,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
             {policyPreview.changes.slice(0, 20).map((change) => <div key={`${change.serverId}:${change.toolName}`}><code>{change.publicName}</code><span>{change.before.tier}/{change.before.effect}/{change.before.approvals} → {change.after.tier}/{change.after.effect}/{change.after.approvals}</span></div>)}
           </div>
         ) : null}
-        {canManagePolicy ? <footer><button className="button button--secondary" type="button" disabled={busyKey !== null} onClick={() => void previewPolicy()}>Preview diff</button><button className="button button--primary" type="button" disabled={busyKey !== null || !policyPreview || previewSource !== policyText || !policyPreview.changed} onClick={() => void activatePolicy()}>Активировать immutable version</button></footer> : null}
+        {canPreviewPolicy ? <footer><button className="button button--secondary" type="button" disabled={busyKey !== null} onClick={() => void previewPolicy()}>Preview diff</button><button className="button button--primary" type="button" disabled={!canManageMcp || busyKey !== null || !policyPreview || previewSource !== policyText || !policyPreview.changed} onClick={() => void activatePolicy()}>Активировать immutable version</button></footer> : null}
       </section>
 
       {mcp.servers.length === 0 ? (
@@ -571,7 +571,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
       )}
 
       <section className="mcp-audit">
-        <div className="mcp-audit__head"><div><span className="eyebrow">AUDIT</span><h2>Последние MCP-вызовы</h2></div>{canManageMcp ? <button className="button button--secondary" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Credentials</button> : null}</div>
+        <div className="mcp-audit__head"><div><span className="eyebrow">AUDIT</span><h2>Последние MCP-вызовы</h2></div>{onManageCredentials ? <button className="button button--secondary" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Credentials</button> : null}</div>
         {mcp.recentCalls.length === 0 ? <p className="mcp-audit__empty">Вызовов пока нет.</p> : (
           <div className="mcp-call-list">
             {mcp.recentCalls.slice(0, 30).map((call) => (
@@ -586,7 +586,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
         )}
       </section>
 
-      <McpServerDialog open={dialogOpen} server={editing} credentials={credentials} busy={busyKey === "save"} error={dialogOpen ? error : null} canManageSandbox={canManageSandbox} onClose={() => { setDialogOpen(false); setEditing(null); setError(null); }} onSubmit={(payload) => void save(payload)} />
+      <McpServerDialog open={dialogOpen && canManageMcp} server={editing} credentials={credentials} busy={busyKey === "save"} error={dialogOpen ? error : null} canManageSandbox={canManageSandbox} onClose={() => { setDialogOpen(false); setEditing(null); setError(null); }} onSubmit={(payload) => void save(payload)} />
     </main>
   );
 }

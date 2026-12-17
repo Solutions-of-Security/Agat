@@ -20,9 +20,10 @@ function modelSize(value: number | null): string {
 interface LocalWorkerLauncherPanelProps {
   nodes: ComputeNode[];
   knownModels: string[];
+  canManage: boolean;
 }
 
-export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLauncherPanelProps) {
+export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: LocalWorkerLauncherPanelProps) {
   const [snapshot, setSnapshot] = useState<LocalWorkerLauncherSnapshot | null>(null);
   const [name, setName] = useState("");
   const [model, setModel] = useState("");
@@ -68,6 +69,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
 
   async function launch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canManage) return;
     setBusyKey("launch");
     setError(null);
     try {
@@ -82,6 +84,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
   }
 
   async function setPoolRunning(pool: LocalWorkerPool, running: boolean) {
+    if (!canManage) return;
     setBusyKey(pool.id);
     setConfirmDeleteId(null);
     setError(null);
@@ -97,6 +100,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
   }
 
   async function deletePool(pool: LocalWorkerPool) {
+    if (!canManage) return;
     setBusyKey(pool.id);
     setError(null);
     try {
@@ -119,7 +123,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
         <div className="local-launcher__icon"><Icon name="terminal" size={22} /></div>
         <div>
           <span className="eyebrow">DOCKER DESKTOP · LOCAL K8S</span>
-          <h2 id="local-launcher-title">Запустить локальные workers</h2>
+          <h2 id="local-launcher-title">{canManage ? "Запустить локальные workers" : "Локальные пулы"}</h2>
           <p>Каждый worker регистрируется отдельно, но использует выбранную локальную модель. Общий планировщик всё равно может исполнять задачи последовательно.</p>
         </div>
         <span className={`readiness readiness--${available ? "ready" : "blocked"}`}>
@@ -127,7 +131,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
         </span>
       </header>
 
-      {snapshot && !snapshot.available ? (
+      {!canManage ? <p className="muted">Пулы доступны только для чтения.</p> : snapshot && !snapshot.available ? (
         <div className="local-launcher__unavailable">
           <Icon name="warning" size={20} />
           <div><strong>Запуск из интерфейса недоступен</strong><p>{snapshot.reason}</p></div>
@@ -201,7 +205,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
                 <div className="local-pool__workers">
                   {pool.workerNames.map((workerName) => <span className="mono" key={workerName}>{workerName}</span>)}
                 </div>
-                <div className={`local-pool__actions${confirmDeleteId === pool.id ? " local-pool__actions--confirm" : ""}`}>
+                {canManage && <div className={`local-pool__actions${confirmDeleteId === pool.id ? " local-pool__actions--confirm" : ""}`}>
                   {confirmDeleteId === pool.id ? (
                     <>
                       <button className="button local-pool__delete-confirm" type="button" disabled={busyKey !== null} onClick={() => void deletePool(pool)}>
@@ -225,7 +229,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels }: LocalWorkerLaun
                       </button>
                     </>
                   )}
-                </div>
+                </div>}
               </article>
             );
           })}

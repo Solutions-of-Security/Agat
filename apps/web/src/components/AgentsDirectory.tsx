@@ -22,18 +22,20 @@ interface Props {
   connections?: import("../types").ModelConnection[];
   agents: Agent[];
   nodes: ComputeNode[];
+  canDesign: boolean;
+  canRun: boolean;
   onCreate: () => void;
   onEdit: (agent: Agent) => void;
   onRun: (id: string) => void;
   onInstallTemplate: (template: AgentMarketplaceTemplate) => void;
 }
 
-export function AgentsDirectory({ connections = [], agents, nodes, onCreate, onEdit, onRun, onInstallTemplate }: Props) {
+export function AgentsDirectory({ connections = [], agents, nodes, canDesign, canRun, onCreate, onEdit, onRun, onInstallTemplate }: Props) {
   const recovery = useRecoveryTarget();
   const recoveryAgent = recovery.get("agentId");
   useEffect(() => {
     const agent = agents.find((item) => item.id === recoveryAgent);
-    if (agent) onEdit(agent);
+    if (canDesign && agent) onEdit(agent);
   }, [recoveryAgent]);
   const [tab, setTab] = useState<AgentTab>("configured");
   const [query, setQuery] = useState("");
@@ -57,7 +59,7 @@ export function AgentsDirectory({ connections = [], agents, nodes, onCreate, onE
   });
 
   return <main className="main-column section-page agent-workspace" id="agents">
-    <div className="page-title page-title--section"><div><h1>Агенты</h1><p>Настраивайте агентов, объединяйте их в процессы и следите за готовностью к работе.</p></div><button className="button button--primary page-title__action" onClick={onCreate}><Icon name="plus" size={18} />Новый агент</button></div>
+    <div className="page-title page-title--section"><div><h1>Агенты</h1><p>Настраивайте агентов, объединяйте их в процессы и следите за готовностью к работе.</p></div><button className="button button--primary page-title__action" disabled={!canDesign} onClick={onCreate}><Icon name="plus" size={18} />Новый агент</button></div>
     <AccessibleTabList activeTab={tab} ariaLabel="Разделы агентов" className="agents-tabs" idPrefix="agents" tabs={tabs} onChange={setTab} />
     <TabPanel active={tab === "configured"} idPrefix="agents" tabId="configured">
       <section className="agent-directory-toolbar" aria-label="Фильтры агентов">
@@ -78,13 +80,13 @@ export function AgentsDirectory({ connections = [], agents, nodes, onCreate, onE
               <div className="agent-directory-row__model"><strong>{connection?.name ?? agent.model ?? "Автовыбор"}</strong><small>{members.length ? `Команда · ${members.length} агентов` : agent.runtime === "langgraph" ? "LangGraph" : "Один агент"}</small></div>
               <div className="agent-directory-row__status"><span className={`readiness readiness--${count ? "ready" : "blocked"}`}><i />{agent.activeRuns ? "В работе" : count ? "Готов" : connection ? "Отключено" : "Ожидает узел"}</span><small>{agent.activeRuns ? `${agent.activeRuns} активных запусков` : connection ? connection.provider + " · " + connection.model : count ? `${count} совместимых узлов` : "Нет доступного исполнителя"}</small></div>
               <div className="agent-directory-row__activity"><strong>{agent.totalRuns}</strong><small>{lastRun}</small></div>
-              <div className="agent-card__actions"><button className="button button--secondary" aria-label={`Настроить агента ${agent.name}`} onClick={() => onEdit(agent)}>Настроить</button><button className="button button--secondary agent-run-action" aria-label={`Запустить агента ${agent.name}`} title={count ? "Запустить агента" : "Добавить в очередь до появления подходящего узла"} onClick={() => onRun(agent.id)}><Icon name="play" size={16} /></button></div>
+              <div className="agent-card__actions"><button className="button button--secondary" aria-label={`Настроить агента ${agent.name}`} disabled={!canDesign} onClick={() => onEdit(agent)}>Настроить</button><button className="button button--secondary agent-run-action" aria-label={`Запустить агента ${agent.name}`} title={count ? "Запустить агента" : "Добавить в очередь до появления подходящего узла"} disabled={!canRun} onClick={() => onRun(agent.id)}><Icon name="play" size={16} /></button></div>
             </div>
             <details className="agent-directory-row__details"><summary>Инструкция и состав{agent.isBuiltIn ? " · встроенный агент" : ""}</summary><p>{agent.systemPrompt}</p>{members.length ? <p><strong>Участники: </strong>{members.map((member) => member.name).join(", ")}</p> : null}<small>Запусков: {agent.totalRuns} · Последний: {lastRun}</small></details>
           </article>;
         })}
       </section> : <section className="large-empty-state"><Icon name="agents" size={32} /><h2>{agents.length ? "Агенты не найдены" : "Создайте первого агента"}</h2><p>{agents.length ? "Попробуйте другой запрос или сбросьте фильтры." : "Задайте роль, инструкцию и модель или выберите готовый шаблон."}</p><button className="button button--secondary" onClick={() => { if (!agents.length) setTab("marketplace"); else { setQuery(""); setFilter("all"); } }}>{agents.length ? "Сбросить фильтры" : "Выбрать шаблон"}</button></section>}
     </TabPanel>
-    <TabPanel active={tab === "marketplace"} idPrefix="agents" tabId="marketplace"><AgentMarketplace agents={agents} onInstall={onInstallTemplate} onOpenAgent={onEdit} /></TabPanel>
+    <TabPanel active={tab === "marketplace"} idPrefix="agents" tabId="marketplace"><AgentMarketplace readOnly={!canDesign} agents={agents} onInstall={onInstallTemplate} onOpenAgent={onEdit} /></TabPanel>
   </main>;
 }

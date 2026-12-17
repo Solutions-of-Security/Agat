@@ -146,7 +146,7 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
     </div> : <p className="report-review__hint">Решение может записать оператор или администратор.</p>}
     {latest?.decision === "accepted" && canReview && canSaveReportFacts ? <ReportFactPicker key={`facts:${latest.id}`} decision={latest} projectId={projectId}
       disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} /> : null}
-    {latest && (canReview || canPrepareEval) && onReportRun ? <ReportFollowup key={`followup:${latest.id}`} projectId={projectId} decision={latest}
+    {latest && onReportRun ? <ReportFollowup key={`followup:${latest.id}`} projectId={projectId} decision={latest}
       disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} onRun={onReportRun} /> : null}
     {canPrepareEval ? <p><button className="button button--secondary" type="button" disabled={!latest || !history?.sourceReady || loading || busy || Boolean(draft) || Boolean(readError)}
       onClick={() => { if (latest) { setEvalBasis(current => current ?? { revision: latest.revision, decisionId: latest.id }); setEvalOpen(true); } }}>В Golden eval</button>
