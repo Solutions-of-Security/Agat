@@ -131,16 +131,19 @@ EMBEDDING_SPECIAL_TOKENS = 8
 @dataclass(frozen=True)
 class EmbeddingBudget:
     window: int
+    api: str = "openai"
 
     @classmethod
-    def for_model(cls, model: str, window: int | None = None) -> EmbeddingBudget:
+    def for_model(cls, model: str, window: int | None = None, *, api: str = "openai") -> EmbeddingBudget:
+        if api not in ("openai", "ollama"):
+            raise ValueError("Embedding api must be openai or ollama")
         family = model.rsplit("/", 1)[-1].partition(":")[0].casefold()
         known_limit = 2048 if family == "embeddinggemma" else None
         limit = window if window is not None else known_limit or DEFAULT_EMBEDDING_WINDOW
         if (type(limit) is not int or not EMBEDDING_SPECIAL_TOKENS < limit <= MAX_CONTEXT_WINDOW
                 or (known_limit is not None and limit > known_limit)):
             raise ValueError("Invalid embedding contextWindow for model")
-        return cls(limit)
+        return cls(limit, api)
 
     def check_inputs(self, inputs: list[str]) -> None:
         for value in inputs:
@@ -171,9 +174,10 @@ def parse_embedding_profiles(raw: str, models: tuple[str, ...]) -> dict[str, Emb
             result[model] = EmbeddingBudget.for_model(model)
             continue
         profile = mapping[model]
-        if not isinstance(profile, dict) or set(profile) != {"contextWindow"} or type(profile["contextWindow"]) is not int:
-            raise ValueError("Embedding profile requires one integer contextWindow")
-        result[model] = EmbeddingBudget.for_model(model, profile["contextWindow"])
+        if (not isinstance(profile, dict) or set(profile) - {"contextWindow", "api"}
+                or type(profile.get("contextWindow")) is not int):
+            raise ValueError("Embedding profile requires integer contextWindow and optional api")
+        result[model] = EmbeddingBudget.for_model(model, profile["contextWindow"], api=profile.get("api", "openai"))
     return result
 
 

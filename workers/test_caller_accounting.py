@@ -11,7 +11,8 @@ from telemetry import ExecutionMetrics, WorkerTelemetry
 
 class CallerAccountingWorkerTest(unittest.TestCase):
     def test_environment_cannot_advertise_disabled_or_unknown_caller_accounting(self):
-        config = SimpleNamespace(model_discovery="static", model_profiles=[], embedding_models=[], web_enabled=False, decision_url="")
+        config = SimpleNamespace(model_discovery="static", model_profiles=[], embedding_models=[], embedding_budgets=None,
+                                 web_enabled=False, decision_url="")
         with patch.dict("os.environ", {"AGAT_WORKER_LABELS": "decisionShadow=forged,decisionCallerAccounting=forged,region=test"}):
             labels = worker_labels(config)
             self.assertNotIn("decisionShadow", labels)

@@ -486,6 +486,23 @@ test("protected CSV constraints are hashed and a same-timestamp search from a fa
   assert.match(prepared.messages[1]!.content, /North/);
 });
 
+test("a heartbeat dropping sensitive-v1 prevents protected indexing with an existing deployment permission", () => {
+  const f = fixture();
+  const id = String(f.store.createKnowledgeCollection({ name: "Protected", embeddingModel: "embed" }).id);
+  f.store.protectKnowledgeCollection(id, "default", "designer");
+  const doc = f.store.ingestKnowledgeDocument(id, { name: "Protected source", content: "Synthetic text" });
+  const capabilities = { models: ["classifier", "internal-answer"], embeddingModels: ["embed"],
+    endpoint: "http://internal.invalid/v1", agentRuntimes: ["single" as const] };
+  f.store.heartbeatNode(f.inside, {}, { ...capabilities, labels: { tools: "mcp_gateway" } });
+  assert.equal(f.store.dataPolicies.internal(f.inside, "embed"), true);
+  assert.equal(f.store.leaseKnowledgeEmbedding(f.inside), null);
+  assert.equal(f.store.getKnowledgeDocument(String(doc.id))!.status, "pending");
+  f.store.heartbeatNode(f.inside, {}, { ...capabilities, labels: { dataPolicy: "sensitive-v1" } });
+  const lease = f.store.leaseKnowledgeEmbedding(f.inside)!;
+  assert.equal(lease.document.id, doc.id);
+  assert.ok(lease.dataPolicy);
+});
+
 test("protected indexing preserves only the static context limit and hides document and failure text", () => {
   const f = fixture();
   const id = String(f.store.createKnowledgeCollection({ name:"Protected", embeddingModel:"embed" }).id);

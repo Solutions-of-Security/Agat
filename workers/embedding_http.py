@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import sys
@@ -49,6 +50,18 @@ def watch_parent(arguments: list[str]) -> None:
     threading.Thread(target=guard, name="embedding-parent-watch", daemon=True).start()
 
 
+class EmbeddingInputRejected(RuntimeError):
+    """A complete, exact context rejection from the native embedding API."""
+
+
+def local_ollama_embed_url(base_url: str) -> str:
+    # Do not reinterpret arbitrary compatible endpoints, credentials or path prefixes.
+    match = re.fullmatch(r"(https?://(?:127\.0\.0\.1|\[::1\])(?::([1-9][0-9]{0,4}))?)/v1/?", base_url)
+    if not match or (match[2] and int(match[2]) > 65535):
+        raise ValueError("Ollama embeddings require a literal 127.0.0.1 or [::1] model URL ending in /v1")
+    return match[1] + "/api/embed"
+
+
 class HttpResponseError(RuntimeError):
     def __init__(self, status: int, detail: str, endpoint_name: str) -> None:
         # A provider can echo prompts, document text and credentials in its
@@ -67,10 +80,10 @@ def validate_timeout(timeout: float, *, endpoint_name: str = "Embedding") -> Non
 
 def request_embedding_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                                cancelled: threading.Event | None, max_response_bytes: int,
-                               max_error_bytes: int, allow_redirects: bool = True) -> bytes:
+                               max_error_bytes: int, allow_redirects: bool = True, native_ollama: bool = False) -> bytes:
     return _request_response(url, payload, headers, timeout=timeout, cancelled=cancelled,
                              max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
-                             endpoint_name="Embedding", allow_redirects=allow_redirects)
+                             endpoint_name="Embedding", allow_redirects=allow_redirects, native_ollama=native_ollama)
 
 
 def request_model_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
@@ -99,7 +112,7 @@ def request_coordinator_response(url: str, payload: dict, headers: dict[str, str
 
 def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                       cancelled: threading.Event | None, max_response_bytes: int,
-                      max_error_bytes: int, endpoint_name: str, allow_redirects: bool = True) -> bytes:
+                      max_error_bytes: int, endpoint_name: str, allow_redirects: bool = True, native_ollama: bool = False) -> bytes:
     """Bound DNS, connect, redirects and response reads without orphaning a thread.
 
     Only the helper's private pipes are discarded on cancellation. No request is
@@ -118,7 +131,8 @@ def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeo
     # Credentials and source text stay off the command line and filesystem.
     pending = json.dumps({"url": url, "payload": payload, "headers": headers,
                           "timeout": timeout, "maxResponseBytes": max_response_bytes,
-                          "maxErrorBytes": max_error_bytes, "endpointName": endpoint_name, "allowRedirects": allow_redirects}, ensure_ascii=False).encode("utf-8")
+                          "maxErrorBytes": max_error_bytes, "endpointName": endpoint_name, "allowRedirects": allow_redirects,
+                          "nativeOllama": native_ollama}, ensure_ascii=False).encode("utf-8")
     check_deadline()
     with subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve()), *parent_watch_arguments()],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -133,6 +147,8 @@ def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeo
                     pending = None
                     continue
                 check_deadline()
+                if native_ollama and process.returncode == 0 and output == b"L":
+                    raise EmbeddingInputRejected()
                 if process.returncode != 0 or output[:1] not in (b"S", b"E", b"H"):
                     raise RuntimeError(f"{endpoint_name} transport subprocess failed")
                 if output[:1] == b"H":
@@ -155,22 +171,56 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError("Protected model redirects are forbidden")
 
 
+def _complete_embedding_body(headers, body: bytes) -> bool:
+    if "Content-Range" in headers:
+        return False
+    lengths = headers.get_all("Content-Length") or []
+    transfers = headers.get_all("Transfer-Encoding") or []
+    if transfers:
+        return not lengths and len(transfers) == 1 and transfers[0].lower() == "chunked"
+    return not lengths or (len(lengths) == 1 and lengths[0].strip() == str(len(body)))
+
+
 def _fetch(request: dict) -> bytes:
     endpoint_name = request.get("endpointName", "Embedding")
+    native = endpoint_name == "Embedding" and request.get("nativeOllama") is True
+    if native:
+        url = request["url"]
+        if local_ollama_embed_url(url.removesuffix("/api/embed") + "/v1") != url:
+            raise RuntimeError("Invalid local embedding endpoint")
+        # The native API is a different route. Do not forward bearer or tracing
+        # headers intended for the compatible API, even in a reused session.
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    else:
+        headers = request["headers"]
     http_request = urllib.request.Request(request["url"],
         data=json.dumps(request["payload"], ensure_ascii=False).encode("utf-8"),
-        headers=request["headers"], method="POST")
+        headers=headers, method="POST")
     try:
-        open_request = urllib.request.urlopen if request.get("allowRedirects", True) else urllib.request.build_opener(_NoRedirect()).open
+        if native:
+            open_request = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+        else:
+            open_request = urllib.request.urlopen if request.get("allowRedirects", True) else urllib.request.build_opener(_NoRedirect()).open
         with open_request(http_request, timeout=request["timeout"]) as response:
+            if endpoint_name == "Embedding" and response.status != 200:
+                raise RuntimeError("Unexpected embedding HTTP response")
             body = response.read(request["maxResponseBytes"] + 1)
-        if len(body) > request["maxResponseBytes"]:
-            raise RuntimeError(f"{endpoint_name} endpoint response exceeds {request['maxResponseBytes']} bytes")
+            if len(body) > request["maxResponseBytes"]:
+                raise RuntimeError(f"{endpoint_name} endpoint response exceeds {request['maxResponseBytes']} bytes")
+            if endpoint_name == "Embedding" and not _complete_embedding_body(response.headers, body):
+                raise RuntimeError("Incomplete embedding HTTP response")
         return body
     except urllib.error.HTTPError as error:
         with error:
             try:
-                detail = error.read(request["maxErrorBytes"]).decode("utf-8", errors="replace")
+                raw = error.read(request["maxErrorBytes"])
+                # Only a complete, known refusal may suppress a retry. Never
+                # propagate free-form provider errors through the subprocess.
+                if (native and error.code == 400 and len(raw) < request["maxErrorBytes"]
+                        and _complete_embedding_body(error.headers, raw)
+                        and raw.strip(b" \t\r\n") == b'{"error":"the input length exceeds the context length"}'):
+                    raise EmbeddingInputRejected() from None
+                detail = raw.decode("utf-8", errors="replace")
             except (http.client.HTTPException, OSError, ValueError):
                 if endpoint_name not in {"Embedding", "Model"}:
                     raise
@@ -195,6 +245,8 @@ def main() -> None:
     try:
         request = json.load(sys.stdin)
         output = b"S" + _fetch(request)
+    except EmbeddingInputRejected:
+        output = b"L"
     except HttpResponseError as error:
         # Keep the embedding/session string protocol stable. Primary tools need
         # the HTTP status without parsing a human-readable error message. Knowledge

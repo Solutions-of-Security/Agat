@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 
 // Only installed local models are eligible. A tag can refer to cloud execution.
-export async function localOllama({ port, chatModel, embeddingModel }) {
+export async function localOllama({ port, chatModel, embeddingModel, nativeEmbeddings = false }) {
   assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535, "Invalid local Ollama port");
   const origin = `http://127.0.0.1:${port}`;
   const post = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body });
@@ -36,10 +36,11 @@ export async function localOllama({ port, chatModel, embeddingModel }) {
   // Observe actual calls. Do not forward arbitrary URLs, redirects, headers or credentials.
   const calls = [];
   const generations = [];
-  const routes = new Map([["/v1/embeddings", embeddingModel], ["/v1/chat/completions", chatModel]]);
+  const routes = new Map([[nativeEmbeddings ? "/api/embed" : "/v1/embeddings", embeddingModel],
+    ["/v1/chat/completions", chatModel]]);
   let fault = null;
   function injectOnce(path, mode) {
-    assert.ok(routes.has(path) && ["reject", "hold"].includes(mode) && !fault);
+    assert.ok(routes.has(path) && (["reject", "hold"].includes(mode) || (path === "/api/embed" && mode === "limit")) && !fault);
     const { promise, resolve } = Promise.withResolvers();
     fault = { path, mode, resolve };
     return promise;
@@ -54,14 +55,22 @@ export async function localOllama({ port, chatModel, embeddingModel }) {
         raw += chunk;
         if (raw.length > 1_000_000) return response.writeHead(413).end();
       }
-      if (JSON.parse(raw).model !== model) return response.writeHead(400).end();
+      const payload = JSON.parse(raw);
+      if (payload.model !== model) return response.writeHead(400).end();
+      if (request.url === "/api/embed") {
+        assert.equal(request.headers.authorization, undefined);
+        assert.ok(Array.isArray(payload.input) && payload.input.length);
+        assert.deepEqual(payload, { model, input: payload.input, truncate: false, options: { num_ctx: 2048 } });
+      }
       if (fault?.path === request.url) {
         const { resolve, mode } = fault;
         fault = null;
         const closed = new Promise(done => response.once("close", () => done()));
-        calls.push({ model, path: request.url, status: mode === "hold" ? null : 503, injected: mode });
+        calls.push({ model, path: request.url, status: mode === "hold" ? null : mode === "limit" ? 400 : 503, injected: mode });
         resolve({ closed });
         if (mode === "hold") return;
+        if (mode === "limit") return response.writeHead(400, { "Content-Type": "application/json" })
+          .end(JSON.stringify({ error: "the input length exceeds the context length" }));
         return response.writeHead(503, { "Content-Type": "application/json" })
           .end(JSON.stringify({ error: "private-provider-body" }));
       }

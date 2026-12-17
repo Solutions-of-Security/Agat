@@ -17,7 +17,7 @@ import threading
 import time
 from typing import BinaryIO
 
-from embedding_http import _fetch, parent_watch_arguments, validate_timeout, watch_parent
+from embedding_http import EmbeddingInputRejected, _fetch, parent_watch_arguments, validate_timeout, watch_parent
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -135,10 +135,11 @@ class EmbeddingSession:
     def request(self, url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                 cancelled: threading.Event | None = None,
                 max_response_bytes: int = MAX_RESPONSE_BYTES,
-                max_error_bytes: int = MAX_ERROR_BYTES) -> bytes:
+                max_error_bytes: int = MAX_ERROR_BYTES, native_ollama: bool = False) -> bytes:
         _limits(max_response_bytes, max_error_bytes)
         return self._exchange({'operation': 'request', 'request': {
             'url': url, 'payload': payload, 'headers': headers, 'timeout': timeout,
+            'nativeOllama': native_ollama,
             'maxResponseBytes': max_response_bytes, 'maxErrorBytes': max_error_bytes,
         }}, timeout, cancelled, max_response_bytes)
 
@@ -202,6 +203,10 @@ class EmbeddingSession:
                 if interruption:
                     raise RuntimeError(interruption[0])
                 check()
+                if (response == identity + b'L' and envelope['operation'] == 'request'
+                        and envelope['request'].get('nativeOllama') is True):
+                    synchronized = True
+                    raise EmbeddingInputRejected()
                 if response[:8] != identity or response[8:9] not in (b'S', b'E'):
                     raise RuntimeError('Invalid embedding helper response identity or kind')
                 kind, body = response[8:9], response[9:]
@@ -264,7 +269,7 @@ class EmbeddingSessionPool:
     def request(self, url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                 cancelled: threading.Event | None = None,
                 max_response_bytes: int = MAX_RESPONSE_BYTES,
-                max_error_bytes: int = MAX_ERROR_BYTES) -> bytes:
+                max_error_bytes: int = MAX_ERROR_BYTES, native_ollama: bool = False) -> bytes:
         validate_timeout(timeout)
         deadline = time.monotonic() + timeout
 
@@ -286,7 +291,8 @@ class EmbeddingSessionPool:
                 continue
         try:
             return session.request(url, payload, headers, timeout=remaining(), cancelled=cancelled,
-                                   max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes)
+                                   max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
+                                   native_ollama=native_ollama)
         finally:
             self._available.put_nowait(session)
 
@@ -421,6 +427,8 @@ def _serve_one(frame: bytes) -> bytes:
         else:
             raise ValueError('Unknown embedding helper operation')
         return identity + b'S' + body
+    except EmbeddingInputRejected:
+        return identity + b'L'
     except Exception as error:
         return identity + b'E' + str(error)[:1200].encode('utf-8', errors='replace')
 
