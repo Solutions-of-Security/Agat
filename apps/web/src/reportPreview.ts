@@ -89,11 +89,32 @@ export function draftFormula(calculation: DraftCalculation) {
   }
 }
 
+const structureError = "Модель вернула ответ с ошибкой в структуре отчёта.";
+
+// Events may be older than the current contract. Only show fixed messages,
+// never interpolate an untrusted field name, rule or model value.
+function schemaWarning(issue: unknown) {
+  if (!issue || typeof issue !== "object") return structureError;
+  const { path, rule } = issue as Record<string, unknown>;
+  if (typeof path !== "string" || path.length > 64) return structureError;
+  if (rule === "additionalProperties") return "Модель добавила лишнее поле в отчёт. Проверьте формат ответа в настройках агента.";
+  if (rule === "required") return "В отчёте модели не хватает обязательного поля. Проверьте формат ответа в настройках агента.";
+  if (rule === "uniqueItems" && /^\/(claims|calculations)\/\d{1,2}\/sourceRefs$/.test(path)) {
+    return "Модель повторила одну ссылку на источник в одном " + (path.startsWith("/claims/") ? "выводе." : "расчёте.") +
+      " Повторите запуск. Каждую ссылку в списке можно указать только один раз.";
+  }
+  if (rule === "type" && /^\/calculations\/\d{1,2}\/(result|operands\/[01])$/.test(path)) {
+    return "Модель вернула неверный тип данных в расчёте. Исходные значения и результат должны быть числами.";
+  }
+  return structureError;
+}
+
 export function reportRejection(events: AgatEvent[], reviewerId: string) {
   const receipt = events.find(e => e.type === "business.output.validated" && e.stageId === reviewerId);
   const codes = receipt?.data?.codes;
   if (!Array.isArray(codes)) return null;
   switch (codes[0]) {
+    case "table_coverage_incomplete": return "Не удалось проверить все таблицы. Проверьте готовность и целостность файлов. В подборке может быть до 64 таблиц и до 4 млн символов извлечённого текста.";
     case "table_evidence_missing": return "Не удалось найти оба значения в таблице. Сверьте лист, заголовки столбцов, группу и периоды с документом.";
     case "table_evidence_ambiguous": return "В таблице найдено несколько совпадений. Проверьте, что для каждой группы и периода есть только одна строка, а заголовки различаются.";
     case "table_calculation_mismatch": return "Расчёт модели не совпадает с заданной операцией или значениями ячеек. Проверьте порядок периодов и выбранный показатель.";
@@ -104,7 +125,8 @@ export function reportRejection(events: AgatEvent[], reviewerId: string) {
     case "undefined_calculation": return "Для расчёта требуется деление на ноль. Проверьте исходные значения.";
     case "calculation_mismatch": return "Результат модели не совпал с пересчётом по формуле. Проверьте числа, порядок операндов и единицы измерения.";
     case "source_out_of_scope": return "Ссылку на источник подтвердить не удалось. Проверьте документы этого запуска.";
-    case "invalid_json": case "schema_invalid": return "Модель вернула ответ с ошибкой в структуре отчёта.";
+    case "invalid_json": return structureError;
+    case "schema_invalid": return schemaWarning(receipt?.data?.schemaIssue);
     default: return null;
   }
 }

@@ -670,6 +670,110 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("rechecks an unreturned table on a second replica before rendering the approved report", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "tables-" + suffix;
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-table-"));
+    const first = store("tables-a-" + suffix, artifacts), second = store("tables-b-" + suffix, artifacts);
+    let workerId: string | undefined;
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const pack = getInternalReportPack(4), model = "table-" + suffix;
+      const collection = String(first.createKnowledgeCollection({ name: model, embeddingModel: model }, project).id);
+      const worker = first.registerNode({ enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      const index = async (name: string, text: string, embedding: number[]) => {
+        const file = await second.uploadKnowledgeDocument(collection, { name, mediaType: "text/csv",
+          contentBase64: Buffer.from("Отдел,Месяц,Заявки\n" + text).toString("base64") }, project);
+        const job = first.leaseKnowledgeEmbedding(worker.id)!;
+        assert.ok("id" in file && file.id === job.document.id);
+        first.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding })));
+      };
+      await index("base.csv", "Бухгалтерия,Январь,8\nБухгалтерия,Февраль,10\n", [1, 0]);
+      const installed = first.installProcessPack(pack.id, { model, version: 4, manifestSha256: pack.manifestSha256,
+        knowledgeCollectionIds: [collection] }, project).installation!;
+      const start = () => {
+        const instance = first.startProcess(installed.processId, { input: pack.sample.input, startMode: "queue" }, project)!;
+        const lease = first.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, instance.runId);
+        const { hits } = first.searchKnowledge(worker.id, lease.leaseId, {
+          queries: [{ embeddingModel: model, collectionIds: [collection], vector: [1, 0], topK: 1 }],
+        });
+        assert.deepEqual(hits.map(s => s.provenance.documentName), ["base.csv"]);
+        const sourceRefs = [hits[0]!.marker];
+        second.completeLease(worker.id, lease.leaseId, JSON.stringify({ schemaVersion: "business-report.v1", status: "ready",
+          summary: "Рост на 25 %", claims: [{ id: "volume", text: "8 → 10", sourceRefs }],
+          calculations: [{ id: "growth", operation: "percent_change", operands: [8, 10], result: 25, sourceRefs }],
+          limitations: ["Unknown cause"], artifactRefs: [] }));
+        return String(instance.runId);
+      };
+      const accepted = start();
+      const selected = first.db.prepare("SELECT id FROM stages WHERE run_id = ? AND status = 'waiting_approval'").get(accepted)!;
+      first.decideApproval(String(selected.id), true, project);
+      const artifact = first.listRunArtifacts(accepted).find(a => a.name === "internal-report.md")!;
+      const decision = first.recordBusinessReportDecision(String(artifact.id), { requestId: randomUUID(),
+        expectedSha256: artifact.sha256, expectedRevision: 0, decision: "accepted" }, project)!;
+      const basis = { artifactId: artifact.id, decisionId: decision.decision.id, expectedRevision: 1,
+        expectedSha256: artifact.sha256, claimId: "volume", ttlSeconds: 86400 };
+      assert.equal(first.previewReportFacts({ artifactId: artifact.id, decisionId: decision.decision.id,
+        expectedRevision: 1, expectedSha256: artifact.sha256 }, project).claims.length, 1);
+      // An upload locks the collection before the project FK check on knowledge_embedding_jobs.
+      // Pause the fact save between its project and collection locks to exercise the inverse order.
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      const application = "table-memory-" + suffix;
+      try {
+        await locker.connect();
+        for (const documentLock of [false, true]) {
+          await locker.query("BEGIN");
+          await locker.query(documentLock
+              ? "SELECT id FROM knowledge_documents WHERE collection_id=$1 FOR UPDATE"
+              : "SELECT id FROM knowledge_collections WHERE id=$1 FOR NO KEY UPDATE", [collection]);
+          const replica = new Worker(new URL("./report-fact-replica.mjs", import.meta.url), {
+            execArgv: [], workerData: { basis, project, options: storeOptions(application, artifacts) },
+          });
+          const saved = Promise.all([once(replica, "message"), once(replica, "exit")]);
+          const checkLock = async () => {
+            try {
+              await eventually(async () => {
+                await locker.query("SELECT pg_stat_clear_snapshot()");
+                const activity = await locker.query("SELECT query FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+                  [application + "-system"]);
+                const pattern = documentLock ? /knowledge_documents[\s\S]*FOR SHARE OF d/i : /knowledge_collections[\s\S]*FOR SHARE/i;
+                return activity.rows.some(row => pattern.test(row.query));
+              }, "saving the fact did not reach the " + (documentLock ? "document" : "collection") + " lock");
+              const result = await locker.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE NOWAIT", [project]);
+              assert.equal(result.rowCount, 1);
+            } finally {
+              await locker.query("ROLLBACK");
+            }
+          };
+          const [check, save] = await Promise.allSettled([checkLock(), saved]);
+          if (save.status === "rejected") throw save.reason;
+          if (check.status === "rejected") throw check.reason;
+          assert.equal(save.value[0][0].created, !documentLock);
+          assert.equal(save.value[1][0], 0);
+        }
+        assert.equal(second.saveReportFact(basis, project, "second").created, false);
+      } finally {
+        await locker.end();
+      }
+      const runId = start();
+      const approval = first.db.prepare("SELECT id FROM stages WHERE run_id = ? AND status = 'waiting_approval'").get(runId)!;
+      assert.ok(approval);
+      await index("conflict.csv", "Бухгалтерия,Февраль,999\n", [0, 1]);
+      first.decideApproval(String(approval.id), true, project);
+      assert.equal(second.getRun(runId, project)?.status, "failed");
+      assert.deepEqual(second.listRunArtifacts(runId), []);
+      const next = start();
+      assert.equal(first.getRun(next, project)?.status, "failed");
+      const receipt = first.listEvents(0, 1000, project).find(e => e.runId === next && e.type === "business.output.validated");
+      assert.deepEqual(receipt?.data?.codes, ["table_evidence_ambiguous"]);
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
   it("serializes report completion and cancellation on two replicas without changing a terminal fact", async () => {
     const suffix = randomUUID().slice(0, 8), project = "terminal-" + suffix, token = randomUUID(), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-terminal-"));

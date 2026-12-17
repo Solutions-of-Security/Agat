@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { reportEvidenceContext, SCOPED_REPORT_INPUT_CONTRACT, TABLE_REPORT_INPUT_CONTRACT as contract,
   validateBusinessReportInput, validateBusinessReportOutput, type BusinessReport } from "../src/business-contracts.js";
-import type { TableComparison } from "../src/business-report-table.js";
+import { tableReportEvidence, type TableComparison } from "../src/business-report-table.js";
 import { extractCsv } from "../src/knowledge-tables.js";
 import { getInternalReportPack } from "../src/process-packs.js";
 import type { KnowledgeSource } from "../src/types.js";
@@ -103,5 +103,24 @@ test("only a refusal without claims, operations or artifacts counts as insuffici
     assert.deepEqual(invalid.codes, ["table_refusal_mismatch"]);
     assert.equal(invalid.status, "invalid");
     assert.equal(invalid.tableCells, undefined);
+  }
+});
+
+test("the complete scope must attest to the same revision, offsets and extraction as the cited hit", () => {
+  const source = hit(data);
+  const file = { ...source.provenance, content: data };
+  const incomplete = { error: "table_coverage_incomplete" };
+  assert.ok("values" in tableReportEvidence(table, [source], () => [file]));
+  assert.deepEqual(tableReportEvidence(table, [source], () => []), incomplete);
+  assert.deepEqual(tableReportEvidence(table, [source], () => [file, null]), incomplete);
+  assert.deepEqual(tableReportEvidence(table, [source], () => [{ ...file, content: data + " " }]), incomplete);
+  for (const offset of [{ charStart: 1 }, { charStart: -data.length }, { charStart: 0.5 }, { charStart: null },
+    { charStart: undefined }, { charEnd: data.length + 1 }, { charEnd: Infinity }, { charEnd: undefined }]) {
+    const changed = { ...source, provenance: { ...source.provenance, ...offset } } as KnowledgeSource;
+    assert.deepEqual(tableReportEvidence(table, [changed], () => [file]), incomplete);
+  }
+  for (const changed of [{ ...file, documentId: "other" }, { ...file, projectId: "other" },
+    { ...file, extraction: { ...file.extraction!, extractionRevision: "other" } }]) {
+    assert.deepEqual(tableReportEvidence(table, [source], () => [changed]), { error: "table_evidence_ambiguous" });
   }
 });

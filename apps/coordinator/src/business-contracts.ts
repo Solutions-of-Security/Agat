@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { Ajv } from "ajv";
+import { Ajv, type ErrorObject } from "ajv";
 import { distinctTableSelectors, normalizeLabel, tableReportError, tableReportEvidence,
-  type TableComparison, type TableEvidence } from "./business-report-table.js";
+  type TableComparison, type TableEvidence, type TableInventory } from "./business-report-table.js";
 import type { KnowledgeSource } from "./types.js";
 
 export const BUSINESS_REPORT_CONTRACT = "business-report.v1" as const;
@@ -73,11 +73,26 @@ export interface BusinessValidationReceipt {
   codes: string[];
   factualClaims: "human_review_required";
   tableCells?: [string, string];
+  schemaIssue?: { path: string; rule: string };
 }
 
 const schemaSha256 = createHash("sha256").update(JSON.stringify(businessReportSchema)).digest("hex");
 const ajv = new Ajv({ strict: true, allErrors: false, coerceTypes: false, useDefaults: false, removeAdditional: false });
 const validateSchema = ajv.compile<BusinessReport>(businessReportSchema);
+
+// Publish a pointer made of bundled field names and bounded array indices.
+// Never copy the AJV message, raw parameters (including extra keys) or values.
+const fields = businessReportSchema.properties;
+const receiptFields = new Set([fields, fields.claims.items.properties, fields.calculations.items.properties,
+  fields.artifactRefs.items.properties].flatMap(Object.keys));
+const receiptRules = new Set(["type", "required", "additionalProperties", "const", "enum", "pattern",
+  "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "uniqueItems"]);
+function schemaIssue(error?: ErrorObject): BusinessValidationReceipt["schemaIssue"] {
+  if (!error || !receiptRules.has(error.keyword)) return;
+  const path = error.keyword === "required" ? error.instancePath + "/" + error.params.missingProperty : error.instancePath;
+  if (path.length > 64 || path.split("/").slice(1).some(key => !receiptFields.has(key) && !/^\d{1,2}$/.test(key))) return;
+  return { path, rule: error.keyword };
+}
 
 export const businessReportInputSchema = {
   $schema: "http://json-schema.org/draft-07/schema#",
@@ -152,12 +167,13 @@ export function validateBusinessReportInput(input: string, contract: BusinessInp
     inputSha256: createHash("sha256").update(input).digest("hex"), status: "validated" as const };
 }
 
-export function reportEvidenceContext(contract: BusinessInputContract | undefined, input: string, sources: readonly KnowledgeSource[])
+export function reportEvidenceContext(contract: BusinessInputContract | undefined, input: string, sources: readonly KnowledgeSource[],
+  inventory?: TableInventory)
   : Pick<BusinessValidationContext, "scopedMarkers" | "tableEvidence"> {
   if (contract === undefined || contract === BUSINESS_REPORT_INPUT_CONTRACT) return {};
   if (contract === SCOPED_REPORT_INPUT_CONTRACT) return { scopedMarkers: scopedReportMarkers(input, sources) };
   validateBusinessReportInput(input, contract);
-  return { tableEvidence: tableReportEvidence((JSON.parse(input) as { table: TableComparison }).table, sources) };
+  return { tableEvidence: tableReportEvidence((JSON.parse(input) as { table: TableComparison }).table, sources, inventory) };
 }
 
 /** Match literal whole labels in exactly the retrieved text, never in filenames,
@@ -213,7 +229,11 @@ export function validateBusinessReportOutput(output: string, context: BusinessVa
   if (Buffer.byteLength(output, "utf8") > 200_000) return fail("output_too_large");
   let value: unknown;
   try { value = JSON.parse(output); } catch { return fail("invalid_json"); }
-  if (!validateSchema(value)) return fail("schema_invalid");
+  if (!validateSchema(value)) {
+    const issue = schemaIssue(validateSchema.errors?.[0]);
+    if (issue) receipt.schemaIssue = issue;
+    return fail("schema_invalid");
+  }
   const { scopedMarkers } = context;
   const ids = new Set<string>();
   for (const item of [...value.claims, ...value.calculations]) {

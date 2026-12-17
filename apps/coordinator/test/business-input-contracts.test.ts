@@ -127,16 +127,20 @@ test("effective schema instructions and descriptor are pinned in the lease and m
 test("schema revision drift fails closed and node tests enforce their output contract", () => {
   const { store, processId, node } = setup();
   try {
-    const instance = store.startProcess(processId, { input: input() })!;
-    const lease = store.leaseNext(node)!;
-    store.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?")
-      .run(JSON.stringify({ businessOutputContract: { id: BUSINESS_REPORT_CONTRACT, schemaSha256: "0".repeat(64) } }), lease.stage.id);
-    store.completeLease(node, lease.leaseId, JSON.stringify({ schemaVersion: BUSINESS_REPORT_CONTRACT,
-      status: "insufficient", summary: "Нужны данные", claims: [], calculations: [], artifactRefs: [], limitations: ["Нет источников"] }));
-    assert.equal(store.getProcessInstance(String(instance.id))!.status, "failed");
-    const trace = store.getRunTrace(String(instance.runId))!;
-    const event = (trace.events as Array<{ type: string; data: { codes?: string[] } }>).find((e) => e.type === "business.output.validated")!;
-    assert.deepEqual(event.data.codes, ["schema_revision_mismatch"]);
+    for (const output of ["{}", JSON.stringify({ schemaVersion: BUSINESS_REPORT_CONTRACT, status: "insufficient",
+      summary: "Нужны данные", claims: [], calculations: [], artifactRefs: [], limitations: ["Нет источников"] })]) {
+      const instance = store.startProcess(processId, { input: input() })!;
+      const lease = store.leaseNext(node)!;
+      store.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?")
+        .run(JSON.stringify({ businessOutputContract: { id: BUSINESS_REPORT_CONTRACT, schemaSha256: "0".repeat(64) } }), lease.stage.id);
+      store.completeLease(node, lease.leaseId, output);
+      assert.equal(store.getProcessInstance(String(instance.id))!.status, "failed");
+      const trace = store.getRunTrace(String(instance.runId))!;
+      const event = (trace.events as Array<{ type: string; data: { codes?: string[] } }>).find((e) => e.type === "business.output.validated")!;
+      assert.deepEqual(event.data.codes, ["schema_revision_mismatch"]);
+      assert.equal(Object.hasOwn(event.data, "schemaIssue"), false);
+      assert.equal(Object.hasOwn(event.data, "tableCells"), false);
+    }
     const tested = store.testProcessNode({ input: input(), node: graph().nodes[1]! });
     const testLease = store.leaseNext(node)!;
     assert.ok(testLease.agent.systemPrompt.includes(BUSINESS_REPORT_CONTRACT));

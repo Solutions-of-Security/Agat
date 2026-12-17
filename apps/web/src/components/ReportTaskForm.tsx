@@ -63,6 +63,7 @@ function ReportTableFields({ table, onChange, disabled }: { table: ReportTable; 
       </label>
     </div>
     <p>{operationHints[table.operation]}</p>
+    <p>Для каждого периода нужна одна строка по группе во всех выбранных таблицах. Координатор проверит до 64 файлов и до 4 млн символов извлечённого текста. При превышении лимита отчёт будет остановлен.</p>
   </fieldset>;
 }
 

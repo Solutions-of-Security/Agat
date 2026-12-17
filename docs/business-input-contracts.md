@@ -62,8 +62,23 @@ one document revision. Overlapping copies of a cell count once. The calculation
 must cite fragments covering the nine cells. Every claim citation must include
 at least one selected metric cell. Duplicate headers, competing rows and
 competing documents can produce `table_evidence_ambiguous`. Incomplete evidence
-or unusable values produce `table_evidence_missing`. Only retrieved fragments
-are checked. Uniqueness across an entire collection is outside this check.
+or unusable values produce `table_evidence_missing`.
+
+For a complete match the coordinator additionally checks the extracted text of
+all uploaded XLSX files in the run's project and selected collections, plus
+CSV files when the requested sheet is `CSV`. The check runs again before
+rendering. It verifies the current extraction, content digest and exact chunk
+offsets of the cited file. It looks for competing rows even in files with no
+retrieval hit. Segmented labels can invalidate uniqueness. They cannot supply
+a citation. A conflict stops the report. Pending or damaged files and scans
+exceeding 64 files or 4,000,000 UTF-16 code units in total stop validation with
+`table_coverage_incomplete`. The coordinator reads one extraction at a time.
+PostgreSQL shared locks on collections and documents serialize the check
+with uploads and document deletion in the write transaction. The model still sees only retrieved fragments.
+
+Offline validation of an exported trace can replay fragment checks only.
+It requires a matching server receipt for assessment. A receipt from a previous
+release does not establish that the complete inventory was checked.
 
 Values must be decimal numbers with magnitude at most 10¹², stored as numeric
 cells in XLSX. The first and second periods supply operands a and b, respectively.

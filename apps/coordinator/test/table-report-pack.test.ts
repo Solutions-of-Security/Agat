@@ -55,8 +55,22 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
     content: String(store.getKnowledgeDocument(documentId)!.content) });
   const node = store.registerNode({ enrollmentToken: "test", name: "table-worker", platform: "test",
     models: [model], embeddingModels: [embeddingModel] }).id;
-  for (let job = store.leaseKnowledgeEmbedding(node); job; job = store.leaseKnowledgeEmbedding(node)) {
-    store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+  function embed() {
+    for (let job = store.leaseKnowledgeEmbedding(node); job; job = store.leaseKnowledgeEmbedding(node)) {
+      // Only the first chunk of the main document and its plain-text copy make the top two.
+      const primary = job.document.id === documentId || job.document.name === "copy." + format;
+      store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk =>
+        ({ chunkId: chunk.id, embedding: primary && chunk.ordinal === 0 ? [1, 0] : [0, 1] })));
+    }
+  }
+  embed();
+  async function additional(content: string, selected = true) {
+    const id = selected ? collection : String(store.createKnowledgeCollection({ name: "Other", embeddingModel }).id);
+    const extra = await store.uploadKnowledgeDocument(id, { name: "second.csv", mediaType: CSV,
+      contentBase64: Buffer.from(content).toString("base64") });
+    assert.ok("id" in extra && typeof extra.id === "string");
+    embed();
+    return extra.id;
   }
   const install = (version: number) => store.installProcessPack(pack.id, { version, model,
     manifestSha256: getInternalReportPack(version).manifestSha256, knowledgeCollectionIds: [collection] }).installation!;
@@ -95,7 +109,7 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
     }
     return { runId, id, calculation, report, complete, copyMarker: copy.marker };
   }
-  return { store, install, start, documentId };
+  return { store, install, start, documentId, additional };
 }
 
 test("v4 activation and rollback keep v1–v3 digests and the running table contract intact", async t => {
@@ -191,4 +205,135 @@ test("v4 revalidates retrieved bytes after human review before saving the file",
   store.decideApproval(approvals[0]!.id, true);
   assert.equal(store.getProcessInstance(id)!.status, "failed");
   assert.deepEqual(store.listRunArtifacts(runId), []);
+});
+
+test("a changed pinned schema cannot certify cell addresses from a newer validator", async t => {
+  const { start, store } = await setup(t);
+  const { runId, complete } = start();
+  const changed = store.db.prepare("UPDATE stages SET activity_json = ? WHERE run_id = ? AND status = 'running'")
+    .run(JSON.stringify({ businessOutputContract: { id: "business-report.v1", schemaSha256: "0".repeat(64) } }), runId);
+  assert.equal(changed.changes, 1);
+  assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["schema_revision_mismatch"] });
+  const event = store.listEvents(0, 1000).find(e => e.runId === runId && e.type === "business.output.validated")!;
+  assert.equal(Object.hasOwn(event.data!, "tableCells"), false);
+});
+
+const manyRows = Array.from({ length: 220 }, (_, i) => "Группа " + i + ",Май,5,3\n").join("");
+const competing = "Отдел,Месяц,Заявки\nБухгалтерия,Февраль,999\n";
+
+test("v4 detects a competing row beyond the retrieved prefix without citing unseen chunks", async t => {
+  const { start, store } = await setup(t, "csv", csv + manyRows + "Бухгалтерия,Февраль,999,22\n");
+  const { complete, runId } = start();
+  const sources = store.getRunKnowledgeSources(runId)!;
+  assert.equal(sources.length, 2);
+  assert.ok(sources.every(s => !s.content?.includes("999")));
+  assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_evidence_ambiguous"] });
+});
+
+test("v4 checks the selected collections for competing files missed by topK", async t => {
+  const { start, additional, store } = await setup(t);
+  const extra = await additional(competing);
+  const { complete, runId } = start();
+  assert.ok(store.getRunKnowledgeSources(runId)!.every(s => s.provenance.documentId !== extra));
+  assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_evidence_ambiguous"] });
+});
+
+test("v4 does not use the complete table to supply missing evidence", async t => {
+  const { start } = await setup(t, "csv", csv.replace("Бухгалтерия,Февраль", manyRows + "Бухгалтерия,Февраль"));
+  assert.deepEqual(start().complete(), { status: "failed", approvals: [], codes: ["table_evidence_missing"] });
+});
+
+test("unrelated rows and unselected files do not block a complete citation", async t => {
+  const { start, additional } = await setup(t, "csv", csv + manyRows);
+  await additional(competing, false);
+  await additional(competing.replace("Бухгалтерия", "Бюджет"));
+  assert.equal(start().complete().status, "waiting_approval");
+});
+
+test("v4 repeats the collection check at rendering after a new file was indexed", async t => {
+  const { start, additional, store } = await setup(t);
+  const { complete, runId, id } = start();
+  const { approvals } = complete();
+  assert.equal(approvals.length, 1);
+  await additional(competing);
+  store.decideApproval(approvals[0]!.id, true);
+  const failed = store.listEvents(0, 1000).find(e => e.runId === runId && e.type === "process.instance.failed");
+  assert.match(failed!.message, /несколько подходящих/);
+  assert.equal(store.getProcessInstance(id)!.status, "failed");
+  assert.deepEqual(store.listRunArtifacts(runId), []);
+});
+
+test("a segmented, whitespace-padded duplicate outside the hits still makes the selection ambiguous", async t => {
+  const { start } = await setup(t, "csv", csv + manyRows + " ".repeat(400) + "Бухгалтерия,Февраль,999,22\n");
+  assert.deepEqual(start().complete(), { status: "failed", approvals: [], codes: ["table_evidence_ambiguous"] });
+});
+
+test("an altered extraction or a pending table in scope stops validation without exposing the source", async t => {
+  const { start, additional, store } = await setup(t);
+  const extra = await additional(competing.replace("Бухгалтерия", "Сервис"));
+  const result = { status: "failed", approvals: [], codes: ["table_coverage_incomplete"] };
+  const altered = start();
+  store.db.prepare("UPDATE knowledge_documents SET content = content || ? WHERE id = ?").run("private-value", extra);
+  assert.deepEqual(altered.complete(), result);
+  const pending = start();
+  store.db.prepare("UPDATE knowledge_documents SET status = 'pending' WHERE id = ?").run(extra);
+  assert.deepEqual(pending.complete(), result);
+  assert.doesNotMatch(JSON.stringify(store.listEvents(0, 1000).filter(e => e.type === "business.output.validated")), /private-value/);
+});
+
+test("the table inventory checks the exact limits and rejects overflow instead of accepting a prefix", async t => {
+  const { start, additional, store } = await setup(t);
+  const extra = await additional(competing.replace("Бухгалтерия", "Сервис"));
+  const copy = store.db.prepare(`INSERT INTO knowledge_documents
+    (id, name, collection_id, media_type, content, content_sha256, status, original_sha256, original_base64, extraction_state,
+     extraction_revision, extraction_report_json, created_at, updated_at)
+    SELECT ?, ?, collection_id, media_type, ?, ?, status, ?, original_base64, extraction_state, extraction_revision,
+      json_set(extraction_report_json, '$.textCharacters', ?), created_at, updated_at FROM knowledge_documents WHERE id = ?`);
+  const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  const insert = (id: string, content: string) => copy.run(id, id + ".csv", content, hash(content), hash(id), content.length, extra);
+  const full = start();
+  const expected = { status: "failed", approvals: [], codes: ["table_coverage_incomplete"] };
+  const bytes = store.db.prepare("SELECT sum(length(content)) AS n FROM knowledge_documents WHERE original_sha256 IS NOT NULL").get()!;
+  for (let i = 0; i < 60; i++) insert("tiny-" + i, "A");
+  insert("large", "B".repeat(2_000_000));
+  const rest = "C".repeat(2_000_000 - Number(bytes.n) - 60);
+  insert("last", rest);
+  assert.equal(full.complete().status, "waiting_approval");
+  const update = store.db.prepare("UPDATE knowledge_documents SET content = ?, content_sha256 = ?, extraction_report_json = json_set(extraction_report_json, '$.textCharacters', ?) WHERE id = 'last'");
+  const overflow = start();
+  update.run(rest + "C", hash(rest + "C"), rest.length + 1);
+  assert.deepEqual(overflow.complete(), expected);
+  update.run("C", hash("C"), 1);
+  const tooMany = start();
+  insert("one-more", "D");
+  assert.deepEqual(tooMany.complete(), expected);
+});
+
+test("unrelated duplicate headings do not mask a well-defined report, but a possible match still blocks it", async t => {
+  const duplicate = "Отдел,Месяц,Заявки,Заявки\nОтдел продаж,Январь,1,2\n";
+  for (const conflict of [false, true]) {
+    const { start, additional } = await setup(t);
+    await additional(conflict ? duplicate.replace("Отдел продаж", "Бухгалтерия") : duplicate);
+    const result = start().complete();
+    assert.equal(result.status, conflict ? "failed" : "waiting_approval");
+    assert.deepEqual(result.codes, conflict ? ["table_evidence_ambiguous"] : []);
+  }
+});
+
+test("the retrieved offset must still match the authoritative chunk location", async t => {
+  const { store, start, documentId } = await setup(t);
+  const { complete } = start();
+  store.db.prepare("UPDATE knowledge_chunks SET char_start = char_start + 1 WHERE document_id = ?").run(documentId);
+  assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["source_out_of_scope"] });
+});
+
+test("a partially damaged uploaded file cannot disappear from the inventory", async t => {
+  for (const assignment of ["original_sha256 = NULL", "original_sha256 = 'bad'", "original_base64 = NULL",
+    "content = '', content_sha256 = '" + createHash("sha256").update("").digest("hex") + "'"]) {
+    const { start, additional, store } = await setup(t);
+    const extra = await additional(competing);
+    const { complete } = start();
+    store.db.prepare("UPDATE knowledge_documents SET " + assignment + " WHERE id = ?").run(extra);
+    assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_coverage_incomplete"] });
+  }
 });
