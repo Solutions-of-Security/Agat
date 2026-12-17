@@ -75,6 +75,46 @@ test("CLI executes tasks and processes with caller identity, JSON input and acti
   assert.equal((await command(["agents", "list", "--url", f.url, "--project", "alpha"])).code, 3);
 });
 
+test("CLI publishes only the reviewed draft on request and still accepts a bare ID", async (t) => {
+  const f = await programmaticFixture(); t.after(() => f.cleanup());
+  const env = { ...cleanEnv, AGAT_ACCESS_TOKEN: f.token("designer") };
+  const call = (...args: string[]) => command([...args, "--url", f.url, "--project", "alpha"], env);
+  const id = f.processId;
+  const original = await call("processes", "get", id);
+  assert.equal(original.code, 0, original.stderr);
+  const { draftRevision, draftGraph } = JSON.parse(original.stdout);
+  const input = { name: "First edit", graph: draftGraph, expectedDraftRevision: draftRevision };
+  const write = await call("processes", "update", id, "--data", JSON.stringify(input));
+  assert.equal(write.code, 0, write.stderr);
+  const saved = JSON.parse(write.stdout);
+  assert.notEqual(saved.draftRevision, draftRevision);
+  const stale = JSON.stringify({ expectedDraftRevision: draftRevision });
+  for (const result of [
+    await call("processes", "publish", id, "--data", stale),
+    await call("call", "processes.update", "--data", JSON.stringify({ id, body: { ...input, name: "Stale edit" } })),
+  ]) {
+    assert.equal(result.code, 1);
+    assert.equal(JSON.parse(result.stderr).error.code, "PROCESS_DRAFT_CONFLICT");
+    assert.equal(JSON.parse(result.stderr).error.status, 409);
+    assert.equal(result.stderr.includes(env.AGAT_ACCESS_TOKEN), false);
+  }
+  for (const invalid of ["null", "{}", JSON.stringify({ expectedRevision: saved.draftRevision })]) {
+    assert.equal((await call("processes", "publish", id, "--data", invalid)).code, 2);
+  }
+  assert.equal((await call("processes", "get", id, "--data", stale)).code, 2);
+  assert.equal(f.store.getProcess(id, "alpha")?.draftRevision, saved.draftRevision);
+  assert.equal(f.store.getProcess(id, "alpha")?.publishedVersion, 1);
+  const publish = await call("processes", "publish", id, "--data", JSON.stringify({ expectedDraftRevision: saved.draftRevision }));
+  assert.equal(publish.code, 0, publish.stderr);
+  assert.equal(JSON.parse(publish.stdout).publishedVersion, 2);
+  assert.equal(JSON.parse(publish.stdout).name, "First edit");
+  const legacy = await call("processes", "update", id, "--data", JSON.stringify({ name: "Without guard", graph: draftGraph }));
+  assert.equal(legacy.code, 0, legacy.stderr);
+  const byId = await call("processes", "publish", id);
+  assert.equal(byId.code, 0, byId.stderr);
+  assert.equal(JSON.parse(byId.stdout).publishedVersion, 3);
+});
+
 for (const modern of [false, true]) {
   test(`MCP stdio ${modern ? "2026" : "legacy"} uses role-filtered discovery and rechecks identity after token rotation`, async (t) => {
     const f = await programmaticFixture(); t.after(() => f.cleanup());
@@ -117,6 +157,29 @@ for (const modern of [false, true]) {
       .find((item) => item.runId === data(started).runId)!.stageId;
     const approval = await client.callTool({ name: "agat_approvals_decide", arguments: { id: approvalId, body: { decision: "approve" } } });
     assert.equal(approval.isError, undefined); assert.equal(f.store.getProcessInstance(String(data(started).id), "alpha")?.status, "completed");
+    await writeFile(tokenFile, f.token("viewer"));
+    const id = f.processId;
+    const draft = data(await client.callTool({ name: "agat_processes_get", arguments: { id } }));
+    const publish = (revision?: unknown, processId = id) => client.callTool({ name: "agat_processes_publish",
+      arguments: { id: processId, ...(revision === undefined ? {} : { body: { expectedDraftRevision: revision } }) } });
+    assert.equal((data(await publish(draft.draftRevision)).error as { status: number }).status, 403);
+    await writeFile(tokenFile, f.token("designer"));
+    const tool = (await client.listTools()).tools.find(entry => entry.name === "agat_processes_publish");
+    assert.deepEqual(tool?.inputSchema.required, ["id"]);
+    assert.match(JSON.stringify(tool?.inputSchema), /expectedDraftRevision/);
+    const saved = data(await client.callTool({ name: "agat_processes_update", arguments: { id, body: {
+      name: "Reviewed in MCP", graph: draft.draftGraph, expectedDraftRevision: draft.draftRevision,
+    } } }));
+    assert.match(String(saved.draftRevision), /^[0-9a-f]{64}$/);
+    assert.notEqual(saved.draftRevision, draft.draftRevision);
+    assert.equal((data(await publish(saved.draftRevision, f.foreignProcessId)).error as { status: number }).status, 404);
+    const stale = data(await publish(draft.draftRevision)).error as { code: string; status: number };
+    assert.equal(stale.code, "PROCESS_DRAFT_CONFLICT");
+    assert.equal(stale.status, 409);
+    assert.equal(f.store.getProcess(id, "alpha")?.publishedVersion, 1);
+    assert.equal(data(await publish(saved.draftRevision)).publishedVersion, 2);
+    assert.equal((data(await publish(saved.draftRevision)).error as { status: number }).status, 409);
+    assert.equal(data(await publish()).publishedVersion, 2);
     await writeFile(tokenFile, f.token("viewer"));
     const forbiddenAgain = await client.callTool({ name: "agat_runs_cancel", arguments: { id: runId } });
     assert.equal(forbiddenAgain.isError, true); assert.notEqual(f.store.getRun(runId, "alpha")?.status, "cancelled");

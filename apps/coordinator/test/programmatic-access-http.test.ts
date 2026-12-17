@@ -33,6 +33,21 @@ test("machine API enforces all five roles at the backend, including direct calls
     assert.equal(spec.openapi, "3.1.0");
     assert.ok(spec.paths["/runs/{id}"]?.get);
     assert.equal(Boolean(spec.paths["/runs"]?.post), execute);
+    assert.equal(names.has("processes.update"), design, role);
+    assert.equal(names.has("processes.publish"), design, role);
+    type Write = { requestBody: { required: boolean; content: { "application/json": { schema: {
+      required: string[]; properties: { expectedDraftRevision: { pattern: string } };
+    } } } } };
+    const publish = spec.paths["/processes/{id}/publish"]?.post as Write | undefined;
+    const save = spec.paths["/processes/{id}"]?.patch as Write | undefined;
+    assert.equal(Boolean(publish), design);
+    assert.equal(Boolean(save), design);
+    if (design) {
+      assert.equal(save?.requestBody.required, true);
+      assert.equal(publish?.requestBody.required, false);
+      assert.deepEqual(publish?.requestBody.content["application/json"].schema.required, ["expectedDraftRevision"]);
+      assert.equal(save?.requestBody.content["application/json"].schema.properties.expectedDraftRevision.pattern, "^[0-9a-f]{64}$");
+    }
     assert.equal(JSON.stringify(spec).includes(access), false);
     assert.equal((await f.api(access, "/runs", "POST", { name: `Task ${role}`, input: "Test", agentIds: [f.agentId] })).status, execute ? 201 : 403, role);
     assert.equal((await f.api(access, "/agents", "POST", { name: `Agent ${role}`, role: "Writer", systemPrompt: "Write", model: null })).status, design ? 201 : 403, role);

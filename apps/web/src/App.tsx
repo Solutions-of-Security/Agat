@@ -92,6 +92,7 @@ export default function App() {
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
   const refreshSequence = useRef(0);
+  const discardedDrafts = useRef(new Set<string>());
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const sequence = ++refreshSequence.current;
@@ -153,6 +154,11 @@ export default function App() {
     };
   }, [currentProjectId, user, refresh]);
 
+  async function leaveSession() {
+    if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    await logout();
+  }
+
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setActiveProjectId(projectId);
@@ -190,9 +196,20 @@ export default function App() {
   useEffect(() => subscribeToAdminTokenRequests(setAdminTokenDialogOpen), []);
 
   useEffect(() => {
+    let sequence = 0;
+    let pendingHash: string | null = null;
     const onHistoryChange = async () => {
+      // Browser history traversal may emit both popstate and hashchange.
+      const hash = window.location.hash;
+      if (hash === pendingHash) return;
+      pendingHash = hash;
+      const current = ++sequence;
       const route = routeFromLocation();
-      if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) {
+      const allowed = !processBeforeLeaveRef.current || await processBeforeLeaveRef.current();
+      if (sequence !== current) return;
+      pendingHash = null;
+      if (window.location.hash !== hash) return;
+      if (!allowed) {
         window.history.replaceState(null, "", "#processes");
         return;
       }
@@ -415,14 +432,12 @@ export default function App() {
 
   async function publishProcess(
     processId: string,
-    payload: UpdateProcessRequest,
-    saveDraft: boolean,
+    expectedDraftRevision: string,
   ): Promise<ProcessDefinition> {
     setBusy(true);
     setProcessError(null);
     try {
-      if (saveDraft) await api.updateProcess(processId, payload);
-      const published = await api.publishProcess(processId);
+      const published = await api.publishProcess(processId, expectedDraftRevision);
       await refresh();
       return published;
     } catch (requestError) {
@@ -611,7 +626,7 @@ export default function App() {
           activeProjectId={currentProjectId}
           onProjectChange={(projectId) => void changeProject(projectId)}
           onCreateProject={() => { setProjectError(null); setProjectDialogOpen(true); }}
-          onLogout={() => void logout().catch(failure => setError(failure instanceof Error ? failure.message : "Ошибка выхода"))}
+          onLogout={() => void leaveSession().catch(failure => setError(failure instanceof Error ? failure.message : "Ошибка выхода"))}
           onManageAccess={user?.authenticationMode === "local" && user.globalProjectAccess && user.scopes?.includes("admin") ? () => setLocalAccessOpen(true) : undefined}
         />
         {activeView !== "processes" ? <Breadcrumbs activeView={activeView} onNavigate={navigate} /> : null}
@@ -686,6 +701,7 @@ export default function App() {
                 canDesign={canDesign}
                 canRun={canCreateRuns}
                 beforeLeaveRef={processBeforeLeaveRef}
+                discardedDrafts={discardedDrafts.current}
                 roles={user?.roles ?? []}
                 requestedProcessId={createdProcessId}
                 processes={overview.processes}
@@ -696,6 +712,7 @@ export default function App() {
                 busy={busy}
                 error={processError}
                 onCreate={openProcessDialog}
+                onClearError={() => setProcessError(null)}
                 onSave={saveProcess}
                 onPublish={publishProcess}
                 onStart={openStartProcessDialog}

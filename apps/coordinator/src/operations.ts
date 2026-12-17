@@ -15,7 +15,7 @@ export interface Operation {
 
 function operation(
   name: string, description: string, method: Operation["method"], path: string,
-  roles: readonly AgatRole[], body?: Record<string, unknown>, destructive = false,
+  roles: readonly AgatRole[], body?: Record<string, unknown>, options: { destructive?: boolean; optionalBody?: boolean } = {},
 ): Operation {
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
@@ -25,9 +25,9 @@ function operation(
   }
   if (body) {
     properties.body = { type: "object", description: "HTTP request body; see docs/api.md", ...body };
-    required.push("body");
+    if (!options.optionalBody) required.push("body");
   }
-  return { name, description, method, path, roles, readOnly: method === "GET", destructive,
+  return { name, description, method, path, roles, readOnly: method === "GET", destructive: options.destructive ?? false,
     inputSchema: { type: "object", properties, required, additionalProperties: false } };
 }
 
@@ -35,6 +35,17 @@ const text = { type: "string" };
 const strings = { type: "array", items: text };
 const publicModelContext = { ...strings, minItems: 1, uniqueItems: true,
   description: "Confirm that the context is public for this run. List each approved external recipient as connection:<id>:<revision>." };
+const expectedDraftRevision = { ...text, pattern: "^[0-9a-f]{64}$", maxLength: 64,
+  description: "Use draftRevision from the process you reviewed. On PROCESS_DRAFT_CONFLICT read the process and review the new draft." };
+const updateProcessBody = {
+  properties: { name: { ...text, minLength: 1 }, description: { ...text, description: "Omitting this field clears the process description." },
+    isTemplate: { type: "boolean" },
+    graph: { type: "object" }, expectedDraftRevision },
+  required: ["name", "graph"], additionalProperties: false,
+};
+const publishProcessBody = {
+  properties: { expectedDraftRevision }, required: ["expectedDraftRevision"], additionalProperties: false,
+};
 const runBody = {
   properties: { name: { ...text, minLength: 1 }, input: text, agentIds: { ...strings, minItems: 1 },
     publicModelContext, approvalRequired: { type: "boolean" }, priority: { type: "integer", minimum: 0, maximum: 100 },
@@ -78,21 +89,21 @@ export const OPERATIONS: readonly Operation[] = [
   operation("runs.list", "List up to 100 runs in dashboard order in the active project", "GET", "/runs", READ_ROLES),
   operation("runs.get", "Get a run, its status and saved output", "GET", "/runs/:id", READ_ROLES),
   operation("runs.create", "Queue a task for explicit agent IDs; returns a run ID without waiting for the model", "POST", "/runs", EXECUTE_ROLES, runBody),
-  operation("runs.cancel", "Cancel a run", "POST", "/runs/:id/cancel", EXECUTE_ROLES, undefined, true),
+  operation("runs.cancel", "Cancel a run", "POST", "/runs/:id/cancel", EXECUTE_ROLES, undefined, { destructive: true }),
   operation("runs.replay", "Replay a run; inspect side effects before requesting a live replay", "POST", "/runs/:id/replay", EXECUTE_ROLES, {}),
   operation("runs.trace", "Read the saved execution trace of a run", "GET", "/runs/:id/trace", READ_ROLES),
   operation("runs.knowledge", "Read saved knowledge citations for a run", "GET", "/runs/:id/knowledge", READ_ROLES),
   operation("processes.list", "List processes in the active project", "GET", "/processes", READ_ROLES),
   operation("processes.get", "Get a process definition", "GET", "/processes/:id", READ_ROLES),
   operation("processes.create", "Create a draft process or copy a catalog template", "POST", "/processes", DESIGN_ROLES, {}),
-  operation("processes.update", "Update a draft process", "PATCH", "/processes/:id", DESIGN_ROLES, {}),
-  operation("processes.publish", "Publish an immutable version of a process", "POST", "/processes/:id/publish", DESIGN_ROLES),
+  operation("processes.update", "Save a draft. Pass expectedDraftRevision to avoid overwriting concurrent edits", "PATCH", "/processes/:id", DESIGN_ROLES, updateProcessBody),
+  operation("processes.publish", "Publish an immutable version. Omitting the body publishes the current draft unconditionally", "POST", "/processes/:id/publish", DESIGN_ROLES, publishProcessBody, { optionalBody: true }),
   operation("processes.preflight", "Check process readiness without starting it", "POST", "/processes/:id/preflight", READ_ROLES, {}),
   operation("processes.start", "Start a published process; returns an instance ID without waiting for completion", "POST", "/processes/:id/start", EXECUTE_ROLES, startBody),
   operation("templates.list", "List built-in process templates", "GET", "/process-templates", READ_ROLES),
   operation("instances.list", "List the latest 100 process instances", "GET", "/process-instances", READ_ROLES),
   operation("instances.get", "Get a process instance and saved results", "GET", "/process-instances/:id", READ_ROLES),
-  operation("instances.cancel", "Cancel a process instance", "POST", "/process-instances/:id/cancel", EXECUTE_ROLES, undefined, true),
+  operation("instances.cancel", "Cancel a process instance", "POST", "/process-instances/:id/cancel", EXECUTE_ROLES, undefined, { destructive: true }),
   operation("instances.replay", "Replay a process instance; prefer safe mode to reuse recorded side effects", "POST", "/process-instances/:id/replay", EXECUTE_ROLES, {}),
   operation("approvals.list", "Read pending stage and MCP approvals; does not grant permission to decide them", "GET", "/approvals", READ_ROLES),
   operation("approvals.decide", "Approve or reject a stage using the authenticated operator identity", "POST", "/approvals/:id", APPROVE_ROLES, decisionBody),
@@ -122,7 +133,7 @@ export function invocationOpenApi(operations: readonly Operation[], mode: "oidc"
     const operationPath = item.path.replace(":id", "{id}");
     (paths[operationPath] ??= {})[item.method.toLowerCase()] = {
       operationId: item.name, summary: item.description, "x-agat-roles": item.roles, parameters,
-      ...(item.inputSchema.properties.body ? { requestBody: { required: true,
+      ...(item.inputSchema.properties.body ? { requestBody: { required: item.inputSchema.required.includes("body"),
         content: { "application/json": { schema: item.inputSchema.properties.body } } } } : {}),
       responses: {
         "2XX": { description: "Operation accepted or completed; task creation returns an ID. See the endpoint contract for the exact status and payload." },

@@ -47,7 +47,7 @@ import {
   type AgatRole,
   type AuthContext,
 } from "./auth.js";
-import { AgatStore, ScheduledStartConflictError, ScheduledStartCancelledError, type StoreOptions } from "./database.js";
+import { AgatStore, ProcessDraftConflict, ScheduledStartConflictError, ScheduledStartCancelledError, type StoreOptions } from "./database.js";
 import { validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { enterPostgresTenantScope, runWithPostgresSystemScope } from "./postgres-database.js";
@@ -2262,7 +2262,9 @@ export function createCoordinatorServer(
       const publishProcessId = routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/publish$/);
       if (request.method === "POST" && publishProcessId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const published = store.publishProcess(publishProcessId, auth.projectId);
+        const body = await readJson<{ expectedDraftRevision?: string }>(request);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Ожидается объект публикации");
+        const published = store.publishProcess(publishProcessId, auth.projectId, body.expectedDraftRevision);
         if (!published) throw new HttpError(404, "Процесс не найден");
         json(response, 200, published);
         return;
@@ -2547,6 +2549,7 @@ export function createCoordinatorServer(
       if (request.method === "PATCH" && processId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const body = await readJson<UpdateProcessInput>(request);
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Ожидается объект черновика");
         const updated = store.updateProcess(processId, body, auth.projectId);
         if (!updated) throw new HttpError(404, "Процесс не найден");
         json(response, 200, updated);
@@ -3300,6 +3303,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof ScenarioPreflightError) {
         json(response, 409, { error: safeMessage(error), preflight: error.preflight });
+        return;
+      }
+      if (error instanceof ProcessDraftConflict) {
+        json(response, 409, { error: safeMessage(error), code: "PROCESS_DRAFT_CONFLICT" });
         return;
       }
       if (error instanceof ScheduledStartConflictError) {

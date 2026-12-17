@@ -138,7 +138,9 @@ export class AgatApiClient {
           .sort((a, b) => b.length - a.length);
         for (const secret of secrets) message = message.slice(0, 2_000 + secret.length).replaceAll(secret, "[redacted]");
         message = message.slice(0, 2_000);
-        throw new AgatApiError(response.status === 401 ? "UNAUTHENTICATED" : response.status === 403 ? "FORBIDDEN" : "HTTP_ERROR", message, response.status);
+        const code = response.status === 401 ? "UNAUTHENTICATED" : response.status === 403 ? "FORBIDDEN"
+          : response.status === 409 && detail.code === "PROCESS_DRAFT_CONFLICT" ? "PROCESS_DRAFT_CONFLICT" : "HTTP_ERROR";
+        throw new AgatApiError(code, message, response.status);
       }
       return payload;
     } catch (error) {
@@ -161,14 +163,33 @@ export class AgatApiClient {
   async call(name: string, input: unknown = {}, signal?: AbortSignal): Promise<unknown> {
     const item = OPERATIONS.find((operation) => operation.name === name);
     if (!item) throw new AgatApiError("USAGE", `Unknown operation: ${name}`);
+    const draftWrite = name === "processes.update" || name === "processes.publish";
+    if (draftWrite) {
+      // Snapshot the reviewed graph and its guard together before capability discovery yields.
+      try { input = structuredClone(input); }
+      catch { throw new AgatApiError("USAGE", "Process draft arguments must be JSON data"); }
+    }
     const valid = this.validator.getValidator(item.inputSchema as JsonSchemaType)(input);
     if (!valid.valid) throw new AgatApiError("USAGE", "Invalid operation arguments; inspect the inputSchema in agat capabilities");
     let request: ReturnType<typeof operationRequest>;
     try { request = operationRequest(item, input); }
     catch (error) { throw new AgatApiError("USAGE", error instanceof Error ? error.message : "Invalid operation arguments"); }
+    const guarded = draftWrite && request.body !== undefined && Object.hasOwn(request.body, "expectedDraftRevision");
+    // A caller may have read an absent revision from a legacy response. Never serialize this as an unguarded write.
+    if (guarded && request.body?.expectedDraftRevision === undefined) {
+      throw new AgatApiError("USAGE", "A supplied draft revision must have a value");
+    }
     const capabilities = await this.capabilities(signal);
-    if (!capabilities.operations.some((operation) => operation.name === name)) {
+    const advertised = capabilities.operations.find((operation) => operation.name === name);
+    if (!advertised) {
       throw new AgatApiError("FORBIDDEN", "Operation is not allowed for the authenticated role", 403);
+    }
+    if (guarded) {
+      // Older coordinators accept the same operation but can silently ignore a revision.
+      const body = advertised.inputSchema?.properties?.body as { properties?: { expectedDraftRevision?: { type?: string } } } | undefined;
+      if (body?.properties?.expectedDraftRevision?.type !== "string") {
+        throw new AgatApiError("UNSUPPORTED_OPERATION", "Upgrade all Agat coordinators before using draft revision checks");
+      }
     }
     // Backend authorization remains mandatory even after capability discovery.
     return this.request(item.method, request.path, request.body, signal);

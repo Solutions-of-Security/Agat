@@ -801,6 +801,7 @@ export interface ProcessDefinition {
   isTemplate: boolean;
   status: "draft" | "published";
   draftGraph: ProcessGraph;
+  draftRevision: string;
   publishedVersion: number;
   hasUnpublishedChanges: boolean;
   versions: Array<{ version: number; publishedAt: string }>;
@@ -1718,6 +1719,7 @@ export interface ProcessTemplateCatalog {
 }
 
 export interface UpdateProcessRequest {
+  expectedDraftRevision: string;
   name: string;
   description: string;
   graph: ProcessGraph;
