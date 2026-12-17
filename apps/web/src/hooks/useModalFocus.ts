@@ -22,6 +22,7 @@ export function useModalFocus<T extends HTMLElement>(
 ) {
   const closeRef = useRef(onClose);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const restoreFrame = useRef<number | null>(null);
   closeRef.current = onClose;
 
   useEffect(() => {
@@ -30,11 +31,21 @@ export function useModalFocus<T extends HTMLElement>(
     if (!currentContainer) return undefined;
     const container: T = currentContainer;
 
-    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // A rapid reopen (including StrictMode's setup/cleanup/setup) invalidates the previous return.
+    if (restoreFrame.current !== null) {
+      window.cancelAnimationFrame(restoreFrame.current);
+      restoreFrame.current = null;
+    }
+    if (!container.contains(document.activeElement)) {
+      returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
     const frame = window.requestAnimationFrame(() => {
+      // A fast keyboard selection inside a portal takes precedence over initial focus.
+      // Native showModal() places focus itself before our explicit target is applied.
+      if (!(container instanceof HTMLDialogElement) && container.contains(document.activeElement)) return;
       const explicitInitial = container.querySelector<HTMLElement>("[autofocus], [data-autofocus]");
       if (explicitInitial) {
         explicitInitial.focus();
@@ -78,7 +89,8 @@ export function useModalFocus<T extends HTMLElement>(
       document.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = previousOverflow;
       const returnTarget = returnFocusRef.current;
-      window.requestAnimationFrame(() => {
+      restoreFrame.current = window.requestAnimationFrame(() => {
+        restoreFrame.current = null;
         // A navigation action can already have moved focus to the new page.
         const current = document.activeElement;
         if (returnTarget?.isConnected && (!current || current === document.body || container.contains(current))) {

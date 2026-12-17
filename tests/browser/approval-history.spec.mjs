@@ -144,8 +144,16 @@ test("notification and old run links cannot confuse two approvals on the same ru
   await expect(page.locator(".notification-drawer button[data-autofocus]")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.locator(".topbar__notifications")).toBeFocused();
+  // A keyboard user can select the desired item before the opening frame.
+  // Hold that frame until focus has moved, then deliver it before Enter.
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
   await page.keyboard.press("Enter");
-  await page.locator(".notification-item").filter({ hasText: "Эксперт" }).press("Enter");
+  const expertNotice = page.locator(".notification-item").filter({ hasText: "Эксперт" });
+  await expertNotice.focus();
+  await page.clock.runFor(48);
+  await expect(expertNotice).toBeFocused({ timeout: 1000 });
+  await page.keyboard.press("Enter");
+  await page.clock.resume();
   await expect(page).toHaveURL(/#approvals\/overlapping-approvals\/stage%3Acard%2F1$/);
   await expect(main.locator(".approval-detail__header")).toContainText("Эксперт");
   await expect(main.locator(".approval-decision")).toBeVisible();
