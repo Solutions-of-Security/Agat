@@ -51,7 +51,7 @@ export function ActiveReportTask({ projectId, decision, installation, roles, dis
   }, [attempt, open, projectId, decision, installation, usageEnabled]);
   return <>
       {open ? <ScenarioPreflightPanel roles={roles} onRecover={onRecover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={() => { setChecking(true); setAttempt(n => n + 1); }} /> : null}
-      {preview?.installation ? <ReportTaskForm installation={preview.installation} preflight={preview.preflight} disabled={disabled || !open || checking || Boolean(error)}
+      {preview?.installation ? <ReportTaskForm installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || !open || checking || Boolean(error)}
         previous={decision} onRun={onRun} observation={usage} /> : null}
   </>;
 }

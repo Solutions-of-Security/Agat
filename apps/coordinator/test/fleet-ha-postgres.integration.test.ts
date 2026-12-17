@@ -27,6 +27,8 @@ import { interceptCallerAccountingCommit, interceptEmbeddingCommit, interceptRet
 import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js";
 import { buildPreservedFileStart } from "../src/preserved-file-output.js";
 import { getProcessTemplateCatalog } from "../src/process-catalog.js";
+import { startReportTask } from "../src/business-report-pilot.js";
+import type { AuthContext } from "../src/auth.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { reportUsageStart } from "../src/product-usage-store.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
@@ -702,6 +704,121 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       a.close();
       b.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows the report example only while the exact fixture is the sole indexed source across replicas", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "example-" + suffix;
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-example-"));
+    const first = store("example-a-" + suffix, artifacts), second = store("example-b-" + suffix, artifacts);
+    let workerId: string | undefined;
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const manifest = getInternalReportPack(4), model = "example-" + suffix;
+      const id = String(first.createKnowledgeCollection({ name: model, embeddingModel: model }, project).id);
+      const worker = first.registerNode({ enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      const options = {model, version: 4, manifestSha256: manifest.manifestSha256, knowledgeCollectionIds: [id]};
+      const preview = () => first.preflightProcessPack(manifest.id, options, project);
+      const installed = first.installProcessPack(manifest.id, options, project);
+      assert.equal(installed.example, undefined);
+      const source = fs.readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-13/departments.csv", import.meta.url));
+      await second.uploadKnowledgeDocument(id, {name: "trial.csv", mediaType: "text/csv", contentBase64: source.toString("base64")}, project);
+      assert.equal(preview().example, undefined);
+      const job = first.leaseKnowledgeEmbedding(worker.id)!;
+      first.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      assert.equal(second.preflightProcessPack(manifest.id, options, project).example, "requests-csv.v1");
+      const actor: AuthContext & {projectId: string} = {subject: "test", username: "test", email: null, roles: new Set(["operator"]),
+        local: true, principalKind: "user", projectIds: new Set([project]), projectId: project};
+      const start = () => startReportTask(first, installed.installation!.processId, actor, {requestId: randomUUID(),
+        manifestSha256: manifest.manifestSha256, expectedExample: "requests-csv.v1", input: manifest.sample.input, startMode: "queue"},
+        {runtime: {mode: "database", connected: true}, mcpEnabled: false});
+      // The upload already holds the collection lock and may next need the project row.
+      const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+      try {
+        await locker.connect();
+        await locker.query("BEGIN");
+        const locked = await locker.query("SELECT id FROM knowledge_collections WHERE id = $1 FOR NO KEY UPDATE", [id]);
+        assert.equal(locked.rowCount, 1);
+        assert.throws(start, {code: "report_example_changed", status: 409});
+      } finally {
+        await locker.end();
+      }
+      // Block a real second replica at the same lock acquired by a guarded
+      // start. Both delete paths must check active runs only after that lock.
+      const receipt = start();
+      assert.equal(receipt.created, true);
+      const instance = "example-delete-" + suffix, token = randomUUID();
+      const child = await startCoordinatorProcess(coordinatorProcessEnvironment(instance, artifacts, {
+        AGAT_ADMIN_TOKEN: token, AGAT_REPORT_PILOT_KEY: randomUUID(), AGAT_REPORT_USAGE_SAMPLE: "test",
+      }));
+      const hold = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+      try {
+        await hold.connect();
+        for (const target of ["documents/" + job.document.id, "collections/" + id]) {
+          await hold.query("BEGIN");
+          await hold.query("SELECT id FROM knowledge_collections WHERE id = $1 FOR SHARE", [id]);
+          const removing = fetch("http://127.0.0.1:" + child.port + "/api/v1/knowledge/" + target, {
+            method: "DELETE", headers: {"x-agat-admin-token": token, "x-agat-project-id": project}, signal: AbortSignal.timeout(15_000)
+          }).then(async response => ({status: response.status, body: await response.text()})).catch(() => null);
+          try {
+            await eventually(async () => {
+              await hold.query("SELECT pg_stat_clear_snapshot()");
+              // HTTP writes use the restricted tenant connection. The test's
+              // system connection can identify its blocker without reading SQL.
+              const rows = await hold.query(`SELECT pid FROM pg_stat_activity
+                WHERE application_name = $1 AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+                ["agat-" + instance + "-tenant"]);
+              return rows.rows.length === 1;
+            }, "Deletion did not wait at the collection lock");
+          } finally { await hold.query("ROLLBACK"); }
+          const result = await removing;
+          assert.equal(result?.status, 400);
+          assert.match(result!.body, /активный запуск/);
+          assert.equal(preview().example, "requests-csv.v1");
+        }
+        // An observation started while the worker was available. A later fill
+        // must attach each distinct readiness check to the original task.
+        const requestId = randomUUID();
+        const post = (action: string, data: unknown) => fetch("http://127.0.0.1:" + child.port + "/api/v1/process-packs/internal-report/" + action, {
+          method: "POST", headers: {"content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project},
+          body: JSON.stringify(data), signal: AbortSignal.timeout(15_000),
+        });
+        assert.deepEqual(await (await post("usage/start", {requestId, entryPoint: "process", manifestSha256: manifest.manifestSha256})).json(), {recorded: true});
+        second.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id);
+        const facts = () => first.db.prepare("SELECT event_json FROM product_usage_events WHERE project_id = ?").all(project)
+          .map(row => JSON.parse(String(row.event_json)));
+        const check = async (usageRequestId?: string) => {
+          const reply = await post("preflight", {...options, usageRequestId});
+          assert.equal(reply.status, 200);
+          const value = await reply.json() as ProcessPackPreview;
+          assert.equal(value.example, "requests-csv.v1");
+          assert.equal(value.preflight.runnableNow, false);
+          // Other fixtures may leave a compatible runtime without this unique model.
+          assert.ok(value.preflight.blockers.some(blocker => blocker.category === "runtime" || blocker.category === "model"));
+          return [...new Set(value.preflight.blockers.map(blocker => blocker.category))].sort();
+        };
+        await check();
+        assert.deepEqual(facts().map(row => row.name), ["scenario_started"]);
+        const categories = await check(requestId);
+        await check(requestId);
+        const events = facts();
+        assert.deepEqual(events.map(row => row.name).sort(), ["readiness_blocked", "readiness_blocked", "scenario_started"]);
+        assert.equal(new Set(events.map(row => row.taskId)).size, 1);
+        assert.equal(new Set(events.map(row => row.eventId)).size, 3);
+        for (const event of events.filter(row => row.name === "readiness_blocked")) assert.deepEqual(event.data, {categories});
+      } finally {
+        try { await hold.end(); } finally { await child.stop(); }
+      }
+      second.ingestKnowledgeDocument(id, {name: "other.txt", content: "Another source"}, project);
+      assert.equal(preview().example, undefined);
+      assert.throws(start, {code: "report_example_changed"});
+      assert.deepEqual(first.db.prepare("SELECT run_id FROM report_pilot_runs WHERE project_id = ?").all(project).map(row => row.run_id),
+        [receipt.runId]);
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
     }
   });
 

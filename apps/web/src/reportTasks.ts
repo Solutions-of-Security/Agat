@@ -2,6 +2,7 @@ import { isDocumentReportVersion, type ProcessPackInstallation } from "./process
 import type { ReportDecisionRecord } from "./types";
 
 export interface ReportTaskInput {
+  expectedExample?: "requests-csv.v1";
   submissionId?: string;
   requestId: string;
   manifestSha256: string;

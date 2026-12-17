@@ -1,0 +1,172 @@
+{
+  "archive": {
+    "profile": "lite",
+    "backend": "sqlite",
+    "version": "1.7.0",
+    "revision": "edc981c7d5e9022252cc7435c6541842139638d3",
+    "schema": 42,
+    "runtimeSha256": "ee0d047ecb44363404ac9d8290cd74059942b765801d5480c6ad1fd741dd8dca",
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "lockSha256": "351a9e3040b5e2f43cb5f37d5bdd113afeced477862904431e978fb11cb57200",
+    "sha256": "f7ec95e5ed611720498dfeda6a6c8030a704c48f05458c8535d0623ffa212f4b"
+  },
+  "clean": {
+    "revision": "edc981c7d5e9022252cc7435c6541842139638d3",
+    "node": "v24.24.0",
+    "python": "3.12.16",
+    "platform": "darwin",
+    "arch": "arm64",
+    "ollama": "0.40.22",
+    "models": [
+      {
+        "name": "qwen3:8b",
+        "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+      },
+      {
+        "name": "embeddinggemma:latest",
+        "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+      }
+    ],
+    "runtimeSha256": "ee0d047ecb44363404ac9d8290cd74059942b765801d5480c6ad1fd741dd8dca",
+    "schema": 42,
+    "chrome": "159.0.8154.107",
+    "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+    "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+    "entry": "runs",
+    "initialVersion": null,
+    "example": "requests-csv.v1",
+    "times": {
+      "preflight": 1,
+      "setup": 567,
+      "login": 1741,
+      "grant": 2270,
+      "operator": 2698,
+      "handoff": 2911,
+      "sample": 3098,
+      "collection": 4049,
+      "index": 5066,
+      "install": 9525,
+      "installed": 9593,
+      "active": 9596,
+      "request": 10101,
+      "example": 10921,
+      "generation": 11045,
+      "draft": 32967,
+      "allowSave": 32967,
+      "downloads": 34168,
+      "decision": 34624,
+      "restart": 35748,
+      "repeat": 37373,
+      "secondGeneration": 38561,
+      "secondDraft": 54586,
+      "revoke": 54586,
+      "stored": 55969
+    },
+    "usage": [
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 684,
+        "hits": 1,
+        "dimensions": 768
+      },
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 642,
+        "hits": 1,
+        "dimensions": 768
+      }
+    ],
+    "downloads": {
+      "docx": "b49b881f2959fd22df352d4ec0ba99237345283432fb2be93c0987a0ca1121ee",
+      "pdf": "dcc569ff7e605b3c9e9787ec3007d446884e8457659dd063a2224af513535ec1"
+    },
+    "saved": "a25009e6660709d29423b38f030041f7c254ab841aae4c9dd42b3122c202621c",
+    "revoked": "cancelled",
+    "synthetic": true,
+    "humanReview": false
+  },
+  "changed": {
+    "revision": "edc981c7d5e9022252cc7435c6541842139638d3",
+    "node": "v24.24.0",
+    "python": "3.12.16",
+    "platform": "darwin",
+    "arch": "arm64",
+    "ollama": "0.40.22",
+    "models": [
+      {
+        "name": "qwen3:8b",
+        "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+      },
+      {
+        "name": "embeddinggemma:latest",
+        "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+      }
+    ],
+    "runtimeSha256": "ee0d047ecb44363404ac9d8290cd74059942b765801d5480c6ad1fd741dd8dca",
+    "schema": 42,
+    "chrome": "159.0.8154.107",
+    "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+    "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+    "entry": "runs",
+    "initialVersion": null,
+    "example": "requests-csv.v1",
+    "conflict": "report_example_changed",
+    "times": {
+      "preflight": 1,
+      "setup": 540,
+      "login": 1745,
+      "grant": 2310,
+      "operator": 2753,
+      "handoff": 2970,
+      "sample": 3153,
+      "collection": 4103,
+      "index": 5116,
+      "install": 9563,
+      "installed": 9651,
+      "active": 9654,
+      "request": 10221,
+      "changeBeforeFill": 11040,
+      "example": 14810,
+      "changeBeforeSubmit": 14880,
+      "generation": 19032,
+      "draft": 39131,
+      "allowSave": 39132,
+      "downloads": 40403,
+      "decision": 41072,
+      "restart": 42222,
+      "repeat": 44173,
+      "secondGeneration": 45966,
+      "secondDraft": 62205,
+      "revoke": 62205,
+      "stored": 63598
+    },
+    "usage": [
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 658,
+        "hits": 1,
+        "dimensions": 768
+      },
+      {
+        "modelCalls": 1,
+        "inputTokens": 2415,
+        "outputTokens": 618,
+        "hits": 1,
+        "dimensions": 768
+      }
+    ],
+    "downloads": {
+      "docx": "c171d99dec0ab4efbe130894c4a8bad946bf7e35e7318fd92a4691004c285b8e",
+      "pdf": "6bd6b373f6abc5f0d12bc5c88a83768ae56fce2bdf5cd3806fb4fa59a04a889e"
+    },
+    "saved": "cf8ff56af448e69ac8433da12735ab299c74a8144e8c419497920bc56ce13fd3",
+    "revoked": "cancelled",
+    "synthetic": true,
+    "humanReview": false
+  }
+}

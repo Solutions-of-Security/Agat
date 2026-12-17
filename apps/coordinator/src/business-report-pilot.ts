@@ -39,6 +39,7 @@ interface PreviousReport {
 interface ReportTask {
   requestId: string;
   submissionId?: string;
+  expectedExample?: "requests-csv.v1";
   manifestSha256: string;
   input: string;
   previous?: PreviousReport;
@@ -50,7 +51,7 @@ const invalid = () => new BusinessReportDecisionError("invalid_request", "Про
 function parseTask(raw: unknown): ReportTask {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid();
   const item = raw as ReportTask;
-  if (Object.keys(item).some(key => !["requestId", "manifestSha256", "input", "previous", "startMode", "submissionId"].includes(key))
+  if (Object.keys(item).some(key => !["requestId", "manifestSha256", "input", "previous", "startMode", "submissionId", "expectedExample"].includes(key))
     || typeof item.requestId !== "string" || !uuid.test(item.requestId)
     || (item.submissionId !== undefined && (typeof item.submissionId !== "string" || !uuid.test(item.submissionId) || item.submissionId === item.requestId))
     || typeof item.manifestSha256 !== "string" || !/^[a-f0-9]{64}$/.test(item.manifestSha256)
@@ -58,10 +59,12 @@ function parseTask(raw: unknown): ReportTask {
     || typeof item.input !== "string") throw invalid();
   const pack = getProcessPackReleases().find(release => release.manifestSha256 === item.manifestSha256);
   const contract = pack?.process.graph.nodes.find(node => node.type === "start")?.config.inputContract;
-  if (!contract) throw invalid();
+  if (!contract || (item.expectedExample !== undefined && (item.expectedExample !== "requests-csv.v1"
+    || pack?.version !== 4 || item.previous !== undefined))) throw invalid();
   validateBusinessReportInput(item.input, contract);
   const task: ReportTask = { requestId: item.requestId, manifestSha256: item.manifestSha256, input: item.input };
   if (item.submissionId) task.submissionId = item.submissionId;
+  if (item.expectedExample) task.expectedExample = item.expectedExample;
   // Keep the original request digest for explicit and implicit immediate starts.
   if (item.startMode === "queue") task.startMode = "queue";
   if (item.previous !== undefined) {
@@ -132,6 +135,7 @@ export function startReportTask(store: AgatStore, processId: string, auth: Repor
     if (!isDocumentReportPack(active) || active.processId !== processId || active.manifestSha256 !== input.manifestSha256) {
       throw new BusinessReportDecisionError("pack_changed", "Проверьте активную версию пакета отчётов по документам", 409);
     }
+    if (input.expectedExample) store.requireReportExample(project, active);
     const key = Buffer.from(participantSecret ?? "");
     let participant = reportParticipant(auth, key);
     let parent: string | null = null;

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { startReportTask } from "../src/business-report-pilot.js";
+import { observeReportStart } from "../src/product-usage-store.js";
+import type { AuthContext } from "../src/auth.js";
 import { AgatStore } from "../src/database.js";
 import { loadConfig } from "../src/config.js";
 import { createCoordinatorServer } from "../src/server.js";
@@ -264,4 +267,102 @@ test("HTTP v2 uses project documents, validates before approval, and produces ex
     const history = await fetch(base + `/process-packs/${pack.id}/history`, { headers }); assert.equal(history.status, 200);
     assert.deepEqual((await history.json() as { history: Array<{ manifest: { version: number } }> }).history.map(entry => entry.manifest.version), [2]);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("report example is offered only for the single fully indexed original in the installed v4 collection", async () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  const source = readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-13/departments.csv", import.meta.url));
+  const release = getInternalReportPack(4);
+  try {
+    const worker = store.registerNode({ enrollmentToken: "test", name: "local", platform: "test",
+      models: [release.defaults.model], embeddingModels: ["embeddinggemma"], maxConcurrency: 1 });
+    for (const kind of ["exact", "modified", "multiple", "v3"]) {
+      store.createProject({ id: kind, name: kind });
+      const create = (name: string) => String(store.createKnowledgeCollection({ name, embeddingModel: "embeddinggemma" }, kind).id);
+      const id = create("Reports");
+      const files = kind === "multiple" ? [id, create("Other")].sort() : [id];
+      const manifest = kind === "v3" ? getInternalReportPack(3) : release;
+      const options = { version: manifest.version, model: manifest.defaults.model, manifestSha256: manifest.manifestSha256,
+        knowledgeCollectionIds: files };
+      const preview = () => store.preflightProcessPack(release.id, options, kind);
+      assert.equal(store.installProcessPack(release.id, options, kind).example, undefined);
+      const bytes = kind === "modified" ? Buffer.from(source.toString().replace(",10\n", ",11\n")) : source;
+      await store.uploadKnowledgeDocument(id, {name: kind === "exact" ? "renamed.csv" : "requests.csv", mediaType: "text/csv",
+        contentBase64: bytes.toString("base64")}, kind);
+      assert.equal(preview().example, undefined);
+      const lease = store.leaseKnowledgeEmbedding(worker.id)!;
+      store.completeKnowledgeEmbedding(worker.id, lease.leaseId, lease.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      assert.equal(preview().example, kind === "exact" ? "requests-csv.v1" : undefined, kind);
+      if (kind === "exact") {
+        store.ingestKnowledgeDocument(id, {name: "other.txt", content: "Another source"}, kind);
+        assert.equal(preview().example, undefined);
+        const other = store.leaseKnowledgeEmbedding(worker.id)!;
+        store.completeKnowledgeEmbedding(worker.id, other.leaseId, other.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+        assert.equal(preview().example, undefined);
+      }
+    }
+  } finally { store.close(); }
+});
+
+test("a guarded example is checked at submission before any new report task and after deduplication", async () => {
+  const store = new AgatStore(":memory:", {seedDemo: false});
+  const auth: AuthContext & {projectId: string} = {subject: "tester", username: "tester", email: null,
+    local: true, principalKind: "user", roles: new Set(["operator"]), projectIds: new Set(["default"]), projectId: "default"};
+  const context = {runtime: {mode: "database" as const, connected: true}, mcpEnabled: false};
+  const env = {AGAT_REPORT_PILOT_KEY: process.env.AGAT_REPORT_PILOT_KEY, AGAT_REPORT_USAGE_SAMPLE: process.env.AGAT_REPORT_USAGE_SAMPLE,
+    AGAT_REPORT_USAGE_PROJECT: process.env.AGAT_REPORT_USAGE_PROJECT};
+  try {
+    const release = getInternalReportPack(4);
+    const id = String(store.createKnowledgeCollection({name: "Trial", embeddingModel: "embeddinggemma"}).id);
+    const options = {model: release.defaults.model, version: 4, manifestSha256: release.manifestSha256, knowledgeCollectionIds: [id]};
+    const {processId} = store.installProcessPack(release.id, options).installation!;
+    const request = {requestId: randomUUID(), manifestSha256: release.manifestSha256, expectedExample: "requests-csv.v1",
+      input: release.sample.input, startMode: "queue"};
+    const start = (changes: Record<string, unknown> = {}) => startReportTask(store, processId, auth, {...request, ...changes}, context);
+    const count = () => store.db.prepare("SELECT count(*) AS n FROM report_pilot_runs").get()!.n;
+    assert.throws(() => start({expectedExample: true}), {code: "invalid_request"});
+    assert.throws(() => start({expectedExample: "other"}), {code: "invalid_request"});
+    assert.throws(() => start({previous: {}}), {code: "invalid_request"});
+    assert.throws(() => start(), {code: "report_example_changed", status: 409});
+    const source = readFileSync(new URL("../../../docs/examples/report-pilot-2026-12-13/departments.csv", import.meta.url));
+    await store.uploadKnowledgeDocument(id, {name: "trial.csv", mediaType: "text/csv", contentBase64: source.toString("base64")});
+    const node = store.registerNode({enrollmentToken: "test", name: "local", platform: "test",
+      models: [release.defaults.model], embeddingModels: ["embeddinggemma"], maxConcurrency: 1});
+    const lease = store.leaseKnowledgeEmbedding(node.id)!;
+    store.completeKnowledgeEmbedding(node.id, lease.leaseId, lease.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+
+    process.env.AGAT_REPORT_USAGE_SAMPLE = "real";
+    process.env.AGAT_REPORT_USAGE_PROJECT = "default";
+    assert.equal(store.preflightProcessPack(release.id, options).example, undefined);
+    assert.throws(() => start(), {code: "report_example_changed"});
+    assert.equal(count(), 0);
+    process.env.AGAT_REPORT_USAGE_PROJECT = "other";
+    assert.equal(store.preflightProcessPack(release.id, options).example, "requests-csv.v1");
+    process.env.AGAT_REPORT_PILOT_KEY = randomUUID();
+    process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
+    const observation = {requestId: request.requestId, manifestSha256: release.manifestSha256, entryPoint: "process"};
+    assert.deepEqual(observeReportStart(store, auth, observation), {recorded: true});
+    assert.deepEqual(observeReportStart(store, auth, observation), {recorded: true});
+    const receipt = start();
+    assert.equal(receipt.created, true);
+    store.ingestKnowledgeDocument(id, {name: "other.txt", content: "A different source"});
+    const other = store.leaseKnowledgeEmbedding(node.id)!;
+    store.completeKnowledgeEmbedding(node.id, other.leaseId, other.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+    assert.throws(() => start({requestId: randomUUID()}), {code: "report_example_changed"});
+    assert.throws(() => start({expectedExample: undefined}), {code: "idempotency_conflict"});
+    assert.deepEqual(start(), {...receipt, created: false});
+    assert.equal(count(), 1);
+    const facts = store.db.prepare("SELECT event_json FROM product_usage_events").all().map(row => JSON.parse(String(row.event_json)));
+    assert.deepEqual(facts.map(fact => fact.name).sort(), ["run_submitted", "scenario_started"]);
+    for (const fact of facts) {
+      assert.equal(fact.sample, "test");
+      assert.equal(fact.taskId, receipt.taskId);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    store.close();
+  }
 });

@@ -48,7 +48,9 @@ test("a task-level funnel keeps blocked starters, unknown people, missing openin
   const retry = task(personA, 30, revision.full);
   const events = [
     ...a.full, a.open, { ...a.open, eventId: randomUUID(), recordedAt: date(18) }, a.installed,
-    b.begin, b.blocked, ...unknown.full.filter(e => e.name !== "result_opened"),
+    // Rechecking the same blocker records a distinct server event on one task.
+    b.begin, b.blocked, { ...b.blocked, eventId: randomUUID(), occurredAt: date(2), recordedAt: date(2) },
+    ...unknown.full.filter(e => e.name !== "result_opened"),
     pending.begin, pending.submit, pending.end("completed"),
     revision.begin, revision.submit, revision.end("completed"), revision.outcome("rework_requested"),
     ...retry.complete, retry.outcome("rejected", 2, 11),

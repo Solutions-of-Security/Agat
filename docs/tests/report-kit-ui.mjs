@@ -10,7 +10,9 @@ import { expect } from "@playwright/test";
 import { kitRuntime } from "./report-kit-runtime.mjs";
 
 const fromV1 = process.argv[3] === "--from-v1";
-const fromRuns = fromV1 || process.argv[3] === "--from-runs";
+const changeExample = process.argv[3] === "--change-example";
+const fillExample = changeExample || process.argv[3] === "--fill-example";
+const fromRuns = fromV1 || fillExample || process.argv[3] === "--from-runs";
 const project = "fixture-report", title = "Учебный отдел", collection = "Учебные заявки";
 const model = "qwen3:8b", embedding = "embeddinggemma";
 const csv = "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
@@ -174,7 +176,29 @@ async function prepare(owner, runtime, operator) {
   return health.activeSha256;
 }
 
-async function requestReport(page, runtime, repeat = false) {
+// Only the synthetic second document in this disposable profile is removed.
+// The operator keeps the original form open while the owner changes the collection.
+async function addControl(owner, runtime, name) {
+  await owner.goto(runtime.origin + "/#knowledge");
+  const card = owner.locator("article.knowledge-collection").filter({has: owner.getByRole("heading", {name: collection})});
+  await button(card, "Документ").click();
+  const upload = card.locator("form.knowledge-ingest");
+  await upload.locator('input[type="file"]').setInputFiles({
+    name, mimeType: "text/csv", buffer: Buffer.from(csv.replace(",10\n", ",11\n")),
+  });
+  await button(upload, "Загрузить и разобрать").click();
+  const doc = card.locator(".knowledge-document").filter({has: owner.getByRole("link", {name, exact: true})});
+  await expect(doc.locator(".knowledge-document__status")).toHaveText("Готов", {timeout: 45000});
+  return async () => {
+    await button(doc, "Удалить документ " + name).click();
+    const confirm = owner.getByRole("dialog", {name: "Удалить документ?"});
+    await expect(confirm).toContainText(name);
+    await button(confirm, "Удалить документ").click();
+    await expect(doc).toHaveCount(0);
+  };
+}
+
+async function requestReport(page, runtime, repeat = false, owner) {
   mark(repeat ? "repeat" : "request");
   if (repeat) await button(page, "Следующий отчёт").click();
   else {
@@ -182,14 +206,56 @@ async function requestReport(page, runtime, repeat = false) {
     await button(page, "Отчёты").click();
   }
   const form = region(page, "Задание для отчёта");
-  for (const [label, value] of [
+  const fields = [
     ["Вопрос для отчёта", "Как изменилось число заявок в бухгалтерии с января по февраль?"],
     ["Столбец группы", "Отдел"], ["Группа", "Бухгалтерия"], ["Столбец периода", "Месяц"],
     ["Столбец показателя", "Заявки"], ["Первый период", "Январь"], ["Второй период", "Февраль"],
     ["Требования к отчёту", "Рассчитай изменение в процентах только для бухгалтерии.\nУкажи источники и пределы выводов"],
-  ]) await field(form, label).fill(value);
+  ];
+  const operation = form.getByRole("combobox", {name: "Операция", exact: true});
+  const fill = button(form, "Заполнить пример");
+  if (fillExample && !repeat) {
+    const refresh = button(region(page, "Готовность сценария"), "Проверить снова");
+    const warning = form.getByText(/Учебная таблица изменилась или недоступна/);
+    await expect(fill).toBeEnabled();
+    if (changeExample) {
+      mark("changeBeforeFill");
+      const undo = await addControl(owner, runtime, "before-fill.csv");
+      await fill.click();
+      await expect(warning).toBeVisible();
+      await expect(field(form, "Вопрос для отчёта")).toHaveValue("");
+      await undo();
+      await refresh.click();
+      await expect(fill).toBeEnabled();
+    }
+    mark("example");
+    await fill.click();
+    await expect(field(form, "Вопрос для отчёта")).toBeFocused();
+    for (const [label, value] of fields) await expect(field(form, label)).toHaveValue(value);
+    await expect(operation).toHaveValue("percent_change");
+    await expect(fill).toHaveCount(0);
+    if (changeExample) {
+      mark("changeBeforeSubmit");
+      const undo = await addControl(owner, runtime, "before-submit.csv");
+      const launch = button(form, "Запустить отчёт");
+      const [response] = await Promise.all([page.waitForResponse(r => r.request().method() === "POST"
+        && new URL(r.url()).pathname.endsWith("/report-tasks")), launch.click()]);
+      assert.equal(response.status(), 409);
+      assert.equal((await response.json()).code, "report_example_changed");
+      await expect(warning).toBeVisible();
+      await expect(launch).toBeDisabled();
+      for (const [label, value] of fields) await expect(field(form, label)).toHaveValue(value);
+      await undo();
+      await refresh.click();
+      await expect(launch).toBeEnabled({timeout: 30000});
+      await expect(warning).toHaveCount(0);
+    }
+  } else {
+    if (fillExample) await expect(fill).toHaveCount(0);
+    for (const [label, value] of fields) await field(form, label).fill(value);
+    await operation.selectOption("percent_change");
+  }
   assert.equal(await field(form, "Лист").inputValue(), "CSV");
-  await form.getByRole("combobox", {name: "Операция", exact: true}).selectOption("percent_change");
   const previous = page.url();
   await button(form, "Запустить отчёт").click();
   await page.waitForURL(url => url.href !== previous && url.hash.startsWith("#runs/"));
@@ -332,7 +398,7 @@ async function main() {
     await expect(field(operator, "Активный проект").locator("option")).toHaveText([title]);
     const pack = await prepare(owner, runtime, operator);
     if (!fromRuns) await operator.reload();
-    const first = await requestReport(operator, runtime);
+    const first = await requestReport(operator, runtime, false, owner);
     const {saved, downloads} = await confirmFixture(operator, runtime, first);
     mark("restart");
     await runtime.stop();
@@ -358,7 +424,8 @@ async function main() {
     assert.deepEqual(errors, []);
     assert.deepEqual(runtime.diagnostics(), platform);
     summary = {revision: runtime.meta.revision, ...platform, chrome: browser.version(), pack, csvSha256: hash(csv),
-      ...(fromRuns && {entry: "runs", initialVersion: fromV1 ? 1 : null}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
+      ...(fromRuns && {entry: "runs", initialVersion: fromV1 ? 1 : null}), ...(fillExample && {example: "requests-csv.v1"}),
+      ...(changeExample && {conflict: "report_example_changed"}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
   } finally {
     try {
       try { await browser?.close(); } finally { await runtime.close(); }

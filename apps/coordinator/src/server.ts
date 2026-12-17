@@ -23,7 +23,7 @@ import { KnowledgeParserBusyError } from "./knowledge-files.js";
 import { BusinessReportOfficeError, normalizeOfficeOrigin } from "./business-report-office-document.js";
 import { holdReportLocks } from "./report-service-lock.js";
 import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
-import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
+import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportExampleAllowed, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
 import { BusinessReportEvalError } from "./business-report-eval.js";
 
@@ -1290,6 +1290,7 @@ export function createCoordinatorServer(
           ...overview,
           reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
           reportUsageEnabled: reportUsageEnabled(auth),
+          reportExampleAllowed: reportExampleAllowed(auth.projectId),
           reportOpeningEnabled: reportOpeningEnabled(auth.projectId),
           mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
           processRuntime: processRuntime.snapshot(),
