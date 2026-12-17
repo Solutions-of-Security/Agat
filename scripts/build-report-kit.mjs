@@ -2,6 +2,7 @@
 // working-tree dependencies or model files are copied from the host.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { runtimeDigest } from "./report-local.mjs";
 import { constants, copyFileSync, cpSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -9,13 +10,14 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const localScripts = ["scripts/report-local.mjs"];
 const notices = ["LICENSE", "NOTICE", "docs/report-kit.md", "docs/licenses/DejaVuSans-LICENSE.txt",
   "docs/licenses/DejaVuSans.txt", "docs/licenses/Tesseract-OCR-models.txt"];
 const packages = ["package.json", "package-lock.json", "apps/coordinator/package.json",
   "apps/web/package.json", "apps/temporal-worker/package.json"];
 const workerFiles = ["agat_worker", "data_policy", "embedding_http", "embedding_transport",
   "local_decisions", "model_budget", "telemetry", "web_tools"].map(name => "workers/" + name + ".py");
-const required = new Set([...notices, ...packages, ...workerFiles,
+const required = new Set([...notices, ...packages, ...localScripts, ...workerFiles,
   "apps/coordinator/tsconfig.json", "apps/web/tsconfig.json", "apps/web/tsconfig.node.json",
   "apps/web/tsconfig.app.json", "apps/web/vite.config.ts", "apps/web/index.html",
   "apps/web/public/brand/agat-mark.png", "apps/web/public/favicon.svg", "apps/web/public/manifest.webmanifest",
@@ -100,14 +102,18 @@ export async function buildKit(file, offline = false) {
       rootDir: ".", outDir: "agat-report", sourceMap: false }, include: ["apps/coordinator/src/**/*.ts", "scripts/**/*.ts"] });
     run(stage, process.execPath, ["node_modules/typescript/bin/tsc", "--project", "kit.json"]);
 
-    for (const source of [...packages, ...workerFiles, ...notices, "apps/coordinator/assets", "apps/web/dist"]) {
+    for (const source of [...packages, ...localScripts, ...workerFiles, ...notices, "apps/coordinator/assets", "apps/web/dist"]) {
       cpSync(path.join(stage, source), path.join(kit, source), {recursive: true});
     }
     // Install using the original workspace manifests. Do not ship the build toolchain.
     run(kit, "npm", [...ci, "--omit=dev", "--workspace", "@agat/coordinator"]);
     writeJson(path.join(kit, "package.json"), { name, version, license, private: true, type: "module",
       scripts: {"report:pilot": "node scripts/report-pilot.js"} });
-    const info = { profile: "lite", backend: "sqlite", version, revision, node: process.version,
+    const schema = Number(execFileSync(process.execPath, ["--input-type=module", "-e",
+      'import {POSTGRES_SCHEMA_VERSION} from "./apps/coordinator/src/database.js"; console.log(POSTGRES_SCHEMA_VERSION)'],
+      {cwd: kit, env, encoding: "utf8"}).trim());
+    if (!Number.isSafeInteger(schema) || schema < 1) throw new Error("Не удалось определить схему SQLite");
+    const info = { profile: "lite", backend: "sqlite", version, revision, schema, runtimeSha256: runtimeDigest(kit), node: process.version,
       platform: process.platform, arch: process.arch,
       lockSha256: createHash("sha256").update(readFileSync(path.join(kit, "package-lock.json"))).digest("hex") };
     writeJson(path.join(kit, "kit.json"), info);

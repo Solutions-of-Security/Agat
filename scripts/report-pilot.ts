@@ -58,6 +58,9 @@ async function launch(kind: string, args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AGAT_")));
   env.AGAT_ENROLLMENT_TOKEN = readSecret(vault!, "enrollment.token");
   if (coordinator) {
+    if (lstatSync(path.resolve(state!, "snapshot.json"), {throwIfNoEntry: false})) {
+      throw new Error("Сначала восстановите резервную копию в новый каталог");
+    }
     const db = path.resolve(state!, "agat.db");
     if (!lstatSync(db).isFile()) throw new Error("Нужен подготовленный каталог SQLite");
     Object.assign(env, { AGAT_HOST: "127.0.0.1", AGAT_PORT: port, AGAT_DB_PATH: db,

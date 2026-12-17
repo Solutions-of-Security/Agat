@@ -81,11 +81,22 @@ function indexed(directory, documentId) {
   } finally { db.close(); }
 }
 
-async function serve(directory = state) {
+function diagnose(local, expectedStatus, stateName = "state") {
+  const run = spawnSync(process.execPath, [path.join(current, "scripts/report-local.mjs"), "check", profile, local, String(port), "--state", stateName],
+    {cwd: dir, env, encoding: "utf8", timeout: 35000});
+  assert.equal(run.status, expectedStatus, "Local diagnostic exit code");
+  assert.ok(!run.stdout.includes(profile) && !run.stderr.includes(profile));
+  return JSON.parse(run.stdout);
+}
+async function freePort() {
   const socket = createServer();
   await new Promise((resolve, reject) => socket.once("error", reject).listen(0, "127.0.0.1", resolve));
   const local = String(socket.address().port);
   await new Promise(resolve => socket.close(resolve));
+  return local;
+}
+async function serve(directory = state) {
+  const local = await freePort();
   url = "http://127.0.0.1:" + local;
   const host = service("serve", directory, vault, local);
   await waitFor(() => host.output.includes("АГАТ слушает " + url + "\n"));
@@ -103,8 +114,23 @@ try {
   const help = spawnSync(process.execPath, [script, "help"], {cwd: dir, env, timeout: 30000, encoding: "utf8"});
   assert.equal(help.status, 0);
   assert.ok(help.stdout.includes("docs/report-kit.md") && existsSync(path.join(kit, "docs/report-kit.md")));
+  const portHint = await freePort();
+  const initial = diagnose(portHint, 0);
+  assert.equal(initial.canInitialize, true);
+  assert.equal(initial.canStart, false);
+  assert.equal(initial.ollama.models.length, 2);
+  assert.equal(initial.kit.revision, meta.revision);
+  assert.equal(existsSync(profile), false);
   assert.ok(command("init", profile, "operator").initialized);
+  const configured = diagnose(portHint, 0);
+  assert.equal(configured.canStart, true);
+  assert.equal(configured.data.schema, meta.schema);
+  const early = path.join(dir, "initial");
+  const before = command("backup", state, vault, early, "--stopped");
   const local = await serve();
+  const busy = diagnose(local, 2);
+  assert.equal(busy.canStart, false);
+  assert.deepEqual(busy.blockers.map(b => b.code), ["port_unavailable"]);
   const empty = command("health");
   assert.equal(empty.ready, false);
   assert.deepEqual(empty.blockers, ["internal_report_documents_required"]);
@@ -119,14 +145,25 @@ try {
   service("worker", vault, local, "qwen3:8b", "embeddinggemma", "http://127.0.0.1:" + port + "/v1");
   await waitFor(() => indexed(state, doc.documentId) && command("health").ready);
   await stopAll();
+  assert.equal(diagnose(portHint, 0).canStart, true);
   const originalIndex = indexed(state, doc.documentId);
   assert.ok(originalIndex);
-  const snapshot = path.join(dir, "snapshot");
+  const snapshot = path.join(profile, "copy");
   const {snapshotSha256} = command("backup", state, vault, snapshot, "--stopped");
   assert.match(snapshotSha256, /^[0-9a-f]{64}$/);
-  const restored = path.join(dir, "restored");
+  const blocked = diagnose(portHint, 2, "copy");
+  assert.deepEqual(blocked.blockers.map(b => b.code), ["backup_selected"]);
+  const manual = spawnSync(process.execPath, [script, "serve", snapshot, vault, portHint],
+    {cwd: dir, env, encoding: "utf8", timeout: 15000});
+  assert.equal(manual.status, 1);
+  assert.match(manual.stderr, /резервную копию/);
+  command("restore", early, before.snapshotSha256, vault, path.join(profile, "before"), "--stopped");
+  const older = diagnose(portHint, 2, "before");
+  assert.deepEqual(older.blockers.map(x => x.code), ["worker_registration"]);
+  const restored = path.join(profile, "restored");
   command("restore", snapshot, snapshotSha256, vault, restored, "--stopped");
   assert.equal(indexed(restored, doc.documentId), originalIndex, "The stored index changed before the worker restarted");
+  assert.ok(diagnose(portHint, 0, "restored").canStart);
   const other = await serve(restored);
   assert.equal(command("health").activeSha256, install.activeSha256);
   assert.equal(command("upload", collectionId, csv).documentId, doc.documentId);
@@ -138,7 +175,7 @@ try {
   await waitFor(() => indexed(restored, next.documentId) && command("health").ready);
   await stopAll();
   console.log(JSON.stringify({version: meta.version, revision: meta.revision, active: install.active,
-    profile: meta.profile, healthWithoutWorker: false, healthAfterIndexing: true, restart: true, restored: true, indexPreserved: true}));
+    profile: meta.profile, diagnostic: true, healthWithoutWorker: false, healthAfterIndexing: true, restart: true, restored: true, indexPreserved: true}));
 } finally {
   try { await stopAll(); } finally { rmSync(dir, {recursive: true, force: true}); }
 }
