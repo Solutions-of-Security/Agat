@@ -66,6 +66,8 @@ class TemporalRealRagEvidenceTests(unittest.TestCase):
         def retrieval(files):
             return next(row for row in files['isolated.json']['trace']['events'] if row['type'] == 'knowledge.retrieved')['data']
         self.rejects(lambda f: retrieval(f)['hits'][0].update(content='changed'))
+        self.rejects(lambda f: retrieval(f).update(stageAttempt=2))
+        self.rejects(lambda f: retrieval(f)['hits'][0].update(stageAttempt=2))
         self.rejects(lambda f: retrieval(f)['queries'][0].update(vectorSha256='0' * 64))
         self.rejects(lambda f: f['isolated.json']['retrieval'][0].update(bothSourcesCited=False))
         self.rejects(lambda f: next(row for row in f['isolated.json']['trace']['run']['stages'] if row['processNodeId'] == 'analyze').update(input='changed'))

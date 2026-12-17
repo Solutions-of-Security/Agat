@@ -55,7 +55,7 @@ const [primary, profile] = await Promise.all([primaryIdentity(primaryUrl, model,
 const embedding = fixture.rag ? await embeddingIdentity(primaryUrl, fixture.rag.embeddingModel, values["expected-embedding-digest"]!, json) : null;
 const files = ["scripts/benchmark-decision-workflow.ts", "scripts/lib/decision-primary-workflow.ts", "scripts/lib/decision-shadow-proxy.ts", "scripts/lib/decision-rag.ts", "workers/agat_worker.py",
   "workers/local_decisions.py", "workers/embedding_http.py", "workers/embedding_transport.py", "workers/telemetry.py", "workers/web_tools.py",
-  "apps/coordinator/src/local-decisions.ts", "apps/coordinator/src/database.ts",
+  "apps/coordinator/src/local-decisions.ts", "apps/coordinator/src/database.ts", "apps/coordinator/src/knowledge-attempts.ts",
   "apps/coordinator/src/server.ts", "apps/coordinator/src/process-engine.ts", "apps/coordinator/src/types.ts"];
 const plan = { schemaVersion: "agat.decision.workflow-plan.v1", createdAt: new Date().toISOString(), qualification: "not_assessed",
   routingEnabled: false, fixture, phases, primary, embeddingTransport, ...(embedding ? { embedding } : {}), decision: profile, endpoints: { primaryUrl, decisionUrl },

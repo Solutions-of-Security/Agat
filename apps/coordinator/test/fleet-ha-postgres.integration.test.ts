@@ -2088,7 +2088,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.ok(replacement); assert.equal(replacement.run.id, run.id); assert.notEqual(replacement.leaseId, lease.leaseId);
         assert.throws(() => second.searchKnowledge(node, lease.leaseId, request), /Активная stage-аренда не найдена/);
         assert.equal(second.searchKnowledge(node, replacement.leaseId, request).hits[0]!.marker, "K1");
-        assert.equal(first.getRunKnowledgeSources(run.id, projectId)!.length, 1);
+        const sources = first.getRunKnowledgeSources(run.id, projectId)!;
+        assert.equal(sources.length, 1);
+        assert.equal(sources[0]!.stageAttempt, 2, "a stage can retry before making its first search");
         assert.equal((first.getRunTrace(run.id, projectId)!.events as Array<{ type: string }>).filter(e => e.type === "knowledge.retrieved").length, 1);
         first.completeLease(node, replacement.leaseId, "completed", []);
       } finally {

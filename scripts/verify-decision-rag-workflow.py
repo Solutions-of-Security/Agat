@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from decision_runtime import VERSION, implementation_sha256
 from decision_runtime.artifacts import read_json, sealed, verify_seal, write_new
 from decision_runtime.contracts import Request
+from scripts.lib.knowledge_citations import citation_markers
 from scripts.lib.decision_performance import distribution, profile_from_health, validate_result
 
 
@@ -150,7 +151,7 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
                     require(re.fullmatch(r'K[0-9]+', hit['marker']) and hit['marker'] not in known, 'Marker reused')
                     known[hit['marker']] = hit
                 require(retrieval['knownCitations'] == list(known.values()), 'Earlier/current citation bindings changed')
-                markers = list(dict.fromkeys(re.findall(r'\[(K[0-9]+)\]', stage['output'])))
+                markers = citation_markers(stage['output'], retrieval, plan['files'])
                 cited = list(dict.fromkeys(known[marker]['sourceId'] for marker in markers if marker in known))
                 missing = [marker for marker in markers if marker not in known]
                 both = set(cited) == set(sources)

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { citationMarkers, matchesAttempt } from "../../apps/coordinator/src/knowledge-attempts.js";
 import { createHash } from "node:crypto";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -116,20 +117,26 @@ export function verifyRetrieval(trace: any, stage: any, ingestion: ReturnType<ty
   // Coordinator allocates fresh K markers per retrieval, including the same
   // source chunk. Only earlier/current stages of this run authorize aliases.
   assert.ok(Number.isInteger(stage.position));
-  const visibleStages = new Set(trace.run.stages.filter((item: any) => Number.isInteger(item.position)
-    && item.position <= stage.position).map((item: any) => item.id));
+  const visibleStages = new Map<string, number>(trace.run.stages.filter((item: any) => Number.isInteger(item.position)
+    && item.position <= stage.position && item.status === "completed").map((item: any) => [item.id, item.attempt]));
   assert.ok(visibleStages.has(stage.id));
+  assert.ok(events.some((event: any) => matchesAttempt(event.data.stageAttempt, visibleStages.get(stage.id))),
+    "No retrieval for the accepted attempt");
+  const seen = new Set<string>();
   const known = new Map<string, ReturnType<typeof verifyHit>>();
-  for (const event of trace.events.filter((item: any) => item.type === "knowledge.retrieved" && visibleStages.has(item.stageId))) {
+  for (const event of trace.events.filter((item: any) => item.type === "knowledge.retrieved")) {
     for (const hit of event.data.hits) {
-      const verified = verifyHit(hit), previous = known.get(verified.marker);
-      assert.ok(!previous || (previous.sourceId === verified.sourceId && previous.chunkSha256 === verified.chunkSha256), "Citation alias changed source");
+      assert.ok(!seen.has(hit.marker), "Duplicate retrieval marker");
+      seen.add(hit.marker);
+      assert.equal(hit.stageAttempt, event.data.stageAttempt, "Retrieval attempt changed");
+      if (!matchesAttempt(hit.stageAttempt, visibleStages.get(event.stageId))) continue;
+      const verified = verifyHit(hit);
       known.set(verified.marker, verified);
     }
   }
-  const markers: string[] = [...new Set<string>([...String(stage.output).matchAll(/\[(K[0-9]+)\]/g)].map(match => match[1]!))];
+  const markers = citationMarkers(String(stage.output));
   const citedSourceIds = [...new Set(markers.flatMap(marker => known.has(marker) ? [known.get(marker)!.sourceId] : []))];
-  return { queries: retrievals.map((retrieval: any) => retrieval.query), hits: retrievals.flatMap((retrieval: any) => retrieval.hits),
+  return { citationSyntax: "grouped.v1", queries: retrievals.map((retrieval: any) => retrieval.query), hits: retrievals.flatMap((retrieval: any) => retrieval.hits),
     knownCitations: [...known.values()], outputMarkers: markers, unknownMarkers: markers.filter(marker => !known.has(marker)),
     citedSourceIds,
     // Citation presence is measured separately from transport completion; it is

@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { tsImport } from "tsx/esm/api";
+
+const { citationMarkers, matchesAttempt } = await tsImport("../../apps/coordinator/src/knowledge-attempts.ts", import.meta.url);
 
 export const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 export class QualificationError extends Error {
@@ -67,6 +70,7 @@ export function validateCitations(trace, installation, ingestion, model) {
   const roles = Object.entries(installation.agentIds);
   requireEvidence(roles.length === 3 && ["researcher", "analyst", "reviewer"].every((role) => Object.hasOwn(installation.agentIds, role)), "PACK_ROLES_MISMATCH");
   const events = trace.events.filter((event) => event.type === "knowledge.retrieved");
+  requireEvidence(events.length === roles.length, "RETRIEVAL_COUNT_MISMATCH");
   const known = new Map();
   const retrievals = roles.map(([role, agentId]) => {
     const stages = trace.run.stages.filter((stage) => stage.agent?.id === agentId);
@@ -75,6 +79,8 @@ export function validateCitations(trace, installation, ingestion, model) {
     const retrieval = events.filter((event) => event.stageId === stage.id);
     requireEvidence(retrieval.length === 1, "RETRIEVAL_COUNT_MISMATCH");
     const data = retrieval[0].data;
+    requireEvidence(matchesAttempt(data.stageAttempt, stage.attempt)
+      && data.hits.every(hit => hit.stageAttempt === data.stageAttempt), "RETRIEVAL_ATTEMPT_MISMATCH");
     requireEvidence(data.queries.length > 0 && data.queries.every((query) => !Object.hasOwn(query, "vector")
       && /^[a-f0-9]{64}$/.test(query.vectorSha256) && query.dimensions === ingestion[0].chunks[0].dimensions
       && query.embeddingModel === "embeddinggemma"
@@ -85,12 +91,12 @@ export function validateCitations(trace, installation, ingestion, model) {
       requireEvidence(chunk && hit.provenance.collectionId === installation.knowledgeCollectionIds[0]
         && hit.provenance.documentSha256 === source.documentSha256 && hit.provenance.chunkSha256 === chunk.sha256
         && sha256(hit.content) === chunk.sha256 && /^K\d+$/.test(hit.marker) && Number.isFinite(hit.score), "RETRIEVAL_PROVENANCE_INVALID");
-      requireEvidence(!known.has(hit.marker) || known.get(hit.marker) === source.sourceUri, "CITATION_COLLISION");
+      requireEvidence(!known.has(hit.marker), "CITATION_COLLISION");
       known.set(hit.marker, source.sourceUri);
       return { marker: hit.marker, sourceUri: source.sourceUri, chunkSha256: chunk.sha256, score: hit.score };
     });
     requireEvidence(ingestion.every((source) => hits.some((hit) => hit.sourceUri === source.sourceUri)), "REQUIRED_SOURCE_NOT_RETRIEVED");
-    const markers = [...new Set([...stage.output.matchAll(/\[(K\d+)\]/g)].map((match) => match[1]))];
+    const markers = citationMarkers(stage.output);
     requireEvidence(markers.length > 0 && markers.every((marker) => known.has(marker)), "CITATION_UNKNOWN_OR_MISSING");
     requireEvidence(ingestion.every((source) => markers.some((marker) => known.get(marker) === source.sourceUri)), "REQUIRED_SOURCE_NOT_CITED");
     requireEvidence(stage.agent.model === model && stage.metrics?.model === model && stage.metrics.modelCalls > 0, "EXECUTED_MODEL_MISMATCH");
@@ -120,7 +126,7 @@ export function reportRubric(text) {
     percentagePoints: /(?:-\s*3\s*(?:п\.?\s*п\.?|процентн)|(?:сни[жз]|уменьш|сокра)[^.!?]{0,45}(?<![\d.,])3\s*(?:п\.?\s*п\.?|процентн))/.test(normalized),
     synthetic: /синтетич|учебн/.test(normalized),
     noCausalClaim: /причин[^.!?]{0,100}(?:неизвест|нельзя|невозмож|не\s+(?:установ|определ|доказ|содерж|позвол))|(?:нельзя|невозмож|не\s+(?:позвол|доказ))[^.!?]{0,100}причин/.test(normalized),
-    citations: /\[K\d+\]/.test(text),
+    citations: citationMarkers(text).length > 0,
   };
   const percentages = [...new Set([...normalized.matchAll(/[+-]?\s*\d{1,4}(?:[.,]\d{1,4})?\s*%/g)]
     .map((match) => match[0].replace(/\s/g, "")))].slice(0, 40);

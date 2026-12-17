@@ -357,8 +357,12 @@ async function exercise(page, profile, setup, loseWorker = false) {
   const sources = store.getRunKnowledgeSources(id);
   assert.equal(sources.length, reads.length);
   assert.equal(new Set(sources.map(source => source.marker)).size, sources.length);
+  const sourceAttempts = sources.map(source => [source.marker, source.stageAttempt]).sort(([a], [b]) => a.localeCompare(b));
+  assert.deepEqual(sourceAttempts, loseWorker ? [["K1", 1], ["K2", 1], ["K3", 2]] : [["K1", 1], ["K2", 1]]);
+  for (const event of reads) assert.equal(event.data.stageAttempt, event.data.hits[0].stageAttempt);
   const markers = [...answer.matchAll(/\[K\d+(?:[ \t]*[,/][ \t]*K\d+)*\]/g)].flatMap(match => match[0].match(/K\d+/g));
-  assert.ok(markers.length && markers.every(marker => sources.some(source => source.marker === marker)),
+  assert.ok(markers.length && markers.every(marker => sources.some(source => source.marker === marker
+    && completed.stages.some(stage => stage.id === source.stageId && stage.attempt === source.stageAttempt))),
     "Result must cite indexed sources only");
   const marker = markers[0];
   await expect(detail.locator(".run-summary")).toContainText("Заверш", { timeout: 15_000 });
@@ -402,6 +406,17 @@ async function exercise(page, profile, setup, loseWorker = false) {
   const stored = await readArtifact(finals[0]);
   assert.ok(stored.includes(answer));
   assert.ok(stored.includes(docName));
+  if (loseWorker) {
+    const history = result.getByRole("region", { name: "История поиска" });
+    await expect(history.locator("summary")).toHaveCount(3);
+    await expect(history.locator("summary").filter({ hasText: "[K2]" })).toContainText("Попытка 1");
+    await expect(history.locator("summary").filter({ hasText: "[K3]" })).toContainText("Попытка 2");
+    for (const file of [stored, markdown]) {
+      assert.match(file, /\[K1 · /);
+      assert.doesNotMatch(file, /\[K2 · /, "A lost attempt must not supply evidence to either download");
+      assert.match(file, /\[K3 · /);
+    }
+  }
   await result.scrollIntoViewIfNeeded();
   await screenshot(page, profile + "-result");
   await link.click();

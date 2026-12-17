@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sourcesForAttempts } from "../../coordinator/src/knowledge-attempts.ts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readKnowledgeFile, MAX_KNOWLEDGE_FILE_BYTES, knowledgeReport, knowledgeSourceHref } from "../src/knowledge.ts";
@@ -121,4 +122,28 @@ test("grouped citations keep unknown, ambiguous and malformed references inert a
   assert.match(html, />K2<\/a>/);
   assert.ok(!html.includes("<img"));assert.ok(html.includes("&lt;img"));
   assert.ok(html.includes("[K1-K2]"));assert.ok(html.includes("[K1, nope K2]"));assert.ok(html.includes("[K1, K2,]"));
+});
+
+test("knowledge history keeps abandoned attempts while downloads and citation links use the selected attempt", () => {
+  const first = { ...source, stageAttempt: 1 };
+  const second = { ...source, stageAttempt: 2, marker: "K2", retrievalId: "new" };
+  const history = [first, second, { ...source, stageId: "other", marker: "K3" }];
+  const html = renderToStaticMarkup(createElement(KnowledgeSources, { sources: history, stages: [], history: true }));
+  assert.match(html, /Попытка 1/);
+  assert.match(html, /Попытка 2/);
+  assert.match(html, /Номер попытки неизвестен/);
+  const stages = [{ id: source.stageId, attempt: 2 }];
+  const selected = sourcesForAttempts(history, stages);
+  assert.deepEqual(selected, [second]);
+  const text = "[K1] [K2] [K3]";
+  const linked = renderToStaticMarkup(createElement(KnowledgeLinkedOutput, { text, sources: selected }));
+  assert.match(linked, />\[K2\]<\/a>/);
+  assert.doesNotMatch(linked, />\[K[13]\]<\/a>/);
+  const file = knowledgeReport(text, selected, "https://agat.example");
+  assert.match(file, /\[K2 · /);
+  assert.doesNotMatch(file, /\[K[13] · /);
+  assert.deepEqual(sourcesForAttempts([source], [{ id: source.stageId, attempt: 1 }]), [source]);
+  assert.deepEqual(sourcesForAttempts([source], stages), []);
+  assert.deepEqual(sourcesForAttempts([second, { ...first, marker: "K2" }], stages), []);
+  assert.deepEqual(sourcesForAttempts([{ ...first, stageAttempt: 0 }], [{ id: source.stageId, attempt: 0 }]), []);
 });

@@ -469,6 +469,7 @@ export interface KnowledgeDocumentPreview extends KnowledgeDocument {
 
 export interface KnowledgeSource {
   retrievalId: string;
+  stageAttempt?: number;
   stageId: string;
   createdAt: string;
   marker: string;

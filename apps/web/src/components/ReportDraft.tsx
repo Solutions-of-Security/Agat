@@ -1,4 +1,5 @@
 import React from "react";
+import { sourcesForAttempts } from "../../../coordinator/src/knowledge-attempts";
 import { createKnowledgeCitationResolver, knowledgeSourceHref } from "../knowledge";
 import { draftFormula, reportForApproval } from "../reportPreview";
 import { tableOperations } from "../reportTable";
@@ -6,8 +7,9 @@ import type { AgatEvent, Approval, KnowledgeSource, Run } from "../types";
 
 export function ReportDraft({ run, approval, sources, events }: { run?: Run; approval: Approval; sources?: KnowledgeSource[]; events?: AgatEvent[] }) {
   const draft = reportForApproval(run, approval, events);
-  if (!draft) return null;
-  const resolve = createKnowledgeCitationResolver(sources ?? []);
+  if (!draft || !run) return null;
+  const eligible = run.stages.filter(s => s.status === "completed" && s.position <= draft.reviewer.position);
+  const resolve = createKnowledgeCitationResolver(sourcesForAttempts(sources ?? [], eligible));
   function references(markers: string[]) {
     return resolve(markers.map(marker => "[" + marker + "]").join(" ")).map(({ text, source }, index) => source
       ? <a key={index} href={knowledgeSourceHref(source)} title={source.provenance.documentName}>{text}</a> : text);
