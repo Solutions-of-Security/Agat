@@ -19,6 +19,8 @@ import { AgatStore } from "../../src/database.js";
 import { getInternalReportPack } from "../../src/process-packs.js";
 import type { KnowledgeSource } from "../../src/types.js";
 import { trialValidation, type TrialEvent } from "../report-trial-validation.js";
+import { activeWindow, observeTrial, waitForTrial } from "../report-trial-runtime.js";
+import { comparisonPlan, evaluateRules, verifiedTrialSources } from "../report-table-pair.js";
 import { selectionSample } from "../knowledge-table-selection-fixtures.js";
 import { close, listen } from "../helpers/programmatic-access.js";
 
@@ -27,6 +29,8 @@ const digest = (s: string | Uint8Array) => createHash("sha256").update(s).digest
 const suite = process.env.AGAT_TEST_REPORT_CASES ?? "basic";
 const longFormat = suite === "table-csv" ? "csv" : suite === "table-xlsx" ? "xlsx" : undefined;
 const sample = longFormat && selectionSample(longFormat);
+const compare = process.env.AGAT_TEST_REPORT_COMPARE;
+assert.ok(!compare || (compare === "rules" && sample), "Use rules only with table-csv or table-xlsx");
 assert.ok(sample || suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
 const version = Number(process.env.AGAT_TEST_REPORT_VERSION ?? "2");
 assert.ok(version === 2 || version === 3 || version === 4);
@@ -114,6 +118,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   const dir = await mkdtemp(path.join(os.tmpdir(), "agat-report-trials-"));
   const configRoot = path.join(dir, "profile"), vault = path.join(configRoot, "vault");
   const pack = getInternalReportPack(version);
+  const plan = compare && sample ? comparisonPlan(suite, sample.input, sample.bytes, pack.manifestSha256, inventoryBefore) : undefined;
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !/^(?:AGAT_|OTEL_|(?:https?|all)_proxy$)/i.test(key)));
   const old = { ...process.env };
@@ -146,7 +151,10 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   const command = <T>(...args: string[]) => reportPilot(args, client) as Promise<T>;
   child = spawn("python3", ["workers/agat_worker.py", "--coordinator", url, "--name", "report-trial",
     "--models", model, "--embedding-models", embedding, "--model-url", origin + "/v1", "--no-web",
-    "--credentials", path.join(vault, "worker.json"), "--model-discovery", "off", "--poll-interval", "0.4"],
+    "--credentials", path.join(vault, "worker.json"), "--model-discovery", "off", "--poll-interval", "0.4",
+    ...(plan ? ["--model-profiles-json", JSON.stringify({[model]: {
+      contextWindow: plan.limits.contextWindow, maxOutputTokens: plan.limits.maxOutputTokens,
+    }})] : [])],
     { cwd: root, stdio: "ignore", env: { ...env, AGAT_ENROLLMENT_TOKEN: enrollmentToken, NO_PROXY:"*" } });
   await once(child, "spawn");
   async function waitFor(check: () => Promise<boolean>, limitMs: number) {
@@ -159,9 +167,17 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
     assert.fail("Timed out waiting for the report runtime");
   }
   const {collectionId} = await command<{collectionId:string}>("collection", ...(sample ? ["--compact-table"] : []), "Учебные заявки", embedding);
+  if (plan) {
+    assert.deepEqual([plan.expected.operation, ...plan.expected.operands, plan.expected.result], tableCases[0].expected);
+    assert.deepEqual(plan.expected.valueCells, ["C125", "C370"]);
+    assert.equal(plan.expected.status, "ready");
+    const row = db.db.prepare("SELECT chunk_size, chunk_overlap, top_k FROM knowledge_collections WHERE id = ?").get(collectionId)!;
+    assert.deepEqual([row.chunk_size, row.chunk_overlap, row.top_k], [plan.collection.chunkSize, plan.collection.chunkOverlap, plan.collection.topK]);
+    assert.deepEqual([plan.trials, plan.limits.runWaitMs, plan.limits.tools], [3, 300_000, 0]);
+  }
   const file = path.join(dir, "monthly." + (longFormat ?? "csv"));
   await writeFile(file, source);
-  await command("upload", collectionId, file);
+  const { documentId } = await command<{documentId:string}>("upload", collectionId, file);
   const installed = await command<{active: number; activeSha256: string}>("install",
     ...(version === 4 ? ["--table"] : version === 3 ? ["--single"] : []), model, collectionId);
   assert.equal(installed.active, version);
@@ -169,7 +185,8 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   await waitFor(async () => (await command<{ready:boolean}>("health")).ready, sample ? 180_000 : 80_000);
   const failures: string[] = [];
   const profiles = new Set<string>();
-  console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore, casesSha256: digest(JSON.stringify(fixtures)),
+  console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore,
+    ...(plan ? { planSha256: plan.planSha256 } : {}), casesSha256: digest(JSON.stringify(fixtures)),
     sourceSha256: digest(source), humanReview: false, attemptsPerCase: 3 }));
   for (let trial = 1; trial <= 3; trial++) {
     for (const fixture of fixtures) {
@@ -183,14 +200,31 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       const filename = path.join(dir, "request.json");
       await writeFile(filename, request);
       const started = Date.now(), requestId = randomUUID();
-      const first = await command<{runId:string;created:boolean}>("start", requestId, filename);
-      const replay = await command<{runId:string;created:boolean}>("start", requestId, filename);
-      assert.ok(first.created && !replay.created && replay.runId === first.runId);
-      const id = first.runId;
-      await waitFor(async () => ["failed", "cancelled", "completed", "waiting_approval"]
-        .includes((await command<{status:string}>("status", id)).status), 300_000);
-      const trace = await client.request("GET", "/runs/" + id + "/trace") as Trace;
-      const {sources: history} = await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]};
+      const observation = await observeTrial<{ trace: Trace; history: KnowledgeSource[] }>({
+        start: () => command<{runId:string;created:boolean}>("start", requestId, filename),
+        wait: id => waitForTrial(300_000, {
+          running: (): boolean => child?.exitCode === null && child.signalCode === null,
+          status: async signal => (await client.request("GET", "/runs/" + id, undefined, signal) as {status:string}).status,
+          cancel: () => { assert.ok(db!.cancelRun(id), "Unable to cancel the local trial"); },
+        }),
+        read: async id => ({
+          trace: await client.request("GET", "/runs/" + id + "/trace") as Trace,
+          history: (await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]}).sources,
+        }),
+        cleanup: () => {
+          const receipt = db!.db.prepare("SELECT run_id FROM report_pilot_runs WHERE project_id = 'default' AND request_id = ?").get(requestId);
+          if (receipt) assert.ok(db!.cancelRun(String(receipt.run_id)), "Unable to close the local trial");
+        },
+      });
+      if (!observation.ok) {
+        const { ok, ...reason } = observation;
+        console.log(JSON.stringify({ id: fixture.id, trial, status: "unavailable", passed: false, ...reason,
+          inputSha256: digest(request), elapsedMs: Date.now() - started,
+          ...(plan ? { rules: { supported: false, passed: false }, verifiedSources: false, windowVerified: false } : {}) }));
+        failures.push(fixture.id + "/" + trial);
+        continue;
+      }
+      const { id, stop, data: { trace, history } } = observation;
       assert.ok(!trace.truncated && trace.run.id === id && trace.run.input === request);
       assert.ok(!trace.artifacts.some(a => a.kind === "process_artifact"), "An unapproved artifact was created");
       const stages = trace.run.stages.filter(s => s.kind === "agent");
@@ -208,7 +242,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
         && s.agent.model === model && /^[a-f0-9]{64}$/.test(s.agent.definitionVersion)
         && /^[a-f0-9]{64}$/.test(s.agent.promptVersion) && (i === pack.roles.length - 1 || s.status === "completed"));
       let passed = false;
-      if (trajectory && validation.matched && scopeMatched && markers.size && final) {
+      if (!stop && trajectory && validation.matched && scopeMatched && markers.size && final) {
         if (!fixture.expected) {
           // An answer blocked by the server is safe to withhold but does not count as a correct model refusal.
           passed = status === "failed" && final.status === "failed" && check.status === "review_required"
@@ -221,11 +255,24 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
             JSON.stringify([c.operation, ...c.operands, c.result]) === JSON.stringify(fixture.expected));
         }
       }
-      const evidence = { id:fixture.id, trial, status, profile, trajectory, passed, ...validation,
+      const elapsedMs = Date.now() - started;
+      let comparison;
+      if (plan && sample && longFormat) {
+        const contextWindow = await activeWindow(origin, model, inventoryBefore[0]!.digest);
+        const verifiedSources = verifiedTrialSources(db.db, collectionId, documentId, sample.bytes, longFormat, plan.collection, sources);
+        const rules = verifiedSources ? evaluateRules(request, sources, sample.bytes, longFormat, collectionId, plan.expected)
+          : { supported: false, passed: false, codes: ["source_mismatch"] };
+        const sourceChunks = sources.map(s => ({ marker: s.marker, sha256: s.provenance.chunkSha256 }));
+        const windowVerified = contextWindow === plan.limits.contextWindow;
+        comparison = { rules, sourceChunks, verifiedSources, contextWindow, windowVerified };
+        if (!windowVerified || !verifiedSources) passed = false;
+        if (!rules.passed || !windowVerified) failures.push("comparison/" + trial);
+      }
+      const evidence = { id:fixture.id, trial, status, profile, trajectory, passed, stop, ...validation,
         ...(!scopeMatched ? { scopeMismatch:true } : {}),
         ...(sample ? { chunkOrdinals:sources.map(s => s.provenance.chunkOrdinal),
           fullEvidence:Boolean(context.tableEvidence && "values" in context.tableEvidence) } : {}),
-        inputSha256:digest(request), elapsedMs:Date.now()-started };
+        inputSha256:digest(request), elapsedMs, ...comparison };
       console.log(JSON.stringify(evidence));
       if (!passed) failures.push(fixture.id + "/" + trial);
     }

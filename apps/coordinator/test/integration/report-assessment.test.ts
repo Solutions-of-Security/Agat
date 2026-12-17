@@ -13,6 +13,7 @@ import { loadConfig } from "../../src/config.js";
 import { AgatStore } from "../../src/database.js";
 import { getInternalReportPack } from "../../src/process-packs.js";
 import { createCoordinatorServer } from "../../src/server.js";
+import { tableRulesDraft } from "../report-table-rules.js";
 import { close, listen } from "../helpers/programmatic-access.js";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -214,19 +215,22 @@ for (const version of [2, 3, 4]) test(version === 2 ? "assess CLI v2 records the
       const hit = matching ?? hits[0];
       assert.ok(hit);
       assert.equal(hit.provenance.collectionId, collectionIds[group]);
-      // A table can span several overlapping fragments. Cite the value cells for claims
-      // and the complete header and both rows for the calculation.
-      const markersFor = (cells: string[]) => hits.filter(h => cells.some(cell => h.content.includes(`"CSV"!${cell} [`))).map(h => h.marker);
-      const sourceRefs = version === 4 ? markersFor(["C" + firstRow, "C" + (firstRow + 1)]) : [hit.marker];
-      const calculationRefs = version === 4
-        ? markersFor([1, firstRow, firstRow + 1].flatMap(row => ["A" + row, "B" + row, "C" + row])) : sourceRefs;
       const calculation = { operation, operands: [a, b], result };
-      store.completeLease(worker.id, lease.leaseId, JSON.stringify({
+      // The v4 candidate sees only the input and this single, unretried stage's actual hits.
+      // Compare its result with the fixture separately. v3 still uses a test double.
+      const payload = version === 4 ? tableRulesDraft(input, store.getRunKnowledgeSources(runId)!) : {
         schemaVersion: "business-report.v1", status: item.outcome, summary: "Synthetic " + label, artifactRefs: [],
-        claims: available ? [{ id: "total", text: label + " " + result, sourceRefs }] : [],
-        calculations: available ? [{ id: "value", ...calculation, sourceRefs: calculationRefs }] : [],
+        claims: available ? [{ id: "total", text: label + " " + result, sourceRefs: [hit.marker] }] : [],
+        calculations: available ? [{ id: "value", ...calculation, sourceRefs: [hit.marker] }] : [],
         limitations: available ? [] : ["No rows for " + label],
-      }));
+      };
+      assert.ok(payload);
+      assert.equal(payload.status, item.outcome);
+      store.completeLease(worker.id, lease.leaseId, JSON.stringify(payload));
+      if (version === 4 && available) {
+        const receipt = store.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'business.output.validated'").get(runId);
+        assert.deepEqual(JSON.parse(String(receipt?.data_json)).tableCells, ["C" + firstRow, "C" + (firstRow + 1)]);
+      }
       if (!available) {
         assert.equal(store.getRun(runId)!.status, "failed");
         assert.equal(store.listRunArtifacts(runId).length, 0);
