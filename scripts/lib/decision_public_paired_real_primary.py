@@ -192,6 +192,6 @@ def verify_primary_runner(raw, *, parallel=2):
         and re.search(r'n_ctx\s*=\s*'+str(32768*parallel)+r'\b', log) and '-np '+str(parallel) in log, 'Requested primary parallelism differs from actual runner slots/context')
 
 
-def verify_inventory(context, protocol, recipe, driver, artifacts):
-    evidence = common.verify_inventory(context, protocol, recipe, driver, artifacts, suite=sys.modules[__name__])
+def verify_inventory(context, protocol, recipe, driver, artifacts, *, budgeted=True):
+    evidence = common.verify_inventory(context, protocol, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     return {**evidence, 'schemaVersion': 'agat.decision.public-paired-real-primary-inventory.v1', **verify_pairs(context, recipe, driver, artifacts)}

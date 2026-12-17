@@ -64,6 +64,20 @@ class TwoSlotDeadlineActorTest(unittest.TestCase):
         prepared['peerTraceFileSha256'] = shared.digest(artifacts['trace-peer-before.http.json'])
         with self.assertRaises(ValueError): diagnostic.validate_preparation(projected, prepared, artifacts)
 
+    def test_rehashed_fixture_length_or_missing_reserve_rejected(self):
+        for key in ('requestBody', 'responseBody'):
+            def change(rows):
+                row = next(r for r in rows if r['index'] == 1)
+                value = json.loads(row[key])
+                if key == 'requestBody':
+                    self.assertEqual(value.pop('max_tokens'), 128)
+                else:
+                    value['choices'][0]['finish_reason'] = 'length'
+                row[key] = shared.encoded(value).decode()
+                row[key+'Sha256'] = shared.digest(row[key].encode())
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.check(self.alter_journal('primary-http.jsonl', change))
+
     def test_primary_whole_input_cannot_be_shortened_after_request_rehash(self):
         def shorten(rows):
             row = next(r for r in rows if r['index'] == 2); value = json.loads(row['requestBody']); value['messages'][1]['content'] = 'short replacement'

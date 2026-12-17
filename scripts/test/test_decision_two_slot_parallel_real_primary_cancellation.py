@@ -80,6 +80,18 @@ class ParallelRealPrimaryCancellationActorTest(unittest.TestCase):
         self.assertEqual(self.result['physical']['knownCompletedPhysicalCalls'], 7)
         self.assertFalse(result['primaryConcurrencyCapacityQualified']); self.assertFalse(result['classificationAccuracyMeasured'])
 
+    def test_coherent_length_stop_cannot_complete_a_budgeted_attempt(self):
+        def truncate(rows):
+            row = next(r for r in rows if r['index'] == 1)
+            native = json.loads(row['nativeResponseBody'])
+            translated = json.loads(row['responseBody'])
+            native['done_reason'] = translated['choices'][0]['finish_reason'] = 'length'
+            for field, value in (('nativeResponseBody', native), ('responseBody', translated)):
+                row[field] = shared.encoded(value).decode()
+                row[field+'Sha256'] = shared.digest(row[field].encode())
+        with self.assertRaisesRegex(ValueError, 'native generation did not finish'):
+            self.check(self.alter_journal('primary-http.jsonl', truncate))
+
     def test_full_primary_raw_response_and_translated_output_must_agree_after_rehash(self):
         def corrupt(rows):
             row = next(r for r in rows if r['index'] == 3); value = json.loads(row['nativeResponseBody'])

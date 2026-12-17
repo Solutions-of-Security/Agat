@@ -91,7 +91,7 @@ class TwoSlotActorTest(unittest.TestCase):
         primary_progress = getattr(suite, 'PRIMARY_RUNNER_PROGRESS', False)
         target_primary_started, peer_primary_started = [None], [None]
         def primary_response(index=0):
-            return {'model': 'qwen3:8b', 'done': True, 'done_reason': 'length' if primary_progress and index==1 else 'stop', 'message': {'role': 'assistant', 'content': f'  Synthetic actual-HTTP primary response {index}.  '},
+            return {'model': 'qwen3:8b', 'done': True, 'done_reason': 'stop', 'message': {'role': 'assistant', 'content': f'  Synthetic actual-HTTP primary response {index}.  '},
                 'prompt_eval_count': 100+index, 'eval_count': 128 if primary_progress and index==1 else 8, 'total_duration': 1000000, 'load_duration': 0, 'prompt_eval_duration': 500000, 'eval_duration': 500000}
         if real_primary:
             class PrimaryHandler(Handler):
@@ -254,6 +254,20 @@ class TwoSlotActorTest(unittest.TestCase):
     def test_fabricated_known_target_or_missing_authenticated_trace_fails(self):
         with self.assertRaises(ValueError): self.check(self.alter_json('trace-target.http.json', lambda t: t['decisionCallerAccounting']['stages'][0]['assignments'][0].update(returned={'status': 'ok'})))
         with self.assertRaises(ValueError): self.check(self.alter_journal('trace-http.jsonl', lambda r: r.pop()))
+
+    def test_rehashed_fixture_length_or_missing_reserve_rejected(self):
+        for key in ('requestBody', 'responseBody'):
+            def change(rows):
+                row = next(r for r in rows if r['index'] == 1)
+                value = json.loads(row[key])
+                if key == 'requestBody':
+                    self.assertEqual(value.pop('max_tokens'), 128)
+                else:
+                    value['choices'][0]['finish_reason'] = 'length'
+                row[key] = encoded(value).decode()
+                row[key+'Sha256'] = digest(row[key].encode())
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.check(self.alter_journal('primary-http.jsonl', change))
 
     def test_shortened_primary_with_matching_request_sha_fails(self):
         def shorten(rows):

@@ -38,8 +38,8 @@ def validate_preparation(projected, prepared, artifacts):
     return common.validate_preparation(projected, prepared, artifacts, process_name=primary.real.PROTOCOL['processName'])
 
 
-def verify_actor(context, spec, recipe, driver, artifacts):
-    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__])
+def verify_actor(context, spec, recipe, driver, artifacts, *, budgeted=True):
+    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     return {**evidence, **primary.verify_primary_peer(context, spec, recipe, artifacts, ready_file=READY_FILE)}
 
 

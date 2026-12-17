@@ -245,9 +245,9 @@ def case_ledger(context, artifacts, parent):
         'causalOverheadEstablished': False}
 
 
-def verify_inventory(context, protocol, recipe, driver, artifacts):
+def verify_inventory(context, protocol, recipe, driver, artifacts, *, budgeted=True):
     parent = parent_design(context, recipe, artifacts)
-    evidence = common.verify_inventory(context, protocol, recipe, driver, artifacts, suite=sys.modules[__name__])
+    evidence = common.verify_inventory(context, protocol, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     overlaps = verify_pairs(context, recipe, driver, artifacts, parent); verify_census(recipe, driver, artifacts)
     ledger = case_ledger(context, artifacts, parent)
     require(abs(ledger['caseMeanComponentDeltaMs']['workflowObservedMs']['mean']-evidence['matchedWorkflowDeltaMs']['mean']) <= .005,

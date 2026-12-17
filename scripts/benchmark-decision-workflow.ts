@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { decisionProfile, digest, generation, json, origin, primaryIdentity, validatePlan, workflowPhase,
+import { decisionProfile, digest, generation, json, origin, primaryIdentity, validatePlan, verifyPrimaryUsage, workflowPhase,
   type Fixture, type Phase } from "./lib/decision-primary-workflow.js";
 import { embeddingIdentity, forwardEmbedding } from "./lib/decision-rag.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, validateDecisionShadowResult } from "../apps/coordinator/src/local-decisions.js";
@@ -53,7 +53,7 @@ if (!fixture.rag && values["expected-embedding-digest"]) throw new Error("Embedd
 const model = values["primary-model"]!, expected = values["expected-primary-digest"]!;
 const [primary, profile] = await Promise.all([primaryIdentity(primaryUrl, model, expected), decisionProfile(decisionUrl)]);
 const embedding = fixture.rag ? await embeddingIdentity(primaryUrl, fixture.rag.embeddingModel, values["expected-embedding-digest"]!, json) : null;
-const files = ["scripts/benchmark-decision-workflow.ts", "scripts/lib/decision-primary-workflow.ts", "scripts/lib/decision-shadow-proxy.ts", "scripts/lib/decision-rag.ts", "workers/agat_worker.py",
+const files = ["scripts/benchmark-decision-workflow.ts", "scripts/lib/decision-primary-workflow.ts", "scripts/lib/decision-shadow-proxy.ts", "scripts/lib/decision-rag.ts", "workers/agat_worker.py", "workers/model_budget.py",
   "workers/local_decisions.py", "workers/embedding_http.py", "workers/embedding_transport.py", "workers/telemetry.py", "workers/web_tools.py",
   "apps/coordinator/src/local-decisions.ts", "apps/coordinator/src/database.ts", "apps/coordinator/src/knowledge-attempts.ts",
   "apps/coordinator/src/server.ts", "apps/coordinator/src/process-engine.ts", "apps/coordinator/src/types.ts"];
@@ -75,6 +75,7 @@ try {
   const warmed = await json(`${primaryUrl}/api/chat`, { model, messages: [{ role: "user", content: "Ответь одним словом: готов." }],
     stream: false, keep_alive: "5m", ...generation }, 45_000);
   if (!warmed.done || warmed.done_reason !== "stop" || warmed.model !== model || !warmed.message?.content?.trim()) throw new Error("Warmup failed");
+  verifyPrimaryUsage(warmed);
   warmup = { wallMs: Number((performance.now() - started).toFixed(3)), inputTokens: warmed.prompt_eval_count,
     outputTokens: warmed.eval_count, outputSha256: digest(warmed.message.content) };
   if (paired) {

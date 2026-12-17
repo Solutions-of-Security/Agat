@@ -18,6 +18,7 @@ from decision_runtime import VERSION, implementation_sha256
 from decision_runtime.artifacts import read_json, sealed, verify_seal, write_new
 from decision_runtime.contracts import Request
 from scripts.lib.knowledge_citations import citation_markers
+from scripts.lib.rag_primary_limits import usage_key, verify_usage
 from scripts.lib.decision_performance import distribution, profile_from_health, validate_result
 
 
@@ -27,6 +28,36 @@ def require(value, message):
 
 def sha(value):
     return hashlib.sha256(value.encode() if isinstance(value, str) else value).hexdigest()
+
+
+BUDGET_MARKERS = {
+    'workers/agat_worker.py': b'from model_budget import ',
+    'scripts/lib/decision-primary-workflow.ts': b'input.max_tokens',
+    'scripts/benchmark-decision-workflow.ts': b'"workers/model_budget.py"',
+}
+
+
+def snapshot_bytes(record, digest):
+    names = [key for key in ('source', 'content') if key in record]
+    require(len(names) == 1 and isinstance(record[names[0]], str), 'Ambiguous frozen source')
+    raw = record[names[0]].encode()
+    require(sha(raw) == digest, 'Frozen source digest mismatch')
+    return raw
+
+
+def worker_budget_profile(files, verified, launcher_files):
+    # This historical format records individual source digests, not a git tree.
+    # The independently pinned worker, adapter and recorder must agree.
+    require(all(files[name] == launcher_files[name] for name in files.keys() & launcher_files.keys()),
+            'Launcher and workflow disagree on shared source')
+    budgeted = 'workers/model_budget.py' in files
+    if budgeted:
+        require('scripts/benchmark-decision-workflow.ts' in launcher_files,
+                'Launcher missing worker budget recorder')
+    for name, marker in BUDGET_MARKERS.items():
+        require(name in verified and (marker in verified[name]) == budgeted,
+                'Inconsistent worker budget source inventory: ' + name)
+    return budgeted
 
 
 def transport_profile(plan, launcher):
@@ -80,15 +111,22 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
     require(all(value['routingEnabled'] is False for value in (plan, result, lp, lr))
             and result['qualification'] == plan['qualification'] == 'not_assessed' and lr['qualifiedForRouting'] is False, 'Unexpected qualification')
     embedding_transport = transport_profile(plan, lp)
+    verified = {}
     for evidence in (plan, lp):
         for name, digest in evidence['files'].items():
             file = (ROOT / name).resolve()
             require(file.is_relative_to(ROOT), 'Source outside workspace')
-            matches = file.is_file() and sha(file.read_bytes()) == digest
+            content = file.read_bytes() if file.is_file() else None
+            matches = content is not None and sha(content) == digest
             for snapshot in snapshots:
                 previous = snapshot['files'].get(name)
-                if previous and previous['sha256'] == digest and sha(previous['content']) == digest: matches = True
+                if previous and previous['sha256'] == digest:
+                    content = snapshot_bytes(previous, digest)
+                    matches = True
             require(matches, 'Frozen source changed; supply its verified snapshot: ' + name)
+            if evidence is plan and name in BUDGET_MARKERS:
+                verified[name] = content
+    budgeted = worker_budget_profile(plan['files'], verified, lp['files'])
     fixture = plan['fixture'];rag = fixture['rag'];sources = {source['id']: source for source in rag['sources']}
     require(len(sources) == 2 and fixture == read_json(ROOT / 'docs/qualification/local-decisions/performance/rag-workflow.fixture.json'), 'Fixture mismatch')
     for key in ('primary', 'embedding'):
@@ -107,6 +145,7 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
         except ProcessLookupError: continue
         raise ValueError(f'Observed owned PID {pid} still exists; inspect before claiming cleanup')
     require(len(plan['phases']) == len(result['batches']) == 4 and result['warmup'] is not None, 'Missing phase or warmup')
+    verify_usage(result['warmup'], plan['primary']['generation'], budgeted=False)
     totals = Counter();phases = [];finals = []
     for expected, batch in zip(plan['phases'], result['batches']):
         require(batch['phase'] == expected and batch['status'] == 'observed' and batch['failure'] is None
@@ -121,7 +160,8 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
         actual_overlap = sum(any(p['startedMs'] < d['finishedMs'] and p['finishedMs'] > d['startedMs'] for p in calls) for d in decisions)
         require(actual_overlap == batch['shadowCallsOverlappingPrimaryHttp'], 'Overlap mismatch')
         ingested = batch['rag'];dims = ingested['dimensions']
-        require(ingested['embeddingModel'] == rag['embeddingModel'] and len(ingested['sources']) == 2 and dims > 0, 'Bad ingestion')
+        require(ingested['embeddingModel'] == rag['embeddingModel'] and len(ingested['sources']) == 2 and dims > 0
+                and {source['id'] for source in ingested['sources']} == set(sources), 'Bad ingestion')
         for source in ingested['sources']:
             original = sources[source['id']]
             require(source['sourceUri'] == original['sourceUri'] and source['documentSha256'] == source['chunkSha256'] == sha(original['content'])
@@ -142,7 +182,7 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
             known = {};context = [];state = fixture['input']
             for stage in stages:
                 require(sha(stage['output']) == stage['outputSha256'], 'Changed primary output')
-                stage_outputs.append(stage['outputSha256'])
+                stage_outputs.append(usage_key(stage['outputSha256'], stage['metrics']))
                 require(stage['metrics']['model'] == plan['primary']['name'] and stage['metrics']['modelCalls'] == 1, 'Wrong primary execution')
                 retrieval = stage['retrieval'];require(len(retrieval['hits']) == 2 and len(retrieval['queries']) == 1, 'Missing retrieval')
                 require({hit['sourceId'] for hit in retrieval['hits']} == set(sources), 'Source coverage changed')
@@ -179,10 +219,12 @@ assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('he
             require(count >= 0, 'Embedding reused beyond calls')
             remaining[input_sha] += count
         require(+remaining == Counter(sha(source['content']) for source in sources.values()), 'Source embeddings not bound')
-        require(Counter(stage_outputs) == Counter(call['outputSha256'] for call in calls), 'Primary multiset changed')
+        require(Counter(stage_outputs) == Counter(usage_key(call['outputSha256'], call) for call in calls),
+                'Primary output and usage multiset changed')
         for call in calls:
+            verify_usage(call, plan['primary']['generation'], budgeted=budgeted)
             require(sha(call['output']) == call['outputSha256'] and call['doneReason'] == 'stop'
-                    and set(call['retrievedSourceIds']) == set(sources), 'Incomplete primary or source coverage assertion')
+                    and call['retrievedSourceIds'] == list(sources), 'Incomplete primary or source coverage assertion')
         totals.update(workflows=len(runs), primaryCalls=n, shadowCalls=len(decisions), embeddingItems=2 + n,
                       stagesWithBothSourcesCited=coverage, stagesWithUnknownMarkers=unknown)
         phases.append({'id': expected['id'], 'elapsedMs': batch['elapsedMs'], 'indexingMs': ingested['ingestionMs'],

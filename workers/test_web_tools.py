@@ -656,7 +656,7 @@ class ModelToolLoopTests(unittest.TestCase):
         self.assertNotIn("42", json.dumps(result.audit))
 
     def test_injects_model_trace_context_from_inside_the_client_span(self) -> None:
-        response = {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+        response = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}]}
         telemetry = _OrderingTelemetry()
         client = LocalModelClient("http://model.invalid/v1", "", telemetry=telemetry)
         with patch(
@@ -675,7 +675,7 @@ class ModelToolLoopTests(unittest.TestCase):
     def test_records_provider_token_usage_without_storing_prompt_content(self) -> None:
         response = {
             "model": "qwen3:8b",
-            "choices": [{"message": {"role": "assistant", "content": "done"}}],
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
             "usage": {"prompt_tokens": 23, "completion_tokens": 7},
         }
         client = LocalModelClient("http://model.invalid/v1", "")
@@ -1020,7 +1020,7 @@ class ModelToolLoopTests(unittest.TestCase):
 
     def test_disables_parallel_tool_calls_in_model_payload(self) -> None:
         response = {
-            "choices": [{"message": {"role": "assistant", "content": "done"}}]
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}]
         }
         client = LocalModelClient(
             "http://model.invalid/v1", "", _FakeToolbox(), max_tool_rounds=3

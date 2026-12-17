@@ -133,7 +133,8 @@ def verify(root, directory, context_path, *, context_sha, plan_sha, result_sha):
             and all(type(pid) is int and pid in result["ownedPids"] for pid in driver["ownedPids"]), "Missing driver/worker ownership record")
     transport = parse_json(artifacts['paired-transport.json']) if pairing else parse_json(artifacts["caller-cancellation-transport.json"]) if cancelling else parse_json(artifacts["caller-timeout-transport.json"]) if timing_out else None
     bundle = paired.receipt_bundle(artifacts) if pairing else cancellation.receipt_bundle(artifacts) if cancelling else None
-    evidence = verify_inventory(context, recipe, cohort, records, transport, bundle)
+    evidence = verify_inventory(context, recipe, cohort, records, transport, bundle,
+                                budgeted="workers/model_budget.py" in sources)
     same(result["evidence"], evidence, "Embedded inventory result differs from independently replayed cohort")
     overlap = {}
     if pairing:

@@ -15,6 +15,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.lib.knowledge_citations import citation_markers
+from scripts.lib.rag_primary_limits import usage_key, verify_usage
 FIXTURE = 'docs/qualification/local-decisions/performance/rag-workflow.fixture.json'
 PROFILE = 'docs/qualification/local-decisions/calibration/evidence/2026-09-26-frozen-profile/runtime-profile.json'
 PATHS = ['apps/coordinator/src', 'workers', 'package.json', 'package-lock.json', 'apps/coordinator/package.json',
@@ -198,7 +199,8 @@ def verify(directory):
     source_hashes = {identity: sha(item['content'].encode()) for identity, item in sources.items()}
     warm = result['warmup']
     assert 0 < warm['primaryWallMs'] < warm['totalMs'] < result['elapsedMs']
-    positive(warm['inputTokens']);positive(warm['outputTokens']);digest(warm['outputSha256'])
+    verify_usage(warm, result['primary']['generation'], budgeted=False)
+    digest(warm['outputSha256'])
     assert warm['embedding']['inputSha256'] == list(source_hashes.values())
     assert warm['embedding']['items'] == 2 and warm['embedding']['dimensions'] == 768
     assert len(warm['embedding']['vectorSha256']) == 2
@@ -251,7 +253,8 @@ def verify(directory):
             assert 0 < call['startedMs'] < call['finishedMs'] < elapsed
             assert call['retrievedSourceIds'] == list(sources)
             assert call['outputSha256'] == sha(call['output'].encode())
-            positive(call['inputTokens']);positive(call['outputTokens']);positive(call['nativeTotalMs'])
+            verify_usage(call, result['primary']['generation'], budgeted='workers/model_budget.py' in source)
+            positive(call['nativeTotalMs'])
             digest(call['messagesSha256'])
         assert peak([(call['startedMs'], call['finishedMs']) for call in primary]) == 2
         first_prompts.append(primary[0]['messagesSha256'])
@@ -273,7 +276,7 @@ def verify(directory):
                 stage_ids.add(stage['id'])
                 assert stage['metrics']['model'] == 'qwen3:8b' and stage['metrics']['modelCalls'] == 1
                 assert stage['outputSha256'] == sha(stage['output'].encode()) and 'observation' not in stage
-                persisted_outputs.append(stage['outputSha256'])
+                persisted_outputs.append(usage_key(stage['outputSha256'], stage['metrics']))
                 retrieval = stage['retrieval']
                 assert len(retrieval['queries']) == 1 and retrieval['queries'][0]['dimensions'] == 768
                 persisted_queries.append(digest(retrieval['queries'][0]['vectorSha256']))
@@ -295,7 +298,7 @@ def verify(directory):
                 cited += retrieval['bothSourcesCited']
                 unknown += len(retrieval['unknownMarkers'])
         assert Counter(persisted_queries) == Counter(query_vectors)
-        assert Counter(persisted_outputs) == output_sets[-1]
+        assert Counter(persisted_outputs) == Counter(usage_key(call['outputSha256'], call) for call in primary)
         probe_name = expected['phase']['id'] + '.worker.json'
         probe_path = directory / probe_name
         assert block['probeSha256'] == launcher['probeSha256'][probe_name] == sha(probe_path.read_bytes())

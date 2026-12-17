@@ -167,6 +167,23 @@ class FullInventoryAccountingTest(unittest.TestCase):
         with patch('socket.create_connection', side_effect=AssertionError('Network')), patch('subprocess.Popen', side_effect=AssertionError('Process')):
             self.assertEqual(self.compute()['newModelCalls'], 0)
 
+    def test_mixed_legacy_and_budgeted_inventories_use_separate_source_contracts(self):
+        p, r = self.paired, self.repeat
+        historical = copy.deepcopy(p.artifacts)
+        rows = diagnostic.paired.journal(historical['primary-http.jsonl'])
+        for row in rows:
+            request = json.loads(row['requestBody'])
+            self.assertEqual(request.pop('max_tokens'), 128)
+            body = shared.encoded(request)
+            row.update(requestBody=body.decode(), requestBodySha256=digest(body))
+        historical['primary-http.jsonl'] = b''.join(encoded(row) for row in rows)
+        args = (p.context, p.recipe, p.driver, historical, r.recipe, r.driver, r.artifacts)
+        with self.assertRaisesRegex(ValueError, 'reserve'):
+            diagnostic.combine(*args)
+        with self.assertRaises(ValueError):
+            diagnostic.combine(*args, paired_budgeted=False, repeat_budgeted=False)
+        self.assertEqual(diagnostic.combine(*args, paired_budgeted=False), self.compute())
+
     def test_missing_original_trace_and_changed_source_generation_fail(self):
         r = self.repeat; artifacts = copy.deepcopy(r.artifacts); artifacts.pop(r.driver['routes'][0]['traceFile'])
         with self.assertRaises(KeyError): diagnostic.decompose(r.context, r.recipe, r.driver, artifacts, diagnostic.repeat)

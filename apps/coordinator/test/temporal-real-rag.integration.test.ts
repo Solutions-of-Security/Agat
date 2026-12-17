@@ -14,7 +14,7 @@ import { AgatStore } from "../src/database.js";
 import type { ProcessGraph } from "../src/types.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { DECISION_CALLER_INVENTORY } from "../src/decision-caller-accounting.js";
-import { decisionProfile, digest, generation, json, origin, primaryIdentity, type Fixture } from "../../../scripts/lib/decision-primary-workflow.js";
+import { decisionProfile, digest, generation, json, origin, primaryIdentity, verifyPrimaryUsage, type Fixture } from "../../../scripts/lib/decision-primary-workflow.js";
 import { embeddingIdentity, forwardEmbedding, verifyIngestion, verifyRetrieval } from "../../../scripts/lib/decision-rag.js";
 import { forwardDecisionRequest } from "../../../scripts/lib/decision-shadow-proxy.js";
 
@@ -113,6 +113,8 @@ for (const transport of ["isolated", "session"] as const) {
         assert.equal(req.url, "/v1/chat/completions");
         primaryCalls.push(row); assert.ok(primaryCalls.length <= 3);
         assert.equal(input.model, primaryName); assert.equal(input.stream, false);
+        assert.equal(input.max_tokens, generation.options.num_predict);
+        row.maxTokens = input.max_tokens;
         assert.ok(Array.isArray(input.messages) && !input.tools && input.temperature === .2);
         const prompt = input.messages.map((message: any) => message.content).join("\n");
         row.messagesSha256 = digest(JSON.stringify(input.messages));
@@ -123,8 +125,7 @@ for (const transport of ["isolated", "session"] as const) {
         assert.ok(answer.done && answer.done_reason === "stop" && answer.model === primaryName);
         assert.ok(typeof answer.message?.content === "string" && answer.message.content.trim()
           && !answer.message.tool_calls?.length && !answer.message.thinking?.trim());
-        assert.ok(Number.isInteger(answer.prompt_eval_count) && answer.prompt_eval_count > 0);
-        assert.ok(Number.isInteger(answer.eval_count) && answer.eval_count > 0);
+        verifyPrimaryUsage(answer);
         Object.assign(row, { output: answer.message.content.trim(), outputSha256: digest(answer.message.content.trim()),
           inputTokens: answer.prompt_eval_count, outputTokens: answer.eval_count, nativeTotalMs: answer.total_duration / 1e6,
           modelFinishedMs: clock(), doneReason: answer.done_reason });
@@ -253,7 +254,9 @@ for (const transport of ["isolated", "session"] as const) {
         "--enrollment-token", "real-rag-enroll", "--credentials", path.join(temporary, "worker.json"),
         "--name", "real-temporal-rag-worker", "--models", primaryName, "--embedding-models", embedding.name,
         "--region", "eu-test-1", "--residency-domain", "eu-test", "--model-url", `${proxyUrl}/v1`, "--model-api-key", "local-probe",
-        "--model-discovery", "off", "--no-web", "--poll-interval", "0.2", "--concurrency", "1", "--embedding-transport", transport,
+        "--model-discovery", "off",
+        "--model-profiles-json", JSON.stringify({ [primaryName]: { contextWindow: generation.options.num_ctx, maxOutputTokens: generation.options.num_predict } }),
+        "--no-web", "--poll-interval", "0.2", "--concurrency", "1", "--embedding-transport", transport,
         ...(shadowProxyUrl ? ["--decision-url", shadowProxyUrl] : [])],
         { ...cleanEnv(), AGAT_EMBEDDING_IDLE_TIMEOUT: "0", AGAT_OTEL_ENABLED: "false", OTEL_SDK_DISABLED: "true", NO_PROXY: "127.0.0.1,localhost" });
       children.push(python);

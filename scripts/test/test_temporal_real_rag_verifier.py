@@ -62,6 +62,9 @@ class TemporalRealRagEvidenceTests(unittest.TestCase):
         self.rejects(lambda f: f['isolated.json']['primaryCalls'][0].update(messagesSha256='0' * 64))
         self.rejects(lambda f: f['isolated.json']['primaryCalls'].append(f['isolated.json']['primaryCalls'][0]))
 
+    def test_resealed_primary_call_rejects_unmeasured_reserve(self):
+        self.rejects(lambda f: f['isolated.json']['primaryCalls'][0].update(maxTokens=384))
+
     def test_retrieval_source_query_citation_and_lease_input(self):
         def retrieval(files):
             return next(row for row in files['isolated.json']['trace']['events'] if row['type'] == 'knowledge.retrieved')['data']

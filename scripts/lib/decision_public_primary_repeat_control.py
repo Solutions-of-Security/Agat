@@ -110,7 +110,7 @@ def verify_batches(context, recipe, driver, artifacts, routes, primaries):
         'workerConcurrency': 2, 'primaryNumParallel': 2, 'primaryConcurrencyCapacityQualified': False, 'causalOverheadEstablished': False}
 
 
-def verify_inventory(context, protocol, recipe, driver, artifacts):
+def verify_inventory(context, protocol, recipe, driver, artifacts, *, budgeted=True):
     common.validate_context(context); same(protocol, PROTOCOL, 'Posthoc A/A protocol'); same(recipe['protocol'], protocol, 'Workflow/plan protocol differs')
     count = len(context['inputs']); expected_order = route_order(count)
     require(recipe['schemaVersion'] == WORKFLOW_SCHEMA and recipe['primaryModel'] == primary.MODEL and recipe['publishedVersionCount'] == 1,
@@ -169,8 +169,7 @@ def verify_inventory(context, protocol, recipe, driver, artifacts):
             ('decisionStageInventory', 'decisionCallerAccounting', 'decisionAssignmentHistory')), 'A/A enabled a shadow stage/intent/return')
         request = raw_body(row, 'requestBody'); native_request = raw_body(row, 'nativeRequestBody')
         native = raw_body(row, 'nativeResponseBody'); translated = raw_body(row, 'responseBody')
-        require(set(request) == {'model', 'messages', 'temperature', 'stream'} and request['model'] == primary.MODEL
-            and request['temperature'] == .2 and request['stream'] is False, 'Worker primary settings differ')
+        common.verify_worker_request(request, native, budgeted=budgeted)
         same(native_request, {'model': primary.MODEL, 'messages': request['messages'], 'stream': False, 'keep_alive': '5m', **GENERATION}, 'Native primary settings/input changed')
         messages = request['messages']
         same(messages, [{'role': 'system', 'content': protocol['systemPrompt']},

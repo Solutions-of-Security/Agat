@@ -7,16 +7,7 @@ import json
 import threading
 from urllib.parse import urlsplit
 
-class ContextLimitExceeded(RuntimeError):
-    """Only bounded reason codes may cross the protected execution boundary."""
-
-    CODES = frozenset({"retrieval_groups", "retrieval_candidates", "retrieval_query", "retrieval_hits", "memory"})
-
-    def __init__(self, code: str) -> None:
-        if code not in self.CODES:
-            raise ValueError("Unknown context limit")
-        self.code = code
-        super().__init__(f"Context limit exceeded: {code}")
+from model_budget import ContextLimitExceeded
 
 
 CATEGORIES = ("personal", "commercial", "medical", "important", "secret")
@@ -40,7 +31,7 @@ secret — секретные сведения, пароли, токены, кл
 def context_sha256(messages: list[dict]) -> str:
     if (not isinstance(messages, list) or len(messages) != 2
             or [m.get("role") for m in messages if isinstance(m, dict)] != ["system", "user"]
-            or any(not isinstance(m.get("content"), str) for m in messages)):
+            or any(set(m) != {"role", "content"} or not isinstance(m.get("content"), str) for m in messages)):
         raise RuntimeError("Invalid prepared messages")
     encoded = json.dumps([[m["role"], m["content"]] for m in messages], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

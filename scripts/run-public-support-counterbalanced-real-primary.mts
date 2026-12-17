@@ -93,7 +93,8 @@ const primary=http.createServer(async(req,res)=>{
     assert.equal(matching.length,1,"Primary request is not bound to one active original run");const expected=matching[0],key=expected.index+":"+expected.condition+":"+expected.replica;
     assert.ok(!seenPrimary.has(key),"Primary retry");seenPrimary.add(key);const assigned=stageFor(expected.runId);
     Object.assign(row,{...expected,stageId:assigned.id,nodeId:assigned.nodeId});
-    assert.deepEqual(Object.keys(input).sort(),["messages","model","stream","temperature"]);
+    assert.deepEqual(Object.keys(input).sort(),["max_tokens","messages","model","stream","temperature"]);
+    assert.equal(input.max_tokens, plan.primary.generation.options.num_predict);
     assert.equal(input.model,plan.primary.model);assert.equal(input.stream,false);assert.equal(input.temperature,0.2);
     assert.ok(Array.isArray(input.messages) && input.messages.length===2);
     assert.deepEqual(input.messages[0],{role:"system",content:spec.systemPrompt});
@@ -109,7 +110,7 @@ const primary=http.createServer(async(req,res)=>{
     const nativeResponseBody=await response.text();assert.ok(Buffer.byteLength(nativeResponseBody)<=2*1024*1024);
     Object.assign(row,{nativeHttpStatus:response.status,nativeResponseBody,nativeResponseBodySha256:digest(nativeResponseBody)});
     assert.equal(response.status,200);const value=JSON.parse(nativeResponseBody);
-    assert.equal(value.model,plan.primary.model);assert.equal(value.done,true);assert.ok(["stop","length"].includes(value.done_reason));
+    assert.equal(value.model,plan.primary.model);assert.equal(value.done,true);assert.equal(value.done_reason,"stop");
     assert.equal(value.message.role,"assistant");assert.ok(typeof value.message.content==="string" && value.message.content.trim());
     assert.ok(!value.message.thinking && !value.message.tool_calls?.length);
     assert.ok(Number.isInteger(value.prompt_eval_count) && value.prompt_eval_count>0 && value.prompt_eval_count+128<32768);
@@ -179,7 +180,9 @@ try {
     endpoints:{primaryUrl,decisionUrl,primaryAdapterUrl,decisionAdapterUrl,coordinatorUrl},inputs:plan.context.inputs.map((c:any)=>({caseId:c.id,inputSha256:c.inputSha256}))});
   const environment=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith("AGAT_") && !key.startsWith("OTEL_")));
   worker=spawn("python3",["workers/agat_worker.py","--coordinator",coordinatorUrl,"--credentials",credentialPath,"--name","public-real-primary-diagnostic",
-    "--models",plan.primary.model,"--model-url",primaryAdapterUrl+"/v1","--model-discovery","off","--no-web","--poll-interval","0.2","--concurrency","2","--decision-url",decisionAdapterUrl],
+    "--models",plan.primary.model,"--model-url",primaryAdapterUrl+"/v1","--model-discovery","off",
+    "--model-profiles-json",JSON.stringify({[plan.primary.model]:{contextWindow:plan.primary.generation.options.num_ctx,maxOutputTokens:plan.primary.generation.options.num_predict}}),
+    "--no-web","--poll-interval","0.2","--concurrency","2","--decision-url",decisionAdapterUrl],
     {cwd:process.cwd(),stdio:["ignore",log,log],env:{...environment,AGAT_ENROLLMENT_TOKEN:enrollmentToken,OTEL_SDK_DISABLED:"true",NO_PROXY:"127.0.0.1,localhost"}});
   // Timer wakeups do not establish the planned census boundary themselves.
   while(Date.now()<Date.parse(startAt)) {

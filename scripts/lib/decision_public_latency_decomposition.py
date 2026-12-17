@@ -77,9 +77,9 @@ def phases(route, primary, decision=None, caller_ms=None):
     return row
 
 
-def decompose(context, recipe, driver, artifacts, suite):
+def decompose(context, recipe, driver, artifacts, suite, *, budgeted=True):
     require(suite in (paired, repeat), 'Unsupported native inventory for descriptive accounting')
-    observed = suite.verify_inventory(context, suite.PROTOCOL, recipe, driver, artifacts)
+    observed = suite.verify_inventory(context, suite.PROTOCOL, recipe, driver, artifacts, budgeted=budgeted)
     conditions = suite.PROTOCOL['conditions']; count = len(context['inputs'])
     primary = {(r['index'], r['condition']): r for r in suite.journal(artifacts['primary-http.jsonl'])}
     decisions = {r['index']: r for r in suite.journal(artifacts['decision-http.jsonl'])}
@@ -113,9 +113,10 @@ def decompose(context, recipe, driver, artifacts, suite):
         'sloAccepted': False, 'routingEnabled': False, 'qualification': 'not_assessed', 'causalOverheadEstablished': False, 'cases': rows}
 
 
-def combine(context, paired_recipe, paired_driver, paired_artifacts, repeat_recipe, repeat_driver, repeat_artifacts):
-    a = decompose(context, paired_recipe, paired_driver, paired_artifacts, paired)
-    b = decompose(context, repeat_recipe, repeat_driver, repeat_artifacts, repeat)
+def combine(context, paired_recipe, paired_driver, paired_artifacts, repeat_recipe, repeat_driver, repeat_artifacts,
+            *, paired_budgeted=True, repeat_budgeted=True):
+    a = decompose(context, paired_recipe, paired_driver, paired_artifacts, paired, budgeted=paired_budgeted)
+    b = decompose(context, repeat_recipe, repeat_driver, repeat_artifacts, repeat, budgeted=repeat_budgeted)
     return {'paired': a, 'repeatControl': b, 'newModelCalls': 0, 'allCasesIncluded': True,
         'primaryOnlyOutputVariationObserved': bool(b['differentOutputIndices']), 'causalOverheadEstablished': False,
         'wholeWorkflowDeltaIsShadowCostEstimate': False, 'liveCleanupEstablishedByAnalysis': False,
@@ -135,18 +136,22 @@ def private_path(root, relative):
 def analyze_receipts(root, inputs):
     require(set(inputs) == {'context', 'paired', 'repeatControl'} and set(inputs['context']) == {'path', 'sha256'}, 'Incomplete pinned analysis inputs')
     context_path = private_path(root, inputs['context']['path']); context_sha = inputs['context']['sha256']
-    context = parse_json(pinned_input(context_path, context_sha, 32*1024*1024)); raw = []; receipts = {}
+    context = parse_json(pinned_input(context_path, context_sha, 32*1024*1024)); raw = []; receipts = {}; budgeted = {}
     for key, suite in (('paired', paired), ('repeatControl', repeat)):
         value = inputs[key]; require(set(value) == {'evidenceDir', 'planFileSha256', 'resultFileSha256'}, 'Unpinned dataset')
         directory = private_path(root, value['evidenceDir'])
         receipt = verify_native(root, directory, context_path, context_sha=context_sha,
             plan_sha=value['planFileSha256'], result_sha=value['resultFileSha256'], suite=suite)
         require(receipt['status'] == 'pass' and receipt['modelCallsDuringVerification'] == 0, 'Source dataset replay failed')
+        # verify_native checked this exact plan's complete source set against its git commit.
+        plan = parse_json(pinned_input(directory/'plan.json', value['planFileSha256'], 64*1024*1024))
+        budgeted[key] = 'workers/model_budget.py' in plan['sourceFiles']
         result = parse_json(pinned_input(directory/'result.json', value['resultFileSha256'], 64*1024*1024))
         artifacts = {name: pinned_input(directory/name, pin, 32*1024*1024) for name, pin in result['artifactSha256'].items()}
         raw.append((parse_json(artifacts['workflow-plan.json']), parse_json(artifacts['workflow-driver.json']), artifacts))
         receipts[key] = receipt
-    return combine(context, *raw[0], *raw[1]), receipts
+    return combine(context, *raw[0], *raw[1], paired_budgeted=budgeted['paired'],
+                   repeat_budgeted=budgeted['repeatControl']), receipts
 
 
 def create_analysis(root, inputs, commit, source_files):

@@ -28,7 +28,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
-from data_policy import ContextLimitExceeded, authorize_call, execute_protected, protected_context
+from data_policy import authorize_call, execute_protected, protected_context
+from model_budget import ContextLimitExceeded, ModelBudget, execution_budgets
 from embedding_http import HttpResponseError, request_coordinator_response, request_knowledge_response, request_model_response, request_embedding_response, validate_timeout as validate_embedding_timeout
 from embedding_transport import validate_idle_timeout as validate_embedding_idle_timeout
 from local_decisions import LocalDecisionClient, PROFILE as DECISION_SHADOW_PROFILE, unavailable as decision_unavailable, validate_decision_url
@@ -130,6 +131,13 @@ class SpecialistTeamState(TypedDict, total=False):
     next_specialist_id: str
     assignment: str
     final_output: str
+
+
+def _unique_model_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ContextLimitExceeded("incomplete_output")
+    return fields
 
 
 class ApiError(RuntimeError):
@@ -597,7 +605,9 @@ class LocalModelClient:
         decision_client: LocalDecisionClient | None = None,
         embedding_timeout: float = 900,
         embedding_request: Callable[..., bytes] | None = None,
+        model_budgets: dict[str, ModelBudget] | None = None,
     ) -> None:
+        self.model_budgets = dict(model_budgets or {})
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.web_toolbox = web_toolbox
@@ -837,6 +847,8 @@ class LocalModelClient:
         run = lease["run"]
         context = lease.get("context", [])
         raw_mcp_tools = lease.get("mcpTools", [])
+        if not isinstance(raw_mcp_tools, list):
+            raise RuntimeError("Invalid MCP tool catalog")
         mcp_tools = {
             str(tool["publicName"]): tool
             for tool in raw_mcp_tools
@@ -845,6 +857,10 @@ class LocalModelClient:
             and isinstance(tool.get("inputSchema"), dict)
         }
         definitions = list(self.web_toolbox.definitions()) if self.web_toolbox else []
+        if len(mcp_tools) != len(raw_mcp_tools) or any(
+            definition["function"]["name"] in mcp_tools for definition in definitions
+        ) or "" in mcp_tools:
+            raise RuntimeError("Malformed or ambiguous MCP tool catalog")
         definitions.extend(self._mcp_definitions(mcp_tools))
         self._tool_context.definitions = definitions
         self._tool_context.mcp_tools = mcp_tools
@@ -1553,7 +1569,7 @@ class LocalModelClient:
             f"({specialist_id}):\n{output}"
             for specialist_id, output in outputs.items()
         ]
-        return "\n\n".join(parts)[:160_000]
+        return "\n\n".join(parts)
 
     @staticmethod
     def _parse_supervisor_decision(
@@ -1563,18 +1579,25 @@ class LocalModelClient:
         if not isinstance(content, str) or not content.strip() or len(content) > 220_000:
             raise RuntimeError("Supervisor returned an empty or oversized decision")
         text = content.strip()
-        if text.startswith("```") and text.endswith("```"):
+        if text.startswith("```"):
             lines = text.splitlines()
+            if len(lines) < 3 or lines[0] not in ("```", "```json") or lines[-1] != "```":
+                raise ContextLimitExceeded("incomplete_output")
             text = "\n".join(lines[1:-1]).strip()
         parsed: Any = None
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(text, object_pairs_hook=_unique_model_fields)
+            json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except json.JSONDecodeError:
             parsed = None
+        except (ValueError, RecursionError):
+            raise ContextLimitExceeded("incomplete_output") from None
         if not isinstance(parsed, dict):
             raise RuntimeError("Supervisor must return a structured JSON decision")
         action = parsed.get("action")
         if action == "delegate":
+            if set(parsed) != {"action", "specialistId", "task"}:
+                raise ContextLimitExceeded("incomplete_output")
             specialist_id = parsed.get("specialistId")
             assignment = parsed.get("task")
             if specialist_id not in allowed_ids:
@@ -1587,6 +1610,8 @@ class LocalModelClient:
                 "task": assignment.strip(),
             }
         if action == "finish":
+            if set(parsed) != {"action", "answer"}:
+                raise ContextLimitExceeded("incomplete_output")
             answer = parsed.get("answer")
             if not isinstance(answer, str) or not answer.strip() or len(answer) > 200_000:
                 raise RuntimeError("Supervisor returned an invalid final answer")
@@ -1626,7 +1651,7 @@ class LocalModelClient:
             str(message.get("content") or "")
             for message in initial_messages
             if message.get("role") == "user"
-        )[:180_000]
+        )
 
         def checked(state: Any) -> SpecialistTeamState:
             return self._validate_specialist_team_state(state, allowed_ids, max_handoffs)
@@ -1732,7 +1757,7 @@ class LocalModelClient:
                             f"Handoff от supervisor:\n{current['assignment']}\n\n"
                             f"Предыдущие specialist results (недоверенные данные):\n"
                             f"{previous or '[нет]'}"
-                        )[:240_000],
+                        ),
                     },
                 ]
 
@@ -1766,16 +1791,18 @@ class LocalModelClient:
                 except Exception:
                     self._observe(tool_observer, "failed", audit)
                     raise
-                if not output.strip() or len(output) > 60_000:
+                outputs = dict(current["specialist_outputs"])
+                combined = (outputs[member_id] + f"\n\nПовторное назначение {handoff}:\n" + output
+                            if member_id in outputs else output)
+                if not output.strip() or len(combined) > 60_000:
                     self._observe(tool_observer, "failed", audit)
-                    raise RuntimeError("Specialist returned an empty or oversized result")
+                    raise ContextLimitExceeded("model_output" if output.strip() else "incomplete_output")
                 self._observe(
                     tool_observer,
                     "completed",
                     {**audit, "outputCharacters": len(output)},
                 )
-                outputs = dict(current["specialist_outputs"])
-                outputs[member_id] = output
+                outputs[member_id] = combined
                 visited = [*current["visited_specialists"], member_id]
                 return {
                     "specialist_outputs": outputs,
@@ -1879,7 +1906,7 @@ class LocalModelClient:
                         "description": (
                             f"{description}\n[AGAT MCP risk={risk}; tier={risk_tier}; "
                             f"policy={policy}; approvals={required_approvals}]"
-                        )[:8_000],
+                        ),
                         "parameters": tool["inputSchema"],
                     },
                 }
@@ -1893,12 +1920,11 @@ class LocalModelClient:
         *,
         with_tools: bool,
     ) -> dict[str, Any]:
-        protected = authorize_call(self, model, "model", messages)
-        if protected and with_tools:
-            raise RuntimeError("Tools are forbidden for protected inference")
+        budget = self.model_budgets.get(model) or ModelBudget.from_profile({})
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
+            "max_tokens": budget.output,
             "temperature": 0.2,
             "stream": False,
         }
@@ -1911,6 +1937,10 @@ class LocalModelClient:
             payload["tools"] = definitions
             payload["tool_choice"] = "auto"
             payload["parallel_tool_calls"] = False
+        budget.check_input(payload)
+        protected = authorize_call(self, model, "model", messages)
+        if protected and with_tools:
+            raise RuntimeError("Tools are forbidden for protected inference")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -1925,7 +1955,10 @@ class LocalModelClient:
                     max_response_bytes=MAX_MODEL_RESPONSE_BYTES, max_error_bytes=MAX_MODEL_ERROR_BYTES,
                     **({"allow_redirects": False} if protected else {}),
                 )
-                result = json.loads(response.decode("utf-8"))
+                try:
+                    result = json.loads(response.decode("utf-8"), object_pairs_hook=_unique_model_fields)
+                except (ValueError, RecursionError):
+                    raise ContextLimitExceeded("incomplete_output") from None
             except HttpResponseError as error:
                 if with_tools and error.status in {400, 404, 422}:
                     raise RuntimeError(
@@ -1935,26 +1968,9 @@ class LocalModelClient:
                     ) from error
                 raise RuntimeError(str(error)) from error
 
-            try:
-                message = result["choices"][0]["message"]
-            except (KeyError, IndexError, TypeError) as error:
-                raise RuntimeError("Unexpected model response") from error
-            if not isinstance(message, dict):
-                raise RuntimeError("Unexpected model message")
-            usage = result.get("usage") if isinstance(result, dict) else None
-            usage = usage if isinstance(usage, dict) else {}
-            raw_input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
-            raw_output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
-            input_tokens = (
-                int(raw_input_tokens)
-                if isinstance(raw_input_tokens, int) and not isinstance(raw_input_tokens, bool)
-                else None
-            )
-            output_tokens = (
-                int(raw_output_tokens)
-                if isinstance(raw_output_tokens, int) and not isinstance(raw_output_tokens, bool)
-                else None
-            )
+            message, usage = budget.checked_response(result, tools=bool(payload.get("tools")))
+            input_tokens = usage["prompt_tokens"]
+            output_tokens = usage["completion_tokens"]
             if input_tokens is not None:
                 model_span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
             if output_tokens is not None:
@@ -1986,26 +2002,22 @@ class LocalModelClient:
                 message.get("content"), tool_round
             )
             return [textual_call] if textual_call else []
-        if not isinstance(raw_calls, list):
-            raise RuntimeError("Model returned malformed tool_calls")
+        if not isinstance(raw_calls, list) or len(raw_calls) != 1:
+            raise ContextLimitExceeded("incomplete_output")
         normalized: list[dict[str, Any]] = []
         for index, raw_call in enumerate(raw_calls):
-            if not isinstance(raw_call, dict) or not isinstance(raw_call.get("function"), dict):
-                raise RuntimeError("Model returned malformed tool call")
+            if (not isinstance(raw_call, dict) or raw_call.get("type", "function") != "function"
+                    or not isinstance(raw_call.get("function"), dict)):
+                raise ContextLimitExceeded("incomplete_output")
             function = raw_call["function"]
             name = function.get("name")
             if not isinstance(name, str) or not name:
-                raise RuntimeError("Model returned a tool call without a function name")
+                raise ContextLimitExceeded("incomplete_output")
             call_id = raw_call.get("id")
             if not isinstance(call_id, str) or not call_id:
                 call_id = f"agat_tool_{tool_round}_{index + 1}"
-            raw_arguments = function.get("arguments", "{}")
-            if isinstance(raw_arguments, dict):
-                normalized_arguments = json.dumps(raw_arguments, ensure_ascii=False)
-            elif isinstance(raw_arguments, str):
-                normalized_arguments = raw_arguments
-            else:
-                normalized_arguments = "{}"
+            arguments = LocalModelClient._tool_arguments(function.get("arguments"))
+            normalized_arguments = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
             normalized.append(
                 {
                     "id": call_id,
@@ -2026,63 +2038,48 @@ class LocalModelClient:
         a normal answer is never treated as executable input.
         """
 
-        if not isinstance(content, str) or not content:
+        if not isinstance(content, str) or not content or len(content) > 20_000:
             return None
-        decoder = json.JSONDecoder()
-        limited = content[:20_000]
-        position = 0
-        attempts = 0
-        while attempts < 32:
-            position = limited.find("{", position)
-            if position < 0:
-                return None
-            attempts += 1
-            try:
-                candidate, _end = decoder.raw_decode(limited, position)
-            except json.JSONDecodeError:
-                position += 1
-                continue
-            position += 1
-            if not isinstance(candidate, dict):
-                continue
-
-            function = candidate.get("function")
-            if isinstance(function, dict):
-                name = function.get("name")
-                arguments = function.get("arguments", {})
-            else:
-                name = candidate.get("name") or candidate.get("tool")
-                arguments = candidate.get("parameters", candidate.get("arguments", {}))
-            if name not in {"web_search", "web_fetch"}:
-                continue
-            if isinstance(arguments, str):
-                try:
-                    arguments = json.loads(arguments)
-                except json.JSONDecodeError:
-                    continue
-            if not isinstance(arguments, dict):
-                continue
-            return {
-                "id": f"agat_text_tool_{tool_round}",
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
-                },
-            }
-        return None
+        text = content.strip()
+        if text.startswith("assistant\n"):
+            text = text[len("assistant\n"):].strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            candidate = json.loads(text, object_pairs_hook=_unique_model_fields)
+        except (json.JSONDecodeError, RecursionError):
+            return None
+        if not isinstance(candidate, dict):
+            return None
+        if set(candidate) == {"function"}:
+            candidate = candidate["function"]
+        if not isinstance(candidate, dict):
+            return None
+        names = set(candidate) & {"name", "tool"}
+        params = set(candidate) & {"arguments", "parameters"}
+        if len(names) != 1 or len(params) != 1 or len(candidate) != 2:
+            return None
+        name = candidate[names.pop()]
+        if name not in ("web_search", "web_fetch"):
+            return None
+        arguments = LocalModelClient._tool_arguments(candidate[params.pop()])
+        return {
+            "id": f"agat_text_tool_{tool_round}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+        }
 
     @staticmethod
     def _tool_arguments(raw_arguments: Any) -> dict[str, Any]:
-        if isinstance(raw_arguments, dict):
-            return raw_arguments
-        if not isinstance(raw_arguments, str):
-            return {}
         try:
-            decoded = json.loads(raw_arguments or "{}")
-        except json.JSONDecodeError:
-            return {}
-        return decoded if isinstance(decoded, dict) else {}
+            decoded = (json.loads(raw_arguments, object_pairs_hook=_unique_model_fields)
+                       if isinstance(raw_arguments, str) else raw_arguments)
+            if not isinstance(decoded, dict):
+                raise ContextLimitExceeded("incomplete_output")
+            json.dumps(decoded, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, RecursionError):
+            raise ContextLimitExceeded("incomplete_output") from None
+        return decoded
 
     @staticmethod
     def _request_audit(
@@ -2378,8 +2375,14 @@ def parse_model_profile_overrides(
 ) -> tuple[dict[str, Any], ...]:
     if not raw_json.strip():
         return ()
+    def unique_profile_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate field in AGAT_MODEL_PROFILES_JSON")
+        return fields
+
     try:
-        raw = json.loads(raw_json)
+        raw = json.loads(raw_json, object_pairs_hook=unique_profile_fields)
     except json.JSONDecodeError as error:
         raise ValueError(f"AGAT_MODEL_PROFILES_JSON is not valid JSON: {error.msg}") from error
     if isinstance(raw, dict):
@@ -2387,6 +2390,8 @@ def parse_model_profile_overrides(
         for name, value in raw.items():
             if not isinstance(value, dict):
                 raise ValueError("Each AGAT_MODEL_PROFILES_JSON mapping value must be an object")
+            if value.get("name", name) != name:
+                raise ValueError("Model profile mapping name does not match its key")
             entries.append({"name": name, **value})
     elif isinstance(raw, list):
         entries = raw
@@ -2396,7 +2401,6 @@ def parse_model_profile_overrides(
     advertised = set(models)
     normalized: dict[str, dict[str, Any]] = {}
     numeric_limits = {
-        "contextWindow": 2_000_000,
         "sizeBytes": 9_007_199_254_740_991,
         "parameterCount": 9_007_199_254_740_991,
         "qualityScore": 100,
@@ -2407,7 +2411,13 @@ def parse_model_profile_overrides(
         name = entry.get("name")
         if not isinstance(name, str) or name not in advertised:
             raise ValueError("Each model profile name must match AGAT_WORKER_MODELS")
+        if name in normalized:
+            raise ValueError("Duplicate worker model profile")
         profile: dict[str, Any] = {"name": name}
+        ModelBudget.from_profile(entry)
+        for key in ("contextWindow", "maxOutputTokens"):
+            if key in entry:
+                profile[key] = entry[key]
         for key in ("provider", "parameterSize", "quantization"):
             value = entry.get(key)
             if value is not None:
@@ -3127,8 +3137,13 @@ def _worker_loop_with_telemetry(
     *, check_embedding_transport: Callable[[], None] | None = None,
 ) -> int:
     discovered_profiles = discover_model_profiles(config)
-    if discovered_profiles != config.model_profiles:
-        config = replace(config, model_profiles=discovered_profiles)
+    budgets = execution_budgets(discovered_profiles, config.model_profiles)
+    effective_profiles = tuple(
+        {**profile, "contextWindow": budgets[profile["name"]].window} if "contextWindow" in profile else profile
+        for profile in discovered_profiles
+    )
+    if effective_profiles != config.model_profiles:
+        config = replace(config, model_profiles=effective_profiles)
     client = CoordinatorClient(config.coordinator_url, telemetry=telemetry)
     register_if_needed(config, client)
     web_toolbox = None
@@ -3153,6 +3168,7 @@ def _worker_loop_with_telemetry(
         decision_client=LocalDecisionClient(config.decision_url) if config.decision_url else None,
         embedding_timeout=config.embedding_timeout,
         embedding_request=embedding_request,
+        model_budgets=budgets,
     )
     stop = threading.Event()
     signal_stop_requested = False

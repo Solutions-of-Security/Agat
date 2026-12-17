@@ -82,11 +82,11 @@ class PrimaryCancellationTests(unittest.TestCase):
                 received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if len(received) == 1:
                     content = json.dumps({"action": "delegate", "specialistId": "first", "task": "Check facts"})
-                    self.reply(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+                    self.reply(json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode())
                 else:
                     entered.set()
                     release.wait(4)
-                    self.reply(b'{"choices":[{"message":{"content":"late specialist"}}]}')
+                    self.reply(b'{"choices":[{"finish_reason":"stop","message":{"content":"late specialist"}}]}')
 
         with endpoint(Handler) as port, observed_processes() as children, ThreadPoolExecutor(max_workers=1) as pool:
             cancelled = threading.Event()
@@ -125,7 +125,7 @@ class PrimaryCancellationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Model request cancelled"):
                 client.complete(lease(), "local", cancelled=cancelled)
             self.assertEqual(children, [])
-        with patch("agat_worker.request_model_response", return_value=b'{"choices":[{"message":{"content":"healthy"}}]}') as send:
+        with patch("agat_worker.request_model_response", return_value=b'{"choices":[{"finish_reason":"stop","message":{"content":"healthy"}}]}') as send:
             self.assertEqual(client.complete(lease(), "local"), "healthy")
             self.assertIsNone(send.call_args.kwargs["cancelled"])
 
@@ -139,7 +139,7 @@ class PrimaryCancellationTests(unittest.TestCase):
                 first = "first request" in body["messages"][-1]["content"]
                 entered[0 if first else 1].set()
                 release.wait(4)
-                self.reply(b'{"choices":[{"message":{"content":"healthy"}}]}')
+                self.reply(b'{"choices":[{"finish_reason":"stop","message":{"content":"healthy"}}]}')
 
         with endpoint(Handler) as port, observed_processes() as children, ThreadPoolExecutor(max_workers=2) as pool:
             client = LocalModelClient(f"http://127.0.0.1:{port}/v1", "")
@@ -215,7 +215,7 @@ class PrimaryCancellationTests(unittest.TestCase):
         with endpoint(Handler) as port:
             client = LocalModelClient(f"http://127.0.0.1:{port}/v1", "")
             for body in (b'{"error":"private-prompt"}', b'{"choices":[{"message":"private-prompt"}]}'):
-                with self.assertRaisesRegex(RuntimeError, "Unexpected model") as caught:
+                with self.assertRaisesRegex(RuntimeError, "incomplete_output") as caught:
                     client._chat("local", [{"role": "user", "content": "test"}], with_tools=False)
                 self.assertNotIn("private-prompt", str(caught.exception))
 
@@ -235,7 +235,7 @@ class PrimaryCancellationTests(unittest.TestCase):
         class Proxy(QuietHandler):
             def do_POST(self):
                 received.append((self.path, dict(self.headers), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.reply(b'{"choices":[{"message":{"content":"healthy"}}]}')
+                self.reply(b'{"choices":[{"finish_reason":"stop","message":{"content":"healthy"}}]}')
 
         with endpoint(Proxy) as port, patch.dict(os.environ, {
                 "http_proxy": f"http://proxy-user:proxy-password@127.0.0.1:{port}", "HTTP_PROXY": "", "NO_PROXY": "", "no_proxy": ""}), observed_processes():

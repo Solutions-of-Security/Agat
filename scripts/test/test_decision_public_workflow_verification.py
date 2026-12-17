@@ -103,8 +103,8 @@ class WorkflowVerificationTest(unittest.TestCase):
         pins = self.write(); (self.directory/"worker.log").write_bytes(b"changed")
         with self.assertRaises(ValueError): verification.verify(self.root, self.directory, self.directory/"context.json", **pins)
         original = verification.verify_inventory
-        def change(*args):
-            result = original(*args); (self.directory/"worker.log").write_bytes(b"changed after consumption"); return result
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs); (self.directory/"worker.log").write_bytes(b"changed after consumption"); return result
         pins = self.write()
         with patch.object(verification, "verify_inventory", side_effect=change), self.assertRaises(ValueError):
             verification.verify(self.root, self.directory, self.directory/"context.json", **pins)
