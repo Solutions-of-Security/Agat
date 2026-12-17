@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ import { AgatStore } from "../src/database.js";
 import { DATA_CATEGORIES } from "../src/data-policy.js";
 import { migrateSqliteToPostgres } from "../src/sqlite-postgres-migrator.js";
 import { getInternalReportPack } from "../src/process-packs.js";
+import { observeReportStart } from "../src/product-usage-store.js";
 import { pdfFile, acceptFixtureExtraction } from "./knowledge-file-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 
@@ -37,6 +38,7 @@ describe("SQLite to PostgreSQL migration integration", {
     const scheduledKey = `agat-scheduled-v1:${"d".repeat(64)}`;
     let scheduledReceipt: ReturnType<AgatStore["startScheduledProcess"]> = null;
     let packProcessId = "";
+    let usageFact = "";
     let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
     let extractionRevision = "";
@@ -51,6 +53,19 @@ describe("SQLite to PostgreSQL migration integration", {
     });
     try {
       const release = getInternalReportPack();
+      const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
+      try {
+        process.env.AGAT_REPORT_PILOT_KEY = randomUUID();
+        process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
+        observeReportStart(source, { projectId: "default", subject: "fixture", local: true, principalKind: "user",
+          username: "fixture", email: null, roles: new Set(["operator"]), projectIds: new Set(["default"]) },
+          { requestId: randomUUID(), manifestSha256: getInternalReportPack(4).manifestSha256, entryPoint: "pack" });
+        usageFact = String(source.db.prepare("SELECT event_json FROM product_usage_events").get()!.event_json);
+        assert.equal(JSON.parse(usageFact).name, "scenario_started");
+      } finally {
+        if (previousKey === undefined) delete process.env.AGAT_REPORT_PILOT_KEY; else process.env.AGAT_REPORT_PILOT_KEY = previousKey;
+        if (previousSample === undefined) delete process.env.AGAT_REPORT_USAGE_SAMPLE; else process.env.AGAT_REPORT_USAGE_SAMPLE = previousSample;
+      }
       packProcessId = source.installProcessPack(release.id, { version: release.version, manifestSha256: release.manifestSha256, model: release.defaults.model }).installation!.processId;
       const fileCollection = source.createKnowledgeCollection({ name: "Reviewed file", embeddingModel: "migration-fixture" });
       const document = await source.uploadKnowledgeDocument(String(fileCollection.id), { name: "Evidence.pdf", mediaType: "application/pdf", contentBase64: pdfFile().toString("base64") });
@@ -124,7 +139,7 @@ describe("SQLite to PostgreSQL migration integration", {
       contextSha256 = source.prepareDataContext(routeNodeId, classification.leaseId).contextSha256;
       source.completeLease(routeNodeId, classification.leaseId, JSON.stringify({ categories: [], uncertain: false, contextSha256 }));
 
-      const process = source.createProcess({
+      const scheduledProcess = source.createProcess({
         name: "Self-reference migration",
         graph: {
           nodes: [
@@ -134,11 +149,11 @@ describe("SQLite to PostgreSQL migration integration", {
           edges: [{ id: "start-end", source: "start", target: "end", branch: "default" }],
         },
       });
-      source.publishProcess(String(process.id));
-      scheduledReceipt = source.startScheduledProcess(String(process.id), { input: "Scheduled migration" }, "default", scheduledKey);
+      source.publishProcess(String(scheduledProcess.id));
+      scheduledReceipt = source.startScheduledProcess(String(scheduledProcess.id), { input: "Scheduled migration" }, "default", scheduledKey);
       assert.ok(scheduledReceipt);
-      source.cancelScheduledProcess(String(process.id), { input: "Cancelled before creation" }, "default", `agat-scheduled-v1:${"b".repeat(64)}`);
-      const instance = source.startProcess(String(process.id), { input: "dependency order" });
+      source.cancelScheduledProcess(String(scheduledProcess.id), { input: "Cancelled before creation" }, "default", `agat-scheduled-v1:${"b".repeat(64)}`);
+      const instance = source.startProcess(String(scheduledProcess.id), { input: "dependency order" });
       assert.ok(instance);
       const insertToken = source.db.prepare(`
         INSERT INTO process_tokens (
@@ -216,6 +231,8 @@ describe("SQLite to PostgreSQL migration integration", {
         assert.equal(cancellation.rowCount, 1); assert.equal(cancellation.rows[0].response_json, "null");
         assert.equal(typeof cancellation.rows[0].cancel_requested_at, "string");
         const history = await client.query("SELECT manifest_json, installation_json FROM process_pack_history WHERE project_id = 'default' AND pack_id = 'internal-report' AND version = 1");
+        const usage = await client.query("SELECT event_json FROM product_usage_events WHERE project_id = 'default'");
+        assert.deepEqual(usage.rows, [{ event_json: usageFact }]);
         assert.equal(history.rowCount, 1);
         assert.equal(JSON.parse(history.rows[0].manifest_json).manifestSha256, getInternalReportPack().manifestSha256);
         assert.equal(JSON.parse(history.rows[0].installation_json).processId, packProcessId);

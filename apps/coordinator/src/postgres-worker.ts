@@ -350,6 +350,12 @@ async function executeScoped(
 ): Promise<QueryResult | QueryResult[]> {
   if (!systemPool || !tenantPool) throw new Error("PostgreSQL worker не инициализирован");
   const normalized = postgresSql(sql);
+  // The usage hook is a nested savepoint, never a rollback of the outer
+  // transaction. After a failed statement even SET LOCAL must wait for this.
+  if (/^ROLLBACK TO SAVEPOINT agat_usage$/i.test(normalized.trim())) {
+    if (!transactionClient || !sameScope(transactionScope, scope)) throw new Error("Нет текущей транзакции наблюдения");
+    return transactionClient.query(normalized);
+  }
   const transactionControl = /^(BEGIN|COMMIT|ROLLBACK)\b/i.exec(normalized.trim())?.[1]?.toUpperCase();
   if (transactionControl === "BEGIN") {
     if (!/^BEGIN(?:\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\s+READ\s+ONLY)?\s*;?$/i.test(normalized.trim())) {

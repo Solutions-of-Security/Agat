@@ -447,6 +447,14 @@ export const api = {
     request<{ receipt: ReportTaskReceipt | null }>(`/processes/${encodeURIComponent(processId)}/report-tasks/requests/${encodeURIComponent(requestId)}`, { signal, cache: "no-store" }),
   reportTaskMetrics: (processId: string, signal?: AbortSignal) =>
     request<ReportTaskMetrics>(`/processes/${encodeURIComponent(processId)}/report-tasks`, { signal, cache: "no-store" }),
+  reportUsageStart: (requestId: string, manifestSha256: string, entryPoint: "pack" | "process", signal: AbortSignal) =>
+    request<{ recorded: boolean }>("/process-packs/internal-report/usage/start",
+      { method: "POST", signal, body: JSON.stringify({ requestId, manifestSha256, entryPoint }) }, false),
+  reportUsageOpen: (artifactId: string, signal: AbortSignal) =>
+    request<{ recorded: boolean }>("/process-packs/internal-report/usage/open",
+      { method: "POST", signal, body: JSON.stringify({ artifactId }) }, false),
+  reportUsage: (filters: URLSearchParams, signal: AbortSignal) =>
+    request<import("../reportUsage").UsageSummary>("/process-packs/internal-report/usage?" + filters, { signal, cache: "no-store" }),
   processPacks: (signal?: AbortSignal) => request<ProcessPackCatalog>("/process-packs", { signal }),
   processPackHistory: (id: string, signal?: AbortSignal) => request<{ history: ProcessPackHistoryEntry[]; activeInstallation: ProcessPackInstallation | null }>(`/process-packs/${encodeURIComponent(id)}/history`, { signal }),
   previewProcessPack: (id: string, input: ProcessPackInput, signal?: AbortSignal) => request<ProcessPackPreview>(`/process-packs/${encodeURIComponent(id)}/preflight`, { method: "POST", body: JSON.stringify(input), signal }),

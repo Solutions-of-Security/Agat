@@ -21,6 +21,7 @@ import type { KnowledgeExtractionReviewInput } from "./knowledge-extraction.js";
 import { KnowledgeParserBusyError } from "./knowledge-files.js";
 import { BusinessReportOfficeError, normalizeOfficeOrigin } from "./business-report-office-document.js";
 import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
+import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
 import { BusinessReportEvalError } from "./business-report-eval.js";
 
@@ -1279,6 +1280,8 @@ export function createCoordinatorServer(
         json(response, 200, {
           ...overview,
           reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
+          reportUsageEnabled: reportUsageEnabled(auth),
+          reportOpeningEnabled: reportOpeningEnabled(auth.projectId),
           mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
           processRuntime: processRuntime.snapshot(),
           deployment: deploymentStatus(auth.projectId),
@@ -2146,6 +2149,7 @@ export function createCoordinatorServer(
           packs: [{ ...manifest, installation: store.getProcessPackInstallation(manifest.id, auth.projectId, 1) }],
           releases: getProcessPackReleases().map((release) => ({ ...release, installation: store.getProcessPackInstallation(release.id, auth.projectId, release.version) })),
           activeInstallation: store.getProcessPackInstallation(manifest.id, auth.projectId),
+          usageEnabled: reportUsageEnabled(auth),
         });
         return;
       }
@@ -2159,6 +2163,19 @@ export function createCoordinatorServer(
         return;
       }
 
+      const usagePath = "/api/v1/process-packs/internal-report/usage";
+      if (pathname === usagePath && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);
+        json(response, 200, readUsageMetrics(store, auth.projectId, url.searchParams));
+        return;
+      }
+      if (request.method === "POST" && (pathname === usagePath + "/start" || pathname === usagePath + "/open")) {
+        const opening = pathname.endsWith("/open");
+        const auth = await authorize(request, config, identityProvider, opening ? READ_ROLES : EXECUTE_ROLES, true);
+        const body = await readJson<unknown>(request, 1024);
+        json(response, 200, opening ? observeReportOpen(store, auth.projectId, body) : observeReportStart(store, auth, body));
+        return;
+      }
       const packMatch = /^\/api\/v1\/process-packs\/([^/]+)\/(preflight|install|activate)$/.exec(pathname);
       if (request.method === "POST" && packMatch) {
         const installing = packMatch[2] === "install";
@@ -2171,11 +2188,21 @@ export function createCoordinatorServer(
           json(response, 200, store.activateProcessPack(id, await readJson<ProcessPackActivation>(request), auth.projectId, context));
           return;
         }
-        const body = await readJson<ProcessPackInput>(request);
+        const body = await readJson<ProcessPackInput & { usageRequestId?: string }>(request);
+        const usageRequestId = body?.usageRequestId;
+        if (usageRequestId !== undefined) delete body.usageRequestId;
         if (installing) {
-          const result = store.installProcessPack(id, body, auth.projectId, context);
+          const result = store.atomic(() => {
+            const installed = store.installProcessPack(id, body, auth.projectId, context);
+            reportPackUsage(store, auth, usageRequestId, installed, installed.created);
+            return installed;
+          });
           json(response, result.created ? 201 : 200, result);
-        } else json(response, 200, store.preflightProcessPack(id, body, auth.projectId, context));
+        } else {
+          const preview = store.preflightProcessPack(id, body, auth.projectId, context);
+          if (typeof usageRequestId === "string") reportBlocked(store, auth, usageRequestId, preview.manifest.version, preview.preflight);
+          json(response, 200, preview);
+        }
         return;
       }
 

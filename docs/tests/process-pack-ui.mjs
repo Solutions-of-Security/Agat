@@ -1,7 +1,7 @@
 // Real UI and coordinator; only the model/embeddings worker is deterministic.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { build } from "vite";
@@ -15,6 +15,8 @@ import { exerciseReportEvalHandoff, exerciseEvalChunkFailure } from "./report-ev
 
 const { chromium } = await import(process.env.AGAT_PLAYWRIGHT_MODULE || "playwright");
 const artifactsDir = mkdtempSync(path.join(tmpdir(), "agat-pack-ui-"));
+process.env.AGAT_REPORT_PILOT_KEY = randomUUID();
+process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
 const screenshotDir = path.resolve(process.env.AGAT_PACK_UI_SCREENSHOTS || tmpdir());
 mkdirSync(screenshotDir, { recursive: true });
 const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir });
@@ -41,6 +43,12 @@ try {
       localStorage.setItem("agat.project-id.v1", projectId);
     }, { token, projectId });
     const page = await context.newPage();
+    const facts = (name) => store.db.prepare("SELECT event_json FROM product_usage_events WHERE project_id=? AND name=?")
+      .all(projectId, name).map(row => JSON.parse(row.event_json));
+    const observations = [];
+    page.on("request", request => {
+      if (/\/internal-report\/usage\/(start|open)$/.test(request.url())) observations.push(request.postDataJSON());
+    });
     lastPage = page;
     const errors = [];
     page.on("pageerror", (error) => errors.push({ text: error.message, url: null }));
@@ -112,6 +120,7 @@ try {
     assert.equal(uploaded.status(), 201); const ownDocument = await uploaded.json();
     await page.goto(`${base}#processes?packId=internal-report`);
     await dialog.getByLabel("Версия пакета", { exact: true }).selectOption("2");
+    assert.equal(facts("scenario_started").length, 0, "browsing and demo v1 do not enroll a participant");
     assert.equal(await dialog.getByRole("button", { name: "Установить пакет", exact: true }).isDisabled(), true);
     await dialog.getByRole("checkbox", { name: new RegExp(`My report sources ${projectId}`) }).check();
     await dialog.getByRole("region", { name: "Различия версий", exact: true }).waitFor();
@@ -187,9 +196,43 @@ try {
     const { artifact: ownArtifact, sourceMarker } = await completeReport(ownRunId);
     const ownDownload = await context.request.get(`${apiBase}/api/v1/artifacts/${ownArtifact.id}/download`, { headers });
     assert.equal(ownDownload.status(), 200); assert.ok((await ownDownload.text()).includes(`documentId=${ownDocument.id}`));
+    assert.equal(facts("result_opened").length, 0);
+    for (const name of ["scenario_started", "template_installed", "run_submitted", "run_completed"]) {
+      const events = facts(name);
+      assert.equal(events.length, 1, name);
+      assert.equal(events[0].taskId, facts("scenario_started")[0].taskId, name);
+    }
+    const filesUrl = `${apiBase}/api/v1/runs/${ownRunId}/artifacts`;
+    let releaseFiles;
+    const pendingFiles = new Promise(done => { releaseFiles = done; });
+    const delayFiles = async route => { await pendingFiles; await route.continue(); };
+    await page.route(filesUrl, delayFiles);
     await page.reload();
     const result = page.locator("#run-result");
-    await result.getByRole("button", { name: "Форматированный", exact: true }).click();
+    assert.equal(facts("result_opened").length, 0, "page reload is not an explicit opening");
+    const nextOpening = () => page.waitForResponse(r => r.url().endsWith("/usage/open"));
+    const opened = nextOpening();
+    const openButton = page.getByRole("button", { name: "Открыть результат", exact: true });
+    if (projectId === "mobile") {
+      await page.route("**/usage/open", route => route.fulfill({ status: 200, body: "{", contentType: "application/json" }), { times: 1 });
+    }
+    const formatted = result.getByRole("button", { name: "Форматированный", exact: true });
+    if (projectId === "desktop") {
+      await formatted.click();
+      await result.locator(".report-markdown table").waitFor();
+    } else await openButton.click();
+    assert.equal(facts("result_opened").length, 0, "opening waits for the canonical artifact");
+    releaseFiles();
+    if (projectId === "mobile") {
+      assert.equal(await (await opened).text(), "{");
+      assert.equal(facts("result_opened").length, 0);
+      const retried = nextOpening();
+      await openButton.click();
+      assert.deepEqual(await (await retried).json(), { recorded: true });
+    } else assert.deepEqual(await (await opened).json(), { recorded: true });
+    await page.unroute(filesUrl, delayFiles);
+    assert.equal(facts("result_opened")[0].data.artifactId, ownArtifact.id);
+    if (projectId !== "desktop") await formatted.click();
     await result.locator(".report-markdown table").waitFor();
     const office = result.getByRole("group", { name: "Экспорт сохранённого отчёта" });
     await office.getByRole("button", { name: "Скачать DOCX", exact: true }).waitFor();
@@ -228,6 +271,9 @@ try {
     assert.equal(await dialog.getByRole("checkbox", { name: new RegExp(`My report sources ${projectId}`) }).isChecked(), true);
     assert.equal(store.listProcesses(projectId).length, 2);
     await exerciseReportTasks({ page, base, browser, webDistPath, store, node, projectId, dialog, reportEndpoint, ownRunId, completeReport, screenshotDir });
+    assert.equal(facts("result_opened").filter(row => row.data.artifactId === ownArtifact.id).length, 1);
+    for (const body of observations) assert.deepEqual(Object.keys(body).sort(),
+      body.artifactId ? ["artifactId"] : ["entryPoint", "manifestSha256", "requestId"]);
     await page.unrouteAll({ behavior: "wait" });
     assert.equal(await page.locator("vite-error-overlay").count(), 0);
     assert.deepEqual(errors, []);

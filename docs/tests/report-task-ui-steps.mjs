@@ -91,15 +91,22 @@ async function memoryAsReviewer({ browser, webDistPath, store: legacy, projectId
     const reports = page.getByRole("dialog", { name: "Отчёты по документам", exact: true });
     await reports.getByText(new RegExp("Источники .*My report sources " + projectId)).waitFor();
     assert.equal(await reports.getByText("Показатели пилота", { exact: true }).count(), 0);
+    assert.equal(await reports.getByText("От начала до принятия", { exact: true }).count(), 0);
     assert.equal(await button(reports, "Установить пакет").count(), 0);
     await reports.getByLabel("Вопрос для отчёта", { exact: true }).fill("Сверь количество заявок из CSV.");
     await reports.getByLabel("Период документов", { exact: true }).fill("Июль и август 2026");
+    const refreshed = page.waitForRequest(r => r.url().endsWith("/internal-report/preflight")
+      && typeof r.postDataJSON().usageRequestId === "string");
+    await button(reports, "Проверить снова").click();
+    const observed = (await refreshed).postDataJSON().usageRequestId;
+    assert.match(observed, /^[0-9a-f-]{36}$/);
     await shot(reports.getByRole("region", { name: "Задание для отчёта" }), "operator");
     await button(reports, "Запустить отчёт").click();
     await page.waitForURL(/#runs\//);
-    const launch = store.db.prepare("SELECT intent FROM report_pilot_runs WHERE project_id=? AND run_id=?")
+    const launch = store.db.prepare("SELECT intent, request_id FROM report_pilot_runs WHERE project_id=? AND run_id=?")
       .get(projectId, new URL(page.url()).hash.split("/")[1]);
     assert.equal(launch.intent, "initial");
+    assert.equal(launch.request_id, observed);
     assert.deepEqual(errors, []);
     const auditor = provider.createPrincipal({ username: "auditor-" + projectId, kind: "user", roles: ["auditor"], projectIds: [projectId] });
     const auditKey = provider.issueCredential(auditor.subject, { label: "Read only", purpose: "personal", application: "agat-web",
@@ -168,7 +175,7 @@ export async function exerciseReportTasks({ page, base, browser, webDistPath, st
   await button(form, "Проверить отправку").waitFor();
   assert.equal(await form.getByLabel("Вопрос для отчёта", { exact: true }).isDisabled(), true);
   const values = await page.evaluate(() => Object.keys(sessionStorage).filter(k => k.startsWith("agat.pending-report.")).map(k => sessionStorage.getItem(k)));
-  assert.deepEqual(values, [rows()[1].request_id], "the browser persists only the pending UUID");
+  assert.deepEqual(values, [rows()[1].request_id + ":" + rows()[1].submission_id], "the browser persists only request and delivery UUIDs");
   await page.unroute(reportEndpoint, hideReply);
   await page.reload();
   await button(page, "Следующий отчёт").click();
@@ -215,6 +222,27 @@ export async function exerciseReportTasks({ page, base, browser, webDistPath, st
   store.cancelProcessInstance(fix.instance_id, projectId);
   await button(metrics, "Обновить показатели").click();
   await metrics.getByText(/отменено — 1/).waitFor();
+  const observations = dialog.locator(".report-usage");
+  await observations.locator("summary").click();
+  const calculate = button(observations, "Рассчитать показатели");
+  await calculate.click();
+  const overview = observations.getByRole("region", { name: "Результаты наблюдения" });
+  const total = label => overview.getByText(label, { exact: true }).locator("..").locator("dd").innerText();
+  assert.equal(await total("Начато задач"), "2");
+  assert.equal(await total("Отправлено"), "2");
+  assert.equal(await total("Принято"), "1");
+  assert.match(await total("Без личной записи"), /^2 .*100/);
+  await shot(overview.locator(".report-metrics__summary"), "usage");
+  const sample = observations.getByLabel("Выборка", { exact: true });
+  await sample.selectOption("demo");
+  assert.equal(await overview.count(), 0);
+  await calculate.click();
+  await overview.getByText(/нет начатых задач/).waitFor();
+  await sample.selectOption("real");
+  await calculate.click();
+  await observations.getByRole("alert").filter({ hasText: "Укажите UUID" }).waitFor();
+  await sample.selectOption("test");
+  await observations.locator("summary").click();
   await version.selectOption("3");
   await dialog.getByLabel("Локальная модель автора отчёта", { exact: true }).waitFor();
   await dialog.getByRole("checkbox", { name: new RegExp(`My report sources ${projectId}`) }).check();
@@ -291,6 +319,52 @@ export async function exerciseReportTasks({ page, base, browser, webDistPath, st
   await button(dialog, "Вернуться к v2").click();
   await dialog.getByText("Активная версия пакета: v2.", { exact: false }).waitFor();
   assert.equal(store.getProcessPackInstallation("internal-report", projectId).version, 2);
+  // A tab duplicated before the first submission can retain the old draft ID.
+  const duplicate = await page.context().newPage();
+  try {
+    const previous = rows()[0];
+    await duplicate.addInitScript(({ project, manifest, id }) => {
+      sessionStorage.setItem("agat.report-usage.v1:" + project + ":" + manifest + ":new", "pack:" + id);
+    }, { project: projectId, manifest: previous.manifest_sha256, id: previous.request_id });
+    await duplicate.goto(base + "#runs");
+    await button(duplicate, "Отчёты").click();
+    const task = duplicate.getByRole("region", { name: "Задание для отчёта", exact: true });
+    const input = task.getByLabel("Вопрос для отчёта", { exact: true });
+    const changed = "Сравни количество заявок в двух периодах и покажи формулу.";
+    await button(task, "Начать как новую задачу").waitFor();
+    await input.fill(changed);
+    await task.getByLabel("Период документов", { exact: true }).fill("Июль и август 2026");
+    const before = rows().length;
+    // Drop the conflict response in a copied tab. GET must not claim the
+    // original submission was the answer to the new question.
+    if (projectId === "mobile") {
+      await duplicate.route(reportEndpoint, async route => {
+        const posted = route.request().postDataJSON();
+        assert.equal(posted.requestId, previous.request_id);
+        assert.notEqual(posted.submissionId, previous.submission_id);
+        assert.equal((await route.fetch()).status(), 409);
+        await route.fulfill({ status: 200, body: "{", contentType: "application/json" });
+      }, { times: 1 });
+      await button(task, "Запустить отчёт").click();
+      await button(task, "Проверить отправку").click();
+      await task.getByRole("alert").filter({ hasText: "другой отправке" }).waitFor();
+      assert.equal(await button(task, "Открыть запуск").count(), 0);
+      assert.equal(await input.inputValue(), changed);
+      assert.equal(rows().length, before);
+    }
+    await button(task, "Запустить отчёт").click();
+    await task.getByRole("alert").filter({ hasText: "уже использован" }).waitFor();
+    assert.equal(await input.inputValue(), changed);
+    assert.equal(await button(task, "Проверить отправку").count(), 0);
+    assert.equal(rows().length, before);
+    await button(task, "Запустить отчёт").click();
+    await duplicate.waitForURL(/#runs\//);
+    const fresh = rows().at(-1);
+    assert.equal(rows().length, before + 1);
+    assert.notEqual(fresh.request_id, previous.request_id);
+    assert.equal(new URL(duplicate.url()).hash, "#runs/" + fresh.run_id);
+    store.cancelProcessInstance(fresh.instance_id, projectId);
+  } finally { await duplicate.close(); }
 }
 
 async function exerciseTableComparison({ store, node, projectId, page, navigate, packLink, dialog, version, form, draft, result, shot }) {

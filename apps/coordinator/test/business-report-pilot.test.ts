@@ -12,6 +12,7 @@ import { LocalIdentityProvider } from "../src/local-identities.js";
 import { getInternalReportPack } from "../src/process-packs.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { reportMetrics } from "../src/business-report-pilot.js";
+import type { productUsageMetrics } from "../src/product-usage-metrics.js";
 import { localModelUrl, reportPilot } from "../../../scripts/report-pilot.js";
 import { readSecret } from "../../../scripts/lib/report-pilot-profile.js";
 
@@ -25,6 +26,8 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
   const pilot = <T>(...args: string[]) => reportPilot(args) as Promise<T>;
   let store: AgatStore | undefined, server: ReturnType<typeof createCoordinatorServer> | undefined;
   const previousKey = process.env.AGAT_REPORT_PILOT_KEY;
+  const previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
+  const usage = "/process-packs/internal-report/usage";
   const stop = async () => {
     if (server) { server.closeAllConnections(); await new Promise<void>(done => server!.close(() => done())); server = undefined; }
     store?.close(); store = undefined;
@@ -47,6 +50,18 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     await pilot("init", profile, "owner");
     assert.equal(statSync(path.join(vault, "admin.token")).mode & 0o077, 0);
     const { db, url, command, admin } = await open(state);
+    delete process.env.AGAT_REPORT_USAGE_SAMPLE;
+    const requestId = randomUUID();
+    const observe = () => command("usage-start", String(version), requestId);
+    assert.deepEqual(await observe(), { recorded: false });
+    process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
+    assert.deepEqual(await observe(), { recorded: true });
+    assert.deepEqual(await observe(), { recorded: true });
+    await assert.rejects(admin.request("POST", usage + "/start", { requestId, entryPoint: "process", manifestSha256: pack.manifestSha256 }), status(409));
+    for (const field of ["source", "occurredAt", "projectId", "taskId", "sample", "participantKey", "decision", "prompt"]) {
+      await assert.rejects(admin.request("POST", usage + "/start", { requestId, entryPoint: "pack",
+        manifestSha256: pack.manifestSha256, [field]: "private value" }), status(400));
+    }
     db.createProject({ id: "foreign", name: "Other project" });
     const credential = db.createCredential({ name: "Synthetic key", type: "api_key", data: { apiKey: "test-only-fixture" } });
     const provider = new LocalIdentityProvider(db.db);
@@ -61,10 +76,10 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     await command("upload", collectionId, at("monthly.csv"));
     assert.equal((await command<{disposition: string}>("upload", collectionId, at("monthly.csv"))).disposition, "existing");
     const flags = version === 4 ? ["--table"] : version === 3 ? ["--single"] : [];
-    const installed = await command<{processId: string; ready: boolean}>("install", ...flags, pack.defaults.model, collectionId);
+    const installed = await command<{processId: string; ready: boolean}>("install", ...flags, "--usage", requestId, pack.defaults.model, collectionId);
+    await command("install", ...flags, "--usage", requestId, pack.defaults.model, collectionId);
     assert.equal(installed.ready, false);
     writeFileSync(at("request.json"), pack.sample.input);
-    const requestId = randomUUID();
     await assert.rejects(command("start", requestId, at("request.json")), status(409));
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM report_pilot_runs").get()!.n, 0);
     const worker = db.registerNode({ enrollmentToken: "test", name: "lab", endpoint: "http://127.0.0.1:11434/v1", platform: "test", models: [pack.defaults.model], embeddingModels: [pack.defaults.embeddingModel] });
@@ -88,6 +103,10 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     const peerToken = provider.issueCredential(peer.subject, { label: "test", purpose: "api", application: "test",
       roles: ["operator"], scopes: ["read", "run"], projectIds: ["default"], expiresAt: new Date(Date.now() + 3600000).toISOString() });
     const asPeer = new AgatApiClient({ url, accessToken: peerToken.token });
+    await assert.rejects(asPeer.request("GET", usage), status(403));
+    await assert.rejects(foreign.request("POST", usage + "/open", { artifactId: randomUUID() }), status(403));
+    await assert.rejects(admin.request("POST", usage + "/open", { artifactId: randomUUID() }), status(404));
+    await assert.rejects(admin.request("GET", usage + "?from=private"), status(400));
     assert.deepEqual(await asPeer.request("GET", receiptPath), { receipt: null });
     await assert.rejects(asPeer.request("GET", tasks), status(403));
     assert.deepEqual(await admin.request("POST", tasks, { ...submission, startMode: "now" }), { ...first, created: false });
@@ -123,6 +142,9 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
       assert.equal((await command<{awaitingReview:number}>("metrics")).awaitingReview, 1);
       const current = await command<{status: string; artifactId: string; revision: number; sha256: string}>("status", receipt.runId);
       assert.equal(current.status, "completed"); assert.equal(current.revision, 0);
+      assert.deepEqual(await asPeer.request("POST", usage + "/open", { artifactId: current.artifactId }), { recorded: true });
+      assert.deepEqual(await command("usage-open", current.artifactId), { recorded: true });
+      await assert.rejects(admin.request("POST", usage + "/open", { artifactId: current.artifactId, runId: receipt.runId }), status(400));
       const outcome = await command("decide", randomUUID(), current.artifactId, current.sha256, "0", decision,
         ...(decision === "accepted" ? [] : [at("reason")]));
       const previous = at(receipt.runId + ".decision.json");
@@ -161,7 +183,9 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     db.db.prepare("UPDATE knowledge_documents SET updated_at='changed' WHERE id=?").run(String(document.id));
     assert.equal(memories().length, 0, "a changed source cannot supply memory");
     db.db.prepare("UPDATE knowledge_documents SET updated_at=? WHERE id=?").run(String(document.updated_at), String(document.id));
-    const next = await command<Receipt>("repeat", randomUUID(), at("next.json"), corrected.previous);
+    const nextId = randomUUID();
+    await command("usage-start", String(version), nextId);
+    const next = await command<Receipt>("repeat", nextId, at("next.json"), corrected.previous);
     assert.notEqual(next.taskId, first.taskId); assert.equal(next.intent, "repeat");
     const final = await complete(next, "accepted", fact.id);
     await command("decide", randomUUID(), corrected.current.artifactId, corrected.current.sha256, "1", "rework_requested", at("reason"));
@@ -224,6 +248,25 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.equal(metrics.tasks, 3); assert.equal(metrics.attempts, 4); assert.equal(metrics.accepted, 3);
     assert.equal(metrics.tasksWithRework, 1); assert.equal(metrics.knownParticipants, 1); assert.equal(metrics.eligible7d, 0);
     assert.equal(metrics.returnRate7d, null); assert.equal(metrics.cost, null);
+    const end = new Date().toISOString();
+    const params = ["-", "2020-01-01T00:00:00.000Z", end, end, "UTC"];
+    type Usage = ReturnType<typeof productUsageMetrics> & { source: string };
+    const funnel = await command<Usage>("usage", "test", ...params);
+    assert.equal(funnel.source, "coordinator");
+    assert.deepEqual(funnel.funnel, { started: 2, installed: 1, blocked: 1, submitted: 2, completed: 2, opened: 2, reviewed: 2, accepted: 2 });
+    assert.equal(funnel.attempts, 3);
+    assert.equal(funnel.participants.started, 1);
+    assert.equal(funnel.tasks.everReworked, 1);
+    assert.equal(funnel.coverage.missingStart, 1);
+    assert.equal((await command<Usage>("usage", "demo", ...params)).funnel.started, 0);
+    assert.equal((await command<Usage>("usage", "real", ...params)).funnel.started, 0);
+    const events = db.db.prepare("SELECT name, event_json FROM product_usage_events").all();
+    for (const [name, expected] of Object.entries({ scenario_started: 2, template_installed: 1, run_submitted: 4,
+      run_completed: 4, result_opened: 4, outcome_recorded: 6 })) assert.equal(events.filter(e => e.name === name).length, expected, name);
+    assert.doesNotMatch(JSON.stringify(events), /reviewer note|monthl[y]|periods|prompt|other|approved csv|localhost|127\.0\.0\.1|owner/i);
+    assert.ok(!JSON.stringify(events).includes(requestId));
+    assert.ok(!JSON.stringify(events).includes(peer.subject));
+    await assert.rejects(command("usage", "test", "-", params[1]!, end, "2999-01-01T00:00:00.000Z", "UTC"), status(400));
     provider.revokeCredential(key.credential.id);
     await stop();
 
@@ -238,17 +281,30 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
       assert.equal(previous.created, false); assert.equal(previous.runId, fix.runId);
       assert.equal(recovered.db.getArtifactDownload(corrected.current.artifactId)!.artifact.sha256, corrected.current.sha256);
       assert.equal((await recovered.command<Record<string, number>>("metrics")).attempts, 4);
+      assert.deepEqual(await recovered.command("usage", "test", ...params), funnel);
       assert.equal(recovered.db.db.prepare("SELECT id FROM credentials WHERE id=?").get(String(credential.id))?.id, credential.id);
       const saved = recovered.db.getKnowledgeSnapshot().memory as {id: string; provenance: {claimId: string}}[];
       assert.equal(saved.length, 1);
       assert.equal(saved[0]!.id, retained.id); assert.equal(saved[0]!.provenance.claimId, "latest");
       assert.deepEqual(await recovered.admin.request("GET", receiptPath), { receipt: { ...first, created: false } });
       const queueId = randomUUID();
-      const queued = await recovered.admin.request("POST", tasks, { ...submission, requestId: queueId, startMode: "queue" }) as Receipt;
+      const delivery = { ...submission, requestId: queueId, startMode: "queue", submissionId: randomUUID() };
+      await assert.rejects(recovered.admin.request("POST", tasks, { ...delivery, submissionId: queueId }), status(400));
+      await assert.rejects(recovered.admin.request("POST", tasks, { ...delivery, submissionId: "bad" }), status(400));
+      const queued = await recovered.admin.request("POST", tasks, delivery) as Receipt & { submissionId: string };
+      assert.equal(queued.submissionId, delivery.submissionId);
+      assert.deepEqual(await recovered.admin.request("GET", tasks + "/requests/" + queueId), { receipt: { ...queued, created: false } });
+      assert.deepEqual(await recovered.admin.request("POST", tasks, { ...delivery, submissionId: randomUUID() }), { ...queued, created: false });
       assert.equal(queued.created, true);
       assert.equal(recovered.db.getRun(queued.runId)?.status, "queued");
       assert.equal((await recovered.command<Record<string, number>>("metrics")).inProgress, 1);
       await assert.rejects(recovered.admin.request("POST", tasks, { ...submission, requestId: queueId }), status(409));
+      await assert.rejects(recovered.command("usage-start", String(version), queueId), status(409));
+      const queuedInstance = recovered.db.getRun(queued.runId)!;
+      assert.ok(queuedInstance);
+      recovered.db.cancelRun(queued.runId);
+      const terminal = recovered.db.db.prepare("SELECT event_json FROM product_usage_events WHERE run_id = ? AND name = 'run_completed'").get(queued.runId);
+      assert.equal(JSON.parse(String(terminal?.event_json)).data.status, "cancelled");
       const revoked = new AgatApiClient({ url: recovered.url, projectId: "foreign", accessToken: key.token });
       await assert.rejects(revoked.request("GET", "/process-packs"), status(401));
       await stop();
@@ -257,6 +313,7 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     await assert.rejects(pilot("restore", snapshot, snapshotSha256, vault, at("invalid"), "--stopped"), /Контрольная сумма/);
   } finally {
     if (previousKey === undefined) delete process.env.AGAT_REPORT_PILOT_KEY; else process.env.AGAT_REPORT_PILOT_KEY = previousKey;
+    if (previousSample === undefined) delete process.env.AGAT_REPORT_USAGE_SAMPLE; else process.env.AGAT_REPORT_USAGE_SAMPLE = previousSample;
     await stop(); rmSync(root, { recursive: true, force: true });
   }
 });
@@ -272,6 +329,8 @@ test("seven-day return requires a distinct task, a known participant and a compl
   assert.equal(result.eligible7d, 3); assert.equal(result.returned7d, 1); assert.equal(result.tasks, 10);
   assert.equal(result.returnRate7d, 1 / 3); assert.equal(result.p95CompletedMs, 400);
   assert.equal(reportMetrics([]).acceptanceRate, null);
+  assert.equal(reportMetrics([row("a", "A"), { ...row("b", "A", 1), decided_at: new Date(time + week).toISOString() }],
+    time + 2 * week).returned7d, 0, "overlapping tasks are not a return");
 });
 
 
@@ -282,8 +341,8 @@ test("a pre-pilot schema upgrades on a separate copy while rollback preserves or
     const snapshot = path.join(root, "before");
     await reportPilot(["init", profile, "owner"]);
     const source = new DatabaseSync(path.join(state, "agat.db"));
-    // Simulate an installation from before the two pilot tables existed.
-    source.exec("DROP TABLE report_pilot_runs; DROP TABLE report_memory_sources");
+    // Simulate an installation from before the pilot tables existed.
+    source.exec("DROP TABLE product_usage_events; DROP TABLE report_pilot_runs; DROP TABLE report_memory_sources");
     source.close();
     const { snapshotSha256 } = await reportPilot(["backup", state, vault, snapshot, "--stopped"]) as {snapshotSha256: string};
     await assert.rejects(reportPilot(["restore", snapshot, snapshotSha256, vault, state, "--stopped"]), /новый каталог/);
@@ -292,7 +351,7 @@ test("a pre-pilot schema upgrades on a separate copy while rollback preserves or
       await reportPilot([mode, snapshot, snapshotSha256, vault, target, "--stopped"]);
       const copy = new DatabaseSync(path.join(target, "agat.db"), { readOnly: true });
       try {
-        assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('report_pilot_runs','report_memory_sources')").get()!.n, mode === "upgrade" ? 2 : 0);
+        assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('report_pilot_runs','report_memory_sources','product_usage_events')").get()!.n, mode === "upgrade" ? 3 : 0);
         assert.equal(copy.prepare("SELECT username FROM local_principals").get()!.username, "owner");
       } finally { copy.close(); }
     }

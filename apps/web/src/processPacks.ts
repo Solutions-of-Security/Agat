@@ -19,11 +19,12 @@ export interface ProcessPackManifest {
   profile?: { id: string; qualification: "unqualified"; runtime: "single"; runtimeProfile: "tool_loop_v1"; maxIterations: number };
   evaluation?: { gate: string; status: "required"; humanAcceptance: "required" };
 }
-export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[] }
+export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[]; usageRequestId?: string }
 export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null }
 export interface ProcessPackChange { section: string; before: unknown; after: unknown }
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackCatalog {
+  usageEnabled?: boolean;
   packs: Array<ProcessPackManifest & { installation: ProcessPackInstallation | null }>;
   releases: Array<ProcessPackManifest & { installation: ProcessPackInstallation | null }>;
   activeInstallation: ProcessPackInstallation | null;

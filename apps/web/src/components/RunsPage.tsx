@@ -81,7 +81,7 @@ export function RunsPage({
       </div>
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>
         <ReportLaunchDialog key={projectId} projectId={projectId} roles={roles} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
-          onClose={() => setReport(null)} onRun={canStart || undefined} />
+          onClose={() => setReport(null)} onRun={canStart || undefined} usageEnabled={overview.reportUsageEnabled} />
       </Suspense>}
       {chatEnabled && chatOpen && <Suspense fallback={<span role="status">Загрузка…</span>}>
         <ChatDialog key={projectId} agents={overview.agents} onClose={() => setChatOpen(false)} onRun={onSelect} />
@@ -96,6 +96,7 @@ export function RunsPage({
         />
         <RunDetail
           projectId={projectId}
+          usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}
           canSaveReportFacts={canStartReports && canSaveReportFacts}
           canPrepareEval={roles.some(role => role === "admin" || role === "designer")}

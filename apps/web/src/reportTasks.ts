@@ -2,6 +2,7 @@ import { isDocumentReportVersion, type ProcessPackInstallation } from "./process
 import type { ReportDecisionRecord } from "./types";
 
 export interface ReportTaskInput {
+  submissionId?: string;
   requestId: string;
   manifestSha256: string;
   input: string;
@@ -9,6 +10,7 @@ export interface ReportTaskInput {
   previous?: { artifactId: string; expectedSha256: string; expectedRevision: number; decisionId: string };
 }
 export interface ReportTaskReceipt {
+  submissionId?: string;
   taskId: string; runId: string; instanceId: string; intent: "initial" | "repeat" | "rework"; created: boolean;
 }
 export interface ReportTaskMetrics {

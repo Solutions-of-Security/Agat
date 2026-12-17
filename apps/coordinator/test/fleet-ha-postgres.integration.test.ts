@@ -25,6 +25,7 @@ import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js
 import { buildPreservedFileStart } from "../src/preserved-file-output.js";
 import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
+import { reportUsageStart } from "../src/product-usage-store.js";
 import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
@@ -455,6 +456,89 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes report completion and cancellation on two replicas without changing a terminal fact", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "terminal-" + suffix, token = randomUUID(), key = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-terminal-"));
+    const first = store("terminal-" + suffix, artifacts);
+    const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    let workerId: string | undefined;
+    try {
+      await locker.connect();
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const pack = getInternalReportPack(2), model = "terminal-" + suffix;
+      const collection = String(first.createKnowledgeCollection({ name: model, embeddingModel: model }, project).id);
+      first.ingestKnowledgeDocument(collection, { name: "Numbers", content: "July 100 requests and August 120 requests." }, project);
+      const worker = first.registerNode({ enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      for (let job = first.leaseKnowledgeEmbedding(worker.id); job; job = first.leaseKnowledgeEmbedding(worker.id)) {
+        first.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+      }
+      const installed = first.installProcessPack(pack.id, { model, version: 2, manifestSha256: pack.manifestSha256,
+        knowledgeCollectionIds: [collection] }, project).installation!;
+      for (let i = 0; i < 2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        `terminal-${suffix}-${i}`, artifacts, { AGAT_ADMIN_TOKEN: token, AGAT_REPORT_PILOT_KEY: key, AGAT_REPORT_USAGE_SAMPLE: "test" })));
+      const post = (index: number, route: string, body: unknown) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1${route}`, {
+        method: "POST", headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(20000),
+      });
+      const waitFor = (count: number) => eventually(async () => {
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        const result = await locker.query(`SELECT DISTINCT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+          WHERE NOT l.granted AND a.application_name LIKE $1`, [`agat-terminal-${suffix}-%-tenant`]);
+        return result.rows.length === count;
+      }, "Expected competing HTTP transactions on the report");
+      for (const approveFirst of [true, false]) {
+        const requestId = randomUUID();
+        const begin = await post(0, "/process-packs/internal-report/usage/start", { requestId, entryPoint: "process",
+          manifestSha256: pack.manifestSha256 });
+        assert.deepEqual(await begin.json(), { recorded: true });
+        const response = await post(0, "/processes/" + installed.processId + "/report-tasks",
+          { requestId, input: pack.sample.input, startMode: "queue", manifestSha256: pack.manifestSha256 });
+        const receipt = await response.json() as { runId: string; instanceId: string };
+        assert.equal(response.status, 201, JSON.stringify(receipt));
+        for (const role of pack.roles) {
+          const lease = first.leaseNext(worker.id)!;
+          assert.equal(lease.run.id, receipt.runId);
+          const source = first.searchKnowledge(worker.id, lease.leaseId, { queries: [{ embeddingModel: model,
+            collectionIds: [collection], vector: [1, 0] }] }).hits[0]!;
+          const sourceRefs = [source.marker];
+          first.completeLease(worker.id, lease.leaseId, role.id !== "reviewer" ? "Draft" : JSON.stringify({
+            schemaVersion: "business-report.v1", status: "ready", summary: "Synthetic result",
+            claims: [{ id: "volume", text: "100 to 120", sourceRefs }],
+            calculations: [{ id: "growth", operation: "percent_change", operands: [100, 120], result: 20, sourceRefs }],
+            limitations: ["Unknown cause"], artifactRefs: [] }));
+        }
+        const approval = first.db.prepare("SELECT id FROM stages WHERE run_id = ? AND status = 'waiting_approval'").get(receipt.runId)!;
+        const approve = () => post(0, "/approvals/" + approval.id, { decision: "approve" });
+        const cancel = () => post(1, "/process-instances/" + receipt.instanceId + "/cancel", {});
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM process_tokens WHERE instance_id = $1 FOR UPDATE", [receipt.instanceId]);
+        const a = approveFirst ? approve() : cancel();
+        await waitFor(1);
+        const b = approveFirst ? cancel() : approve();
+        await waitFor(2);
+        await locker.query("COMMIT");
+        const responses = await Promise.all([a, b]);
+        const bodies = await Promise.all(responses.map(r => r.text()));
+        assert.equal(responses[0]!.ok, true, JSON.stringify(bodies));
+        assert.equal(responses[1]!.status, approveFirst ? 204 : 409, JSON.stringify(bodies));
+        const expected = approveFirst ? "completed" : "cancelled";
+        assert.equal(first.getRun(receipt.runId, project)?.status, expected);
+        assert.equal(first.db.prepare("SELECT status FROM process_instances WHERE id = ?").get(receipt.instanceId)?.status, expected);
+        const terminal = first.db.prepare("SELECT event_json FROM product_usage_events WHERE run_id = ? AND name = 'run_completed'").all(receipt.runId);
+        assert.deepEqual(terminal.map(row => JSON.parse(String(row.event_json)).data.status), [expected]);
+      }
+    } finally {
+      await locker.query("ROLLBACK").catch(() => {});
+      await locker.end();
+      await Promise.all(children.map(child => child.stop()));
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
   it("serializes MCP decisions and keeps the original deadline across real coordinator replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "vote-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-votes-"));
@@ -670,14 +754,59 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       first.ingestKnowledgeDocument(collection, { name: "Source", content: "Synthetic replica test: 100 then 120 requests." }, project);
       const options = { version: 2, manifestSha256: pack.manifestSha256, model: pack.defaults.model, knowledgeCollectionIds: [collection] };
       const token = `pack-test-${suffix}`;
-      for (let index = 0; index < 2; index++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`pack-${suffix}-${index}`, artifacts, { AGAT_ADMIN_TOKEN: token })));
+      const pilotKey = randomUUID(), openingId = randomUUID();
+      for (let index = 0; index < 2; index++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`pack-${suffix}-${index}`, artifacts, {
+        AGAT_ADMIN_TOKEN: token, AGAT_REPORT_PILOT_KEY: pilotKey, AGAT_REPORT_USAGE_SAMPLE: "test",
+      })));
       const post = (index: number, action: string, body: unknown, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/process-packs/internal-report/${action}`, {
         method: "POST", headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
       });
-      const responses = await Promise.all([0, 1, 0, 1].map(index => post(index, "install", options)));
+      const starts = await Promise.all([0, 1, 1, 0].map(index => post(index, "usage/start",
+        { requestId: openingId, entryPoint: "pack", manifestSha256: pack.manifestSha256 })));
+      for (const response of starts) assert.deepEqual(await response.json(), { recorded: true });
+      const responses = await Promise.all([0, 1, 0, 1].map(index => post(index, "install", { ...options, usageRequestId: openingId })));
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201]);
       const previews = await Promise.all(responses.map(response => response.json() as Promise<ProcessPackPreview>));
       const installed = previews[0]!.installation!;
+      const savedUsage = () => first.db.prepare("SELECT name, event_json FROM product_usage_events WHERE project_id = ?").all(project);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(foreign);
+        assert.equal(savedUsage().length, 0);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const facts = savedUsage();
+        for (const name of ["scenario_started", "template_installed"]) assert.equal(facts.filter(f => f.name === name).length, 1);
+        for (const row of facts) assert.equal(JSON.parse(String(row.event_json)).participantKey, null);
+        assert.throws(() => first.db.prepare("UPDATE product_usage_events SET name = name WHERE project_id = ?").run(project), /permission denied/);
+        assert.throws(() => first.db.prepare("DELETE FROM product_usage_events WHERE project_id = ?").run(project), /permission denied/);
+      });
+      const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
+      const prepare = first.db.prepare.bind(first.db);
+      let injected = false;
+      try {
+        process.env.AGAT_REPORT_PILOT_KEY = pilotKey;
+        process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
+        first.db.prepare = sql => {
+          if (sql.startsWith("SELECT event_json FROM product_usage_events")) {
+            injected = true;
+            return prepare("SELECT invalid_usage_fixture FROM product_usage_events WHERE project_id = ? AND request_key = ?");
+          }
+          return prepare(sql);
+        };
+        first.atomic(() => {
+          first.recordPlatformEvent("test.usage.before", "Before", { projectId: project });
+          assert.equal(reportUsageStart(first, { projectId: project, subject: "local-admin", local: true, username: "test",
+            email: null, roles: new Set(["admin"]), projectIds: new Set([project]) }, openingId, 2), null);
+          assert.ok(injected);
+          first.recordPlatformEvent("test.usage.after", "After", { projectId: project });
+        });
+        assert.equal(first.db.prepare("SELECT type FROM events WHERE project_id = ? AND type LIKE 'test.usage.%'").all(project).length, 2);
+      } finally {
+        first.db.prepare = prepare;
+        if (previousKey === undefined) delete process.env.AGAT_REPORT_PILOT_KEY; else process.env.AGAT_REPORT_PILOT_KEY = previousKey;
+        if (previousSample === undefined) delete process.env.AGAT_REPORT_USAGE_SAMPLE; else process.env.AGAT_REPORT_USAGE_SAMPLE = previousSample;
+      }
       for (const preview of previews) assert.deepEqual(preview.installation, installed);
       assert.equal(first.listProcesses(project).length, 1); assert.equal(first.getProcessPackHistory(pack.id, project).length, 1);
       assert.equal((await post(1, "install", options, foreign)).status, 400, "foreign collection cannot be bound");
@@ -788,14 +917,19 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const taskHeaders = (tenant = project) => ({ "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant });
       const scopedRequest = JSON.stringify({ ...JSON.parse(single.sample.input),
         schemaVersion: "report-request.v2", requiredSourceTerms: ["Склад"] });
-      const createTask = (index: number, input = scopedRequest) => fetch(taskUrl(index), {
+      const createTask = (index: number, input = scopedRequest, submissionId = randomUUID()) => fetch(taskUrl(index), {
         method: "POST", headers: taskHeaders(), signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({ requestId, manifestSha256: single.manifestSha256, input, startMode: "queue" }),
+        body: JSON.stringify({ requestId, manifestSha256: single.manifestSha256, input, startMode: "queue", submissionId }),
       });
-      const parallel = await Promise.all([0, 1, 0, 1].map(index => createTask(index)));
-      const receipts = await Promise.all(parallel.map(r => r.json() as Promise<{runId: string; instanceId: string; created: boolean}>));
+      assert.deepEqual(await (await post(0, "usage/start", { requestId, entryPoint: "process",
+        manifestSha256: single.manifestSha256 })).json(), { recorded: true });
+      const deliveries = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+      const parallel = await Promise.all(deliveries.map((id, index) => createTask(index % 2, scopedRequest, id)));
+      const receipts = await Promise.all(parallel.map(r => r.json() as Promise<{runId: string; instanceId: string; created: boolean; submissionId: string}>));
       assert.deepEqual(parallel.map(r => r.status).sort(), [200, 200, 200, 201], JSON.stringify(receipts));
       assert.equal(new Set(receipts.map(r => r.runId)).size, 1);
+      const winner = deliveries[parallel.findIndex(r => r.status === 201)];
+      assert.ok(winner && receipts.every(receipt => receipt.submissionId === winner));
       const receipt = receipts[0]!;
       const getTask = (suffix: string, tenant = project) => fetch(taskUrl(1) + suffix, { headers: taskHeaders(tenant), signal: AbortSignal.timeout(20000) });
       assert.deepEqual(await (await getTask("/requests/" + requestId)).json(), { receipt: { ...receipt, created: false } });
@@ -805,7 +939,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(counters.tasks, 1); assert.equal(counters.attempts, 1); assert.equal(counters.inProgress, 1);
       assert.equal(first.getRun(receipt.runId, project)?.input, scopedRequest);
       assert.equal((await createTask(1, JSON.stringify({ ...JSON.parse(scopedRequest), requiredSourceTerms: ["Доставка"] }))).status, 409);
-      first.cancelProcessInstance(receipt.instanceId, project);
+      assert.equal(savedUsage().filter(e => e.name === "run_submitted").length, 1);
+      try {
+        process.env.AGAT_REPORT_PILOT_KEY = pilotKey;
+        process.env.AGAT_REPORT_USAGE_SAMPLE = "test";
+        first.cancelProcessInstance(receipt.instanceId, project);
+      } finally {
+        if (previousKey === undefined) delete process.env.AGAT_REPORT_PILOT_KEY; else process.env.AGAT_REPORT_PILOT_KEY = previousKey;
+        if (previousSample === undefined) delete process.env.AGAT_REPORT_USAGE_SAMPLE; else process.env.AGAT_REPORT_USAGE_SAMPLE = previousSample;
+      }
+      assert.equal(savedUsage().filter(e => e.name === "run_completed").length, 1);
       assert.equal(((await (await getTask("")).json()) as Record<string, number>).cancelledAttempts, 1);
       enterPostgresTenantScope(foreign);
       assert.equal(first.db.prepare("SELECT * FROM report_pilot_runs WHERE project_id = ?").all(project).length, 0);

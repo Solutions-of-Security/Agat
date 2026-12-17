@@ -54,9 +54,10 @@ function record(value: unknown, fields: string[]): Record<string, unknown> {
   check(Object.keys(item).length === fields.length && fields.every(key => Object.hasOwn(item, key)));
   return item;
 }
-function id(value: unknown): value is string {
+export function productUsageId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[48][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 }
+const id = productUsageId;
 function hash(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
 function positive(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 export function productUsageTimestamp(value: unknown): value is string {
@@ -181,7 +182,7 @@ export function dedupeProductUsageEvents(raw: unknown): { events: ProductUsageEv
     bind(identities, JSON.stringify([event.projectId, event.eventId]), eventIntent(event), "event_id_conflict");
     bind(tasks, JSON.stringify([event.projectId, event.taskId]), JSON.stringify([event.participantKey, event.scenario, event.sample, event.cohortId]), "task_binding_conflict");
     if ("runId" in event.data) {
-      bind(runs, JSON.stringify([event.projectId, event.data.runId]), JSON.stringify([event.taskId, event.definition]), "run_binding_conflict");
+      bind(runs, JSON.stringify([event.projectId, event.data.runId]), JSON.stringify([event.taskId, event.definition, event.execution]), "run_binding_conflict");
     }
     if ("artifactId" in event.data) bind(artifacts, JSON.stringify([event.projectId, event.data.artifactId]), event.data.runId, "artifact_binding_conflict");
     if (event.name === "run_submitted" && event.data.replayOfRunId !== null) replayLinks.push({ projectId: event.projectId, taskId: event.taskId, parentRunId: event.data.replayOfRunId });

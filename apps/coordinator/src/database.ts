@@ -9,7 +9,8 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, isBinding, pinned } from "./model-connections.js";
-import { REPORT_PILOT_SCHEMA } from "./business-report-pilot.js";
+import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
+import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
 import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from "./data-policy-store.js";
 import { sanitizeProcessData } from "./process-sanitization.js";
@@ -290,8 +291,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 39;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-approval-history-v39";
+export const POSTGRES_SCHEMA_VERSION = 40;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-report-usage-receipts-v40";
 
 // Prepared file bytes belong only to the sanitization, approval and replay paths.
 const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
@@ -2110,6 +2111,7 @@ export class AgatStore {
       ${DATA_POLICY_SCHEMA}
       ${MODEL_SCHEMA}
       ${REPORT_PILOT_SCHEMA}
+      ${PRODUCT_USAGE_LEDGER}
       ${REPORT_MEMORY_SCHEMA}
 
       CREATE TABLE IF NOT EXISTS memory_entries (
@@ -2299,6 +2301,10 @@ export class AgatStore {
       VALUES ('mcp_emergency_deny', '{"enabled":false,"reason":"","actor":null,"changedAt":null,"pendingCallsDenied":0}', CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING;
     `);
 
+    const receiptColumns = this.db.prepare("PRAGMA table_info(report_pilot_runs)").all() as Row[];
+    if (!receiptColumns.some(column => column.name === "submission_id")) {
+      this.db.exec("ALTER TABLE report_pilot_runs ADD COLUMN submission_id TEXT;");
+    }
     const nodeColumns = this.db.prepare("PRAGMA table_info(nodes)").all() as Row[];
     if (!nodeColumns.some((column) => column.name === "model_profiles_json")) {
       this.db.exec("ALTER TABLE nodes ADD COLUMN model_profiles_json TEXT NOT NULL DEFAULT '[]';");
@@ -3105,11 +3111,14 @@ export class AgatStore {
       ON CONFLICT(event_id) DO NOTHING;
     `);
     if (this.stateStoreDriver === "sqlite") {
-      for (const table of ["business_report_decisions", "business_report_rework_tasks"]) this.db.exec(`
+      for (const table of ["business_report_decisions", "business_report_rework_tasks", "product_usage_events"]) this.db.exec(`
         CREATE TRIGGER IF NOT EXISTS ${table}_immutable_update BEFORE UPDATE ON ${table}
           BEGIN SELECT RAISE(ABORT, 'Report history is append-only'); END;
       `);
       this.db.exec(`
+        CREATE TRIGGER IF NOT EXISTS product_usage_events_immutable_delete BEFORE DELETE ON product_usage_events
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+        BEGIN SELECT RAISE(ABORT, 'Report history is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS business_report_decisions_immutable_delete BEFORE DELETE ON business_report_decisions
         WHEN EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
           AND EXISTS (SELECT 1 FROM runs WHERE id = OLD.run_id)
@@ -3263,13 +3272,13 @@ export class AgatStore {
             AND NOT (
               has_table_privilege(current_user, class_row.oid, 'SELECT')
               AND has_table_privilege(current_user, class_row.oid, 'INSERT')
-              AND (class_row.relname IN ('business_report_decisions', 'business_report_rework_tasks')
+              AND (class_row.relname IN ('business_report_decisions', 'business_report_rework_tasks', 'product_usage_events')
                 OR (has_table_privilege(current_user, class_row.oid, 'UPDATE')
                   AND has_table_privilege(current_user, class_row.oid, 'DELETE')))
             )
         ) AS missing_runtime_dml,
         COUNT(*) FILTER (
-          WHERE class_row.relkind = 'r' AND class_row.relname IN ('business_report_decisions', 'business_report_rework_tasks')
+          WHERE class_row.relkind = 'r' AND class_row.relname IN ('business_report_decisions', 'business_report_rework_tasks', 'product_usage_events')
             AND (has_table_privilege(current_user, class_row.oid, 'UPDATE')
               OR has_table_privilege(current_user, class_row.oid, 'DELETE')
               OR has_table_privilege(?, class_row.oid, 'UPDATE')
@@ -3465,6 +3474,7 @@ export class AgatStore {
       model_calls: "project_id = agat_current_project()",
       model_audit: "project_id = agat_current_project()",
       report_pilot_runs: "project_id = agat_current_project()",
+      product_usage_events: "project_id = agat_current_project()",
       report_memory_sources: "project_id = agat_current_project()",
       knowledge_collection_data_policies: "project_id = agat_current_project()",
       knowledge_document_publications: "project_id = agat_current_project()",
@@ -3571,7 +3581,7 @@ export class AgatStore {
       GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${schema} TO ${tenantRole};
       GRANT EXECUTE ON FUNCTION ${schema}.agat_current_project() TO ${tenantRole};
 
-      REVOKE UPDATE, DELETE ON TABLE ${schema}.business_report_decisions, ${schema}.business_report_rework_tasks
+      REVOKE UPDATE, DELETE ON TABLE ${schema}.business_report_decisions, ${schema}.business_report_rework_tasks, ${schema}.product_usage_events
         FROM ${runtimeRole}, ${tenantRole};
 
       ALTER DEFAULT PRIVILEGES IN SCHEMA ${schema} REVOKE ALL ON TABLES FROM PUBLIC, ${runtimeRole}, ${tenantRole};
@@ -11319,7 +11329,7 @@ export class AgatStore {
     if (mode !== "safe" && mode !== "live") throw new Error("Неизвестный режим replay процесса");
     return this.transaction(() => {
       const source = this.db.prepare(`
-        SELECT pi.id, pi.process_id, pi.process_version, pi.status, pi.sanitization_files_json IS NOT NULL AS has_prepared_files,
+        SELECT pi.id, pi.run_id, pi.process_id, pi.process_version, pi.status, pi.sanitization_files_json IS NOT NULL AS has_prepared_files,
                r.input AS run_input, r.priority, r.result_destination, r.artifact_path,
                r.knowledge_collection_ids_json, policy.input_public, policy.declared_json
         FROM process_instances pi
@@ -11361,6 +11371,7 @@ export class AgatStore {
         },
       );
       if (replay) {
+        reportReplayed(this, project, String(source.run_id), String(replay.runId));
         this.addEvent(String(replay.runId), null, null, "info", "process.instance.replayed", `Replay экземпляра ${instanceId}`, {
           sourceInstanceId: instanceId,
           replayInstanceId: replay.id,
@@ -11653,26 +11664,33 @@ export class AgatStore {
 
   temporalProcessCancel(instanceId: string, projectId: string): DurableProcessState | null {
     const project = this.requireProject(projectId);
-    const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF pi" : "";
     return this.transaction(() => {
-      const owned = this.db.prepare(`
-        SELECT pi.id FROM process_instances pi
-        JOIN processes p ON p.id = pi.process_id
-        WHERE pi.id = ? AND p.project_id = ? AND pi.runtime = 'temporal'${lockClause}
-      `).get(instanceId, project) as Row | undefined;
-      if (!owned) return null;
-      this.cancelProcessInstance(instanceId, project);
+      if (!this.cancelProcessInstance(instanceId, project, true)) return null;
       return this.durableProcessState(instanceId, project);
     });
   }
 
-  cancelProcessInstance(instanceId: string, projectId = "default"): boolean {
+  cancelProcessInstance(instanceId: string, projectId = "default", temporalOnly = false): boolean {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
+      // Only the serial report workflow has this lock order. External signal
+      // waits and subprocesses take their own locks before a stage.
+      const pg = this.stateStoreDriver === "postgresql";
+      const candidate = pg && this.db.prepare(`SELECT pi.run_id FROM process_instances pi
+        JOIN processes p ON p.id = pi.process_id WHERE pi.id = ? AND p.project_id = ?
+        ${temporalOnly ? "AND pi.runtime = 'temporal'" : ""}`).get(instanceId, project);
+      const report = candidate && reportTaskOrigin(this, project, String(candidate.run_id));
+      if (report) this.db.prepare(`
+        SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
+        ORDER BY id FOR UPDATE
+      `).all(String(candidate.run_id));
+      // The winner may have committed while this request waited for a stage.
       const instance = this.db.prepare(`
         SELECT pi.id, pi.run_id, pi.status FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         WHERE pi.id = ? AND p.project_id = ?
+        ${temporalOnly ? "AND pi.runtime = 'temporal'" : ""}
+        ${pg && (temporalOnly || report) ? "FOR UPDATE OF pi" : ""}
       `).get(instanceId, project) as Row | undefined;
       if (!instance) return false;
       if (!["queued", "running", "waiting_approval", "waiting_external", "compensating"].includes(String(instance.status))) return true;
@@ -14684,6 +14702,8 @@ export class AgatStore {
         .run(id, project, String(source.run_id), artifactId, input.expectedSha256, revision + 1, input.requestId, actorSha256, input.requestSha256,
           actor.slice(0, 200), input.decision, input.reason, JSON.stringify(binding), timestamp);
       if (taskId) this.db.prepare("INSERT INTO business_report_rework_tasks(id, project_id, decision_id, created_at) VALUES (?, ?, ?, ?)").run(taskId, project, id, timestamp);
+      reportDecided(this, project, { runId: binding.runId, artifactId, decisionId: id, revision: revision + 1,
+        decision: input.decision }, timestamp);
       this.db.prepare("UPDATE artifacts SET rendering_json = ? WHERE id = ? AND rendering_json IS NULL").run(String(source.rendering_json), artifactId);
       this.addEvent(String(source.run_id), String(source.stage_id), null, "info", "business.report.decision.recorded", "Сохранено решение о версии отчёта", {
         projectId: project, decisionId: id, artifactId, sourceSha256: input.expectedSha256, revision: revision + 1, decision: input.decision,
@@ -18150,6 +18170,9 @@ export class AgatStore {
     // Route and redact the event without reading the prompt or the stored context.
     const run = runId ? this.db.prepare(`SELECT r.project_id, p.run_id AS protected_run_id
       FROM runs r LEFT JOIN request_data_runs p ON p.run_id = r.id WHERE r.id = ?`).get(runId) : undefined;
+    if (runId && run && ["process.instance.completed", "process.instance.failed", "process.instance.cancelled", "run.cancelled"].includes(type)) {
+      reportCompleted(this, String(run.project_id), runId);
+    }
     if (data?.dataPolicy === "sensitive-v1" || run?.protected_run_id || (typeof data?.collectionId === "string" && this.dataPolicies.collectionProtected(data.collectionId))) {
       message = `Защищённая обработка: ${type}`;
       const allowed = new Set(["projectId", "collectionId", "documentId", "retrievalId", "querySha256", "endpoint", "kind", "phase", "attempt", "model", "provider", "status", "categories", "uncertain", "cloudAllowed", "reasons", "contextSha256", "processInstanceId", "processNodeId", "processVersion", "position", "storedArtifacts", "characters"]);
