@@ -178,6 +178,25 @@ async function rejectWithKeyboard(page, store, origin, runId, isMobile, info) {
   expect(history()).toHaveLength(1);
 }
 
+async function checkDiagramFit(page) {
+  // React Flow measures nodes and applies the viewport on separate animation frames.
+  await expect.poll(() => page.locator(".process-page").evaluate(layout => {
+    const rail = layout.querySelector(".process-canvas-rail").getBoundingClientRect();
+    const zoom = layout.querySelector(".react-flow__controls").getBoundingClientRect();
+    const canvas = layout.querySelector(".react-flow").getBoundingClientRect();
+    const tiles = [...layout.querySelectorAll(".process-node--tile")];
+    return {
+      count: tiles.length,
+      outside: tiles.flatMap(tile => {
+        const { top, bottom, left, right, width } = tile.getBoundingClientRect();
+        return top < rail.bottom || bottom > zoom.top || left < canvas.left || right > canvas.right || !width
+          ? [{ id: tile.closest("[data-id]")?.dataset.id, top, bottom, left, right, range: [rail.bottom, zoom.top, canvas.left, canvas.right], viewport: [innerWidth, innerHeight] }]
+          : [];
+      }),
+    };
+  })).toEqual({ count: 5, outside: [] });
+}
+
 async function checkOutline(page, canDesign, info, screenshot) {
   const trigger = button(page, "Шаги и связи");
   const dialog = page.getByRole("dialog", { name: "Шаги и связи" });
@@ -188,13 +207,70 @@ async function checkOutline(page, canDesign, info, screenshot) {
     }).map(el => el.getAttribute("aria-label") || el.title));
   expect.soft(misses).toEqual([]);
   const layout = page.locator(".process-page");
-  const rail = await layout.locator(".process-canvas-rail").boundingBox();
   await expect(layout.locator(".process-executions-toggle")).toBeInViewport({ ratio: 0.99 });
-  const zoom = await layout.locator(".react-flow__controls").boundingBox();
-  for (const node of await layout.locator(".process-node--tile").all()) {
-    const box = await node.boundingBox();
-    expect.soft(box.y).toBeGreaterThanOrEqual(rail.y + rail.height);
-    expect.soft(box.y + box.height).toBeLessThanOrEqual(zoom.y);
+  await checkDiagramFit(page);
+  const size = page.viewportSize();
+  if (size.width === 1440) {
+    const transform = () => layout.locator(".react-flow__viewport").evaluate(el => {
+      const { a, e, f } = new DOMMatrix(getComputedStyle(el).transform);
+      return { zoom: a, x: e, y: f };
+    });
+    const zoom = async () => (await transform()).zoom;
+    const resizeManual = async height => {
+      const before = await transform();
+      const previous = await layout.locator(".react-flow").boundingBox();
+      await page.setViewportSize({ width: size.width, height });
+      await expect.poll(async () => (await layout.locator(".react-flow").boundingBox()).height).not.toBe(previous.height);
+      // Wait through the ResizeObserver, fit request and React Flow's node queue.
+      await page.evaluate(async () => {
+        for (let i = 0; i < 5; i++) await new Promise(done => requestAnimationFrame(done));
+      });
+      expect(await transform()).toEqual(before);
+    };
+    const initial = await zoom();
+    await button(layout, "Увеличить схему").click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await resizeManual(800);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    const fitted = await zoom();
+    await layout.locator(".react-flow__minimap-svg").hover();
+    await page.mouse.wheel(0, -160);
+    await expect.poll(zoom).toBeGreaterThan(fitted);
+    await resizeManual(820);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    const beforePan = await transform();
+    await layout.locator(".react-flow__pane").hover({ position: { x: 15, y: 15 } });
+    await page.mouse.wheel(0, 100);
+    await expect.poll(async () => (await transform()).y).not.toBe(beforePan.y);
+    await resizeManual(780);
+    await button(layout, "Показать схему целиком").click();
+    await checkDiagramFit(page);
+    await layout.locator(".react-flow__pane").click({ position: { x: 15, y: 15 } });
+    for (const height of [680, size.height]) {
+      await page.setViewportSize({ width: size.width, height });
+      await expect.poll(() => page.evaluate(() => innerHeight)).toBe(height);
+      await expect(layout.locator(".process-executions-toggle")).toBeInViewport({ ratio: 0.99 });
+      await checkDiagramFit(page);
+    }
+    await expect.poll(zoom).toBeCloseTo(initial);
+    await button(layout, "Увеличить схему").click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await layout.getByRole("tab", { name: "Выполнения", exact: true }).click();
+    await layout.getByRole("tab", { name: "Схема", exact: true }).click();
+    await checkDiagramFit(page);
+    await layout.getByRole("button", { name: "Увеличить схему", exact: true }).click();
+    await expect.poll(zoom).toBeGreaterThan(initial);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const columns = () => layout.locator(".process-node--tile").evaluateAll(nodes =>
+      new Set(nodes.map(node => Math.round(node.getBoundingClientRect().left))).size);
+    await expect.poll(columns).toBe(1);
+    await checkDiagramFit(page);
+    await page.setViewportSize(size);
+    await expect.poll(columns).toBe(4);
+    await expect.poll(zoom).toBeCloseTo(initial);
+    await checkDiagramFit(page);
   }
   await page.locator("#process-workspace-panel-schema").focus();
   await page.keyboard.press("Tab");
@@ -223,6 +299,7 @@ async function checkOutline(page, canDesign, info, screenshot) {
   const close = button(page, "Закрыть настройки");
   await expect(close).toBeFocused();
   await expect(page.locator(".process-inspector h2")).toHaveText("Есть расхождения?");
+  if (size.width >= 1280) await checkDiagramFit(page);
   await page.keyboard.press("Enter");
   await expect(trigger).toBeFocused();
   return { nodes: 5, connections: 5, canDesign, misses };

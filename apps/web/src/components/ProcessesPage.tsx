@@ -17,6 +17,7 @@ import {
   Panel,
   ReactFlow,
   useNodesInitialized,
+  useStore,
   useReactFlow,
   type Connection,
   type EdgeChange,
@@ -141,19 +142,26 @@ function diagramFit(mobile: boolean) {
   return { padding: { x: mobile ? "18px" : "32px", top: "18px", bottom: "76px" } as const, maxZoom: mobile ? 0.8 : 1.1 };
 }
 
-function ProcessViewportFit({ processId, mobile }: { processId: string | null; mobile: boolean }) {
+function ProcessViewportFit({ processId, mobile, manual }: {
+  processId: string | null;
+  mobile: boolean;
+  manual: { current: boolean };
+}) {
   const initialized = useNodesInitialized();
-  const { fitView } = useReactFlow();
+  const width = useStore(state => state.width);
+  const height = useStore(state => state.height);
+  const { fitView, viewportInitialized } = useReactFlow();
   const fitted = useRef("");
   useEffect(() => {
-    const key = `${processId}:${mobile}`;
-    if (!initialized || fitted.current === key) return;
+    const key = `${processId}:${mobile}:${width}:${height}`;
+    if (!initialized || !viewportInitialized || !width || !height || fitted.current === key) return;
     const frame = window.requestAnimationFrame(() => {
       fitted.current = key;
+      if (manual.current) return;
       void fitView(diagramFit(mobile));
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [initialized, processId, mobile, fitView]);
+  }, [initialized, viewportInitialized, processId, mobile, width, height, manual, fitView]);
   return null;
 }
 
@@ -574,6 +582,11 @@ export function ProcessesPage({
   const fromOutline = useRef(false);
   const loadedProcessIdRef = useRef<string | null>(null);
   const previousMobileRef = useRef(mobile);
+  const manualView = useRef(false);
+  useEffect(() => {
+    // Other tabs unmount the canvas, including its transform.
+    if (workspaceTab !== "schema") manualView.current = false;
+  }, [workspaceTab]);
   const revisionRef = useRef(0);
   const historyRef = useRef<GraphHistory>({ entries: [], index: -1 });
   const clipboardRef = useRef<ClipboardGraph | null>(null);
@@ -643,11 +656,11 @@ export function ProcessesPage({
     const previousMobile = previousMobileRef.current;
     if (previousMobile === mobile) return;
     previousMobileRef.current = mobile;
+    manualView.current = false;
     if (!loadedProcessIdRef.current || nodesRef.current.length === 0) return;
     const graph = graphFromFlow(nodesRef.current, edgesRef.current, previousMobile);
     setGraphState(graph, selectedNodeId);
-    window.requestAnimationFrame(() => void flowInstance?.fitView({ ...diagramFit(mobile), duration: 180 }));
-  }, [flowInstance, mobile, selectedNodeId, setGraphState]);
+  }, [mobile, selectedNodeId, setGraphState]);
 
   useEffect(() => {
     if (selectedProcessId && processes.some((process) => process.id === selectedProcessId)) return;
@@ -666,6 +679,7 @@ export function ProcessesPage({
     }
     if (loadedProcessIdRef.current === selectedProcess.id) return;
     loadedProcessIdRef.current = selectedProcess.id;
+    manualView.current = false;
     setOutlineOpen(false);
     fromOutline.current = false;
     revisionRef.current = 0;
@@ -989,6 +1003,7 @@ export function ProcessesPage({
   }
 
   function applyAutomaticLayout() {
+    manualView.current = false;
     const graph = autoLayout(currentGraph());
     commitGraph(graph, selectedNodeId);
     window.requestAnimationFrame(() => void flowInstance?.fitView({ ...diagramFit(mobile), duration: 260 }));
@@ -1261,6 +1276,14 @@ export function ProcessesPage({
             nodeTypes={processNodeTypes}
             edgeTypes={processEdgeTypes}
             onInit={setFlowInstance}
+            onWheelCapture={event => {
+              if (event.target instanceof Element && event.target.closest(".react-flow__minimap")) manualView.current = true;
+            }}
+            onPointerMoveCapture={event => {
+              if (event.buttons && event.target instanceof Element && event.target.closest(".react-flow__minimap")) manualView.current = true;
+            }}
+            onMoveStart={event => { if (event?.type === "wheel") manualView.current = true; }}
+            onMove={event => { if (event) manualView.current = true; }}
             onNodesChange={(changes: NodeChange<ProcessFlowNode>[]) => {
               const nextNodes = applyNodeChanges(changes, nodesRef.current);
               const removedIds = new Set(changes.filter((change) => change.type === "remove").map((change) => change.id));
@@ -1376,9 +1399,12 @@ export function ProcessesPage({
             colorMode="light"
             proOptions={{ hideAttribution: true }}
           >
-            <ProcessViewportFit processId={selectedProcessId} mobile={mobile} />
+            <ProcessViewportFit processId={selectedProcessId} mobile={mobile} manual={manualView} />
             <Background color="#d3ded9" gap={22} size={1} />
-            <Controls showInteractive={false} fitViewOptions={diagramFit(mobile)} />
+            <Controls showInteractive={false} fitViewOptions={diagramFit(mobile)}
+              onZoomIn={() => { manualView.current = true; }}
+              onZoomOut={() => { manualView.current = true; }}
+              onFitView={() => { manualView.current = false; }} />
             {mobile ? null : <MiniMap pannable zoomable maskColor="rgb(245 247 248 / 72%)" />}
             {canDesign && <Panel position="bottom-center" className="process-canvas-hint">
               <span>Соединяйте выход шага со входом следующего · </span><button type="button" onClick={openNodePicker}>Добавить шаг <kbd>⇧ A</kbd></button>
