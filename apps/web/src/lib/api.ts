@@ -8,6 +8,7 @@ import type {
   A2AEndpointSecret,
   A2ARemote,
   A2AOutboundInvocationResponse,
+  A2AOutboundTaskSummary,
   A2ASnapshot,
   Agent,
   ApprovalDecisionInput,
@@ -261,6 +262,14 @@ export const api = {
     }),
   overview: (signal?: AbortSignal) => request<Overview>("/overview", { signal }, false),
   a2a: (signal?: AbortSignal) => request<A2ASnapshot>("/a2a", { signal }),
+  localOutboundTask: async (id: string, signal: AbortSignal): Promise<A2AOutboundTaskSummary> => {
+    const response = await authorizedFetch("/a2a/outbound-tasks/" + encodeURIComponent(id),
+      { signal, redirect: "error", cache: "no-store" });
+    if (response.status !== 200 || response.headers.has("content-range")) {
+      throw new ApiError(response.status, "Не удалось получить запись вызова A2A");
+    }
+    return response.json();
+  },
   createA2AEndpoint: (payload: SaveA2AEndpointRequest) =>
     request<A2AEndpointSecret>("/a2a/endpoints", { method: "POST", body: JSON.stringify(payload) }),
   updateA2AEndpoint: (endpointId: string, payload: SaveA2AEndpointRequest) =>

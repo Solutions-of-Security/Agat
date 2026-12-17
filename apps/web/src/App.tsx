@@ -61,6 +61,7 @@ export default function App() {
   const requestAction = useActionDialog();
   const [overview, setOverview] = useState<Overview | null>(null);
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
+  const [outboundTaskId, setOutboundTaskId] = useState(() => routeFromLocation().outboundTaskId);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => routeFromLocation().runId);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(() => routeFromLocation().approvalId);
   const [approvalHistory, setApprovalHistory] = useState(() => routeFromLocation().approvalHistory === true);
@@ -163,6 +164,8 @@ export default function App() {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setActiveProjectId(projectId);
     setCurrentProjectId(projectId);
+    setOutboundTaskId(undefined);
+    setA2ACreateRequest(0);
     setError(null);
     setSelectedRunId(null);
     setCreatedProcessId(null);
@@ -195,6 +198,11 @@ export default function App() {
 
   useEffect(() => subscribeToAdminTokenRequests(setAdminTokenDialogOpen), []);
 
+  // A click during lazy loading belongs to this visit to the registry.
+  useEffect(() => {
+    if (activeView !== "a2a" || outboundTaskId !== undefined) setA2ACreateRequest(0);
+  }, [activeView, outboundTaskId]);
+
   useEffect(() => {
     let sequence = 0;
     let pendingHash: string | null = null;
@@ -214,6 +222,7 @@ export default function App() {
         return;
       }
       setActiveView(route.view);
+      setOutboundTaskId(route.outboundTaskId);
       setApprovalHistory(route.approvalHistory === true);
       setProcessDialogOpen(route.view === "processes" && new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report");
       setRunDetailOpen(route.runId !== null);
@@ -253,6 +262,7 @@ export default function App() {
     setRunDetailOpen(false);
     setApprovalHistory(false);
     setActiveView(view);
+    setOutboundTaskId(undefined);
     window.history.pushState(null, "", formatAppRoute(view));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [overview?.approvals, overview?.runs, selectedApprovalId]);
@@ -569,7 +579,7 @@ export default function App() {
       ? "process"
       : activeView === "tools" && canDesign
         ? "mcp"
-        : activeView === "a2a" && canDesign
+        : activeView === "a2a" && canDesign && outboundTaskId === undefined
           ? "a2a"
           : (activeView === "overview" || activeView === "runs") && canCreateRuns
             ? "run"
@@ -767,6 +777,9 @@ export default function App() {
           {activeView === "a2a" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем A2A adapter</strong></div>}>
               <A2APage
+                key={currentProjectId}
+                outboundTaskId={outboundTaskId}
+                canViewModels={canAccessView("models", roles)}
                 projectId={currentProjectId}
                 agents={overview.agents}
                 collections={overview.knowledge.collections}

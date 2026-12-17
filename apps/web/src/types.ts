@@ -2019,7 +2019,7 @@ export interface A2AOutboundTaskSummary {
   remoteTaskId: string | null;
   contextId: string;
   clientMessageId: string;
-  state: A2ATaskState;
+  state: A2ATaskState | "AGAT_OUTCOME_UNKNOWN";
   traceId: string;
   delegated: boolean;
   actor: string;

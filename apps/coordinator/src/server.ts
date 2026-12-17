@@ -1316,6 +1316,17 @@ export function createCoordinatorServer(
         return;
       }
 
+      // Local receipt lookup must not contact the remote (including OAuth)
+      // or replace the last confirmed state, even when outbound is enabled.
+      const localOutboundId = routeParam(pathname, /^\/api\/v1\/a2a\/outbound-tasks\/([^/]+)$/);
+      if (request.method === "GET" && localOutboundId) {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        const task = store.getA2AOutboundTask(localOutboundId, auth.projectId);
+        if (!task) throw new HttpError(404, "Исходящая задача A2A не найдена");
+        json(response, 200, task);
+        return;
+      }
+
       if (request.method === "POST" && pathname === "/api/v1/a2a/endpoints") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const body = await readJson<CreateA2AEndpointInput>(request);

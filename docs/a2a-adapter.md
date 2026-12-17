@@ -166,6 +166,7 @@ POST   /api/v1/a2a/remotes
 PATCH  /api/v1/a2a/remotes/:remoteId
 DELETE /api/v1/a2a/remotes/:remoteId
 POST   /api/v1/a2a/remotes/:remoteId/message:send
+GET    /api/v1/a2a/outbound-tasks/:outboundTaskId
 GET    /api/v1/a2a/remotes/:remoteId/outbound-tasks/:outboundTaskId
 POST   /api/v1/a2a/remotes/:remoteId/outbound-tasks/:outboundTaskId:cancel
 ```
@@ -177,6 +178,10 @@ POST   /api/v1/a2a/remotes/:remoteId/outbound-tasks/:outboundTaskId:cancel
 - outbound polling: все read roles;
 - outbound cancel: `admin/designer/operator`;
 - все выборки и mutations project-scoped.
+
+Сохранённые сведения о вызове доступны на чтение через `GET /api/v1/a2a/outbound-tasks/:outboundTaskId` в активном проекте. Метод возвращает те же поля, что и элемент `outboundTasks` в реестре. Он не читает содержимое сообщения и ответа в открытом виде, не обменивает токен и не опрашивает удалённого агента. Последние сто вызовов ограничивают только список. Отдельную запись можно получить, пока она хранится в проекте, даже если подключение отключено. Ненайденная задача возвращает 404. Для межпроектной ссылки нет автоматического переключения проекта.
+
+Запрос с сегментом `/remotes/:remoteId/` опрашивает поставщика и может изменить сохранённое состояние. Для [сверки квитанции](./a2a-agent.md#сверка-вызова) сначала используйте локальное чтение.
 
 Endpoint bearer используется только на `/a2a/v1`; он не заменяет OIDC/dashboard token и не даёт доступ к `/api/v1`.
 

@@ -634,6 +634,12 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(delegatedRemote.tokenEndpointOrigin, issuer);
     assert.equal(JSON.stringify(delegatedRemote).includes("client-super-secret"), false);
 
+    const delegated = store.getA2ARemoteConnection(delegatedRemote.id, "default")!;
+    const existing = store.recordA2AOutboundTask(delegated, {
+      message: { messageId: "delegated-lookup", parts: [{ text: "private-request-text" }] },
+    }, { task: { id: "remote-ref", status: {state:"TASK_STATE_WORKING"}, metadata:{text:"private-response-text"} } },
+    { subject:"oidc-user", display:"Designer" }, true);
+
     const deniedReplacement = await fetch(`${remotesUrl}/${delegatedRemote.id}`, {
       method: "PATCH",
       headers: { authorization: designerAuthorization, "content-type": "application/json" },
@@ -650,6 +656,19 @@ describe("A2A 1.4 interoperability", () => {
     const toggledRemote = await allowedToggle.json() as A2ARemoteConnection;
     assert.equal(toggledRemote.enabled, false);
     assert.equal(toggledRemote.tokenEndpointOrigin, issuer);
+    const receiptUrl = `http://127.0.0.1:${coordinatorPort}/api/v1/a2a/outbound-tasks/${existing.id}`;
+    assert.equal((await fetch(receiptUrl)).status, 401);
+    const deniedRead = await fetch(receiptUrl, {
+      headers: { authorization: designerAuthorization, "x-agat-project-id": "isolated" },
+    });
+    assert.equal(deniedRead.status, 403);
+    const allowedRead = await fetch(receiptUrl, {headers:{authorization:designerAuthorization}});
+    assert.equal(allowedRead.status, 200);
+    const receipt = await allowedRead.json() as Record<string, unknown>;
+    assert.equal(receipt.id, existing.id);
+    assert.equal(receipt.remoteTaskId, "remote-ref");
+    assert.equal(receipt.delegated, true);
+    assert.doesNotMatch(JSON.stringify(receipt), /client-super-secret|private-request-text|private-response-text/);
 
     const creationAudit = store.listEvents(0, 1_000).find((event) =>
       event.type === "a2a.remote.created" && event.data?.remoteId === delegatedRemote.id
@@ -752,8 +771,22 @@ describe("A2A 1.4 interoperability", () => {
       }),
     });
     assert.equal(invokeResponse.status, 200);
-    const invoked = await invokeResponse.json() as { outboundTask: { remoteTaskId: string } };
+    const invoked = await invokeResponse.json() as { outboundTask: { id: string; remoteTaskId: string } };
     assert.equal(invoked.outboundTask.remoteTaskId, "http-peer-task");
+    const localUrl = dashboardBase + "/a2a/outbound-tasks/" + invoked.outboundTask.id;
+    const saved = store.getA2AOutboundTask(invoked.outboundTask.id)!;
+    const local = await fetch(localUrl);
+    assert.equal(local.status, 200);
+    assert.deepEqual(await local.json(), saved);
+    assert.deepEqual(Object.keys(saved).sort(), ["actor", "clientMessageId", "contextId", "createdAt", "delegated",
+      "id", "remoteId", "remoteName", "remoteTaskId", "state", "traceId", "updatedAt"]);
+    store.createProject({ name: "Isolated", id: "isolated" });
+    const missing = await fetch(localUrl + "-missing");
+    const outside = await fetch(localUrl, { headers: { "x-agat-project-id": "isolated" } });
+    assert.equal(missing.status, 404);
+    assert.equal(outside.status, 404);
+    assert.deepEqual(await outside.json(), await missing.json());
+    assert.deepEqual(store.getA2AOutboundTask(invoked.outboundTask.id), saved);
 
     const inboundBase = `http://127.0.0.1:${coordinatorPort}/a2a/v1/endpoints/${endpoint.id}`;
     const sendResponse = await fetch(`${inboundBase}/message:send`, {

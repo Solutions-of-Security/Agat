@@ -36,6 +36,8 @@ export interface AppRoute {
   runId: string | null;
   approvalId: string | null;
   approvalHistory?: true;
+  // Undefined opens the registry. Null keeps an invalid link separate from it.
+  outboundTaskId?: string | null;
 }
 
 export const approvalHistoryRoute = "#approvals?history=1";
@@ -84,10 +86,23 @@ export function workspaceCapabilities(user: AuthUser | null) {
   };
 }
 
+export function outboundTaskRoute(id: string): string {
+  return "#a2a?outbound=" + encodeURIComponent(id);
+}
+
 export function parseAppRoute(hash: string): AppRoute {
   const [rawView = "", rawRunId, rawApprovalId, ...rest] = hash.split("?", 1)[0]!.replace(/^#\/?/, "").split("/");
   const view = rawView as ViewId;
   const knownView = Object.prototype.hasOwnProperty.call(viewMeta, view) ? view : "overview";
+  if (knownView === "a2a" && hash.includes("?")) {
+    const ids = new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).getAll("outbound");
+    if (ids.length) {
+      const id = ids[0]!;
+      const valid = ids.length === 1 && rawRunId === undefined &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+      return { view: "a2a", runId: null, approvalId: null, outboundTaskId: valid ? id : null };
+    }
+  }
   if (knownView === "approvals" && !rawRunId && new URLSearchParams(hash.split("?")[1]).get("history") === "1") {
     return { view: "approvals", runId: null, approvalId: null, approvalHistory: true };
   }
