@@ -8,12 +8,28 @@ export interface ScenarioPreflightInput {
   trigger?: ScenarioTrigger;
 }
 
+/** Internal metadata, intentionally omitted by JSON serialization of the schedule API. */
+export const scheduleEvidence = Symbol("scheduleEvidence");
+export interface ScheduleEvidence {
+  [scheduleEvidence]?: { revision: string; recentRunIds: string[] };
+}
+
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+
+export function scheduleDelivery(header: unknown) {
+  if (typeof header !== "string" || header.length !== 73) return undefined;
+  const [revision, runId] = header.split(":");
+  return revision && runId && uuid.test(revision) && uuid.test(runId) ? { revision, runId } : undefined;
+}
+
 export interface ScenarioPreflightContext {
   deployment?: DeploymentSnapshot;
   runtime: { mode: "database" | "temporal"; connected: boolean };
   mcpEnabled: boolean;
   sandbox?: { available: boolean; networkPolicyEnforced: boolean } | null;
-  schedule?: { paused: boolean; nextActionTimes: string[]; knowledgeCollectionIds?: string[] } | null;
+  schedule?: (ScheduleEvidence & { paused: boolean; nextActionTimes: string[]; knowledgeCollectionIds?: string[] }) | null;
+  /** Only the authenticated scheduled-start Activity can identify its own delivery. */
+  delivery?: { revision: string; runId: string };
   scheduleError?: boolean;
   /** Server-only advisory snapshot read with system credentials before a tenant transaction. */
   fleet?: { projectId: string; eligibleWorkerIds: string[]; activeTasks: number };

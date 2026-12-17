@@ -69,6 +69,11 @@ function scheduledRequestKey(activityId?: string): string {
 
 async function scheduledProcessRequest(input: ScheduledProcessWorkflowInput, action: "scheduled-start" | "scheduled-cancel", key: string): Promise<Response> {
   assertConfiguration();
+  // Keep the existing body and request key stable across worker upgrades.
+  // This evidence belongs to the parent Run, not to an Activity attempt.
+  const runId = activityInfo().workflowExecution?.runId;
+  const delivery = action === "scheduled-start" && input.scheduleRevision && runId
+    ? input.scheduleRevision + ":" + runId : undefined;
   try {
     return await fetch(
       `${coordinatorUrl}/api/v1/internal/processes/${encodeURIComponent(input.processId)}/${action}`,
@@ -79,6 +84,7 @@ async function scheduledProcessRequest(input: ScheduledProcessWorkflowInput, act
           "content-type": "application/json",
           "x-agat-temporal-token": internalToken,
           "idempotency-key": key,
+          ...(delivery ? { "x-agat-schedule-delivery": delivery } : {}),
         },
         body: JSON.stringify({
           projectId: input.projectId,

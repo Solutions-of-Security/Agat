@@ -1,4 +1,8 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+
+import { scheduleEvidence, type ScheduleEvidence } from "./scenario-preflight.js";
 
 import {
   Client,
@@ -32,6 +36,12 @@ export interface ProcessRuntimeSnapshot {
   tls: boolean;
 }
 
+export class ScheduleUpdateConflictError extends Error {
+  constructor() {
+    super("Расписание изменилось во время сохранения. Проверьте текущие настройки перед повтором.");
+  }
+}
+
 export interface ProcessScheduleInput {
   processId: string;
   projectId: string;
@@ -46,7 +56,7 @@ export interface ProcessScheduleInput {
   knowledgeCollectionIds: string[];
 }
 
-export interface ProcessScheduleSnapshot {
+export interface ProcessScheduleSnapshot extends ScheduleEvidence {
   scheduleId: string;
   processId: string;
   projectId: string;
@@ -159,6 +169,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
   async upsertProcessSchedule(input: ProcessScheduleInput): Promise<ProcessScheduleSnapshot> {
     const scheduleId = processScheduleId(input.processId);
     const definition = processScheduleDefinition(input, this.taskQueue);
+    let expectedRevision: string = definition.action.args[0]!.scheduleRevision;
     const handle = this.client.schedule.getHandle(scheduleId);
     try {
       await this.client.schedule.create({
@@ -172,20 +183,48 @@ class TemporalProcessRuntime implements ProcessRuntime {
       });
     } catch (error) {
       if (!(error instanceof ScheduleAlreadyRunning)) throw error;
-      const existing = await handle.describe();
-      if (!processScheduleBelongsTo(existing, input.processId, input.projectId)) {
-        throw new Error(`Temporal Schedule ${scheduleId} уже занят другим владельцем`);
+      const current = await handle.describe();
+      const owner = (snapshot: ScheduleDescription) => {
+        if (!processScheduleBelongsTo(snapshot, input.processId, input.projectId)) {
+          throw new Error(`Temporal Schedule ${scheduleId} уже занят другим владельцем`);
+        }
+      };
+      owner(current);
+      const previous = current.action.args![0] as ProcessScheduleInput & { scheduleRevision?: string };
+      const { scheduleRevision, paused: _paused, ...before } = previous;
+      const { paused: _nextPaused, ...after } = input;
+      if (typeof scheduleRevision === "string" && current.action.taskQueue === this.taskQueue
+        && current.action.workflowType === definition.action.workflowType && isDeepStrictEqual(before, after)) {
+        expectedRevision = scheduleRevision;
+        // The SDK's handle.update() has no compare-and-swap. Never write an
+        // old revision back over a concurrent edit, even on a pause/resume.
+        if (current.state.paused !== input.paused) {
+          const { schedule, conflictToken } = current.raw;
+          if (!schedule || !conflictToken?.length) throw new Error("Temporal не подтвердил версию расписания");
+          await this.client.workflowService.updateSchedule({
+            namespace: this.namespace, scheduleId, conflictToken, requestId: randomUUID(),
+            identity: this.client.options.identity,
+            schedule: { ...schedule, state: { ...schedule.state, paused: input.paused, notes: definition.state.note } },
+          });
+        }
+      } else {
+        // Every replacement has a fresh identity, including legacy migrations.
+        await handle.update((latest) => {
+          owner(latest);
+          return definition;
+        });
       }
-      await handle.update(() => ({
-        ...definition,
-        state: {
-          paused: input.paused,
-          note: input.paused ? "Приостановлено оператором АГАТ" : "Управляется АГАТ",
-        },
-      }));
     }
     const description = await handle.describe();
-    return scheduleSnapshot(description, input.processId, input.projectId);
+    if (!processScheduleBelongsTo(description, input.processId, input.projectId)) {
+      throw new Error("Владелец расписания изменился");
+    }
+    const saved = scheduleSnapshot(description, input.processId, input.projectId);
+    // A stale token can result in a no-op response. Verify the actual state.
+    if (saved[scheduleEvidence]?.revision !== expectedRevision || saved.paused !== input.paused) {
+      throw new ScheduleUpdateConflictError();
+    }
+    return saved;
   }
 
   async deleteProcessSchedule(processId: string, projectId: string): Promise<boolean> {
@@ -363,6 +402,7 @@ export function processScheduleDefinition(input: ProcessScheduleInput, taskQueue
       workflowType: "agatScheduledProcessWorkflow",
       taskQueue,
       args: [{
+        scheduleRevision: randomUUID(),
         processId: input.processId,
         projectId: input.projectId,
         input: input.input,
@@ -405,13 +445,17 @@ function processScheduleBelongsTo(
   return identity.processId === processId && identity.projectId === projectId;
 }
 
+// Stable protobuf value of temporal.api.enums.v1.WorkflowExecutionStatus.
+// The high-level client projects only the Run ID, dropping the status.
+const WORKFLOW_EXECUTION_STATUS_COMPLETED = 2;
+
 function scheduleSnapshot(
   description: ScheduleDescription,
   expectedProcessId: string,
   expectedProjectId: string,
 ): ProcessScheduleSnapshot {
   const actionInput = description.action.type === "startWorkflow"
-    ? description.action.args?.[0] as Partial<ProcessScheduleInput> | undefined
+    ? description.action.args?.[0] as (Partial<ProcessScheduleInput> & { scheduleRevision?: string }) | undefined
     : undefined;
   const processId = typeof actionInput?.processId === "string" ? actionInput.processId : expectedProcessId;
   const projectId = typeof actionInput?.projectId === "string" ? actionInput.projectId : expectedProjectId;
@@ -420,6 +464,14 @@ function scheduleSnapshot(
     ? actionInput.kind
     : "interval";
   return {
+    ...(typeof actionInput?.scheduleRevision === "string" ? {
+      [scheduleEvidence]: {
+        revision: actionInput.scheduleRevision,
+        recentRunIds: (description.raw.info?.recentActions ?? []).flatMap(item =>
+          item.startWorkflowStatus === WORKFLOW_EXECUTION_STATUS_COMPLETED && item.startWorkflowResult?.runId
+            ? [item.startWorkflowResult.runId] : []),
+      },
+    } : {}),
     scheduleId: description.scheduleId,
     processId,
     projectId,

@@ -17,6 +17,8 @@ export interface ProcessWorkflowInput {
 }
 
 export interface ScheduledProcessWorkflowInput {
+  /** Older schedules and workflow histories have no revision. */
+  scheduleRevision?: string;
   processId: string;
   projectId: string;
   input: string;

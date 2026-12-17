@@ -51,7 +51,7 @@ import { exportProcessBpmn as serializeProcessBpmn, importProcessBpmn as parsePr
 import { diffProcessDocuments } from "./process-versioning.js";
 import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process-catalog.js";
 import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
-import { recoveryLink, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
+import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
@@ -11537,19 +11537,31 @@ export class AgatStore {
     // A completed local run does not verify Temporal (or vice versa). Live
     // connectivity governs admission only and must not reset past evidence.
     const runtime = context.runtime.mode;
-    const fingerprint = sha256Text(JSON.stringify({ processId, version, runtime, graphs, trigger: context.executionTrigger ?? trigger, ids,
+    const source = context.executionTrigger ?? trigger;
+    const schedule = source.kind === "schedule" && !context.scheduleError ? context.schedule?.[scheduleEvidence] : undefined;
+    const delivery = context.executionTrigger?.kind === "schedule" ? context.delivery : undefined;
+    if (trigger.kind === "schedule" && context.schedule && !context.scheduleError && !schedule) {
+      notices.push("Расписание создано без отметки версии. Сохраните его заново и дождитесь завершения нового запуска для подтверждения доставки.");
+    }
+    const scope = sha256Text(JSON.stringify({ processId, version, runtime, graphs, trigger: source, ids,
+      scheduleRevision: source.kind === "schedule" ? (delivery?.revision ?? schedule?.revision ?? null) : undefined,
       deployment: context.deployment ? { contractVersion: context.deployment.contractVersion, profile: context.deployment.profile,
         authenticationMode: context.deployment.authentication.mode, stateStore: context.deployment.stateStore } : undefined,
       agents: snapshots.map(({ capturedAt: _captured, source: _source, ...snapshot }) => snapshot),
       knowledge: knowledge.map((row) => ({ id: row.id, model: row.embedding_model, updatedAt: row.updated_at })), documents, tools: tools.signatures, httpCredentials }));
-    const evidence = processId && version !== null ? (this.db.prepare(`SELECT e.data_json, pi.id, pi.run_id, pi.completed_at FROM events e JOIN process_instances pi ON pi.run_id = e.run_id
+    // Only a parent Run reported by this Schedule can confirm delivery.
+    // Keep the API fingerprint stable across ticks and persist only a digest.
+    const receipt = (runId: string) => sha256Text(scope + ":" + runId);
+    const fingerprint = delivery ? receipt(delivery.runId) : scope;
+    const eligible = new Set(source.kind === "schedule" ? (schedule?.recentRunIds.map(receipt) ?? []) : [scope]);
+    const evidence = processId && version !== null && eligible.size ? (this.db.prepare(`SELECT e.data_json, pi.id, pi.run_id, pi.completed_at FROM events e JOIN process_instances pi ON pi.run_id = e.run_id
       JOIN runs r ON r.id = pi.run_id WHERE e.type = 'process.scenario.started' AND r.project_id = ? AND pi.process_id = ?
       AND pi.process_version = ? AND pi.runtime = ? AND pi.status = 'completed'
       AND (pi.runtime = 'database' OR EXISTS (
         SELECT 1 FROM events observed WHERE observed.run_id = pi.run_id AND observed.type = 'process.scenario.temporal_observed'
       )) ORDER BY pi.completed_at DESC`)
       .all(project, processId, version, runtime) as Row[])
-      .find((row) => parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint === fingerprint) : undefined;
+      .find((row) => eligible.has(parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint ?? "")) : undefined;
     const verification = evidence ? { runtime, instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
     const queueable = processId !== null && !blockers.some((item) => item.blocks === "queue");
