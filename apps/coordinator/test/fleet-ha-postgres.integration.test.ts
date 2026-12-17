@@ -17,6 +17,7 @@ import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-pro
 import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
+import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
@@ -96,14 +97,25 @@ async function startCoordinatorProcess(env: NodeJS.ProcessEnv) {
   };
   try {
     const port = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Coordinator startup exceeded 30 seconds")), 30_000);
-      const fail = () => { clearTimeout(timer); reject(new Error(`Coordinator startup failed: ${diagnostic.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "<redacted>").slice(-1000)}`)); };
+      // A default 30s SQL timeout can finish after the parent startup deadline.
+      // Give stderr a short grace period, but never accept late readiness.
+      const deadline = performance.now() + 30_000;
+      const fail = () => {
+        clearTimeout(timer);
+        const status = performance.now() >= deadline ? "exceeded 30 seconds" : "failed";
+        reject(new Error(`Coordinator startup ${status} (${startupDiagnostic(diagnostic)})`));
+      };
+      const timer = setTimeout(fail, 40_000);
       child.once("error", fail); child.once("close", fail);
       child.stderr.on("data", (chunk: string) => { diagnostic = (diagnostic + chunk).slice(-8192); });
       child.stdout.on("data", (chunk: string) => {
         diagnostic = (diagnostic + chunk).slice(-8192);
         const match = /АГАТ слушает http:\/\/127\.0\.0\.1:(\d+)/.exec(diagnostic);
-        if (match) { clearTimeout(timer); resolve(Number(match[1])); }
+        if (match) {
+          if (performance.now() >= deadline) return fail();
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        }
       });
     });
     assert.ok(port > 0);
@@ -687,6 +699,31 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         () => locker.query("ROLLBACK").catch(() => {}), () => Promise.all(requests), () => locker.end(),
         ...children.map(child => () => child.stop()), () => first.close(), () => fs.rmSync(artifacts, { recursive: true, force: true }),
       );
+    }
+  });
+
+  it("starts another replica without rewriting already assigned built-in agents", async () => {
+    const id = "bootstrap-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-bootstrap-"));
+    const first = store(id + "-a", dir);
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    let child: Awaited<ReturnType<typeof startCoordinatorProcess>> | undefined;
+    try {
+      await locker.connect();
+      await locker.query("BEGIN");
+      const read = "SELECT id, xmin::text AS version FROM agents WHERE is_builtin = 1 AND project_id = '__system__' ORDER BY id";
+      const rows = await locker.query(read + " FOR NO KEY UPDATE");
+      assert.ok(rows.rows.length > 0);
+      child = await startCoordinatorProcess(coordinatorProcessEnvironment(id + "-b", dir, {
+        AGAT_POSTGRES_STATEMENT_TIMEOUT_MS: "1000",
+      }));
+      assert.ok(child.port > 0);
+      assert.deepEqual((await locker.query(read)).rows, rows.rows);
+    } finally {
+      await locker.end();
+      await child?.stop();
+      first.close();
+      fs.rmSync(dir, {recursive: true, force: true});
     }
   });
 

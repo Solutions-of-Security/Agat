@@ -2767,8 +2767,8 @@ export class AgatStore {
     const timestamp = nowIso();
     this.db.prepare("INSERT INTO projects(id, name, created_at, updated_at) VALUES ('default', 'Основной проект', ?, ?) ON CONFLICT(id) DO NOTHING")
       .run(timestamp, timestamp);
-    this.db.exec("UPDATE agents SET is_builtin = 1 WHERE id IN ('collector', 'analyst', 'editor');");
-    this.db.exec("UPDATE agents SET project_id = '__system__' WHERE is_builtin = 1 OR id = '__agat_system__';");
+    this.db.exec("UPDATE agents SET is_builtin = 1 WHERE is_builtin <> 1 AND id IN ('collector', 'analyst', 'editor');");
+    this.db.exec("UPDATE agents SET project_id = '__system__' WHERE project_id <> '__system__' AND (is_builtin = 1 OR id = '__agat_system__');");
     const runsWithoutTrace = this.db.prepare("SELECT id FROM runs WHERE trace_id = '' OR root_span_id = ''").all() as Row[];
     const updateRunTrace = this.db.prepare("UPDATE runs SET trace_id = ?, root_span_id = ? WHERE id = ?");
     for (const run of runsWithoutTrace) {
@@ -3790,8 +3790,8 @@ export class AgatStore {
   private seedAgents(): void {
     const timestamp = nowIso();
     const insert = this.db.prepare(`
-      INSERT INTO agents(id, name, role, system_prompt, model, is_builtin, created_at, updated_at)
-      VALUES (?, ?, ?, ?, NULL, 1, ?, ?) ON CONFLICT(id) DO NOTHING
+      INSERT INTO agents(id, name, role, system_prompt, model, is_builtin, project_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NULL, 1, '__system__', ?, ?) ON CONFLICT(id) DO NOTHING
     `);
 
     const agents = [
@@ -3834,7 +3834,12 @@ export class AgatStore {
     for (const agent of agents) {
       insert.run(agent.id, agent.name, agent.role, agent.prompt, timestamp, timestamp);
     }
-    this.db.exec("UPDATE agents SET project_id = '__system__' WHERE is_builtin = 1 OR id IN ('__agat_system__', '__agat_eval_judge__');");
+    // Repair legacy rows only. Rewriting every built-in at each replica
+    // startup would wait for unrelated row locks and change tuple versions.
+    this.db.exec(`
+      UPDATE agents SET project_id = '__system__'
+      WHERE project_id <> '__system__' AND (is_builtin = 1 OR id IN ('__agat_system__', '__agat_eval_judge__'))
+    `);
   }
 
   private ensureAllPromptRegistries(): void {
