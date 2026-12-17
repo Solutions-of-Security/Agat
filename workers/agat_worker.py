@@ -632,6 +632,24 @@ def _embedding_items(raw: bytes, model: str, budget: EmbeddingBudget, count: int
     return data
 
 
+def _same_table_extraction(hits: list[dict[str, Any]]) -> bool:
+    """Only combine identical notices for one revision of one uploaded table."""
+    if len(hits) < 2:
+        return False
+    fields = ("projectId", "collectionId", "documentId", "documentSha256", "originalSha256", "documentName")
+    provenance = [hit.get("provenance") for hit in hits if isinstance(hit, dict)]
+    if len(provenance) != len(hits) or any(not isinstance(p, dict) for p in provenance):
+        return False
+    first = provenance[0]
+    extraction = first.get("extraction")
+    if (not isinstance(extraction, dict) or extraction.get("profile") not in ("csv-values.v1", "xlsx-values.v1")
+            or not extraction.get("extractionRevision") or not extraction.get("reportSha256")
+            or not all(isinstance(first.get(k), str) and first[k] for k in fields)):
+        return False
+    return all(all(p.get(k) == first.get(k) for k in (*fields, "sourceUri", "extraction"))
+               for p in provenance[1:])
+
+
 class LocalModelClient:
     def __init__(
         self,
@@ -851,6 +869,9 @@ class LocalModelClient:
         sections: list[str] = []
         if hits:
             formatted_hits: list[str] = []
+            common_table = not lease.get("dataPolicy") and _same_table_extraction(hits)
+            shared_notice = ""
+            original_length = 0
             markers: set[str] = set()
             for hit in hits:
                 if not isinstance(hit, dict):
@@ -876,8 +897,18 @@ class LocalModelClient:
                         f"дополнительных текстовых частей вне извлечения: {omitted_parts if omitted_parts is not None else 'не оценивалось'}. "
                         "Не делай выводов о пропущенных страницах, изображениях или частях документа."
                     )
-                formatted_hits.append(f"[{marker}] {document_name}{source}{extraction_notice}\n{content}")
+                heading = f"[{marker}] {document_name}{source}"
+                # Keep the admission limit on the original, ungrouped evidence.
+                original_length += (2 if formatted_hits else 0) + len(heading) + len(extraction_notice) + 1 + len(content)
+                if original_length > 50_000:
+                    raise ContextLimitExceeded("retrieval_hits")
+                if common_table:
+                    shared_notice = extraction_notice
+                    extraction_notice = ""
+                formatted_hits.append(f"{heading}{extraction_notice}\n{content}")
             knowledge_text = "\n\n".join(formatted_hits)
+            if shared_notice:
+                knowledge_text = f"Все фрагменты взяты из одного файла.{shared_notice}\n\n{knowledge_text}"
             if len(knowledge_text) > 50_000:
                 raise ContextLimitExceeded("retrieval_hits")
             sections.append("Локальная база знаний:\n\n" + knowledge_text)

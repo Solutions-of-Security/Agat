@@ -11,6 +11,13 @@ import { rankKnowledgeCandidates } from "../src/knowledge-ranking.js";
 import { extractCsv, chunkTabularKnowledgeText } from "../src/knowledge-tables.js";
 import { checkSelectedCells, selectionSample } from "./knowledge-table-selection-fixtures.js";
 
+test("the large pilot inputs keep the same original file digests across runs", () => {
+  assert.equal(createHash("sha256").update(selectionSample("csv").bytes).digest("hex"),
+    "923a0e119104e5a1d9dc29598d5a16d7d9647ba880c8ff0768341ce6809dc49e");
+  assert.equal(createHash("sha256").update(selectionSample("xlsx").bytes).digest("hex"),
+    "b4cf49ee8b55b7882cd5b1a44c4134227669d85ba978d15625867d5f14bd6969");
+});
+
 for (const format of ["csv", "xlsx"] as const) {
   test(`selects all nine cells in three ${format} hits from the bottom of the cosine ranking`, async t => {
     const dir = mkdtempSync(path.join(tmpdir(), "agat-table-recall-"));

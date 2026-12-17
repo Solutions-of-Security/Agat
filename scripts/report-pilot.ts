@@ -16,7 +16,7 @@ const help = `npm run report:pilot -- COMMAND
   serve STATE VAULT PORT | worker VAULT PORT MODEL EMBEDDING [LOOPBACK_API_URL]
   backup STATE VAULT NEW_SNAPSHOT --stopped
   upgrade|restore|rollback SNAPSHOT SHA256 VAULT NEW_STATE --stopped
-  id | collection NAME EMBEDDING | upload COLLECTION FILE
+  id | collection [--compact-table] NAME EMBEDDING | upload COLLECTION FILE
   install [--single|--table] [--usage REQUEST_UUID] MODEL COLLECTION... | activate VERSION EXPECTED_ACTIVE_SHA256 | health
   start REQUEST_UUID REQUEST.json | repeat REQUEST_UUID REQUEST.json PREVIOUS.json
   status RUN | inspect RUN NEW_PRIVATE_FILE | approve STAGE | reject STAGE REASON_FILE
@@ -148,8 +148,12 @@ export async function reportPilot(args: string[], supplied?: AgatApiClient): Pro
       count(1); if (!/^rf-[a-f0-9]{64}$/.test(first)) throw usage();
       return api.request("DELETE", "/knowledge/memory/" + first);
     case "collection": {
-      count(2);
-      const { id } = await post<{id: string}>("/knowledge/collections", { name: first, embeddingModel: second });
+      const compact = first === "--compact-table";
+      count(compact ? 3 : 2);
+      const [name, embeddingModel] = compact ? [second, third] : [first, second];
+      if ([name, embeddingModel].some(value => !value.trim() || value.trimStart().startsWith("--"))) throw usage();
+      const { id } = await post<{id: string}>("/knowledge/collections", { name, embeddingModel,
+        ...(compact ? { chunkSize: 400, chunkOverlap: 80, topK: 3 } : {}) });
       return { collectionId: id };
     }
     case "upload": {
