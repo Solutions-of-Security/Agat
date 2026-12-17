@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "report-pilot.table-pairs.v1",
+  "dataset": "development",
+  "exposure": "public_synthetic",
+  "inputs": [
+    {
+      "suite": "table-csv",
+      "sourceSha256": "923a0e119104e5a1d9dc29598d5a16d7d9647ba880c8ff0768341ce6809dc49e",
+      "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472"
+    },
+    {
+      "suite": "table-xlsx",
+      "sourceSha256": "b4cf49ee8b55b7882cd5b1a44c4134227669d85ba978d15625867d5f14bd6969",
+      "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4"
+    }
+  ],
+  "pack": {
+    "version": 4,
+    "manifestSha256": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e"
+  },
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+    },
+    {
+      "name": "embeddinggemma:latest",
+      "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+    }
+  ],
+  "collection": {
+    "chunkSize": 400,
+    "chunkOverlap": 80,
+    "topK": 3
+  },
+  "limits": {
+    "contextWindow": 16384,
+    "maxOutputTokens": 4096,
+    "runWaitMs": 300000,
+    "tools": 0
+  },
+  "trialsPerInput": 3,
+  "profiles": [
+    "table-rules.v1",
+    "internal-report.table.v1"
+  ],
+  "scope": "numeric_result_and_citations_before_human_decision",
+  "expected": {
+    "status": "ready",
+    "operation": "percent_change",
+    "operands": [
+      8,
+      10
+    ],
+    "result": 25,
+    "valueCells": [
+      "C125",
+      "C370"
+    ]
+  },
+  "success": "all_checks",
+  "groupBy": "inputSha256",
+  "selection": "no_profile_promotion",
+  "qualification": false
+}
