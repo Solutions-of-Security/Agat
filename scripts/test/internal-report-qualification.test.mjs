@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   sha256, loopbackOrigin, temporalAddress, modelIdentity, validateVector,
-  validateIngestion, validateCitations, reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence,
+  validateIngestion, validateCitations, reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence, reportReferenceEvidence,
 } from "../lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -108,6 +108,26 @@ test("original question receipts are bound to this input, role and attempt", () 
   assert.equal(report(input)[2].reportQuestionSha256, input);
   trace.events.push(marker);
   assert.throws(() => report(input), /REPORT_QUESTION_MISMATCH/);
+});
+
+test("history reference receipts belong to the preparing role and exact attempt", () => {
+  const trace = traceFixture();
+  const read = () => reportReferenceEvidence(trace, installation);
+  const data = {kind: "context", phase: "prepared", attempt: 2,
+    transformInputReferenced: true, reportHistoryReferenced: true, text: "private"};
+  const marker = {type: "worker.log", stageId: "stage-c", data};
+  trace.events.push(marker);
+  assert.deepEqual(read(), []);
+  data.attempt = 1;
+  assert.deepEqual(read(), [{role: "reviewer", attempt: 1, reportHistoryReferenced: true}]);
+  data.transformInputReferenced = false;
+  assert.throws(read, /REPORT_HISTORY_MISMATCH/);
+  data.transformInputReferenced = true;
+  marker.stageId = "stage-a";
+  assert.throws(read, /REPORT_HISTORY_MISMATCH/);
+  marker.stageId = "stage-b";
+  trace.events.push(marker);
+  assert.throws(read, /REPORT_HISTORY_MISMATCH/);
 });
 
 test("citations must resolve to both ingested sources on each real model stage", () => {

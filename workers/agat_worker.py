@@ -780,13 +780,19 @@ class LocalModelClient:
         if not self._shares_transform_input(lease) or lease.get("mcpTools"):
             return None
         knowledge = lease["knowledge"]
+        group = knowledge["groups"][0]
+        collections = group.get("collectionIds") if isinstance(group, dict) else None
+        if (len(knowledge["groups"]) != 1 or not isinstance(group, dict)
+                or group.get("embeddingModel") != "embeddinggemma"
+                or not isinstance(collections, list) or len(collections) != 1
+                or not isinstance(collections[0], str) or not collections[0].strip()):
+            return None
         marker = knowledge.get("reportQuestion")
         stage = lease.get("stage")
         agent = lease.get("agent")
         if (not isinstance(marker, dict) or marker.get("profile") != "internal-report.v1"
                 or set(marker) != {"profile", "bytes", "sha256"}
                 or type(marker["bytes"]) is not int or marker["bytes"] <= 0
-                or len(knowledge["groups"]) != 1
                 or not isinstance(stage, dict) or stage.get("processNodeId") not in ("analyst", "reviewer")
                 or not isinstance(agent, dict) or agent.get("runtime") != "single"
                 or not isinstance(agent.get("role"), str) or not agent["role"]):
@@ -800,6 +806,37 @@ class LocalModelClient:
         if hashlib.sha256(question).hexdigest() != marker["sha256"]:
             return None
         return question.decode("utf-8")
+
+    def _report_references(self, lease: dict[str, Any]) -> list[str] | None:
+        """Reference only verbatim repeats in the verified v1 transform sequence."""
+        question = self._report_question(lease)
+        if not question:
+            return None
+        context = lease["context"]
+        count = 3 if lease["stage"]["processNodeId"] == "analyst" else 5
+        digest = lease["knowledge"].get("reportHistorySha256")
+        if len(context) != count or not isinstance(digest, str):
+            return None
+        # Same ordered pairs and UTF-8 representation as the coordinator.
+        sequence = [[row["agentName"], row["output"]] for row in context]
+        wire = json.dumps(sequence, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if hashlib.sha256(wire).hexdigest() != digest:
+            return None
+        texts = [row["output"] for row in context]
+        for index in range(0, count, 2):
+            role = texts[index].partition("\n")[0]
+            previous = texts[index - 1] if index else ""
+            expected = f"{role}\nИсходный вопрос:\n{question}\nПредыдущий результат:\n{previous}"
+            if (not role or (index and not previous) or texts[index] != expected):
+                return None
+            if index < count - 1:
+                texts[index] = role + "\nИсходный вопрос приведён во входных данных."
+                if index:
+                    texts[index] += "\nПредыдущий результат приведён непосредственно выше."
+        # The current input is always kept verbatim, including the last reply.
+        texts[-2] = "Полный ответ приведён в конце входных данных в поле «Предыдущий результат»."
+        texts[-1] = "Совпадает с входными данными выше."
+        return texts
 
     def retrieve_knowledge(self, lease: dict[str, Any], *, dry_run: bool = False,
                            cancelled: threading.Event | None = None) -> str:
@@ -1047,12 +1084,13 @@ class LocalModelClient:
             else knowledge_context
         )
 
-        def user_content(reference_last: bool = False) -> str:
+        def user_content(reference_last: bool = False, references: list[str] | None = None) -> str:
             user = f"Задача: {run['name']}\n\nВходные данные:\n{run['input']}"
             if context:
                 parts = []
                 for index, item in enumerate(context):
-                    text = ("Совпадает с входными данными выше."
+                    text = (references[index] if references is not None else
+                            "Совпадает с входными данными выше."
                             if reference_last and index == len(context) - 1 else item["output"])
                     parts.append(f"Результат агента «{item['agentName']}»:\n{text}")
                 user += "\n\nКонтекст предыдущих этапов:\n" + "\n\n".join(parts)
@@ -1095,12 +1133,24 @@ class LocalModelClient:
                     if error.code != "model_input":
                         raise
                     messages = [messages[0], {"role": "user", "content": user_content(reference_last=True)}]
-                    budget.check_input(self._chat_payload(model, messages, budget))
+                    references = None
+                    try:
+                        budget.check_input(self._chat_payload(model, messages, budget))
+                    except ContextLimitExceeded as shared_error:
+                        if shared_error.code != "model_input":
+                            raise
+                        references = self._report_references(lease)
+                        if references is None:
+                            raise
+                        messages = [messages[0], {"role": "user", "content": user_content(references=references)}]
+                        budget.check_input(self._chat_payload(model, messages, budget))
                     if self.coordinator_client and lease.get("leaseId"):
                         self.coordinator_client.event(
                             lease["leaseId"],
-                            "Повтор результата преобразования заменён ссылкой на вход этапа",
+                            ("Точные повторы вопроса и ответов в истории отчёта заменены ссылками"
+                             if references else "Повтор результата преобразования заменён ссылкой на вход этапа"),
                             data={"kind": "context", "phase": "prepared", "transformInputReferenced": True,
+                                  **({"reportHistoryReferenced": True} if references else {}),
                                   "attempt": lease.get("stage", {}).get("attempt")},
                         )
             message = self._chat(model, messages, with_tools=False)

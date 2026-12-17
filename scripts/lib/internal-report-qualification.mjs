@@ -83,9 +83,9 @@ export function processFailureCode(trace, installation) {
   return limits.has(code) ? prefix + "_" + code.toUpperCase() : prefix;
 }
 
-// This records only a verified worker selection. Retrieval and citation
-// evidence are evaluated independently and still require a completed stage.
-export function reportQuestionEvidence(trace, installation, inputSha256) {
+// Only current-attempt, known report roles can supply optional worker
+// receipts. Neither preflight nor query selection proves a model response.
+function reportReceipts(trace, installation, phase, field, code, project) {
   requireEvidence(trace.truncated === false, "TRACE_TRUNCATED");
   const result = [];
   for (const role of ["researcher", "analyst", "reviewer"]) {
@@ -94,16 +94,29 @@ export function reportQuestionEvidence(trace, installation, inputSha256) {
     if (stages.length !== 1) continue;
     const [stage] = stages;
     const selected = trace.events.filter(event => event.type === "worker.log" && event.stageId === stage.id
-      && event.data?.kind === "context" && event.data.phase === "retrieval"
-      && Object.hasOwn(event.data, "reportQuestionSha256") && event.data.attempt === stage.attempt);
+      && event.data?.kind === "context" && event.data.phase === phase
+      && Object.hasOwn(event.data, field) && event.data.attempt === stage.attempt);
     if (!selected.length) continue;
     requireEvidence(selected.length === 1 && role !== "researcher" && stage.id
-      && Number.isSafeInteger(stage.attempt) && stage.attempt > 0
-      && typeof inputSha256 === "string" && /^[a-f0-9]{64}$/.test(inputSha256)
-      && selected[0].data.reportQuestionSha256 === inputSha256, "REPORT_QUESTION_MISMATCH");
-    result.push({role, attempt: stage.attempt, reportQuestionSha256: inputSha256});
+      && Number.isSafeInteger(stage.attempt) && stage.attempt > 0, code);
+    result.push({role, attempt: stage.attempt, ...project(selected[0].data)});
   }
   return result;
+}
+
+export function reportQuestionEvidence(trace, installation, inputSha256) {
+  return reportReceipts(trace, installation, "retrieval", "reportQuestionSha256", "REPORT_QUESTION_MISMATCH", data => {
+    requireEvidence(typeof inputSha256 === "string" && /^[a-f0-9]{64}$/.test(inputSha256)
+      && data.reportQuestionSha256 === inputSha256, "REPORT_QUESTION_MISMATCH");
+    return {reportQuestionSha256: inputSha256};
+  });
+}
+
+export function reportReferenceEvidence(trace, installation) {
+  return reportReceipts(trace, installation, "prepared", "reportHistoryReferenced", "REPORT_HISTORY_MISMATCH", data => {
+    requireEvidence(data.reportHistoryReferenced === true && data.transformInputReferenced === true, "REPORT_HISTORY_MISMATCH");
+    return {reportHistoryReferenced: true};
+  });
 }
 
 export function validateCitations(trace, installation, ingestion, model, inputSha256) {

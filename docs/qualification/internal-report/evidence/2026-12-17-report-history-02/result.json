@@ -1,0 +1,874 @@
+{
+  "schemaVersion": 1,
+  "qualification": "internal-report-real-qwen3-temporal-v1",
+  "status": "PASS",
+  "startedAt": "2026-12-17T20:49:11.887Z",
+  "finishedAt": "2026-12-17T20:50:59.819Z",
+  "approvalActor": "automated-synthetic-qualification",
+  "humanReview": false,
+  "checks": [
+    {
+      "id": "configuration",
+      "title": "Безопасная конфигурация и версии зависимостей",
+      "status": "PASS",
+      "details": {
+        "model": "qwen3:8b",
+        "embeddingModel": "embeddinggemma",
+        "namespace": "default",
+        "timeoutSeconds": 1800,
+        "ollama": "http://127.0.0.1:63064",
+        "temporal": "127.0.0.1:63062"
+      },
+      "durationMs": 14
+    },
+    {
+      "id": "ollama",
+      "title": "Локальный Ollama",
+      "status": "PASS",
+      "details": {
+        "version": "0.40.22"
+      },
+      "durationMs": 17
+    },
+    {
+      "id": "qwen3",
+      "title": "Установленная локальная модель Qwen3",
+      "status": "PASS",
+      "details": {
+        "name": "qwen3:8b",
+        "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41",
+        "family": "qwen3",
+        "parameters": "8.2B",
+        "quantization": "Q4_K_M"
+      },
+      "durationMs": 18
+    },
+    {
+      "id": "embeddingModel",
+      "title": "Установленная embeddinggemma",
+      "status": "PASS",
+      "details": {
+        "name": "embeddinggemma",
+        "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1",
+        "family": "gemma3",
+        "parameters": "307.58M",
+        "quantization": "BF16"
+      },
+      "durationMs": 15
+    },
+    {
+      "id": "embeddings",
+      "title": "Реальный запрос embeddings",
+      "status": "PASS",
+      "details": {
+        "dimensions": 768,
+        "vectorSha256": "5bb68cf21aa7fd011e4296865466ab42fad4018329e4c54dc7e3e01844f0e107"
+      },
+      "durationMs": 286
+    },
+    {
+      "id": "temporal",
+      "title": "Temporal Server и namespace",
+      "status": "PASS",
+      "details": {
+        "version": "1.31.2",
+        "namespace": "default"
+      },
+      "durationMs": 107
+    },
+    {
+      "id": "build",
+      "title": "Сборка coordinator и Temporal worker",
+      "status": "PASS",
+      "details": {
+        "workflowBundleSha256": "ac12f00b725942a38c6792dedfd535ec0a5eec114fa782d66472d8c8eeca3d59"
+      },
+      "durationMs": 3246
+    },
+    {
+      "id": "runtime",
+      "title": "Изолированный runtime и реальные pollers",
+      "status": "PASS",
+      "details": {
+        "mode": "temporal",
+        "taskQueue": "agat-qualification-87ffaaec-7edd-4fc3-9235-f5f6ad3bba1b",
+        "pollers": [
+          "workflow",
+          "activity"
+        ],
+        "stateStore": "sqlite",
+        "isolated": true
+      },
+      "durationMs": 836
+    },
+    {
+      "id": "installation",
+      "title": "Установка пакета и блокировка неготового запуска",
+      "status": "PASS",
+      "details": {
+        "pack": "internal-report",
+        "version": 1,
+        "manifestSha256": "65cd83ca1606b39d7ab9206520304fd3ec416b00e0c0d3653dddf066847213a7",
+        "processVersion": 1,
+        "unreadyStartStatus": 409,
+        "idempotent": true
+      },
+      "durationMs": 15
+    },
+    {
+      "id": "ingestion",
+      "title": "Индексация синтетических источников",
+      "status": "PASS",
+      "details": {
+        "sources": [
+          {
+            "sourceUri": "urn:agat:internal-report:v1:requests",
+            "fixtureSha256": "30e9dc4001281b7446216123622e8effcf06929bfb90fc16023bc51c58fc6668",
+            "documentSha256": "2866db7bc8eb3704970393536232510dd5de396b0b740bc0f7de9f166d99f4b4",
+            "chunks": [
+              {
+                "id": "c5879daf0cbd066029875d2973bb23a8eaaf98bb0381435bcbec6dabb75dc99e",
+                "sha256": "2866db7bc8eb3704970393536232510dd5de396b0b740bc0f7de9f166d99f4b4",
+                "dimensions": 768
+              }
+            ]
+          },
+          {
+            "sourceUri": "urn:agat:internal-report:v1:rules",
+            "fixtureSha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+            "documentSha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+            "chunks": [
+              {
+                "id": "214630142f856673c5c5e3a486b9aa8b5bb59b2c1fe9f4681189304cfd319e5d",
+                "sha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+                "dimensions": 768
+              }
+            ]
+          }
+        ]
+      },
+      "durationMs": 819
+    },
+    {
+      "id": "retrieval",
+      "title": "Три этапа Qwen3 и проверяемые цитаты",
+      "status": "PASS",
+      "details": {
+        "instanceId": "1806e7b6-e955-461b-9553-cdcd65c77a85",
+        "runId": "ca382a37-2407-411e-990c-e20f29ae213b",
+        "inputSha256": "4b9944378e29ec08b82e3dfbdb50f48d5ec8295acf7261fd69cdb8099a9397b7",
+        "workflowId": "agat-process-1806e7b6-e955-461b-9553-cdcd65c77a85",
+        "temporalRunId": "01a285c4-3207-71e8-81af-585a76cf1e05",
+        "stages": [
+          {
+            "role": "researcher",
+            "stageId": "2b226255-2f8d-4f7f-90e9-784c5afb82f3",
+            "model": "qwen3:8b",
+            "outputSha256": "94171ffc2ea4b59430248d8e9f7694ee1e03a24c659cb3b593a48ff5ea67c0db",
+            "markers": [
+              "K2",
+              "K1"
+            ],
+            "hits": [
+              {
+                "marker": "K1",
+                "sourceUri": "urn:agat:internal-report:v1:rules",
+                "chunkSha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+                "score": 0.670201
+              },
+              {
+                "marker": "K2",
+                "sourceUri": "urn:agat:internal-report:v1:requests",
+                "chunkSha256": "2866db7bc8eb3704970393536232510dd5de396b0b740bc0f7de9f166d99f4b4",
+                "score": 0.529573
+              }
+            ],
+            "modelCalls": 1,
+            "queries": [
+              {
+                "dimensions": 768,
+                "vectorSha256": "285df0a8380356c225e982912a7170cef3849314dc9ea7845dccee5ed561b345"
+              }
+            ]
+          },
+          {
+            "role": "analyst",
+            "stageId": "28fe354e-3ff4-4a0f-a354-234c4e2ec43a",
+            "model": "qwen3:8b",
+            "outputSha256": "93dbf3a847d04a288d92babc052737b8b28fbd7fbeb62737cd35717cb3763800",
+            "markers": [
+              "K4",
+              "K3"
+            ],
+            "hits": [
+              {
+                "marker": "K3",
+                "sourceUri": "urn:agat:internal-report:v1:rules",
+                "chunkSha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+                "score": 0.66945
+              },
+              {
+                "marker": "K4",
+                "sourceUri": "urn:agat:internal-report:v1:requests",
+                "chunkSha256": "2866db7bc8eb3704970393536232510dd5de396b0b740bc0f7de9f166d99f4b4",
+                "score": 0.476802
+              }
+            ],
+            "reportQuestionSha256": "4b9944378e29ec08b82e3dfbdb50f48d5ec8295acf7261fd69cdb8099a9397b7",
+            "modelCalls": 1,
+            "queries": [
+              {
+                "dimensions": 768,
+                "vectorSha256": "f71c70337384816e441f29a247170861ade320d49a1cd877c422e81b899f4722"
+              }
+            ]
+          },
+          {
+            "role": "reviewer",
+            "stageId": "759245f8-632e-485c-9080-6687716ce34c",
+            "model": "qwen3:8b",
+            "outputSha256": "3db85c49d527d608323ce373cffb825bbdc42a4125b7307068094249e2fe7ba2",
+            "markers": [
+              "K6",
+              "K5"
+            ],
+            "hits": [
+              {
+                "marker": "K5",
+                "sourceUri": "urn:agat:internal-report:v1:rules",
+                "chunkSha256": "321f00f877438874c4ba089abb3ace9da00447ea51d74a422fefa06da963b2ba",
+                "score": 0.66945
+              },
+              {
+                "marker": "K6",
+                "sourceUri": "urn:agat:internal-report:v1:requests",
+                "chunkSha256": "2866db7bc8eb3704970393536232510dd5de396b0b740bc0f7de9f166d99f4b4",
+                "score": 0.476802
+              }
+            ],
+            "reportQuestionSha256": "4b9944378e29ec08b82e3dfbdb50f48d5ec8295acf7261fd69cdb8099a9397b7",
+            "modelCalls": 1,
+            "queries": [
+              {
+                "dimensions": 768,
+                "vectorSha256": "f71c70337384816e441f29a247170861ade320d49a1cd877c422e81b899f4722"
+              }
+            ]
+          }
+        ]
+      },
+      "durationMs": 91599
+    },
+    {
+      "id": "report",
+      "title": "Контрольные числа, формулы и ограничения",
+      "status": "PASS",
+      "details": {
+        "outputSha256": "3db85c49d527d608323ce373cffb825bbdc42a4125b7307068094249e2fe7ba2",
+        "criteria": {
+          "periods": true,
+          "requests": true,
+          "julyAverage": true,
+          "augustAverage": true,
+          "averageChange": true,
+          "julyReopened": true,
+          "augustReopened": true,
+          "percentagePoints": true,
+          "synthetic": true,
+          "noCausalClaim": true,
+          "citations": true
+        }
+      },
+      "durationMs": 0
+    },
+    {
+      "id": "approval",
+      "title": "Согласование через API и защита итогового артефакта",
+      "status": "PASS",
+      "details": {
+        "statusBefore": "waiting_approval",
+        "artifactsBefore": 0,
+        "unauthorizedDecisionStatus": 401,
+        "partialStartStatus": 400
+      },
+      "durationMs": 3
+    },
+    {
+      "id": "recovery",
+      "title": "SIGKILL coordinator/worker и продолжение того же workflow",
+      "status": "PASS",
+      "details": {
+        "fault": "SIGKILL",
+        "targets": [
+          "temporal-worker",
+          "coordinator"
+        ],
+        "persistedApproval": true,
+        "verifiedRuntime": "temporal",
+        "sameVerifiedInstance": true,
+        "sameVerifiedRun": true,
+        "decisionStatus": 204,
+        "temporalPendingWithoutWorker": true,
+        "sameTemporalRunId": true,
+        "unchangedStageOutputs": true,
+        "statusAfter": "completed"
+      },
+      "durationMs": 10877
+    },
+    {
+      "id": "download",
+      "title": "Авторизованное скачивание и проверка SHA-256",
+      "status": "PASS",
+      "details": {
+        "filename": "internal-report.md",
+        "status": 200,
+        "unauthorizedStatus": 401,
+        "sizeBytes": 3028,
+        "sha256": "5588066edb848f45dabbc0a0c22873132572462f20243ed9b5d74be3d6e90f82",
+        "artifactSha256": "5588066edb848f45dabbc0a0c22873132572462f20243ed9b5d74be3d6e90f82",
+        "matchesApprovedOutput": true
+      },
+      "durationMs": 3
+    },
+    {
+      "id": "history",
+      "title": "История реального Temporal и завершение workflow",
+      "status": "PASS",
+      "details": {
+        "workflowId": "agat-process-1806e7b6-e955-461b-9553-cdcd65c77a85",
+        "runId": "01a285c4-3207-71e8-81af-585a76cf1e05",
+        "status": "COMPLETED",
+        "processStatus": "completed",
+        "transitionCount": 10,
+        "events": [
+          {
+            "eventId": "1",
+            "type": 1
+          },
+          {
+            "eventId": "2",
+            "type": 5
+          },
+          {
+            "eventId": "3",
+            "type": 6
+          },
+          {
+            "eventId": "4",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "5",
+            "type": 25
+          },
+          {
+            "eventId": "6",
+            "type": 40
+          },
+          {
+            "eventId": "7",
+            "type": 10
+          },
+          {
+            "eventId": "8",
+            "type": 11
+          },
+          {
+            "eventId": "9",
+            "type": 12
+          },
+          {
+            "eventId": "10",
+            "type": 5
+          },
+          {
+            "eventId": "11",
+            "type": 6
+          },
+          {
+            "eventId": "12",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "13",
+            "type": 17
+          },
+          {
+            "eventId": "14",
+            "type": 5
+          },
+          {
+            "eventId": "15",
+            "type": 6
+          },
+          {
+            "eventId": "16",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "17",
+            "type": 41
+          },
+          {
+            "eventId": "18",
+            "type": 43
+          },
+          {
+            "eventId": "19",
+            "type": 19
+          },
+          {
+            "eventId": "20",
+            "type": 10
+          },
+          {
+            "eventId": "21",
+            "type": 11
+          },
+          {
+            "eventId": "22",
+            "type": 12
+          },
+          {
+            "eventId": "23",
+            "type": 5
+          },
+          {
+            "eventId": "24",
+            "type": 6
+          },
+          {
+            "eventId": "25",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "26",
+            "type": 17
+          },
+          {
+            "eventId": "27",
+            "type": 5
+          },
+          {
+            "eventId": "28",
+            "type": 6
+          },
+          {
+            "eventId": "29",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "30",
+            "type": 41
+          },
+          {
+            "eventId": "31",
+            "type": 43
+          },
+          {
+            "eventId": "32",
+            "type": 19
+          },
+          {
+            "eventId": "33",
+            "type": 10
+          },
+          {
+            "eventId": "34",
+            "type": 11
+          },
+          {
+            "eventId": "35",
+            "type": 12
+          },
+          {
+            "eventId": "36",
+            "type": 5
+          },
+          {
+            "eventId": "37",
+            "type": 6
+          },
+          {
+            "eventId": "38",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "39",
+            "type": 17
+          },
+          {
+            "eventId": "40",
+            "type": 5
+          },
+          {
+            "eventId": "41",
+            "type": 6
+          },
+          {
+            "eventId": "42",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "43",
+            "type": 41
+          },
+          {
+            "eventId": "44",
+            "type": 43
+          },
+          {
+            "eventId": "45",
+            "type": 19
+          },
+          {
+            "eventId": "46",
+            "type": 10
+          },
+          {
+            "eventId": "47",
+            "type": 11
+          },
+          {
+            "eventId": "48",
+            "type": 12
+          },
+          {
+            "eventId": "49",
+            "type": 5
+          },
+          {
+            "eventId": "50",
+            "type": 6
+          },
+          {
+            "eventId": "51",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-1"
+          },
+          {
+            "eventId": "52",
+            "type": 17
+          },
+          {
+            "eventId": "53",
+            "type": 5
+          },
+          {
+            "eventId": "54",
+            "type": 8
+          },
+          {
+            "eventId": "55",
+            "type": 5
+          },
+          {
+            "eventId": "56",
+            "type": 6
+          },
+          {
+            "eventId": "57",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-2"
+          },
+          {
+            "eventId": "58",
+            "type": 41
+          },
+          {
+            "eventId": "59",
+            "type": 43
+          },
+          {
+            "eventId": "60",
+            "type": 19
+          },
+          {
+            "eventId": "61",
+            "type": 10
+          },
+          {
+            "eventId": "62",
+            "type": 11
+          },
+          {
+            "eventId": "63",
+            "type": 12
+          },
+          {
+            "eventId": "64",
+            "type": 5
+          },
+          {
+            "eventId": "65",
+            "type": 6
+          },
+          {
+            "eventId": "66",
+            "type": 7,
+            "qualificationWorker": "qualification-worker-2"
+          },
+          {
+            "eventId": "67",
+            "type": 2
+          }
+        ]
+      },
+      "durationMs": 12
+    },
+    {
+      "id": "stability",
+      "title": "Неизменность моделей и входных файлов",
+      "status": "PASS",
+      "details": {
+        "modelDigestsUnchanged": true,
+        "inputHashesUnchanged": true
+      },
+      "durationMs": 8
+    },
+    {
+      "id": "cleanup",
+      "title": "Завершение собственных процессов и удаление временного состояния",
+      "status": "PASS",
+      "details": {
+        "processesStopped": true,
+        "temporaryStateRemoved": true,
+        "rawEvidenceRetained": false
+      },
+      "durationMs": 13
+    }
+  ],
+  "versions": {
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "python": "Python 3.12.16",
+    "temporalSdk": {
+      "client": "1.24.0",
+      "common": "1.24.0",
+      "worker": "1.24.0",
+      "workflow": "1.24.0",
+      "activity": "1.24.0",
+      "proto": "1.24.0"
+    },
+    "ollama": "0.40.22",
+    "temporalServer": "1.31.2",
+    "coordinator": "1.7.0"
+  },
+  "inputs": {
+    "sha256": "715521e54d536f950f9481c87804bc9233bec364bf4f08efda1e3fdba7120ee7",
+    "files": {
+      "apps/coordinator/package.json": "a765d2c858faee134b1759cfc87149f73b48fd9cd3d0af6ba1026b2888f5698a",
+      "apps/coordinator/src/a2a-agent.ts": "74920a3c0afae5138b2e93836a1e4532b25ecfddeb77ef75172fad7345413e19",
+      "apps/coordinator/src/a2a-transport.ts": "83fb47ccb663ef968bf1fba3c7c4a4c62f17a2814f09e27f62a1e54518dffbcc",
+      "apps/coordinator/src/a2a.ts": "d388493e84f3e5d901a097453957f4cd2dc0ea3a2eb959d790ca2fc54d231b39",
+      "apps/coordinator/src/access-policy.ts": "21eaf483160254271707436df02777e11ae2794189debad70ea3bf7235ebd0fc",
+      "apps/coordinator/src/api-client.ts": "9c0ae39c62c5cc50de109fef02cbeec014bd6717c34f072d4e6b68cd3983e9d5",
+      "apps/coordinator/src/approval-decisions.ts": "74d2a4b9aa12272106e21066bd9e5e4651c31c874854a2c9a677ac6e75885cb8",
+      "apps/coordinator/src/approval-history-contract.ts": "aa24a31140cd803275e3c683cdfbf06e0214485f524df34681f767cd215dd905",
+      "apps/coordinator/src/approval-history.ts": "0ccf77011c7b234f8857891044c9e39735d461272f723c140216da6d75280ba0",
+      "apps/coordinator/src/artifact-object-store.ts": "6b5d566f0098c492870dae83c440f6092b5a0d2ccd0a7de51f8536f919905d13",
+      "apps/coordinator/src/artifact-object-worker.ts": "e4e1a5a6dc2f28da53477c233bae8615d6b423019d959da56b3a74eac618f5b2",
+      "apps/coordinator/src/artifact-store-admin.ts": "3f9324e8725b76d5aa867f2ace4b055fd0754fca5f6e7d402a197d3d129e8da3",
+      "apps/coordinator/src/artifact-store-bootstrap.ts": "33f182d41a5afe4eb17381a115fdfa550a5c3fed870dd6747b2f165c44424579",
+      "apps/coordinator/src/auth.ts": "06b29aa564b02798ec9b106221fd7b3f6036ea16dc3b475fc5f85ee7e404083a",
+      "apps/coordinator/src/business-contracts.ts": "ba6f2d439a2a89aeca143bd48a7709f2858210464aa352a41b722be9fa66fd0a",
+      "apps/coordinator/src/business-report-decisions.ts": "a7b0a7456a68732cd5ff47950f6cf3c34ae86e481f000f4b1d45b9431e4ec53f",
+      "apps/coordinator/src/business-report-eval-import.ts": "b5d3eb99fc7a23078f34ffe27d49220640c12c994edd6c9375ff39b103821674",
+      "apps/coordinator/src/business-report-eval.ts": "8447af764aeaf85e55a3453d613954baf52f8348ebd5de53b8fd115f67fd8100",
+      "apps/coordinator/src/business-report-inventory.ts": "2b20bc455a476f80529bd714d3ff58baf18ce9aae89ab8df6286e0296c9a192a",
+      "apps/coordinator/src/business-report-markdown.ts": "e9c85f66728f33d917aa7bec6bd41b3e2c94577078e9427cf078f436452e0fc3",
+      "apps/coordinator/src/business-report-memory.ts": "e209db8cb7d65f9a79d2ad4a138b9196df8c99e8bc26dda7aeb79bbc0b025b43",
+      "apps/coordinator/src/business-report-office-document.ts": "d32688bd48263586405a2438c44db9b334e98752193c3775087612a415952ac7",
+      "apps/coordinator/src/business-report-office-renderer.ts": "5e898dc5973289d9ef24751156c7973448341e9e69bac3913fb5a359373192be",
+      "apps/coordinator/src/business-report-office.ts": "1e495e6acf4c625c3f2f17c8cf8319502039f8c4d4cf9c84a6c676d5683891af",
+      "apps/coordinator/src/business-report-pilot.ts": "405076913662692311d4828eed26d8f151ee4adefa3d7375800a7229bb96a78d",
+      "apps/coordinator/src/business-report-table.ts": "dcf3cb7d14b7bd9d27f6946d364b6908865deb17ed07d9db5be7d936158702f2",
+      "apps/coordinator/src/chat-service.ts": "e276c7d70749bab7cb244ab61a7e34069e116f2a90c06c8a2cd12a98adf80fea",
+      "apps/coordinator/src/chat-transport.ts": "43bb3f7bb25683d8fa8efaab61e376315f7732e58586d4a49e13bcffee4e3f71",
+      "apps/coordinator/src/cli.ts": "0b1f73ee9cfa86751d65a3da059bf1cc59171dc1443395da578ed7b3bd24f43c",
+      "apps/coordinator/src/compose-admission.ts": "a21c57edbe9617caa5d2118aeccf7fc96212d818ee771a3dc761aeb6770d2a83",
+      "apps/coordinator/src/config.ts": "f26962dd02747887dbac12d07c3f57e5fdd4d26b7de466192410393cd7bbf60c",
+      "apps/coordinator/src/context-limits.ts": "506394719e978e17698a12c91d089dfb2734bfc7b8ad53c8631645105589048c",
+      "apps/coordinator/src/credentials.ts": "682eb341e2e464619f7ae88fec11f95a0618c6387ebe85479001201431a488b0",
+      "apps/coordinator/src/data-policy-store.ts": "0b02a1eebacea402724d9d74664aa904dd93d1c794af116efad55962a5306c9f",
+      "apps/coordinator/src/data-policy.ts": "873f372bf46c6b9278f6778cb46a6535f67bde892f81370d916f97710021ea8d",
+      "apps/coordinator/src/data-sanitization-service.ts": "8be51c53e4cb173ff8e6f32c97277bebd411c7b880ef3b18335da330e3ce590d",
+      "apps/coordinator/src/data-sanitization.ts": "fd9243d3710d0a2b47cd32a5a13a1e0ea4beec2276c9e675260b14f8e3a90ad6",
+      "apps/coordinator/src/database.ts": "24604b4c705ee1f1621e76951dca215a33a8d41ae5c412976606145d7d7795fb",
+      "apps/coordinator/src/decision-caller-accounting.ts": "93820209d3acb93ebd86f17091680034062a94a99eef6611a13e3607cc06ed7e",
+      "apps/coordinator/src/decision-shadow-assignments.ts": "4b3d10b8237769759d9cd370d65f75d1a1c712467e67195c40d023ceaad5be9e",
+      "apps/coordinator/src/decision-shadow-cohort.ts": "27a70951d83efc703c63704e3ac7b34dbff3b60649ec9d8679becf22710d23f1",
+      "apps/coordinator/src/deployment-contract.ts": "88ec80fe1d4b8135fbec53b8480cc8ec90afadfb7ab523a89568e580447ff6ec",
+      "apps/coordinator/src/deployment.ts": "0dce79cd3cf52e0832c67cfc1ade46f6e465032f3e8ae7f6b87a6de9a8addeb1",
+      "apps/coordinator/src/edge-attestation.ts": "09550b8354d60cc894a38c0660c9f9353792edd8a50eb5bb59ca9b71f932166d",
+      "apps/coordinator/src/json-fields.ts": "7e76bd380999a98e48f9dd2d7ef69fa6100650a6355e6006a1105c9df712146d",
+      "apps/coordinator/src/knowledge-attempts.ts": "999cd946f5e99b8637db6dc5750f31da3b3f08b7e513839a5090be8d130e4995",
+      "apps/coordinator/src/knowledge-citations.ts": "07972419fb20207a8646f501d84a6889f6f4a3d4f207847883f9298d175d9c4f",
+      "apps/coordinator/src/knowledge-extraction.ts": "8f7183eefaf59029e1fe4a010a33ff9165227fc99538bd4b42af0eabe2c99c94",
+      "apps/coordinator/src/knowledge-file-parser.ts": "a824aff08d2a3d13412a5bc88b7af902bc3de26ab2e082820352ae9997147ad3",
+      "apps/coordinator/src/knowledge-files.ts": "7e1cbd9ef8bdd3de5f1c006322bf7396358285df8bfc5888a068454d86763097",
+      "apps/coordinator/src/knowledge-ranking.ts": "a4d5ab68ea3d7a1b62bf59419dfee6fa141b5566014fff7a862852c2252f6466",
+      "apps/coordinator/src/knowledge-search-executor.ts": "e3ed6fad67762c035a46911f8a13219e1139f79e9708a8a961a62995b553feaa",
+      "apps/coordinator/src/knowledge-search-worker.ts": "d2d7496cb31dfd9428124812fa665425a1c7b8c728001770e3a47f500a021be7",
+      "apps/coordinator/src/knowledge-table-ranking.ts": "3e6f78dd488db43d4f7296313dcf98491b6d9862dc4d5db0afa11e1c9cdbd560",
+      "apps/coordinator/src/knowledge-tables.ts": "63961b61b4836c61ee5fa6e5ff5370b2caf294ab96242f4579ee8a8daabce55f",
+      "apps/coordinator/src/knowledge.ts": "1facff3255bfed785109bc7c0be2ee362c8e77f243b6aeae19f06fde0a0ce8a7",
+      "apps/coordinator/src/local-auth-cli.ts": "ebb613b7b3bdc57c98b1412ab89f3557a8bd62c25d42c85ee6617931fd947f9b",
+      "apps/coordinator/src/local-decisions.ts": "b4573a7acc29c04f8d3b0454d02dcac57140d1b9af9cfc78598e6ea774a593d5",
+      "apps/coordinator/src/local-identities.ts": "648d7e95fa55e743de4d2c185ea8a022e78a9c95552d2692e640d53daf3adde3",
+      "apps/coordinator/src/local-identity-context.ts": "ba888f5fd84139569e379035d7f43b1a4c9524403bad8154e61541e304ddcf56",
+      "apps/coordinator/src/local-identity-contract.ts": "fd764ffff67af92c6b86dae0a57e2c2393beffbbcd48d82cdbcde5da9f4483d7",
+      "apps/coordinator/src/local-workers.ts": "494187f19523dc4caadf54905b7bad9ae5a7ea816f2880e4e2bba127cf2edf93",
+      "apps/coordinator/src/managed-stdio.ts": "bbc8435956358b69dfabde7b93bd5eadee50164b700dc9f569fe38fc1e88c0ad",
+      "apps/coordinator/src/mcp-catalog.ts": "bfde3237478f1cb40a5141f0f36351b03d54b7f032cfe28192220b40a406edba",
+      "apps/coordinator/src/mcp-policy.ts": "a99c68e5f46a22d257ed9a96dedab44c91c84abd845a8311e2e15fd59d6aded8",
+      "apps/coordinator/src/mcp-server.ts": "d18bff361baeb2cc48fb998e725da03188db6c1678d60b7ed3bb7244471e53b3",
+      "apps/coordinator/src/mcp.ts": "6308139d85c2503923bbc55eab5d7b679546029af382cd06b9eaa399863fc42f",
+      "apps/coordinator/src/model-connections.ts": "0ddd43216721c6a42442b75fc01da0533bcd4efc987061e3591264db511f181c",
+      "apps/coordinator/src/model-context.ts": "bd66badd195530f7cf53469ec1ab1a8c49eba2f64d51d1b020947ccf0732759b",
+      "apps/coordinator/src/model-executor.ts": "c3927c26f9c8c21197c493e9bf1c6d0223e7077411c6e91a2f9c036868055a54",
+      "apps/coordinator/src/model-providers.ts": "2e47d457cc6037d28420eb0bc13d13773b63a9accfcdc39189802e3271d504d2",
+      "apps/coordinator/src/operations.ts": "35b838c31d754db9d51cdfbf28e03eee33aacbff1b44a3171798c75366903e4e",
+      "apps/coordinator/src/pdf-ocr.ts": "95fa62182147b4c63217d224c4443091e362d449c693c19fce7d88dc88205fa1",
+      "apps/coordinator/src/postgres-admission.ts": "6bb7a153cd363b70430d1f42fbe490a06d29a856698f940cda930d4de91de8fb",
+      "apps/coordinator/src/postgres-database.ts": "b5b9823569756f4f5f0269d5e9ff6fcda9034d0835639c257dff4c58ac7972b1",
+      "apps/coordinator/src/postgres-resilience.ts": "b2ff4c7e5c9a2d04b754328b307a57c7923ed7e3e4dc8aa2908a52d935e72b96",
+      "apps/coordinator/src/postgres-response-buffer.ts": "0aca269b85ec601f7729ba35fcecddbfc6fa5fb4a08f01e3deebd670d0491cfe",
+      "apps/coordinator/src/postgres-schema-migrator.ts": "89195377efc66422cfa0991ced91194e13a20547c61e92c57fc91dc764715cfa",
+      "apps/coordinator/src/postgres-worker.ts": "b8e1c1a1c5f3d845e48dd0716d386a3261b9a5b436f784d66a016ecb50658ba1",
+      "apps/coordinator/src/preserved-file-output.ts": "9e5ad2c00276988470c16c41068a25f16785ad3fe923777c0300a1a4a3bf48df",
+      "apps/coordinator/src/process-bpmn.ts": "236ae0ff0dd19a0d8d260f09c9013dd02d2f8842b09391e3c73b82a7caed7275",
+      "apps/coordinator/src/process-catalog.ts": "1729c49a2a5024dac2c3b3fcf974051780d56ef78a00cba5167137cb40e32ad5",
+      "apps/coordinator/src/process-engine.ts": "5e6002d8b4681fc72dc074fff92f2a5b4e1788c8044b152f96246e52098b8037",
+      "apps/coordinator/src/process-expressions.ts": "810d99028805805cf983e5c3ddbe1db70ae6d57a5d52ef77056bd3a76bd99c3a",
+      "apps/coordinator/src/process-forms.ts": "4c1c48e8e9b1588e827d33bb5f99f1fecf14d90c8e453d9723a0c42b573d81e4",
+      "apps/coordinator/src/process-input-files.ts": "fba90025376e0c08a07bb17b7518e601ad757495e564463989d6e06c864ba1da",
+      "apps/coordinator/src/process-packs.ts": "a13f575635f122bf7cb78005e2cde8b429a0df02b6781e24a8cb4f63a3cb7444",
+      "apps/coordinator/src/process-runtime.ts": "366f11a32c3d4573d064fd605cd6f27e752610cde8a0290a4c76ebaa2d8346f4",
+      "apps/coordinator/src/process-sanitization.ts": "3fa94b07926d7ca303a0cb1d5f36d99238fba1d06d6c300fe23741d445b573f4",
+      "apps/coordinator/src/process-versioning.ts": "0baa1c861b0bf2a603d291204adab6fa3315abc138bdc83481dc4cac5c886569",
+      "apps/coordinator/src/product-usage-contract.ts": "e6a16bec922f4a779c362b1c2eda1ee82eb3f343daed44680b8a0375d03eead7",
+      "apps/coordinator/src/product-usage-metrics.ts": "4c4a7bd94fbed235e0e6d1d889ac0f5b122821cc8a8645c25fefe9d30f22006d",
+      "apps/coordinator/src/product-usage-store.ts": "7c43351e9b0e5ec8c0559ef2901c404eb15889c41e2d6f8e14da9450f09f39be",
+      "apps/coordinator/src/product-usage.ts": "334cb87394a9a6593e2d54bbccec7e5af645a0e7d04fca9e8111ef50dd7fa89d",
+      "apps/coordinator/src/project-names.ts": "2fecd3da2e20f087603d46a57605ef66b7b3e1b4ef751c844e9b4506eebbd9d0",
+      "apps/coordinator/src/region-loss-dr.ts": "57412325ef87356fcee20039f643ef128ab600536c8e3e03eebb59905db18542",
+      "apps/coordinator/src/report-service-lock.ts": "2055c506df6e7a63f4865d94344f5a13e795d9b6506ea48ca2ed75047ac15eae",
+      "apps/coordinator/src/sandbox.ts": "ad795b67baa3272c8d8c65e5942a7b5609c7fec428e6584324ddc1d5f374e9e1",
+      "apps/coordinator/src/sanitized-docx.ts": "b17f1fc697bce050ac77f06a75ed280f2db564130371516da283adb2421f1156",
+      "apps/coordinator/src/sanitized-pdf.ts": "f320245639801a52f5e75c98e3498fb73b34cbb828be20d42a426f8313650f40",
+      "apps/coordinator/src/scenario-preflight.ts": "0dda0feacddc0faa811f44e3092284ef52ed66431f8423586991f7fa853e466f",
+      "apps/coordinator/src/security.ts": "93bc7080ad856cd9ec203cd9e8e9c6303c5106c7b1f19ebf27b3adfeed39634a",
+      "apps/coordinator/src/server.ts": "ea20fc3915a2c9d40031d553ef01d4450e3c3f6da0e4083dfd589e54e7a8cef5",
+      "apps/coordinator/src/siem-export.ts": "7a3ea0e966ada8158967c40f219505e00cc1946215798dadd5641ac95e75bd11",
+      "apps/coordinator/src/sqlite-postgres-migrator.ts": "8c1a03f3f5ad3d241e0e37435dda9bc319f92ece96f5fc0f4aa1eb51faab2716",
+      "apps/coordinator/src/stored-text.ts": "2f8751a10101314129645257899ddaaed77f92699ae5e3dcd41f90a3d7495b28",
+      "apps/coordinator/src/strict-json.ts": "a810cf7a3c4b19b65552a00b36588da0a23fded77bf21e6e83667d4835c49126",
+      "apps/coordinator/src/sync-database.ts": "b265dcc0aee5b05a656e8e33c4d5e07d744a73d3048e58f4be9b58a401877bfd",
+      "apps/coordinator/src/telemetry.ts": "37eb4c2c997065995678a1a057b63482d185fd70eed5bf92e001380033106d32",
+      "apps/coordinator/src/types.ts": "64ca8c45908884c3d375b83db9d74c741d00413ddd26c6b808fdfd8aa972f05f",
+      "apps/coordinator/tsconfig.json": "89a3dda3e83a160e286adc4136001978f20eb22703ce65589330fbf4c6da8643",
+      "apps/temporal-worker/package.json": "36c1057ee584cf91a86d39482b9eb91cff49ecc9035b64b296e1935f55e61269",
+      "apps/temporal-worker/src/activities.ts": "b288ef4ae40b8ee7b96b7da486b6e5d51c1bbf44fe536093066533d54e01ee9d",
+      "apps/temporal-worker/src/build-workflows.ts": "1a91cd36328cb9ba3a9248258e2b70c33cbcc9ce2d222a0acb9fff7d4979db01",
+      "apps/temporal-worker/src/config.ts": "81fcee86d097d49e5636cde1a98492b2548970224eb57126d5f61bb614b17f71",
+      "apps/temporal-worker/src/contracts.ts": "9f6e9e2cd290522c2a02fc21c2c7ecd071f690c915835d4567c0bb165c6e19bf",
+      "apps/temporal-worker/src/replay-fixtures.ts": "bd547390666ab037366930d3333564780893672466c1f517e0f91d628b590cbe",
+      "apps/temporal-worker/src/worker.ts": "58205b9fb8bcd25c04595392f17f62ec81b8e431c136e6116d4f12d0a51e9e9e",
+      "apps/temporal-worker/src/workflows.ts": "fb48c39233a0755add18c6a46d1f280464cfe59b68ff1cbf2b90f04d7d061434",
+      "apps/temporal-worker/tsconfig.json": "89a3dda3e83a160e286adc4136001978f20eb22703ce65589330fbf4c6da8643",
+      "docs/qualification/internal-report/fixtures/sources.json": "bfc79ac1eaa91bf1829d7b8a947fd80336cb014c9bc8231fcae171bc94e59fca",
+      "package-lock.json": "351a9e3040b5e2f43cb5f37d5bdd113afeced477862904431e978fb11cb57200",
+      "package.json": "cdcc1bf0577a6cca1162cee75a839bccce90ef36cca53d11b3a5fd2b44bfb74f",
+      "scripts/lib/internal-report-qualification.mjs": "4128c4533fc28b3c2f481609c0d1dfc991e4e2afb73fe7b4b360413c68868954",
+      "scripts/qualify-internal-report.mjs": "336a383b27d5901229008a9f21f23f804fc2d8d5ec3803cca0ac2c0fd611222b",
+      "workers/agat_worker.py": "f48ed9e1b45654653e84ce743d2b15c45a572457427f0e987582a6a0adb8bdbd",
+      "workers/data_policy.py": "c45fb54420fa24fe63aa45e138ccb750a3d3319d33dc8df90a1d1c6f4b013f1f",
+      "workers/embedding_http.py": "fb9e0eedf8e0089447e0e1cbb522979a3644033e9ced8cb631c062d5bff4ad0c",
+      "workers/embedding_transport.py": "60d7f53b55032558cf56e510dba5bf90fb0682ff06841e1816863cae0839ede5",
+      "workers/local_decisions.py": "feb3b64a705823211a5626b2007f5c96d06d18cbcd8c2a82322f2c2a9d7864aa",
+      "workers/model_budget.py": "86f01d2d0a6270c89d7612463808cd8a31d572740938b117f28f51da209013f1",
+      "workers/telemetry.py": "25d34e1f5bc0d2db4e33188a173e2fc8d4e1a721d6f4cf4eecf5af76ce87439f",
+      "workers/test_caller_accounting.py": "58a8ece8c12ef67507e9fb432ded519726002839d764ff58e88346d0789cee52",
+      "workers/test_context_limits.py": "abd169adbcbc1eb6a74fb1e8a3871dd4b52d9e52fe327772991d83305b8702ff",
+      "workers/test_data_policy.py": "b50a1072db0817e4a13cdd88bb0003ffde41aa47e197f255312f44be0f428d70",
+      "workers/test_embedding_budget.py": "bbd31d1e22f23f72459811687629c2ec7ddfe742b4a4690ad9a5bcf44679dc4c",
+      "workers/test_embedding_cancellation.py": "9252e94c344b7331ec9c2853d7824ab248640e2b7413d0c2e17ad73383873cb7",
+      "workers/test_embedding_http_deadline.py": "61c8d72d30ac4f3cf33449910f80219b5f36badd9c0ad1a00588103f8245dd27",
+      "workers/test_embedding_http_limits.py": "d4690aaac62e6e6105c054d092164adf1299379aa258e972486e64b8d06f95a8",
+      "workers/test_embedding_idle_transport.py": "27a0e6b86bcdd7447bbf0228d1562541d6d4d2d3e0bc0841da2839f8987be28c",
+      "workers/test_embedding_parent_exit.py": "f33f2daf540233d934e24659ce06552d3fd32d2d0fd028712670049f4d564d0e",
+      "workers/test_embedding_transport.py": "6c1fa438a7d4270389a32c7bb7d964a82cc0a77251b17941e54153af59b79ee8",
+      "workers/test_extraction_coverage.py": "1192eb0c24a52db2d18203cfde2d87f910e10da45ec000781f9e73fb0a8fa515",
+      "workers/test_knowledge_http_cancellation.py": "6494683d4c4f1da2530d3e296b72c5c547940548c80bc39d26a81985bfba418c",
+      "workers/test_local_decisions.py": "bb6b2536c563528f64f47489dc9f18e2a766bbe476dbf46ce615883ccaff3a23",
+      "workers/test_model_budget.py": "19f36fc6695e026929931a5811e41b048a75018e66be48a2a527a0c653391e8b",
+      "workers/test_native_embeddings.py": "8f3813fb318613f1b6284bc07bce6d85fbb8125c9a01069c207947abcfe356d4",
+      "workers/test_primary_http_cancellation.py": "454af135912245a8272981420d376d4d4a3ddc5e16e5084409d3ef9aa3404b04",
+      "workers/test_rag_query_cancellation.py": "ef70f2742c55a7ba9a7abbdfa8d079ad84f424dd68443f89e304ae090d7e732f",
+      "workers/test_shadow_lease_cancellation.py": "14db05d9fe3f3fc3d57599d03c1ecf417c77510970319332adc8ec6d33a253f2",
+      "workers/test_web_tools.py": "6f2a0ee0181c0e4d984cc5404dd9b7694a56e6536c0146b95397af96f1bee051",
+      "workers/test_worker_attestation.py": "6bf90ddff47da831fb6f839dc82ab1c4a6fb77616d8f459acb39716718922f9c",
+      "workers/test_worker_signal_shutdown.py": "7c4d16ee8deaf8a02a6c1251957d994c5c6e8486ffda8f81b904348d84822002",
+      "workers/web_tools.py": "811bcd3871e8c64f1dceb66360035dc0d224a0775142a2e073b59cf56e8bec4e"
+    }
+  },
+  "git": {
+    "commit": "634438465e4b60d21c0704f699e595d0cc6c4cfa",
+    "dirty": false
+  },
+  "reportQuestionSelections": [
+    {
+      "role": "analyst",
+      "attempt": 1,
+      "reportQuestionSha256": "4b9944378e29ec08b82e3dfbdb50f48d5ec8295acf7261fd69cdb8099a9397b7"
+    },
+    {
+      "role": "reviewer",
+      "attempt": 1,
+      "reportQuestionSha256": "4b9944378e29ec08b82e3dfbdb50f48d5ec8295acf7261fd69cdb8099a9397b7"
+    }
+  ],
+  "reportHistoryReferences": [
+    {
+      "role": "reviewer",
+      "attempt": 1,
+      "reportHistoryReferenced": true
+    }
+  ],
+  "reportRubric": {
+    "passed": true,
+    "criteria": {
+      "periods": true,
+      "requests": true,
+      "julyAverage": true,
+      "augustAverage": true,
+      "averageChange": true,
+      "julyReopened": true,
+      "augustReopened": true,
+      "percentagePoints": true,
+      "synthetic": true,
+      "noCausalClaim": true,
+      "citations": true
+    },
+    "numericObservations": {
+      "percentages": [
+        "100%",
+        "+20%",
+        "-25%",
+        "8%",
+        "5%",
+        "-8%"
+      ]
+    }
+  },
+  "exitCode": 0
+}
