@@ -10,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const localScripts = ["scripts/report-local.mjs"];
+const localScripts = ["scripts/report-local.mjs", "scripts/lib/report-control.mjs"];
 const notices = ["LICENSE", "NOTICE", "docs/report-kit.md", "docs/licenses/DejaVuSans-LICENSE.txt",
   "docs/licenses/DejaVuSans.txt", "docs/licenses/Tesseract-OCR-models.txt"];
 const packages = ["package.json", "package-lock.json", "apps/coordinator/package.json",

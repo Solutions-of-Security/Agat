@@ -129,7 +129,7 @@ function registrationMatches(file, db) {
   } catch { return false; }
 }
 
-export async function checkData(root, schema, issue, stateName = "state") {
+export async function checkData(root, schema, issue, stateName = "state", reserved = false) {
   try {
     const parent = realpathSync(path.dirname(root));
     const target = path.join(parent, path.basename(root));
@@ -156,6 +156,18 @@ export async function checkData(root, schema, issue, stateName = "state") {
     if (lstatSync(path.join(state, "snapshot.json"), {throwIfNoEntry: false})) {
       issue("backup_selected", "Нужна восстановленная рабочая копия. Не запускайте координатор на резервном снимке.");
       return {mode: "unknown"};
+    }
+    const locks = [path.join(state, ".coordinator.lock"), path.join(vault, ".coordinator.lock"), path.join(vault, ".worker.lock")];
+    for (const lock of reserved ? locks : locks.flatMap(file => [file, file + ".launch"])) {
+      const status = lstatSync(lock, {throwIfNoEntry: false});
+      if (!status) continue;
+      if (!status.isFile() || status.nlink !== 1 || status.size !== 0) throw new Error();
+      const reader = new DatabaseSync(lock, {readOnly: true});
+      try { reader.prepare("PRAGMA schema_version").get(); }
+      catch {
+        issue("profile_busy", "Проверьте, что остановлены обе службы профиля. Смена порта не освобождает базу.");
+        return {mode: "existing"};
+      } finally { reader.close(); }
     }
     const file = path.join(state, "agat.db");
     privateItem(file);
@@ -249,10 +261,10 @@ export async function diagnose({root, port, ollama, state}) {
   try { kit = checkKit(kitDir); } catch {
     issue("kit_incomplete", "Проверьте SHA-256 архива и распакуйте подходящий комплект заново в новый каталог.");
   }
-  const py = spawnSync("python3", ["-IBS", "-c", "import sys,ssl;print('.'.join(map(str,sys.version_info[:3])))"],
+  const py = spawnSync("python3", ["-IBS", "-c", "import sys,ssl,sqlite3;print('.'.join(map(str,sys.version_info[:3])))"],
     {encoding: "utf8", timeout: 5000, env: {PATH: process.env.PATH}});
   const python = py.status === 0 && /^3\.\d+\.\d+$/.test(py.stdout.trim()) ? py.stdout.trim() : null;
-  if (!python || Number(python.split(".")[1]) < 10) issue("python_missing", "Установите Python 3.10+ с поддержкой SSL и проверьте python3.");
+  if (!python || Number(python.split(".")[1]) < 10) issue("python_missing", "Установите Python 3.10+ с поддержкой SSL и SQLite и проверьте python3.");
   const data = kit ? await checkData(root, kit.schema, issue, state) : {mode: "unknown"};
   if (!await checkPort(port)) issue("port_unavailable", "Порт Агата занят или недоступен. Выберите другой.");
   const models = await checkOllama(ollama, issue);
@@ -262,14 +274,43 @@ export async function diagnose({root, port, ollama, state}) {
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
+  const publish = item => console.log(JSON.stringify(item));
+  const owner = command === "new" ? args.splice(1, 1)[0] : undefined;
+  let options;
   try {
-    if (command !== "check") throw new Error();
-    const result = await diagnose(localOptions(args));
-    console.log(JSON.stringify(result, null, 2));
-    if (result.blockers.length) process.exitCode = 2;
+    if (!["check", "start", "new"].includes(command) || (command === "new" && !owner?.trim())) throw new Error();
+    options = localOptions(args);
   } catch {
-    console.error("Использование: node scripts/report-local.mjs check DIR [PORT [OLLAMA_PORT]] [--state NAME]");
+    console.error("node scripts/report-local.mjs check|start DIR [PORT [OLLAMA_PORT]] [--state NAME]");
+    console.error("node scripts/report-local.mjs new DIR USER [PORT [OLLAMA_PORT]]");
     process.exitCode = 1;
+  }
+  if (options) {
+    try {
+      const result = await diagnose(options);
+      if (command === "check" || result.blockers.length) {
+        console.log(JSON.stringify(result, null, 2));
+        if (result.blockers.length) process.exitCode = 2;
+      } else if (owner ? !result.canInitialize : !result.canStart) {
+        publish({event: "blocked", code: "profile_mode",
+          message: owner ? "Профиль существует. Используйте start." : "Профиль отсутствует. Для создания используйте new."});
+        process.exitCode = 2;
+      } else {
+        const {runLocal} = await import("./lib/report-control.mjs");
+        const code = await runLocal(options, owner, publish, result.kit.schema, checkData);
+        if (code === "stopped") publish({event: "stopped", message: "Службы остановлены."});
+        else {
+          publish({event: "failed", code, message: code === "profile_busy" ? "Профиль занят. Проверьте запущенные службы."
+            : code === "init_failed" ? "Проверьте имя владельца и права на каталог."
+              : "Проверьте локальные службы и выполните check перед повторным запуском."});
+          process.exitCode = 3;
+        }
+      }
+    } catch {
+      publish({event: "failed", code: "local_launch", message: "Проверьте комплект, права и состояние служб."});
+      process.exitCode = 3;
+    }
   }
 }

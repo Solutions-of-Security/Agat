@@ -21,6 +21,7 @@ import { getInternalReportPack, getProcessPackReleases, isDocumentReportPack, ty
 import type { KnowledgeExtractionReviewInput } from "./knowledge-extraction.js";
 import { KnowledgeParserBusyError } from "./knowledge-files.js";
 import { BusinessReportOfficeError, normalizeOfficeOrigin } from "./business-report-office-document.js";
+import { holdReportLocks } from "./report-service-lock.js";
 import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
 import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
@@ -3438,6 +3439,11 @@ export function createCoordinatorServer(
 async function main(): Promise<void> {
   const config = loadConfig();
   validateRemoteBinding(config);
+  if (process.env.AGAT_REPORT_VAULT) {
+    const release = holdReportLocks([path.join(path.dirname(config.dbPath), ".coordinator.lock"),
+      path.join(process.env.AGAT_REPORT_VAULT, ".coordinator.lock")]);
+    process.once("exit", release);
+  }
   const telemetry = new CoordinatorTelemetry({
     enabled: config.otelEnabled,
     serviceName: config.otelServiceName,
@@ -3556,6 +3562,9 @@ async function main(): Promise<void> {
   server.listen(config.port, config.host, () => {
     const address = server.address();
     const port = address && typeof address === "object" ? address.port : config.port;
+    if (process.env.AGAT_REPORT_CONTROL === "pipe-v1" && process.connected && process.send) {
+      process.send({type: "report.listening", host: config.host, port}, error => { if (error) shutdown(); });
+    }
     console.log(`АГАТ слушает http://${config.host}:${port}`);
     console.log(`State store: ${config.stateStoreDriver}`);
     console.log(`HA-cell: ${config.region}/${config.residencyDomain} · ${config.coordinatorInstanceId}`);
@@ -3699,6 +3708,10 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (process.env.AGAT_REPORT_CONTROL === "pipe-v1" || process.env.AGAT_REPORT_CONTROL === "monitor-v1") {
+    process.once("disconnect", shutdown);
+    if (!process.connected) shutdown();
+  }
 }
 
 const entryPoint = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : "";

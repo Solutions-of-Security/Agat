@@ -4,6 +4,7 @@ import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFi
 import { copyFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
+import { holdReportLocks } from "../../apps/coordinator/src/report-service-lock.js";
 import { decryptCredential } from "../../apps/coordinator/src/credentials.js";
 import { AgatStore } from "../../apps/coordinator/src/database.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/src/local-identities.js";
@@ -139,4 +140,24 @@ export function restorePilot(snapshot: string, expectedSha256: string, destinati
     }
     return { files: manifest.files, migrated: migrate, restored: true };
   });
+}
+
+// A reservation covers the whole startup, including revalidation. A service
+// holds its own lock until it actually exits, even if its launcher dies.
+export function lockPilotServices(states: string[], vault: string, mode: "serve" | "worker" | "both" | "maintenance") {
+  const files = states.map(state => path.join(state, ".coordinator.lock"));
+  if (mode !== "worker") files.push(path.join(vault, ".coordinator.lock"));
+  if (mode !== "serve") files.push(path.join(vault, ".worker.lock"));
+  const release = holdReportLocks(files.map(file => file + ".launch"));
+  try {
+    const releaseProbe = holdReportLocks(files);
+    if (mode === "maintenance") return () => {
+      try { releaseProbe(); } finally { release(); }
+    };
+    releaseProbe();
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
