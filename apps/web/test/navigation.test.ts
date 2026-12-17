@@ -39,6 +39,17 @@ test("local project and global credentials expose only the applicable operations
   assert.equal(oidc.canReadWorkerPools, true);
   assert.equal(oidc.canManageGlobal, false);
   assert.equal(workspaceCapabilities(null).canReadWorkerPools, false);
+  assert.equal(narrowed.canReviewExtraction, false);
+  assert.equal(narrowed.canExportKnowledge, true);
+  assert.equal(narrowed.canCreateRuns, false);
+  const reviewer = { ...principal, scopes: ["read", "review"] };
+  assert.equal(workspaceCapabilities(reviewer).canReviewExtraction, true);
+  assert.equal(workspaceCapabilities(reviewer).canDesign, false);
+  assert.equal(workspaceCapabilities({ ...reviewer, principalKind: "service" }).canReviewExtraction, false);
+  assert.equal(workspaceCapabilities({ ...reviewer, roles: ["operator"] }).canReviewExtraction, false);
+  assert.equal(workspaceCapabilities({ ...principal, scopes: ["design"] }).canReviewExtraction, false);
+  assert.equal(workspaceCapabilities({ ...principal, scopes: ["design"] }).canExportKnowledge, false);
+  assert.equal(workspaceCapabilities({ ...principal, authenticationMode: "oidc", scopes: [] }).canReviewExtraction, true);
 });
 
 const roles: AgatRole[] = ["admin", "designer", "operator", "viewer", "auditor"];

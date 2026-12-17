@@ -770,7 +770,7 @@ export default function App() {
                 projectId={currentProjectId}
                 agents={overview.agents}
                 nodes={overview.nodes}
-                roles={user?.roles ?? []}
+                access={access}
                 onChanged={refresh}
               />
             </Suspense>

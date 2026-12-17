@@ -28,6 +28,54 @@ function createEmbeddingNode(store: AgatStore, name = "rag-node"): string {
 }
 
 describe("local knowledge and memory", () => {
+  it("leases beyond the oldest 100 incompatible or protected embedding jobs without bypassing policy", () => {
+    const store = createStore();
+    const node = createEmbeddingNode(store);
+    const blocked = String(store.createKnowledgeCollection({name: "Only internal", embeddingModel: "embeddinggemma"}).id);
+    const unavailable = String(store.createKnowledgeCollection({name: "Different model", embeddingModel: "other"}).id);
+    const allowed = String(store.createKnowledgeCollection({name: "Allowed", embeddingModel: "embeddinggemma"}).id);
+    store.protectKnowledgeCollection(blocked, "default", "fixture");
+    store.atomic(() => {
+      for (const collection of [unavailable, blocked]) {
+        for (let i = 0; i < 101; i++) store.ingestKnowledgeDocument(collection, {name: "Backlog " + i, content: "Private " + i});
+      }
+    });
+    store.db.prepare("UPDATE knowledge_embedding_jobs SET created_at = ?").run("2026-01-01T00:00:00.000Z");
+    const doc = store.ingestKnowledgeDocument(allowed, {name: "Reachable", content: "Target."});
+    const lease = store.leaseKnowledgeEmbedding(node);
+    assert.ok(lease);
+    assert.equal(lease.document.id, doc.id);
+    store.completeKnowledgeEmbedding(node, lease.leaseId, lease.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+    assert.equal(store.leaseKnowledgeEmbedding(node), null);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM knowledge_embedding_jobs WHERE status = 'pending'").get()!.n, 202);
+  });
+
+  it("pages attention documents deterministically through equal timestamps and a changing boundary", () => {
+    const store = createStore();
+    const collection = String(store.createKnowledgeCollection({name: "Manual review", embeddingModel: "embeddinggemma"}).id);
+    const other = String(store.createKnowledgeCollection({name: "Other", embeddingModel: "embeddinggemma"}).id);
+    const ids = Array.from({length: 52}, (_, i) => String(store.ingestKnowledgeDocument(collection,
+      {name: "File " + i, content: "Private source " + i}).id)).sort().reverse();
+    store.db.prepare("UPDATE knowledge_documents SET created_at = ?, status = 'failed' WHERE collection_id = ?")
+      .run("2026-01-01T00:00:00.000Z", collection);
+    const pending = store.ingestKnowledgeDocument(collection, {name: "Pending", content: "Awaiting the worker."});
+    assert.equal(store.listKnowledgeDocuments(collection)!.documents[0]!.id, pending.id);
+    const list = (cursor?: string) => store.listKnowledgeDocuments(collection, "default", "attention", cursor)!;
+    const first = list();
+    assert.deepEqual(first.documents.map(d => d.id), ids.slice(0, 50));
+    assert.doesNotMatch(JSON.stringify(first), /Private source/);
+    const cursor = first.nextCursor!;
+    assert.ok(cursor);
+    assert.throws(() => store.listKnowledgeDocuments(other, "default", "attention", cursor), /первой страницы/);
+    assert.throws(() => store.listKnowledgeDocuments(collection, "default", "all", cursor), /первой страницы/);
+    assert.throws(() => list(cursor + "z"), /первой страницы/);
+    store.db.prepare("UPDATE knowledge_documents SET status = 'ready' WHERE id = ?").run(ids[49]!);
+    const second = list(cursor);
+    assert.deepEqual(second.documents.map(d => d.id), ids.slice(50));
+    assert.equal(second.nextCursor, null);
+    assert.equal(list().documents[49]!.id, ids[50]);
+  });
+
   it("indexes locally, retrieves with provenance and records an auditable trace", () => {
     const store = createStore();
     const nodeId = createEmbeddingNode(store);
