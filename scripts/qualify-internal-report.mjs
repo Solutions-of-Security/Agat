@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   QualificationError, requireEvidence, sha256, loopbackOrigin, temporalAddress,
   safeVersion, modelIdentity, validateVector, validateIngestion, validateCitations,
-  reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence,
+  reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence, reportReferenceEvidence,
 } from "./lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -323,6 +323,8 @@ async function main() {
   function recordSelections(trace) {
     const questions = reportQuestionEvidence(trace, installation, sha256(qualificationInput));
     if (questions.length) result.reportQuestionSelections = questions;
+    const references = reportReferenceEvidence(trace, installation);
+    if (references.length) result.reportHistoryReferences = references;
   }
   await check("retrieval", async () => {
     await api(`/processes/${installation.processId}/start`, { input: manifest.sample.input, version: installation.processVersion,

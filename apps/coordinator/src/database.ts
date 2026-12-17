@@ -13446,7 +13446,8 @@ export class AgatStore {
   // Only the pinned, unprotected v1 graph provides this exact prefix. Mark
   // bytes that already exist in the stage input, never forward another copy
   // of user data or infer boundaries from a delimiter inside the question.
-  private reportQuestion(candidate: Row, snapshot: AgentExecutionSnapshot, knowledge: LeasePayload["knowledge"]) {
+  private reportQuestion(candidate: Row, snapshot: AgentExecutionSnapshot, knowledge: LeasePayload["knowledge"],
+    context: Row[], history: LeasePayload["context"]) {
     const node = candidate.process_node_id;
     if ((node !== "analyst" && node !== "reviewer") || snapshot.runtime !== "single"
       || knowledge.groups.length !== 1 || knowledge.groups[0]!.collectionIds.length !== 1
@@ -13465,6 +13466,23 @@ export class AgatStore {
     const prefix = `${role.responsibility}\nИсходный вопрос:\n${candidate.run_input}\nПредыдущий результат:\n`;
     if (!candidate.stage_input.startsWith(prefix)) return;
     knowledge.reportQuestion = {profile: "internal-report.v1", bytes: Buffer.byteLength(candidate.run_input), sha256: sha256Text(candidate.run_input)};
+
+    // A report can also contain exact copies of the question and previous
+    // agent replies in the earlier transform nodes. Only attest the complete,
+    // linear history of this token, never a partial or re-ordered sequence.
+    const index = manifest.roles.indexOf(role);
+    if (index < 1 || context.length !== 2 * index + 1 || context.length !== Number(candidate.position)) return;
+    for (const [position, entry] of context.entries()) {
+      const step = manifest.roles[Math.floor(position / 2)]!;
+      if (entry.process_token_id !== candidate.process_token_id || Number(entry.position) !== position) return;
+      if (position % 2 === 0) {
+        const previous = position === 0 ? "" : context[position - 1]!.output;
+        const expected = `${step.responsibility}\nИсходный вопрос:\n${candidate.run_input}\nПредыдущий результат:\n${previous}`;
+        if (entry.stage_kind !== "transform" || entry.process_node_id !== `${step.id}-input` || entry.output !== expected) return;
+      } else if (entry.stage_kind !== "agent" || entry.process_node_id !== step.id
+        || entry.agent_id !== pack.agentIds[step.id] || typeof entry.output !== "string" || !entry.output) return;
+    }
+    knowledge.reportHistorySha256 = sha256Text(JSON.stringify(history.map(item => [item.agentName, item.output])));
   }
 
   private claimStage(nodeId: string, workerVersion: string, serverModel: boolean, mcpEnabled = false): LeasePayload | null {
@@ -13764,7 +13782,7 @@ export class AgatStore {
       const context = this.db
         .prepare(`
           SELECT a.name AS fallback_agent_name, s.agent_snapshot_json, s.output,
-                 s.stage_kind, s.process_token_id, s.position
+                 s.stage_kind, s.process_token_id, s.position, s.process_node_id, s.agent_id
           FROM stages s
           JOIN agents a ON a.id = s.agent_id
           WHERE s.run_id = ? AND s.position < ? AND s.status = 'completed'
@@ -13784,7 +13802,7 @@ export class AgatStore {
         && previous?.stage_kind === "transform" && previous.process_token_id === candidate.process_token_id
         && Number(previous.position) + 1 === Number(candidate.position) && previous.output === candidate.stage_input) {
         knowledge.inputFromLastTransform = true;
-        if (!serverModel && !selectedMcpTools.length) this.reportQuestion(candidate, candidateSnapshot, knowledge);
+        if (!serverModel && !selectedMcpTools.length) this.reportQuestion(candidate, candidateSnapshot, knowledge, context, contextSnapshot);
       }
       const rawActivity = parseJson<Record<string, unknown>>(candidate.activity_json, {});
       let decisionShadow: DecisionShadowLease | undefined;

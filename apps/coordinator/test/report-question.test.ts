@@ -34,6 +34,9 @@ test("installed report v1 identifies the complete question without copying it in
       assert.equal(lease.stage.processNodeId, role);
       assert.deepEqual(lease.knowledge.reportQuestion, role === "researcher" ? undefined : marker);
       assert.equal(lease.context.at(-1)?.output, lease.run.input);
+      const history = lease.context.map(c => [c.agentName, c.output]);
+      const digest = createHash("sha256").update(JSON.stringify(history)).digest("hex");
+      assert.equal(lease.knowledge.reportHistorySha256, role === "researcher" ? undefined : digest);
       assert.ok(lease.run.input.includes(question));
       assert.ok(!JSON.stringify(lease.knowledge).includes("Разбери"));
       store.completeLease(node, lease.leaseId, "Доказательство " + role);
@@ -70,6 +73,28 @@ test("a mismatched process, version, graph, agent, question or installation cann
       assert.equal(lease.stage.processNodeId, "analyst", variant);
       assert.equal(lease.knowledge.inputFromLastTransform, true, variant);
       assert.equal(lease.knowledge.reportQuestion, undefined, variant);
+      assert.equal(lease.knowledge.reportHistorySha256, undefined, variant);
+    } finally { store.close(); }
+  }
+});
+
+test("a changed transform, prior response, token or node cannot authorize history references", () => {
+  for (const edit of [
+    "output = output || 'x' WHERE position = 0",
+    "output = 'different' WHERE position = 1",
+    "process_token_id = NULL WHERE position = 0",
+    "process_node_id = 'other' WHERE position = 1",
+    "stage_kind = 'agent' WHERE position = 0",
+  ]) {
+    const {store, node, start} = fixture();
+    try {
+      const instance = start();
+      store.completeLease(node, store.leaseNext(node)!.leaseId, "First");
+      store.db.prepare(`UPDATE stages SET ${edit} AND run_id = ?`).run(String(instance.runId));
+      const lease = store.leaseNext(node)!;
+      assert.equal(lease.stage.processNodeId, "analyst", edit);
+      assert.deepEqual(lease.knowledge.reportQuestion, marker, edit);
+      assert.equal(lease.knowledge.reportHistorySha256, undefined, edit);
     } finally { store.close(); }
   }
 });

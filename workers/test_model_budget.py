@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import unittest
@@ -92,6 +93,119 @@ class ModelBudgetTests(unittest.TestCase):
                            {"agentName": "transform", "output": raw}]
         task["stage"] = {"attempt": 2}
         return task
+
+    @staticmethod
+    def report_history(reviewer):
+        question = "  Вопрос\nПредыдущий результат:\n" + "🎲" * 330 + "окончание  "
+        roles = ["Сбор", "Анализ"] + (["Проверка"] if reviewer else [])
+        outputs = ["Источник\nИсходный вопрос:\n" + "ц" * 501 + " ✅", "Итоги " + "а" * 550 + " [K1]"]
+        context = []
+        for i, role in enumerate(roles):
+            previous = outputs[i - 1] if i else ""
+            value = f"{role}\nИсходный вопрос:\n{question}\nПредыдущий результат:\n{previous}"
+            context.append({"agentName": "Шаг", "output": value})
+            if i + 1 < len(roles):
+                context.append({"agentName": "Роль " + str(i), "output": outputs[i]})
+        task = lease(text=value)
+        task["context"] = context
+        task["agent"]["role"] = roles[-1]
+        task["stage"] = {"attempt": 2, "processNodeId": "reviewer" if reviewer else "analyst"}
+        task["knowledge"] = {
+            "groups": [{"embeddingModel": "embeddinggemma", "collectionIds": ["sources"]}],
+            "inputFromLastTransform": True,
+            "reportHistorySha256": ModelBudgetTests.history_digest(task),
+            "reportQuestion": {"profile": "internal-report.v1", "bytes": len(question.encode()),
+                               "sha256": hashlib.sha256(question.encode()).hexdigest()},
+        }
+        return task, question, outputs[:len(roles) - 1]
+
+    @staticmethod
+    def history_digest(task):
+        sequence = [[row["agentName"], row["output"]] for row in task["context"]]
+        return hashlib.sha256(json.dumps(sequence, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+    def test_report_history_references_keep_every_unique_input_and_check_the_final_budget(self):
+        for reviewer in [False, True]:
+            self.api.reset_mock()
+            task, question, replies = self.report_history(reviewer)
+            original = json.dumps(task)
+            evidence = "[K1] Проверяемый источник"
+            def complete():
+                return self.model.complete(task, "local", knowledge_context=evidence)
+            def cost(payload):
+                return len(json.dumps(payload, ensure_ascii=False).encode()) + 512 + 32 + 111
+
+            with patch("agat_worker.request_model_response", return_value=response()) as send:
+                self.model.model_budgets["local"] = ModelBudget(50_000, 111)
+                self.assertEqual(complete(), "done")
+                full = send.call_args.args[1]
+                self.api.event.assert_not_called()
+                self.model.model_budgets["local"] = ModelBudget(cost(full) - 1, 111)
+                self.assertEqual(complete(), "done")
+                shared = send.call_args.args[1]
+                self.assertEqual(shared["messages"][1]["content"].count(question), len(replies) + 1)
+                self.assertNotIn("reportHistoryReferenced", self.api.event.call_args.kwargs["data"])
+                self.model.model_budgets["local"] = ModelBudget(cost(shared) - 1, 111)
+                self.assertEqual(complete(), "done")
+                compact = send.call_args.args[1]
+                text = compact["messages"][1]["content"]
+                self.assertEqual(compact["messages"][0], full["messages"][0])
+                self.assertLess(cost(compact), cost(shared))
+                self.assertIn(task["run"]["input"], text)
+                for piece in [question, *replies, evidence]:
+                    self.assertEqual(text.count(piece), 1)
+                for item in task["context"]:
+                    self.assertIn(item["agentName"], text)
+                self.assertIn("Сбор", text)
+                self.assertIn("Анализ", text)
+                notice = self.api.event.call_args.kwargs["data"]
+                self.assertIs(notice["reportHistoryReferenced"], True)
+                self.assertEqual(notice["attempt"], 2)
+                self.assertNotIn(question, str(notice))
+                self.model.model_budgets["local"] = ModelBudget(cost(compact), 111)
+                self.assertEqual(complete(), "done")
+                self.assertEqual(compact, send.call_args.args[1])
+                self.model.model_budgets["local"] = ModelBudget(cost(compact) - 1, 111)
+                with self.assertRaisesRegex(ContextLimitExceeded, "model_input"):
+                    complete()
+                self.assertEqual(send.call_count, 4)
+                self.assertEqual(json.dumps(task), original)
+
+    def test_report_history_rejects_changed_or_unattested_entries(self):
+        for variant in ["missing", "edited", "partial", "question", "reply", "agent", "marker", "other",
+                        "model", "collections", "malformed"]:
+            task, _, _ = self.report_history(True)
+            rows, k = task["context"], task["knowledge"]
+            if variant == "missing":
+                del k["reportHistorySha256"]
+            if variant == "edited":
+                rows[1]["agentName"] += "x"
+            if variant == "partial":
+                del rows[:2]
+            if variant == "question":
+                rows[0]["output"] += "x"
+            if variant == "reply":
+                rows[1]["output"] += "x"
+            if variant == "agent":
+                rows[-2]["output"] += "x"
+            if variant in ("question", "reply", "agent", "partial"):
+                k["reportHistorySha256"] = self.history_digest(task)
+            if variant == "marker":
+                k["reportQuestion"]["sha256"] = "a" * 64
+            if variant == "other":
+                task["stage"]["processNodeId"] = "other"
+            if variant == "model":
+                k["groups"][0]["embeddingModel"] = "different"
+            if variant == "collections":
+                k["groups"][0]["collectionIds"].append("other")
+            if variant == "malformed":
+                k["groups"][0] = None
+            self.model.model_budgets["local"] = ModelBudget(6800, 111)
+            with self.subTest(variant=variant), patch("agat_worker.request_model_response") as send:
+                with self.assertRaisesRegex(ContextLimitExceeded, "model_input"):
+                    self.model.complete(task, "local", knowledge_context="[K1] Источник")
+                send.assert_not_called()
+                self.api.event.assert_not_called()
 
     def test_only_an_oversized_prompt_references_its_unchanged_input(self):
         task = self.shared_input()
