@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { assertCatalogText, assertToolName, toolDescription, toolInputSchema } from "./mcp-catalog.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
@@ -52,6 +53,7 @@ export interface McpServerConnection {
   credentialId: string | null;
   credential: null | {
     type: string;
+    updatedAt?: string;
     data: Record<string, string>;
     scope: CredentialScope;
   };
@@ -61,6 +63,10 @@ export interface McpServerConnection {
   defaultPolicy: McpDefaultPolicy;
   catalogTtlSeconds: number;
   catalog: McpCatalogTool[];
+  catalogIssue?: string;
+  settingsRevision?: string;
+  updatedAt?: string;
+  catalogFailed?: boolean;
 }
 
 export interface ResolvedMcpLeaseTool {
@@ -90,6 +96,33 @@ export interface StoredMcpCall {
   isNew?: boolean;
 }
 
+export interface McpCallRequest {
+  nodeId: string;
+  leaseId: string;
+  publicName: string;
+  clientCallId: string;
+  arguments: Record<string, unknown>;
+  traceparent?: string | null;
+}
+
+// Snapshot exactly the JSON that will be encrypted and used for execution.
+// JSON.stringify silently turns non-finite numbers into null and drops undefined.
+function callArguments(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("arguments должен быть JSON-объектом");
+  }
+  try {
+    return JSON.parse(JSON.stringify(value, (key, item: unknown) => {
+      if (/[\uD800-\uDFFF]/u.test(key) || (typeof item === "string" && /[\uD800-\uDFFF]/u.test(item)) ||
+          (typeof item === "number" && (!Number.isFinite(item) || (Number.isInteger(item) && !Number.isSafeInteger(item)))) ||
+          ["bigint", "undefined", "function", "symbol"].includes(typeof item)) throw new Error();
+      return item;
+    }));
+  } catch {
+    throw new Error("Некорректные arguments. Нужен JSON с корректным Unicode и конечными числами. Большие целые передайте строками.");
+  }
+}
+
 export interface McpApprovalExecution extends ResolvedMcpLeaseTool {
   callId: string;
   arguments: Record<string, unknown>;
@@ -116,17 +149,12 @@ export interface McpGatewayStore {
   setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string): Record<string, unknown> | null;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
-  saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string): void;
-  saveMcpCatalogError(id: string, message: string): void;
-  resolveMcpLeaseTool(nodeId: string, leaseId: string, publicName: string): ResolvedMcpLeaseTool | null;
-  createOrGetMcpToolCall(input: {
-    resolved: ResolvedMcpLeaseTool;
-    clientCallId: string;
-    arguments: Record<string, unknown>;
-    status: "waiting_approval" | "executing" | "rejected";
+  saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
+  saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void;
+  beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
-    traceparent: string | null;
-  }): StoredMcpCall;
+    executionTtlSeconds: number;
+  }): McpApprovalResult | null;
   getMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
   approveMcpToolCall(
     callId: string,
@@ -278,7 +306,7 @@ export function normalizeMcpServerPatch(
     namespace: input.namespace ?? current.namespace,
     transport: input.transport ?? current.transport,
     endpoint: input.endpoint ?? (current.transport === "http" ? current.endpoint : undefined),
-    sandbox: input.sandbox === undefined ? current.sandbox : input.sandbox,
+    sandbox: input.sandbox,
     credentialId: input.credentialId === undefined ? undefined : input.credentialId,
     enabled: input.enabled ?? current.enabled,
     trustAnnotations: input.trustAnnotations ?? current.trustAnnotations,
@@ -334,7 +362,14 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
   const seenPublicNames = new Set<string>();
   const normalized: McpCatalogTool[] = [];
   for (const raw of tools) {
-    if (typeof raw.name !== "string" || !raw.name || raw.name.length > 256 || seenNames.has(raw.name)) continue;
+    assertCatalogText(raw);
+    assertToolName(raw?.name);
+    if (seenNames.has(raw.name)) throw new Error("Каталог MCP содержит повторяющееся имя инструмента");
+    if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
+      throw new Error("Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16");
+    }
+    if (raw.annotations !== undefined && !asObject(raw.annotations)) throw new Error("Некорректные аннотации инструмента MCP");
+    if (raw.outputSchema !== undefined && !asObject(raw.outputSchema)) throw new Error("Некорректная выходная схема MCP");
     const publicName = publicMcpToolName(namespace, raw.name);
     if (seenPublicNames.has(publicName)) throw new Error(`Коллизия public tool name для ${raw.name}`);
     seenNames.add(raw.name);
@@ -342,9 +377,9 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     normalized.push({
       name: raw.name,
       publicName,
-      title: typeof raw.title === "string" ? raw.title.slice(0, 200) : null,
-      description: typeof raw.description === "string" ? raw.description.slice(0, 8_000) : "",
-      inputSchema: asObject(raw.inputSchema) ?? { type: "object", properties: {} },
+      title: raw.title ?? null,
+      description: toolDescription(raw.description),
+      inputSchema: toolInputSchema(raw.inputSchema),
       outputSchema: asObject(raw.outputSchema),
       annotations: asObject(raw.annotations),
     });
@@ -430,28 +465,34 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
 }
 
 function boundedFetch(timeoutMs: number, maxResponseBytes: number): FetchLike {
+  let catalogBytes = 0;
   return async (url, init) => {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = init?.signal
       ? AbortSignal.any([init.signal, timeoutSignal])
       : timeoutSignal;
     const response = await fetch(url, { ...init, signal, redirect: "error" });
+    const catalog = new Headers(init?.headers).get("mcp-method") === "tools/list";
     const contentLength = Number.parseInt(response.headers.get("content-length") ?? "", 10);
     if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
       await response.body?.cancel();
       throw new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
     }
     if (!response.body) return response;
-    let received = 0;
+    let received = catalog ? catalogBytes : 0;
+    const utf8 = catalog ? new TextDecoder("utf-8", { fatal: true }) : null;
     const boundedBody = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         received += chunk.byteLength;
+        if (catalog) catalogBytes = received;
         if (received > maxResponseBytes) {
           controller.error(new Error(`MCP response превышает лимит ${maxResponseBytes} байт`));
           return;
         }
+        utf8?.decode(chunk, { stream: true });
         controller.enqueue(chunk);
       },
+      flush() { utf8?.decode(); },
     }));
     return new Response(boundedBody, {
       status: response.status,
@@ -471,7 +512,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     server: McpServerConnection,
     credentialOperation: "catalog" | "tool",
     tool: McpCatalogTool | undefined,
-    operation: (client: Client) => Promise<T>,
+    operation: (client: Client, verifyList: (count: number) => Pick<McpCatalogResult, "cacheScope" | "ttlMs">) => Promise<T>,
   ): Promise<T> {
     const client = new Client({ name: "agat-mcp-gateway", version: MCP_CLIENT_VERSION }, {
       versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } },
@@ -482,9 +523,30 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
       fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes),
     });
-    await client.connect(transport);
+    // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
+    // header declarations. Reject partial results instead of publishing them.
+    let entries = 0;
+    let complete = false;
+    let invalidated = false;
+    let ttlMs = 86_400_000;
+    let privateCatalog = false;
+    if (credentialOperation === "catalog") {
+      transport.onmessage = (message) => {
+        if ("method" in message && message.method === "notifications/tools/list_changed") invalidated = true;
+        if (!("result" in message) || !Array.isArray(message.result.tools)) return;
+        entries += message.result.tools.length;
+        complete = message.result.nextCursor === undefined;
+        ttlMs = Math.min(ttlMs, boundedInteger(message.result.ttlMs, 30_000, 86_400_000, server.catalogTtlSeconds * 1_000));
+        privateCatalog ||= message.result.cacheScope !== "public";
+      };
+    }
     try {
-      return await operation(client);
+      await client.connect(transport);
+      return await operation(client, (count) => {
+        if (invalidated) throw new Error("Каталог MCP изменился во время синхронизации");
+        if (!complete || count !== entries) throw new Error("SDK вернул неполный каталог MCP");
+        return { ttlMs, cacheScope: privateCatalog ? "private" : "public" };
+      });
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -504,12 +566,11 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       if (!server.sandbox || server.catalog.length !== 1) throw new Error("Каталог isolated MCP tool повреждён");
       return { tools: server.catalog, ttlMs: 86_400_000, cacheScope: "private" };
     }
-    return this.useClient(server, "catalog", undefined, async (client) => {
+    return this.useClient(server, "catalog", undefined, async (client, verifyList) => {
       const result = await client.listTools(undefined, { cacheMode: "refresh" });
       return {
+        ...verifyList(result.tools.length),
         tools: normalizeCatalogTools(server.namespace, result.tools),
-        ttlMs: boundedInteger(result.ttlMs, 30_000, 86_400_000, server.catalogTtlSeconds * 1_000),
-        cacheScope: result.cacheScope === "private" ? "private" : "public",
       };
     });
   }
@@ -608,6 +669,7 @@ export class McpGateway {
     if (!server) return null;
     if (!server.enabled) throw new Error("MCP-сервер выключен");
     try {
+      if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {
         if (!isManagedStdio(server.sandbox)) return;
         const current = this.store.getMcpServerConnection(id, server.projectId);
@@ -619,11 +681,11 @@ export class McpGateway {
       };
       const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"), assertCurrent);
       assertCurrent();
-      this.store.saveMcpCatalog(id, result.tools, result.ttlMs, result.cacheScope);
+      this.store.saveMcpCatalog(id, result.tools, result.ttlMs, result.cacheScope, server);
     } catch (error) {
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
-        this.store.saveMcpCatalogError(id, error instanceof Error ? error.message : "Ошибка синхронизации MCP");
+        this.store.saveMcpCatalogError(id, error instanceof Error ? error.message : "Ошибка синхронизации MCP", server);
       }
       throw error;
     }
@@ -637,43 +699,18 @@ export class McpGateway {
     }
   }
 
-  async callLeaseTool(input: {
-    nodeId: string;
-    leaseId: string;
-    publicName: string;
-    clientCallId: string;
-    arguments: Record<string, unknown>;
-    traceparent?: string | null;
-  }): Promise<McpToolCallResponse> {
+  async callLeaseTool(input: McpCallRequest): Promise<McpToolCallResponse> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
-    if (!input.clientCallId || input.clientCallId.length > 200) throw new Error("Некорректный clientCallId");
-    if (!input.arguments || typeof input.arguments !== "object" || Array.isArray(input.arguments)) {
-      throw new Error("arguments должен быть JSON-объектом");
-    }
-    const resolved = this.store.resolveMcpLeaseTool(input.nodeId, input.leaseId, input.publicName);
-    if (!resolved) throw new Error("MCP-инструмент не разрешён для этой аренды");
-    const desiredStatus = resolved.decision.effect === "deny"
-      ? "rejected"
-      : resolved.decision.effect === "approval"
-        ? "waiting_approval"
-        : "executing";
-    const stored = this.store.createOrGetMcpToolCall({
-      resolved,
-      clientCallId: input.clientCallId,
-      arguments: input.arguments,
-      status: desiredStatus,
-      approvalTtlSeconds: desiredStatus === "waiting_approval"
-        ? this.options.approvalTtlSeconds
-        : this.options.requestTimeoutSeconds + 30,
-      traceparent: input.traceparent ?? resolved.traceparent,
+    if (typeof input.clientCallId !== "string" || !input.clientCallId.trim() || input.clientCallId.length > 200 ||
+        /[\u0000\uD800-\uDFFF]/u.test(input.clientCallId)) throw new Error("Некорректный clientCallId");
+    const start = this.store.beginMcpToolCall({
+      ...input,
+      arguments: callArguments(input.arguments),
+      approvalTtlSeconds: this.options.approvalTtlSeconds,
+      executionTtlSeconds: this.options.requestTimeoutSeconds + 30,
     });
-    if (!stored.isNew || stored.status !== "executing") return stored;
-    return this.executeCall({
-      ...resolved,
-      callId: stored.callId,
-      arguments: input.arguments,
-      traceparent: input.traceparent ?? resolved.traceparent,
-    });
+    if (!start) throw new Error("MCP-инструмент не разрешён для этой аренды");
+    return start.execution ? this.executeCall(start.execution) : start.call;
   }
 
   getLeaseCall(nodeId: string, leaseId: string, callId: string): McpToolCallResponse | null {

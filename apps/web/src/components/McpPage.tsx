@@ -52,6 +52,7 @@ const statusCopy = {
 
 function serverForm(server: McpServer | null): SaveMcpServerRequest {
   return server ? {
+    expectedSettingsRevision: server.settingsRevision,
     name: server.name,
     namespace: server.namespace,
     transport: server.transport,
@@ -167,6 +168,12 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         endpoint: form.transport === "http" ? form.endpoint?.trim() : undefined,
       };
       if (form.transport !== "http") {
+        if ((form.sandbox?.tool.description?.length ?? 0) > 8_000) {
+          throw new Error("Описание длиннее 8000 единиц UTF-16. Сократите его, сохранив ограничения инструмента.");
+        }
+        if (server?.requiresToolReview && !form.confirmToolDefinition) {
+          throw new Error("Сверьте полное описание и схему с исходным определением инструмента.");
+        }
         const inputSchema = JSON.parse(schemaText) as unknown;
         const command = form.transport === "container" ? JSON.parse(commandText) as unknown : [];
         const egress = form.transport === "container" ? JSON.parse(egressText) as unknown : [];
@@ -191,6 +198,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
   function selectTransport(transport: SaveMcpServerRequest["transport"]) {
     setForm((current) => ({
       ...current,
+      confirmToolDefinition: false,
       transport,
       endpoint: transport === "http" ? current.endpoint || "https://" : "",
       trustAnnotations: transport === "http" ? current.trustAnnotations : true,
@@ -218,6 +226,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
   function updateSandboxTool(patch: Partial<NonNullable<SaveMcpServerRequest["sandbox"]>["tool"]>) {
     setForm((current) => ({
       ...current,
+      confirmToolDefinition: false,
       sandbox: { ...current.sandbox!, tool: { ...current.sandbox!.tool, ...patch } },
     }));
   }
@@ -263,8 +272,28 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
               <label className="field"><span>Tool name</span><input required maxLength={128} pattern="[A-Za-z0-9][A-Za-z0-9_-]*" value={form.sandbox?.tool.name ?? ""} placeholder="render_report" onChange={(event) => updateSandboxTool({ name: event.target.value })} /></label>
               <label className="field"><span>Risk annotation</span><select value={isolatedRisk(form)} onChange={(event) => updateSandboxTool({ annotations: riskAnnotations(event.target.value as keyof typeof riskCopy, form.sandbox?.tool.annotations) })}><option value="read">Read only</option><option value="write">Write / idempotent</option><option value="destructive">Destructive · four-eyes</option><option value="unknown">Unknown</option></select></label>
             </div>
-            <label className="field"><span>Описание</span><input maxLength={8_000} value={form.sandbox?.tool.description ?? ""} onChange={(event) => updateSandboxTool({ description: event.target.value })} /></label>
-            <label className="field"><span>Input schema · JSON</span><textarea className="mcp-sandbox-form__json" spellCheck={false} value={schemaText} onChange={(event) => setSchemaText(event.target.value)} /></label>
+            <label className="field">
+              <span>Описание</span>
+              <textarea rows={3} value={form.sandbox?.tool.description ?? ""}
+                aria-invalid={(form.sandbox?.tool.description?.length ?? 0) > 8_000}
+                onChange={(event) => updateSandboxTool({ description: event.target.value })} />
+              <small>{form.sandbox?.tool.description?.length ?? 0} из 8000 единиц UTF-16</small>
+            </label>
+            <label className="field"><span>Input schema · JSON</span><textarea className="mcp-sandbox-form__json" spellCheck={false} value={schemaText}
+              onChange={(event) => {
+                setSchemaText(event.target.value);
+                setForm((current) => ({ ...current, confirmToolDefinition: false }));
+              }} /></label>
+            {server?.requiresToolReview ? (
+              <div className="mcp-review-definition">
+                <p>В сохранённом описании может отсутствовать конец текста. До проверки инструмент недоступен.</p>
+                <label>
+                  <input type="checkbox" checked={!!form.confirmToolDefinition} onChange={(event) =>
+                    setForm({ ...form, confirmToolDefinition: event.target.checked })} />
+                  Описание и схема сверены с оригиналом
+                </label>
+              </div>
+            ) : null}
             {form.transport === "wasi" ? (
               <label className="field"><span>WASI module</span><input required={!server?.sandbox?.moduleSha256} type="file" accept=".wasm,application/wasm" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; setValidationError(null); void fileBase64(file).then((moduleBase64) => { updateSandbox({ moduleBase64 }); setModuleName(file.name); }).catch((uploadError: unknown) => setValidationError(uploadError instanceof Error ? uploadError.message : "Не удалось прочитать WASI module")); }} /><small className="field-hint">{moduleName || "До 512 KiB; filesystem и network capabilities не выдаются."}</small></label>
             ) : (
@@ -338,12 +367,17 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   const recoveryTool = recovery.get("tool");
   const recoveryCredential = recovery.get("credentials");
   const recoveryToolMissing = recoveryTool && !mcp.servers.some((server) => server.tools.some((tool) => tool.publicName === recoveryTool));
-  useRecoveryFocus(recoveryToolMissing ? "mcp-missing-tool" : recoveryTool ? `mcp-tool-${recoveryTool}` : recovery.get("serverId") ? `mcp-server-${recovery.get("serverId")}` : null, mcp.servers);
+  const recoveryServer = mcp.servers.find(server => server.id === recovery.get("serverId"));
+  const recoverySource = recoveryServer ?? mcp.servers.find(server => server.tools.some(tool => tool.publicName === recoveryTool));
+  const focus = recoveryTool && recoverySource?.tools.some(tool => tool.publicName === recoveryTool) ? `mcp-tool-${recoverySource.id}-${recoveryTool}`
+    : recoveryServer ? `mcp-server-${recoveryServer.id}` : recoveryToolMissing ? "mcp-missing-tool" : null;
+  useRecoveryFocus(focus, mcp.servers);
   useEffect(() => { if (recoveryCredential) onManageCredentials?.(); }, [recoveryCredential]);
   const requestAction = useActionDialog();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<McpServer | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<{ id: string; updatedAt?: string; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [policyText, setPolicyText] = useState(() => JSON.stringify(mcp.policy.document, null, 2));
   const [policyPreview, setPolicyPreview] = useState<McpPolicyPreview | null>(null);
@@ -365,12 +399,20 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
 
   async function run(key: string, action: () => Promise<unknown>) {
     setBusyKey(key);
+    setSyncError(null);
     setError(null);
     try {
       await action();
       await onChanged();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Операция MCP завершилась ошибкой");
+      // A failed sync updates the server state. A stale edit should keep its
+      // local form but show current settings when the operator reopens it.
+      if (key.startsWith("sync:") || key === "save") await onChanged().catch(() => undefined);
+      const message = (requestError instanceof Error && requestError.message) || "Операция MCP завершилась ошибкой";
+      if (key.startsWith("sync:")) {
+        const id = key.slice(5);
+        setSyncError({ id, updatedAt: mcp.servers.find(server => server.id === id)?.updatedAt, message });
+      } else setError(message);
       throw requestError;
     } finally {
       setBusyKey(null);
@@ -475,7 +517,8 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   }
 
   const tools = mcp.servers.reduce((sum, server) => sum + server.tools.length, 0);
-  const allowed = mcp.servers.reduce((sum, server) => sum + server.tools.filter((tool) => tool.policy !== "deny").length, 0);
+  const allowed = !mcp.enabled ? 0 : mcp.servers.reduce((sum, server) =>
+    sum + (server.enabled && server.lastError == null ? server.tools.filter((tool) => tool.policy !== "deny").length : 0), 0);
 
   return (
     <main className="main-column section-page mcp-page" id="tools">
@@ -492,7 +535,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
       </section>
 
       {!mcp.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Gateway отключён через AGAT_MCP_ENABLED.</p> : null}
-      {recoveryToolMissing ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" onClick={() => { setEditing(null); setDialogOpen(true); }}>Добавить сервер</button> : null}</section> : null}
+      {recoveryToolMissing && !recoveryServer ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" onClick={() => { setEditing(null); setDialogOpen(true); }}>Добавить сервер</button> : null}</section> : null}
       {mcp.sandbox && !mcp.sandbox.available ? <p className="mcp-banner"><Icon name="shield" size={18} />Sandbox недоступен: {mcp.sandbox.reason}. HTTP MCP продолжает работать.</p> : null}
       {mcp.sandbox?.available && !mcp.sandbox.networkPolicyEnforced ? <p className="mcp-banner"><Icon name="warning" size={18} />WASI доступен; OCI tools fail-closed до подтверждения enforcement NetworkPolicy.</p> : null}
       {mcp.policy.emergencyDeny.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Emergency deny включён: {mcp.policy.emergencyDeny.reason}. Новые вызовы запрещены; выполняются: {mcp.policy.emergencyDeny.executingCalls}.</p> : null}
@@ -538,9 +581,25 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
                   <h2>{server.name}<code>{server.namespace}</code></h2>
                   <p title={server.endpoint}>{server.transport === "http" ? displayEndpoint(server.endpoint) : `${server.transport.toUpperCase()} · ${server.sandbox?.profileSha256?.slice(0, 20) ?? "profile"}`}</p>
                 </div>
-                <span className={`mcp-health ${server.lastError ? "mcp-health--error" : server.lastSyncAt ? "mcp-health--ok" : ""}`}><i />{!server.enabled ? "выключен" : server.lastError ? "ошибка" : server.lastSyncAt ? "готов" : "не синхронизирован"}</span>
+                <span className={`mcp-health ${server.lastError != null ? "mcp-health--error" : server.lastSyncAt ? "mcp-health--ok" : ""}`}>
+                  <i />{!server.enabled ? "выключен" : server.requiresToolReview ? "нужна сверка"
+                    : server.lastError != null ? "ошибка" : server.managedStdio && !server.tools.length ? "нужна проверка"
+                    : server.lastSyncAt ? "готов" : "не синхронизирован"}
+                </span>
                 <div className="mcp-server__actions">
-                  {server.transport === "http" ? <button className="button button--secondary" type="button" disabled={!canManageMcp || busyKey !== null || !server.enabled} onClick={() => void run(`sync:${server.id}`, () => api.syncMcpServer(server.id)).catch(() => undefined)}><Icon name="repeat" size={14} />Синхронизировать</button> : null}
+                  {(server.transport === "http" || (server.managedStdio && canManageSandbox && !server.requiresToolReview)) ? (
+                    <button className="button button--secondary" type="button"
+                      disabled={!canManageMcp || busyKey !== null || !server.enabled || !mcp.enabled}
+                      onClick={() => void run(`sync:${server.id}`, () => api.syncMcpServer(server.id)).catch(() => undefined)}>
+                      <Icon name="repeat" size={14} />{server.managedStdio ? "Проверить STDIO" : "Синхронизировать"}
+                    </button>
+                  ) : null}
+                  {server.requiresToolReview && server.enabled && canManageSandbox && canManageMcp ? (
+                    <button className="button button--secondary" type="button" disabled={busyKey !== null || !mcp.enabled}
+                      onClick={() => void run("save", () => api.updateMcpServer(server.id, {
+                        enabled: false, expectedSettingsRevision: server.settingsRevision,
+                      })).catch(() => undefined)}>Отключить</button>
+                  ) : null}
                   <button className="icon-button" type="button" aria-label="Настроить сервер" disabled={!canManageMcp || (server.transport !== "http" && !canManageSandbox)} onClick={() => { setEditing(server); setError(null); setDialogOpen(true); }}><Icon name="dots" /></button>
                   <button className="icon-button icon-button--danger" type="button" aria-label="Удалить сервер" disabled={!canManageMcp || (server.transport !== "http" && !canManageSandbox) || busyKey !== null} onClick={() => void remove(server)}><Icon name="trash" size={17} /></button>
                 </div>
@@ -551,12 +610,22 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
                 <div><dt>Annotations</dt><dd>{server.trustAnnotations ? "trusted" : "untrusted"}</dd></div>
                 <div><dt>{server.transport === "http" ? "Каталог" : "Profile SHA-256"}</dt><dd>{server.transport === "http" ? shortDate(server.lastSyncAt) : server.sandbox?.profileSha256?.slice(0, 16)}</dd></div>
               </dl>
-              {server.lastError ? <p className="mcp-server__error"><Icon name="warning" size={15} />{server.lastError}</p> : null}
+              {server.lastError != null ? (
+                <p className="mcp-server__error" role="alert"><Icon name="warning" size={15} />{server.lastError}
+                  {server.enabled && server.tools.length > 0 ? " Инструменты приостановлены до успешной синхронизации." : ""}
+                </p>
+              ) : syncError?.id === server.id && syncError.updatedAt === server.updatedAt ? (
+                <p className="mcp-server__error" role="alert"><Icon name="warning" size={15} />{syncError.message}</p>
+              ) : null}
               <div className="mcp-tools">
                 <div className="mcp-tools__head"><strong>Tools · {server.tools.length}</strong><span>Effective policy применяется до передачи схемы worker</span></div>
-                {server.tools.length === 0 ? <p className="mcp-tools__empty">Каталог пуст. Проверьте endpoint, credentials и синхронизацию.</p> : server.tools.map((tool) => (
-                  <div className="mcp-tool" id={`mcp-tool-${tool.publicName}`} tabIndex={-1} key={tool.name}>
-                    <div><code>{tool.publicName}</code><p>{tool.title || tool.description || tool.name}</p></div>
+                {server.tools.length === 0 ? <p className="mcp-tools__empty">
+                  {server.requiresToolReview ? "Администратору нужно сверить описание и схему в настройках сервера."
+                    : server.managedStdio ? "Для допуска инструмента администратору нужно проверить подключение STDIO."
+                    : "Каталог пуст. Проверьте адрес сервера и реквизиты, затем синхронизируйте каталог."}
+                </p> : server.tools.map((tool) => (
+                  <div className="mcp-tool" id={`mcp-tool-${server.id}-${tool.publicName}`} tabIndex={-1} key={tool.name}>
+                    <div><code>{tool.publicName}</code><p>{tool.nameConflict ? tool.policyReason : tool.title || tool.description || tool.name}</p></div>
                     <span className={`mcp-risk mcp-risk--${tool.risk}`}>{riskCopy[tool.risk]} · {tool.riskTier}</span>
                     <span className="mcp-tool__decision">{tool.policy} · {tool.requiredApprovals} eyes</span>
                     <select aria-label={`Legacy policy ${tool.publicName}`} value={tool.policyOverride ?? tool.legacyPolicy} disabled={!canManageMcp || busyKey !== null} onChange={(event) => void run(`policy:${server.id}:${tool.name}`, () => api.setMcpToolPolicy(server.id, tool.name, event.target.value as McpToolPolicy)).catch(() => undefined)}>

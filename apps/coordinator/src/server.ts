@@ -48,7 +48,7 @@ import {
   type AgatRole,
   type AuthContext,
 } from "./auth.js";
-import { AgatStore, ProcessDraftConflict, ScheduledStartConflictError, ScheduledStartCancelledError, type StoreOptions } from "./database.js";
+import { AgatStore, McpCallConflict, McpSettingsConflict, ProcessDraftConflict, ScheduledStartConflictError, ScheduledStartCancelledError, type StoreOptions } from "./database.js";
 import { validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { enterPostgresTenantScope, runWithPostgresSystemScope } from "./postgres-database.js";
@@ -238,7 +238,7 @@ async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYT
   requestAuthorizationGuards.get(request)?.();
   if (chunks.length === 0) return {} as T;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as T;
   } catch {
     throw new HttpError(400, "Некорректный JSON");
   }
@@ -610,7 +610,7 @@ function serveStatic(config: CoordinatorConfig, pathname: string, response: Serv
   return true;
 }
 
-function validateRemoteBinding(config: CoordinatorConfig): void {
+export function validateRemoteBinding(config: CoordinatorConfig): void {
   validateTemporalCoordinatorConfig(config);
   if (config.edgeEnabled) {
     if (config.edgeAttestationMode !== "broker") {
@@ -3133,7 +3133,7 @@ export function createCoordinatorServer(
         const node = requireWorker(request, store);
         const body = await readJson<{ workerVersion?: string }>(request);
         const workerVersion = typeof body.workerVersion === "string" ? body.workerVersion : "unknown";
-        const lease = store.leaseNext(String(node.id), workerVersion);
+        const lease = store.leaseNext(String(node.id), workerVersion, config.mcpEnabled);
         if (!lease) {
           noContent(response);
           return;
@@ -3193,7 +3193,7 @@ export function createCoordinatorServer(
           leaseId: mcpLeaseCallId,
           publicName: body.publicName,
           clientCallId: body.clientCallId,
-          arguments: body.arguments ?? {},
+          arguments: body.arguments === undefined ? {} : body.arguments,
           traceparent: typeof traceparentHeader === "string" ? traceparentHeader : null,
         });
         json(response, result.status === "waiting_approval" || result.status === "executing" ? 202 : 200, result);
@@ -3307,6 +3307,14 @@ export function createCoordinatorServer(
       }
       if (error instanceof ScenarioPreflightError) {
         json(response, 409, { error: safeMessage(error), preflight: error.preflight });
+        return;
+      }
+      if (error instanceof McpCallConflict) {
+        json(response, 409, { error: safeMessage(error), code: "MCP_CALL_CONFLICT" });
+        return;
+      }
+      if (error instanceof McpSettingsConflict) {
+        json(response, 409, { error: safeMessage(error), code: "MCP_SETTINGS_CONFLICT" });
         return;
       }
       if (error instanceof ProcessDraftConflict) {

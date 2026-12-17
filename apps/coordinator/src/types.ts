@@ -808,6 +808,7 @@ export interface McpSandboxProfileInput {
 }
 
 export interface McpSandboxProfile {
+  verifiedFullDescription?: true;
   tool: McpIsolatedToolDefinition;
   moduleBase64: string | null;
   moduleSha256: string | null;
@@ -836,7 +837,10 @@ export interface CreateMcpServerInput {
   catalogTtlSeconds?: number;
 }
 
-export interface UpdateMcpServerInput extends Partial<CreateMcpServerInput> {}
+export interface UpdateMcpServerInput extends Partial<CreateMcpServerInput> {
+  expectedSettingsRevision?: string;
+  confirmToolDefinition?: boolean;
+}
 
 export interface McpCatalogTool {
   name: string;

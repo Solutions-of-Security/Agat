@@ -1015,6 +1015,7 @@ export interface McpSandboxProfile {
 }
 
 export interface McpTool {
+  nameConflict?: boolean;
   name: string;
   publicName: string;
   title: string | null;
@@ -1035,6 +1036,9 @@ export interface McpTool {
 }
 
 export interface McpServer {
+  settingsRevision?: string;
+  managedStdio?: boolean;
+  requiresToolReview?: boolean;
   id: string;
   name: string;
   namespace: string;
@@ -1112,6 +1116,8 @@ export interface McpOverview {
 }
 
 export interface SaveMcpServerRequest {
+  expectedSettingsRevision?: string;
+  confirmToolDefinition?: boolean;
   name: string;
   namespace: string;
   transport: McpTransport;

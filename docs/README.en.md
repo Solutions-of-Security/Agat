@@ -28,7 +28,7 @@ and the [roadmap](./roadmap.md) are currently in Russian.
 
 See the guides for [project model connections](./model-connections.md), [chat](./chat-bots.md), [isolated Git patches](./developer-workspace.md), [the report pilot](./report-pilot.md) and [A2A drafts](./a2a-agent.md).
 
-Back up existing data before upgrading. PostgreSQL requires [schema version 41](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
+Back up existing data before upgrading. PostgreSQL requires [schema version 42](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
 
 ## Quick start
 

@@ -6,7 +6,7 @@
 
 - namespace `agat`, не затрагивающий остальные namespace локального кластера;
 - `agat-gateway` — публичный Kong DB-less `LoadBalancer` на `http://127.0.0.1:8787`; coordinator доступен только как `ClusterIP`;
-- `agat-coordinator` — две stateless replicas с RollingUpdate (`maxUnavailable=0`), PDB `minAvailable=1` и preferred pod anti-affinity;
+- `agat-coordinator` — две реплики со стратегией `Recreate`, PDB `minAvailable=1` и preferred pod anti-affinity;
 - `agat-coordinator-postgres` — локальный PostgreSQL 17 state store с migration/runtime/tenant roles, FORCE RLS и отдельным PVC; это test/staging topology, а не production HA database;
 - `agat-artifact-store` — local MinIO/PVC с bucket versioning; это developer profile, а не production durability claim;
 - `agat-artifact-store-bootstrap-v25`, `agat-postgres-role-bootstrap-v25` и `agat-postgres-schema-v25` — versioned one-shot Jobs для bucket, ownership/role boundary, transactional schema, DR canaries, region-loss marker, worker attestation/SIEM DLQ state и connection admission;
@@ -58,6 +58,13 @@ npm run k8s:up
 4. при обновлении остановит координатор и дождётся удаления его подов. Применит временные манифесты с нулём реплик координатора. Запустит службы хранения и задания подготовки хранилища, ролей и базы данных.
 5. дождётся допуска [текущей схемы](./postgresql-migration-job-runtime-role.md) и включения версий в хранилище. Применит образ и настройки координатора, затем выставит нужное число реплик. Если задание не завершится успешно, координатор останется остановленным.
 6. проверит Kong `/api/v1/health`, OIDC discovery и Temporal UI через localhost.
+
+Перед обновлением до [схемы 42](./postgresql-migration-job-runtime-role.md#обновление-с-версии-41)
+остановите выдачу работ, дождитесь завершения активных заданий и проверьте
+вызовы MCP. Запланируйте перерыв на обновление. Стратегия `Recreate`
+исключает одновременную работу разных версий координатора в одном Deployment
+при смене образа. PDB ограничивает добровольные выселения и не отменяет
+остановку реплик при миграции.
 
 Для обновления используйте `npm run k8s:up`. При прямом применении исходного Deployment две реплики могут увидеть допуск от предыдущей установки той же версии до старта задания миграции.
 

@@ -176,6 +176,12 @@ test("required tool catalog, gateway, policies and credential scopes are checked
   const credential = store.createCredential({ name: "CRM", type: "api_key", data: { apiKey: "never-return-this-secret" }, scope: { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["different"], risks: ["read"], allowCatalog: true, expiresAt: null } });
   const server = store.createMcpServer({ name: "CRM", namespace: "crm", endpoint: "https://crm.invalid/mcp", enabled: true, trustAnnotations: true, defaultPolicy: "auto", credentialId: String(credential.id) });
   store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }]), 60_000, "private");
+  store.saveMcpCatalogError(String(server.id), "Invalid catalog");
+  assert.deepEqual(check(store, id).blockers.filter((item) => item.code === "tool_catalog:crm__read").map(item => item.blocks), ["queue"]);
+  store.db.prepare("UPDATE mcp_servers SET catalog_json = '[]' WHERE id = ?").run(String(server.id));
+  const recovery = check(store, id).blockers.find(item => item.code === "tool_catalog:crm__read");
+  assert.ok(recovery?.recovery.href.includes("serverId=" + server.id));
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }]), 60_000, "private");
   const scope = check(store, id);
   assert.ok(scope.blockers.some((item) => item.category === "scopes" && item.recovery.href.includes(`credentials=${credential.id}`)));
   assert.equal(JSON.stringify(scope).includes("never-return-this-secret"), false);
@@ -183,9 +189,58 @@ test("required tool catalog, gateway, policies and credential scopes are checked
   assert.equal(check(store, id).runnableNow, true);
   assert.equal(store.preflightProcess(id, { version: 1 }, "default", { ...context, mcpEnabled: false })!.queueable, false);
   store.startProcess(id, { input: "test", version: 1, startMode: "now" });
+  assert.equal(store.leaseNext(node, "test", false), null, "required tools cannot run with MCP disabled");
   store.setMcpEmergencyDeny(true, "Test emergency stop", { subject: "test-admin", display: "Test" });
   assert.ok(check(store, id).blockers.some((item) => item.code === "tool_denied:crm__read"));
   assert.equal(store.leaseNext(node), null, "policy is rechecked after preflight and before leasing");
+});
+
+test("preflight and lease agree on optional project tools when the gateway is off", () => {
+  const store = fixture(), id = published(store), node = worker(store);
+  store.db.prepare("UPDATE nodes SET trust_kind = 'hardware_attested' WHERE id = ?").run(node);
+  const server = store.createMcpServer({ name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval" });
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" } }]), 60_000, "private");
+  const disabled = { ...context, mcpEnabled: false };
+  assert.equal(check(store, id).runnableNow, false);
+  assert.equal(store.preflightProcess(id, { version: 1 }, "default", disabled)!.runnableNow, true);
+  store.startProcess(id, { input: "test", version: 1, startMode: "now" }, "default", disabled);
+  assert.equal(store.leaseNext(node), null);
+  assert.deepEqual(store.leaseNext(node, "test", false)?.mcpTools, []);
+});
+
+test("a disabled namesake does not hide the only active MCP server", () => {
+  const store = fixture(), id = published(store, { ...graph(), requiredTools: ["a__b__c"] });
+  const node = worker(store);
+  const create = (namespace: string, name: string) => {
+    const server = store.createMcpServer({ name: namespace, namespace, endpoint: "https://server.invalid", defaultPolicy: "approval" });
+    store.saveMcpCatalog(String(server.id), normalizeCatalogTools(namespace, [{ name, inputSchema: { type: "object" } }]), 60_000, "private");
+    return String(server.id);
+  };
+  const one = create("a", "b__c"), two = create("a__b", "c");
+  assert.ok(check(store, id).blockers.some(blocker => blocker.code === "tool_ambiguous:a__b__c"));
+  store.updateMcpServer(one, { enabled: false });
+  assert.equal(check(store, id).runnableNow, true);
+  store.startProcess(id, { input: "test", version: 1, startMode: "now" });
+  const job = store.leaseNext(node)!;
+  assert.deepEqual(job.mcpTools.map(tool => tool.serverId), [two]);
+  assert.equal(store.resolveMcpLeaseTool(node, job.leaseId, "a__b__c")!.server.id, two);
+});
+
+test("the exact grant offered to the agent must still contain each required tool", () => {
+  const store = fixture(), id = published(store, { ...graph(), requiredTools: ["crm__read"] }), node = worker(store);
+  const server = store.createMcpServer({ name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval" });
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" } }]), 60_000, "private");
+  store.startProcess(id, { input: "test", version: 1, startMode: "now" });
+  const list = store.listMcpServers.bind(store);
+  store.listMcpServers = project => {
+    const snapshot = list(project);
+    store.listMcpServers = list;
+    store.updateMcpServer(String(server.id), { enabled: false });
+    return snapshot;
+  };
+  assert.equal(store.leaseNext(node), null);
+  store.updateMcpServer(String(server.id), { enabled: true });
+  assert.deepEqual(store.leaseNext(node)!.mcpTools.map(tool => tool.publicName), ["crm__read"]);
 });
 
 test("availability is rechecked on start; busy workers remain queueable", () => {
@@ -320,7 +375,10 @@ test("expired scopes are precise blockers, not exceptions; an unrelated expired 
   assert.equal(check(store, id, { version: 2 }).runnableNow, true);
   store.updateCredential(String(credential.id), { name: "Expiring", type: "api_key", data: { apiKey: "renewed-test-value" },
     scope: { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["read"], risks: ["read"], allowCatalog: true, expiresAt: new Date(now + 60_000).toISOString() } });
-  assert.equal(check(store, id).runnableNow, true, "renewed credentials recover the pinned scenario");
+  assert.equal(check(store, id).runnableNow, false, "a replacement token needs a fresh catalog");
+  assert.ok(store.dueMcpServerIds().includes(String(server.id)));
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }]), 60_000, "private");
+  assert.equal(check(store, id).runnableNow, true, "the pinned scenario recovers after discovery");
 });
 
 test("human rejection and unfinished approval cannot verify a scenario; completed approval can", () => {

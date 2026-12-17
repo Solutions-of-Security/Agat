@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { approvalHistory } from "./approval-history.js";
@@ -92,6 +94,7 @@ import {
   scopedMcpServerCredential,
   type McpApprovalExecution,
   type McpApprovalResult,
+  type McpCallRequest,
   type McpDecisionActor,
   type RecordMcpDecision,
   type McpServerConnection,
@@ -211,6 +214,63 @@ import type {
 type SqlScalar = string | number | bigint | Uint8Array | null;
 type Row = Record<string, SqlScalar>;
 
+type McpLeaseCandidate = McpLeaseTool & { contractSha256: string };
+type McpLeaseGrant = Pick<McpLeaseCandidate, "contractSha256" | "requiredApprovals" | "riskTier">;
+type McpLeaseBinding = { leaseId: string; contracts: Record<string, McpLeaseGrant> };
+
+function mcpLeaseBinding(leaseId: string, tools: McpLeaseCandidate[]): McpLeaseBinding {
+  return {
+    leaseId,
+    contracts: Object.fromEntries(tools.map(({ publicName, contractSha256, requiredApprovals, riskTier }) =>
+      [publicName, { contractSha256, requiredApprovals, riskTier }])),
+  };
+}
+
+function mcpLeaseDecision(decision: McpPolicyDecision, grant?: McpLeaseGrant): McpPolicyDecision {
+  if (!grant || decision.effect === "deny") return decision;
+  const approvals = Math.max(grant.requiredApprovals, decision.approvals) as McpPolicyDecision["approvals"];
+  const tier = grant.riskTier === "critical" ? "critical" : decision.tier;
+  if (approvals === decision.approvals && tier === decision.tier) return decision;
+  return { ...decision, approvals, tier, effect: "approval", reason: "Сохранены условия согласования выданного задания MCP" };
+}
+
+// Only the coordinator stores the per-attempt grant. Timestamps of discovery
+// and display names may change freely.
+function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool & { risk: McpLeaseTool["risk"] }): string {
+  return sha256Text(canonicalJson({
+    serverId: server.id, namespace: server.namespace, endpoint: server.endpoint,
+    transport: server.transport, protocol: server.protocolVersion,
+    credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt,
+    profile: (server.sandbox as { profileSha256?: string } | null)?.profileSha256 ?? null,
+    name: tool.name, publicName: tool.publicName, title: tool.title,
+    description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema,
+    annotations: tool.annotations, risk: tool.risk,
+  }));
+}
+
+// Only operator-editable fields. Background discovery must not invalidate a form.
+function mcpSettingsRevision(row: Row): string {
+  return sha256Text(canonicalJson([
+    row.id, row.project_id, row.name, row.namespace, row.transport, row.endpoint,
+    row.credential_id, row.enabled, row.trust_annotations, row.allow_insecure_http,
+    row.default_policy, row.catalog_ttl_ms,
+  ]));
+}
+
+function mcpRevisionTime(previous?: string): string {
+  const prior = previous ? Date.parse(previous) : NaN;
+  return new Date(Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()).toISOString();
+}
+
+// The server may be edited or refreshed on a different replica during tools/list.
+function catalogWriteGuard(expected?: McpServerConnection) {
+  if (!expected) return { sql: "", args: [] };
+  return {
+    sql: " AND enabled = 1 AND project_id = ? AND updated_at = ? AND transport = ? AND endpoint = ? AND namespace = ? AND COALESCE(credential_id, '') = ?",
+    args: [expected.projectId, expected.updatedAt ?? "", expected.transport, expected.endpoint, expected.namespace, expected.credentialId ?? ""],
+  };
+}
+
 function mcpExecutableProfileMatches(row: Row, resolved: ResolvedMcpLeaseTool): boolean {
   const storedTransport = typeof row.transport === "string" ? row.transport : "http";
   const currentTransport = resolved.server.transport ?? "http";
@@ -296,8 +356,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 41;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-project-names-v41";
+export const POSTGRES_SCHEMA_VERSION = 42;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-mcp-lease-v42";
 
 // Prepared file bytes belong only to the sanitization, approval and replay paths.
 const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
@@ -308,6 +368,17 @@ const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "m
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
 
 export class ProcessDraftConflict extends Error {}
+export class McpCallConflict extends Error {
+  constructor() {
+    super("Этот clientCallId уже использован для другого инструмента или набора аргументов.");
+  }
+}
+
+export class McpSettingsConflict extends Error {
+  constructor() {
+    super("Настройки или каталог MCP изменились. Обновите данные сервера и сверьте правки.");
+  }
+}
 
 // Compare the exact persisted draft and publication state, independent of clock precision,
 // worker activity and instance counts. Include the resource so tokens cannot be swapped.
@@ -378,6 +449,27 @@ function redactMcpValue(value: unknown, depth = 0): unknown {
     key,
     MCP_SENSITIVE_KEY.test(key) ? "[redacted]" : redactMcpValue(field, depth + 1),
   ]));
+}
+
+// Both values have gone through JSON. Compare without recursion, including
+// object keys omitted from redacted previews and arbitrarily nested arrays.
+function sameMcpArguments(stored: unknown, incoming: unknown): boolean {
+  const pending: Array<[unknown, unknown]> = [[stored, incoming]];
+  while (pending.length) {
+    const [left, right] = pending.pop()!;
+    if (left === right) continue;
+    if (!left || !right || typeof left !== "object" || typeof right !== "object" ||
+        Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    if (keys.length !== Object.keys(right).length) return false;
+    for (const key of keys) {
+      if (!Object.hasOwn(right, key)) return false;
+      const a = (left as Record<string, unknown>)[key];
+      const b = (right as Record<string, unknown>)[key];
+      if (a !== b) pending.push([a, b]);
+    }
+  }
+  return true;
 }
 
 function encryptJson(value: unknown, secret: string): string {
@@ -1144,6 +1236,74 @@ export interface StoreOptions {
   artifactObjectStore?: ArtifactObjectStore;
 }
 
+export function resolveWorkerTrustPolicy(options: Pick<StoreOptions,
+  | "workerReleasePublicKeys"
+  | "requireSignedWorkerReleases"
+  | "workerProvenancePublicKeys"
+  | "requireWorkerProvenance"
+  | "workerRuntimeAttestationPublicKeys"
+  | "requireWorkerRuntimeAttestation"
+  | "workerRuntimeAttestationProviders"
+  | "workerRuntimeIdentityPrefixes"
+>) {
+  const workerReleasePublicKeys = new Map(Object.entries(options.workerReleasePublicKeys ?? {}));
+  const requireSignedWorkerReleases = options.requireSignedWorkerReleases ?? false;
+  const workerProvenancePublicKeys = new Map(Object.entries(options.workerProvenancePublicKeys ?? {}));
+  const requireWorkerProvenance = options.requireWorkerProvenance ?? false;
+  const workerRuntimeAttestationPublicKeys = new Map(
+    Object.entries(options.workerRuntimeAttestationPublicKeys ?? {}),
+  );
+  const requireWorkerRuntimeAttestation = options.requireWorkerRuntimeAttestation ?? false;
+  const workerRuntimeAttestationProviders = new Set(
+    (options.workerRuntimeAttestationProviders ?? ["spiffe"])
+      .map((provider) => fleetIdentifier(provider, "Runtime attestation provider")),
+  );
+  const workerRuntimeIdentityPrefixes = (options.workerRuntimeIdentityPrefixes ?? ["spiffe://"])
+    .map((prefix) => prefix.trim())
+    .filter(Boolean);
+  if (requireWorkerProvenance && !requireSignedWorkerReleases) {
+    throw new Error("OCI provenance gate требует signed worker releases");
+  }
+  if (requireWorkerProvenance && workerProvenancePublicKeys.size === 0) {
+    throw new Error("OCI provenance gate требует configured provenance trust root");
+  }
+  if (requireWorkerRuntimeAttestation && !requireWorkerProvenance) {
+    throw new Error("Runtime attestation gate требует OCI provenance gate");
+  }
+  if (requireWorkerRuntimeAttestation && workerRuntimeAttestationPublicKeys.size === 0) {
+    throw new Error("Runtime attestation gate требует configured attestation trust root");
+  }
+  const releaseRootFingerprints = new Set([...workerReleasePublicKeys.entries()].map(([keyId, value]) => (
+    ed25519PublicKeyFingerprint(value, `Worker release public key ${keyId}`)
+  )));
+  const provenanceRootFingerprints = new Set([...workerProvenancePublicKeys.entries()].map(([keyId, value]) => (
+    ed25519PublicKeyFingerprint(value, `Worker provenance public key ${keyId}`)
+  )));
+  const runtimeRootFingerprints = new Set([...workerRuntimeAttestationPublicKeys.entries()].map(([keyId, value]) => (
+    ed25519PublicKeyFingerprint(value, `Worker runtime attestation public key ${keyId}`)
+  )));
+  if ([...provenanceRootFingerprints].some((fingerprint) => releaseRootFingerprints.has(fingerprint))
+    || [...runtimeRootFingerprints].some((fingerprint) => (
+      releaseRootFingerprints.has(fingerprint) || provenanceRootFingerprints.has(fingerprint)
+    ))) {
+    throw new Error("Worker release, provenance и runtime attestation должны использовать разные trust roots");
+  }
+  if (workerRuntimeAttestationProviders.size === 0 || workerRuntimeIdentityPrefixes.length === 0) {
+    throw new Error("Runtime attestation policy требует provider и workload identity prefix");
+  }
+
+  return {
+    workerReleasePublicKeys,
+    requireSignedWorkerReleases,
+    workerProvenancePublicKeys,
+    requireWorkerProvenance,
+    workerRuntimeAttestationPublicKeys,
+    requireWorkerRuntimeAttestation,
+    workerRuntimeAttestationProviders,
+    workerRuntimeIdentityPrefixes,
+  };
+}
+
 export class AgatStore {
   readonly db: SyncDatabase;
   readonly modelConnections: ModelConnections;
@@ -1234,6 +1394,15 @@ export class AgatStore {
           "PostgreSQL runtime role",
         )
       : null;
+    const trust = resolveWorkerTrustPolicy(options);
+    this.workerReleasePublicKeys = trust.workerReleasePublicKeys;
+    this.requireSignedWorkerReleases = trust.requireSignedWorkerReleases;
+    this.workerProvenancePublicKeys = trust.workerProvenancePublicKeys;
+    this.requireWorkerProvenance = trust.requireWorkerProvenance;
+    this.workerRuntimeAttestationPublicKeys = trust.workerRuntimeAttestationPublicKeys;
+    this.requireWorkerRuntimeAttestation = trust.requireWorkerRuntimeAttestation;
+    this.workerRuntimeAttestationProviders = trust.workerRuntimeAttestationProviders;
+    this.workerRuntimeIdentityPrefixes = trust.workerRuntimeIdentityPrefixes;
     if (this.stateStoreDriver === "sqlite" && dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
@@ -1281,21 +1450,6 @@ export class AgatStore {
       && (this.regionLossDrActivationId || this.regionLossDrWriteEpoch !== 1)) {
       throw new Error("Region-loss DR activation поддерживается только PostgreSQL HA-cell");
     }
-    this.workerReleasePublicKeys = new Map(Object.entries(options.workerReleasePublicKeys ?? {}));
-    this.requireSignedWorkerReleases = options.requireSignedWorkerReleases ?? false;
-    this.workerProvenancePublicKeys = new Map(Object.entries(options.workerProvenancePublicKeys ?? {}));
-    this.requireWorkerProvenance = options.requireWorkerProvenance ?? false;
-    this.workerRuntimeAttestationPublicKeys = new Map(
-      Object.entries(options.workerRuntimeAttestationPublicKeys ?? {}),
-    );
-    this.requireWorkerRuntimeAttestation = options.requireWorkerRuntimeAttestation ?? false;
-    this.workerRuntimeAttestationProviders = new Set(
-      (options.workerRuntimeAttestationProviders ?? ["spiffe"])
-        .map((provider) => fleetIdentifier(provider, "Runtime attestation provider")),
-    );
-    this.workerRuntimeIdentityPrefixes = (options.workerRuntimeIdentityPrefixes ?? ["spiffe://"])
-      .map((prefix) => prefix.trim())
-      .filter(Boolean);
     this.workerRuntimeChallengeTtlSeconds = Math.max(
       30,
       Math.min(600, Math.trunc(options.workerRuntimeChallengeTtlSeconds ?? 120)),
@@ -1310,36 +1464,6 @@ export class AgatStore {
       Math.min(3_650, Math.trunc(options.siemDeliveredRetentionDays ?? 30)),
     );
     this.siemDlqRetentionDays = Math.max(1, Math.min(3_650, Math.trunc(options.siemDlqRetentionDays ?? 90)));
-    if (this.requireWorkerProvenance && !this.requireSignedWorkerReleases) {
-      throw new Error("OCI provenance gate требует signed worker releases");
-    }
-    if (this.requireWorkerProvenance && this.workerProvenancePublicKeys.size === 0) {
-      throw new Error("OCI provenance gate требует configured provenance trust root");
-    }
-    if (this.requireWorkerRuntimeAttestation && !this.requireWorkerProvenance) {
-      throw new Error("Runtime attestation gate требует OCI provenance gate");
-    }
-    if (this.requireWorkerRuntimeAttestation && this.workerRuntimeAttestationPublicKeys.size === 0) {
-      throw new Error("Runtime attestation gate требует configured attestation trust root");
-    }
-    const releaseRootFingerprints = new Set([...this.workerReleasePublicKeys.entries()].map(([keyId, value]) => (
-      ed25519PublicKeyFingerprint(value, `Worker release public key ${keyId}`)
-    )));
-    const provenanceRootFingerprints = new Set([...this.workerProvenancePublicKeys.entries()].map(([keyId, value]) => (
-      ed25519PublicKeyFingerprint(value, `Worker provenance public key ${keyId}`)
-    )));
-    const runtimeRootFingerprints = new Set([...this.workerRuntimeAttestationPublicKeys.entries()].map(([keyId, value]) => (
-      ed25519PublicKeyFingerprint(value, `Worker runtime attestation public key ${keyId}`)
-    )));
-    if ([...provenanceRootFingerprints].some((fingerprint) => releaseRootFingerprints.has(fingerprint))
-      || [...runtimeRootFingerprints].some((fingerprint) => (
-        releaseRootFingerprints.has(fingerprint) || provenanceRootFingerprints.has(fingerprint)
-      ))) {
-      throw new Error("Worker release, provenance и runtime attestation должны использовать разные trust roots");
-    }
-    if (this.workerRuntimeAttestationProviders.size === 0 || this.workerRuntimeIdentityPrefixes.length === 0) {
-      throw new Error("Runtime attestation policy требует provider и workload identity prefix");
-    }
     this.telemetry = options.telemetry ?? new CoordinatorTelemetry({
       enabled: false,
       serviceName: "agat-coordinator",
@@ -1593,6 +1717,7 @@ export class AgatStore {
         available_at TEXT,
         agent_snapshot_json TEXT,
         lease_traceparent TEXT,
+        mcp_lease_json TEXT,
         worker_snapshot_json TEXT,
         routing_json TEXT,
         metrics_json TEXT NOT NULL DEFAULT '{}',
@@ -2420,6 +2545,9 @@ export class AgatStore {
     }
     if (!stageColumns.some((column) => column.name === "lease_traceparent")) {
       this.db.exec("ALTER TABLE stages ADD COLUMN lease_traceparent TEXT;");
+    }
+    if (!stageColumns.some((column) => column.name === "mcp_lease_json")) {
+      this.db.exec("ALTER TABLE stages ADD COLUMN mcp_lease_json TEXT;");
     }
     if (!stageColumns.some((column) => column.name === "worker_snapshot_json")) {
       this.db.exec("ALTER TABLE stages ADD COLUMN worker_snapshot_json TEXT;");
@@ -4954,43 +5082,59 @@ export class AgatStore {
 
   updateCredential(id: string, input: CreateCredentialInput, projectId = "default"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const existing = this.db.prepare("SELECT id, scope_json FROM credentials WHERE id = ? AND project_id = ?").get(id, project) as Row | undefined;
-    if (!existing) return null;
-    const currentScope = normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(existing.scope_json, { kind: "project" }), undefined, true);
-    const credential = normalizeCredentialInput(input, currentScope);
-    const boundNamespaces = (this.db.prepare("SELECT namespace FROM mcp_servers WHERE credential_id = ? AND project_id = ?")
-      .all(id, project) as Row[]).map((row) => String(row.namespace));
-    if (credential.scope.kind === "mcp") {
-      const invalidNamespace = boundNamespaces.find((namespace) => !credential.scope.serverNamespaces.includes(namespace));
-      if (invalidNamespace) throw new Error(`Scope credentials не разрешает уже привязанный MCP namespace ${invalidNamespace}`);
-    }
-    const timestamp = nowIso();
-    try {
-      this.db.prepare(`
-        UPDATE credentials
-        SET name = ?, type = ?, secret_blob = ?, fields_json = ?, scope_json = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        credential.name,
-        credential.type,
-        encryptCredential(credential.data, this.credentialsKey),
-        JSON.stringify(Object.keys(credential.data)),
-        JSON.stringify(credential.scope),
-        timestamp,
-        id,
-      );
-    } catch (error) {
-      if (error instanceof Error && (error.message.includes("UNIQUE constraint failed") || ("code" in error && error.code === "23505"))) {
-        throw new Error("Credentials с таким названием уже существуют");
+    return this.transaction(() => {
+      const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
+      const existing = this.db.prepare("SELECT id, scope_json, type, secret_blob, updated_at FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
+        .get(id, project) as Row | undefined;
+      if (!existing) return null;
+      const currentScope = normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(existing.scope_json, { kind: "project" }), undefined, true);
+      const credential = normalizeCredentialInput(input, currentScope);
+      const bindings = this.db.prepare("SELECT id, namespace, transport, updated_at FROM mcp_servers WHERE credential_id = ? AND project_id = ? ORDER BY id" + lockClause)
+        .all(id, project) as Row[];
+      const boundNamespaces = bindings.map((row) => String(row.namespace));
+      if (credential.scope.kind === "mcp") {
+        const invalidNamespace = boundNamespaces.find((namespace) => !credential.scope.serverNamespaces.includes(namespace));
+        if (invalidNamespace) throw new Error(`Scope credentials не разрешает уже привязанный MCP namespace ${invalidNamespace}`);
       }
-      throw error;
-    }
-    this.addEvent(null, null, null, "info", "credential.updated", `Обновлены credentials «${credential.name}»`, {
-      credentialId: id,
-      credentialType: credential.type,
-      credentialScope: credential.scope.kind,
+      const timestamp = mcpRevisionTime(String(existing.updated_at));
+      try {
+        this.db.prepare(`
+          UPDATE credentials
+          SET name = ?, type = ?, secret_blob = ?, fields_json = ?, scope_json = ?, updated_at = ?
+          WHERE id = ?
+        `).run(
+          credential.name,
+          credential.type,
+          encryptCredential(credential.data, this.credentialsKey),
+          JSON.stringify(Object.keys(credential.data)),
+          JSON.stringify(credential.scope),
+          timestamp,
+          id,
+        );
+      } catch (error) {
+        if (error instanceof Error && (error.message.includes("UNIQUE constraint failed") || ("code" in error && error.code === "23505"))) {
+          throw new Error("Credentials с таким названием уже существуют");
+        }
+        throw error;
+      }
+      const sendsCatalogCredential = (scope: typeof currentScope) => scope.kind !== "mcp" || scope.allowCatalog;
+      const http = bindings.filter((row) => row.transport === "http");
+      if (http.length && (existing.type !== credential.type ||
+          sendsCatalogCredential(currentScope) !== sendsCatalogCredential(credential.scope) ||
+          !isDeepStrictEqual(decryptCredential(String(existing.secret_blob), this.credentialsKey), credential.data))) {
+        for (const row of http) {
+          this.db.prepare(`UPDATE mcp_servers SET catalog_json = '[]', last_sync_at = NULL, catalog_expires_at = NULL,
+            last_error = NULL, updated_at = ? WHERE id = ? AND project_id = ?`)
+            .run(mcpRevisionTime(String(row.updated_at)), String(row.id), project);
+        }
+      }
+      this.addEvent(null, null, null, "info", "credential.updated", `Обновлены credentials «${credential.name}»`, {
+        credentialId: id,
+        credentialType: credential.type,
+        credentialScope: credential.scope.kind,
+      });
+      return this.listCredentials(project).find((item) => item.id === id)!;
     });
-    return this.listCredentials(project).find((item) => item.id === id)!;
   }
 
   deleteCredential(id: string, projectId = "default"): boolean {
@@ -5026,13 +5170,15 @@ export class AgatStore {
     type: string;
     data: Record<string, string>;
     scope: CredentialScope;
+    updatedAt: string;
   } | null {
     const row = projectId
-      ? this.db.prepare("SELECT type, secret_blob, scope_json FROM credentials WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
-      : this.db.prepare("SELECT type, secret_blob, scope_json FROM credentials WHERE id = ?").get(id) as Row | undefined;
+      ? this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
+      : this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ?").get(id) as Row | undefined;
     if (!row) return null;
     return {
       type: String(row.type),
+      updatedAt: String(row.updated_at),
       data: decryptCredential(String(row.secret_blob), this.credentialsKey),
       scope: normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(row.scope_json, { kind: "project" }), undefined, true),
     };
@@ -5302,8 +5448,9 @@ export class AgatStore {
       WHERE s.project_id = ?
     `).all(project) as Row[];
     const policyMap = new Map(policies.map((row) => [`${String(row.server_id)}\0${String(row.tool_name)}`, String(row.policy) as McpToolPolicy]));
-    return (this.db.prepare(`
+    const servers = (this.db.prepare(`
       SELECT s.*,
+        (SELECT c.updated_at FROM credentials c WHERE c.id = s.credential_id AND c.project_id = s.project_id) AS credential_revision,
         (SELECT COUNT(*) FROM mcp_tool_calls c WHERE c.server_id = s.id) AS total_calls,
         (SELECT COUNT(*) FROM mcp_tool_calls c WHERE c.server_id = s.id AND c.status = 'waiting_approval') AS waiting_calls
       FROM mcp_servers s WHERE s.project_id = ?
@@ -5311,7 +5458,9 @@ export class AgatStore {
     `).all(project) as Row[]).map((row) => {
       const trustAnnotations = Number(row.trust_annotations) === 1;
       const defaultPolicy = String(row.default_policy) as McpServerConnection["defaultPolicy"];
-      const tools = parseJson<McpCatalogTool[]>(row.catalog_json, []).map((tool) => {
+      const sandbox = parseJson<NonNullable<McpServerConnection["sandbox"]> | null>(row.sandbox_summary_json, null);
+      const { tools: catalog, issue } = readMcpCatalog(row.catalog_json, row.transport, sandbox);
+      const tools = catalog.map((tool) => {
         const risk = mcpToolRisk(tool.annotations, trustAnnotations);
         const override = policyMap.get(`${String(row.id)}\0${tool.name}`) ?? null;
         const legacyPolicy = effectiveMcpPolicy(defaultPolicy, override, risk);
@@ -5328,6 +5477,7 @@ export class AgatStore {
           ...tool,
           risk,
           legacyPolicy,
+          nameConflict: undefined as true | undefined,
           policy: decision.effect,
           policyOverride: override,
           decision,
@@ -5344,10 +5494,12 @@ export class AgatStore {
         namespace: row.namespace,
         transport: row.transport,
         endpoint: row.endpoint,
-        sandbox: row.sandbox_summary_json
-          ? parseJson<Record<string, unknown>>(row.sandbox_summary_json, {})
-          : null,
+        sandbox,
+        requiresToolReview: row.transport !== "http" && !!issue,
+        settingsRevision: mcpSettingsRevision(row),
+        managedStdio: isManagedStdio(sandbox),
         credentialId: row.credential_id,
+        credentialUpdatedAt: row.credential_revision ?? null,
         hasCredential: typeof row.credential_id === "string" && Boolean(row.credential_id),
         enabled: Number(row.enabled) === 1,
         trustAnnotations,
@@ -5358,7 +5510,7 @@ export class AgatStore {
         catalogScope: row.catalog_scope,
         catalogExpiresAt: row.catalog_expires_at,
         lastSyncAt: row.last_sync_at,
-        lastError: row.last_error,
+        lastError: row.last_error != null ? String(row.last_error).trim() || "Ошибка синхронизации MCP" : issue ?? null,
         tools,
         totalCalls: Number(row.total_calls),
         waitingCalls: Number(row.waiting_calls),
@@ -5366,6 +5518,24 @@ export class AgatStore {
         updatedAt: row.updated_at,
       };
     });
+    // Distinct namespaces can still produce the same model-visible name,
+    // e.g. a__b + c versus a + b__c. Do not resolve by display order.
+    const names = new Map<string, number>();
+    for (const server of servers) {
+      if (!server.enabled || server.lastError != null) continue;
+      for (const { publicName } of server.tools) names.set(publicName, (names.get(publicName) ?? 0) + 1);
+    }
+    for (const server of servers) {
+      for (const tool of server.tools) {
+        if ((names.get(tool.publicName) ?? 0) < 2) continue;
+        tool.nameConflict = true;
+        tool.policy = "deny";
+        tool.requiredApprovals = 0;
+        tool.policyReason = "Публичное имя инструмента совпадает у нескольких серверов MCP. Уточните namespace.";
+        tool.decision = { ...tool.decision, effect: "deny", reason: tool.policyReason, approvals: 0 };
+      }
+    }
+    return servers;
   }
 
   listRecentMcpToolCalls(projectId = "default", limit = 100): Array<Record<string, unknown>> {
@@ -5456,11 +5626,11 @@ export class AgatStore {
         normalized.allowInsecureHttp ? 1 : 0,
         isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
-        JSON.stringify(normalized.catalog),
+        encodeMcpCatalog(normalized.catalog),
         normalized.catalogTtlSeconds * 1_000,
         "private",
-        normalized.transport === "http" ? null : new Date(Date.now() + 86_400_000).toISOString(),
-        normalized.transport === "http" ? null : timestamp,
+        normalized.catalog.length ? new Date(Date.now() + 86_400_000).toISOString() : null,
+        normalized.catalog.length ? timestamp : null,
         timestamp,
         timestamp,
       );
@@ -5485,6 +5655,13 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     const current = this.getMcpServerConnection(id, project);
     if (!current) return null;
+    if (input.expectedSettingsRevision !== undefined && input.expectedSettingsRevision !== current.settingsRevision) {
+      throw new McpSettingsConflict();
+    }
+    const requiresReview = current.transport !== "http" && !!current.catalogIssue;
+    if (requiresReview && input.sandbox?.tool && input.confirmToolDefinition !== true) {
+      throw new Error("Сверьте описание и схему с исходным определением, затем подтвердите их полноту.");
+    }
     const normalized = normalizeMcpServerPatch(input, current);
     if (normalized.credentialId) {
       this.assertMcpCredentialBinding(normalized.credentialId, normalized.namespace, project, normalized.transport !== "http");
@@ -5496,17 +5673,25 @@ export class AgatStore {
     const catalog = normalized.transport === "http"
       ? resetCatalog ? [] : current.catalog
       : normalized.catalog;
-    const timestamp = nowIso();
+    const retainUnverified = current.catalogIssue && !resetCatalog &&
+      (normalized.transport === "http" || !input.sandbox?.tool);
+    const keepError = !resetCatalog && (normalized.transport === "http" || isManagedStdio(normalized.sandbox));
+    const ready = normalized.transport !== "http" && !retainUnverified && catalog.length > 0;
+    const keepSync = !resetCatalog && (normalized.transport === "http" || (isManagedStdio(normalized.sandbox) && ready)) ? 1 : 0;
+    const timestamp = mcpRevisionTime(current.updatedAt);
     try {
-      this.db.prepare(`
+      const result = this.db.prepare(`
         UPDATE mcp_servers SET
           name = ?, namespace = ?, transport = ?, endpoint = ?, sandbox_blob = ?, sandbox_summary_json = ?,
           credential_id = ?, enabled = ?,
           trust_annotations = ?, allow_insecure_http = ?, protocol_version = ?, default_policy = ?,
-          catalog_ttl_ms = ?, catalog_json = ?, catalog_scope = 'private',
-          catalog_expires_at = ?, last_sync_at = ?, last_error = NULL,
+          catalog_ttl_ms = ?, catalog_json = CASE WHEN ? = 1 THEN catalog_json ELSE ? END,
+          catalog_scope = CASE WHEN ? = 1 THEN catalog_scope ELSE 'private' END,
+          catalog_expires_at = CASE WHEN ? = 1 THEN catalog_expires_at ELSE ? END,
+          last_sync_at = CASE WHEN ? = 1 THEN last_sync_at ELSE ? END,
+          last_error = CASE WHEN ? = 1 THEN last_error ELSE NULL END,
           updated_at = ?
-        WHERE id = ? AND project_id = ?
+        WHERE id = ? AND project_id = ? AND updated_at = ?
       `).run(
         normalized.name,
         normalized.namespace,
@@ -5523,13 +5708,20 @@ export class AgatStore {
         isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
         normalized.catalogTtlSeconds * 1_000,
-        JSON.stringify(catalog),
-        normalized.transport === "http" ? null : new Date(Date.now() + 86_400_000).toISOString(),
-        normalized.transport === "http" ? null : timestamp,
+        retainUnverified ? 1 : 0,
+        retainUnverified ? "[]" : encodeMcpCatalog(catalog),
+        keepSync,
+        keepSync,
+        ready ? new Date(Date.now() + 86_400_000).toISOString() : null,
+        keepSync,
+        ready ? timestamp : null,
+        keepError ? 1 : 0,
         timestamp,
         id,
         project,
+        current.updatedAt ?? "",
       );
+      if (Number(result.changes) === 0) throw new McpSettingsConflict();
     } catch (error) {
       if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
         throw new Error("MCP-сервер с таким названием или namespace уже существует в проекте");
@@ -5566,24 +5758,25 @@ export class AgatStore {
     projectId = "default",
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const server = this.getMcpServerConnection(serverId, project);
-    if (!server) return null;
-    if (!server.catalog.some((tool) => tool.name === toolName)) throw new Error("MCP-инструмент не найден в каталоге");
-    if (!(["allow", "approval", "deny"] as const).includes(policy)) throw new Error("Неизвестная policy инструмента");
-    const timestamp = nowIso();
-    this.db.prepare(`
-      INSERT INTO mcp_tool_policies(server_id, tool_name, policy, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(server_id, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at
-    `).run(serverId, toolName, policy, timestamp);
-    this.db.prepare("UPDATE mcp_servers SET updated_at = ? WHERE id = ?").run(timestamp, serverId);
-    this.addEvent(null, null, null, "info", "mcp.policy.updated", `Policy ${server.namespace}.${toolName}: ${policy}`, {
-      projectId: project,
-      serverId,
-      toolName,
-      policy,
+    return this.transaction(() => {
+      const server = this.getMcpServerConnection(serverId, project);
+      if (!server) return null;
+      if (!server.catalog.some((tool) => tool.name === toolName)) throw new Error("MCP-инструмент не найден в каталоге");
+      if (!(["allow", "approval", "deny"] as const).includes(policy)) throw new Error("Неизвестная policy инструмента");
+      const timestamp = mcpRevisionTime(server.updatedAt);
+      const changed = this.db.prepare("UPDATE mcp_servers SET updated_at = ? WHERE id = ? AND project_id = ? AND updated_at = ?")
+        .run(timestamp, serverId, project, server.updatedAt ?? "");
+      if (!Number(changed.changes)) throw new McpSettingsConflict();
+      this.db.prepare(`
+        INSERT INTO mcp_tool_policies(server_id, tool_name, policy, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(server_id, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at
+      `).run(serverId, toolName, policy, timestamp);
+      this.addEvent(null, null, null, "info", "mcp.policy.updated", `Policy ${server.namespace}.${toolName}: ${policy}`, {
+        projectId: project, serverId, toolName, policy,
+      });
+      return this.listMcpServers(project).find((candidate) => candidate.id === serverId) ?? null;
     });
-    return this.listMcpServers(project).find((candidate) => candidate.id === serverId) ?? null;
   }
 
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null {
@@ -5600,6 +5793,7 @@ export class AgatStore {
       if (!payload) throw new Error("Зашифрованный sandbox profile повреждён");
       sandbox = parseJson<McpServerConnection["sandbox"]>(payload, null);
     }
+    const catalog = readMcpCatalog(row.catalog_json, transport, sandbox);
     return {
       id: String(row.id),
       projectId: project,
@@ -5615,7 +5809,11 @@ export class AgatStore {
       allowInsecureHttp: Number(row.allow_insecure_http) === 1,
       defaultPolicy: String(row.default_policy) as McpServerConnection["defaultPolicy"],
       catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
-      catalog: parseJson<McpCatalogTool[]>(row.catalog_json, []),
+      catalog: catalog.tools,
+      catalogFailed: row.last_error != null,
+      catalogIssue: catalog.issue,
+      settingsRevision: mcpSettingsRevision(row),
+      updatedAt: String(row.updated_at),
     };
   }
 
@@ -5623,21 +5821,23 @@ export class AgatStore {
     return (this.db.prepare(`
       SELECT id FROM mcp_servers
       WHERE enabled = 1 AND transport = 'http'
-        AND (last_sync_at IS NULL OR catalog_expires_at IS NULL OR catalog_expires_at <= ?)
-      ORDER BY COALESCE(last_sync_at, '') ASC LIMIT ?
-    `).all(nowIso(), Math.max(1, Math.min(100, Math.trunc(limit)))) as Row[]).map((row) => String(row.id));
+        AND (last_error IS NOT NULL OR last_sync_at IS NULL OR catalog_expires_at IS NULL OR catalog_expires_at <= ?
+          OR (catalog_json <> '[]' AND catalog_json NOT LIKE ?))
+      ORDER BY CASE WHEN last_error IS NOT NULL THEN updated_at ELSE COALESCE(last_sync_at, '') END, id LIMIT ?
+    `).all(nowIso(), catalogPrefix + "%", Math.max(1, Math.min(100, Math.trunc(limit)))) as Row[]).map((row) => String(row.id));
   }
 
-  saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string): void {
-    const timestamp = nowIso();
+  saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void {
+    const guard = catalogWriteGuard(expected);
+    const timestamp = mcpRevisionTime(expected?.updatedAt);
     const boundedTtl = Math.max(30_000, Math.min(86_400_000, Math.trunc(ttlMs)));
     const expiresAt = new Date(Date.now() + boundedTtl).toISOString();
     const result = this.db.prepare(`
-      UPDATE mcp_servers SET catalog_json = ?, catalog_ttl_ms = ?, catalog_scope = ?,
+      UPDATE mcp_servers SET catalog_json = ?, catalog_scope = ?,
         catalog_expires_at = ?, last_sync_at = ?, last_error = NULL, updated_at = ?
-      WHERE id = ?
-    `).run(JSON.stringify(tools), boundedTtl, cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id);
-    if (Number(result.changes) === 0) throw new Error("MCP-сервер не найден");
+      WHERE id = ?${guard.sql}
+    `).run(encodeMcpCatalog(tools), cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id, ...guard.args);
+    if (Number(result.changes) === 0) throw new Error("MCP-сервер удалён или изменён во время синхронизации");
     const server = this.getMcpServerConnection(id);
     this.addEvent(null, null, null, "info", "mcp.catalog.synced", `Каталог MCP «${server?.name ?? id}» синхронизирован`, {
       projectId: server?.projectId ?? "global",
@@ -5648,10 +5848,14 @@ export class AgatStore {
     });
   }
 
-  saveMcpCatalogError(id: string, message: string): void {
-    const timestamp = nowIso();
-    const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 2_000);
-    this.db.prepare("UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?").run(safe, timestamp, id);
+  saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void {
+    const guard = catalogWriteGuard(expected);
+    const timestamp = mcpRevisionTime(expected?.updatedAt);
+    // PostgreSQL TEXT rejects NUL. A malformed error must still revoke the catalog.
+    const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
+      .replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD") || "Ошибка синхронизации MCP";
+    const result = this.db.prepare(`UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?${guard.sql}`).run(safe, timestamp, id, ...guard.args);
+    if (Number(result.changes) === 0) return;
     const server = this.getMcpServerConnection(id);
     this.addEvent(null, null, null, "warn", "mcp.catalog.failed", `Не удалось синхронизировать MCP «${server?.name ?? id}»`, {
       projectId: server?.projectId ?? "global",
@@ -5660,10 +5864,11 @@ export class AgatStore {
     });
   }
 
-  private mcpLeaseTools(projectId: string): McpLeaseTool[] {
-    const tools: McpLeaseTool[] = [];
+  private mcpLeaseTools(projectId: string): McpLeaseCandidate[] {
+    const tools: McpLeaseCandidate[] = [];
     for (const serverDto of this.listMcpServers(projectId)) {
-      if (serverDto.enabled !== true) continue;
+      if (serverDto.enabled !== true || serverDto.lastError != null) continue;
+      if (serverDto.credentialId && !serverDto.credentialUpdatedAt) continue;
       for (const tool of serverDto.tools as Array<McpCatalogTool & {
         risk: McpLeaseTool["risk"];
         policy: McpToolPolicy;
@@ -5671,6 +5876,7 @@ export class AgatStore {
       }>) {
         if (tool.policy === "deny") continue;
         tools.push({
+          contractSha256: mcpToolContract(serverDto, tool),
           publicName: tool.publicName,
           serverId: String(serverDto.id),
           serverName: String(serverDto.name),
@@ -5689,25 +5895,39 @@ export class AgatStore {
     return tools.sort((left, right) => left.publicName.localeCompare(right.publicName));
   }
 
-  private processMcpTools(projectId: string, graphJson: unknown): McpLeaseTool[] {
+  private processMcpTools(projectId: string, graphJson: unknown): McpLeaseCandidate[] {
     const graph = parseJson<ProcessGraph>(graphJson, { nodes: [], edges: [] });
     return this.mcpLeaseTools(projectId).filter((tool) => graph.mcpToolAllowlist === undefined || graph.mcpToolAllowlist.includes(tool.publicName));
   }
 
   resolveMcpLeaseTool(nodeId: string, leaseId: string, publicName: string): ResolvedMcpLeaseTool | null {
+    const candidate = this.currentMcpLeaseTool(nodeId, leaseId, publicName);
+    return candidate?.pinned ? candidate.resolved : null;
+  }
+
+  private activeMcpStage(nodeId: string, leaseId: string, lock = false): Row | null {
     const stage = this.db.prepare(`
-      SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, r.project_id, pi.graph_json AS process_graph_json
+      SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, s.lease_expires_at, s.mcp_lease_json,
+        r.project_id, pi.graph_json AS process_graph_json
       FROM stages s JOIN runs r ON r.id = s.run_id
       LEFT JOIN process_instances pi ON pi.run_id = r.id
       WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running' AND s.lease_expires_at > ?
+      ${lock && this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF s" : ""}
     `).get(nodeId, leaseId, nowIso()) as Row | undefined;
-    if (!stage) return null;
+    if (!stage || !(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
     this.runIdentityGuard?.assertRunAllowed(String(stage.run_id), String(stage.project_id));
+    return stage;
+  }
+
+  private currentMcpLeaseTool(nodeId: string, leaseId: string, publicName: string, stage = this.activeMcpStage(nodeId, leaseId)): {
+    resolved: ResolvedMcpLeaseTool; pinned: boolean;
+  } | null {
+    if (!stage) return null;
     const graph = parseJson<ProcessGraph>(stage.process_graph_json, { nodes: [], edges: [] });
     if (graph.mcpToolAllowlist !== undefined && !graph.mcpToolAllowlist.includes(publicName)) return null;
     const project = String(stage.project_id);
     for (const serverDto of this.listMcpServers(project)) {
-      if (serverDto.enabled !== true) continue;
+      if (serverDto.enabled !== true || serverDto.lastError != null) continue;
       const tool = (serverDto.tools as Array<McpCatalogTool & {
         risk: McpLeaseTool["risk"];
         policy: McpToolPolicy;
@@ -5716,8 +5936,15 @@ export class AgatStore {
         .find((candidate) => candidate.publicName === publicName);
       if (!tool) continue;
       const server = this.getMcpServerConnection(String(serverDto.id), project);
-      if (!server) return null;
-      return {
+      if (!server?.enabled || server.catalogIssue || server.catalogFailed || server.updatedAt !== serverDto.updatedAt) return null;
+      if (server.credentialId && (!server.credential || server.credential.updatedAt !== serverDto.credentialUpdatedAt)) return null;
+      const lease = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
+      const grant = lease?.leaseId === leaseId ? lease.contracts?.[publicName] : undefined;
+      const pinned = !!grant && [0, 1, 2].includes(grant.requiredApprovals) &&
+        ["low", "elevated", "high", "critical"].includes(grant.riskTier) &&
+        grant.contractSha256 === mcpToolContract(serverDto, tool);
+      const decision = mcpLeaseDecision(tool.decision, pinned ? grant : undefined);
+      const resolved = {
         nodeId,
         leaseId,
         runId: String(stage.run_id),
@@ -5728,118 +5955,150 @@ export class AgatStore {
         tool,
         publicName,
         risk: tool.risk,
-        policy: tool.policy,
-        decision: tool.decision,
+        policy: decision.effect,
+        decision,
       };
+      return { resolved, pinned };
     }
     return null;
   }
 
-  createOrGetMcpToolCall(input: {
+  beginMcpToolCall(input: McpCallRequest & {
+    approvalTtlSeconds: number;
+    executionTtlSeconds: number;
+  }): McpApprovalResult | null {
+    return this.transaction(() => {
+      // Serialize retries for this lease across replicas. The lock is released
+      // before contacting the tool. Only the transaction inserting a call can claim it.
+      const stage = this.activeMcpStage(input.nodeId, input.leaseId, true);
+      if (!stage) return null;
+      const existing = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE lease_id = ? AND client_call_id = ?")
+        .get(input.leaseId, input.clientCallId) as Row | undefined;
+      if (existing) {
+        if (existing.node_id !== input.nodeId || existing.stage_id !== stage.stage_id ||
+            existing.run_id !== stage.run_id || existing.project_id !== stage.project_id) return null;
+        if (existing.public_name !== input.publicName ||
+            !sameMcpArguments(decryptJson(existing.arguments_blob, this.credentialsKey), input.arguments)) {
+          throw new McpCallConflict();
+        }
+      }
+      const candidate = this.currentMcpLeaseTool(input.nodeId, input.leaseId, input.publicName, stage);
+      if (!candidate?.pinned || !(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
+      if (existing) return { call: { ...this.currentMcpLeaseCall(existing), isNew: false }, execution: null };
+      const { resolved } = candidate;
+      const status = resolved.decision.effect === "deny" ? "rejected"
+        : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
+      const traceparent = input.traceparent ?? resolved.traceparent;
+      const call = this.insertMcpToolCall({
+        resolved, status, traceparent, clientCallId: input.clientCallId, arguments: input.arguments,
+        ttlSeconds: status === "waiting_approval" ? input.approvalTtlSeconds : input.executionTtlSeconds,
+      });
+      const execution = status === "executing"
+        ? { ...resolved, callId: call.callId, arguments: input.arguments, traceparent } : null;
+      return { call, execution };
+    });
+  }
+
+  private insertMcpToolCall(input: {
     resolved: ResolvedMcpLeaseTool;
     clientCallId: string;
     arguments: Record<string, unknown>;
     status: "waiting_approval" | "executing" | "rejected";
-    approvalTtlSeconds: number;
+    ttlSeconds: number;
     traceparent: string | null;
   }): StoredMcpCall {
-    return this.transaction(() => {
-      const existing = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE lease_id = ? AND client_call_id = ?")
-        .get(input.resolved.leaseId, input.clientCallId) as Row | undefined;
-      if (existing) return { ...this.currentMcpLeaseCall(existing), isNew: false };
-      const callId = randomUUID();
-      const timestamp = nowIso();
-      const expiresAt = futureIso(input.approvalTtlSeconds);
-      const decision = input.resolved.decision;
-      const deniedError = input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
-      this.db.prepare(`
-        INSERT INTO mcp_tool_calls(
-          id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
-          server_id, server_name, transport, sandbox_profile_sha256,
-          tool_name, public_name, risk, risk_tier,
-          legacy_policy, policy, required_approvals, policy_version, policy_sha256,
-          policy_rule_id, policy_reason, status, arguments_blob, arguments_summary_json,
-          preview_diff_json, traceparent, error, expires_at, created_at, started_at,
-          completed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
+    const callId = randomUUID();
+    const timestamp = nowIso();
+    const expiresAt = futureIso(input.ttlSeconds);
+    const decision = input.resolved.decision;
+    const deniedError = input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
+    this.db.prepare(`
+      INSERT INTO mcp_tool_calls(
+        id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
+        server_id, server_name, transport, sandbox_profile_sha256,
+        tool_name, public_name, risk, risk_tier,
+        legacy_policy, policy, required_approvals, policy_version, policy_sha256,
+        policy_rule_id, policy_reason, status, arguments_blob, arguments_summary_json,
+        preview_diff_json, traceparent, error, expires_at, created_at, started_at,
+        completed_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      callId,
+      input.resolved.projectId,
+      input.resolved.runId,
+      input.resolved.stageId,
+      input.resolved.leaseId,
+      input.resolved.nodeId,
+      input.clientCallId,
+      input.resolved.server.id,
+      input.resolved.server.name,
+      input.resolved.server.transport,
+      input.resolved.server.sandbox?.profileSha256 ?? null,
+      input.resolved.tool.name,
+      input.resolved.publicName,
+      input.resolved.risk,
+      decision.tier,
+      decision.legacyPolicy,
+      decision.effect,
+      decision.approvals,
+      decision.policyVersion,
+      decision.policySha256,
+      decision.ruleId,
+      decision.reason,
+      input.status,
+      encryptJson(input.arguments, this.credentialsKey),
+      JSON.stringify(redactMcpValue(input.arguments)),
+      JSON.stringify(mcpArgumentsPreviewDiff(input.arguments)),
+      input.traceparent,
+      deniedError,
+      expiresAt,
+      timestamp,
+      input.status === "executing" ? timestamp : null,
+      input.status === "rejected" ? timestamp : null,
+      timestamp,
+    );
+    const isApproval = input.status === "waiting_approval";
+    const isDenied = input.status === "rejected";
+    this.addEvent(
+      input.resolved.runId,
+      input.resolved.stageId,
+      input.resolved.nodeId,
+      isDenied ? "error" : isApproval ? "warn" : "info",
+      isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
+      isDenied
+        ? `MCP-инструмент ${input.resolved.publicName} запрещён policy`
+        : isApproval
+        ? `MCP-инструмент ${input.resolved.publicName} ожидает подтверждения`
+        : `MCP-инструмент ${input.resolved.publicName} запущен`,
+      {
         callId,
-        input.resolved.projectId,
-        input.resolved.runId,
-        input.resolved.stageId,
-        input.resolved.leaseId,
-        input.resolved.nodeId,
-        input.clientCallId,
-        input.resolved.server.id,
-        input.resolved.server.name,
-        input.resolved.server.transport,
-        input.resolved.server.sandbox?.profileSha256 ?? null,
-        input.resolved.tool.name,
-        input.resolved.publicName,
-        input.resolved.risk,
-        decision.tier,
-        decision.legacyPolicy,
-        decision.effect,
-        decision.approvals,
-        decision.policyVersion,
-        decision.policySha256,
-        decision.ruleId,
-        decision.reason,
-        input.status,
-        encryptJson(input.arguments, this.credentialsKey),
-        JSON.stringify(redactMcpValue(input.arguments)),
-        JSON.stringify(mcpArgumentsPreviewDiff(input.arguments)),
-        input.traceparent,
-        deniedError,
-        expiresAt,
-        timestamp,
-        input.status === "executing" ? timestamp : null,
-        input.status === "rejected" ? timestamp : null,
-        timestamp,
-      );
-      const isApproval = input.status === "waiting_approval";
-      const isDenied = input.status === "rejected";
-      this.addEvent(
-        input.resolved.runId,
-        input.resolved.stageId,
-        input.resolved.nodeId,
-        isDenied ? "error" : isApproval ? "warn" : "info",
-        isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
-        isDenied
-          ? `MCP-инструмент ${input.resolved.publicName} запрещён policy`
-          : isApproval
-          ? `MCP-инструмент ${input.resolved.publicName} ожидает подтверждения`
-          : `MCP-инструмент ${input.resolved.publicName} запущен`,
-        {
-          callId,
-          ...(isApproval ? { expiresAt } : {}),
-          serverId: input.resolved.server.id,
-          transport: input.resolved.server.transport,
-          sandboxProfileSha256: input.resolved.server.sandbox?.profileSha256 ?? null,
-          tool: input.resolved.publicName,
-          risk: input.resolved.risk,
-          riskTier: decision.tier,
-          policy: decision.effect,
-          requiredApprovals: decision.approvals,
-          policyVersion: decision.policyVersion,
-          policySha256: decision.policySha256,
-          policyRuleId: decision.ruleId,
-          policyReason: decision.reason,
-          arguments: redactMcpValue(input.arguments),
-          previewDiff: mcpArgumentsPreviewDiff(input.arguments),
-        },
-      );
-      return {
-        callId,
-        status: input.status,
         ...(isApproval ? { expiresAt } : {}),
-        ...(deniedError ? { error: deniedError } : {}),
+        serverId: input.resolved.server.id,
+        transport: input.resolved.server.transport,
+        sandboxProfileSha256: input.resolved.server.sandbox?.profileSha256 ?? null,
+        tool: input.resolved.publicName,
+        risk: input.resolved.risk,
+        riskTier: decision.tier,
+        policy: decision.effect,
         requiredApprovals: decision.approvals,
-        approvalCount: 0,
-        approvers: [],
-        isNew: true,
-      };
-    });
+        policyVersion: decision.policyVersion,
+        policySha256: decision.policySha256,
+        policyRuleId: decision.ruleId,
+        policyReason: decision.reason,
+        arguments: redactMcpValue(input.arguments),
+        previewDiff: mcpArgumentsPreviewDiff(input.arguments),
+      },
+    );
+    return {
+      callId,
+      status: input.status,
+      ...(isApproval ? { expiresAt } : {}),
+      ...(deniedError ? { error: deniedError } : {}),
+      requiredApprovals: decision.approvals,
+      approvalCount: 0,
+      approvers: [],
+      isNew: true,
+    };
   }
 
   private mcpCallResponse(row: Row, includeResult: boolean): StoredMcpCall {
@@ -5960,14 +6219,15 @@ export class AgatStore {
     return this.transaction(() => {
       const row = this.pendingMcpApproval(callId, project);
       if (!row) return null;
-      const resolved = this.resolveMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
-      if (!resolved) return null;
+      const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+      if (!current) return null;
+      const { resolved, pinned } = current;
       this.ensureNewMcpVote(callId, actor);
       const timestamp = nowIso();
       if (!this.mcpWindowsValidAt(row, timestamp)) return null;
-      const profileChanged = !mcpExecutableProfileMatches(row, resolved);
+      const profileChanged = !mcpExecutableProfileMatches(row, resolved) || (!pinned && row.risk === resolved.risk);
       if (profileChanged || row.risk !== resolved.risk) {
-        const field = profileChanged ? "isolated executable profile" : "tool risk";
+        const field = profileChanged ? "tool profile" : "tool risk";
         this.db.prepare(`
           UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
           WHERE id = ? AND status = 'waiting_approval'
@@ -10671,21 +10931,32 @@ export class AgatStore {
     if (!required.length) return { blockers, signatures, notices };
     const servers = this.listMcpServers(project);
     for (const publicName of [...new Set(required)].sort()) {
-      const server = servers.find((item) => (item.tools as McpCatalogTool[]).some((tool) => tool.publicName === publicName));
-      const target = { ...(server ? { serverId: String(server.id) } : {}), tool: publicName };
+      const candidates = servers.filter((item) => (item.tools as McpCatalogTool[]).some((tool) => tool.publicName === publicName));
+      const server = candidates.find(item => item.enabled && item.lastError == null) ?? candidates[0];
+      // An unverified tool is absent from the catalog, but its existing server can still be fixed.
+      const matching = servers.filter((item) => publicName.startsWith(String(item.namespace) + "__"));
+      const recoveryServer = server ?? (matching.length === 1 ? matching[0] : undefined);
+      const target = { ...(recoveryServer ? { serverId: String(recoveryServer.id) } : {}), tool: publicName };
       const add = (code: string, category: ScenarioBlocker["category"], message: string, blocks: "queue" | "run" = "queue") => {
         blockers.push({ code: `${code}:${publicName}`, category, blocks, message: `${publicName}: ${message}`, recovery: { label: `Настроить ${publicName}`, href: recoveryLink("tools", target) } });
       };
       if (!enabled) add("mcp_disabled", "tools", "MCP gateway выключен.");
-      if (!server) { add("tool_missing", "tools", "инструмент отсутствует в каталоге проекта."); continue; }
-      const tool = (server.tools as Array<McpCatalogTool & { policy: string; requiredApprovals: number; policySha256: string }>).find((item) => item.publicName === publicName)!;
+      if (!server) {
+        if (recoveryServer?.requiresToolReview) add("tool_catalog", "tools", "сверьте описание и схему с исходным определением.");
+        else if (recoveryServer && (recoveryServer.lastError || !recoveryServer.lastSyncAt)) add("tool_catalog", "tools", "проверьте и синхронизируйте существующий сервер.");
+        else add("tool_missing", "tools", "инструмент отсутствует в каталоге проекта.");
+        continue;
+      }
+      const tool = (server.tools as Array<McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string }>).find((item) => item.publicName === publicName)!;
       if (!server.enabled) add("tool_disabled", "tools", "сервер отключён.");
+      if (server.lastError != null) add("tool_catalog", "tools", "обновите каталог MCP после ошибки синхронизации.");
       if (server.transport !== "http" && sandbox !== undefined) {
         if (!sandbox?.available) add("tool_sandbox", "tools", "изолированное выполнение недоступно; настройте sandbox.", "run");
         else if (server.transport === "container" && !sandbox.networkPolicyEnforced) add("tool_network_policy", "tools", "для container sandbox не подтверждено применение NetworkPolicy.", "run");
       }
-      if (tool.policy === "deny") add("tool_denied", "tools", "действующая policy запрещает вызов.");
-      if (server.transport === "http" && (!server.catalogExpiresAt || String(server.catalogExpiresAt) <= nowIso() || server.lastError)) add("tool_catalog", "tools", "обновите недоступный или устаревший каталог.", "run");
+      if (tool.nameConflict) add("tool_ambiguous", "tools", "публичное имя совпадает у нескольких серверов. Измените namespace.");
+      else if (tool.policy === "deny") add("tool_denied", "tools", "действующая policy запрещает вызов.");
+      if (server.lastError == null && server.transport === "http" && (!server.catalogExpiresAt || String(server.catalogExpiresAt) <= nowIso())) add("tool_catalog", "tools", "обновите недоступный или устаревший каталог.", "run");
       if (tool.policy === "approval") notices.push(`${publicName}: перед действием потребуется согласование (${tool.requiredApprovals}).`);
       const credential = server.credentialId ? this.db.prepare("SELECT updated_at FROM credentials WHERE id = ? AND project_id = ?").get(String(server.credentialId), project) as Row | undefined : null;
       try {
@@ -10942,7 +11213,7 @@ export class AgatStore {
     const embeddingModels = [...new Set(knowledge.map((row) => String(row.embedding_model)))];
     const protectedEmbeddings = new Set(knowledge.filter(row => this.dataPolicies.collectionProtected(String(row.id)))
       .map(row => String(row.embedding_model)));
-    const projectTools = this.mcpLeaseTools(project);
+    const projectTools = context.mcpEnabled ? this.mcpLeaseTools(project) : [];
     const router = this.getModelRouterPolicy();
     for (const { processId: owner, graph: candidate } of graphs) {
       const target: Record<string, string> = owner ? { processId: owner } : {};
@@ -12900,12 +13171,12 @@ export class AgatStore {
     return this.claimStage(EXECUTOR, "coordinator", true);
   }
 
-  leaseNext(nodeId: string, workerVersion = "unknown"): LeasePayload | null {
+  leaseNext(nodeId: string, workerVersion = "unknown", mcpEnabled = true): LeasePayload | null {
     if (nodeId === EXECUTOR) return null;
-    return this.claimStage(nodeId, workerVersion, false);
+    return this.claimStage(nodeId, workerVersion, false, mcpEnabled);
   }
 
-  private claimStage(nodeId: string, workerVersion: string, serverModel: boolean): LeasePayload | null {
+  private claimStage(nodeId: string, workerVersion: string, serverModel: boolean, mcpEnabled = false): LeasePayload | null {
     this.enforceRunIdentities();
     let startedLeaseId: string | null = null;
     try {
@@ -13026,12 +13297,14 @@ export class AgatStore {
       // other worker from claiming it. Check rollout once per project per poll.
       const eligibleByProject = new Map<string, RoutingNode[]>();
       let selectedRouting: ModelRoutingDecision | null = null;
-      let selectedMcpTools: McpLeaseTool[] = [];
+      let selectedMcpTools: McpLeaseCandidate[] = [];
       const hardwareAttestedEdge = node.trust_kind === "hardware_attested";
       const nodeRegion = String(node.region ?? this.region);
       const candidate = candidates.find((row) => {
         const binding = parseAgentSnapshot(row.agent_snapshot_json);
+        const requiredTools = parseJson<ProcessGraph>(row.process_graph_json, { nodes: [], edges: [] })?.requiredTools ?? [];
         if (serverModel) return row.stage_kind === "agent" && !row.protected_run_id && isBinding(binding?.model)
+          && !requiredTools.length
           && parseJson<string[]>(row.allowed_regions_json, []).includes(this.region);
         if (binding && pinnedAgentModels(binding).some(isBinding)) return false;
         const protectedState = row.protected_run_id ? this.dataPolicies.get(String(row.run_id)) : null;
@@ -13062,8 +13335,7 @@ export class AgatStore {
         if (knowledge.some(collection => Number(collection.extraction_review) > 0)) return false;
         if (!this.workerEligibleForRollout(node, String(row.project_id))) return false;
         if (row.process_graph_json) {
-          const graph = parseJson<ProcessGraph>(row.process_graph_json, { nodes: [], edges: [] });
-          if (this.scenarioTools(graph.requiredTools ?? [], String(row.project_id), true).blockers.length) return false;
+          if (this.scenarioTools(requiredTools, String(row.project_id), mcpEnabled).blockers.length) return false;
           if (needsQuery && knowledge.some(collection => !Number(collection.documents) || !Number(collection.chunks)
             || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks))) return false;
         }
@@ -13090,7 +13362,8 @@ export class AgatStore {
         const profileCompatible = requestedRuntime !== "langgraph"
           || agentRuntimeProfiles.has(snapshot.runtimeConfig.profile);
         if (!modelCompatible || !agentRuntimes.has(requestedRuntime) || !profileCompatible) return false;
-        selectedMcpTools = protectedState ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json);
+        selectedMcpTools = protectedState || !mcpEnabled ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json);
+        if (requiredTools.some(name => !selectedMcpTools.some(tool => tool.publicName === name))) return false;
         if (hardwareAttestedEdge && selectedMcpTools.length > 0) return false;
         if (!modelRouterPolicy.enabled && !protectedState) return true;
         const project = String(row.project_id);
@@ -13133,8 +13406,7 @@ export class AgatStore {
           runtime: candidate.agent_runtime,
           runtime_config_json: candidate.runtime_config_json,
         }, "migration_backfill");
-      if (serverModel || candidate.stage_kind !== "agent" || protectedState) selectedMcpTools = [];
-      else if (selectedMcpTools.length === 0) selectedMcpTools = this.processMcpTools(String(candidate.project_id), candidate.process_graph_json);
+      if (serverModel || candidate.stage_kind !== "agent" || protectedState || !mcpEnabled) selectedMcpTools = [];
       const selectedModel = routingDecision?.selectedModel ?? candidateSnapshot.model;
       let knowledge = this.leaseKnowledgeContext(
         String(candidate.project_id),
@@ -13359,9 +13631,10 @@ export class AgatStore {
       });
       startedLeaseId = leaseId;
       this.db.prepare(`
-        UPDATE stages SET lease_traceparent = ?, worker_snapshot_json = ?, routing_json = ? WHERE id = ?
+        UPDATE stages SET lease_traceparent = ?, mcp_lease_json = ?, worker_snapshot_json = ?, routing_json = ? WHERE id = ?
       `).run(
         stageTrace.traceparent,
+        selectedMcpTools.length ? JSON.stringify(mcpLeaseBinding(leaseId, selectedMcpTools)) : null,
         JSON.stringify({
           schemaVersion: 2,
           capturedAt: timestamp,
@@ -13418,7 +13691,7 @@ export class AgatStore {
         },
         context: contextSnapshot,
         routing: routingDecision,
-        mcpTools: selectedMcpTools,
+        mcpTools: selectedMcpTools.map(({ contractSha256: _internal, ...tool }) => tool),
         knowledge,
         ...(dataPolicy ? { dataPolicy } : {}),
         ...(activity ? { activity } : {}),

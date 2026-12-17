@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import pg from "pg";
 
 import { AgatStore } from "../src/database.js";
+import { normalizeCatalogTools } from "../src/mcp.js";
 import { DATA_CATEGORIES } from "../src/data-policy.js";
 import { migrateSqliteToPostgres } from "../src/sqlite-postgres-migrator.js";
 import { getInternalReportPack } from "../src/process-packs.js";
@@ -40,6 +41,7 @@ describe("SQLite to PostgreSQL migration integration", {
     let packProcessId = "";
     const byProject: { project_id: string; process_id: string; credential_id: string; secret_blob: string }[] = [];
     let usageFact = "";
+    let mcpBinding = "", mcpRunId = "";
     let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
     let extractionRevision = "";
@@ -104,6 +106,11 @@ describe("SQLite to PostgreSQL migration integration", {
         models: [],
         maxConcurrency: 1,
       });
+      const server = source.createMcpServer({ name: "Test MCP", namespace: "fixture", endpoint: "https://migration.invalid",
+        defaultPolicy: "approval" });
+      source.saveMcpCatalog(String(server.id), normalizeCatalogTools("fixture", [
+        { name: "read", inputSchema: { type: "object" } },
+      ]), 600_000, "private");
       const run = source.createRun({
         name: "Migrated artifact",
         input: "preserve me",
@@ -114,10 +121,15 @@ describe("SQLite to PostgreSQL migration integration", {
       });
       const lease = source.leaseNext(node.id);
       assert.ok(lease);
+      mcpRunId = String(run.id);
+      mcpBinding = String(source.db.prepare("SELECT mcp_lease_json FROM stages WHERE lease_id = ?").get(lease.leaseId)!.mcp_lease_json);
+      assert.equal(JSON.parse(mcpBinding).leaseId, lease.leaseId);
+      assert.equal(JSON.parse(mcpBinding).contracts.fixture__read.requiredApprovals, 1);
       source.completeLease(node.id, lease.leaseId, "migration result", [
         { name: "evidence.txt", mediaType: "text/plain", content: "artifact bytes" },
       ]);
       assert.equal(source.getRun(run.id)?.status, "completed");
+      source.updateMcpServer(String(server.id), { enabled: false });
 
       // Migrate populated policy tables, including a queued answer with a frozen
       // context. An empty table digest would not cover the decision or its binding.
@@ -211,6 +223,8 @@ describe("SQLite to PostgreSQL migration integration", {
       const client = new pg.Client({ connectionString: systemUrl, ssl: false });
       await client.connect();
       try {
+        const mcpStage = await client.query("SELECT mcp_lease_json FROM stages WHERE run_id = $1", [mcpRunId]);
+        assert.equal(mcpStage.rows[0].mcp_lease_json, mcpBinding);
         const policy = await client.query(`SELECT r.context_sha256, r.verdict_json, r.messages_json, p.zone, k.enabled, d.is_public
           FROM request_data_runs r JOIN model_data_policies p ON p.node_id = $2
           JOIN knowledge_documents doc ON doc.id = $3 JOIN knowledge_collection_data_policies k ON doc.collection_id = k.collection_id

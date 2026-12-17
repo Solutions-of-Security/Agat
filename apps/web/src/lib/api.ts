@@ -442,7 +442,7 @@ export const api = {
     }),
   createMcpServer: (payload: SaveMcpServerRequest) =>
     request<McpServer>("/mcp/servers", { method: "POST", body: JSON.stringify(payload) }),
-  updateMcpServer: (serverId: string, payload: SaveMcpServerRequest) =>
+  updateMcpServer: (serverId: string, payload: Partial<SaveMcpServerRequest>) =>
     request<McpServer>(`/mcp/servers/${encodeURIComponent(serverId)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),

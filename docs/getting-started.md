@@ -89,14 +89,7 @@ docker compose up -d --build coordinator
 
 Именованный volume `agat-data` одновременно хранит `/data/agat.db` и `/data/artifacts`. При создании запуска выберите «Журнал + Artifact Store» и, при необходимости, относительный каталог. Результаты с любого worker будут централизованно доступны в карточке запуска.
 
-Для локальной проверки PostgreSQL backend и Fleet API используйте профиль `ha`:
-
-```bash
-AGAT_STATE_STORE_DRIVER=postgresql \
-docker compose --profile ha up -d --build coordinator postgres
-```
-
-Он поднимает один локальный PostgreSQL и не является production HA. Password defaults предназначены только для loopback development; production задаёт отдельные `AGAT_POSTGRES_SYSTEM_PASSWORD`/`AGAT_POSTGRES_TENANT_PASSWORD`, remote TLS и secret manager. Compose не переносит существующий SQLite volume автоматически.
+Для PostgreSQL и Fleet API используйте [отдельный проект Compose и запуск с проверкой миграции](./postgresql-migration-job-runtime-role.md#локальный-postgresql-в-compose). До старта закрепите драйвер в `.env` и настройте три набора ключей воркеров. Команды запуска координатора и воркера в этом разделе относятся к локальной установке SQLite.
 
 Запуск контейнерного воркера, который обращается к Ollama на host:
 
