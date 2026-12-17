@@ -66,6 +66,7 @@ import {
 import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
+import { ModelRevisionConflict } from "./model-connections.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
 import { isManagedStdio, managedTools } from "./managed-stdio.js";
@@ -3307,6 +3308,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof ScenarioPreflightError) {
         json(response, 409, { error: safeMessage(error), preflight: error.preflight });
+        return;
+      }
+      if (error instanceof ModelRevisionConflict) {
+        json(response, 409, { error: safeMessage(error), code: "MODEL_REVISION_CONFLICT" });
         return;
       }
       if (error instanceof McpCallConflict) {

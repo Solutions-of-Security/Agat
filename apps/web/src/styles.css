@@ -4721,7 +4721,7 @@ p {
 
 .model-card > header {
   display: grid;
-  grid-template-columns: 40px 1fr auto;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
   align-items: start;
   gap: 11px;
 }

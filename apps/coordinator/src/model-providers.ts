@@ -1,5 +1,8 @@
 import { a2aHttpRequest, A2ATransportError } from "./a2a-transport.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
+import {
+  checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, tokenUsage,
+} from "./model-context.js";
 
 export type Provider = "ollama" | "openai-compatible" | "openrouter" | "anthropic";
 export interface ProviderConfig {
@@ -8,11 +11,13 @@ export interface ProviderConfig {
   model: string;
   upstream: string;
   maxTokens: number;
+  contextWindow?: number;
 }
 export interface Answer {
   text: string;
   inputTokens?: number;
   outputTokens?: number;
+  totalTokens?: number;
   costMicros?: number;
   model?: string;
   provider?: string;
@@ -22,37 +27,97 @@ type ObjectMap = Record<string, unknown>;
 function obj(x: unknown): ObjectMap {
   return x !== null && typeof x === "object" && !Array.isArray(x) ? x as ObjectMap : {};
 }
-function count(n: unknown) {
-  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+function usageFields(body: ObjectMap) {
+  if (body.usage != null && (typeof body.usage !== "object" || Array.isArray(body.usage))) incomplete();
+  return obj(body.usage);
+}
+function requireStop(reason: unknown, expected: string) {
+  if (reason === "length" || reason === "max_tokens") throw new ModelContextError("model_output");
+  if (reason === "model_context_window_exceeded") throw new ModelContextError("model_input");
+  if (reason !== expected) incomplete();
+}
+function checkAssistant(message: ObjectMap) {
+  if (message.error != null || (message.role !== undefined && message.role !== "assistant") ||
+      (message.refusal != null && message.refusal !== "") || message.function_call != null ||
+      (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) incomplete();
 }
 function label(x: unknown) {
   return typeof x === "string" && /^[a-z0-9./_:@+ -]{1,200}$/i.test(x) ? x : undefined;
 }
 function text(x: unknown): string {
-  if (typeof x !== "string" || !x.trim() || x.length > 900000) throw new Error("Провайдер не вернул полный текст");
+  if (typeof x !== "string" || !x.trim() || x.length > 900_000 || /[\uD800-\uDFFF]/u.test(x)) incomplete();
   return x;
 }
+export type ModelReceipt = Omit<Answer, "text">;
 type Adapter = {
   endpoint?: string;
   path: string;
   catalog: string;
   headers: (key: string) => Record<string,string>;
   request: (c: ProviderConfig, messages: PreparedMessage[]) => ObjectMap;
-  parse: (body: ObjectMap) => Answer;
+  parse: (body: ObjectMap, recordUsage?: (receipt: ModelReceipt) => void) => Answer;
 };
 function bearer(key: string): Record<string,string> {
   return key ? { authorization: "Bearer " + key } : {};
 }
+function parseAnswer(
+  receipt: (body: ObjectMap) => ModelReceipt,
+  content: (body: ObjectMap) => string,
+): Adapter["parse"] {
+  return (body, recordUsage) => {
+    // A valid usage receipt may accompany a truncated or refused answer.
+    const usage = receipt(body);
+    recordUsage?.(usage);
+    if (body.error != null) incomplete();
+    return { ...usage, text: content(body) };
+  };
+}
+
+// Shift the decimal representation before rounding. Binary multiplication
+// changes 0.000123 into 123.00000000000001 micros, charging an extra unit.
+function costMicros(cost: unknown): number | undefined {
+  if (cost == null) return undefined;
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) incomplete();
+  const [decimal, exponent = "0"] = String(cost).split("e");
+  const [whole, fraction = ""] = decimal!.split(".");
+  const digits = BigInt(whole! + fraction);
+  const shift = 6 + Number(exponent) - fraction.length;
+  const factor = 10n ** BigInt(Math.abs(shift));
+  return checkedCount(Number(shift >= 0 ? digits * factor : (digits + factor - 1n) / factor));
+}
+
+function compatibleUsage(body: ObjectMap): ModelReceipt {
+  const usage = usageFields(body);
+  return {
+    ...tokenUsage(checkedCount(usage.prompt_tokens, usage.input_tokens),
+      checkedCount(usage.completion_tokens, usage.output_tokens), checkedCount(usage.total_tokens)),
+    model: label(body.model), provider: label(body.provider), requestId: label(body.id),
+  };
+}
+
+function compatibleText(body: ObjectMap) {
+  if (!Array.isArray(body.choices) || body.choices.length !== 1) incomplete();
+  const first = obj(body.choices[0]);
+  requireStop(first.finish_reason, "stop");
+  if (first.delta != null || first.error != null) incomplete();
+  if (first.native_finish_reason != null) {
+    if (typeof first.native_finish_reason !== "string") incomplete();
+    const native = first.native_finish_reason.trim().toLowerCase();
+    if (native === "length" || native === "max_tokens" || native === "max_output_tokens") {
+      throw new ModelContextError("model_output");
+    }
+    if (native === "model_context_window_exceeded") throw new ModelContextError("model_input");
+    if (["error", "content_filter", "safety", "refusal", "tool_calls", "function_call", "tool_use", "pause_turn"].includes(native)) incomplete();
+  }
+  const message = obj(first.message);
+  checkAssistant(message);
+  return text(message.content);
+}
+
 const compatible: Adapter = {
   path: "/chat/completions", catalog: "/models", headers: bearer,
   request: (c, messages) => ({ model: c.model, messages, stream: false, max_tokens: c.maxTokens }),
-  parse: body => {
-    const first = obj(Array.isArray(body.choices) && body.choices[0]);
-    if (first.finish_reason !== "stop") throw new Error("Неполный ответ или неподдерживаемый вызов инструмента");
-    const usage = obj(body.usage);
-    return { text: text(obj(first.message).content), inputTokens: count(usage.prompt_tokens), outputTokens: count(usage.completion_tokens),
-      model: label(body.model), provider: label(body.provider), requestId: label(body.id) };
-  }
+  parse: parseAnswer(compatibleUsage, compatibleText),
 };
 export const adapters: Record<Provider, Adapter> = {
   "openai-compatible": compatible,
@@ -60,31 +125,45 @@ export const adapters: Record<Provider, Adapter> = {
     ...compatible, endpoint: "https://openrouter.ai/api/v1",
     request: (c, messages) => ({ ...compatible.request(c, messages),
       provider: { only: [c.upstream], order: [c.upstream], data_collection: "deny", allow_fallbacks: false, require_parameters: true } }),
-    parse: body => {
-      const cost = obj(body.usage).cost;
-      return { ...compatible.parse(body), costMicros: typeof cost === "number" ? count(Math.ceil(cost * 1e6)) : undefined };
-    }
+    parse: parseAnswer(body => {
+      return { ...compatibleUsage(body), costMicros: costMicros(obj(body.usage).cost) };
+    }, compatibleText),
   },
   ollama: {
     headers: bearer, path: "/api/chat", catalog: "/api/tags",
-    request: (c, messages) => ({ model: c.model, messages, stream: false, options: { num_predict: c.maxTokens } }),
-    parse: body => {
-      if (body.done !== true || body.done_reason && body.done_reason !== "stop") throw new Error("Ollama не завершила ответ");
-      return { text: text(obj(body.message).content), inputTokens: count(body.prompt_eval_count),
-        outputTokens: count(body.eval_count), model: label(body.model) };
-    }
+    request: (c, messages) => ({ model: c.model, messages, stream: false,
+      options: { num_ctx: c.contextWindow ?? DEFAULT_SERVER_WINDOW, num_predict: c.maxTokens } }),
+    parse: parseAnswer(body => ({
+      inputTokens: checkedCount(body.prompt_eval_count), outputTokens: checkedCount(body.eval_count), model: label(body.model),
+    }), body => {
+      if (body.done !== true) incomplete();
+      requireStop(body.done_reason, "stop");
+      const message = obj(body.message);
+      checkAssistant(message);
+      return text(message.content);
+    }),
   },
   anthropic: {
     endpoint: "https://api.anthropic.com/v1", path: "/messages", catalog: "/models",
     headers: key => ({ "x-api-key": key, "anthropic-version": "2023-06-01" }),
     request: (c, messages) => ({ model: c.model, system: messages[0]!.content, messages: messages.slice(1), max_tokens: c.maxTokens }),
-    parse: body => {
-      if (body.stop_reason !== "end_turn" || !Array.isArray(body.content)) throw new Error("Anthropic не завершил ответ");
-      const usage = obj(body.usage);
-      return { text: text(body.content.map(obj).filter(b => b.type === "text").map(b=>text(b.text)).join("\n")),
-        inputTokens: count(usage.input_tokens), outputTokens: count(usage.output_tokens), requestId: label(body.id), model: label(body.model) };
-    }
-  }
+    parse: parseAnswer(body => {
+      const usage = usageFields(body);
+      const input = checkedCount(usage.input_tokens);
+      const created = checkedCount(usage.cache_creation_input_tokens) ?? 0;
+      const cached = checkedCount(usage.cache_read_input_tokens) ?? 0;
+      if (input === undefined && (cached > 0 || created > 0)) incomplete();
+      return { inputTokens: input === undefined ? undefined : checkedCount(input + created + cached),
+        outputTokens: checkedCount(usage.output_tokens), requestId: label(body.id), model: label(body.model) };
+    }, body => {
+      if (!Array.isArray(body.content)) incomplete();
+      requireStop(body.stop_reason, "end_turn");
+      checkAssistant(body);
+      const blocks = body.content.map(obj);
+      if (blocks.some(block => block.type !== "text")) incomplete();
+      return text(blocks.map(block => text(block.text)).join("\n"));
+    }),
+  },
 };
 
 export function isLocal(endpoint: string) {
@@ -99,15 +178,20 @@ export function approvedEndpoint(provider: Provider, value: string, allowlist: s
   if (!isLocal(endpoint) && new URL(endpoint).protocol !== "https:") throw new Error("Для внешнего адреса требуется HTTPS");
   return endpoint;
 }
-export async function providerRequest(c: ProviderConfig, key: string, messages: PreparedMessage[] | null,
+export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]) {
+  const body = JSON.stringify(adapters[c.provider].request(c, messages));
+  return { body, budget: generationBudget(body, messages.length, c.maxTokens, c.contextWindow) };
+}
+
+export async function providerRequest(c: ProviderConfig, key: string, body: string | null,
   beforeSend: () => void, signal: AbortSignal) {
   const adapter = adapters[c.provider];
   let response;
   try {
-    response = await a2aHttpRequest(c.endpoint + (messages ? adapter.path : adapter.catalog), {
-      method: messages ? "POST" : "GET", signal, beforeSend,
+    response = await a2aHttpRequest(c.endpoint + (body ? adapter.path : adapter.catalog), {
+      method: body ? "POST" : "GET", signal, beforeSend,
       headers: { accept: "application/json", "content-type": "application/json", ...adapter.headers(key) },
-      body: messages ? JSON.stringify(adapter.request(c, messages)) : undefined,
+      body: body ?? undefined,
     }, { allowLoopback: isLocal(c.endpoint), timeoutMs: 60000, maxResponseBytes: 8 * 1024 * 1024 });
   } catch (error) {
     if (signal.aborted) throw new Error("Вызов прерван или истекло время ожидания");
@@ -119,9 +203,12 @@ export async function providerRequest(c: ProviderConfig, key: string, messages: 
     throw new Error("Провайдер HTTP " + response.status + " — " + (reasons[response.status] ?? "ошибка запроса"));
   }
   let data: ObjectMap;
-  try { data = obj(JSON.parse(response.body.toString("utf8"))); }
-  catch { throw new Error("Провайдер вернул некорректный JSON"); }
-  if (data.error) throw new Error("Провайдер отклонил запрос");
+  try { data = obj(parseModelJson(response.body)); }
+  catch (error) {
+    if (body) throw error;
+    throw new Error("Провайдер вернул некорректный каталог");
+  }
+  if (!body && data.error != null) throw new Error("Провайдер отклонил запрос");
   if (key && response.body.includes(Buffer.from(key))) throw new Error("Провайдер вернул ключ в ответе");
   return data;
 }

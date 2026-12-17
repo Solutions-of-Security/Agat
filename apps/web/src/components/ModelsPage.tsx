@@ -182,6 +182,7 @@ export function ModelsPage({ canManageConnections, models, nodes, agents, modelR
       if (agent.model) names.add(agent.model);
     });
     return [...names]
+      .filter(name => !name.startsWith("connection:"))
       .sort((left, right) => left.localeCompare(right))
       .map((name) => {
         const modelNodes = nodes.filter((node) => node.models.includes(name));

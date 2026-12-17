@@ -24,8 +24,13 @@ const provider = createServer(async (request,response)=>{
     let raw="";
     for await (const part of request) raw+=part;
     const body=JSON.parse(raw);
-    if (body.model==="smoke-server-model" && body.stream===false && body.messages.length===2)
-      return response.end(JSON.stringify({done:true,message:{content:"server-model-answer"}}));
+    if (body.model==="smoke-server-model" && body.stream===false && body.messages.length===2 &&
+        Number.isInteger(body.options?.num_ctx) && Number.isInteger(body.options?.num_predict) &&
+        body.options.num_ctx > body.options.num_predict) {
+      const partial=body.options.num_predict===1;
+      return response.end(JSON.stringify({done:true,done_reason:partial?"length":"stop",prompt_eval_count:59,
+        eval_count:partial?1:17,message:{content:partial?"unfinished-smoke-answer":"server-model-answer"}}));
+    }
   }
   response.writeHead(400);
   response.end("{}");

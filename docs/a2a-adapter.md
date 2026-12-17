@@ -132,7 +132,8 @@ Outbound client реализует `message:send`, polling `GET /tasks/:id` и `
 
 - production URL требует HTTPS;
 - redirects запрещены;
-- hostname разрешается перед запросом, все DNS answers проверяются, выбранный адрес pin-ится на TCP connection;
+- перед запросом Агат проверяет все полученные адреса. IPv4 и IPv6 проверяются раздельно. Запрещённый адрес в любой записи останавливает отправку
+- соединение открывается по первому проверенному адресу с исходным именем сервера для HTTPS и заголовка Host
 - loopback, RFC1918, link-local, carrier-grade NAT, benchmark, documentation, multicast, reserved, unique-local и IPv4-mapped IPv6 ranges блокируются;
 - loopback HTTP доступен только при `AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND=true` для локальных тестов;
 - timeout и total response bytes ограничены server policy и более строгим peer limit;

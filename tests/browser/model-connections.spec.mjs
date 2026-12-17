@@ -12,11 +12,26 @@ test("project admin adds a provider, verifies the catalog and runs an agent with
   const form=region.getByRole("form",{name:"Новое подключение"});
   await form.getByLabel("Провайдер").selectOption("openrouter");
   await expect(form).toContainText("AGAT_MODEL_ENDPOINTS");
+  await form.getByLabel("Провайдер").selectOption("a2a");
+  await expect(form.getByLabel("Окно контекста, токенов")).toHaveCount(0);
   await form.getByLabel("Провайдер").selectOption("ollama");
   await form.getByLabel("Название подключения").fill(name);
   await form.getByLabel("Идентификатор модели").fill("smoke-server-model");
+  const windowSize=form.getByLabel("Окно контекста, токенов");
+  const limit=form.getByLabel("Лимит токенов ответа");
+  await expect(windowSize).toHaveValue("16384");
+  await expect(limit).toHaveValue("1024");
+  await windowSize.fill("8192");
+  await limit.fill("8192");
+  await expect(limit).toHaveAttribute("aria-invalid","true");
+  await form.getByRole("button",{name:"Сохранить подключение"}).click();
+  await expect(form).toContainText("Лимит ответа должен быть меньше окна контекста");
+  expect(await form.evaluate(form=>form.checkValidity())).toBe(false);
+  await limit.fill("2048");
+  await expect(form).toContainText(/останется 6\s144 токенов/);
   await form.getByRole("button",{name:"Сохранить подключение"}).click();
   const row=region.locator(".connection-row").filter({has:page.getByText(name,{exact:true})});
+  await expect(row).toContainText(/Окно 8\s192 · лимит ответа 2\s048 токенов/);
   await row.getByRole("button",{name:"Проверить"}).click();
   await expect(region).toContainText("Модель найдена в каталоге");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
@@ -47,6 +62,20 @@ test("project admin adds a provider, verifies the catalog and runs an agent with
   expect(result.ok(),await result.text()).toBe(true);
   const {id}=await result.json();
   await expect.poll(async()=>JSON.stringify(await (await request.get("/api/v1/runs/"+id)).json())).toContain("server-model-answer");
+  await page.goto("/#models");
+  const history=region.locator(".connection-history");
+  await history.locator("summary").click();
+  const receipt=history.locator(".connection-call").filter({has:page.locator('a[href="#runs/'+id+'"]')});
+  await expect(receipt).toContainText(name+" · версия 1");
+  await expect(receipt).toContainText("Вход 59 · ответ 17");
+  await expect(receipt).toContainText(/Окно 8\s192 · лимит ответа 2\s048/);
+  await expect(receipt).toContainText("Локальный вызов");
+  await expect(history).not.toContainText("server-model-answer");
+  await history.evaluate(e=>e.scrollIntoView({block:"center",behavior:"instant"}));
+  await history.screenshot({path:testInfo.outputPath("model-usage.png"), scale:"css"});
+  await receipt.getByRole("link",{name:"К запуску"}).click();
+  await expect(page).toHaveURL(new RegExp("#runs/"+id+"$"));
+  await expect(page.getByText("server-model-answer",{exact:false}).first()).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -88,4 +117,227 @@ test("changing the recipient revision during submit does not transfer consent", 
   expect(result.ok()).toBe(false);
   expect(await result.text()).toContain("получателей");
   await expect(run).toBeVisible();
+});
+
+test("two editors keep their drafts bound to the original model revision", async ({page, context, request}, info) => {
+  const path = "/api/v1/model-connections";
+  const name = "Сводка " + info.project.name + "д".repeat(43);
+  const response = await request.post(path, { data: {
+    name, provider:"openai-compatible", model:"m".repeat(115), endpoint:"https://provider.invalid/v1",
+    apiKey:"synthetic-operator-key", inputMicros:1, outputMicros:2, budgetMicros:10000
+  } });
+  expect(response.ok(), await response.text()).toBe(true);
+  const model = await response.json();
+  const workerModel = "long-" + "w".repeat(74) + info.project.name;
+  const worker = await request.post("/api/v1/agents", { data: {
+    name:"Локальный " + info.project.name, model:workerModel, role:"Редактор", systemPrompt:"Ответь кратко"
+  } });
+  expect(worker.ok(), await worker.text()).toBe(true);
+  const other = await context.newPage();
+  const region = page.getByRole("region",{name:"Подключения проекта"});
+  const rowFor = p => p.locator(".connection-row").filter({has:p.getByText(name,{exact:true})});
+  const row = rowFor(page);
+  const edit = row.getByRole("form",{name:"Лимиты модели "+name});
+  const answer = edit.getByLabel("Лимит токенов ответа");
+  for (const p of [page, other]) {
+    await p.goto("/#models");
+    await rowFor(p).getByRole("button",{name:"Настроить лимиты"}).click();
+  }
+  await answer.fill("3000");
+  await rowFor(other).getByLabel("Окно контекста, токенов").fill("65536");
+  await rowFor(other).getByRole("button",{name:"Сохранить параметры"}).click();
+  await expect(rowFor(other)).toContainText("версия 2");
+  await other.close();
+  if (info.project.name === "mobile-chromium") {
+    await page.route("**"+path, route=>route.fulfill({status:503, json:{error:"unavailable"}}), {times:1});
+  }
+  const conflict = page.waitForResponse(r => r.url().endsWith(path+"/"+model.id) && r.request().method()==="PATCH");
+  await edit.getByRole("button",{name:"Сохранить параметры"}).click();
+  const stale = await conflict;
+  expect(stale.status()).toBe(409);
+  expect(await stale.text()).toContain("MODEL_REVISION_CONFLICT");
+  if (info.project.name === "mobile-chromium") {
+    await expect(region.getByRole("alert")).toContainText("Не удалось получить текущую версию");
+    await expect(edit.getByRole("button",{name:"Сохранить параметры"})).toBeDisabled();
+    await expect(answer).toHaveValue("3000");
+    await region.getByRole("button",{name:"Повторить загрузку"}).click();
+  }
+  await expect(edit.getByRole("alert")).toContainText("Сейчас действует версия 2");
+  await expect(answer).toHaveValue("3000");
+  await expect(edit.getByRole("button",{name:"Сохранить параметры"})).toHaveCount(0);
+  const inventory = page.getByRole("region",{name:"Инвентарь моделей"});
+  await expect(inventory).toContainText(workerModel);
+  await expect(inventory).not.toContainText("connection:");
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth<=innerWidth+1 ? [] :
+    [...document.querySelectorAll("body *")].filter(e=>e.getBoundingClientRect().right>innerWidth+1)
+      .map(e=>[e.tagName,e.className,e.getBoundingClientRect().right]).slice(0,20));
+  expect(overflow).toEqual([]);
+  await row.evaluate(e=>e.scrollIntoView({block:"center",behavior:"instant"}));
+  await row.screenshot({path:info.outputPath("model-limits.png"), scale:"css"});
+  await edit.getByRole("button",{name:"Загрузить версию 2"}).click();
+  await expect(answer).toHaveValue("1024");
+  await expect(edit.getByLabel("Окно контекста, токенов")).toHaveValue("65536");
+  await answer.fill("3000");
+  await edit.getByRole("button",{name:"Сохранить параметры"}).click();
+  await expect(row).toContainText(/версия 3.*Окно 65\s536 · лимит ответа 3\s000/);
+  await row.getByRole("button",{name:"Сменить ключ"}).click();
+  const key = row.getByLabel("Новый ключ API");
+  await key.fill("discard-me-on-reload");
+  const change = await request.patch(path+"/"+model.id, { data:{revision:3, enabled:false} });
+  expect(change.ok()).toBe(true);
+  await region.locator(".connection-history summary").click();
+  const refresh = region.getByRole("button",{name:"Обновить журнал"});
+  await refresh.click();
+  await expect(row.getByRole("alert")).toContainText("Сейчас действует версия 4");
+  await expect(key).toHaveValue("discard-me-on-reload");
+  await row.getByRole("button",{name:"Загрузить версию 4"}).click();
+  await expect(key).toHaveValue("");
+  await page.route("**"+path, route=>route.fulfill({status:503, json:{error:"temporary"}}), {times:1});
+  await refresh.click();
+  await expect(region.getByRole("alert")).toContainText("Не удалось получить свежие данные");
+  await expect(region).not.toContainText("Журнал вызовов обновлён");
+  await refresh.click();
+  await expect(region.getByRole("status")).toContainText("Журнал вызовов обновлён");
+  const stored = await (await request.get(path)).json();
+  expect(stored.connections.find(c=>c.id===model.id)).toMatchObject({revision:4, maxTokens:3000, contextWindow:65536, enabled:false});
+  expect(JSON.stringify(stored)).not.toMatch(/synthetic-operator-key|discard-me-on-reload/);
+});
+
+test("truncated generation shows a failed receipt without returning partial text", async ({page,request},info) => {
+  const path = "/api/v1/model-connections";
+  const name = "Ограниченный ответ "+info.project.name;
+  const registry = await (await request.get(path)).json();
+  const endpoint = registry.endpoints.find(url=>new URL(url).hostname==="127.0.0.1");
+  const response = await request.post(path, { data: {
+    name, provider:"ollama", model:"smoke-server-model", endpoint, maxTokens:1
+  } });
+  expect(response.ok(), await response.text()).toBe(true);
+  const model = await response.json();
+  const agent = await request.post("/api/v1/agents", { data:{
+    name, model:model.reference, role:"Редактор", systemPrompt:"Ответь кратко"
+  } });
+  expect(agent.ok(), await agent.text()).toBe(true);
+  const run = await request.post("/api/v1/runs", { data:{
+    name, input:"Сверь число 8", agentIds:[(await agent.json()).id], approvalRequired:false
+  } });
+  expect(run.ok(), await run.text()).toBe(true);
+  const {id} = await run.json();
+  await expect.poll(async()=> (await (await request.get(path)).json()).calls
+    .find(call=>call.run_id===id)?.details.contextLimit).toBe("model_output");
+  await page.goto("/#models");
+  const history = page.locator(".connection-history");
+  await history.locator("summary").click();
+  const receipt = history.locator(".connection-call").filter({has:page.locator('a[href="#runs/'+id+'"]')});
+  await expect(receipt).toContainText("Исчерпан лимит ответа");
+  await expect(receipt).toContainText("Вход 59 · ответ 1");
+  await expect(receipt).toContainText("Ошибка");
+  await expect(receipt).not.toContainText("резерв");
+  await expect(history).not.toContainText(/unfinished-smoke-answer|Сверь число/);
+  expect(await (await request.get("/api/v1/runs/"+id)).text()).not.toContain("unfinished-smoke-answer");
+  await receipt.evaluate(e=>e.scrollIntoView({block:"center",behavior:"instant"}));
+  await receipt.screenshot({path:info.outputPath("model-stop.png"),scale:"css"});
+
+  // Some compatible APIs only return total_tokens, including zero. Keep the real run link.
+  const current = await (await request.get(path)).json();
+  const call = current.calls.find(call=>call.run_id===id);
+  delete call.details.inputTokens;
+  delete call.details.outputTokens;
+  call.details.totalTokens = info.project.name === "chromium" ? 60 : 0;
+  await page.route("**"+path, route=>route.fulfill({json:current}), {times:1});
+  await history.getByRole("button",{name:"Обновить журнал"}).click();
+  await expect(receipt).toContainText("Всего "+call.details.totalTokens+" токенов");
+  await expect(receipt).not.toContainText("Нет данных о токенах");
+});
+
+test("refresh does not change the selected external agent or move the draft to a different project", async ({page,request},info) => {
+  const path = "/api/v1/model-connections";
+  const project = "models-"+info.project.name;
+  const fresh = await request.post("/api/v1/projects",{data:{id:project,name:"Новый проект "+info.project.name}});
+  expect(fresh.ok(),await fresh.text()).toBe(true);
+  const first = {id:"first",name:"Первый",skill:"Обзор",endpoint:"https://first.invalid/v1",cardSha256:"a".repeat(64)};
+  const second = {id:"second",name:"Второй",skill:"Отчёт",endpoint:"https://second.invalid/v1",cardSha256:"b".repeat(64)};
+  const registry = await (await request.get(path)).json();
+  registry.remotes=[first,second];
+  registry.calls=["unknown","failed_unknown","failed_settled","blocked"].map((status,i)=>({
+    status, id:"event-"+i, connection_id:"archived", run_id:"run-"+i, revision:2, charged_micros:i===3?0:123456,
+    created_at:"2026-12-16T12:00:00.000Z",details:{model:"Внешняя модель"}
+  }));
+  const writes = [];
+  await page.route("**"+path, async route=>{
+    if(route.request().method()!=="GET") {
+      writes.push(route.request().method());
+      return route.fulfill({status:400,json:{error:"Unexpected submission"}});
+    }
+    if(route.request().headers()["x-agat-project-id"]===project) return route.continue();
+    return route.fulfill({json:registry});
+  });
+  await page.goto("/#models");
+  const region = page.getByRole("region",{name:"Подключения проекта"});
+  await region.getByRole("button",{name:"Добавить подключение"}).click();
+  const form = region.getByRole("form",{name:"Новое подключение"});
+  await form.getByLabel("Провайдер").selectOption("a2a");
+  const target = form.getByLabel("Внешний агент и навык");
+  await expect(target).toHaveValue("");
+  await target.selectOption({index:1});
+  await form.getByLabel("Название подключения").fill("Сводка");
+  await form.getByLabel("Цена черновика").fill("0.15");
+  await form.getByLabel("Лимит подключения").fill("5");
+  const save = form.getByRole("button",{name:"Сохранить подключение"});
+  await expect(save).toBeEnabled();
+  const history = region.locator(".connection-history");
+  await history.locator("summary").click();
+  const receipts = history.locator(".connection-call");
+  await expect(receipts.nth(0)).toContainText(/Стоимость неизвестна.*Резерв 0,123456/);
+  await expect(receipts.nth(1)).toContainText(/Ошибка, стоимость неизвестна.*Резерв 0,123456/);
+  await expect(receipts.nth(2)).toContainText(/Ошибка, расход учтён.*0,123456/);
+  await expect(receipts.nth(2)).not.toContainText("Резерв");
+  await expect(receipts.nth(3)).toContainText("Отправка отменена");
+  const refresh = history.getByRole("button",{name:"Обновить журнал"});
+  registry.remotes=[second,first];
+  await refresh.click();
+  await expect(target.locator("option").nth(1)).toContainText("Второй");
+  await expect(target.locator("option:checked")).toContainText("Первый");
+  registry.remotes=[second,{...first,cardSha256:"c".repeat(64)}];
+  await refresh.click();
+  await expect(target).toHaveValue("");
+  await expect(form.getByRole("alert")).toContainText("Получатель изменился");
+  await expect(save).toBeDisabled();
+  await target.selectOption({index:2});
+  await expect(save).toBeEnabled();
+  registry.remotes=[second];
+  await refresh.click();
+  await expect(target).toHaveValue("");
+  await expect(save).toBeDisabled();
+  await expect(form.getByLabel("Цена черновика")).toHaveValue("0.15");
+  registry.remotes=[second,{...first,cardSha256:"c".repeat(64)}];
+  await refresh.click();
+  await expect(target.locator("option")).toHaveCount(3);
+  await expect(target).toHaveValue("");
+  await expect(save).toBeDisabled();
+  await form.getByLabel("Провайдер").selectOption("openai-compatible");
+  const url = form.getByLabel("Разрешённый адрес");
+  const cloud = "https://provider.invalid/v1";
+  const local = registry.endpoints.find(s=>s.startsWith("http:"));
+  await url.selectOption(cloud);
+  await form.getByLabel("Ключ API").fill("temporary-local-draft");
+  registry.endpoints=[cloud,local];
+  await refresh.click();
+  await expect(url.locator("option").first()).toHaveValue(cloud);
+  await expect(url).toHaveValue(cloud);
+  await expect(form.getByLabel("Ключ API")).toHaveValue("temporary-local-draft");
+  registry.endpoints=[local];
+  await refresh.click();
+  await expect(url).toHaveValue("");
+  await expect(save).toBeDisabled();
+  await expect(form.getByLabel("Ключ API")).toHaveValue("");
+  registry.endpoints=[cloud,local];
+  await refresh.click();
+  await expect(url.locator("option")).toHaveCount(3);
+  await expect(url).toHaveValue("");
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Активный проект").selectOption(project);
+  await expect(form).toHaveCount(0);
+  await expect(history.locator("summary")).toContainText("(0)");
+  await expect(region).not.toContainText("Внешняя модель");
+  expect(writes).toEqual([]);
 });

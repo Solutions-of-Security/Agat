@@ -18,6 +18,7 @@ import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, Scheduled
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
+import { runServerModel } from "../src/model-executor.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -1252,6 +1253,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       a.modelConnections.update(project,c.id,{revision:1,enabled:false},"owner");
       await assert.rejects(b.modelConnections.execute(lease!,AbortSignal.timeout(1000)),/отключено/);
       b.failLease("__agat_server_models__", lease!.leaseId, "disabled");
+      const updated = a.modelConnections.update(project, c.id, {
+        revision: 2, enabled: true, contextWindow: 1024, maxTokens: 512,
+      }, "owner");
+      assert.equal(updated.revision, 3);
+      assert.equal(b.modelConnections.resolve(project, c.reference).contextWindow, 1024);
+      assert.throws(() => b.modelConnections.update(project, c.id, { revision: 2, maxTokens: 128 }, "other"), /версию/);
+      const oversized = a.createAgent({ name: "Long", role: "Test", systemPrompt: "Check", model: c.reference }, project);
+      const tooLong = a.createRun({ name: "Too long", input: "x".repeat(2048), agentIds: [String(oversized.id)],
+        approvalRequired: false }, project);
+      assert.equal((await runServerModel(b))?.reason, "lease.failed");
+      const row = a.db.prepare("SELECT status, attempt FROM stages WHERE run_id = ?").get(tooLong.id);
+      assert.equal(row?.status, "failed");
+      assert.equal(Number(row?.attempt), 1);
+      const rejected = a.db.prepare("SELECT data_json FROM events WHERE type='stage.failed' AND run_id=?").get(tooLong.id);
+      assert.equal(JSON.parse(String(rejected?.data_json)).contextLimit, "model_input");
+      assert.equal(a.modelConnections.summary(project).calls.length, 0);
+      assert.equal(a.leaseServerModel(), null);
       runWithPostgresSystemScope(() => {
         enterPostgresTenantScope("default");
         assert.deepEqual(b.modelConnections.list(project), []);

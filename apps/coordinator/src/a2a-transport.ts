@@ -15,7 +15,10 @@ import type {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
-const BLOCKED_ADDRESSES = new BlockList();
+// A BlockList containing ::ffff:0:0/96 can also match native IPv4.
+// Keep the mapped-address restriction scoped to IPv6.
+const BLOCKED_IPV4 = new BlockList();
+const BLOCKED_IPV6 = new BlockList();
 
 for (const [network, prefix] of [
   ["0.0.0.0", 8],
@@ -34,7 +37,7 @@ for (const [network, prefix] of [
   ["224.0.0.0", 4],
   ["240.0.0.0", 4],
 ] as const) {
-  BLOCKED_ADDRESSES.addSubnet(network, prefix, "ipv4");
+  BLOCKED_IPV4.addSubnet(network, prefix, "ipv4");
 }
 for (const [network, prefix] of [
   ["::", 128],
@@ -47,7 +50,7 @@ for (const [network, prefix] of [
   ["ff00::", 8],
   ["2001:db8::", 32],
 ] as const) {
-  BLOCKED_ADDRESSES.addSubnet(network, prefix, "ipv6");
+  BLOCKED_IPV6.addSubnet(network, prefix, "ipv6");
 }
 
 export interface A2AOutboundPolicy {
@@ -114,8 +117,8 @@ function normalizedHostname(url: URL): string {
 
 function addressBlocked(address: string): boolean {
   const family = isIP(address);
-  if (family === 4) return BLOCKED_ADDRESSES.check(address, "ipv4");
-  if (family === 6) return BLOCKED_ADDRESSES.check(address, "ipv6");
+  if (family === 4) return BLOCKED_IPV4.check(address, "ipv4");
+  if (family === 6) return BLOCKED_IPV6.check(address, "ipv6");
   return true;
 }
 
