@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import {randomUUID} from "node:crypto";
+import test from "node:test";
+import {setTimeout as delay} from "node:timers/promises";
+import {Client, Connection} from "@temporalio/client";
+import {loadConfig} from "../src/config.js";
+import {AgatStore} from "../src/database.js";
+import {createProcessRuntime, type ProcessScheduleSnapshot} from "../src/process-runtime.js";
+import {createCoordinatorServer} from "../src/server.js";
+import type {ScenarioPreflight} from "../src/scenario-preflight.js";
+import {cleanEnv, close, eventually, listen, processChild, within} from "./helpers/temporal.js";
+
+const address = process.env.AGAT_TEST_TEMPORAL_ADDRESS;
+
+test("Temporal calendar skips a paused time and delivers a resumed run through the actual schedule",
+  {skip: !address, timeout: 110_000}, async () => {
+    const taskQueue = "calendar-" + randomUUID();
+    const config = {
+      ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, authMode: "legacy" as const,
+      deploymentProfile: "single-user" as const, adminToken: "calendar-admin", oidcEnabled: false,
+      sandboxEnabled: false, mcpEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false,
+      temporalEnabled: true, temporalAddress: address!, temporalTaskQueue: taskQueue, temporalNamespace: "default",
+      temporalInternalToken: "calendar-internal", temporalTarget: "local" as const, temporalTls: false, temporalApiKey: "",
+    };
+    const store = new AgatStore(":memory:", {seedDemo: false, temporalProcesses: true});
+    const runtime = await createProcessRuntime(config);
+    const server = createCoordinatorServer(config, store, undefined, runtime);
+    const definition = store.createProcess({name: "Calendar", graph: {
+      nodes: [{id: "start", name: "Start", type: "start", position: {x: 0, y: 0}, config: {}},
+        {id: "end", name: "End", type: "end", position: {x: 200, y: 0}, config: {}}],
+      edges: [{id: "edge", source: "start", target: "end", branch: "default"}],
+    }});
+    const id = String(definition.id);
+    store.publishProcess(id);
+    let worker: ReturnType<typeof processChild> | undefined;
+    let connection: Connection | undefined;
+    try {
+      const base = await listen(server);
+      const request = async <T>(method: string, route: string, body?: unknown, status = 200): Promise<T> => {
+        const response = await fetch(`${base}/api/v1/processes/${id}/${route}`, {
+          method, headers: {"content-type": "application/json", "x-agat-admin-token": config.adminToken},
+          body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+        });
+        const text = await response.text();
+        assert.equal(response.status, status, method + " " + route + " " + text.slice(0, 250));
+        return text ? JSON.parse(text) : undefined;
+      };
+      const preflight = (kind = "schedule") => request<ScenarioPreflight>("POST", "preflight", {version: 1, trigger: {kind}});
+      worker = processChild(process.execPath, ["apps/temporal-worker/dist/worker.js"], {
+        ...cleanEnv(), AGAT_TEMPORAL_ADDRESS: address!, AGAT_TEMPORAL_NAMESPACE: config.temporalNamespace,
+        AGAT_TEMPORAL_TASK_QUEUE: taskQueue, AGAT_TEMPORAL_INTERNAL_TOKEN: config.temporalInternalToken,
+        AGAT_COORDINATOR_INTERNAL_URL: base, AGAT_TEMPORAL_METRICS_ADDRESS: "127.0.0.1:0",
+        AGAT_TEMPORAL_WORKER_ID: "calendar-fixture",
+      });
+      await worker.ready(/Temporal worker слушает/);
+      connection = await Connection.connect({address, connectTimeout: 5_000});
+      const client = new Client({connection, namespace: config.temporalNamespace});
+      // Keep enough time between the two instants to observe the pause, then
+      // change only its state. No direct workflow start or manual trigger.
+      const first = Math.ceil(Date.now() / 1000) * 1000 + 10_000;
+      const second = first + 20_000;
+      const timezone = "Europe/Minsk";
+      const hour = new Intl.DateTimeFormat("en-GB", {timeZone: timezone, hour: "2-digit", hourCycle: "h23"});
+      const calendar = {second: [first, second].map(t => new Date(t).getUTCSeconds()), minute: "*",
+        hour: [...new Set([first, second].map(t => Number(hour.format(t))))]};
+      const save = (paused: boolean) => request<ProcessScheduleSnapshot>("PUT", "schedule",
+        {kind: "calendar", calendar, timezone, paused, input: "Scheduled fixture"});
+      const created = await save(true);
+      assert.equal(created.paused, true);
+      assert.equal(created.timezone, timezone);
+      const handle = client.schedule.getHandle(created.scheduleId);
+      const saved = await within(handle.describe(), "paused schedule unavailable", 5000);
+      assert.equal(saved.state.paused, true);
+      assert.equal(saved.spec.timezone, timezone);
+      const spec = saved.spec.calendars?.[0];
+      assert.ok(spec);
+      const includes = (ranges: typeof spec.second, n: number) =>
+        ranges.some(({start, end, step}) => start <= n && end >= n && (n - start) % step === 0);
+      for (const instant of [first, second]) {
+        assert.ok(includes(spec.hour, Number(hour.format(instant))));
+        assert.ok(includes(spec.minute, new Date(instant).getUTCMinutes()));
+        assert.ok(includes(spec.second, new Date(instant).getUTCSeconds()));
+      }
+      assert.equal((await preflight()).queueable, false);
+      assert.ok(Date.now() < first, "the first instant must be observed while paused");
+      await delay(first - Date.now() + 1200);
+      assert.equal(store.listProcessInstances().length, 0);
+      assert.equal((await request<ProcessScheduleSnapshot>("GET", "schedule")).recentWorkflowIds.length, 0);
+      const active = await save(false);
+      assert.equal(active.paused, false);
+      assert.equal(Date.parse(active.nextActionTimes[0]!), second);
+      const initial = await preflight();
+      assert.equal(initial.queueable, true);
+      assert.equal(initial.scenarioVerified, false);
+      await delay(Math.max(0, second - Date.now()));
+      await eventually(() => store.listProcessInstances().length > 0, "missed the scheduled instant", 20_000);
+      const [instance] = store.listProcessInstances();
+      assert.equal(instance!.runtime, "temporal");
+      assert.equal(instance!.status, "completed");
+      // Prevent the next minute from racing result and lineage checks.
+      assert.equal((await save(true)).paused, true);
+      const occurrence = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      assert.equal(occurrence.recentWorkflowIds.length, 1);
+      const schedule = await within(handle.describe(), "schedule history unavailable", 5000);
+      assert.equal(schedule.info.numActionsTaken, 1);
+      const action = schedule.info.recentActions[0]!;
+      assert.equal(action.scheduledAt.getTime(), second);
+      const {workflowId, firstExecutionRunId} = action.action.workflow;
+      assert.ok(firstExecutionRunId);
+      assert.equal(workflowId, occurrence.recentWorkflowIds[0]);
+      const parent = client.workflow.getHandle(workflowId, firstExecutionRunId);
+      assert.equal((await within(parent.result(), "schedule parent did not finish") as {status: string}).status, "completed");
+      const child = await within(client.workflow.getHandle("agat-process-" + instance!.id).describe(), "child unavailable", 5000);
+      assert.equal(child.parentExecution?.workflowId, workflowId);
+      assert.equal(child.parentExecution?.runId, firstExecutionRunId);
+      assert.equal(child.status.name, "COMPLETED");
+      const proof = await preflight();
+      assert.equal(proof.scenarioVerified, true);
+      assert.equal(proof.verification?.instanceId, instance!.id);
+      assert.equal(proof.verification?.runId, instance!.runId);
+      assert.equal((await preflight("manual")).scenarioVerified, false);
+      assert.equal(store.listProcessInstances().length, 1);
+      await request("DELETE", "schedule", undefined, 204);
+      await request("GET", "schedule", undefined, 404);
+      assert.equal((await preflight()).queueable, false);
+    } finally {
+      try { await within(runtime.deleteProcessSchedule(id, "default"), "calendar cleanup did not finish", 5000); }
+      finally {
+        try {
+          await Promise.all([worker?.stop(), connection?.close(), close(server), runtime.close()]);
+        } finally { store.close(); }
+      }
+    }
+  });
