@@ -10,7 +10,7 @@ test("formatted report keeps source links exact, active content inert and source
   page.on("console", message => { if (["error", "warning"].includes(message.type())) errors.push(message.text()); });
   page.on("request", request => { if (new URL(request.url()).hostname === "invalid.example") external.push(request.url()); });
   const collectionResponse = await request.post("/api/v1/knowledge/collections", { data: {
-    name: `Markdown sources ${testInfo.project.name}`, embeddingModel: "fixture-embedding", chunkSize: 4000, chunkOverlap: 0 } });
+    name: `Markdown sources ${testInfo.project.name} ${testInfo.repeatEachIndex}`, embeddingModel: "fixture-embedding", chunkSize: 4000, chunkOverlap: 0 } });
   expect(collectionResponse.ok()).toBe(true); const collection = await collectionResponse.json();
   const documentResponse = await request.post(`/api/v1/knowledge/collections/${collection.id}/documents/upload`, { data: {
     name: "Counts.csv", mediaType: "text/csv", contentBase64: Buffer.from("period,requests\n2026-07,100\n2026-08,120").toString("base64") } });
@@ -36,7 +36,9 @@ test("formatted report keeps source links exact, active content inert and source
     const upstream = await route.fetch(); const overview = await upstream.json();
     await route.fulfill({ response: upstream, json: { ...overview, runs: overview.runs.map(run => run.id === id ? presented : run) } });
   });
-  await page.route(`**/api/v1/runs/${id}/knowledge`, route => route.fulfill({ json: { sources } }));
+  let shownSources = sources;
+  await page.route(`**/api/v1/runs/${id}/knowledge`, route => route.fulfill({ json: { sources: shownSources } }));
+  await page.clock.install();
   await page.goto(`/#runs/${id}`);
   await expect(page).toHaveURL(new RegExp(`#runs/${id}$`)); await expect(page).toHaveTitle(/АГАТ|Agat/i);
   const result = page.locator("#run-result");
@@ -44,10 +46,20 @@ test("formatted report keeps source links exact, active content inert and source
   await result.getByRole("button", { name: "Форматированный", exact: true }).click();
   await expect(result.getByRole("heading", { name: "Отчёт по заявкам" })).toBeVisible();
   await expect(result.locator("table")).toContainText("120");
+  // Updating the title proves React committed a new overview while
+  // the keyboard user was reading this result.
+  const refresh = async () => {
+    presented.name += " · обновление";
+    await page.clock.fastForward(16_000);
+    await expect(page.locator("#active-run-title")).toHaveText(presented.name);
+  };
   const table = result.getByRole("region", { name: "Таблица отчёта" });
   if (await table.evaluate(element => element.scrollWidth > element.clientWidth)) {
     await table.focus(); await page.keyboard.press("ArrowRight");
     await expect.poll(() => table.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+    await refresh();
+    await expect(table).toBeFocused();
+    expect(await table.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
     await table.evaluate(element => { element.scrollLeft = 0; });
   }
   await expect(result.locator(".report-markdown script, .report-markdown img, .report-markdown iframe")).toHaveCount(0);
@@ -60,7 +72,10 @@ test("formatted report keeps source links exact, active content inert and source
   const screenshots = path.join(tmpdir(), "agat-markdown-qa"); await mkdir(screenshots, { recursive: true });
   await page.screenshot({ path: path.join(screenshots, `${testInfo.project.name}-formatted.png`), fullPage: false });
   const link = result.locator(".report-markdown").getByRole("link", { name: "[K1]", exact: true }).first();
-  await link.focus(); await page.keyboard.press("Enter");
+  await link.focus();
+  await refresh();
+  await expect(link).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(page).toHaveURL(new RegExp(`documentId=${document.id}`));
   const preview = page.getByRole("region", { name: "Предпросмотр документа" });
   await expect(preview.locator("mark")).toHaveText(snippet.content);
@@ -72,6 +87,21 @@ test("formatted report keeps source links exact, active content inert and source
   const downloaded = await readFile(await download.path(), "utf8");
   expect(downloaded.startsWith(text)).toBe(true); expect(downloaded).toContain(document.chunks[0].contentSha256);
   expect((await (await request.get(`/api/v1/runs/${id}`)).json()).stages.at(-1).output).toBe(original);
+  // A changed source must not silently take over the old keyboard focus.
+  await result.getByRole("button", { name: "Форматированный", exact: true }).click();
+  await link.focus();
+  shownSources = structuredClone(sources);
+  shownSources[0].provenance.chunkId = "different-chunk";
+  presented.updatedAt = new Date(Date.parse(presented.updatedAt) + 1000).toISOString();
+  await refresh();
+  await expect(link).toHaveAttribute("href", /chunkId=different-chunk/);
+  await expect(link).not.toBeFocused();
+  await link.focus();
+  shownSources = [];
+  presented.updatedAt = new Date(Date.parse(presented.updatedAt) + 1000).toISOString();
+  await refresh();
+  await expect(link).toHaveCount(0);
+  await expect(result.locator(".report-markdown")).toContainText("[K1]");
   await page.unrouteAll({ behavior: "wait" });
   await expect(page.locator("vite-error-overlay")).toHaveCount(0); expect(errors).toEqual([]);
 });

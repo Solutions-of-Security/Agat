@@ -1,5 +1,5 @@
 import React, { useMemo, type ComponentProps } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createKnowledgeCitationResolver, knowledgeSourceHref } from "../knowledge";
 import type { KnowledgeSource } from "../types";
@@ -25,6 +25,19 @@ function remarkKnowledgeCitations({ sources }: { sources: KnowledgeSource[] }) {
 const allowedElements = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "thead", "tbody", "tr", "th", "td",
   "ul", "ol", "li", "blockquote", "pre", "code", "strong", "em", "del", "hr", "br", "a", "img", "sup"];
 
+// Keep element types stable across overview refreshes. Replacing a focused
+// anchor or a horizontally scrolled table loses the user's position.
+const ReportLinks = React.createContext<ReadonlySet<string>>(new Set());
+const components: Components = {
+  a: function Citation({ href, children }) {
+    const allowed = React.useContext(ReportLinks);
+    const target = href?.startsWith("/#") ? href.slice(1) : href;
+    return target && allowed.has(target) ? <a key={target} href={target}>{children}</a> : <span>{children}</span>;
+  },
+  img: ({ alt }) => <span className="report-markdown__image">{alt || "Изображение из отчёта"}</span>,
+  table: ({ children }) => <div className="report-markdown__table" role="region" aria-label="Таблица отчёта" tabIndex={0}><table>{children}</table></div>,
+};
+
 export function ReportMarkdown({ text, sources }: { text: string; sources: KnowledgeSource[] }) {
   const plugins = useMemo<NonNullable<ComponentProps<typeof Markdown>["remarkPlugins"]>>(
     () => [remarkGfm, [remarkKnowledgeCitations, { sources }]], [sources]);
@@ -38,13 +51,8 @@ export function ReportMarkdown({ text, sources }: { text: string; sources: Knowl
     <KnowledgeLinkedOutput text={text} sources={sources} />
   </>;
   return <div className="report-markdown">
-      <Markdown remarkPlugins={plugins} skipHtml allowedElements={allowedElements} unwrapDisallowed components={{
-        a: ({ href, children }) => {
-          const target = href?.startsWith("/#") ? href.slice(1) : href;
-          return target && allowedHrefs.has(target) ? <a href={target}>{children}</a> : <span>{children}</span>;
-        },
-        img: ({ alt }) => <span className="report-markdown__image">{alt || "Изображение из отчёта"}</span>,
-        table: ({ children }) => <div className="report-markdown__table" role="region" aria-label="Таблица отчёта" tabIndex={0}><table>{children}</table></div>,
-      }}>{text}</Markdown>
+      <ReportLinks.Provider value={allowedHrefs}>
+        <Markdown remarkPlugins={plugins} skipHtml allowedElements={allowedElements} unwrapDisallowed components={components}>{text}</Markdown>
+      </ReportLinks.Provider>
     </div>;
 }
