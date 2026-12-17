@@ -91,7 +91,16 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 
 /* Process editor: hierarchy, workspace tabs and a canvas with reserved inspector space. */
 .app-shell--processes { --contextbar: 0px; }
-.app-shell--processes .process-page { display: flex; height: calc(100dvh - var(--topbar)); min-height: 480px; flex-direction: column; background: #fff; overflow: hidden; }
+.app-shell--processes .workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 0;
+  overflow-y: auto;
+}
+.app-shell--processes :is(.topbar, .deployment-status) { flex: none; }
+.app-shell--processes .workspace__body { display: flex; flex-direction: column; min-height: 440px; flex: 1; }
+.app-shell--processes .process-page { display: flex; height: auto; min-height: 0; flex: 1; flex-direction: column; background: #fff; overflow: hidden; }
 .process-commandbar { display: flex; min-height: 82px; flex-shrink: 0; padding: 14px 24px; gap: 12px; border-bottom: 0; background: #fff; }
 .process-commandbar__identity { flex: 1; min-width: 0; flex-wrap: wrap; gap: 10px; }
 .process-commandbar__library { flex: 0 0 auto; min-width: 52px; min-height: 42px; background: #fff; display: inline-flex; align-items: center; gap: 7px; width: auto; height: auto; padding: 0 10px; border-color: var(--line); color: var(--muted); font-size: 12px; border-radius: 7px; }
@@ -116,9 +125,65 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-page > [role=tabpanel][hidden] { display: none !important; }
 .process-page > [role=tabpanel] { position: relative; min-height: 0; flex: 1; overflow: auto; }
 .process-page > #process-workspace-panel-schema { display: flex; flex-direction: column; overflow: hidden; }
+.process-outline {
+  width: min(600px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0 18px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface);
+  overflow: auto;
+  scroll-padding-top: 76px;
+}
+.process-outline::backdrop { background: rgb(15 35 30 / 45%); }
+.process-outline > header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding-block: 12px;
+  background: inherit;
+}
+.process-outline h2 { font-size: 18px; }
+.process-outline ol { display: grid; gap: 12px; padding: 0; margin: 0; list-style: none; }
+.process-outline li { min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.process-outline__node, .process-outline__edge {
+  display: flex;
+  width: 100%;
+  gap: 8px 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 12px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.process-outline__node { text-align: left; background: var(--accent-soft); color: var(--accent); border-radius: 8px; }
+.process-outline__node span { font-size: 12px; color: var(--muted-strong); }
+.process-outline__edge + .process-outline__edge { border-top: 1px solid var(--line); }
+.process-outline__edge span { flex: 1 1 160px; }
+.process-outline__edge .button { padding-inline: 12px; }
+.process-canvas .react-flow__minimap-svg { width: 100%; height: 100%; }
+.process-canvas .process-canvas-rail {
+  flex: none;
+  align-self: flex-start;
+  margin: 8px 10px 0 !important;
+  max-width: calc(100% - 20px);
+  overflow-x: auto;
+}
+.process-canvas-rail button { flex: none; }
+@media (max-width: 370px) {
+  .process-canvas-rail button > span { display: none; }
+}
+
 .process-editor-layout { flex: 1; height: 100%; min-height: 0; display: flex; }
 .process-canvas { flex: 1; min-width: 0; min-height: 0; height: 100%; background: #f5f7f8; border: 0; }
-.process-flow-viewport { height: calc(100% - 48px); width: 100%; }
+.process-flow-viewport { display: flex; flex-direction: column; height: calc(100% - 48px); width: 100%; }
+.process-flow-viewport > .react-flow { min-height: 0; flex: 1; }
 .process-canvas .react-flow { height: 100%; --xy-background-color: #f5f7f8; --xy-edge-stroke: #81948b; --xy-edge-label-color: #455c55; --xy-edge-label-background-color: #f5f7f8; --xy-controls-button-background-color: #fff; --xy-controls-button-background-color-hover: #e8f3ed; --xy-controls-button-color: #455c55; --xy-minimap-background-color: #fff; }
 .process-page.has-selected-node .process-flow-viewport { width: calc(100% - var(--inspector-width)); }
 .process-canvas .react-flow__edge-textbg { fill: var(--bg); }
@@ -126,7 +191,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-canvas .react-flow__controls { display: flex; flex-direction: row; left: 18px; bottom: 18px; margin: 0; background: #fff; border-radius: 8px; box-shadow: 0 2px 6px rgb(24 43 44 / 4%); }
 .process-canvas .react-flow__controls-button { border-right: 1px solid var(--line-soft); border-bottom: 0; width: 40px; height: 40px; min-width: 40px; min-height: 40px; }
 .process-canvas .react-flow__minimap { height: 84px; width: 126px; right: 18px; bottom: 18px; border-radius: 8px; margin: 0; }
-.process-canvas-rail { top: 20px; left: 20px; margin: 0 !important; display: flex; flex-direction: row; gap: 4px; padding: 4px; border: 1px solid var(--line); background: #fff; box-shadow: 0 2px 6px rgb(24 43 44 / 4%); border-radius: 8px; }
+.process-canvas-rail { display: flex; flex-direction: row; gap: 4px; padding: 4px; border: 1px solid var(--line); background: #fff; box-shadow: 0 2px 6px rgb(24 43 44 / 4%); border-radius: 8px; }
 .process-canvas-rail button { display: inline-flex; flex-direction: row; width: auto; height: 36px; min-height: 36px; min-width: 36px; padding: 0 8px; gap: 7px; background: #fff; font-size: 13px; border-radius: 5px; }
 .process-canvas-rail button:first-child { color: var(--accent); }
 .process-canvas-rail button:disabled { opacity: .35; }
@@ -175,8 +240,8 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-side-panel__list > button { padding: 12px; min-height: 64px; }
 .process-side-panel__tools button { min-height: 66px; padding-block: 10px; }
 .process-side-panel__create { font-size: 13px; }
-.process-node-picker { background: #fff; border-color: var(--line); box-shadow: 0 14px 50px rgb(24 43 44 / 18%); }
-.process-node-picker__search input, .process-node-picker__group strong { font-size: 13px; }
+.process-node-picker { display: flex; flex-direction: column; background: #fff; border-color: var(--line); box-shadow: 0 14px 50px rgb(24 43 44 / 18%); }
+.process-node-picker__search input, .process-node-picker__group strong { font-size: 14px; }
 .process-node-picker__group small, .process-node-picker__group h3 { font-size: 12px; }
 .process-node-picker__group > button { min-height: 68px; }
 .process-edge-controls > span { font-size: 12px; background: var(--bg); color: var(--muted-strong); padding: 3px 6px; }
@@ -307,7 +372,6 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   .main-column { padding: 24px 16px; }
   .page-title h1, .section-page h1 { font-size: 26px; }
   .bottom-nav, .mobile-more-sheet, .notification-panel { background: #fff; backdrop-filter: none; }
-  .app-shell--processes .process-page { height: calc(100dvh - var(--topbar) - 76px - env(safe-area-inset-bottom)); min-height: 420px; }
   .process-commandbar { display: flex; flex-wrap: wrap; min-height: 106px; padding: 10px 16px; gap: 6px; }
   .process-commandbar__identity { height: auto; padding: 0; border: 0; width: 100%; flex-basis: 100%; gap: 8px; }
   .process-title-input { display: block; flex: 1; width: 100%; min-width: 0; font-size: 17px; }
@@ -328,9 +392,8 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   .process-inspector__body { padding: 16px; }
   .process-inspector__footer > div { display: flex; }
   .process-inspector__footer .button { min-width: 0; font-size: 11px; padding-inline: 8px; }
-  .process-canvas-rail { top: 10px; left: 10px; margin: 0 !important; padding: 2px; }
-  .process-canvas-rail button { min-width: 38px; }
-  .process-canvas-rail button:first-child { font-size: 12px; }
+  .process-canvas-rail { padding: 2px; }
+  .process-canvas-rail button { min-width: 38px; padding: 0 6px; font-size: 12px; }
   .process-canvas .react-flow__controls { bottom: 12px; left: 10px; }
   .process-side-panel { top: 58px; left: 8px; right: 8px; bottom: 50px; width: auto; }
   .process-page.has-selected-node .process-executions-drawer { right: 0; }
@@ -368,7 +431,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 /* One visual grammar for executable steps; types use icon color and a top rule. */
 .process-node--tile { --node-accent: #7952b8; --node-tint: #f0eafa; position: relative; display: flex; flex-direction: column; justify-content: center; width: 184px; height: auto; min-height: 100px; padding: 15px 13px; border: 1px solid #cbd6d0; border-top: 3px solid var(--node-accent); border-radius: 8px; color: var(--text); background: #fff; box-shadow: 0 2px 5px rgb(24 43 44 / 4%); text-align: left; }
 .process-node--tile .process-node__heading { display: flex; align-items: center; gap: 10px; }
-.process-node--tile .process-node__heading strong { min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.process-node--tile .process-node__heading strong { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 14px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .process-node--tile .process-node__icon { display: grid; width: 34px; height: 34px; flex: 0 0 34px; place-items: center; border: 1px solid color-mix(in srgb, var(--node-accent) 15%, transparent); border-radius: 7px; color: var(--node-accent); background: var(--node-tint); }
 .process-node--tile > small { display: block; max-width: 100%; margin-top: 12px; overflow: hidden; color: var(--muted); font-size: 12px; line-height: 1.4; white-space: nowrap; text-overflow: ellipsis; }
 .process-node--tile.is-selected { border-color: var(--accent); box-shadow: 0 0 0 3px rgb(24 117 92 / 12%); }
@@ -376,7 +439,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-node--tile:is(.process-node--condition, .process-node--wait) { --node-accent: #b37816; --node-tint: #fdf3df; }
 .process-node--tile:is(.process-node--approval, .process-node--http, .process-node--parallel_join, .process-node--parallel_fork, .process-node--loop) { --node-accent: #286fb0; --node-tint: #eaf1fa; }
 .process-node--tile .react-flow__handle { width: 10px; height: 10px; min-width: 10px; min-height: 10px; border: 1.5px solid #81948b; background: #fff; }
-.process-node--tile .process-node__execution { top: auto; right: auto; bottom: -26px; left: 0; min-width: 0; padding: 3px 6px; font-size: 11px; background: #fff; }
+.process-node--tile .process-node__execution { top: auto; right: auto; bottom: -26px; left: 0; min-width: 0; padding: 3px 6px; font-size: 12px; background: #fff; }
 .process-node--tile.process-node--status-failed { border-color: var(--danger); }
 .process-node--tile.process-node--status-running { border-color: #286fb0; }
 
@@ -395,19 +458,14 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-webhook-secret code { font-size: 12px; background: #fff; }
 .process-webhook-list article button { min-width: 38px; min-height: 38px; }
 
-.process-page .process-canvas .process-canvas-rail { top: 20px; left: 20px; }
 .process-editor-notice button { height: 28px; min-height: 28px; }
 .process-inspector__io section header strong, .process-inspector__io section header small { font-size: 12px; text-transform: none; }
-@media (max-width: 760px) {
-  .process-page .process-canvas .process-canvas-rail { top: 10px; left: 10px; }
-}
 
 @media (max-width: 760px) {
   :root { --topbar: 112px; }
   .topbar { height: 112px; grid-template-rows: 61px 42px; }
   .app-shell--processes { padding-bottom: 0; }
   .app-shell--processes .workspace { height: calc(100dvh - 76px - env(safe-area-inset-bottom)); }
-  .app-shell--processes .process-page { min-height: 0; }
 }
 
 @media (max-width: 760px) {

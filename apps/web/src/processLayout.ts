@@ -44,6 +44,37 @@ export function autoLayout(graph: ProcessGraph): ProcessGraph {
 }
 
 
+// Find an unused spot near the connection without moving the author's other steps.
+export function insertionPosition(graph: ProcessGraph, edge: ProcessGraphEdge): XYPosition | null {
+  const from = graph.nodes.find(node => node.id === edge.source)?.position;
+  const to = graph.nodes.find(node => node.id === edge.target)?.position;
+  if (!from || !to) return null;
+  const x = Math.round((from.x + to.x) / 2);
+  const y = Math.round((from.y + to.y) / 2);
+  const column = graph.nodes.filter(node => Math.abs(node.position.x - x) < 208);
+  // Each existing step can exclude at most two 154px slots. At a boundary,
+  // keep searching on the opposite side within the coordinator's coordinate limits.
+  for (let offset = 0; offset <= column.length * 2; offset++) {
+    for (const candidate of [y + offset * 154, y - offset * 154]) {
+      if (Math.abs(candidate) > 100_000) continue;
+      if (column.every(node => Math.abs(node.position.y - candidate) >= 124)) return { x, y: candidate };
+    }
+  }
+  return null;
+}
+
+export function splitConnection(
+  edges: ProcessGraphEdge[], connection: ProcessGraphEdge, step: ProcessGraphNode, newEdgeId: string,
+): ProcessGraphEdge[] {
+  // A parallel join exposes the fork's outgoing edge IDs in their original order.
+  const result = edges.map(edge => edge.id === connection.id ? { ...edge, target: step.id } : edge);
+  if (step.type !== "end") {
+    const branch = step.type === "condition" ? "true" : step.type === "loop" ? "exit" : "default";
+    result.push({ id: newEdgeId, source: step.id, target: connection.target, branch });
+  }
+  return result;
+}
+
 export function hasOverlappingSteps(graph: ProcessGraph): boolean {
   return graph.nodes.some((node, index) => graph.nodes.slice(index + 1).some((other) =>
     Math.abs(node.position.x - other.position.x) < 208

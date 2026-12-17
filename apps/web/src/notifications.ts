@@ -1,3 +1,4 @@
+import { approvalIdentity } from "./approvalInbox";
 import type { Overview, ViewId } from "./types";
 
 export type NotificationTone = "action" | "warning" | "error";
@@ -11,6 +12,7 @@ export interface AppNotification {
   createdAt: string;
   targetView: Extract<ViewId, "overview" | "runs" | "approvals">;
   runId: string | null;
+  approvalId?: string;
 }
 
 type NotificationSource = Pick<Overview, "approvals" | "events" | "generatedAt" | "runs">;
@@ -36,6 +38,7 @@ export function buildNotifications(source: NotificationSource): AppNotification[
       createdAt: mcp ? approval.createdAt : run?.updatedAt ?? source.generatedAt,
       targetView: "approvals",
       runId: approval.runId,
+      approvalId: approvalIdentity(approval),
     };
   });
 

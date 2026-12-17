@@ -44,9 +44,10 @@ import type {
 } from "../types";
 import { api } from "../lib/api";
 import { processReadiness } from "../processReadiness";
-import { autoLayout, hasOverlappingSteps } from "../processLayout";
+import { autoLayout, hasOverlappingSteps, insertionPosition, splitConnection } from "../processLayout";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { Icon } from "./Icon";
+import { ProcessOutline } from "./ProcessOutline";
 import { ProcessChecks } from "./ProcessChecks";
 import { ProcessScenarioReadiness } from "./ProcessScenarioReadiness";
 import { useRecoveryFocus, useRecoveryTarget } from "../hooks/useRecoveryTarget";
@@ -81,6 +82,7 @@ interface PickerState {
   screenPosition: XYPosition;
   flowPosition: XYPosition;
   edgeId: string | null;
+  outlineEdge?: ProcessGraphEdge;
 }
 
 interface GraphHistory {
@@ -134,6 +136,11 @@ function cloneGraph(graph: ProcessGraph): ProcessGraph {
   return structuredClone(graph);
 }
 
+// Reserve room for the toolbar and zoom controls when fitting the whole diagram.
+function diagramFit(mobile: boolean) {
+  return { padding: { x: mobile ? "18px" : "32px", top: "18px", bottom: "76px" } as const, maxZoom: mobile ? 0.8 : 1.1 };
+}
+
 function ProcessViewportFit({ processId, mobile }: { processId: string | null; mobile: boolean }) {
   const initialized = useNodesInitialized();
   const { fitView } = useReactFlow();
@@ -143,7 +150,7 @@ function ProcessViewportFit({ processId, mobile }: { processId: string | null; m
     if (!initialized || fitted.current === key) return;
     const frame = window.requestAnimationFrame(() => {
       fitted.current = key;
-      void fitView({ padding: 0.3, maxZoom: mobile ? 0.8 : 1.1 });
+      void fitView(diagramFit(mobile));
     });
     return () => window.cancelAnimationFrame(frame);
   }, [initialized, processId, mobile, fitView]);
@@ -331,13 +338,6 @@ function defaultNode(
       y: Math.round((position.y - 50) / 16) * 16,
     },
   };
-}
-
-function primaryBranch(type: ProcessNodeType): ProcessBranch | null {
-  if (type === "end") return null;
-  if (type === "condition") return "true";
-  if (type === "loop") return "exit";
-  return "default";
 }
 
 
@@ -569,6 +569,9 @@ export function ProcessesPage({
   const [picker, setPicker] = useState<PickerState | null>(null);
   const [flowInstance, setFlowInstance] = useState<ReactFlowInstance<ProcessFlowNode, ProcessFlowEdge> | null>(null);
   const canvasRef = useRef<HTMLElement>(null);
+  const outlineButton = useRef<HTMLButtonElement>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const fromOutline = useRef(false);
   const loadedProcessIdRef = useRef<string | null>(null);
   const previousMobileRef = useRef(mobile);
   const revisionRef = useRef(0);
@@ -643,7 +646,7 @@ export function ProcessesPage({
     if (!loadedProcessIdRef.current || nodesRef.current.length === 0) return;
     const graph = graphFromFlow(nodesRef.current, edgesRef.current, previousMobile);
     setGraphState(graph, selectedNodeId);
-    window.requestAnimationFrame(() => void flowInstance?.fitView({ padding: 0.2, duration: 180 }));
+    window.requestAnimationFrame(() => void flowInstance?.fitView({ ...diagramFit(mobile), duration: 180 }));
   }, [flowInstance, mobile, selectedNodeId, setGraphState]);
 
   useEffect(() => {
@@ -663,6 +666,8 @@ export function ProcessesPage({
     }
     if (loadedProcessIdRef.current === selectedProcess.id) return;
     loadedProcessIdRef.current = selectedProcess.id;
+    setOutlineOpen(false);
+    fromOutline.current = false;
     revisionRef.current = 0;
     const arrangeDraft = canDesign && selectedProcess.publishedVersion === 0 && hasOverlappingSteps(selectedProcess.draftGraph);
     const graph = arrangeDraft ? autoLayout(selectedProcess.draftGraph) : selectedProcess.draftGraph;
@@ -812,6 +817,23 @@ export function ProcessesPage({
     };
   }
 
+  function focusInspector() {
+    window.requestAnimationFrame(() => canvasRef.current?.querySelector<HTMLButtonElement>(".process-inspector__close")?.focus());
+  }
+
+  function openOutline() {
+    setLeftPanel(null);
+    setOutlineOpen(true);
+  }
+
+  function insertFromOutline(edge: ProcessGraphEdge) {
+    const picker = pickerAtCanvasCenter(edge.id);
+    if (!canDesign || !picker) return;
+    fromOutline.current = true;
+    setOutlineOpen(false);
+    setPicker({ ...picker, outlineEdge: edge });
+  }
+
   function openNodePicker() {
     const next = pickerAtCanvasCenter();
     if (next) setPicker(next);
@@ -862,22 +884,21 @@ export function ProcessesPage({
     let nextEdges = [...graph.edges];
     if (state.edgeId) {
       const replaced = nextEdges.find((edge) => edge.id === state.edgeId);
-      if (replaced) {
-        nextEdges = nextEdges.filter((edge) => edge.id !== replaced.id);
-        nextEdges.push({
-          id: crypto.randomUUID(),
-          source: replaced.source,
-          target: node.id,
-          branch: replaced.branch,
-        });
-        const branch = primaryBranch(type);
-        if (branch) {
-          nextEdges.push({ id: crypto.randomUUID(), source: node.id, target: replaced.target, branch });
-        }
+      const original = state.outlineEdge;
+      const position = replaced ? insertionPosition(graph, replaced) : null;
+      if (!replaced || !position || (original && (replaced.source !== original.source
+        || replaced.target !== original.target || replaced.branch !== original.branch))) {
+        setEditorNotice("Связь больше недоступна. Выберите другую связь.");
+        setPicker(null);
+        return;
       }
+      // This is the top-left position in the saved graph, even in the mobile layout.
+      node.position = position;
+      nextEdges = splitConnection(nextEdges, replaced, node, crypto.randomUUID());
     }
     const next = { nodes: [...graph.nodes, node], edges: nextEdges };
     commitGraph(next, node.id);
+    if (fromOutline.current) focusInspector();
     setLeftPanel(null);
     setPicker(null);
   }
@@ -970,7 +991,7 @@ export function ProcessesPage({
   function applyAutomaticLayout() {
     const graph = autoLayout(currentGraph());
     commitGraph(graph, selectedNodeId);
-    window.requestAnimationFrame(() => void flowInstance?.fitView({ padding: 0.18, duration: 260 }));
+    window.requestAnimationFrame(() => void flowInstance?.fitView({ ...diagramFit(mobile), duration: 260 }));
   }
 
   async function testNode(node: ProcessGraphNode, input: string) {
@@ -1084,7 +1105,7 @@ export function ProcessesPage({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!canDesign || workspaceTab !== "schema" || document.querySelector("dialog[open]")) return;
+      if (!canDesign || picker || workspaceTab !== "schema" || document.querySelector("dialog[open]")) return;
       const modifier = event.metaKey || event.ctrlKey;
       const key = event.key.toLocaleLowerCase("en");
       if (modifier && key === "s") {
@@ -1217,6 +1238,23 @@ export function ProcessesPage({
       <div className="process-editor-layout">
         <section ref={canvasRef} className="process-canvas" aria-label="Визуальный редактор процесса">
           <div className="process-flow-viewport">
+            <div role="group" className="process-canvas-rail" aria-label="Инструменты схемы">
+              <button type="button" ref={outlineButton} onClick={openOutline} title="Шаги и связи" aria-label="Шаги и связи" aria-haspopup="dialog">
+                <Icon name="list" size={18} /><span>{mobile ? "Шаги" : "Шаги и связи"}</span>
+              </button>
+              {canDesign && <>
+                <button
+                  className={leftPanel === "nodes" ? "is-active" : ""}
+                  type="button"
+                  title="Добавить шаг" aria-label="Добавить шаг"
+                  onClick={() => setLeftPanel((current) => current === "nodes" ? null : "nodes")}
+                ><Icon name="plus" size={19} /><span>{mobile ? "Добавить" : "Добавить шаг"}</span></button>
+                <span />
+                <button type="button" disabled={!canUndo} title="Отменить (⌘Z)" aria-label="Отменить изменение" onClick={undo}><Icon name="undo" size={16} /></button>
+                <button type="button" disabled={!canRedo} title="Повторить (⇧⌘Z)" aria-label="Повторить изменение" onClick={redo}><Icon name="redo" size={16} /></button>
+                <button type="button" title="Автоматически расположить" onClick={applyAutomaticLayout}><Icon name="layout" size={18} /></button>
+              </>}
+            </div>
           <ReactFlow<ProcessFlowNode, ProcessFlowEdge>
             nodes={nodes}
             edges={edges}
@@ -1317,8 +1355,13 @@ export function ProcessesPage({
                 flowPosition: flowInstance.screenToFlowPosition({ x: event.clientX, y: event.clientY }),
               });
             }}
+            ariaLabelConfig={{
+              "controls.zoomIn.ariaLabel": "Увеличить схему",
+              "controls.zoomOut.ariaLabel": "Уменьшить схему",
+              "controls.fitView.ariaLabel": "Показать схему целиком",
+            }}
             fitView
-            fitViewOptions={{ padding: mobile ? 0.22 : 0.16, maxZoom: mobile ? 0.8 : 1.1 }}
+            fitViewOptions={diagramFit(mobile)}
             minZoom={0.16}
             maxZoom={2}
             nodesDraggable={canDesign && !mobile}
@@ -1335,20 +1378,8 @@ export function ProcessesPage({
           >
             <ProcessViewportFit processId={selectedProcessId} mobile={mobile} />
             <Background color="#d3ded9" gap={22} size={1} />
-            <Controls showInteractive={false} fitViewOptions={{ padding: 0.3, maxZoom: mobile ? 0.8 : 1.1 }} />
+            <Controls showInteractive={false} fitViewOptions={diagramFit(mobile)} />
             {mobile ? null : <MiniMap pannable zoomable maskColor="rgb(245 247 248 / 72%)" />}
-            {canDesign && <Panel position="top-left" className="process-canvas-rail" aria-label="Инструменты схемы">
-              <button
-                className={leftPanel === "nodes" ? "is-active" : ""}
-                type="button"
-                title="Добавить шаг"
-                onClick={() => setLeftPanel((current) => current === "nodes" ? null : "nodes")}
-              ><Icon name="plus" size={19} /><span>Добавить шаг</span></button>
-              <span />
-              <button type="button" disabled={!canUndo} title="Отменить (⌘Z)" aria-label="Отменить изменение" onClick={undo}><Icon name="undo" size={16} /></button>
-              <button type="button" disabled={!canRedo} title="Повторить (⇧⌘Z)" aria-label="Повторить изменение" onClick={redo}><Icon name="redo" size={16} /></button>
-              <button type="button" title="Автоматически расположить" onClick={applyAutomaticLayout}><Icon name="layout" size={18} /></button>
-            </Panel>}
             {canDesign && <Panel position="bottom-center" className="process-canvas-hint">
               <span>Соединяйте выход шага со входом следующего · </span><button type="button" onClick={openNodePicker}>Добавить шаг <kbd>⇧ A</kbd></button>
             </Panel>}
@@ -1401,7 +1432,13 @@ export function ProcessesPage({
             canRunFrom={Boolean(selectedProcess && selectedProcess.publishedVersion > 0 && !selectedProcess.hasUnpublishedChanges && !dirty)}
             onChange={changeSelectedNode}
             onDelete={(nodeId) => deleteNodes([nodeId])}
-            onClose={clearNodeSelection}
+            onClose={() => {
+              clearNodeSelection();
+              if (fromOutline.current) {
+                fromOutline.current = false;
+                outlineButton.current?.focus();
+              }
+            }}
             onTest={(node, input) => void testNode(node, input)}
             onRunFrom={(node, input) => void runFromNode(node, input)}
             onOpenRun={onOpenRun}
@@ -1461,11 +1498,30 @@ export function ProcessesPage({
         <ProcessReleasePanel canDesign={canDesign} canRun={canRun} embedded initialTab="versions" open={workspaceTab === "versions"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />
       </TabPanel>
 
+      {outlineOpen && workspaceTab === "schema" && (
+        <ProcessOutline
+          graph={currentGraph()}
+          onClose={() => setOutlineOpen(false)}
+          onSelect={id => {
+            fromOutline.current = true;
+            setOutlineOpen(false);
+            selectNode(id);
+            focusInspector();
+          }}
+          onInsert={canDesign && flowInstance ? insertFromOutline : undefined}
+        />
+      )}
       <ProcessNodePicker
         open={picker !== null}
         position={picker?.screenPosition ?? null}
         excludedTypes={picker?.edgeId ? ["start", "end"] : []}
-        onClose={() => setPicker(null)}
+        onClose={() => {
+          setPicker(null);
+          if (fromOutline.current) {
+            fromOutline.current = false;
+            outlineButton.current?.focus();
+          }
+        }}
         onSelect={(type) => picker && insertNode(type, picker)}
       />
     </main>

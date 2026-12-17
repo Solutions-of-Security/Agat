@@ -105,3 +105,63 @@ test("find an older decision, page through the journal and keep it scoped to the
   await expect(journal.getByText(/Расходы по отделу|Сверка поставок/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("notification and old run links cannot confuse two approvals on the same run", async ({ page, isMobile }) => {
+  // Exercise the legacy run-only route and an exact target that disappears on refresh.
+  const runId = "overlapping-approvals";
+  await page.clock.install();
+  const approvals = ["Редактор", "Эксперт"].map((agentName, index) => ({
+    runId, runName: "Два согласования", agentName, kind: "stage",
+    stageId: "card/" + index, summary: "Проверить экземпляр " + index,
+  }));
+  await page.route("**/api/v1/overview", async route => {
+    const response = await route.fetch();
+    const overview = await response.json();
+    await route.fulfill({ response, json: { ...overview, approvals, events: [], runs: [] } });
+  });
+  const nextOverview = async () => {
+    const response = page.waitForResponse("**/api/v1/overview");
+    await page.clock.fastForward(15_100);
+    await response;
+  };
+  await page.goto("/#approvals/" + runId);
+  const main = page.locator("main#approvals");
+  await expect(main.locator(".approval-choose")).toBeVisible();
+  await expect(main.locator(".approval-decision")).toHaveCount(0);
+  const expert = approvals.pop();
+  await nextOverview();
+  await expect(main.locator(".approval-choose button")).toHaveCount(2);
+  await expect(main.locator(".approval-decision")).toHaveCount(0);
+  approvals.push(expert);
+  await nextOverview();
+  await expect(main.locator(".approval-choose button")).toHaveCount(3);
+  await main.locator(".approval-choose button").filter({ hasText: "Редактор" }).press("Enter");
+  await expect(page).toHaveURL(/#approvals\/overlapping-approvals\/stage%3Acard%2F0$/);
+  await expect(main.locator(".approval-detail__header")).toContainText("Редактор");
+  const focusTarget = main.locator(isMobile ? ".approval-detail__back" : "#approval-detail-title");
+  await expect(focusTarget).toBeFocused();
+  await page.locator(".topbar__notifications").press("Enter");
+  await expect(page.locator(".notification-drawer button[data-autofocus]")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".topbar__notifications")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.locator(".notification-item").filter({ hasText: "Эксперт" }).press("Enter");
+  await expect(page).toHaveURL(/#approvals\/overlapping-approvals\/stage%3Acard%2F1$/);
+  await expect(main.locator(".approval-detail__header")).toContainText("Эксперт");
+  await expect(main.locator(".approval-decision")).toBeVisible();
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await expect(focusTarget).toBeFocused();
+  approvals.pop();
+  await nextOverview();
+  const missing = main.getByRole("heading", { name: "Согласование недоступно" });
+  await expect(missing).toBeVisible();
+  await expect(main.locator(".approval-decision")).toHaveCount(0);
+  await page.reload();
+  await expect(missing).toBeVisible();
+  await page.goto("/#approvals/" + runId);
+  await expect(main.locator(".approval-detail__header")).toContainText("Редактор");
+  approvals.splice(0, 1, expert);
+  await nextOverview();
+  await expect(missing).toBeVisible();
+  await expect(main.locator(".approval-decision")).toHaveCount(0);
+});

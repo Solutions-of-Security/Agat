@@ -6504,6 +6504,22 @@ p {
   background: rgb(255 255 255 / 28%);
 }
 
+.approval-choose { padding: 20px; }
+.approval-choose h2 { margin-block: 24px 12px; }
+.approval-choose > button:not(.button) {
+  display: grid;
+  width: 100%;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  text-align: left;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.approval-choose > button + button { margin-top: 12px; }
+.approval-choose > button:hover { background: var(--accent-soft); }
+.approval-choose > button span { color: var(--muted-strong); }
+
 .approval-detail--full {
   display: grid;
   align-content: start;

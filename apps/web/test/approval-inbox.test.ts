@@ -8,6 +8,7 @@ import {
   filterApprovalInboxItems,
   formatApprovalDeadline,
 } from "../src/approvalInbox.ts";
+import { buildNotifications } from "../src/notifications.ts";
 import type { AgatEvent, Approval, Overview } from "../src/types.ts";
 
 const now = new Date("2026-09-01T10:00:00.000Z").getTime();
@@ -58,6 +59,14 @@ test("inbox даёт запросам устойчивый id и конкрет�
   assert.equal(approvalIdentity(stageApproval), "stage:stage-2");
   assert.equal(approvalActionLabel(mcpApproval), "Разрешить вызов finance.update_forecast");
   assert.match(approvalActionLabel(stageApproval), /Разрешить Редактор/u);
+});
+
+test("two requests on one run keep distinct approval targets in notifications", () => {
+  const feed = buildNotifications({
+    approvals: [stageApproval, mcpApproval], runs: [run], events: [], generatedAt: new Date(now).toISOString(),
+  });
+  assert.deepEqual(feed.map(item => item.approvalId).sort(), ["mcp:call-1", "stage:stage-2"]);
+  assert.ok(feed.every(item => item.runId === run.id));
 });
 
 test("pending MCP содержит context, deadline и audit", () => {

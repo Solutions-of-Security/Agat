@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { ProcessNodeType } from "../types";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { Icon, type IconName } from "./Icon";
 
 export interface ProcessNodeTool {
@@ -159,22 +160,11 @@ export function ProcessNodePicker({
   onClose,
 }: ProcessNodePickerProps) {
   const [query, setQuery] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-
+  const picker = useRef<HTMLElement>(null);
+  useModalFocus(open, picker, onClose);
   useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    window.requestAnimationFrame(() => inputRef.current?.focus());
+    if (open) setQuery("");
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose, open]);
 
   const excluded = useMemo(() => new Set(excludedTypes), [excludedTypes]);
   const normalizedQuery = query.trim().toLocaleLowerCase("ru");
@@ -194,13 +184,13 @@ export function ProcessNodePicker({
 
   return (
     <>
-      <button className="process-node-picker__backdrop" type="button" aria-label="Закрыть каталог шагов" onClick={onClose} />
-      <section className="process-node-picker" style={style} aria-label="Добавление шага">
+      <div className="process-node-picker__backdrop" aria-hidden="true" onClick={onClose} />
+      <section ref={picker} role="dialog" aria-modal="true" tabIndex={-1} className="process-node-picker" style={style} aria-label="Добавление шага">
         <header>
           <div className="process-node-picker__search">
             <Icon name="search" size={16} />
             <input
-              ref={inputRef}
+              data-autofocus
               value={query}
               placeholder="Найти шаг…"
               aria-label="Поиск шага"
@@ -209,7 +199,9 @@ export function ProcessNodePicker({
                 if (event.key === "Enter" && filtered[0]) onSelect(filtered[0].type);
               }}
             />
-            <kbd>ESC</kbd>
+            <button type="button" className="icon-button" aria-label="Закрыть каталог шагов" onClick={onClose}>
+              <Icon name="close" size={16} />
+            </button>
           </div>
         </header>
         <div className="process-node-picker__body">

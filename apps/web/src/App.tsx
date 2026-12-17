@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from "./agentMarketplace";
-import { approvalIdentity, type ApprovalInboxItem } from "./approvalInbox";
+import { approvalIdentity } from "./approvalInbox";
 import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
@@ -240,14 +240,15 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [overview?.approvals, overview?.runs, selectedApprovalId]);
 
-  const openRun = useCallback(async (runId: string, view: "runs" | "approvals" = "runs") => {
+  const openRun = useCallback(async (runId: string, approvalId: string | null = null) => {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    const view = approvalId ? "approvals" : "runs";
     setSelectedRunId(runId);
-    setSelectedApprovalId(null);
+    setSelectedApprovalId(approvalId);
     setRunDetailOpen(true);
     setApprovalHistory(false);
     setActiveView(view);
-    window.history.pushState(null, "", formatAppRoute(view, runId));
+    window.history.pushState(null, "", formatAppRoute(view, runId, approvalId));
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
@@ -258,17 +259,6 @@ export default function App() {
     setProcessDialogOpen(false);
     await openRun(runId);
   }
-
-  const openApproval = useCallback(async (item: ApprovalInboxItem) => {
-    if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
-    setSelectedRunId(item.approval.runId);
-    setSelectedApprovalId(item.id);
-    setRunDetailOpen(true);
-    setApprovalHistory(false);
-    setActiveView("approvals");
-    window.history.pushState(null, "", formatAppRoute("approvals", item.approval.runId, item.id));
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, []);
 
   const selectedRun = useMemo(
     () => overview?.runs.find((run) => run.id === selectedRunId) ?? null,
@@ -585,8 +575,12 @@ export default function App() {
   }
 
   function openNotification(notification: AppNotification) {
-    if (notification.runId && (notification.targetView === "runs" || notification.targetView === "approvals")) {
-      openRun(notification.runId, notification.targetView);
+    if (notification.runId && notification.targetView === "approvals" && notification.approvalId) {
+      void openRun(notification.runId, notification.approvalId);
+      return;
+    }
+    if (notification.runId && notification.targetView === "runs") {
+      void openRun(notification.runId);
       return;
     }
     navigate(notification.targetView);
@@ -674,7 +668,7 @@ export default function App() {
               selectedRunId={selectedRunId}
               detailOpen={runDetailOpen}
               busy={busy}
-              onSelect={openApproval}
+              onSelect={item => void openRun(item.approval.runId, item.id)}
               onBack={() => navigate("approvals")}
               onDecision={decideApproval}
             />

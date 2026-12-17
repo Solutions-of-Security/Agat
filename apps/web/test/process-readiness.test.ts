@@ -1,13 +1,49 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { processReadiness } from "../src/processReadiness.ts";
-import { autoLayout, hasOverlappingSteps } from "../src/processLayout.ts";
+import { autoLayout, hasOverlappingSteps, insertionPosition, splitConnection } from "../src/processLayout.ts";
 import type { ProcessGraph, ProcessGraphNode } from "../src/types.ts";
 
 const node = (id: string, type: ProcessGraphNode["type"], config: ProcessGraphNode["config"] = {}): ProcessGraphNode => ({
   id, type, name: id, config, position: { x: 0, y: 0 },
 });
 const edge = (source: string, target: string, branch: "default" | "true" | "false" | "repeat" | "exit" = "default") => ({ id: `${source}-${target}-${branch}`, source, target, branch });
+
+test("вставка по связи не перемещает авторские шаги и учитывает другие ветви и циклы", () => {
+  const graph: ProcessGraph = {
+    nodes: [node("start", "start"), node("work", "transform"), node("again", "loop"), node("end", "end")],
+    edges: [edge("again", "work", "repeat"), edge("start", "work"), edge("work", "again"), edge("again", "end", "exit")],
+  };
+  graph.nodes.forEach((item, index) => { item.position = { x: 20 + index * 260, y: 40 }; });
+  const before = structuredClone(graph);
+  assert.equal(insertionPosition(graph, edge("start", "missing")), null);
+  for (const link of graph.edges) {
+    const position = insertionPosition(graph, link);
+    assert.ok(position);
+    assert.equal(hasOverlappingSteps({ ...graph, nodes: [...graph.nodes, { ...node("extra", "transform"), position }] }), false);
+  }
+  assert.deepEqual(graph, before);
+  for (const y of [-99_990, 99_990]) {
+    for (const item of graph.nodes) item.position.y = y;
+    const position = insertionPosition(graph, graph.edges[1]!);
+    assert.ok(position && Math.abs(position.y) <= 100_000 && Math.abs(position.y - y) >= 124);
+  }
+});
+
+test("вставка перед параллельным шагом сохраняет порядок и идентификаторы ветвей для join", () => {
+  const first = edge("fork", "a");
+  const second = edge("fork", "b");
+  const branches = [first, second, edge("a", "join"), edge("b", "join")];
+  const result = splitConnection(branches, first, node("new", "transform"), "continuation");
+  assert.deepEqual(result, [
+    { ...first, target: "new" }, ...branches.slice(1),
+    { id: "continuation", source: "new", target: "a", branch: "default" },
+  ]);
+  assert.equal(first.target, "a");
+  for (const [type, branch] of [["condition", "true"], ["loop", "exit"]] as const) {
+    assert.equal(splitConnection(branches, second, node("new", type), "next").at(-1)?.branch, branch);
+  }
+});
 
 test("готовая цепочка с назначенным агентом не требует исправлений", () => {
   const graph: ProcessGraph = { nodes: [node("start", "start"), node("work", "agent", { agentId: "agent-1" }), node("end", "end")], edges: [edge("start", "work"), edge("work", "end")] };

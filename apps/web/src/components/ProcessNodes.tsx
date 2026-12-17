@@ -14,7 +14,7 @@ export interface ProcessNodeData extends Record<string, unknown> {
   execution?: { status: StageStatus | "visited"; label: string; attempt: number | null };
 }
 export type ProcessFlowNode = Node<ProcessNodeData, ProcessNodeType>;
-const nodePresentation: Record<ProcessNodeType, { icon: IconName; label: string }> = {
+export const nodePresentation: Record<ProcessNodeType, { icon: IconName; label: string }> = {
   start: { icon: "play", label: "Входные данные" },
   end: { icon: "check", label: "Завершение" },
   data_classification: { icon: "shield", label: "Классификация данных" },
@@ -43,7 +43,7 @@ function ProcessNodeComponent({ id, data, selected }: NodeProps<ProcessFlowNode>
       onClick={(event) => { event.stopPropagation(); data.onSelect(id); }}
       onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); data.onSelect(id); } }}>
       {data.kind !== "start" ? <Handle type="target" position={data.mobile ? Position.Top : Position.Left} /> : null}
-      <div className="process-node__heading"><span className="process-node__icon"><Icon name={presentation.icon} size={21} /></span><strong>{data.name}</strong></div>
+      <div className="process-node__heading"><span className="process-node__icon"><Icon name={presentation.icon} size={21} /></span><strong title={data.name}>{data.name}</strong></div>
       <small title={data.subtitle || presentation.label}>{data.subtitle || presentation.label}</small>
       {data.execution ? <span className={`process-node__execution process-node__execution--${data.execution.status}`}><i />{data.execution.label}</span> : null}
       {data.kind === "condition" ? <>

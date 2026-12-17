@@ -36,6 +36,11 @@ const defaultFilters: ApprovalInboxFilters = {
   deadline: "all",
 };
 
+function initialTarget(runId: string | null, items: ApprovalInboxItem[]) {
+  const matches = runId ? items.filter(item => item.approval.runId === runId) : [];
+  return { runId, id: matches.length === 1 ? matches[0]!.id : null };
+}
+
 function statusLabel(item: ApprovalInboxItem) {
   if (item.status === "approved") return "Согласовано";
   if (item.status === "rejected") return "Отклонено";
@@ -62,13 +67,12 @@ export function ApprovalsPage({
     // Move focus on navigation only. Background refreshes must not interrupt typing.
     const root = main.current;
     if (!root || historyOpen) return;
-    const back = root.querySelector<HTMLButtonElement>(".approval-detail__back, .approval-detail--empty button");
+    const back = root.querySelector<HTMLButtonElement>(".approval-detail__back, .approval-detail--empty button, .approval-choose button");
     if (detailOpen) {
       openedFrom.current = selectedApprovalId ?? "";
-      if (back?.getClientRects().length) {
-        back.focus({ preventScroll: true });
-        back.scrollIntoView({ block: "center", behavior: "instant" });
-      }
+      const target = back?.getClientRects().length ? back : root.querySelector<HTMLElement>("#approval-detail-title");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "center", behavior: "instant" });
     } else if (openedFrom.current !== null) {
       const row = root.querySelector<HTMLButtonElement>(`[data-approval-id="${CSS.escape(openedFrom.current)}"]`)
         ?? root.querySelector<HTMLButtonElement>('.approval-queue__item[aria-current="true"]')
@@ -77,7 +81,7 @@ export function ApprovalsPage({
       row?.focus({ preventScroll: true });
       row?.scrollIntoView({ block: "center", behavior: "instant" });
     }
-  }, [detailOpen, historyOpen, selectedApprovalId]);
+  }, [detailOpen, historyOpen, selectedApprovalId, selectedRunId]);
 
   const [filters, setFilters] = useState<ApprovalInboxFilters>(defaultFilters);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -90,8 +94,15 @@ export function ApprovalsPage({
   const filtered = useMemo(() => filterApprovalInboxItems(items, filters), [filters, items]);
   // A link identifies a request, even if the queue filter excludes it after a decision.
   // Never silently substitute an actionable neighbour for a missing or stale request.
+  const legacyRunId = detailOpen && !selectedApprovalId ? selectedRunId : null;
+  const [legacy, setLegacy] = useState(() => initialTarget(legacyRunId, items));
+  // Capture once per visit to a run-only URL. If a chooser loses a candidate,
+  // the remaining item still requires an explicit choice.
+  if (legacy.runId !== legacyRunId) setLegacy(initialTarget(legacyRunId, items));
+  const targetId = selectedApprovalId ?? legacy.id;
+  const choices = legacyRunId && !targetId ? items.filter(item => item.approval.runId === legacyRunId) : [];
   const selected = detailOpen
-    ? items.find(item => item.approval.runId === selectedRunId && (!selectedApprovalId || item.id === selectedApprovalId)) ?? null
+    ? items.find(item => item.approval.runId === selectedRunId && item.id === targetId) ?? null
     : filtered.find(item => item.id === selectedApprovalId)
       ?? filtered.find(item => item.approval.runId === selectedRunId)
       ?? filtered[0]
@@ -222,7 +233,18 @@ export function ApprovalsPage({
             </div>
           )}
         </section>
-        <ApprovalPanel
+        {choices.length > 0 ? (
+          <section className="approval-detail approval-choose" aria-labelledby="approval-choose-title">
+            <button type="button" className="button button--secondary" onClick={onBack}>Все согласования</button>
+            <h2 id="approval-choose-title">Выберите согласование запуска</h2>
+            {choices.map(item => (
+              <button type="button" key={item.id} onClick={() => onSelect(item)}>
+                <strong>{item.action}</strong>
+                <span>{item.status === "pending" ? "Ожидает решения" : statusLabel(item)} · {item.id}</span>
+              </button>
+            ))}
+          </section>
+        ) : <ApprovalPanel
           key={selected?.id}
           item={selected}
           missingTarget={detailOpen && !selected}
@@ -232,7 +254,7 @@ export function ApprovalsPage({
           canDecide={canDecideApprovals}
           onBack={onBack}
           onDecision={decide}
-        />
+        />}
       </div>
     </main>
   );
