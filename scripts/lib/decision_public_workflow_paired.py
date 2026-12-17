@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import http.client
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import socket
@@ -138,7 +139,7 @@ def receipt_bundle(raw):
         'primary':parse_json(raw['primary-http.json']),'rawFileSha256':{name:hashlib.sha256(raw[name]).hexdigest() for name in ARTIFACTS}}
 
 
-def verify_transport(context,spec,transport,cohort,routes,bundle):
+def verify_transport(context,spec,transport,cohort,routes,bundle,*,budgeted=True):
     same(spec,paired_spec(context),'Posthoc paired schedule'); verify_seal(transport,TRANSPORT_SCHEMA)
     fields(transport,{'schemaVersion','sha256','spec','proxyPort','upstreamPort','startedAt','closedAt','rows','acceptedPosts','completedUpstreamPosts','maximumActiveHandlers','errors','closed','activeHandlers'})
     same(transport['spec'],spec,'Paired relay changed prospective schedule'); count=len(context['inputs'])
@@ -197,7 +198,7 @@ def verify_transport(context,spec,transport,cohort,routes,bundle):
         creates=[timestamp(instances[routes[i]['runId']]['createdAt'],'instance.createdAt') for i in indices]
         require((max(creates)-min(creates)).total_seconds()*1000<=1000 and all(started<=v<=completed for v in creates),'Pair creation skew exceeded prospective bound')
         require(all(started<=timestamp(transport['rows'][i]['acceptedAt'],'acceptedAt')<=timestamp(transport['rows'][i]['finishedAt'],'finishedAt')<=completed for i in indices),'Pair moved beyond original workflow boundary')
-    verify_primary(context,cohort,routes,bundle['primary'],bundle['http'])
+    verify_primary(context,cohort,routes,bundle['primary'],bundle['http'],budgeted=budgeted)
     return {'nativeBusyRefusals':busy,'durableBusyReturns':busy,'contextIneligibleInputsRejectedBusyBeforeContextCheck':busy_context_ineligible,
         'physicalScheduledOutcomes':dict(physical),'physicalScheduledPostStarts':count,'completedPhysicalScheduledPosts':count,
         'runtimeRestarted':False,'workerConcurrency':2,'workflowBatches':len(batches),'pairedPrimaryRoutesPreserved':True,
@@ -234,7 +235,20 @@ def verify_lease_http(context,cohort,routes,bundle):
     require(all(r['path'].removesuffix('/renew') in leases for r in records if r['path'].endswith('/renew')),'Foreign paired lease renewal')
 
 
-def verify_primary(context,cohort,routes,records,http_records):
+def verify_fixture_exchange(request, response, *, budgeted):
+    expected = {'model': 'fixture-primary', 'temperature': .2, 'stream': False, 'messages': request['messages']}
+    if budgeted:
+        expected['max_tokens'] = 128
+        require(type(request.get('max_tokens')) is int, 'Missing fixture primary reserve')
+        wire = json.dumps(request, ensure_ascii=False, allow_nan=False).encode()
+        require(len(wire) + 512 + 16 * len(request['messages']) + 128 <= 32768,
+                'Fixture primary input exceeds context window')
+    same(request, expected, 'Fixture primary request settings changed')
+    same(response, {'choices': [{'message': {'role': 'assistant', 'content': 'PRIMARY_OUTPUT'}, 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}, 'Fixture primary response changed')
+
+
+def verify_primary(context,cohort,routes,records,http_records,*,budgeted=True):
     require(isinstance(records,list) and len(records)==len(routes),'Actual primary calls omitted/retried')
     seen=set()
     for row in records:
@@ -248,8 +262,11 @@ def verify_primary(context,cohort,routes,records,http_records):
         matches=[i for i,c in enumerate(context['inputs']) if any(m.get('role')=='user' and isinstance(m.get('content'),str)
             and c['request']['state'] in m['content'] for m in messages)]
         require(matches==[row['index']],'Primary did not receive a unique original task input')
-        response=parse_json(row['responseBody']); require(response['choices'][0]['message']['content']=='PRIMARY_OUTPUT'
-            and timestamp(row['startedAt'],'startedAt')<=timestamp(row['completedAt'],'completedAt'),'Primary response or time changed')
+        verify_fixture_exchange(body, parse_json(row['responseBody']), budgeted=budgeted)
+        same(messages, [{'role': 'system', 'content': 'Return the fixture primary output'},
+                        {'role': 'user', 'content': 'Задача: Whole public inventory integration; fixture primary\n\nВходные данные:\n'+case['request']['state']}],
+             'Fixture primary lost or duplicated the original input')
+        require(timestamp(row['startedAt'],'startedAt')<=timestamp(row['completedAt'],'completedAt'),'Primary response time changed')
         route=routes[row['index']]; trace=next(t for t in cohort['traces'] if t['run']['id']==route['runId'])
         assignment=cancellation._single_assignment(trace,route['stageId'])['assignmentId']
         intent=next(r for r in http_records if r['path'].endswith('/decision-shadow/intent') and parse_json(r['requestBody'])['assignmentId']==assignment)

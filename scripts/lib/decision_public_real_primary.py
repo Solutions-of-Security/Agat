@@ -102,7 +102,27 @@ def raw_body(row, key):
     return parse_json(row[key])
 
 
-def verify_inventory(context, protocol, recipe, driver, artifacts, *, suite=None):
+def verify_worker_request(request, native, *, budgeted=True):
+    # Historical source inventories are checked against git before replay.
+    # Never infer legacy semantics from a missing field in the HTTP receipt.
+    keys = {'model', 'messages', 'temperature', 'stream'}
+    if budgeted:
+        keys.add('max_tokens')
+        require(isinstance(request, dict) and type(request.get('max_tokens')) is int
+                and request['max_tokens'] == GENERATION['options']['num_predict']
+                and isinstance(native, dict) and native.get('done_reason') == 'stop',
+                'Worker output reserve differs or native generation did not finish')
+    require(isinstance(request, dict) and set(request) == keys and request['model'] == primary.MODEL
+            and request['temperature'] == .2 and request['stream'] is False
+            and isinstance(request['messages'], list), 'Worker primary settings differ')
+    if budgeted:
+        # Replay the 2026-12 worker admission rule separately from provider usage.
+        wire = json.dumps(request, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        estimate = len(wire) + 512 + 16 * len(request['messages']) + request['max_tokens']
+        require(estimate <= GENERATION['options']['num_ctx'], 'Worker primary input exceeds context window')
+
+
+def verify_inventory(context, protocol, recipe, driver, artifacts, *, suite=None, budgeted=True):
     """Recompute matched evidence from exact native and authenticated trace bytes."""
     validate_context(context); same(protocol, PROTOCOL if suite is None else suite.PROTOCOL, 'Unsupported prospective primary protocol')
     count = len(context['inputs']); config = shared_config(context)
@@ -171,7 +191,7 @@ def verify_inventory(context, protocol, recipe, driver, artifacts, *, suite=None
         stages = run['stages']; agents = [s for s in stages if s['processNodeId'] == 'agent']; require(len(agents) == 1, 'Extra/missing actual primary stage')
         stage = agents[0]; require(stage['id'] == route['stageId'] and stage['input'] is None and stage['attempt'] == 1 and stage['status'] == 'completed', 'Primary initial stage/input/retry changed')
         request = raw_body(row, 'requestBody'); native_request = raw_body(row, 'nativeRequestBody'); native = raw_body(row, 'nativeResponseBody'); translated = raw_body(row, 'responseBody')
-        require(set(request) == {'model', 'messages', 'temperature', 'stream'} and request['model'] == primary.MODEL and request['temperature'] == .2 and request['stream'] is False, 'Worker primary settings differ')
+        verify_worker_request(request, native, budgeted=budgeted)
         same(native_request, {'model': primary.MODEL, 'messages': request['messages'], 'stream': False, 'keep_alive': '5m', **GENERATION}, 'Native primary input/settings transformed')
         messages = request['messages']; require(len(messages) == 2 and messages[0] == {'role': 'system', 'content': protocol['systemPrompt']}
             and messages[1] == {'role': 'user', 'content': f"Задача: {protocol['processName']}\n\nВходные данные:\n{case['request']['state']}"}

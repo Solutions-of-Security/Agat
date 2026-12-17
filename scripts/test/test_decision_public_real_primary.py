@@ -132,6 +132,30 @@ globalThis.setTimeout = (callback, delay, ...args) => {
         data = copy.deepcopy(self.artifacts); rows = diagnostic.journal(data[name]); mutate(rows)
         data[name] = b''.join(encoded(row) for row in rows); return data
 
+    def test_worker_reserve_and_stop_are_bound_to_the_measured_source_version(self):
+        row = diagnostic.journal(self.artifacts['primary-http.jsonl'])[0]
+        request = diagnostic.raw_body(row, 'requestBody')
+        native = diagnostic.raw_body(row, 'nativeResponseBody')
+        self.assertEqual(request['max_tokens'], 128)
+        legacy = {key: value for key, value in request.items() if key != 'max_tokens'}
+        diagnostic.verify_worker_request(request, native)
+        diagnostic.verify_worker_request(legacy, native, budgeted=False)
+        oversized = {**request, 'messages': [{'role': 'user', 'content': 'я' * 16100}]}
+        with self.assertRaisesRegex(ValueError, 'context window'):
+            diagnostic.verify_worker_request(oversized, native)
+        with self.assertRaises(ValueError):
+            diagnostic.verify_worker_request(request, native, budgeted=False)
+        for reason in ('length', None, 'tool_calls'):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                diagnostic.verify_worker_request(request, {**native, 'done_reason': reason})
+        for value in (None, 127, 129, 128.0, True, '128'):
+            def tamper(rows):
+                data = legacy if value is None else {**request, 'max_tokens': value}
+                body = encoded(data)
+                rows[0].update(requestBody=body.decode(), requestBodySha256=hashlib.sha256(body).hexdigest())
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'reserve'):
+                self.check(self.mutate_rows('primary-http.jsonl', tamper))
+
     def test_full_original_inputs_real_worker_both_conditions_and_exact_output(self):
         evidence = self.check()
         self.assertEqual(evidence['actualWorkflows'], 12); self.assertEqual(evidence['primaryOutputsPreserved'], 12)

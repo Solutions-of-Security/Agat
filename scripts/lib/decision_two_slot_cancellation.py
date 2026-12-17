@@ -19,6 +19,7 @@ from scripts.lib.decision_public_workflow import SOURCE_PATHS as WORKFLOW_SOURCE
 from scripts.lib.decision_public_workflow import PROFILE_PATH, shared_config
 from scripts.lib.decision_public_peer_cancellation_verification import verify_physical
 from scripts.lib.decision_shadow_pilot import require, timestamp
+from scripts.lib.decision_public_workflow_paired import verify_fixture_exchange
 from scripts.lib.decision_shadow_sli import same_json
 
 AUTHORITY = {'referenceLabels': 0, 'classificationAccuracyMeasured': False, 'ownersAppointed': False,
@@ -125,7 +126,7 @@ def validate_preparation(projected, prepared, artifacts, *, process_name='Two wo
     return prepared
 
 
-def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
+def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None, budgeted=True):
     """Independently bind both running leases and primary sockets to actual traces."""
     expected = (protocol if suite is None else suite.protocol)(context, spec['selectedOriginalIndices'][1])
     require(same_json(spec, expected) and same_json(recipe['protocol'], spec), 'Posthoc two-slot protocol')
@@ -195,6 +196,7 @@ def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
         require(sum(p['index'] == index for p in primary) == 1 and row['runId'] == route['runId'], 'Primary call repeated or rebound')
         if suite is None:
             request = raw_body(row, 'requestBody'); response = raw_body(row, 'responseBody')
+            verify_fixture_exchange(request, response, budgeted=budgeted)
             require(request['model'] == 'fixture-primary' and request['stream'] is False and request['temperature'] == .2
                 and request['messages'][0] == {'role': 'system', 'content': SYSTEM_PROMPT}
                 and len(request['messages']) == 2 and request['messages'][1] == {'role': 'user',
@@ -202,7 +204,7 @@ def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
                 'Primary lost or duplicated original input')
             require(row['httpStatus'] == 200 and response['choices'][0]['message']['content'] == 'PRIMARY_OUTPUT', 'Fixture output changed')
             output = 'PRIMARY_OUTPUT'
-        else: output = suite.verify_primary_response(row, case, spec)
+        else: output = suite.verify_primary_response(row, case, spec, budgeted=budgeted)
         primary_outputs[route['runId']] = output
         if index == 1:
             require(trace['decisionObservations'] == [] and stage['output'] is None, 'Cancelled target committed primary or shadow')
@@ -390,7 +392,8 @@ def inventory(context, plan, result, artifacts, *, suite=None):
         if label == 'decisionUrl': require(parsed.port == transport['proxyPort'], 'Decision relay rebound')
         else: ports.append(parsed.port)
     require(len(ports) == len(set(ports)) == (4 if suite is None else 5) and all(type(p) is int and 0 < p < 65536 and p not in (8766, 9095, 11434) for p in ports), 'Protected/shared port in focused gate')
-    evidence = verify_actor(context, plan['protocol'], recipe, driver, artifacts) if suite is None else suite.verify_actor(context, plan['protocol'], recipe, driver, artifacts)
+    actor = verify_actor if suite is None else suite.verify_actor
+    evidence = actor(context, plan['protocol'], recipe, driver, artifacts, budgeted='workers/model_budget.py' in plan['sourceFiles'])
     require(same_json(evidence, result['evidence']), 'Reported two-slot evidence differs from raw replay')
     ready = parse_json(artifacts['coordinator-cancellation-ready.json']); retired = parse_json(artifacts['native-retired.json'])
     recovered = parse_json(artifacts['native-recovered.json']); projected = (projection if suite is None else suite.projection)(context, plan['protocol']['selectedOriginalIndices'][1])

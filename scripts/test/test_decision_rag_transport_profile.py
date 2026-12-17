@@ -14,6 +14,48 @@ class RagTransportProfileTests(unittest.TestCase):
         return {'embeddingTransport': mode, 'files': {
             'workers/embedding_http.py': 'a' * 64, 'workers/embedding_transport.py': 'b' * 64}}
 
+    def test_verified_recorder_adapter_and_worker_must_agree_on_reserve(self):
+        current = {name: (ROOT / name).read_bytes() for name in verifier.BUDGET_MARKERS}
+        legacy = {name: b'legacy' for name in current}
+        self.assertFalse(verifier.worker_budget_profile(legacy, legacy, {}))
+        files = {**current, 'workers/model_budget.py': b'present'}
+        self.assertTrue(verifier.worker_budget_profile(files, current, current))
+        with self.assertRaisesRegex(ValueError, 'Launcher missing'):
+            verifier.worker_budget_profile(files, current, {})
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            verifier.worker_budget_profile(files, current, legacy)
+        for name in current:
+            for files, values in ((legacy, {**legacy, name: current[name]}),
+                                  ({'workers/model_budget.py': b'present'}, {**current, name: legacy[name]}),
+                                  (legacy, {key: value for key, value in legacy.items() if key != name})):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    verifier.worker_budget_profile(files, values, {'scripts/benchmark-decision-workflow.ts': files.get('scripts/benchmark-decision-workflow.ts')})
+
+    def test_rag_budget_and_primary_usage_are_exact_at_each_boundary(self):
+        from scripts.lib.rag_primary_limits import GENERATION
+        call = {'inputTokens': 7808, 'outputTokens': 384}
+        verifier.verify_usage(call, GENERATION, budgeted=False)
+        with self.assertRaises(ValueError):
+            verifier.verify_usage(call, GENERATION, budgeted=True)
+        current = {**call, 'maxTokens': 384}
+        verifier.verify_usage(current, GENERATION, budgeted=True)
+        with self.assertRaises(ValueError):
+            verifier.verify_usage(current, GENERATION, budgeted=False)
+        for key in ('inputTokens', 'outputTokens', 'maxTokens'):
+            for value in (0, True, float(current[key]), current[key]+1, None):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    verifier.verify_usage({**current, key: value}, GENERATION, budgeted=True)
+        with self.assertRaises(ValueError):
+            verifier.verify_usage(current, {**GENERATION, 'options': {**GENERATION['options'], 'num_ctx': 9000}}, budgeted=True)
+
+    def test_snapshot_uses_one_verified_utf8_payload(self):
+        digest = verifier.sha('Проба')
+        for name in ('source', 'content'):
+            self.assertEqual(verifier.snapshot_bytes({name: 'Проба'}, digest), 'Проба'.encode())
+        for record in ({}, {'source': 'Проба', 'content': 'Проба'}, {'content': 3}, {'source': 'Подмена'}):
+            with self.assertRaises(ValueError):
+                verifier.snapshot_bytes(record, digest)
+
     def test_old_evidence_remains_explicitly_unspecified(self):
         self.assertEqual(verifier.transport_profile({}, {}), 'legacy_unspecified')
 

@@ -65,6 +65,11 @@ class EmbeddingRagEvidenceTests(unittest.TestCase):
         self.rejects(lambda f: f['workflow.json']['blocks'][0]['workflow']['decisionCalls'].append({}))
         self.rejects(lambda f: f['workflow.json'].update(routingEnabled=True))
 
+    def test_resealed_primary_usage_cannot_exceed_limits_or_invent_worker_reserve(self):
+        for key, value in (('inputTokens', 7809), ('outputTokens', 385), ('maxTokens', 384), ('inputTokens', 1)):
+            with self.subTest(key=key):
+                self.rejects(lambda f: f['workflow.json']['blocks'][0]['workflow']['primaryCalls'][0].update({key: value}))
+
     def test_primary_output_and_prompt_changes_are_detected(self):
         self.rejects(lambda f: f['workflow.json']['blocks'][0]['workflow']['primaryCalls'][0].update(output='changed'))
         self.rejects(lambda f: f['workflow.json']['blocks'][0]['workflow']['primaryCalls'][0].update(messagesSha256='0' * 64))

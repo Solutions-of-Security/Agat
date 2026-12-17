@@ -29,8 +29,8 @@ def protocol(context, index):
         'nativeFault': native_fault(projection(context, index), 1)}
 
 
-def verify_actor(context, spec, recipe, driver, artifacts):
-    evidence = deadline.common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__])
+def verify_actor(context, spec, recipe, driver, artifacts, *, budgeted=True):
+    evidence = deadline.common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     return {**evidence, **primary.verify_primary_peer(context, spec, recipe, artifacts, ready_file=READY_FILE, parallel=2),
         **parallel.verify_progress(context, spec, recipe, artifacts)}
 

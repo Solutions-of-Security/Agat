@@ -15,6 +15,7 @@ from scripts.lib import decision_public_workflow_cancellation as cancellation
 from scripts.lib.decision_performance import validate_result
 from scripts.lib.decision_public_load import validate_context
 from scripts.lib.decision_shadow_pilot import require, timestamp
+from scripts.lib.decision_public_workflow_paired import verify_fixture_exchange
 from scripts.lib.decision_shadow_sli import same_json
 
 PLAN_SCHEMA = 'agat.decision.two-slot-deadline-plan.v1'
@@ -86,7 +87,7 @@ def validate_preparation(projected, prepared, artifacts, *, process_name=PROCESS
     return prepared
 
 
-def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
+def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None, budgeted=True):
     create_protocol = protocol if suite is None else suite.protocol
     project = projection if suite is None else suite.projection
     stage_for = lambda trace, case: common.agent_stage(trace, case, spec['processName'])
@@ -145,7 +146,7 @@ def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
     for index, (route, case) in enumerate(zip(routes, cases)):
         trace = traces[route['runId']]; stage = stage_for(trace, case); instance = instances[route['runId']]
         matches = [p for p in primary if p['index'] == index]; require(len(matches) == 1 and matches[0]['runId'] == route['runId'], 'Primary request repeated/rebound')
-        output = 'PRIMARY_OUTPUT' if suite is None else suite.verify_primary_response(matches[0], case, spec)
+        output = 'PRIMARY_OUTPUT' if suite is None else suite.verify_primary_response(matches[0], case, spec, budgeted=budgeted)
         primary_outputs[route['runId']] = output
         require(route['originalIndex'] == spec['selectedOriginalIndices'][index] and route['caseId'] == case['id'] and route['inputSha256'] == case['inputSha256']
             and route['stageId'] == stage['id'] and trace['run']['status'] == route['runStatus'] == instance['status'] == 'completed'
@@ -165,6 +166,7 @@ def verify_actor(context, spec, recipe, driver, artifacts, *, suite=None):
             and assignment['returned'] is not None and stage['worker']['nodeId'] == stage['nodeId'], 'Known deadline caller return or assigned worker lost')
         if suite is None:
             request = raw_body(matches[0], 'requestBody'); response = raw_body(matches[0], 'responseBody')
+            verify_fixture_exchange(request, response, budgeted=budgeted)
             require(request['model'] == 'fixture-primary' and request['temperature'] == .2 and request['stream'] is False and request['messages'] == [
                 {'role': 'system', 'content': spec['systemPrompt']}, {'role': 'user', 'content': 'Задача: '+spec['processName']+'\n\nВходные данные:\n'+case['request']['state']}]
                 and matches[0]['httpStatus'] == 200 and response['choices'][0]['message']['content'] == 'PRIMARY_OUTPUT', 'Full fixture primary input/output changed')
@@ -280,7 +282,8 @@ def inventory(context, plan, result, artifacts, *, suite=None):
         if name == 'decisionUrl': require(url.port == transport['proxyPort'], 'Deadline relay rebound')
         else: ports.append(url.port)
     require(len(ports) == len(set(ports)) == (4 if suite is None else 5) and all(type(p) is int and 0 < p < 65536 and p not in (8766, 9095, 11434) for p in ports), 'Deadline addresses protected/shared port')
-    evidence = verify_actor(context, plan['protocol'], recipe, driver, artifacts) if suite is None else suite.verify_actor(context, plan['protocol'], recipe, driver, artifacts)
+    actor = verify_actor if suite is None else suite.verify_actor
+    evidence = actor(context, plan['protocol'], recipe, driver, artifacts, budgeted='workers/model_budget.py' in plan['sourceFiles'])
     require(same_json(evidence, result['evidence']), 'Reported deadline evidence differs')
     ready = parse_json(artifacts[READY_FILE]); retired = parse_json(artifacts['native-retired.json']); recovered = parse_json(artifacts['native-recovered.json'])
     require(set(retired['nativePids']) <= set(owned) and recovered['runtimePid'] in owned and set(driver['ownedPids']) <= set(owned)

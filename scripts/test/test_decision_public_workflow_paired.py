@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
+import sys
 import subprocess
 import tempfile
 import threading
@@ -66,8 +68,11 @@ def augment(context,recipe,cohort,routes):
             ('/complete',{'output':'PRIMARY_OUTPUT'},finish+5)):
             raw=encoded(body); http.append({'method':'POST','path':lease+suffix,'startedAt':at(begin),'finishedAt':at(begin+1),
                 'startedMs':float(begin),'finishedMs':float(begin+1),'requestBody':raw.decode(),'requestBodySha256':sha(raw),'requestBodyComplete':True,'httpStatus':200})
-        request=encoded({'messages':[{'role':'user','content':case['request']['state']}]})
-        response=encoded({'choices':[{'message':{'role':'assistant','content':'PRIMARY_OUTPUT'}}]})
+        request=encoded({'model':'fixture-primary','temperature':.2,'stream':False,'max_tokens':128,'messages':[
+            {'role':'system','content':'Return the fixture primary output'},
+            {'role':'user','content':'Задача: Whole public inventory integration; fixture primary\n\nВходные данные:\n'+case['request']['state']}]})
+        response=encoded({'choices':[{'message':{'role':'assistant','content':'PRIMARY_OUTPUT'},'finish_reason':'stop'}],
+            'usage':{'prompt_tokens':1,'completion_tokens':1}})
         primary.append({'index':index,'caseId':case['id'],'requestBody':request.decode(),'requestBodySha256':sha(request),'startedAt':at(start+1),
             'completedAt':at(start+2),'httpStatus':200,'responseBody':response.decode(),'responseBodySha256':sha(response)})
     for offset in range(0,len(routes),2):
@@ -88,6 +93,30 @@ def fixture():
 
 
 class PairedInventoryTest(unittest.TestCase):
+    def test_worker_limits_and_finish_reason_survive_receipt_rehash(self):
+        for field in ('missing', 'negative', 'length', 'extra', 'tool_call', 'legacy'):
+            context, recipe, cohort, routes, transport, bundle, _ = fixture()
+            for row in bundle['primary']:
+                request, response = json.loads(row['requestBody']), json.loads(row['responseBody'])
+                if field in ('missing', 'legacy'):
+                    request.pop('max_tokens')
+                elif field == 'negative':
+                    request['max_tokens'] = -1
+                elif field == 'length':
+                    response['choices'][0]['finish_reason'] = 'length'
+                elif field == 'extra':
+                    request['messages'].append({'role':'system','content':'changed'})
+                else:
+                    response['choices'][0]['message']['tool_calls'] = [{'id':'unknown'}]
+                for key, value in (('requestBody', request), ('responseBody', response)):
+                    raw = encoded(value)
+                    row.update({key:raw.decode(), key+'Sha256':sha(raw)})
+            args = (context, recipe, cohort, routes, transport, bundle)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                workflow.verify_inventory(*args)
+            if field == 'legacy':
+                workflow.verify_inventory(*args, budgeted=False)
+
     def test_busy_before_context_check_has_no_typed_result_and_preserves_every_primary(self):
         context,recipe,cohort,routes,transport,bundle,_=fixture()
         with patch('http.client.HTTPConnection') as http:
@@ -190,6 +219,12 @@ class PairedReplayTest(prior.WorkflowVerificationTest):
 
 class PairedDriverTest(unittest.TestCase):
     def test_actual_two_slot_worker_busy_returns_all_original_primary_inputs_without_retry(self):
+        self.run_driver(invalid_reserve=False)
+
+    def test_wrong_worker_reserve_stops_driver_and_cleans_owned_process_and_credentials(self):
+        self.run_driver(invalid_reserve=True)
+
+    def run_driver(self, *, invalid_reserve):
         context,_,cohort,routes,*_=fixture(); lock=threading.Lock(); admission=threading.Lock(); seen=[]
         _,_,healthy,_=basic.fixture()
         typed_by_sha={case['inputSha256']:trace['decisionObservations'][0]['observation']['result'] for case,trace in zip(context['inputs'],healthy['traces'])}
@@ -228,10 +263,31 @@ globalThis.setTimeout=(callback,delay,...args)=>{
   return timer(callback,delay,...args);
 };'''
                     timer_import='data:text/javascript;base64,'+base64.b64encode(early_timer.encode()).decode()
+                    environment = os.environ.copy()
+                    if invalid_reserve:
+                        # Exercise the same HTTP handler with a real worker on a mismatched profile.
+                        wrapper = directory / 'python3'
+                        profile = json.dumps({'fixture-primary': {'contextWindow': 32768, 'maxOutputTokens': 127}})
+                        wrapper.write_text('#!/bin/sh\n'
+                            f'echo "$$" > {shlex.quote(str(directory / "owned.pid"))}\n'
+                            f'exec {shlex.quote(sys.executable)} "$@" --model-profiles-json {shlex.quote(profile)}\n')
+                        wrapper.chmod(0o700)
+                        environment['PATH'] = str(directory) + os.pathsep + environment['PATH']
                     child=subprocess.Popen(['node','--import','tsx','--import',timer_import,'scripts/run-public-support-workflow.mts','--decision-url',f'http://127.0.0.1:{proxy.port}',
-                        '--evidence-dir',str(directory)],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                        '--evidence-dir',str(directory)],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,start_new_session=True,env=environment)
                     try: child.wait(timeout=40)
-                    except subprocess.TimeoutExpired: os.killpg(child.pid,signal.SIGTERM); child.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGTERM)
+                        child.wait(timeout=8)
+                        self.fail('Fixture driver did not finish or drain its worker before the deadline')
+                if invalid_reserve:
+                    self.assertNotEqual(child.returncode, 0)
+                    self.assertIn('Fixture primary request failed validation', (directory/'driver.log').read_text())
+                    self.assertFalse((directory/'worker-credentials.json').exists())
+                    self.assertFalse((directory/'workflow-driver.json').exists())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int((directory/'owned.pid').read_text()), 0)
+                    return
                 self.assertEqual(child.returncode,0,(directory/'driver.log').read_text()[-4000:]); proxy.close(); transport=proxy.receipt()
                 self.assertIn('fixture: early paired start timer',(directory/'driver.log').read_text())
                 self.assertEqual({k:transport[k] for k in ('acceptedPosts','completedUpstreamPosts','maximumActiveHandlers','errors')},

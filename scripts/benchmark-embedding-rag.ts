@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { digest, generation, json, origin, primaryIdentity, validatePlan, workflowPhase,
+import { digest, generation, json, origin, primaryIdentity, validatePlan, verifyPrimaryUsage, workflowPhase,
   type Fixture } from "./lib/decision-primary-workflow.js";
 import { embeddingIdentity, forwardEmbedding } from "./lib/decision-rag.js";
 
@@ -36,6 +36,7 @@ try {
   const warmed = await json(`${primaryUrl}/api/chat`, { model: primary.name,
     messages: [{ role: "user", content: "Ответь одним словом: готов." }], stream: false, keep_alive: "5m", ...generation }, 45_000);
   assert.ok(warmed.done && warmed.done_reason === "stop" && warmed.model === primary.name && warmed.message?.content?.trim());
+  verifyPrimaryUsage(warmed);
   warmup = { primaryWallMs: performance.now() - began, outputSha256: digest(warmed.message.content),
     inputTokens: warmed.prompt_eval_count, outputTokens: warmed.eval_count };
   const vectors = await forwardEmbedding({ model: embedding.name, input: fixture.rag!.sources.map(source => source.content) },

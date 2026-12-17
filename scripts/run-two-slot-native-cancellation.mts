@@ -49,6 +49,7 @@ if(isRealPrimary){
   assert.equal(spec.peerStartBoundary,isProgressPrimary?"target_actual_primary_decode_progress_before_peer_workflow_creation":"target_actual_primary_request_pending_before_peer_workflow_creation");
   if(isProgressPrimary)assert.deepEqual(spec.primaryProgress,{path:"/slots",minDecoded:116,maxDecoded:127,pollMs:10,httpTimeoutMs:5000,sampleToPeerCreationMaxMs:250,requireTwoProcessingSlots:true});
   assert.equal(spec.primaryContextLength,32768);assert.equal(spec.primaryDecodeLimit,128);
+  assert.deepEqual(plan.primary.generation,{think:false,options:{temperature:0,seed:0,num_ctx:spec.primaryContextLength,num_predict:spec.primaryDecodeLimit}});
 }else assert.deepEqual(spec.selectedOriginalIndices,[0,1,2,3].map(i=>spec.selectedOriginalIndices[0]+i));
 const digest=(raw:string|Buffer)=>createHash("sha256").update(raw).digest("hex");
 const now=()=>new Date().toISOString();
@@ -90,8 +91,8 @@ const primary=http.createServer(async(req,res)=>{
     assert.equal(indices.length,1);const index=indices[0];assert.ok(runs[index] && !primaryStarted.has(index));primaryStarted.add(index);
     Object.assign(diagnosticRow,{index,originalIndex:spec.selectedOriginalIndices[index],runId:runs[index].runId});
     assert.equal(request.messages[1].content.split(cases[index].request.state).length,2);
+    assert.deepEqual(request,{model:primaryModel,messages:[{role:"system",content:spec.systemPrompt},{role:"user",content:"Задача: "+spec.processName+"\n\nВходные данные:\n"+cases[index].request.state}],stream:false,temperature:.2,max_tokens:isRealPrimary?spec.primaryDecodeLimit:128});
     if(isRealPrimary){
-      assert.deepEqual(request,{model:primaryModel,messages:[{role:"system",content:spec.systemPrompt},{role:"user",content:"Задача: "+spec.processName+"\n\nВходные данные:\n"+cases[index].request.state}],stream:false,temperature:.2});
       const nativeRequestBody=JSON.stringify({model:primaryModel,messages:request.messages,stream:false,keep_alive:"5m",...plan.primary.generation});
       const nativeStartedAt=now();
       primaryNativeStarted.add(index);
@@ -111,7 +112,7 @@ const primary=http.createServer(async(req,res)=>{
       assert.equal(nativeResponse.status,200);assert.ok(Buffer.byteLength(nativeResponseBody)<=128*1024);
       const native=JSON.parse(nativeResponseBody);assert.equal(native.model,primaryModel);assert.equal(native.done,true);
       assert.equal(native.message.role,"assistant");assert.ok(typeof native.message.content==="string" && native.message.content.trim());
-      assert.ok(!native.message.thinking && !native.message.tool_calls);assert.ok(["stop","length"].includes(native.done_reason));
+      assert.ok(!native.message.thinking && !native.message.tool_calls);assert.equal(native.done_reason,"stop");
       assert.ok(Number.isInteger(native.prompt_eval_count) && native.prompt_eval_count>0 && native.prompt_eval_count<spec.primaryContextLength-spec.primaryDecodeLimit);
       assert.ok(Number.isInteger(native.eval_count) && native.eval_count>0 && native.eval_count<=spec.primaryDecodeLimit);
       if(index===2){
@@ -167,7 +168,11 @@ try{
     endpoints:{primaryUrl,coordinatorUrl,decisionUrl:url.origin,...(isRealPrimary?{primaryNativeUrl:primaryNativeUrl!.origin}:{})}});
   const environment=Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith("AGAT_") && !k.startsWith("OTEL_")));
   worker=spawn("python3",["workers/agat_worker.py","--coordinator",coordinatorUrl,"--credentials",credential,"--name",isDeadline?"two-slot-deadline-diagnostic":"two-slot-cancellation-diagnostic",
-    "--models",primaryModel,"--model-url",primaryUrl+"/v1","--model-discovery","off","--no-web","--poll-interval","0.2","--concurrency","2","--decision-url",url.origin],
+    "--models",primaryModel,"--model-url",primaryUrl+"/v1","--model-discovery","off",
+    "--model-profiles-json",JSON.stringify({[primaryModel]:isRealPrimary
+      ? {contextWindow:spec.primaryContextLength,maxOutputTokens:spec.primaryDecodeLimit}
+      : {contextWindow:32768,maxOutputTokens:128}}),
+    "--no-web","--poll-interval","0.2","--concurrency","2","--decision-url",url.origin],
     {cwd:process.cwd(),stdio:["ignore",log,log],env:{...environment,AGAT_ENROLLMENT_TOKEN:enrollmentToken,OTEL_SDK_DISABLED:"true",NO_PROXY:"127.0.0.1,localhost"}});
   while(Date.now()<Date.parse(startAt))await new Promise(resolve=>setTimeout(resolve,Math.max(1,Date.parse(startAt)-Date.now())));
   const deadline=performance.now()+spec.driverDeadlineMs;

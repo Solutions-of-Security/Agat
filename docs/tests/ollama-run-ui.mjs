@@ -59,11 +59,12 @@ async function api(resource, data) {
   return (await request(resource, data)).json();
 }
 
-async function work(stopWhenHeld) {
+async function work(stopWhenHeld, profile) {
   const args = ["workers/agat_worker.py", "--coordinator", base, "--name", "ollama-browser",
     "--credentials", path.join(root, "worker.json"),
     "--model-url", ollama.endpoint, "--models", chatModel, "--embedding-models", embeddingModel,
     "--model-discovery", "off", "--poll-interval", "0.2", "--no-web", "--once"];
+  if (profile) args.push("--model-profiles-json", JSON.stringify({ [chatModel]: profile }));
   const pending = promisify(execFile)("python3", args, {
     timeout: 180_000, killSignal: "SIGKILL",
     env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, PYTHONDONTWRITEBYTECODE: "1",
@@ -166,29 +167,34 @@ async function launch(page, profile, setup, input = question) {
   return id;
 }
 
-async function exerciseContextLimit(page, profile, setup) {
-  const name = profile + "-context-limit";
-  const id = await launch(page, name, setup, "слово ".repeat(8_333) + "конец");
+async function exerciseContextLimit(page, profile, setup, code, reason, budget) {
+  const name = profile + "-" + code;
+  const id = await launch(page, name, setup, budget ? question : "слово ".repeat(8_333) + "конец");
   const start = ollama.calls.length;
-  await work();
-  assert.deepEqual(ollama.calls.slice(start), []);
+  const generation = ollama.generations.length;
+  await work(undefined, budget);
+  const limitedOutput = code === "model_output";
+  assert.deepEqual(ollama.calls.slice(start), limitedOutput ? [embeddingRequest, generationRequest] : budget ? [embeddingRequest] : []);
+  assert.deepEqual(ollama.generations.slice(generation), limitedOutput ? [{ reserve: 1, finish: "length" }] : []);
   const url = "/runs/" + id;
   const state = await api(url);
   assert.equal(state.status, "failed");
   assert.equal(state.stages[0].maxAttempts, 3);
   assert.deepEqual(state.stages.map(stage => stage.attempt), [1, 0]);
   const trace = await api(url + "/trace");
-  assert.equal(trace.events.some(event => ["stage.retrying", "knowledge.retrieved"].includes(event.type)), false);
+  assert.equal(trace.events.some(event => event.type === "stage.retrying"), false);
+  assert.equal(trace.events.filter(event => event.type === "knowledge.retrieved").length, budget ? 1 : 0);
+  assert.ok(state.stages.every(stage => !stage.output));
   const failures = trace.events.filter(event => event.type === "stage.failed");
-  assert.deepEqual(failures.map(event => event.data.contextLimit), ["retrieval_query"]);
+  assert.deepEqual(failures.map(event => event.data.contextLimit), [code]);
   assert.equal(failures[0].message.includes("слово"), false);
   assert.equal((await api(url + "/artifacts")).artifacts.length, 0);
   const detail = page.locator("#active-run");
-  const reason = "Запрос поиска с результатами предыдущих этапов превысил 50 000 символов";
   await expect(detail.locator(".run-summary--failed")).toContainText(reason, { timeout: 15_000 });
   await expect(detail.locator("#run-result").getByRole("alert")).toContainText(reason);
   await expect(detail.getByLabel(/Комментарий к решению/)).toHaveCount(0);
   await screenshot(page, name);
+  console.log(name, "verified one failed attempt, no output or approval");
 }
 
 async function exerciseFailure(page, profile, setup, failed) {
@@ -482,7 +488,11 @@ try {
     page.on("pageerror", error => errors.push(error.message));
     try {
       if (recovery) {
-        await exerciseContextLimit(page, profile, setup);
+        await exerciseContextLimit(page, profile, setup, "retrieval_query", "Запрос поиска с результатами предыдущих этапов превысил 50 000 символов");
+        await exerciseContextLimit(page, profile, setup, "model_input", "не помещаются вместе с резервом для ответа",
+          { contextWindow: 1024, maxOutputTokens: 256 });
+        await exerciseContextLimit(page, profile, setup, "model_output", "Ответ исчерпал лимит генерации",
+          { contextWindow: 8192, maxOutputTokens: 1 });
         await exerciseFailure(page, profile, setup, embeddingRequest);
         await exerciseFailure(page, profile, setup, generationRequest);
         if (profile === "mobile") await exercise(page, profile + "-recovery", setup, true);

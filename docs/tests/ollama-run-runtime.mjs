@@ -35,6 +35,7 @@ export async function localOllama({ port, chatModel, embeddingModel }) {
 
   // Observe actual calls. Do not forward arbitrary URLs, redirects, headers or credentials.
   const calls = [];
+  const generations = [];
   const routes = new Map([["/v1/embeddings", embeddingModel], ["/v1/chat/completions", chatModel]]);
   let fault = null;
   function injectOnce(path, mode) {
@@ -66,6 +67,10 @@ export async function localOllama({ port, chatModel, embeddingModel }) {
       }
       const result = await call(request.url, post(raw), 150_000);
       const body = await result.arrayBuffer();
+      if (request.url === "/v1/chat/completions" && result.ok) {
+        const answer = JSON.parse(Buffer.from(body).toString("utf8"));
+        generations.push({ reserve: JSON.parse(raw).max_tokens, finish: answer.choices?.[0]?.finish_reason });
+      }
       calls.push({ model, path: request.url, status: result.status });
       response.writeHead(result.status, { "Content-Type": "application/json" });
       response.end(Buffer.from(body));
@@ -76,7 +81,7 @@ export async function localOllama({ port, chatModel, embeddingModel }) {
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
   return {
-    endpoint: `http://127.0.0.1:${gateway.address().port}/v1`, calls, checkModels, injectOnce,
+    endpoint: `http://127.0.0.1:${gateway.address().port}/v1`, calls, generations, checkModels, injectOnce,
     async close() {
       gateway.closeAllConnections();
       await new Promise(resolve => gateway.close(resolve));

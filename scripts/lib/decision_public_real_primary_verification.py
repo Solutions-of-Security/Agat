@@ -74,7 +74,9 @@ def verify(root, directory, context_path, *, context_sha, plan_sha, result_sha, 
         require(previous_pids <= set(row['ownedPids']) <= set(result['ownedPids']), 'Owned PID ledger removed/rebound an owned process')
         previous_pids = set(row['ownedPids'])
     recipe = parse_json(artifacts['workflow-plan.json']); driver = parse_json(artifacts['workflow-driver.json'])
-    evidence = diagnostic.verify_inventory(context, plan['protocol'], recipe, driver, artifacts); same(result['evidence'], evidence, 'Embedded result differs from raw replay')
+    evidence = diagnostic.verify_inventory(context, plan['protocol'], recipe, driver, artifacts,
+                                           budgeted='workers/model_budget.py' in sources)
+    same(result['evidence'], evidence, 'Embedded result differs from raw replay')
     require(set(driver['ownedPids']) <= set(result['ownedPids']) and len(set(driver['ownedPids'])) == 2, 'Driver/worker ownership omitted')
     endpoints = recipe['endpoints']; require(set(endpoints) == {'primaryUrl', 'decisionUrl', 'primaryAdapterUrl', 'decisionAdapterUrl', 'coordinatorUrl'}, 'Unexpected endpoints')
     from urllib.parse import urlsplit

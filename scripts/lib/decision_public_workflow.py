@@ -36,7 +36,7 @@ def shared_config(context):
     return config
 
 
-def verify_inventory(context, plan, cohort, routes, transport=None, cancellation_receipts=None):
+def verify_inventory(context, plan, cohort, routes, transport=None, cancellation_receipts=None, *, budgeted=True):
     """Account against the original case list, not just returned observations."""
     validate_context(context); config = shared_config(context); count = len(context["inputs"])
     loss = plan["schemaVersion"] == LOSS_PLAN_SCHEMA
@@ -187,7 +187,7 @@ def verify_inventory(context, plan, cohort, routes, transport=None, cancellation
         deadline.verify_graph(context,plan['callerDeadline'],plan,cancellation_receipts['graphRaw'])
         transport_evidence=deadline.verify_transport(context,plan['callerDeadline'],transport,cohort,routes,cancellation_receipts)
     if pairing:
-        transport_evidence=paired.verify_transport(context,plan['pairedConcurrency'],transport,cohort,routes,cancellation_receipts)
+        transport_evidence=paired.verify_transport(context,plan['pairedConcurrency'],transport,cohort,routes,cancellation_receipts,budgeted=budgeted)
     return sealed({"schemaVersion": paired.RESULT_SCHEMA if pairing else deadline.RESULT_SCHEMA if active_deadline else "agat.decision.public-workflow-result.v6" if active_cancelling else cancellation.RESULT_SCHEMA if cancelling else timeout.RESULT_SCHEMA if timing_out else recovery.RESULT_SCHEMA if recovering else LOSS_RESULT_SCHEMA if loss else RESULT_SCHEMA, "status": "integration_pass", "scheduled": count,
         "completedInstances": count-int(cancelling), "boundCallerReturns": count-int(cancelling), "computed": len(timings), "statuses": dict(statuses),
         **({"runtimeLoss": plan["runtimeLoss"], "unavailableReturns": len(unavailable_timings), "callerMsUnavailable": distribution(unavailable_timings)} if loss else {}),

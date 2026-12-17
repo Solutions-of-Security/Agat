@@ -47,7 +47,7 @@ class WorkerProbeTrackingTests(unittest.TestCase):
                 received.append(self.path)
                 data = ({"data": [{"index": 0, "embedding": [1, 0]}]} if self.path.endswith("/embeddings")
                         else {"hits": []} if self.path.endswith("/knowledge/search")
-                        else {"choices": [{"message": {"content": "synthetic primary"}}]})
+                        else {"choices": [{"finish_reason": "stop", "message": {"content": "synthetic primary"}}]})
                 body = json.dumps(data).encode()
                 # Keep each owner alive across at least one RSS observation.
                 if all_http:

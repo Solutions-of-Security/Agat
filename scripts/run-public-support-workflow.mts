@@ -126,16 +126,28 @@ if (pairing) store.updateScheduler(pairedConcurrency.schedulerMode,pairedConcurr
 const agent = store.createAgent({ name: "Public inventory fixture primary", role: "Diagnostic only", systemPrompt: "Return the fixture primary output", model: "fixture-primary" });
 let primaryCalls = 0;
 const primaryHttp: any[] = []; const pairedBatches: any[] = [];
-const primary = http.createServer((req, res) => {
+let primaryFailed = false;
+function checkPrimary() {
+  if (primaryFailed) throw new Error("Fixture primary request failed validation");
+}
+const primary = http.createServer(async (req, res) => {
   if (req.method !== "POST" || req.url !== "/v1/chat/completions") { res.writeHead(404).end(); return; }
   const startedAt = new Date().toISOString(); const chunks: Buffer[] = [];
-  if (pairing) req.on("data", (chunk: Buffer) => { chunks.push(chunk); assert.ok(chunks.reduce((n,c) => n+c.length,0)<=128*1024); });
-  else req.resume();
-  req.on("end", () => { primaryCalls++;
+  try {
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      assert.ok(size <= 128 * 1024);
+      chunks.push(chunk);
+    }
+    checkPrimary();
+    primaryCalls++;
+    const raw = Buffer.concat(chunks); const body = JSON.parse(raw.toString("utf8"));
+    assert.equal(body.model, "fixture-primary");
+    assert.equal(body.max_tokens, 128);
     const responseBody = JSON.stringify({ choices: [{ message: { role: "assistant", content: "PRIMARY_OUTPUT" }, finish_reason: "stop" }],
       usage: { prompt_tokens: 1, completion_tokens: 1 } });
     if (pairing) {
-      const raw = Buffer.concat(chunks); const body = JSON.parse(raw.toString("utf8"));
       const indices = input.context.inputs.flatMap((c: any,i: number) => body.messages.some((m: any) => m.role === "user" && typeof m.content === "string" && m.content.includes(c.request.state)) ? [i] : []);
       assert.equal(indices.length,1,"Primary input cannot identify exactly one original case");
       const index = indices[0]; assert.ok(!primaryHttp.some(row => row.index === index),"Repeated actual primary");
@@ -145,7 +157,12 @@ const primary = http.createServer((req, res) => {
     }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(responseBody);
-  });
+  } catch {
+    // Keep the driver in control of process and credential cleanup.
+    primaryFailed = true;
+    if (!res.destroyed && !res.headersSent) res.writeHead(400).end();
+    else if (!res.writableEnded) res.destroy();
+  }
 });
 const adminToken = randomUUID(); const enrollmentToken = randomUUID();
 const coordinator = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false,
@@ -225,7 +242,8 @@ try {
   const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("AGAT_") && !key.startsWith("OTEL_")));
   worker = spawn("python3", ["workers/agat_worker.py", "--coordinator", coordinatorUrl, "--credentials", credentialPath,
     "--name", "public-inventory-diagnostic", "--models", "fixture-primary", "--model-url", primaryUrl+"/v1",
-    "--model-discovery", "off", "--no-web", "--poll-interval", "0.2", "--concurrency", pairing ? "2" : "1", "--decision-url", url.origin],
+    "--model-discovery", "off", "--model-profiles-json", JSON.stringify({ "fixture-primary": { contextWindow: 32768, maxOutputTokens: 128 } }),
+    "--no-web", "--poll-interval", "0.2", "--concurrency", pairing ? "2" : "1", "--decision-url", url.origin],
     { cwd: process.cwd(), stdio: ["ignore", workerLog, workerLog], env: { ...environment, AGAT_ENROLLMENT_TOKEN: enrollmentToken,
       OTEL_SDK_DISABLED: "true", NO_PROXY: "127.0.0.1,localhost" } });
   // A timer wakeup alone does not establish the prospective census boundary.
@@ -236,6 +254,7 @@ try {
   async function waitReceipt(name: string, budget: number) {
     const deadline = Math.min(Date.now()+budget, globalDeadline);
     while (!fs.existsSync(path.join(directory, name))) {
+      checkPrimary();
       assert.ok(Date.now()<deadline, `Owned runtime barrier ${name} was not acknowledged`);
       assert.equal(worker!.exitCode, null); assert.equal(worker!.signalCode, null);
       await new Promise(resolve => setTimeout(resolve, 10));
@@ -252,6 +271,7 @@ try {
       });
       const deadline = startClock.monotonicBeforeMs + pairedConcurrency.batchCompletionDeadlineMs;
       while (entries.some((r: any) => store.getRun(r.runId)!.status !== "completed")) {
+        checkPrimary();
         assert.equal(worker.exitCode,null); assert.equal(worker.signalCode,null);
         assert.ok(performance.now()<deadline,"Actual pair completion deadline exceeded");
         assert.ok(Date.now()<globalDeadline,"Actual workflow deadline exceeded");
@@ -294,6 +314,7 @@ try {
       const deadline = Math.min(Date.now()+30000, globalDeadline);
       while (!fs.existsSync(path.join(directory, "runtime-loss-applied.json"))) {
         assert.ok(Date.now()<deadline, "Owned runtime loss was not acknowledged");
+        checkPrimary();
         assert.equal(worker.exitCode, null); assert.equal(worker.signalCode, null);
         await new Promise(resolve => setTimeout(resolve, 20));
       }
@@ -334,6 +355,7 @@ try {
         const until = Math.min(Date.now()+5000, globalDeadline);
         let beforeRaw: string;
         while (true) {
+          checkPrimary();
           const response = await fetch(coordinatorUrl+`/api/v1/runs/${runId}/trace`, {
             headers: { "x-agat-admin-token": adminToken }, signal: AbortSignal.timeout(5000), redirect: "error" });
           assert.equal(response.status, 200); beforeRaw = await response.text(); assert.ok(Buffer.byteLength(beforeRaw) <= 16*1024*1024);
@@ -392,6 +414,7 @@ try {
     }
     const expectedState = cancelTarget ? "cancelled" : "completed";
     while (store.getRun(runId)!.status !== expectedState) {
+      checkPrimary();
       assert.equal(worker.exitCode, null); assert.ok(Date.now()<deadline, "Workflow inventory deadline exceeded");
       assert.ok(!["failed", ...(cancelTarget ? [] : ["cancelled"])].includes(String(store.getRun(runId)!.status)), "Workflow failed");
       await new Promise(resolve => setTimeout(resolve, 20));
@@ -463,7 +486,7 @@ try {
       assert.ok(Date.parse(recoveryApplied.appliedAt) >= Date.parse(request.createdAt));
     }
   }
-  await stopWorker(); assert.equal(worker.exitCode, 0, "Worker did not drain cleanly");
+  await stopWorker(); checkPrimary(); assert.equal(worker.exitCode, 0, "Worker did not drain cleanly");
   await new Promise(resolve => setTimeout(resolve, 5));
   if (cancellation || activeDeadline) save(activeDeadline ? "coordinator-deadline-http.json" : "coordinator-cancellation-http.json", cancellationHttp);
   if (pairing) {

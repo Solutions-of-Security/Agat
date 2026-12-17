@@ -6,6 +6,7 @@ RUN useradd --create-home --uid 10001 agat && mkdir -p /state && chown agat:agat
 COPY workers/requirements.txt /opt/agat/requirements.txt
 RUN pip install --no-cache-dir --requirement /opt/agat/requirements.txt
 COPY --chown=agat:agat workers/agat_worker.py /opt/agat/agat_worker.py
+COPY --chown=agat:agat workers/model_budget.py /opt/agat/model_budget.py
 COPY --chown=agat:agat workers/data_policy.py /opt/agat/data_policy.py
 COPY --chown=agat:agat workers/web_tools.py /opt/agat/web_tools.py
 COPY --chown=agat:agat workers/telemetry.py /opt/agat/telemetry.py

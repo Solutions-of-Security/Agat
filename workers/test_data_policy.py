@@ -27,7 +27,7 @@ class ProtectedWorkerTests(unittest.TestCase):
         self.coordinator = Mock()
         self.coordinator.request.return_value = {"allowed": True}
         self.client = LocalModelClient("http://internal.invalid/v1", "", coordinator_client=self.coordinator)
-        self.response = json.dumps({"choices": [{"message": {"content": "Готово"}}]}).encode()
+        self.response = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "Готово"}}]}).encode()
 
     def test_response_sends_only_frozen_messages_and_no_tools_with_redirects_disabled(self):
         with patch.object(agat_worker, "request_model_response", return_value=self.response) as http:
@@ -70,7 +70,7 @@ class ProtectedWorkerTests(unittest.TestCase):
         for raw in (r'{"categories":["medical"],"categ\u006fries":[],"uncertain":false}',
                     '{"categories":[],"uncertain":true,"uncertain":false}',
                     '{"categories":[],"uncertain":false,"unexpected":true}'):
-            response = json.dumps({"choices": [{"message": {"content": raw}}]}).encode()
+            response = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": raw}}]}).encode()
             with self.subTest(raw=raw), patch.object(self.client, "retrieve_knowledge"), \
                     patch.object(agat_worker, "request_model_response", return_value=response) as http:
                 result = json.loads(execute_protected(self.coordinator, self.client, lease("classify"), threading.Event()))
@@ -94,8 +94,8 @@ class ProtectedWorkerTests(unittest.TestCase):
 
     def test_classifier_checks_all_messages_and_rejects_unknown_category(self):
         self.coordinator.request.side_effect = lambda method, path, body: {"messages": MESSAGES, "contextSha256": context_sha256(MESSAGES)} if path.endswith("prepare") else {"allowed": True}
-        invalid = json.dumps({"choices": [{"message": {"content": '{"categories":["wrong"],"uncertain":false}'}}]}).encode()
-        valid = json.dumps({"choices": [{"message": {"content": '{"categories":["personal","medical"],"uncertain":false}'}}]}).encode()
+        invalid = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": '{"categories":["wrong"],"uncertain":false}'}}]}).encode()
+        valid = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": '{"categories":["personal","medical"],"uncertain":false}'}}]}).encode()
         with patch.object(self.client, "retrieve_knowledge"), patch.object(agat_worker, "request_model_response", side_effect=[invalid, valid]) as http:
             result = json.loads(execute_protected(self.coordinator, self.client, lease("classify"), threading.Event()))
         self.assertEqual(result["categories"], ["personal", "medical"])

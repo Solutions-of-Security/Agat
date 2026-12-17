@@ -52,8 +52,8 @@ def protocol(context, target):
             'httpTimeoutMs': 5000, 'sampleToPeerCreationMaxMs': 250, 'requireTwoProcessingSlots': True}}
 
 
-def verify_actor(context, spec, recipe, driver, artifacts):
-    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__])
+def verify_actor(context, spec, recipe, driver, artifacts, *, budgeted=True):
+    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     return {**evidence, **primary.verify_primary_peer(context, spec, recipe, artifacts, parallel=2),
         **verify_progress(context, spec, recipe, artifacts)}
 

@@ -18,6 +18,14 @@ import { forwardEmbedding, validateRag, verifyIngestion, verifyRetrieval, type R
 const root = fileURLToPath(new URL("../../", import.meta.url));
 export const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 export const generation = { think: false, options: { temperature: 0.2, seed: 0, num_ctx: 8192, num_predict: 384 } };
+
+export function verifyPrimaryUsage(result: { prompt_eval_count: number; eval_count: number }): void {
+  const { num_ctx, num_predict } = generation.options;
+  assert.ok(Number.isInteger(result.prompt_eval_count) && result.prompt_eval_count > 0 && result.prompt_eval_count + num_predict <= num_ctx,
+    "Primary input leaves insufficient room for the pinned output reserve");
+  assert.ok(Number.isInteger(result.eval_count) && result.eval_count > 0 && result.eval_count <= num_predict,
+    "Primary output exceeds the pinned generation limit");
+}
 export type Phase = { id: string; concurrency: number; runs: number; shadow: boolean };
 export type Fixture = { schemaVersion: string; provenance: string; input: string;
   roles: Array<{ id: string; name: string; instruction: string }>; shadow: Record<string, unknown>; rag?: RagFixture };
@@ -128,6 +136,8 @@ export async function workflowPhase(options: { phase: Phase; fixture: Fixture; m
     try {
       assert.ok(primaryCalls.length <= phase.runs * 3, "Unexpected primary retry");
       const input = JSON.parse(await body(req));assert.equal(input.model, model);assert.equal(input.stream, false);
+      assert.equal(input.max_tokens, generation.options.num_predict);
+      row.maxTokens = input.max_tokens;
       assert.ok(Array.isArray(input.messages) && !input.tools && input.temperature === 0.2, "Unexpected primary request");
       row.messagesSha256 = digest(JSON.stringify(input.messages));
       if (fixture.rag) {
@@ -140,7 +150,7 @@ export async function workflowPhase(options: { phase: Phase; fixture: Fixture; m
       assert.ok(result.done === true && result.done_reason === "stop" && result.model === model, "Incomplete primary generation");
       assert.ok(typeof result.message?.content === "string" && result.message.content.trim() && !result.message.tool_calls?.length
         && !result.message.thinking?.trim(), "Unexpected primary output");
-      assert.ok(Number.isInteger(result.prompt_eval_count) && result.prompt_eval_count > 0 && Number.isInteger(result.eval_count) && result.eval_count > 0);
+      verifyPrimaryUsage(result);
       const content = result.message.content;
       Object.assign(row, { outputSha256: digest(content.trim()), output: content.trim(), inputTokens: result.prompt_eval_count,
         outputTokens: result.eval_count, nativeTotalMs: result.total_duration / 1e6, finishedMs: clock(), status: "completed" });
@@ -178,7 +188,9 @@ export async function workflowPhase(options: { phase: Phase; fixture: Fixture; m
     const startWorker = () => {
       worker = spawn("python3", ["workers/agat_worker.py", "--coordinator", coordinatorUrl, "--enrollment-token", "workflow-probe-enrollment",
         "--credentials", path.join(temporary, "worker.json"), "--name", "workflow-probe-worker", "--models", model,
-        "--model-url", `${primaryProxyUrl}/v1`, "--model-api-key", "probe-local", "--model-discovery", "off", "--no-web", "--poll-interval", "0.2",
+        "--model-url", `${primaryProxyUrl}/v1`, "--model-api-key", "probe-local", "--model-discovery", "off",
+        "--model-profiles-json", JSON.stringify({ [model]: { contextWindow: generation.options.num_ctx, maxOutputTokens: generation.options.num_predict } }),
+        "--no-web", "--poll-interval", "0.2",
         "--concurrency", String(phase.concurrency), ...(phase.shadow ? ["--decision-url", shadowUrl] : []),
         ...(options.embeddingTransport ? ["--embedding-transport", options.embeddingTransport] : []),
         ...(fixture.rag ? ["--embedding-models", fixture.rag.embeddingModel] : [])],

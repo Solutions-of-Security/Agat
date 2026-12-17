@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from decision_runtime.contracts import Request
 from scripts.lib.knowledge_citations import citation_markers
+from scripts.lib.rag_primary_limits import usage_key, verify_usage
 from scripts.lib.decision_performance import validate_result
 spec = importlib.util.spec_from_file_location('real_rag_launcher', ROOT / 'scripts/run-temporal-real-rag.py')
 launcher_module = importlib.util.module_from_spec(spec)
@@ -416,9 +417,10 @@ def verify(directory):
             assert call['status'] == 'completed' and call['doneReason'] == 'stop'
             assert call['retrievedSourceIds'] == list(source_by_id)
             assert 0 < call['startedMs'] < call['modelFinishedMs'] <= call['finishedMs'] < phase_ms
-            positive(call['nativeTotalMs']); positive(call['inputTokens']); positive(call['outputTokens']); digest(call['messagesSha256'])
+            verify_usage(call, phase['primary']['generation'], budgeted='workers/model_budget.py' in sources)
+            positive(call['nativeTotalMs']); digest(call['messagesSha256'])
             assert stage['metrics']['model'] == 'qwen3:8b' and stage['metrics']['modelCalls'] == 1
-            assert stage['metrics']['inputTokens'] == call['inputTokens'] and stage['metrics']['outputTokens'] == call['outputTokens']
+            assert usage_key(call['outputSha256'], stage['metrics']) == usage_key(call['outputSha256'], call)
             # Process edges forward the preceding output as the next lease's
             # run.input; the ordered completed-stage context is also present.
             assert stage['input'] == (stages[index - 1]['output'] if index else None)

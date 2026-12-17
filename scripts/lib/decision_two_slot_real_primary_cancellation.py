@@ -6,6 +6,7 @@ import sys
 from decision_runtime.contracts import fields, number, parse_json
 from scripts.lib import decision_two_slot_cancellation as common
 from scripts.lib import decision_public_paired_real_primary as real
+from scripts.lib.decision_public_real_primary import verify_worker_request
 from scripts.lib import decision_public_workflow_active_cancellation as active
 from scripts.lib.decision_public_load import validate_context
 from scripts.lib.decision_shadow_pilot import require, timestamp
@@ -67,12 +68,13 @@ def validate_preparation(projected, prepared, artifacts):
     return common.validate_preparation(projected, prepared, artifacts, process_name=real.PROTOCOL['processName'])
 
 
-def verify_primary_response(row, case, spec):
+def verify_primary_response(row, case, spec, *, budgeted=True):
     request = raw_body(row, 'requestBody'); native_request = raw_body(row, 'nativeRequestBody')
     native = raw_body(row, 'nativeResponseBody'); response = raw_body(row, 'responseBody')
     messages = [{'role': 'system', 'content': spec['systemPrompt']}, {'role': 'user',
         'content': 'Задача: '+spec['processName']+'\n\nВходные данные:\n'+case['request']['state']}]
-    require(same_json(request, {'model': real.primary.MODEL, 'messages': messages, 'stream': False, 'temperature': .2})
+    verify_worker_request(request, native, budgeted=budgeted)
+    require(same_json(request['messages'], messages)
         and messages[1]['content'].count(case['request']['state']) == 1, 'Primary whole input or condition-blind prompt changed')
     require(same_json(native_request, {'model': real.primary.MODEL, 'messages': messages, 'stream': False, 'keep_alive': '5m', **GENERATION}), 'Actual native primary generation/input changed')
     real.primary.validate_response(native)
@@ -90,8 +92,8 @@ def verify_primary_response(row, case, spec):
     return output
 
 
-def verify_actor(context, spec, recipe, driver, artifacts):
-    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__])
+def verify_actor(context, spec, recipe, driver, artifacts, *, budgeted=True):
+    evidence = common.verify_actor(context, spec, recipe, driver, artifacts, suite=sys.modules[__name__], budgeted=budgeted)
     return {**evidence, **verify_primary_peer(context, spec, recipe, artifacts)}
 
 
