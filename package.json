@@ -8,6 +8,7 @@
     "apps/*"
   ],
   "scripts": {
+    "report:kit": "node scripts/build-report-kit.mjs",
     "report:pilot": "node --import tsx scripts/report-pilot.ts",
     "docs:processes": "node --import tsx scripts/export-process-catalog.ts",
     "docs:processes:check": "node --import tsx scripts/export-process-catalog.ts --check",
