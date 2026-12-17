@@ -83,7 +83,8 @@ interface Trace {
     agent: { model: string; definitionVersion: string; promptVersion: string };
   }> };
   artifacts: {kind: string}[];
-  events: { stageId: string; type: string; data: { status: string; outputSha256: string; codes: string[]; tableCells?: string[] } }[];
+  events: { stageId: string; type: string; data: { status: string; outputSha256: string; codes: string[]; tableCells?: string[];
+    schemaIssue?: { path: string; rule: string } } }[];
 }
 
 // Runs only on demand. No production project, human decision, hosted model or external callback.
@@ -197,6 +198,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       const status = trace.run.status;
       const matched = Boolean(receipt && receipt.status === check.status && receipt.outputSha256 === check.outputSha256
         && JSON.stringify(receipt.tableCells) === JSON.stringify(check.tableCells)
+        && JSON.stringify(receipt.schemaIssue) === JSON.stringify(check.schemaIssue)
         && JSON.stringify(receipt.codes) === JSON.stringify(check.codes));
       const profile = digest(JSON.stringify(stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion])));
       profiles.add(profile);
@@ -218,7 +220,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
         }
       }
       const evidence = { id:fixture.id, trial, status, profile, trajectory, matched, passed, codes:check.codes, tableCells:check.tableCells,
-        inputSha256:digest(request), outputSha256:check.outputSha256, elapsedMs:Date.now()-started };
+        schemaIssue:check.schemaIssue, inputSha256:digest(request), outputSha256:check.outputSha256, elapsedMs:Date.now()-started };
       console.log(JSON.stringify(evidence));
       if (!passed) failures.push(fixture.id + "/" + trial);
     }

@@ -57,6 +57,7 @@ import type { KnowledgePageLocation, KnowledgeSource, UploadKnowledgeDocumentInp
 import { appendKnowledgeSources } from "./knowledge-citations.js";
 import { BusinessInputValidationError, businessOutputContractDescriptor, businessOutputSystemPrompt, normalizeBusinessInputContract,
   normalizeBusinessOutputContract, reportEvidenceContext, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
+import { tableDocuments } from "./business-report-inventory.js";
 import { BusinessReportRenderingError, normalizeBusinessReportFormat, renderValidatedBusinessReport } from "./business-report-markdown.js";
 import { renderBusinessReportOffice } from "./business-report-office.js";
 import { BUSINESS_REPORT_OFFICE_PROFILE, BUSINESS_REPORT_OFFICE_RENDERER_SHA256, BusinessReportOfficeError, normalizeOfficeFormat, normalizeOfficeOrigin } from "./business-report-office-document.js";
@@ -285,6 +286,7 @@ function quotePostgresIdentifier(value: string): string {
 
 const reportEvidenceErrors: Record<string, string> = {
   source_scope_unconfirmed: "В цитируемых фрагментах нет всех обязательных меток. Проверьте названия и наличие данных по нужной группе.",
+  table_coverage_incomplete: "Не удалось проверить все таблицы. Дождитесь индексации, проверьте документы и сократите подборку.",
   table_evidence_missing: "Не найдены заголовки или оба значения. Проверьте лист, столбцы, группу и периоды в найденных фрагментах.",
   table_evidence_ambiguous: "Найдено несколько подходящих столбцов, строк или таблиц. Уточните выборку.",
   table_calculation_mismatch: "Нужен один расчёт с заданной операцией и значениями ячеек в порядке периодов.",
@@ -9357,7 +9359,9 @@ export class AgatStore {
     const candidate = this.prepareBusinessReportEvalCandidate(input.artifactId, input.expected, project);
     if (!candidate) throw new BusinessReportDecisionError("report_missing", "Отчёт не найден", 404);
     return this.transaction(() => {
-      if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id=? FOR UPDATE").get(project);
+      // Serialize fact saves and decisions, while allowing an upload holding
+      // a collection lock to complete its foreign-key check on this project.
+      if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE").get(project);
       const { sources, context } = this.businessOutputContext(candidate.source.runId, project);
       if (validateBusinessReportOutput(candidate.observedOutput, context).status !== "validated") {
         throw new BusinessReportDecisionError("stale_fact", "Источники отчёта изменились", 409);
@@ -13569,7 +13573,7 @@ export class AgatStore {
 
   private businessOutputContext(runId: string, projectId: string) {
     const currentSource = this.db.prepare(`
-      SELECT d.id, d.content_sha256, d.original_sha256, d.extraction_state,
+      SELECT k.char_start, k.char_end, k.ordinal, d.id, d.content_sha256, d.original_sha256, d.extraction_state,
         d.extraction_report_json, d.extraction_review_json, d.extraction_revision
       FROM knowledge_chunks k JOIN knowledge_documents d ON d.id = k.document_id
       JOIN knowledge_collections c ON c.id = k.collection_id
@@ -13581,18 +13585,22 @@ export class AgatStore {
       const row = currentSource.get(projectId, source.provenance.collectionId, source.provenance.documentId, source.provenance.chunkId,
         source.provenance.documentSha256, source.provenance.chunkSha256) as Row | undefined;
       if (!row) return false;
-      if ((source.provenance.originalSha256 ?? null) !== row.original_sha256) return false;
+      const p = source.provenance;
+      if ((p.originalSha256 ?? null) !== row.original_sha256) return false;
+      if ((p.extraction?.profile === "csv-values.v1" || p.extraction?.profile === "xlsx-values.v1")
+        && (p.charStart !== Number(row.char_start) || p.charEnd !== Number(row.char_end) || p.chunkOrdinal !== Number(row.ordinal))) return false;
       if (!row.original_sha256) return true;
       try { return JSON.stringify(source.provenance.extraction) === JSON.stringify(this.knowledgeExtractionProvenance(row)); }
       catch { return false; }
     });
     const markerCounts = new Map<string, number>();
     for (const source of sources) markerCounts.set(source.marker, (markerCounts.get(source.marker) ?? 0) + 1);
-    const run = this.db.prepare(`SELECT r.input, pi.graph_json FROM runs r
+    const run = this.db.prepare(`SELECT r.input, r.knowledge_collection_ids_json, pi.graph_json FROM runs r
       JOIN process_instances pi ON pi.run_id = r.id WHERE r.id = ? AND r.project_id = ?`).get(runId, projectId) as Row | undefined;
     const contract = run && (JSON.parse(String(run.graph_json)) as ProcessGraph).nodes.find(node => node.type === "start")?.config.inputContract;
     return { sources, context: {
-      ...reportEvidenceContext(contract, String(run?.input ?? ""), sources),
+      ...reportEvidenceContext(contract, String(run?.input ?? ""), sources, sheet => tableDocuments(this.db, projectId,
+        normalizeKnowledgeCollectionIds(parseJson(run?.knowledge_collection_ids_json, [])), sheet, row => this.knowledgeExtractionProvenance(row))),
       sourceMarkers: new Set(sources.filter((source) => markerCounts.get(source.marker) === 1).map((source) => source.marker)),
       artifactSha256: (id: string) => {
         if (!this.db.prepare("SELECT id FROM artifacts WHERE id = ? AND run_id = ?").get(id, runId)) return null;
@@ -13672,7 +13680,9 @@ export class AgatStore {
           receipt = validateBusinessReportOutput(output, this.businessOutputContext(String(stage.run_id), projectId).context);
           const pinnedContract = shadowActivity.businessOutputContract as { schemaSha256?: string } | undefined;
           if (pinnedContract && pinnedContract.schemaSha256 !== receipt.schemaSha256) {
-            receipt = { ...receipt, status: "invalid", codes: ["schema_revision_mismatch"] };
+            // A different schema cannot attest to specific fields or cells.
+            const { contract, schemaSha256, outputSha256, factualClaims } = receipt;
+            receipt = { contract, schemaSha256, outputSha256, factualClaims, status: "invalid", codes: ["schema_revision_mismatch"] };
           }
         } catch {
           receipt = { status: "invalid", codes: ["validator_unavailable"] };
@@ -16715,8 +16725,10 @@ export class AgatStore {
               this.addEvent(runId, null, null, "warn", "business.report.rejected", "Сохранение отчёта остановлено проверкой", {
                 format: node.config.reportFormat, code: known ? error.code : "renderer_unavailable", reasons: known ? error.reasons : [],
               });
-              this.failProcessInstance(instanceId, runId, known ? error.message
-                : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников.");
+              const reason = known && error.reasons[0];
+              const guidance = reason && reportEvidenceErrors[reason];
+              this.failProcessInstance(instanceId, runId, guidance || (known ? error.message
+                : "Не удалось проверить и сохранить бизнес-отчёт. Проверьте доступность валидатора и источников."));
               return false;
             }
           }

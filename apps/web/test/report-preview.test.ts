@@ -64,8 +64,20 @@ test("a report warning is bound to the failed stage and the coordinator event", 
     level: "warn", message: "Report validation", createdAt: "2026-12-13T00:00:00Z", data: { codes: ["calculation_mismatch"] } };
   assert.match(reportRejection([event], "selected")!, /пересчётом/);
   assert.equal(reportRejection([event], "other"), null);
+  const hint = (schemaIssue?: unknown, code = "schema_invalid") =>
+    reportRejection([{ ...event, data: { codes: [code], schemaIssue } }], "selected")!;
+  assert.match(hint({ path: "/claims/0/sourceRefs", rule: "uniqueItems" }), /повторила.*выводе/);
+  assert.match(hint({ path: "/calculations/99/sourceRefs", rule: "uniqueItems" }), /повторила.*расчёте/);
+  assert.match(hint({ path: "/calculations/1/operands/0", rule: "type" }), /должны быть числами/);
+  assert.match(hint({ path: "", rule: "additionalProperties" }), /лишнее поле/);
+  assert.match(hint({ path: "/summary", rule: "required" }), /обязательного поля/);
+  for (const issue of [undefined, null, { path: {}, rule: "type" }, { path: "/claims/900/sourceRefs", rule: "uniqueItems" },
+    { path: "/private-key", rule: "uniqueItems" }, { path: "/summary", rule: "private-value" }]) {
+    assert.equal(hint(issue), "Модель вернула ответ с ошибкой в структуре отчёта.");
+  }
+  assert.equal(hint({ path: "/summary", rule: "required" }, "invalid_json"), hint());
   assert.equal(reportRejection([{...event, type:"worker"}], "selected"), null);
-  for (const code of ["table_evidence_missing", "table_evidence_ambiguous", "table_calculation_mismatch", "table_citation_mismatch"]) {
+  for (const code of ["table_coverage_incomplete", "table_evidence_missing", "table_evidence_ambiguous", "table_calculation_mismatch", "table_citation_mismatch"]) {
     assert.ok(reportRejection([{ ...event, data: { codes: [code] } }], "selected"));
   }
 });

@@ -49,6 +49,12 @@ There is no automatic repair or retry of the rejected business result.
 The `business.output.validated` event records contract/schema/output hashes,
 status, bounded reason codes and `factualClaims: human_review_required`. It omits
 report text, document names, calculation operands and raw validator errors.
+For `schema_invalid` a receipt may include `schemaIssue` with the first failed
+rule and a JSON Pointer, for example `{"path":"/claims/0/sourceRefs","rule":"uniqueItems"}`.
+The pointer uses only bundled schema names and bounded array indices. A missing
+field points to the required property. Unknown keys point to their parent object.
+The root pointer is empty. The UI falls back to a generic warning for older
+receipts. A repeated citation still fails validation.
 Technical completion, deterministic validation and human acceptance remain distinct.
 
 Verification: unit and real store/lease tests cover malformed JSON/schema, false

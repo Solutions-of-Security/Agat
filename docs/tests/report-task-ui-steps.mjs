@@ -385,7 +385,8 @@ async function exerciseTableComparison({ store, node, projectId, page, navigate,
   const installed = store.getProcessPackInstallation("internal-report", projectId);
   assert.equal(installed.version, 4);
   const field = name => form.getByLabel(name, { exact: true });
-  for (const correct of [false, true]) {
+  for (const scenario of ["schema", "wrong-cells", "correct"]) {
+    const correct = scenario === "correct";
     await navigate("#runs");
     await button(page, "Отчёты").click();
     await field("Вопрос для отчёта").fill("Как изменилось число заявок в бухгалтерии?");
@@ -414,15 +415,17 @@ async function exerciseTableComparison({ store, node, projectId, page, navigate,
     store.completeLease(node, lease.leaseId, JSON.stringify({ schemaVersion: "business-report.v1", status: "ready",
       summary: correct ? "В феврале бухгалтерия получила на 25 % больше заявок, чем в январе." : "Ошибочный итог по отделу",
       claims: [{ id: "count", text: `Январь — ${a} заявок, февраль — ${b}.`, sourceRefs }],
-      calculations: [{ id: "change", operation: "percent_change", operands: [a, b], result: change, sourceRefs }],
+      calculations: [{ id: "change", operation: "percent_change", operands: [a, b], result: scenario === "schema" ? "private-output" : change, sourceRefs }],
       artifactRefs: [], limitations: ["В таблице нет данных о причинах изменения."] }));
     await page.reload();
     assert.equal(store.listRunArtifacts(runId).length, 0);
     if (!correct) {
-      await result.getByText(/Расчёт модели не совпадает с заданной операцией/).waitFor({ timeout: 7000 });
+      assert.equal(store.getRun(runId, projectId).status, "failed");
+      await result.getByText(scenario === "schema" ? /должны быть числами/ : /Расчёт модели не совпадает с заданной операцией/).waitFor({ timeout: 7000 });
+      assert.equal(await result.getByText("private-output", { exact: false }).count(), 0);
       assert.equal(await draft.count(), 0);
       assert.equal(await result.getByText("Ошибочный итог по отделу", { exact: true }).count(), 0);
-      await shot(result, "table-blocked");
+      await shot(result, scenario === "schema" ? "table-schema" : "table-blocked");
       continue;
     }
     const comparison = draft.getByRole("region", { name: "Параметры сравнения" });
@@ -432,6 +435,17 @@ async function exerciseTableComparison({ store, node, projectId, page, navigate,
     await draft.getByText("(10 − 8) / |8| × 100 = 25 %", { exact: true }).waitFor();
     assert.equal(store.getRun(runId, projectId).status, "waiting_approval");
     await shot(draft, "table-draft");
-    store.cancelProcessInstance(store.db.prepare("SELECT id FROM process_instances WHERE run_id=?").get(runId).id, projectId);
+    // A newly indexed competitor did not appear in the reviewer's original search.
+    await store.uploadKnowledgeDocument(collection.id, { name: "other.csv", mediaType: "text/csv",
+      contentBase64: Buffer.from(csv.replace("Февраль,10", "Февраль,999")).toString("base64") }, projectId);
+    const job = store.leaseKnowledgeEmbedding(node);
+    store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [0, 1, 0] })));
+    const pending = store.getRun(runId, projectId).stages.find(s => s.status === "waiting_approval");
+    store.decideApproval(pending.id, true, projectId);
+    await page.reload();
+    await result.getByText(/Найдено несколько подходящих/).waitFor({ timeout: 7000 });
+    assert.equal(store.listRunArtifacts(runId).length, 0);
+    assert.equal(await draft.count(), 0);
+    await shot(result, "table-changed");
   }
 }

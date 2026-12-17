@@ -37,6 +37,27 @@ test("fixed schema validates without coercion or mutation, exposes the boundary 
   assert.equal(check({ ...value, summary: "я".repeat(100_001) }).codes[0], "output_too_large");
 });
 
+test("schema diagnostics expose only a bundled path and rule, never the raw field name or value", () => {
+  const value = report();
+  const calc = value.calculations[0];
+  for (const [invalid, path, rule] of [
+    ["private-value", "", "type"],
+    [{ ...value, ["__proto__"]: "private-value" }, "", "additionalProperties"],
+    [{ ...value, claims: [{ ...value.claims[0], "private/key~name": true }] }, "/claims/0", "additionalProperties"],
+    [{ ...value, claims: [{ ...value.claims[0], sourceRefs: ["K1", "K1"] }] }, "/claims/0/sourceRefs", "uniqueItems"],
+    [{ ...value, calculations: [{ ...calc, result: undefined }] }, "/calculations/0/result", "required"],
+    [{ ...value, calculations: [{ ...calc, operands: [8, "private-value"] }] }, "/calculations/0/operands/1", "type"],
+    [{ ...value, artifactRefs: [{ id: "report", sha256: "private-value" }] }, "/artifactRefs/0/sha256", "pattern"],
+  ] as const) {
+    const receipt = check(invalid);
+    assert.deepEqual(receipt.codes, ["schema_invalid"]);
+    assert.deepEqual(receipt.schemaIssue, { path, rule });
+    assert.doesNotMatch(JSON.stringify(receipt), /private|__proto__/);
+  }
+  assert.equal(check(value).schemaIssue, undefined);
+  assert.equal(check({ ...value, calculations: [{ ...calc, result: 10 }] }).schemaIssue, undefined);
+});
+
 test("missing evidence, duplicate IDs and false arithmetic cannot produce a validated result", () => {
   const value = report();
   assert.deepEqual(check({ ...value, claims: [{ ...value.claims[0], sourceRefs: ["K2"] }] }).codes, ["source_out_of_scope"]);
