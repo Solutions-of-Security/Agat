@@ -35,7 +35,10 @@ export interface AppRoute {
   view: ViewId;
   runId: string | null;
   approvalId: string | null;
+  approvalHistory?: true;
 }
+
+export const approvalHistoryRoute = "#approvals?history=1";
 
 const ALL_ROLES: readonly AgatRole[] = ["admin", "designer", "operator", "viewer", "auditor"];
 const CREATOR_ROLES: readonly AgatRole[] = ["admin", "designer"];
@@ -60,6 +63,9 @@ export function parseAppRoute(hash: string): AppRoute {
   const [rawView = "", rawRunId, rawApprovalId, ...rest] = hash.split("?", 1)[0]!.replace(/^#\/?/, "").split("/");
   const view = rawView as ViewId;
   const knownView = Object.prototype.hasOwnProperty.call(viewMeta, view) ? view : "overview";
+  if (knownView === "approvals" && !rawRunId && new URLSearchParams(hash.split("?")[1]).get("history") === "1") {
+    return { view: "approvals", runId: null, approvalId: null, approvalHistory: true };
+  }
   if ((knownView !== "runs" && knownView !== "approvals") || !rawRunId) {
     return { view: knownView, runId: null, approvalId: null };
   }

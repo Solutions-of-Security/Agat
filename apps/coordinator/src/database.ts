@@ -1,4 +1,5 @@
 import { ApprovalConflict } from "./approval-decisions.js";
+import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
@@ -289,8 +290,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 38;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-project-execution-v38";
+export const POSTGRES_SCHEMA_VERSION = 39;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-approval-history-v39";
 
 // Prepared file bytes belong only to the sanitization, approval and replay paths.
 const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.run_id, pi.graph_json,
@@ -2415,6 +2416,10 @@ export class AgatStore {
         )
       `);
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
+      WHERE type = 'approval.decision.recorded';
+    `);
     const runColumns = this.db.prepare("PRAGMA table_info(runs)").all() as Row[];
     if (!runColumns.some((column) => column.name === "result_destination")) {
       this.db.exec("ALTER TABLE runs ADD COLUMN result_destination TEXT NOT NULL DEFAULT 'history';");
@@ -15302,6 +15307,10 @@ export class AgatStore {
       }
     }
     return { staged, delivered, retried, dead };
+  }
+
+  listApprovalHistory(projectId: string, params: URLSearchParams) {
+    return approvalHistory(this.db, this.requireProject(projectId), params, this.credentialsKey);
   }
 
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {

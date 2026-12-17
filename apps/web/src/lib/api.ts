@@ -1,3 +1,4 @@
+import type { ApprovalHistoryPage } from "../../../coordinator/src/approval-history-contract";
 import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../reportFacts";
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
@@ -553,6 +554,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(policy),
     }),
+  approvalHistory: async (projectId: string, query: URLSearchParams, signal: AbortSignal) => {
+    const response = await authorizedFetch(`/approvals/history?${query}`, { signal }, true, projectId);
+    return parseResponse<ApprovalHistoryPage>(response);
+  },
   decideApproval: (stageId: string, decision: ApprovalDecisionInput) =>
     request<void>(`/approvals/${encodeURIComponent(stageId)}`, {
       method: "POST",

@@ -8,12 +8,15 @@ import {
   type ApprovalInboxFilters,
   type ApprovalInboxItem,
 } from "../approvalInbox";
-import { getRoleCapabilities } from "../navigation";
+import { approvalHistoryRoute, getRoleCapabilities } from "../navigation";
 import type { AgatRole, Approval, ApprovalDecisionInput, Overview } from "../types";
+import { ApprovalHistory } from "./ApprovalHistory";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { Icon } from "./Icon";
 
 interface ApprovalsPageProps {
+  projectId: string;
+  historyOpen: boolean;
   roles: AgatRole[];
   overview: Overview;
   selectedApprovalId: string | null;
@@ -40,6 +43,8 @@ function statusLabel(item: ApprovalInboxItem) {
 }
 
 export function ApprovalsPage({
+  projectId,
+  historyOpen,
   roles,
   overview,
   selectedApprovalId,
@@ -78,6 +83,10 @@ export function ApprovalsPage({
     setFilters((current) => ({ ...current, state: "all" }));
   }
 
+  if (historyOpen) {
+    return <ApprovalHistory projectId={projectId} projectName={overview.project?.name ?? projectId} onClose={onBack} />;
+  }
+
   return (
     <main className={`main-column section-page approvals-page${detailOpen ? " is-detail-open" : ""}`} id="approvals">
       <div className="page-title page-title--section approvals-page__title">
@@ -85,6 +94,9 @@ export function ApprovalsPage({
           <h1>Согласования</h1>
           <p>Решения, которые ждут оператора</p>
         </div>
+        <a className="button button--secondary" href={approvalHistoryRoute}>
+          <Icon name="clock" size={16} />Журнал решений
+        </a>
       </div>
 
       <section className="approval-summary" aria-label="Сводка согласований">

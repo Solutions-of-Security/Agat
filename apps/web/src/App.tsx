@@ -63,6 +63,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => routeFromLocation().runId);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(() => routeFromLocation().approvalId);
+  const [approvalHistory, setApprovalHistory] = useState(() => routeFromLocation().approvalHistory === true);
   const [runDetailOpen, setRunDetailOpen] = useState(() => routeFromLocation().runId !== null);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
   const [runInitialAgentIds, setRunInitialAgentIds] = useState<string[] | null>(null);
@@ -156,6 +157,7 @@ export default function App() {
     setSelectedRunId(null);
     setCreatedProcessId(null);
     setSelectedApprovalId(null);
+    setApprovalHistory(false);
     setRunDetailOpen(false);
     const sourceTarget = new URLSearchParams(window.location.hash.split("?")[1]);
     if (!(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
@@ -191,6 +193,7 @@ export default function App() {
         return;
       }
       setActiveView(route.view);
+      setApprovalHistory(route.approvalHistory === true);
       if (route.view === "processes" && new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report") setProcessDialogOpen(true);
       setRunDetailOpen(route.runId !== null);
       if (route.runId) setSelectedRunId(route.runId);
@@ -226,6 +229,7 @@ export default function App() {
       setSelectedApprovalId(null);
     }
     setRunDetailOpen(false);
+    setApprovalHistory(false);
     setActiveView(view);
     window.history.pushState(null, "", formatAppRoute(view));
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -236,6 +240,7 @@ export default function App() {
     setSelectedRunId(runId);
     setSelectedApprovalId(null);
     setRunDetailOpen(true);
+    setApprovalHistory(false);
     setActiveView(view);
     window.history.pushState(null, "", formatAppRoute(view, runId));
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -254,6 +259,7 @@ export default function App() {
     setSelectedRunId(item.approval.runId);
     setSelectedApprovalId(item.id);
     setRunDetailOpen(true);
+    setApprovalHistory(false);
     setActiveView("approvals");
     window.history.pushState(null, "", formatAppRoute("approvals", item.approval.runId, item.id));
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -643,6 +649,9 @@ export default function App() {
           ) : null}
           {activeView === "approvals" ? (
             <ApprovalsPage
+              key={currentProjectId}
+              projectId={currentProjectId}
+              historyOpen={approvalHistory}
               roles={roles}
               overview={overview}
               selectedApprovalId={selectedApprovalId}
