@@ -88,7 +88,8 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
     return collection ? [collection] : [];
   });
   const agentDefinitionsReady = selectedAgentRecords.length === selectedAgents.length && selectedAgents.length > 0;
-  const knowledgeReady = selectedCollectionRecords.length === selectedCollections.length
+  const knowledgeFailed = selectedCollectionRecords.some(collection => (collection.failedDocuments ?? 0) > 0);
+  const knowledgeReady = !knowledgeFailed && selectedCollectionRecords.length === selectedCollections.length
     && selectedCollectionRecords.every((collection) => collection.chunkCount > 0 && collection.embeddedChunks === collection.chunkCount);
   const [consent, setConsent] = useState("");
   const agentModel = (agent:Agent) => connections.find(c=>c.reference===agent.model)?.name ?? agent.model ?? "Автовыбор модели";
@@ -466,6 +467,8 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
                   <strong>{canLaunch ? "Готово к запуску" : "Нужно исправить настройки"}</strong>
                   <small>{!agentDefinitionsReady
                     ? "Выбранный агент больше недоступен — вернитесь к цепочке."
+                    : knowledgeFailed
+                      ? "В выбранной коллекции есть документы с ошибкой. Проверьте их в разделе «Знания» или измените выбор источников."
                     : !knowledgeReady
                       ? "Выбранная коллекция ещё не готова — дождитесь индексации или отключите её."
                       : "Проверьте настройки и запустите цепочку."}</small>

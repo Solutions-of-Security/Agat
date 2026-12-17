@@ -154,7 +154,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/evals/experiments` | Запустить batch candidate runs (`admin/designer/operator`) |
 | `POST` | `/evals/experiments/:id/judge` | Запустить локальный model judge (`admin/designer/operator`) |
 | `POST` | `/evals/items/:id/reviews` | Добавить append-only human rubric review |
-| `GET` | `/knowledge` | Collections, documents, indexing status и активная memory |
+| `GET` | `/knowledge` | Коллекции, документы, состояние индексации и активная память. `collections[].failedDocuments` показывает число документов в состоянии `failed`. Это поле также доступно в `knowledge.collections` ответа `/overview`. Причины проверяют [перед запуском процесса](./scenario-preflight.md#если-документ-нельзя-проиндексировать) |
 | `POST` | `/knowledge/collections` | Создать project-scoped collection (`admin/designer`) |
 | `DELETE` | `/knowledge/collections/:id` | Каскадно удалить collection (`admin/designer`) |
 | `POST` | `/knowledge/collections/:id/documents` | Добавить `text/*` document (`admin/designer`) |

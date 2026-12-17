@@ -100,6 +100,9 @@ export function reportReadinessNote(result: ScenarioPreflight | null, failed: bo
   const keys = Object.keys(advice) as ScenarioBlocker["category"][];
   const actions = keys.filter(key => categories.has(key)).map(key => advice[key]);
   if (actions.length !== categories.size || !actions.length) actions.push("Проверьте готовность сценария в разделе «Процессы».");
+  if (result.blockers.some(blocker => blocker.category === "embeddings" && typeof blocker.code === "string" && blocker.code.startsWith("knowledge_index_failed:"))) {
+    actions.push("Индексация завершилась ошибкой. Перед повтором проверьте, какие запуски используют коллекцию.");
+  }
   return [help, result.queueable ? "Запуск сейчас недоступен. Можно поставить отчёт в очередь."
     : "Постановка отчёта в очередь недоступна.", ...actions].join("\n");
 }

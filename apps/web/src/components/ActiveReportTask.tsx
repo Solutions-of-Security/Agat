@@ -55,6 +55,7 @@ export function ActiveReportTask({ projectId, decision, installation, disabled, 
   return <>
       {open ? <ScenarioPreflightPanel report sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={() => { setChecking(true); setAttempt(n => n + 1); }} /> : null}
       {preview?.installation ? <ReportTaskForm onDraftChange={setHasDraft} installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || sourcesMissing || !open || checking || Boolean(error)}
+        onRejected={result => setPreview(current => current && current === preview ? { ...current, preflight: result } : current)}
         previous={decision} onRun={onRun} observation={usage} /> : null}
   </>;
 }

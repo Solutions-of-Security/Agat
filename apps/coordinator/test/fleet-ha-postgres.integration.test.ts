@@ -707,6 +707,130 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("rejects stale report queues after indexing retries run out on another replica", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "index-failure-" + suffix;
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-report-index-"));
+    const first = store("index-failure-a-" + suffix, artifacts), second = store("index-failure-b-" + suffix, artifacts);
+    const token = randomUUID(), model = "index-model-" + suffix;
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    let pending: Promise<Response> | undefined;
+    let workerId: string | undefined, child: Awaited<ReturnType<typeof startCoordinatorProcess>> | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const collection = String(first.createKnowledgeCollection({name: "Fixture", embeddingModel: model}, project).id);
+      const doc = first.ingestKnowledgeDocument(collection, {name: "Private label", content: "Document for a report"}, project);
+      const worker = first.registerNode({enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const manifest = getInternalReportPack(4);
+      const options = {model, version: 4, manifestSha256: manifest.manifestSha256, knowledgeCollectionIds: [collection]};
+      const installation = first.installProcessPack(manifest.id, options, project).installation!;
+      child = await startCoordinatorProcess(coordinatorProcessEnvironment("failed-index-" + suffix, artifacts, {AGAT_ADMIN_TOKEN: token}));
+      const base = "http://127.0.0.1:" + child.port + "/api/v1";
+      const post = (path: string, data: unknown) => fetch(base + path, {method: "POST", body: JSON.stringify(data),
+        headers: {"content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project},
+        signal: AbortSignal.timeout(15000)});
+      const check = async () => {
+        const res = await post("/process-packs/internal-report/preflight", options);
+        assert.equal(res.status, 200);
+        return (await res.json() as ProcessPackPreview).preflight;
+      };
+      const path = "/processes/" + installation.processId;
+      const task = {requestId: randomUUID(), manifestSha256: manifest.manifestSha256, input: manifest.sample.input, startMode: "queue"};
+      const start = {input: task.input, startMode: "queue", version: installation.processVersion, knowledgeCollectionIds: [collection]};
+      assert.equal((await check()).queueable, true);
+      await locker.connect();
+      for (const [table, id] of [["knowledge_collections", collection], ["knowledge_documents", doc.id]] as const) {
+        await locker.query("BEGIN");
+        await locker.query(`SELECT id FROM ${table} WHERE id = $1 FOR NO KEY UPDATE`, [id]);
+        assert.equal((await check()).queueable, true);
+        const conflict = await post(path + "/report-tasks", task);
+        assert.equal(conflict.status, 409);
+        const snapshot = (await conflict.json() as {preflight: ProcessPackPreview["preflight"]}).preflight;
+        assert.ok(snapshot.blockers.some(blocker => blocker.code === "knowledge_busy"));
+        assert.equal(snapshot.queueable, false);
+        await locker.query("COMMIT");
+      }
+      const original = await post(path + "/start", start);
+      assert.equal(original.status, 201);
+      const instance = await original.json() as {id: string, runId: string};
+      const replay = (mode: "safe" | "live") => post("/process-instances/" + instance.id + "/replay", {mode});
+      const max = Number(first.db.prepare("SELECT max_failures FROM knowledge_embedding_jobs WHERE document_id = ?").get(String(doc.id))!.max_failures);
+      assert.ok(max > 1 && max <= 10);
+      for (let attempt = 1; attempt <= max; attempt++) {
+        const lease = second.leaseKnowledgeEmbedding(worker.id)!;
+        assert.equal(lease.document.id, doc.id);
+        if (attempt === max) {
+          // Pause the writer at the project lock, after a stale preview could have
+          // seen the still-retryable document. A second replica exhausts retries.
+          await locker.query("BEGIN");
+          await locker.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [project]);
+          pending = post(path + "/start", start);
+          void pending.catch(() => {});
+          await eventually(async () => {
+            await locker.query("SELECT pg_stat_clear_snapshot()");
+            const result = await locker.query("SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+              ["agat-failed-index-" + suffix + "-tenant"]);
+            return result.rows.length === 1;
+          }, "Expected the process start to wait for the project lock");
+        }
+        const {retrying} = second.failKnowledgeEmbedding(worker.id, lease.leaseId, "Private error");
+        if (!retrying) break;
+        assert.equal((await check()).queueable, true);
+      }
+      await locker.query("COMMIT");
+      assert.ok(pending);
+      const raced = await pending;
+      assert.equal(raced.status, 409);
+      assert.equal((await raced.json() as {preflight: ProcessPackPreview["preflight"]}).preflight.queueable, false);
+      const state = await check();
+      assert.equal(state.queueable, false);
+      assert.ok(state.blockers.some(issue => issue.code === "knowledge_index_failed:" + collection && issue.blocks === "queue"));
+      assert.doesNotMatch(JSON.stringify(state.blockers), /Private/);
+      for (const response of [await post(path + "/report-tasks", task), await post(path + "/start", start)]) {
+        assert.equal(response.status, 409);
+        const result = await response.json() as {preflight: ProcessPackPreview["preflight"]};
+        assert.equal(result.preflight.queueable, false);
+      }
+      const receipts = () => first.db.prepare("SELECT run_id FROM report_pilot_runs WHERE project_id = ?").all(project);
+      assert.equal(receipts().length, 0);
+      assert.ok(first.cancelRun(instance.runId, project));
+      for (const mode of ["safe", "live"] as const) {
+        const attempt = await replay(mode);
+        const body = await attempt.json() as {preflight: ProcessPackPreview["preflight"]};
+        assert.equal(attempt.status, 409, JSON.stringify(body));
+        assert.ok(body.preflight.blockers.some(b => b.code === "knowledge_index_failed:" + collection));
+      }
+      assert.deepEqual(first.db.prepare("SELECT id FROM runs WHERE project_id = ?").all(project).map(r => r.id), [instance.runId]);
+      await first.reindexKnowledgeDocument(String(doc.id), project);
+      assert.equal((await check()).queueable, true);
+      const lease = second.leaseKnowledgeEmbedding(worker.id)!;
+      second.completeKnowledgeEmbedding(worker.id, lease.leaseId, lease.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+      assert.ok(!(await check()).blockers.some(item => item.code === "knowledge_index_failed:" + collection));
+      const launched = await post(path + "/report-tasks", task);
+      assert.equal(launched.status, 201, await launched.text());
+      assert.equal(receipts().length, 1);
+      first.cancelRun(String(receipts()[0]!.run_id), project);
+      for (const mode of ["safe", "live"] as const) {
+        const attempt = await replay(mode);
+        const body = await attempt.json() as {runId: string};
+        assert.equal(attempt.status, 201, JSON.stringify(body));
+        assert.ok(first.cancelRun(body.runId, project));
+      }
+    } finally {
+      try {
+        // Disconnect first, including if setup failed before connect(). This
+        // releases the project lock before the HTTP request is drained.
+        await locker.end();
+        await pending?.catch(() => {});
+        await child?.stop();
+      } finally {
+        if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+        first.close(); second.close(); fs.rmSync(artifacts, {recursive: true, force: true});
+      }
+    }
+  });
+
   it("shows the report example only while the exact fixture is the sole indexed source across replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "example-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-example-"));

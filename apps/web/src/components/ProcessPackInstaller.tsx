@@ -188,6 +188,8 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     {installation && canExecute ? ownDocuments
       ? <ReportTaskForm onDraftChange={setHasDraft} key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
           example={preview?.example} onExamplePreview={value => setResponse({key, value})}
+          onRejected={result => setResponse(current => current && current.value === preview
+            ? { key, value: { ...current.value, preflight: result } } : current)}
           preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} observation={usage} />
       : <section className="process-pack__request" aria-label="Задание для отчёта">
         <h4>Учебный пример</h4>

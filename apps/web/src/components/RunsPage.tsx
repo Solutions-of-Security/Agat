@@ -172,6 +172,8 @@ export function RunsPage({
           </section>
         ) : <RunDetail
           projectId={projectId}
+          collections={overview.project?.id === projectId ? overview.knowledge.collections : []}
+          canManageSources={access.canDesign}
           usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
