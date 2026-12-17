@@ -114,7 +114,7 @@ export function reportRejection(events: AgatEvent[], reviewerId: string) {
   const codes = receipt?.data?.codes;
   if (!Array.isArray(codes)) return null;
   switch (codes[0]) {
-    case "table_coverage_incomplete": return "Не удалось проверить все таблицы. Проверьте готовность и целостность файлов. В подборке может быть до 64 таблиц и до 4 млн символов извлечённого текста.";
+    case "table_coverage_incomplete": return "Не удалось проверить все таблицы. Проверьте готовность и целостность файлов. В подборке может быть до 64 файлов и до 4 млн символов извлечённого текста.";
     case "table_evidence_missing": return "Не удалось найти оба значения в таблице. Сверьте лист, заголовки столбцов, группу и периоды с документом.";
     case "table_evidence_ambiguous": return "В таблице найдено несколько совпадений. Проверьте, что для каждой группы и периода есть только одна строка, а заголовки различаются.";
     case "table_calculation_mismatch": return "Расчёт модели не совпадает с заданной операцией или значениями ячеек. Проверьте порядок периодов и выбранный показатель.";

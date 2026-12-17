@@ -15,7 +15,7 @@ test("citation aliases are bound to earlier/current stages of the same trace and
   const sources = ["one", "two"].map(id => ({ id, sourceUri: `agat://decision-rag/${id}`, documentSha256: digest(id),
     chunkId: id, chunkSha256: digest(id), dimensions: 3 }));
   const ingestion = { collectionId: "collection", embeddingModel: "embed", dimensions: 3, sources };
-  const stages = [0, 1, 2].map(position => ({ id: `stage-${position}`, position, output: "[K1] [K2] [K5]" }));
+  const stages = [0, 1, 2].map(position => ({ id: `stage-${position}`, position, status: "completed", attempt: 1, output: "[K1] [K2] [K5]" }));
   const events = stages.map(stage => ({ type: "knowledge.retrieved", stageId: stage.id, data: {
     queries: [{ embeddingModel: "embed", collectionIds: ["collection"], vectorSha256: "a".repeat(64), dimensions: 3 }],
     hits: sources.map((source, index) => ({ marker: `K${stage.position * 2 + index + 1}`, content: source.id, score: .9,
@@ -25,10 +25,38 @@ test("citation aliases are bound to earlier/current stages of the same trace and
   const evidence = verifyRetrieval(trace, stages[1], ingestion);
   assert.deepEqual(evidence.unknownMarkers, ["K5"]);assert.ok(evidence.bothSourcesCited);
   assert.deepEqual(evidence.knownCitations.map(hit => hit.marker), ["K1", "K2", "K3", "K4"]);
+  const retried = structuredClone(trace);
+  retried.run.stages[0]!.attempt = 2;
+  const afterRetry = verifyRetrieval(retried, stages[1], ingestion);
+  assert.deepEqual(afterRetry.unknownMarkers, ["K1", "K2", "K5"]);
+  assert.equal(afterRetry.bothSourcesCited, false);
+  assert.deepEqual(afterRetry.knownCitations.map(hit => hit.marker), ["K3", "K4"]);
+  Object.assign(retried.events[0]!.data, { stageAttempt: 2 });
+  assert.throws(() => verifyRetrieval(retried, stages[1], ingestion), /Retrieval attempt changed/);
+  for (const hit of retried.events[0]!.data.hits) Object.assign(hit, { stageAttempt: 2 });
+  assert.equal(verifyRetrieval(retried, stages[1], ingestion).bothSourcesCited, true);
+  const grouped = { ...stages[1], output: "[K3] [K4] [K3, K5] [K4 / K6]" };
+  const parsed = verifyRetrieval(trace, grouped, ingestion);
+  assert.equal(parsed.citationSyntax, "grouped.v1");
+  assert.deepEqual(parsed.outputMarkers, ["K3", "K4", "K5", "K6"]);
+  assert.deepEqual(parsed.unknownMarkers, ["K5", "K6"]);
   const repeated = structuredClone(trace);
   repeated.events.push(structuredClone(repeated.events[1]!));
   assert.throws(() => verifyRetrieval(repeated, stages[1], ingestion), /retrieval event count/);
+  assert.throws(() => verifyRetrieval(repeated, stages[1], ingestion, 2), /Duplicate retrieval marker/);
+  repeated.events[3]!.data.hits.forEach((hit, i) => { hit.marker = "K" + (i + 7); });
   assert.equal(verifyRetrieval(repeated, stages[1], ingestion, 2).queries.length, 2);
+  const lost = structuredClone(repeated);
+  lost.run.stages[1]!.attempt = 2;
+  assert.throws(() => verifyRetrieval(lost, stages[1], ingestion, 2), /No retrieval for the accepted attempt/);
+  for (const [index, attempt] of [[1, 1], [3, 2]] as const) {
+    const data = lost.events[index]!.data;
+    Object.assign(data, { stageAttempt: attempt });
+    for (const hit of data.hits) Object.assign(hit, { stageAttempt: attempt });
+  }
+  assert.deepEqual(verifyRetrieval(lost, stages[1], ingestion, 2).knownCitations.map(hit => hit.marker), ["K1", "K2", "K7", "K8"]);
+  lost.events[3]!.data.hits[0]!.marker = "K3";
+  assert.throws(() => verifyRetrieval(lost, stages[1], ingestion, 2), /Duplicate retrieval marker/);
   for (const attempt of [1, 3]) {
     const wrongQuery = structuredClone(repeated);
     wrongQuery.events[attempt]!.data.queries[0]!.dimensions = 4;

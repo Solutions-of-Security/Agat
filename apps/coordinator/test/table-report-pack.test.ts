@@ -83,7 +83,7 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
     const instance = store.startProcess(installed.processId, { input, version: installed.processVersion,
       startMode: "now", resultDestination: "history" })!;
     const id = String(instance.id), runId = String(instance.runId);
-    const lease = store.leaseNext(node)!;
+    let lease = store.leaseNext(node)!;
     assert.equal(lease.agent.id, installed.agentIds.reviewer);
     const { hits } = store.searchKnowledge(node, lease.leaseId, {
       queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 2 }] });
@@ -107,7 +107,16 @@ async function setup(t: TestContext, format: "csv" | "xlsx" = "csv", content = c
       assert.equal(store.getProcessInstance(id)!.status, run.status);
       return { status: run.status, approvals, codes: events[0]!.data?.codes };
     }
-    return { runId, id, calculation, report, complete, copyMarker: copy.marker };
+    function retry(search = true) {
+      assert.equal(store.failLease(node, lease.leaseId, "temporary failure").retrying, true);
+      lease = store.leaseNext(node)!;
+      assert.equal(lease.run.id, runId);
+      if (!search) return;
+      return store.searchKnowledge(node, lease.leaseId, {
+        queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 2 }],
+      }).hits.find(hit => hit.provenance.documentId === documentId)!.marker;
+    }
+    return { runId, id, calculation, report, complete, copyMarker: copy.marker, retry };
   }
   return { store, install, start, documentId, additional };
 }
@@ -335,5 +344,55 @@ test("a partially damaged uploaded file cannot disappear from the inventory", as
     const { complete } = start();
     store.db.prepare("UPDATE knowledge_documents SET " + assignment + " WHERE id = ?").run(extra);
     assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["table_coverage_incomplete"] });
+  }
+});
+
+test("a failed attempt remains visible but its markers cannot validate a later answer", async t => {
+  const { start, store } = await setup(t);
+  for (const search of [false, true]) {
+    const { complete, report, runId, retry } = start();
+    const fresh = retry(search);
+    assert.notEqual(report.claims[0]!.sourceRefs[0], fresh);
+    assert.deepEqual(complete(), { status: "failed", approvals: [], codes: ["source_out_of_scope"] });
+    const history = store.getRunKnowledgeSources(runId)!;
+    assert.equal(history.length, search ? 4 : 2);
+    assert.deepEqual(history.map(s => s.stageAttempt).sort(), search ? [1, 1, 2, 2] : [1, 1]);
+  }
+});
+
+test("a fresh citation after retry survives validation and approval without older evidence in the file", async t => {
+  const { start, store } = await setup(t);
+  const { complete, runId, retry, report } = start();
+  const stale = report.claims[0]!.sourceRefs[0]!;
+  const fresh = retry()!;
+  report.claims[0]!.sourceRefs = [fresh];
+  report.calculations[0]!.sourceRefs = [fresh];
+  const { approvals } = complete();
+  assert.equal(approvals.length, 1);
+  store.decideApproval(approvals[0]!.id, true);
+  const [artifact] = store.listRunArtifacts(runId);
+  const output = readFileSync(store.getArtifactDownload(String(artifact!.id))!.filePath, "utf8");
+  assert.ok(output.includes("[" + fresh + " · "));
+  assert.ok(!output.includes("[" + stale + " · "));
+});
+
+test("a legacy retrieval without attempt metadata is sufficient only for an unretried stage", async t => {
+  const { start, store } = await setup(t);
+  for (const retried of [false, true]) {
+    const { complete, runId, retry, report } = start();
+    if (retried) {
+      const ref = retry()!;
+      report.claims[0]!.sourceRefs = [ref];
+      report.calculations[0]!.sourceRefs = [ref];
+    }
+    const rows = store.db.prepare("SELECT id, hits_json FROM knowledge_retrievals WHERE run_id = ?").all(runId);
+    for (const row of rows) {
+      const hits = JSON.parse(String(row.hits_json)) as { stageAttempt?: number }[];
+      for (const hit of hits) delete hit.stageAttempt;
+      store.db.prepare("UPDATE knowledge_retrievals SET hits_json = ? WHERE id = ?").run(JSON.stringify(hits), String(row.id));
+    }
+    const result = complete();
+    assert.equal(result.status, retried ? "failed" : "waiting_approval");
+    assert.deepEqual(result.codes, retried ? ["source_out_of_scope"] : []);
   }
 });

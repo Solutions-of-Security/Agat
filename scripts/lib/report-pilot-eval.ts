@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { type BusinessReport, reportEvidenceContext,
   validateBusinessReportInput, validateBusinessReportOutput } from "../../apps/coordinator/src/business-contracts.js";
+import { sourcesForAttempts } from "../../apps/coordinator/src/knowledge-attempts.js";
 import type { AgatApiClient } from "../../apps/coordinator/src/api-client.js";
 import { getInternalReportPack, isDocumentReportPack, type ProcessPackInstallation } from "../../apps/coordinator/src/process-packs.js";
 import type { KnowledgeSource } from "../../apps/coordinator/src/types.js";
@@ -18,7 +19,7 @@ interface Expected {
 interface Trace {
   truncated: boolean;
   run: { id: string; status: string; input: string; process?: {processId: string; version: number};
-    stages: {id: string; processNodeId: string; kind: string; output: string; status: string;
+    stages: {id: string; attempt: number; processNodeId: string; kind: string; output: string; status: string;
       agent: {id: string; model: string; definitionVersion: string; promptVersion: string}}[] };
   events: {type: string; stageId: string | null; data: {status?: string; contract?: string; schemaSha256?: string;
     inputSha256?: string; outputSha256?: string; codes?: string[]; factualClaims?: string; tableCells?: string[]}}[];
@@ -79,12 +80,13 @@ export async function assessReports(api: AgatApiClient, pack: ProcessPackInstall
       versions.add(hash(JSON.stringify(stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion]))));
       const receipts = trace.events.filter(e => e.stageId === reviewer.id && e.type === "business.output.validated");
       const receipt = receipts.length === 1 ? receipts[0]!.data : null;
-      const { sources } = await get<{sources: KnowledgeSource[]}>("/runs/" + id + "/knowledge");
-      if (!sources.length || sources.some(s => s.provenance.projectId !== api.projectId
+      const { sources: retrievalHistory } = await get<{sources: KnowledgeSource[]}>("/runs/" + id + "/knowledge");
+      const sources = sourcesForAttempts(retrievalHistory, stages);
+      if (!sources.length || retrievalHistory.some(s => s.provenance.projectId !== api.projectId
         || !pack.knowledgeCollectionIds.includes(s.provenance.collectionId)
         || typeof s.content !== "string" || hash(s.content) !== s.provenance.chunkSha256
         || !stages.some(stage => stage.id === s.stageId))
-        || new Set(sources.map(s => s.marker)).size !== sources.length) {
+        || new Set(retrievalHistory.map(s => s.marker)).size !== retrievalHistory.length) {
         trials.push("missing_evidence"); continue;
       }
       const validation = validateBusinessReportOutput(reviewer.output,

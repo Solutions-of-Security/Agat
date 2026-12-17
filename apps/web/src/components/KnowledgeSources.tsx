@@ -16,7 +16,9 @@ export function KnowledgeSources({ sources, stages, history = false }: { sources
       : "Фрагменты, переданные модели. Откройте документ, чтобы проверить выводы отчёта."}</p>
     {sources.map((source) => <details key={`${source.retrievalId}:${source.marker}`}>
       <summary><span>[{source.marker}] </span><a href={knowledgeSourceHref(source)}>{source.provenance.documentName} · {knowledgeSourceLocation(source)}</a>
-        <small>Этап: {stages.find((stage) => stage.id === source.stageId)?.agent.name ?? source.stageId}</small></summary>
+        <small>Этап: {stages.find((stage) => stage.id === source.stageId)?.agent.name ?? source.stageId}
+          {history && (typeof source.stageAttempt === "number" && Number.isSafeInteger(source.stageAttempt) && source.stageAttempt > 0
+            ? " · Попытка " + source.stageAttempt : " · Номер попытки неизвестен")}</small></summary>
       <blockquote>{source.content ?? source.excerpt}</blockquote>
       <small>Символы {source.provenance.charStart}–{source.provenance.charEnd} · SHA-256 фрагмента: <code>{source.provenance.chunkSha256}</code></small>
     </details>)}

@@ -18,6 +18,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from decision_runtime.contracts import Request
+from scripts.lib.knowledge_citations import citation_markers
 from scripts.lib.decision_performance import validate_result
 spec = importlib.util.spec_from_file_location('real_rag_launcher', ROOT / 'scripts/run-temporal-real-rag.py')
 launcher_module = importlib.util.module_from_spec(spec)
@@ -426,6 +427,12 @@ def verify(directory):
             expected_inputs.append(sha(query_text))
             event = [row for row in trace['events'] if row['type'] == 'knowledge.retrieved' and row['stageId'] == stage['id']]
             assert len(event) == 1; data = event[0]['data']; assert len(data['queries']) == 1 and len(data['hits']) == 2
+            recorded = data.get('stageAttempt', 1)
+            assert type(recorded) is int and recorded == stage['attempt']
+            for hit in data['hits']:
+                assert ('stageAttempt' in hit) == ('stageAttempt' in data)
+                attempt = hit.get('stageAttempt', 1)
+                assert type(attempt) is int and attempt == recorded
             query = data['queries'][0]
             assert query['embeddingModel'] == ingestion['embeddingModel'] and query['collectionIds'] == [ingestion['collectionId']]
             assert query['dimensions'] == 768 and 'vector' not in query
@@ -439,14 +446,18 @@ def verify(directory):
                 assert provenance['documentSha256'] == provenance['chunkSha256'] == sha(hit['content']) == source['chunkSha256']
                 assert re.fullmatch('K[0-9]+', hit['marker']) and math.isfinite(hit['score'])
                 value = {'sourceId': source['id'], 'marker': hit['marker'], 'chunkSha256': source['chunkSha256'], 'score': hit['score']}
-                assert hit['marker'] not in known or known[hit['marker']] == value
+                assert hit['marker'] not in known
                 known[hit['marker']] = value; hits.append(value)
             assert {hit['sourceId'] for hit in hits} == set(source_by_id)
-            markers = list(dict.fromkeys(re.findall(r'\[(K[0-9]+)\]', stage['output'])))
+            retrieval = phase['retrieval'][index]
+            if 'stageAttempt' in data:
+                assert retrieval.get('citationSyntax') == 'grouped.v1'
+            markers = citation_markers(stage['output'], retrieval, plan['sourceSha256'])
             assert all(marker in known for marker in markers)
             cited = list(dict.fromkeys(known[marker]['sourceId'] for marker in markers))
             assert set(cited) == set(source_by_id)
-            assert phase['retrieval'][index] == {'queries': [{'vectorSha256': queries[-1], 'dimensions': 768}], 'hits': hits,
+            syntax = {'citationSyntax': 'grouped.v1'} if 'citationSyntax' in retrieval else {}
+            assert retrieval == {**syntax, 'queries': [{'vectorSha256': queries[-1], 'dimensions': 768}], 'hits': hits,
                 'knownCitations': list(known.values()), 'outputMarkers': markers, 'unknownMarkers': [], 'citedSourceIds': cited, 'bothSourcesCited': True}
         assert len(known) == 6 and Counter(inputs) == Counter(expected_inputs) and Counter(queries) == Counter(query_vectors)
         recovery = phase['recovery']

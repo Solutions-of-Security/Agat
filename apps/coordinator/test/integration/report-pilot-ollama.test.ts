@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { reportPilot } from "../../../../scripts/report-pilot.js";
 import { readSecret } from "../../../../scripts/lib/report-pilot-profile.js";
+import { sourcesForAttempts } from "../../src/knowledge-attempts.js";
 import { AgatApiClient } from "../../src/api-client.js";
 import { reportEvidenceContext, validateBusinessReportOutput, type BusinessReport } from "../../src/business-contracts.js";
 import { loadConfig } from "../../src/config.js";
@@ -79,7 +80,7 @@ const fixtures = suite === "table" ? tableCases : suite === "additional" ? addit
 interface Trace {
   truncated: boolean;
   run: { id: string; status: string; input: string; stages: Array<{
-    id: string; kind: string; processNodeId: string; output: string; status: string;
+    id: string; attempt: number; kind: string; processNodeId: string; output: string; status: string;
     agent: { model: string; definitionVersion: string; promptVersion: string };
   }> };
   artifacts: {kind: string}[];
@@ -185,10 +186,11 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       await waitFor(async () => ["failed", "cancelled", "completed", "waiting_approval"]
         .includes((await command<{status:string}>("status", id)).status), 300_000);
       const trace = await client.request("GET", "/runs/" + id + "/trace") as Trace;
-      const {sources} = await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]};
+      const {sources: history} = await client.request("GET", "/runs/" + id + "/knowledge") as {sources:KnowledgeSource[]};
       assert.ok(!trace.truncated && trace.run.id === id && trace.run.input === request);
       assert.ok(!trace.artifacts.some(a => a.kind === "process_artifact"), "An unapproved artifact was created");
       const stages = trace.run.stages.filter(s => s.kind === "agent");
+      const sources = sourcesForAttempts(history, stages);
       const final = stages.at(-1);
       const receipt = trace.events.find(e => e.type === "business.output.validated" && e.stageId === final?.id)?.data;
       const markers = new Set(sources.filter(s => s.provenance.originalSha256 === digest(csv)).map(s => s.marker));

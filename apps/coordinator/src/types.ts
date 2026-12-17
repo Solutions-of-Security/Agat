@@ -1316,6 +1316,7 @@ export interface KnowledgeSearchHit {
 
 export interface KnowledgeSource {
   retrievalId: string;
+  stageAttempt?: number;
   stageId: string;
   createdAt: string;
   marker: string;

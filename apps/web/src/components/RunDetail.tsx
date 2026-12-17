@@ -4,6 +4,7 @@ import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
+import { sourcesForAttempts } from "../../../coordinator/src/knowledge-attempts";
 import { knowledgeReport } from "../knowledge";
 import { sanitizedFileDownload, sanitizationWarnings, type SanitizedFileDownload } from "../sanitizedFileDownloads";
 import { KnowledgeLinkedOutput, KnowledgeSources } from "./KnowledgeSources";
@@ -167,9 +168,7 @@ function stageLabel(status: StageStatus, stopped: boolean) {
 }
 
 function sourcesThrough(run: Run, position: number, sources: KnowledgeSource[]) {
-  const completed = new Set(run.stages.filter(stage => stage.status === "completed" && stage.position <= position)
-    .map(stage => stage.id));
-  return sources.filter(source => completed.has(source.stageId));
+  return sourcesForAttempts(sources, run.stages.filter(stage => stage.status === "completed" && stage.position <= position));
 }
 
 interface TraceTimelineProps {
@@ -694,7 +693,7 @@ export function RunDetail({
   const emptyFinal = completedChain && !result && !fileOutput;
   const interim = Boolean(result && !fileOutput && detailedRun.status !== "completed");
   const resultStage = usageEnabled && result && detailedRun.status === "completed" ? saved?.id : undefined;
-  const outputSources = interim && saved ? sourcesThrough(detailedRun, saved.position, sources) : sources;
+  const outputSources = saved ? sourcesThrough(detailedRun, saved.position, sources) : [];
   const download = !draft && (fileOutput || result) ? (
     <button className="button button--secondary" type="button"
       disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}

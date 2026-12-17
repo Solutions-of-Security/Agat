@@ -22,7 +22,10 @@ ID rather than submitting arbitrary schemas or remote references.
 
 Claims contain `id`, `text` and nonempty `sourceRefs` such as `["K1"]`. References
 must resolve to retrievals of this run and project, with matching current document
-and chunk hashes. This verifies provenance availability, **not that the source
+and chunk hashes. Only the current validating attempt and successful attempts
+of completed stages can supply markers. Reused markers are ambiguous across
+the whole run. Legacy hits without an attempt number are eligible only when
+the stage has a single attempt. This verifies provenance availability, **not that the source
 supports the claim**. Factual correctness still requires a human review.
 
 Calculations contain `id`, `operation`, exactly two `operands`, `result` and

@@ -9,9 +9,12 @@ import math
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.lib.knowledge_citations import citation_markers
 FIXTURE = 'docs/qualification/local-decisions/performance/rag-workflow.fixture.json'
 PROFILE = 'docs/qualification/local-decisions/calibration/evidence/2026-09-26-frozen-profile/runtime-profile.json'
 PATHS = ['apps/coordinator/src', 'workers', 'package.json', 'package-lock.json', 'apps/coordinator/package.json',
@@ -280,10 +283,10 @@ def verify(directory):
                 for hit in hits:
                     assert re.fullmatch('K[0-9]+', hit['marker']) and hit['chunkSha256'] == source_hashes[hit['sourceId']]
                     assert type(hit['score']) in (float, int) and math.isfinite(hit['score'])
-                    assert hit['marker'] not in known or known[hit['marker']] == hit
+                    assert hit['marker'] not in known
                     known[hit['marker']] = hit
                 assert {hit['marker']: hit for hit in retrieval['knownCitations']} == known
-                markers = list(dict.fromkeys(re.findall(r'\[(K[0-9]+)\]', stage['output'])))
+                markers = citation_markers(stage['output'], retrieval, plan['sourceSha256'])
                 assert retrieval['outputMarkers'] == markers
                 assert retrieval['unknownMarkers'] == [marker for marker in markers if marker not in known]
                 source_ids = list(dict.fromkeys(known[marker]['sourceId'] for marker in markers if marker in known))

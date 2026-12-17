@@ -153,6 +153,16 @@ for (const version of [3, 4]) test(`assess CLI v${version} checks 40 distinct ca
   assert.equal(full.modelQualification, "requires_independent_review");
   const short = (await assess(cases.slice(0, 1), 2))!;
   assert.ok(short.allPassed && !short.complete);
+  const firstRun = cases[0]!.runs[0]!;
+  const retrieval = store.db.prepare("SELECT id, hits_json FROM knowledge_retrievals WHERE run_id = ?").get(firstRun)!;
+  const hits = JSON.parse(String(retrieval.hits_json));
+  assert.ok(hits.every((hit: { stageAttempt: number }) => hit.stageAttempt === 1));
+  for (const hit of hits) hit.stageAttempt = 2;
+  const replaceHits = store.db.prepare("UPDATE knowledge_retrievals SET hits_json = ? WHERE id = ?");
+  replaceHits.run(JSON.stringify(hits), String(retrieval.id));
+  const wrongAttempt = (await assess(cases.slice(0, 1), 2))!;
+  assert.deepEqual(wrongAttempt.results[0]!.trials, ["missing_evidence", "pass", "pass"]);
+  replaceHits.run(String(retrieval.hits_json), String(retrieval.id));
   if (version === 4) {
     const receipt = store.db.prepare("SELECT id, data_json FROM events WHERE run_id = ? AND type = 'business.output.validated'")
       .get(cases[0]!.runs[0]!)!;

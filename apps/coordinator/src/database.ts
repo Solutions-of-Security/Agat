@@ -54,6 +54,7 @@ import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError 
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
 import { chunkTabularKnowledgeText, KNOWLEDGE_CSV_MEDIA_TYPE, KNOWLEDGE_XLSX_MEDIA_TYPE } from "./knowledge-tables.js";
 import type { KnowledgePageLocation, KnowledgeSource, UploadKnowledgeDocumentInput } from "./types.js";
+import { sourcesForAttempts } from "./knowledge-attempts.js";
 import { appendKnowledgeSources } from "./knowledge-citations.js";
 import { BusinessInputValidationError, businessOutputContractDescriptor, businessOutputSystemPrompt, normalizeBusinessInputContract,
   normalizeBusinessOutputContract, reportEvidenceContext, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
@@ -9883,7 +9884,7 @@ export class AgatStore {
     // Fence the writes with a fresh lease, then lock run for marker allocation.
     // Stage-before-run matches lease completion and ordinary run cancellation.
     const currentStage = this.db.prepare(`
-      SELECT id, run_id, agent_id, lease_expires_at FROM stages
+      SELECT id, run_id, agent_id, attempt, lease_expires_at FROM stages
       WHERE node_id = ? AND lease_id = ? AND status = 'running' AND lease_expires_at > ?
       ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}
     `).get(nodeId, leaseId, nowIso()) as Row | undefined;
@@ -9909,8 +9910,9 @@ export class AgatStore {
       .map((hit, index): KnowledgeSearchHit => ({ marker: `K${lastMarker + index + 1}`, ...hit,
         score: Math.round(hit.score * 1_000_000) / 1_000_000 }));
     const retrievalId = randomUUID();
+    const stageAttempt = Number(currentStage.attempt);
     const storedHits = hits.map((hit) => ({
-      marker: hit.marker,
+      stageAttempt, marker: hit.marker,
       score: hit.score,
       excerpt: hit.content.slice(0, 280),
       content: hit.content,
@@ -9936,6 +9938,7 @@ export class AgatStore {
     this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "knowledge.retrieved", `Local RAG выбрал ${hits.length} фрагмент(а) с provenance`, {
       kind: "knowledge",
       retrievalId,
+      stageAttempt,
       querySha256,
       queries: storedQueries,
       hits: storedHits,
@@ -13571,7 +13574,15 @@ export class AgatStore {
     );
   }
 
-  private businessOutputContext(runId: string, projectId: string) {
+  private resultKnowledgeSources(runId: string, projectId: string, validatingStageId?: string) {
+    const history = this.getRunKnowledgeSources(runId, projectId) ?? [];
+    if (!history.length) return [];
+    const stages = this.db.prepare(`SELECT id, attempt FROM stages WHERE run_id = ?
+      AND (status = 'completed' OR (id = ? AND status = 'running'))`).all(runId, validatingStageId ?? null);
+    return sourcesForAttempts(history, stages.map(stage => ({ id: String(stage.id), attempt: Number(stage.attempt) })));
+  }
+
+  private businessOutputContext(runId: string, projectId: string, validatingStageId?: string) {
     const currentSource = this.db.prepare(`
       SELECT k.char_start, k.char_end, k.ordinal, d.id, d.content_sha256, d.original_sha256, d.extraction_state,
         d.extraction_report_json, d.extraction_review_json, d.extraction_revision
@@ -13581,7 +13592,7 @@ export class AgatStore {
         AND d.content_sha256 = ? AND k.content_sha256 = ?
         AND (d.original_sha256 IS NULL OR (d.status = 'ready' AND d.extraction_state IN ('scope_recorded', 'accepted_text')))
     `);
-    const sources = (this.getRunKnowledgeSources(runId, projectId) ?? []).filter((source) => {
+    const sources = this.resultKnowledgeSources(runId, projectId, validatingStageId).filter((source) => {
       const row = currentSource.get(projectId, source.provenance.collectionId, source.provenance.documentId, source.provenance.chunkId,
         source.provenance.documentSha256, source.provenance.chunkSha256) as Row | undefined;
       if (!row) return false;
@@ -13593,15 +13604,13 @@ export class AgatStore {
       try { return JSON.stringify(source.provenance.extraction) === JSON.stringify(this.knowledgeExtractionProvenance(row)); }
       catch { return false; }
     });
-    const markerCounts = new Map<string, number>();
-    for (const source of sources) markerCounts.set(source.marker, (markerCounts.get(source.marker) ?? 0) + 1);
     const run = this.db.prepare(`SELECT r.input, r.knowledge_collection_ids_json, pi.graph_json FROM runs r
       JOIN process_instances pi ON pi.run_id = r.id WHERE r.id = ? AND r.project_id = ?`).get(runId, projectId) as Row | undefined;
     const contract = run && (JSON.parse(String(run.graph_json)) as ProcessGraph).nodes.find(node => node.type === "start")?.config.inputContract;
     return { sources, context: {
       ...reportEvidenceContext(contract, String(run?.input ?? ""), sources, sheet => tableDocuments(this.db, projectId,
         normalizeKnowledgeCollectionIds(parseJson(run?.knowledge_collection_ids_json, [])), sheet, row => this.knowledgeExtractionProvenance(row))),
-      sourceMarkers: new Set(sources.filter((source) => markerCounts.get(source.marker) === 1).map((source) => source.marker)),
+      sourceMarkers: new Set(sources.map(source => source.marker)),
       artifactSha256: (id: string) => {
         if (!this.db.prepare("SELECT id FROM artifacts WHERE id = ? AND run_id = ?").get(id, runId)) return null;
         return String(this.getArtifactDownload(id, projectId)?.artifact.sha256 ?? "");
@@ -13677,7 +13686,7 @@ export class AgatStore {
         try {
           normalizeBusinessOutputContract(selectedOutputContract);
           const projectId = String(stage.project_id);
-          receipt = validateBusinessReportOutput(output, this.businessOutputContext(String(stage.run_id), projectId).context);
+          receipt = validateBusinessReportOutput(output, this.businessOutputContext(String(stage.run_id), projectId, String(stage.id)).context);
           const pinnedContract = shadowActivity.businessOutputContract as { schemaSha256?: string } | undefined;
           if (pinnedContract && pinnedContract.schemaSha256 !== receipt.schemaSha256) {
             // A different schema cannot attest to specific fields or cells.
@@ -17805,7 +17814,7 @@ export class AgatStore {
       "result",
       "text/markdown; charset=utf-8",
       this.processSanitizationState(String(stage.run_id)) ? output
-        : appendKnowledgeSources(output, this.getRunKnowledgeSources(String(stage.run_id), String(project.project_id)) ?? []),
+        : appendKnowledgeSources(output, this.resultKnowledgeSources(String(stage.run_id), String(project.project_id))),
       "result.md",
     );
   }

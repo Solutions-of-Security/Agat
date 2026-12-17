@@ -420,6 +420,10 @@ with make_server(DecisionEngine(Backend()),0) as server:
         assert.equal(stage.metrics.modelCalls, 1);
         const retrieval = verifyRetrieval(trace, stage, ingestion, leaseRecovery && index === 1 ? 2 : 1);
         assert.ok(retrieval.bothSourcesCited); assert.deepEqual(retrieval.unknownMarkers, []);
+        if (leaseRecovery && index > 0) {
+          const accepted = index === 1 ? ["K1", "K2", "K5", "K6"] : ["K1", "K2", "K5", "K6", "K7", "K8"];
+          assert.deepEqual(retrieval.knownCitations.map(hit => hit.marker).sort(), accepted);
+        }
       }
       if (recovering) {
         for (const [id, snapshot] of acceptedStagesBeforeCrash) assert.equal(JSON.stringify(stages.find((stage: any) => stage.id === id)), snapshot);
@@ -428,6 +432,8 @@ with make_server(DecisionEngine(Backend()),0) as server:
         const replacementLeaseId = store.db.prepare("SELECT lease_id FROM stages WHERE id = ?").get(stages[1].id)!.lease_id;
         assert.equal(typeof replacementLeaseId, "string");
         if (leaseRecovery) {
+          const history = store.getRunKnowledgeSources(instance.runId)!.filter(s => s.stageId === stages[1].id);
+          assert.deepEqual(history.map(s => [s.marker, s.stageAttempt]).sort(), [["K3", 1], ["K4", 1], ["K5", 2], ["K6", 2]]);
           assert.notEqual(replacementLeaseId, crashedLeaseId);
           assert.notEqual(stages[1].output, primaryOutputs[1], "The abandoned primary output must not be accepted");
         } else assert.equal(replacementLeaseId, crashedLeaseId, "An accepted stage must retain its completed lease");

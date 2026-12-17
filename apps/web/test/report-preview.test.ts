@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ReportDraft } from "../src/components/ReportDraft.tsx";
 import { draftFormula, reportForApproval, reportRejection, unsavedReport } from "../src/reportPreview.ts";
-import type { AgatEvent, Run, StageApproval } from "../src/types.ts";
+import type { AgatEvent, KnowledgeSource, Run, StageApproval } from "../src/types.ts";
 
 const body = {
   schemaVersion: "business-report.v1", status: "ready", summary: "Total",
@@ -17,7 +17,7 @@ function fixture(payload: unknown = body) {
   const run = { id: "report", process: { processId: "single" }, status: "waiting_approval",
     input: JSON.stringify({schemaVersion: "report-request.v2", question: "Total?", period: "July",
       requirements: ["Cite sources"], requiredSourceTerms: ["Central"]}),
-    stages: [{id: "author", processNodeId: "reviewer", kind: "agent", status: "completed", output},
+    stages: [{id: "author", attempt: 1, position: 0, processNodeId: "reviewer", kind: "agent", status: "completed", output},
       {id: "check", processNodeId: "approval", kind: "approval", status: "waiting_approval"}] } as Run;
   const approval: StageApproval = { kind: "stage", runId: run.id, stageId: "check", input: output,
     agentName: "Check", runName: "Report", summary: "Confirm" };
@@ -115,4 +115,17 @@ test("a table preview requires both a complete comparison and exactly one calcul
   for (const change of [{ period: "July" }, { table: null }, { schemaVersion: "report-request.v4" }, { table: { ...comparison.table, group: "" } }]) {
     assert.equal(reportForApproval({ ...run, input: JSON.stringify({ ...comparison, ...change }) }, approval), null);
   }
+});
+
+test("draft links reject abandoned attempts even on a previously queued approval", () => {
+  const { run, approval } = fixture();
+  const source = { marker: "K2", stageId: "author", retrievalId: "r", provenance: {
+    projectId: "p", documentId: "doc", documentName: "doc", chunkId: "c", documentSha256: "a".repeat(64),
+  } } as KnowledgeSource;
+  const render = (sources: KnowledgeSource[]) => renderToStaticMarkup(createElement(ReportDraft, { run, approval, sources }));
+  assert.match(render([source]), /href="#knowledge/);
+  run.stages[0]!.attempt = 2;
+  assert.doesNotMatch(render([source]), /href="#knowledge/);
+  assert.doesNotMatch(render([{ ...source, stageAttempt: 1 }]), /href="#knowledge/);
+  assert.match(render([{ ...source, stageAttempt: 2 }]), /href="#knowledge/);
 });

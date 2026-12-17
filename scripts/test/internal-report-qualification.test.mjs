@@ -25,10 +25,10 @@ function sourceExport() {
 }
 function traceFixture() {
   return { truncated: false, run: { stages: Object.values(installation.agentIds).map((id) => ({ id: `stage-${id}`,
-    status: "completed", agent: { id, model: "qwen3:8b" }, metrics: { model: "qwen3:8b", modelCalls: 1 }, output: golden })) },
-  events: Object.values(installation.agentIds).map((id) => ({ type: "knowledge.retrieved", stageId: `stage-${id}`,
+    status: "completed", attempt: 1, agent: { id, model: "qwen3:8b" }, metrics: { model: "qwen3:8b", modelCalls: 1 }, output: golden })) },
+  events: Object.values(installation.agentIds).map((id, position) => ({ type: "knowledge.retrieved", stageId: `stage-${id}`,
     data: { queries: [{ embeddingModel: "embeddinggemma", collectionIds: ["collection"], dimensions: 768, vectorSha256: "a".repeat(64) }],
-      hits: fixture.sources.map((source, index) => ({ marker: `K${index + 1}`, score: 0.8, content: source.content.trim(),
+      hits: fixture.sources.map((source, index) => ({ marker: `K${position * 2 + index + 1}`, score: 0.8, content: source.content.trim(),
         provenance: { sourceUri: source.uri, collectionId: "collection", documentSha256: sha256(source.content.trim()),
           chunkId: `chunk-${index}`, chunkSha256: sha256(source.content.trim()) } })) } })) };
 }
@@ -71,8 +71,19 @@ test("ingestion fails for changed content, missing or incompatible embeddings", 
 test("citations must resolve to both ingested sources on each real model stage", () => {
   const ingested = validateIngestion(sourceExport(), installation, fixture, 768);
   assert.equal(validateCitations(traceFixture(), installation, ingested, "qwen3:8b").length, 3);
+  const grouped = traceFixture();
+  grouped.run.stages[0].output = "Сводка [K1, K2 / K1]";
+  grouped.run.stages[0].attempt = 2;
+  grouped.events[0].data.stageAttempt = 2;
+  for (const hit of grouped.events[0].data.hits) hit.stageAttempt = 2;
+  assert.deepEqual(validateCitations(grouped, installation, ingested, "qwen3:8b")[0].markers, ["K1", "K2"]);
   for (const mutate of [
+    (trace) => { trace.run.stages[0].attempt = 2; },
+    (trace) => { trace.events[0].data.stageAttempt = 2; },
+    (trace) => { trace.events[0].data.hits[0].stageAttempt = 2; },
+    (trace) => { trace.events[1].data.hits[0].marker = "K1"; },
     (trace) => { trace.run.stages[2].output += " [K999]"; },
+    (trace) => { trace.run.stages[2].output += " [K1 / K2, K999]"; },
     (trace) => { trace.run.stages[2].output = "Нет ссылок"; },
     (trace) => { trace.run.stages[2].output = "Один источник [K1]"; },
     (trace) => { trace.events[0].data.hits[0].provenance.collectionId = "foreign"; },
