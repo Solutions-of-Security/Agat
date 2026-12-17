@@ -1,10 +1,12 @@
 """Bounded worker HTTP in disposable owned processes."""
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import threading
@@ -49,7 +51,11 @@ def watch_parent(arguments: list[str]) -> None:
 
 class HttpResponseError(RuntimeError):
     def __init__(self, status: int, detail: str, endpoint_name: str) -> None:
-        super().__init__(f"{endpoint_name} endpoint returned HTTP {status}: {detail[:1000]}")
+        # A provider can echo prompts, document text and credentials in its
+        # error body. Only the coordinator API has structured error details.
+        if endpoint_name in {"Embedding", "Model"}:
+            detail = ""
+        super().__init__(f"{endpoint_name} endpoint returned HTTP {status}" + (f": {detail[:1000]}" if detail else ""))
         self.status, self.detail = status, detail
 
 
@@ -163,10 +169,26 @@ def _fetch(request: dict) -> bytes:
         return body
     except urllib.error.HTTPError as error:
         with error:
-            detail = error.read(request["maxErrorBytes"]).decode("utf-8", errors="replace")
+            try:
+                detail = error.read(request["maxErrorBytes"]).decode("utf-8", errors="replace")
+            except (http.client.HTTPException, OSError, ValueError):
+                if endpoint_name not in {"Embedding", "Model"}:
+                    raise
+                detail = ""  # Keep the known status even if the body broke in transit.
         raise HttpResponseError(error.code, detail, endpoint_name) from error
     except urllib.error.URLError as error:
+        if endpoint_name in {"Embedding", "Model"}:
+            # Keep stable diagnostics without interpolating arbitrary remote text.
+            reason = ("CERTIFICATE_VERIFY_FAILED" if isinstance(error.reason, ssl.SSLCertVerificationError)
+                      else "connection refused" if isinstance(error.reason, ConnectionRefusedError)
+                      else "timeout" if isinstance(error.reason, TimeoutError) else "")
+            raise RuntimeError(f"{endpoint_name} endpoint unavailable" + (f": {reason}" if reason else "")) from error
         raise RuntimeError(f"{endpoint_name} endpoint unavailable: {error.reason}") from error
+    except (http.client.HTTPException, ValueError) as error:
+        # BadStatusLine and malformed redirects can include untrusted bytes.
+        if endpoint_name in {"Embedding", "Model"}:
+            raise RuntimeError(f"Unexpected {endpoint_name.lower()} HTTP response") from error
+        raise
 
 
 def main() -> None:

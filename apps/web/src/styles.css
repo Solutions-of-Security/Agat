@@ -474,12 +474,12 @@
 }
 
 .run-wizard__summary strong {
-  overflow: hidden;
   color: var(--text);
   font-size: 14px;
   font-weight: 570;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .run-wizard__choice {
@@ -735,6 +735,15 @@
     font-size: 14px;
   }
 
+  .run-wizard__choice-grid--mode {
+    grid-template-columns: minmax(0, 1.48fr) minmax(0, .75fr) minmax(0, 1.2fr);
+  }
+
+  .run-wizard__choice-grid span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
   .run-wizard__choice-grid--two label {
     flex-direction: column;
   }
@@ -756,6 +765,18 @@
   .run-wizard__actions .button--primary {
     flex: 1;
   }
+}
+
+@media (max-width: 369px) {
+  .run-wizard__choice-grid--mode {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .run-wizard__choice-grid--mode label + label {
+    border-left: 1px solid var(--line);
+    border-top: 0;
+  }
+  .run-wizard__choice-grid--mode label:first-child { border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+  .run-wizard__choice-grid--mode label:last-child { border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
 }
 
 /* MCP gateway */
@@ -10206,6 +10227,7 @@ body {
 .run-summary__state small {
   max-width: 520px;
   color: var(--muted-strong);
+  font-size: 14px;
   line-height: 1.45;
 }
 
@@ -10286,12 +10308,11 @@ body {
 
 .run-summary__metrics dd {
   margin: 0;
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--text);
   font-size: 18px !important;
   font-weight: 680;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .run-summary__actions {
@@ -10398,6 +10419,7 @@ body {
 }
 
 .run-result > pre {
+  font-size: 14px;
   max-height: 230px;
   margin: 0;
   padding: 16px;
@@ -10702,7 +10724,6 @@ body {
 
   .run-result > pre {
     max-height: 320px;
-    font-size: 12px;
   }
 
   .run-technical > summary {

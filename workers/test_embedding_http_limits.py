@@ -112,6 +112,13 @@ class EmbeddingHttpLimitTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "response exceeds"):
                 self.client(url).embed("local", ["input"])
 
+    def test_invalid_embedding_and_http_errors_do_not_echo_the_source(self) -> None:
+        for status, expected in [(200, "Unexpected embedding response"), (503, "Embedding endpoint returned HTTP 503")]:
+            with self.subTest(status=status), embedding_endpoint(b'{"error":"private-source"}', status=status) as (url, *_):
+                with self.assertRaisesRegex(RuntimeError, expected) as caught:
+                    self.client(url).embed("local", ["input"])
+                self.assertNotIn("private-source", str(caught.exception))
+
     def test_error_prefix_does_not_wait_for_an_unfinished_body(self) -> None:
         for chunked in (False, True):
             with self.subTest(chunked=chunked), embedding_endpoint(b"\xff" * 2048, status=500, chunked=chunked, hold_after=256) as (url, sent, release, _requests), patch.object(agat_worker, "MAX_EMBEDDING_ERROR_BYTES", 64, create=True):

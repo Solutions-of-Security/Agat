@@ -7,6 +7,7 @@ import {
   buildApprovalInboxItems,
   filterApprovalInboxItems,
   formatApprovalDeadline,
+  previousAgentAnswers,
 } from "../src/approvalInbox.ts";
 import { buildNotifications } from "../src/notifications.ts";
 import type { AgatEvent, Approval, Overview } from "../src/types.ts";
@@ -171,4 +172,23 @@ test("история формы сохраняет схему и ответы о
   assert.ok(resolved.approval.kind === "stage");
   assert.deepEqual(resolved.approval.form, form);
   assert.equal(resolved.kindLabel, "Ввод данных");
+});
+
+test("approval shows only completed outputs before this exact waiting agent, in dispatch order", () => {
+  const stage = (id: string, position: number, output: string | null, status: string = "completed") =>
+    ({ id, position, output, status, kind: "agent", processNodeId: null, agent: { name: id } });
+  const chain = { ...run, process: null, input: "Question", stages: [
+    stage("later", 5, "later"), stage("other", 2, "second"), stage("rejected", 1, "unusable", "failed"),
+    stage("stage-2", 4, null, "waiting_approval"), stage("first", 0, "first"), stage("empty", 3, ""),
+  ] } as Overview["runs"][number];
+  assert.deepEqual(previousAgentAnswers(stageApproval, chain), [
+    { id: "first", name: "first", output: "first" }, { id: "other", name: "other", output: "second" },
+  ]);
+  assert.equal(chain.stages[0]?.id, "later");
+  assert.deepEqual(previousAgentAnswers(mcpApproval, chain), []);
+  assert.deepEqual(previousAgentAnswers(stageApproval, { ...chain, id: "another-run" }), []);
+  assert.deepEqual(previousAgentAnswers(stageApproval, { ...chain, process: { instanceId: "i", name: "P", processId: "p", version: 1 } }), []);
+  assert.deepEqual(previousAgentAnswers(stageApproval, { ...chain, dataPolicy: {} as NonNullable<typeof chain.dataPolicy> }), []);
+  assert.deepEqual(previousAgentAnswers(stageApproval, { ...chain, stages: chain.stages.filter(item => item.id !== "stage-2") }), []);
+  assert.deepEqual(previousAgentAnswers(stageApproval), []);
 });

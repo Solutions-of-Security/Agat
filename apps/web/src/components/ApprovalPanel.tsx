@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 
-import { formatApprovalDeadline, formatApprovalWait, type ApprovalInboxItem } from "../approvalInbox";
+import { formatApprovalDeadline, formatApprovalWait, previousAgentAnswers, type ApprovalInboxItem } from "../approvalInbox";
 import { ReportDraft } from "./ReportDraft";
 import type { AgatEvent, ApprovalDecisionInput, KnowledgeSource, ProcessFormData, Run } from "../types";
 import { prepareProcessFormData } from "../processForms";
@@ -87,6 +87,7 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
 
   const { approval } = item;
   const resolved = item.status !== "pending";
+  const answers = resolved ? [] : previousAgentAnswers(approval, run);
 
   async function submit(decision: "approve" | "reject") {
     if (!item || busy || submitting.current) return;
@@ -164,7 +165,18 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
           <h3>Почему это риск</h3>
           <p>{item.riskReason}</p>
         </section>
-        {approval.kind === "stage" && approval.input ? <details className="approval-form-input"><summary>Данные предыдущего шага</summary><pre>{approval.input}</pre></details> : null}
+        {approval.kind === "stage" && approval.input ? (
+          <details className="approval-form-input">
+            <summary>{run?.process === null ? "Исходная задача" : "Входные данные шага"}</summary>
+            <pre>{approval.input}</pre>
+          </details>
+        ) : null}
+        {answers.map(answer => (
+          <details key={answer.id} className="approval-form-input">
+            <summary>Ответ агента «{answer.name}»</summary>
+            <pre>{answer.output}</pre>
+          </details>
+        ))}
       </div>
 
       {approval.kind === "mcp_tool" ? (

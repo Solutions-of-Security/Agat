@@ -146,6 +146,7 @@ PostgreSQL и S3, а также Temporal с SQLite и PostgreSQL. Итогова
 | Проверка | Команда | Руководство |
 | --- | --- | --- |
 | Ollama и локальный RAG | `npm run test:ollama-rag` | [Local RAG](./local-rag-and-memory.md) |
+| Мастер, два агента и решение в браузере | `npm run test:ollama-run-ui` | [Проверка с локальной моделью](./local-rag-and-memory.md#браузерный-запуск-с-двумя-агентами) |
 | Защищённый ответ и повторный поиск | `npm run test:ollama-routing` | [Проверка маршрутов](./request-data-routing/validation.md) |
 | PostgreSQL и несколько coordinator | `npm run fleet:test-ha-postgres` | [Fleet и HA](./fleet-ha-1.7.md) |
 | Миграция SQLite → PostgreSQL | `npm run fleet:test-state-migration` | [Миграция данных](./sqlite-postgresql-migration.md) |

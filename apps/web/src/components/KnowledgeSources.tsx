@@ -8,11 +8,12 @@ export function KnowledgeLinkedOutput({ text, sources }: { text: string; sources
     : part.text)}</pre>;
 }
 
-export function KnowledgeSources({ sources, stages }: { sources: KnowledgeSource[]; stages: Stage[] }) {
+export function KnowledgeSources({ sources, stages, history = false }: { sources: KnowledgeSource[]; stages: Stage[]; history?: boolean }) {
   if (!sources.length) return null;
-  return <section className="knowledge-sources" aria-label="Источники результата">
-    <h4>Источники Knowledge</h4>
-    <p>Фрагменты, переданные модели. Откройте документ, чтобы проверить выводы отчёта.</p>
+  return <section className="knowledge-sources" aria-label={history ? "История поиска" : "Источники результата"}>
+    <h4>{history ? "История поиска" : "Источники Knowledge"}</h4>
+    <p>{history ? "Здесь собраны найденные фрагменты. Один и тот же фрагмент может встречаться в нескольких попытках."
+      : "Фрагменты, переданные модели. Откройте документ, чтобы проверить выводы отчёта."}</p>
     {sources.map((source) => <details key={`${source.retrievalId}:${source.marker}`}>
       <summary><span>[{source.marker}] </span><a href={knowledgeSourceHref(source)}>{source.provenance.documentName} · {knowledgeSourceLocation(source)}</a>
         <small>Этап: {stages.find((stage) => stage.id === source.stageId)?.agent.name ?? source.stageId}</small></summary>
