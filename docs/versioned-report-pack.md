@@ -147,7 +147,7 @@ PostgreSQL сериализует install/activate блокировкой стр
 
 Перед запуском нового PostgreSQL runtime нужно применить текущую
 [отдельную schema/admission Job](./postgresql-migration-job-runtime-role.md).
-Изменения схемы выполняются отдельным заданием. Для этой версии требуется схема 39.
+Изменения схемы выполняются отдельным заданием. Для этой версии требуется схема 40.
 SQLite обновляет schema существующим transactional initializer. Offline state
 migrator переносит новую таблицу вместе с прежними process IDs/manifests.
 

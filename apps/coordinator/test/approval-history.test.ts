@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { AgatStore } from "../src/database.js";
+import { AgatStore, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 
 function decision(i: number, projectId = "default") {
   const mcp = i % 3 === 0;
@@ -120,7 +120,7 @@ test("upgrading a schema 38 file adds a project index and preserves old approval
     old.close();
     const upgraded = new AgatStore(filename, { seedDemo: false });
     try {
-      assert.equal(upgraded.db.prepare("PRAGMA user_version").get()?.user_version, 39);
+      assert.equal(upgraded.db.prepare("PRAGMA user_version").get()?.user_version, POSTGRES_SCHEMA_VERSION);
       const plan = upgraded.db.prepare(`
         EXPLAIN QUERY PLAN SELECT id, data_json FROM events WHERE project_id = ?
         AND type = 'approval.decision.recorded' AND id < ? ORDER BY id DESC LIMIT ?

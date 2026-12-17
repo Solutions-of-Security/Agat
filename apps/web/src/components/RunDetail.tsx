@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api } from "../lib/api";
+import { activeProjectId } from "../lib/auth";
 import { knowledgeReport } from "../knowledge";
 import { sanitizedFileDownload, sanitizationWarnings, type SanitizedFileDownload } from "../sanitizedFileDownloads";
 import { KnowledgeLinkedOutput, KnowledgeSources } from "./KnowledgeSources";
@@ -507,6 +508,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 
 interface RunDetailProps {
   projectId?: string;
+  usageEnabled?: boolean;
   canPrepareEval?: boolean;
   canSaveReportFacts?: boolean;
   onReportRun?: (runId: string) => Promise<void>;
@@ -527,8 +529,21 @@ interface RunDetailProps {
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }
 
+// Mounted inside the same suspense boundary as the selected report. A
+// background refresh or a failed formatted view is not an opening.
+function ReportOpening({ artifactId, project }: { artifactId: string; project: string }) {
+  useEffect(() => {
+    if (activeProjectId() !== project) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    void api.reportUsageOpen(artifactId, controller.signal).catch(() => {}).finally(() => clearTimeout(timer));
+  }, [artifactId, project]);
+  return null;
+}
+
 export function RunDetail({
   projectId = "default",
+  usageEnabled,
   canPrepareEval = false,
   canSaveReportFacts,
   onReportRun,
@@ -558,6 +573,7 @@ export function RunDetail({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [outputView, setOutputView] = useState<"source" | "formatted">("source");
+  const [opened, setOpened] = useState<{ project: string; run: string; stage: string; attempt: number } | null>(null);
   const [officeFiles, setOfficeFiles] = useState<{ runId: string; artifacts: Artifact[]; error: string | null } | null>(null);
   const [officeRetry, setOfficeRetry] = useState(0);
   const [officeAction, setOfficeAction] = useState<{ runId: string; key: string; busy: boolean; error: string | null } | null>(null);
@@ -600,7 +616,8 @@ export function RunDetail({
     setTraceError(null);
     setDownloadError(null);
     setOutputView("source");
-  }, [runId]);
+    setOpened(null);
+  }, [runId, projectId]);
 
   useEffect(() => {
     if (!runId || (!technicalOpen && !requiresFileArtifact)) return;
@@ -656,6 +673,15 @@ export function RunDetail({
     : null;
   const draft = unsavedReport(detailedRun);
   const result = draft ? null : finalOutput(detailedRun);
+  const resultStage = usageEnabled && result && detailedRun.status === "completed"
+    ? [...detailedRun.stages].reverse().find(stage => stage.output === result)?.id : undefined;
+  const markOpening = resultStage && reportArtifact?.stageId === resultStage && opened?.project === projectId
+    && opened.run === runId && opened.stage === resultStage
+    ? <ReportOpening key={opened.attempt} artifactId={reportArtifact.id} project={projectId} /> : null;
+  function selectOutput(view: "source" | "formatted") {
+    setOpened(last => resultStage && runId ? { project: projectId, run: runId, stage: resultStage, attempt: (last?.attempt ?? 0) + 1 } : null);
+    setOutputView(view);
+  }
   const reportNotice = draft && (detailedRun.status === "waiting_approval" ? "Отчёт ожидает согласования."
     : detailedRun.status === "failed" || detailedRun.status === "cancelled" ? "Итоговый отчёт не создан."
     : "Отчёт готовится.");
@@ -760,6 +786,7 @@ export function RunDetail({
 
   function openResult() {
     const resultPanel = document.getElementById("run-result");
+    if (resultPanel) selectOutput(outputView);
     resultPanel?.scrollIntoView({ behavior: "smooth", block: "center" });
     resultPanel?.focus({ preventScroll: true });
   }
@@ -897,14 +924,15 @@ export function RunDetail({
         </Suspense></ReportDecisionBoundary> : null}
         {result ? <>
           <div className="run-result__view" role="group" aria-label="Представление результата">
-            <button className="button button--secondary" type="button" aria-pressed={outputView === "source"} onClick={() => setOutputView("source")}>Исходный текст</button>
-            <button className="button button--secondary" type="button" aria-pressed={outputView === "formatted"} onClick={() => setOutputView("formatted")}>Форматированный</button>
+            <button className="button button--secondary" type="button" aria-pressed={outputView === "source"} onClick={() => selectOutput("source")}>Исходный текст</button>
+            <button className="button button--secondary" type="button" aria-pressed={outputView === "formatted"} onClick={() => selectOutput("formatted")}>Форматированный</button>
           </div>
           {outputView === "formatted" ? <ReportFormatBoundary key={run.id} text={result} sources={sources}>
             <Suspense fallback={<p role="status">Готовим форматированный результат…</p>}>
               <ReportMarkdown text={result} sources={sources} />
+              {markOpening}
             </Suspense>
-          </ReportFormatBoundary> : <KnowledgeLinkedOutput text={result} sources={sources} />}
+          </ReportFormatBoundary> : <><KnowledgeLinkedOutput text={result} sources={sources} />{markOpening}</>}
         </> : draft ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
         {sourceLoading ? <p role="status">Загружаем источники…</p> : null}
         {sourceState?.runId === run.id && sourceState.error ? <p role="alert">Источники недоступны: {sourceState.error} <button type="button" onClick={() => setSourceRetry((value) => value + 1)}>Повторить загрузку источников</button></p> : null}

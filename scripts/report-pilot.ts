@@ -1,3 +1,4 @@
+import { productUsageMetrics, usageWindow } from "../apps/coordinator/src/product-usage-metrics.js";
 import { assessReports } from "./lib/report-pilot-eval.js";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -16,10 +17,12 @@ const help = `npm run report:pilot -- COMMAND
   backup STATE VAULT NEW_SNAPSHOT --stopped
   upgrade|restore|rollback SNAPSHOT SHA256 VAULT NEW_STATE --stopped
   id | collection NAME EMBEDDING | upload COLLECTION FILE
-  install [--single|--table] MODEL COLLECTION... | activate VERSION EXPECTED_ACTIVE_SHA256 | health
+  install [--single|--table] [--usage REQUEST_UUID] MODEL COLLECTION... | activate VERSION EXPECTED_ACTIVE_SHA256 | health
   start REQUEST_UUID REQUEST.json | repeat REQUEST_UUID REQUEST.json PREVIOUS.json
   status RUN | inspect RUN NEW_PRIVATE_FILE | approve STAGE | reject STAGE REASON_FILE
   decide REQUEST_UUID ARTIFACT SHA256 REVISION accepted|rework_requested [REASON_FILE]
+  usage-start VERSION REQUEST_UUID | usage SAMPLE COHORT_UUID|- FROM TO AS_OF TIME_ZONE
+  usage-open ARTIFACT_UUID | usage-snapshot FILE.json
   metrics | assess CASES.json | remember PREVIOUS.json CLAIM_ID TTL_SECONDS | forget MEMORY_ID
 См. docs/report-pilot.md. Адрес и ключ читаются из окружения клиента Agat.`;
 const usage = () => new Error(help);
@@ -62,6 +65,10 @@ async function launch(kind: string, args: string[]) {
       AGAT_AUTH_MODE: "local", AGAT_DEPLOYMENT_PROFILE: "lite", AGAT_MCP_ENABLED: "false",
       AGAT_A2A_ENABLED: "false", AGAT_CREDENTIALS_KEY: readSecret(vault!, "credentials.key"),
       AGAT_REPORT_PILOT_KEY: readSecret(vault!, "participant.key") });
+    for (const name of ["SAMPLE", "PROJECT", "COHORT_ID", "PARTICIPANTS"]) {
+      const key = "AGAT_REPORT_USAGE_" + name;
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
   } else {
     Object.assign(env, { AGAT_COORDINATOR_URL: origin, AGAT_WORKER_NAME: "report-pilot",
       AGAT_MODEL_BASE_URL: localModelUrl(args[4]),
@@ -83,7 +90,7 @@ async function launch(kind: string, args: string[]) {
 
 export async function reportPilot(args: string[], supplied?: AgatApiClient): Promise<unknown> {
   const [command, ...rest] = args;
-  const offline = !command || ["help", "--help", "id", "init", "serve", "worker", "upgrade", "backup", "restore", "rollback"].includes(command);
+  const offline = !command || ["help", "--help", "id", "init", "serve", "worker", "upgrade", "backup", "restore", "rollback", "usage-snapshot"].includes(command);
   const api = supplied ?? (offline ? new AgatApiClient() : client());
   const [first, second, third, fourth, fifth, sixth] = rest as [string, string, string, string, string, string];
   const count = (n: number) => { if (rest.length !== n || rest.some(x => !x)) throw usage(); };
@@ -94,7 +101,32 @@ export async function reportPilot(args: string[], supplied?: AgatApiClient): Pro
   const get = <T>(route: string) => api.request("GET", route) as Promise<T>;
   const post = <T>(route: string, value: unknown) => api.request("POST", route, value) as Promise<T>;
   const catalog = () => get<{activeInstallation: ProcessPackInstallation | null}>("/process-packs");
+  const usagePath = "/process-packs/internal-report/usage";
   switch (command) {
+    case "usage-start": {
+      count(2);
+      if (!["2", "3", "4"].includes(first)) throw usage();
+      return post(usagePath + "/start", { requestId: id(second), entryPoint: "pack",
+        manifestSha256: getInternalReportPack(Number(first)).manifestSha256 });
+    }
+    case "usage-open": count(1); return post(usagePath + "/open", { artifactId: id(first) });
+    case "usage": {
+      count(6);
+      const filters = { sample: first, cohortId: second === "-" ? null : second,
+        from: third, to: fourth, asOf: fifth, timeZone: sixth };
+      usageWindow({ ...filters, projectId: "selected" });
+      return get(usagePath + "?" + new URLSearchParams({ ...filters, cohortId: filters.cohortId ?? "" }));
+    }
+    case "usage-snapshot": {
+      count(1);
+      let packet;
+      try { packet = JSON.parse(file(first, 12 * 1024 * 1024).toString("utf8")); }
+      catch { throw new Error("Не удалось прочитать JSON со снимком событий"); }
+      if (!packet || typeof packet !== "object" || Object.keys(packet).sort().join(",") !== "events,window") {
+        throw new Error("Ожидаются только окно наблюдения и события");
+      }
+      return { source: "provided_snapshot", ...productUsageMetrics(packet.events, usageWindow(packet.window)) };
+    }
     case "id": count(0); return randomUUID();
     case "init": count(2); return initPilot(first, second);
     case "serve": count(3); return launch(command, rest);
@@ -140,11 +172,13 @@ export async function reportPilot(args: string[], supplied?: AgatApiClient): Pro
     }
     case "install": {
       const version = first === "--table" ? 4 : first === "--single" ? 3 : 2;
-      const [model, ...collections] = version === 2 ? rest : rest.slice(1);
+      const options = version === 2 ? rest : rest.slice(1);
+      const usageRequestId = options[0] === "--usage" ? id(options[1]!) : undefined;
+      const [model, ...collections] = options.slice(usageRequestId ? 2 : 0);
       if (!model || model.startsWith("--") || !collections.length || collections.length > 20) throw usage();
       const pack = getInternalReportPack(version);
       const result = await post<ProcessPackPreview>("/process-packs/internal-report/install", { version: pack.version,
-        manifestSha256: pack.manifestSha256, model, knowledgeCollectionIds: collections.map(id) });
+        manifestSha256: pack.manifestSha256, model, knowledgeCollectionIds: collections.map(id), usageRequestId });
       return { processId: result.installation?.processId, installed: result.installation?.version, active: result.activeInstallation?.version,
         activeSha256: result.activeInstallation?.manifestSha256, ready: result.preflight.runnableNow,
         blockers: result.preflight.blockers.map(b => b.code) };

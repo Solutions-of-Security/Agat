@@ -1598,6 +1598,8 @@ export interface ModelRegistry {
 }
 export interface Overview {
   reportPack?: import("./processPacks").ProcessPackInstallation | null;
+  reportUsageEnabled?: boolean;
+  reportOpeningEnabled?: boolean;
   modelConnections?: ModelConnection[];
   deployment?: import("../../coordinator/src/deployment-contract").DeploymentSnapshot;
   generatedAt: string;

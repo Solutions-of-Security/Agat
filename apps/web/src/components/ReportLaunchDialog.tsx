@@ -5,9 +5,9 @@ import { ActiveReportTask } from "./ActiveReportTask";
 import { Icon } from "./Icon";
 import { ReportMetrics } from "./ReportMetrics";
 
-export function ReportLaunchDialog({ installation, collections, roles, projectId, canViewMetrics, onRun, onClose }: {
+export function ReportLaunchDialog({ installation, collections, roles, projectId, canViewMetrics, onRun, onClose, usageEnabled }: {
   installation: ProcessPackInstallation; collections: KnowledgeCollection[]; roles: AgatRole[]; projectId: string; canViewMetrics: boolean;
-  onRun?: (runId: string) => Promise<void>; onClose: () => void;
+  onRun?: (runId: string) => Promise<void>; onClose: () => void; usageEnabled?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const names = new Map(collections.map(c => [c.id, c.name]));
@@ -30,7 +30,7 @@ export function ReportLaunchDialog({ installation, collections, roles, projectId
       {!supported ? <p role="alert">Для этой версии отчёта обновите приложение.</p> : onRun ? <>
         {missing ? <p role="alert">Часть коллекций недоступна. Обратитесь к проектировщику.</p>
           : <p className="report-launch__sources">Источники · {sources.join(", ")}</p>}
-        <ActiveReportTask projectId={projectId} installation={installation} roles={roles} open disabled={missing} onRecover={onClose}
+        <ActiveReportTask projectId={projectId} installation={installation} roles={roles} open disabled={missing} onRecover={onClose} usageEnabled={usageEnabled}
           onRun={async id => { await onRun(id); onClose(); }} />
       </> : null}
     </form>

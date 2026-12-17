@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { activeProjectId } from "../lib/auth";
+import { reportObservation } from "../reportUsage";
 import { api } from "../lib/api";
 import type { AgatRole, KnowledgeCollection } from "../types";
 import { isDocumentReportVersion, type ProcessPackCatalog, type ProcessPackHistoryEntry, type ProcessPackPreview } from "../processPacks";
@@ -40,6 +42,10 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
   const modelLabel = single ? "Локальная модель автора отчёта" : "Локальная модель для трёх ролей";
   const canManage = roles.some(role => role === "admin" || role === "designer");
   const canExecute = canManage || roles.includes("operator");
+  const [project] = useState(activeProjectId);
+  const usage = useMemo(() => catalog?.usageEnabled && ownDocuments && canExecute && pack
+    ? reportObservation(project, pack.manifestSha256, undefined, "pack", api.reportUsageStart, activeProjectId)
+    : undefined, [catalog?.usageEnabled, ownDocuments, canExecute, project, pack?.manifestSha256]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -64,15 +70,18 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
     const controller = new AbortController();
     setResponse(null); setError(null);
     if (!pack || !canPreview) return () => controller.abort();
-    void api.previewProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256, model,
-      ...(ownDocuments ? { knowledgeCollectionIds: collectionIds } : {}) }, controller.signal).then(value => {
+    void (async () => {
+      const usageRequestId = usage?.started() ? await usage.ensure() : undefined;
+      if (controller.signal.aborted || project !== activeProjectId()) return;
+      const value = await api.previewProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256, model,
+        ...(ownDocuments ? { knowledgeCollectionIds: collectionIds, usageRequestId } : {}) }, controller.signal);
       if (!controller.signal.aborted) {
         setResponse({ key, value });
         setCatalog(current => current ? { ...current, activeInstallation: value.activeInstallation } : current);
       }
-    }).catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Проверка пакета недоступна"); });
+    })().catch((cause: unknown) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Проверка пакета недоступна"); });
     return () => controller.abort();
-  }, [key]);
+  }, [key, usage, project]);
 
   function selectVersion(nextVersion: number) {
     const next = releases.find(release => release.version === nextVersion);
@@ -94,8 +103,12 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
   async function install() {
     if (!pack || !preview || busy) return;
     setBusy(true); setError(null);
-    try { applyPreview(await api.installProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256, model,
-      ...(ownDocuments ? { knowledgeCollectionIds: collectionIds } : {}) })); }
+    try {
+      const usageRequestId = await usage?.ensure();
+      if (project !== activeProjectId()) return;
+      applyPreview(await api.installProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256, model,
+        ...(ownDocuments ? { knowledgeCollectionIds: collectionIds, usageRequestId } : {}) }));
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Установка не завершена. Обновите список и повторите."); }
     finally { setBusy(false); }
   }
@@ -132,7 +145,8 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
       <section><h4>Роли в пакете</h4><ul>{pack.roles.map(role => <li key={role.id}><strong>{role.name}</strong><p>{role.responsibility}</p></li>)}</ul></section>
       <section><h4>Знания и инструменты</h4><p>{pack.knowledge.description}</p><ul>{pack.knowledge.documents.map(document => <li key={document.sourceUri}>{document.name}</li>)}</ul><ul>{pack.tools.map(tool => <li key={tool.id}><strong>{tool.name}.</strong> {tool.requirement}</li>)}</ul></section>
     </div>
-    {ownDocuments ? <fieldset className="process-pack__sources" disabled={busy || Boolean(installation)}><legend>Документы для отчёта</legend>
+    {ownDocuments ? <fieldset className="process-pack__sources" disabled={busy || Boolean(installation)}
+      onChangeCapture={() => { if (!usage?.started()) void usage?.ensure(); }}><legend>Документы для отчёта</legend>
       <p>Выберите от 1 до 20 коллекций текущего проекта.</p>
       {collections.length ? collections.map(collection => <label key={collection.id} className="process-pack__collection">
         <input type="checkbox" checked={collectionIds.includes(collection.id)} onChange={event => setCollectionIds(current => event.target.checked ? [...current, collection.id].sort() : current.filter(id => id !== collection.id))} />
@@ -164,7 +178,7 @@ export function ProcessPackInstaller({ roles, onClose, onInstalled, onRun }: {
       ? <ReportMetrics key={installation.processId} processId={installation.processId} /> : null}
     {installation && canExecute ? ownDocuments
       ? <ReportTaskForm key={`${installation.processId}:${selectedIsActive}`} installation={installation} tracked={selectedIsActive}
-          preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} />
+          preflight={preview?.preflight ?? null} disabled={busy} onRun={onRun} observation={usage} />
       : <section className="process-pack__request" aria-label="Задание для отчёта">
         <h4>Учебный пример</h4>
         <div className="dialog-actions"><label className="field"><span>Режим запуска примера</span><select value={startMode} disabled={busy} onChange={event => setStartMode(event.target.value as "now" | "queue")}><option value="now">Выполнить сейчас</option><option value="queue">Ожидать готовности в очереди</option></select></label>

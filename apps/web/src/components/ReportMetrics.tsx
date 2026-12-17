@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { pilotRate, type ReportTaskMetrics } from "../reportTasks";
+import { ReportUsage } from "./ReportUsage";
 
 function Metrics({ data }: { data: ReportTaskMetrics }) {
   const duration = data.p95CompletedMs === null ? "Нет данных"
@@ -41,9 +42,9 @@ export function ReportMetrics({ processId }: { processId: string }) {
     });
     return () => controller.abort();
   }, [open, attempt, processId]);
-  return <details className="report-metrics" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <><details className="report-metrics" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Показатели пилота</summary>
     {error ? <p role="alert">{error}</p> : data ? <Metrics data={data} /> : <p role="status">Загружаем показатели…</p>}
     <button className="button button--secondary" type="button" disabled={!error && !data} onClick={() => setAttempt(n => n + 1)}>Обновить показатели</button>
-  </details>;
+  </details><ReportUsage /></>;
 }
