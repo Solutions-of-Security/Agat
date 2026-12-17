@@ -35,7 +35,7 @@ test("one process moves between a worker and a server connection and back", asyn
   const server = http.createServer(async (req,res) => {
     for await (const part of req) body += part;
     res.setHeader("Content-Type","application/json");
-    res.end(JSON.stringify({done:true, message:{content:"server draft"}}));
+    res.end(JSON.stringify({done:true, done_reason:"stop", message:{content:"server draft"}}));
   });
   server.listen(0,"127.0.0.1"); await once(server,"listening"); t.after(() => server.close());
   const endpoint = "http://127.0.0.1:"+(server.address() as {port:number}).port;
@@ -116,8 +116,8 @@ test("two different protocols execute sequentially on the server, never on a wil
     hits.push(req.url!);
     res.setHeader("Content-Type","application/json");
     if(req.url==="/api/tags") res.end(JSON.stringify({models:[{name:"alpha"}]}));
-    else if(req.url==="/api/chat" && data.model==="alpha" && data.stream===false)
-      res.end(JSON.stringify({done:true, message:{content:"first output"},prompt_eval_count:5,eval_count:2}));
+    else if(req.url==="/api/chat" && data.model==="alpha" && data.stream===false && data.options?.num_ctx===16384 && data.options.num_predict===1024)
+      res.end(JSON.stringify({done:true, done_reason:"stop", message:{content:"first output"},prompt_eval_count:5,eval_count:2}));
     else if(req.url==="/v1/chat/completions" && data.model==="beta" && data.messages[1].content.includes("first output")
       && req.headers.authorization==="Bearer rotated-test-key")
       res.end(JSON.stringify({choices:[{message:{content:"final answer"},finish_reason:"stop"}],usage:{prompt_tokens:9,completion_tokens:2}}));

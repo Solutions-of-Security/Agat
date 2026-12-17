@@ -1599,10 +1599,34 @@ export interface ModelConnection {
   recipient: string;
   reference: string; name: string; provider: string; model: string; enabled: boolean; local: boolean; revision: number;
 }
+export interface ModelCallSummary {
+  id: string;
+  connection_id: string;
+  run_id: string;
+  revision: number;
+  status: "reserved" | "blocked" | "settled" | "unknown" | "failed_settled" | "failed_unknown";
+  charged_micros: number;
+  created_at: string;
+  details: {
+    model?: string;
+    actualModel?: string;
+    actualProvider?: string;
+    requestId?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    contextLimit?: string;
+    budget?: { contextWindow: number; maxTokens: number; estimatedInputTokens: number; requestBytes: number };
+  };
+}
 export interface ModelRegistry {
+  calls: ModelCallSummary[];
   remotes: Array<{id:string;name:string;skill:string;endpoint:string;cardSha256:string}>;
   endpoints: string[]; budgetMicros: number; runMicros: number; spentMicros: number;
-  connections: Array<ModelConnection & {id:string; endpoint:string; hasKey:boolean; budgetMicros:number; spentMicros:number}>;
+  connections: Array<ModelConnection & {
+    id: string; endpoint: string; hasKey: boolean; budgetMicros: number; spentMicros: number;
+    contextWindow?: number; maxTokens: number;
+  }>;
 }
 export interface Overview {
   reportPack?: import("./processPacks").ProcessPackInstallation | null;

@@ -1,4 +1,5 @@
 import type { AgatStore } from "./database.js";
+import { ModelContextError } from "./model-context.js";
 import { EXECUTOR } from "./model-connections.js";
 
 export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
@@ -26,7 +27,7 @@ export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
     if (!store.renewLease(EXECUTOR,lease.leaseId)) return null;
     const message = error instanceof Error && /^(Провайдер |Не[тдп]|Контекст |Подключение |Таймаут |Вызов |Серверная |Адрес |Транспорт )/.test(error.message)
       ? error.message : "Сбой серверного вызова модели";
-    const result = store.failLease(EXECUTOR,lease.leaseId,message);
+    const result = store.failLease(EXECUTOR,lease.leaseId,message,error instanceof ModelContextError ? error.limit : undefined);
     return { instance: result.processInstanceId, reason: "lease.failed" };
   } finally { clearInterval(renew); }
 }

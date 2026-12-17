@@ -9,3 +9,32 @@
 .connection-actions { justify-content: flex-start; align-items: end; }
 .connection-bar h2 { margin: 0; }
 @media(max-width: 560px) { .connection-form, .connection-actions { gap: 8px; } .connection-bar .button { width: 100%; } }
+
+.model-connections { background: var(--surface); }
+.model-connections .connection-row { gap: 14px; }
+.model-connections .connection-row > div { min-width: 0; }
+.model-connections .connection-row small { line-height: 1.5; color: var(--muted-strong); }
+.model-connections .connection-row small.connection-call__failure,
+.connection-call__failure { color: var(--danger); }
+.connection-edit { flex-basis: 100%; min-width: 0; padding: 16px; background: var(--surface-raised); border-radius: var(--radius); }
+.connection-limits { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px 16px; min-width: 0; align-items: end; }
+.connection-limits p { grid-column: 1 / -1; }
+.connection-form input, .connection-edit > * { min-width: 0; }
+.connection-edit .connection-actions, .connection-edit > p { grid-column: 1 / -1; }
+.connection-history { border-top: 1px solid var(--line); }
+.connection-history .connection-bar { padding: 12px 0; }
+.connection-history p { font-size: 13px; line-height: 1.5; margin: 0; }
+.connection-call { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.4fr) auto; align-items: center; gap: 16px;
+  padding: 15px 0; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.connection-call > div { display: grid; min-width: 0; gap: 4px; }
+.connection-call time, .connection-call small { color: var(--muted-strong); font-size: 12px; }
+.connection-call a { color: var(--lime-dark); font-weight: 600; }
+@media(max-width: 900px) {
+  .connection-call { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media(max-width: 600px) {
+  .connection-call, .connection-limits { grid-template-columns: 1fr; gap: 10px; }
+  .connection-row > .connection-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .connection-row .button { white-space: normal; height: auto; line-height: 1.35; }
+  .connection-edit { padding: 12px; }
+}

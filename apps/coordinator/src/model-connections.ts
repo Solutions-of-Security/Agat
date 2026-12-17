@@ -3,9 +3,18 @@ import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { randomUUID } from "node:crypto";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
-import { approvedEndpoint, isLocal, adapters, modelCatalog, providerRequest, type ProviderConfig, type Answer } from "./model-providers.js";
+import { approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
 import type { LeasePayload } from "./types.js";
+import {
+  checkGenerationUsage, DEFAULT_SERVER_WINDOW, MAX_SERVER_WINDOW, ModelContextError, type GenerationBudget,
+} from "./model-context.js";
+
+export class ModelRevisionConflict extends Error {
+  constructor() {
+    super("Проверьте версию подключения. Другой сеанс изменил настройки.");
+  }
+}
 
 export const EXECUTOR = "__agat_server_models__";
 export const MODEL_SCHEMA = `
@@ -46,8 +55,19 @@ function required(x: unknown, max = 160) {
   if (typeof x !== "string" || !x.trim() || x.length > max || /[\r\n\0]/.test(x)) throw new Error("Проверьте обязательные поля подключения");
   return x.trim();
 }
+function generationSettings(body: Fields, previous?: Pick<ProviderConfig, "maxTokens" | "contextWindow">) {
+  const contextWindow = body.contextWindow === undefined ? previous?.contextWindow ?? DEFAULT_SERVER_WINDOW : body.contextWindow;
+  const maxTokens = body.maxTokens === undefined ? previous?.maxTokens ?? 1024 : body.maxTokens;
+  if (typeof contextWindow !== "number" || !Number.isSafeInteger(contextWindow) || contextWindow < 2 || contextWindow > MAX_SERVER_WINDOW ||
+      typeof maxTokens !== "number" || !Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 32_768 ||
+      maxTokens >= contextWindow) {
+    throw new Error("Проверьте окно контекста (до 2 000 000) и резерв ответа (от 1 до 32 768, меньше окна).");
+  }
+  return { contextWindow, maxTokens };
+}
 function decode(row: Fields) {
   const config = JSON.parse(String(row.config_json)) as ModelConfig;
+  if (config.provider !== "a2a" && config.contextWindow === undefined) config.contextWindow = DEFAULT_SERVER_WINDOW;
   const recipient = [config.provider, config.upstream, config.model, new URL(config.endpoint).host].filter(Boolean).join(" · ");
   return { ...config, recipient, id: String(row.id), reference: "connection:" + row.id, name: String(row.name),
     revision: Number(row.revision), enabled: Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
@@ -114,7 +134,9 @@ export class ModelConnections {
     const model = required(body.model), name = required(body.name,80);
     const upstream = provider === "openrouter" || a2a ? required(body.upstream,100) : "";
     if (!/^[a-z0-9._/@:+-]+$/i.test(model) || upstream && !/^[a-z0-9._/-]+$/i.test(upstream)) throw new Error("Некорректный идентификатор модели или поставщика");
-    const config: ModelConfig = { provider, endpoint, model, upstream, maxTokens: integer(body.maxTokens ?? 1024,1,32768),
+    if (a2a && body.contextWindow !== undefined) throw new Error("Окно контекста задаётся на стороне агента A2A");
+    const config: ModelConfig = { provider, endpoint, model, upstream,
+      ...(a2a ? { maxTokens: integer(body.maxTokens ?? 1024,1,32768) } : generationSettings(body)),
       priceMicros: a2a ? integer(body.priceMicros,1) : 0,
       inputMicros: local || a2a ? 0 : integer(body.inputMicros,1,1000000),
       outputMicros: local || a2a ? 0 : integer(body.outputMicros,1,1000000) };
@@ -131,14 +153,21 @@ export class ModelConnections {
   update(project: string, id: string, body: Fields, actor: string) {
     return this.store.atomic(()=>{
       const row = this.row(project,id), c = decode(row);
-      if (body.revision !== c.revision || Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros"].includes(k))
+      if (!Number.isSafeInteger(body.revision)) throw new Error("Укажите текущую версию подключения");
+      if (body.revision !== c.revision) throw new ModelRevisionConflict();
+      if (Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros","contextWindow","maxTokens"].includes(k))
         || body.enabled !== undefined && typeof body.enabled !== "boolean") throw new Error("Проверьте версию и параметры подключения");
       if (c.provider==="a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
+      let config = String(row.config_json);
+      if (body.contextWindow !== undefined || body.maxTokens !== undefined) {
+        if (c.provider === "a2a") throw new Error("Лимиты токенов задаются на стороне агента A2A");
+        config = JSON.stringify({ ...JSON.parse(config), ...generationSettings(body, c) });
+      }
       const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local);
-      const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,updated_at=?
-        WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),
+      const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,config_json=?,updated_at=?
+        WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),config,
           new Date().toISOString(),id,project,c.revision);
-      if (Number(changed.changes)!==1) throw new Error("Версия подключения изменилась");
+      if (Number(changed.changes)!==1) throw new ModelRevisionConflict();
       this.audit(project,actor,body.apiKey !== undefined ? "rotate" : body.enabled === false ? "disable" : "update",id,c.revision+1);
       return decode(this.row(project,id));
     });
@@ -183,11 +212,12 @@ export class ModelConnections {
       if (!row || !JSON.parse(String(row.targets_json)).includes(pinned(c))) throw new Error("Нет разрешения на внешнюю передачу");
     }
   }
-  private reserve(project: string, lease: LeasePayload, c: Connection, messages: PreparedMessage[]) {
+  private reserve(project: string, lease: LeasePayload, c: Connection, messages: PreparedMessage[], budget?: GenerationBudget) {
     return this.store.atomic(()=>{
       this.authorize(project,lease,c);
       // Per million tokens in USD is numerically equal to micro-USD per token.
-      const amount = c.priceMicros || c.inputMicros * (Buffer.byteLength(JSON.stringify(messages))+1024) + c.outputMicros*c.maxTokens;
+      const inputEstimate = Math.max(Buffer.byteLength(JSON.stringify(messages)) + 1024, budget?.estimatedInputTokens ?? 0);
+      const amount = c.priceMicros || c.inputMicros * inputEstimate + c.outputMicros*c.maxTokens;
       if (amount) {
         const limits = this.db.prepare("SELECT * FROM model_budgets WHERE project_id=?" +
           (this.db.dialect==="postgresql" ? " FOR UPDATE" : "")).get(project);
@@ -200,17 +230,24 @@ export class ModelConnections {
           throw new Error("Недостаточный бюджет проекта, запуска или подключения");
       }
       this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)
-        VALUES(?,?,?,?,?,?,?,'reserved',?,'{}',?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,contextSha256(messages),amount,new Date().toISOString());
+        VALUES(?,?,?,?,?,?,?,'reserved',?,?,?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,
+          contextSha256(messages),amount,JSON.stringify({ budget }),new Date().toISOString());
     });
   }
-  private settle(project: string, lease: LeasePayload, c: Connection, answer?: Answer, skipped = false) {
-    const cost = skipped || c.local ? 0 : answer?.costMicros ?? (answer?.inputTokens !== undefined && answer?.outputTokens !== undefined
-      ? answer.inputTokens*c.inputMicros + answer.outputTokens*c.outputMicros : null);
+  private settle(project: string, lease: LeasePayload, c: Connection, budget: GenerationBudget | undefined,
+    receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked", failure?: unknown) {
+    const cost = outcome === "blocked" || c.local ? 0 : receipt?.costMicros ??
+      (receipt?.inputTokens !== undefined && receipt.outputTokens !== undefined
+        ? receipt.inputTokens*c.inputMicros + receipt.outputTokens*c.outputMicros : null);
     const known = Number.isSafeInteger(cost) ? cost : null;
-    const details = { model: c.model, provider: c.provider, actualModel: answer?.model, actualProvider: answer?.provider, requestId: answer?.requestId,
-      inputTokens:answer?.inputTokens, outputTokens:answer?.outputTokens };
+    const status = outcome === "blocked" ? "blocked"
+      : outcome === "failed" ? known === null || !receipt ? "failed_unknown" : "failed_settled"
+      : known === null ? "unknown" : "settled";
+    const details = { model: c.model, provider: c.provider, actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
+      inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
+      budget, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=COALESCE(?,charged_micros),details_json=?
-      WHERE project_id=? AND id=? AND status='reserved'`).run(skipped?"blocked":!answer?"failed_unknown":known===null?"unknown":"settled",
+      WHERE project_id=? AND id=? AND status='reserved'`).run(status,
         known,JSON.stringify(details),project,lease.leaseId);
   }
   async execute(lease: LeasePayload, signal: AbortSignal) {
@@ -229,8 +266,10 @@ export class ModelConnections {
       throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
     const key = this.keyFor(project,c);
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
-    this.reserve(project,lease,c,messages);
+    const generation = c.provider === "a2a" ? null : prepareGeneration(c, messages);
+    this.reserve(project,lease,c,messages,generation?.budget);
     let sent = false;
+    let receipt: ModelReceipt | undefined;
     try {
       const beforeSend = () => {
         this.store.enforceRunIdentities();
@@ -239,12 +278,16 @@ export class ModelConnections {
       };
       const answer = c.provider === "a2a"
         ? await dispatchA2A(this.store,project,c,lease,messages,beforeSend,signal,this.a2aPolicy!)
-        : adapters[c.provider].parse(await providerRequest(c,key,messages,beforeSend,signal));
+        : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal), usage => {
+            if (key && JSON.stringify(usage).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
+            receipt = usage;
+          });
+      if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
-      this.settle(project,lease,c,answer);
+      this.settle(project,lease,c,generation?.budget,answer,"completed");
       return { answer, c };
     } catch(error) {
-      this.settle(project,lease,c,undefined,!sent);
+      this.settle(project,lease,c,generation?.budget,receipt,sent ? "failed" : "blocked",error);
       throw error;
     }
   }
