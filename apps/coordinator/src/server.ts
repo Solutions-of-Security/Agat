@@ -2587,7 +2587,7 @@ export function createCoordinatorServer(
       if (request.method === "POST" && replayProcessInstanceId) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const body = await readJson<ReplayProcessInstanceInput>(request);
-        const instance = store.replayProcessInstance(replayProcessInstanceId, body, auth.projectId);
+        const instance = store.replayProcessInstance(replayProcessInstanceId, body, auth.projectId, scenarioContext(auth.projectId));
         if (!instance) throw new HttpError(404, "Экземпляр процесса не найден");
         const status = String(instance.status);
         if (!["completed", "failed", "cancelled"].includes(status)) {

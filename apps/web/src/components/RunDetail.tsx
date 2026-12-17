@@ -10,6 +10,7 @@ import { sanitizedFileDownload, sanitizationWarnings, type SanitizedFileDownload
 import { KnowledgeLinkedOutput, KnowledgeSources } from "./KnowledgeSources";
 import type {
   AgatEvent,
+  KnowledgeCollection,
   Approval,
   ApprovalDecisionInput,
   Artifact,
@@ -506,6 +507,8 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 }
 
 interface RunDetailProps {
+  collections: KnowledgeCollection[];
+  canManageSources: boolean;
   projectId?: string;
   staleMessage?: string | undefined;
   onRefresh?: () => void;
@@ -543,6 +546,8 @@ function ReportOpening({ artifactId, project }: { artifactId: string; project: s
 }
 
 export function RunDetail({
+  collections,
+  canManageSources,
   projectId = "default",
   staleMessage,
   onRefresh,
@@ -738,7 +743,17 @@ export function RunDetail({
       && (!terminalStage || event.stageId === terminalStage.id || event.stageId === null))?.message
     ?? (draft ? "Откройте ход запуска для проверки причины остановки." : detailedRun.stages.find((stage) => stage.status === "failed")?.output)
     ?? null;
-  const stateDescription = detailedRun.status === "running"
+  // A document can exhaust its retries after the process joined the queue.
+  // Use the current project snapshot rather than the start-time preflight.
+  const failedSource = detailedRun.process
+    && (detailedRun.status === "queued" || detailedRun.status === "running")
+    && detailedRun.stages.some(stage => stage.status === "queued" && stage.kind === "agent")
+    && !detailedRun.stages.some(stage => stage.status === "running")
+    ? collections.find(collection => (collection.failedDocuments ?? 0) > 0 && detailedRun.knowledgeCollectionIds.includes(collection.id))
+    : undefined;
+  const stateDescription = failedSource
+    ? "Подготовка документов завершилась ошибкой. Проверьте выбранные коллекции."
+    : detailedRun.status === "running"
     ? "Агент выполняет задачу. Статус обновится автоматически."
     : detailedRun.status === "queued"
       ? guidance ?? "Запуск начнётся, когда планировщик освободит подходящий узел."
@@ -887,6 +902,13 @@ export function RunDetail({
             </button>
           ) : null}
         </div>
+        {failedSource ? <p className="run-summary__reason" role="status">
+          {canManageSources && !detailedRun.dataPolicy ? <a href={"#knowledge?collectionId=" + encodeURIComponent(failedSource.id)}>Проверить документы с ошибкой</a>
+            : "Обратитесь к проектировщику или администратору."} Для переиндексации нужно освободить коллекцию.
+          Сначала проверьте уже выполненные действия. {canCancelRuns
+            ? "Если прервать процесс безопасно, остановите ожидающий запуск."
+            : "Отмену ожидающего запуска согласуйте с оператором."}
+        </p> : null}
         {terminal && (!replayEligible || !canReplayRuns) ? (
           <p className="run-summary__reason" id="run-replay-reason">
             {!canReplayRuns

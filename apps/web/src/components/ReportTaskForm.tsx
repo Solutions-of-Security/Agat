@@ -14,6 +14,7 @@ type Props = {
   installation: ProcessPackInstallation;
   example?: ProcessPackPreview["example"];
   onExamplePreview?: (preview: ProcessPackPreview) => void;
+  onRejected: (result: ScenarioPreflight) => void;
   preflight: ScenarioPreflight | null;
   onRun: (runId: string) => void | Promise<void>;
   previous?: ReportDecisionRecord;
@@ -73,7 +74,7 @@ function ReportTableFields({ table, onChange, disabled }: { table: ReportTable; 
 }
 
 // Mount a distinct form for each installation and decision. Never persist the request text.
-export function ReportTaskForm({ installation, example, onExamplePreview, preflight, previous, disabled, tracked = true, onRun, observation, onDraftChange }: Props) {
+export function ReportTaskForm({ installation, example, onExamplePreview, onRejected, preflight, previous, disabled, tracked = true, onRun, observation, onDraftChange }: Props) {
   const { processId } = installation;
   const [project] = useState(activeProjectId);
   const key = `agat.pending-report.v1:${project}:${processId}:${previous?.id ?? "new"}`;
@@ -89,6 +90,7 @@ export function ReportTaskForm({ installation, example, onExamplePreview, prefli
   const exampleCheck = useRef<AbortController | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [rejectedPreview, setRejectedPreview] = useState<ScenarioPreflight | null>(null);
+  const [blockedAttempt, setBlockedAttempt] = useState<ScenarioPreflight | null>(null);
   useEffect(() => () => exampleCheck.current?.abort(), [preflight, example, disabled, project]);
   useEffect(() => {
     if (focusExample.current && !verifying) {
@@ -210,7 +212,7 @@ export function ReportTaskForm({ installation, example, onExamplePreview, prefli
 
   async function start() {
     if (!ready || !request.input || locked.current || project !== activeProjectId()) return;
-    locked.current = true; setBusy(true); setError(null);
+    locked.current = true; setBusy(true); setError(null); setBlockedAttempt(null);
     let uuid: string | null = null;
     try {
       if (!tracked) {
@@ -240,7 +242,10 @@ export function ReportTaskForm({ installation, example, onExamplePreview, prefli
         setError("Нет подтверждения отправки. Проверьте, создан ли запуск.");
       } else {
         if (uuid) { clearPending(key, uuid); setPending(null); }
-        if (usedExample && cause instanceof ApiError && cause.code === "report_example_changed") setRejectedPreview(preflight);
+        if (cause instanceof ApiError && cause.status === 409 && cause.preflight) {
+          onRejected(cause.preflight);
+          setBlockedAttempt(cause.preflight);
+        } else if (usedExample && cause instanceof ApiError && cause.code === "report_example_changed") setRejectedPreview(preflight);
         else setError(cause instanceof Error ? cause.message : "Не удалось запустить отчёт");
       }
     } finally {
@@ -264,6 +269,7 @@ export function ReportTaskForm({ installation, example, onExamplePreview, prefli
     {!tracked ? <p>Выбрана неактивная версия. Запуск будет сохранён в истории, но не попадёт в показатели пилота.</p> : null}
     {previous ? <p>{rework ? "Новая попытка по той же задаче." : "В пилоте появится новая задача."} Впишите задание. Предыдущий отчёт и комментарий останутся в истории.</p> : null}
     {checking ? <p role="status">Проверяем отправку…</p> : null}
+    {preflight && blockedAttempt === preflight ? <p className="form-error" role="alert">Готовность изменилась. Проверьте причины выше. Поля останутся заполненными до закрытия формы.</p> : null}
     {error ? <p className="form-error" role="alert">{error}</p> : null}
     {runId ? <div><p role="status">Задание уже отправлено.</p>
       <button type="button" className="button" disabled={busy} onClick={() => void open(runId, requestId)}>Открыть запуск</button></div> : <>

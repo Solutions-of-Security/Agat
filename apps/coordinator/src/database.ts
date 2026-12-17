@@ -9204,6 +9204,7 @@ export class AgatStore {
         (SELECT enabled FROM knowledge_collection_data_policies WHERE collection_id = c.id AND project_id = c.project_id) AS data_protected,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS document_count,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'ready') AS ready_documents,
+        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'failed') AS failed_documents,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunk_count,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id AND ch.embedding_json IS NOT NULL) AS embedded_chunks,
         (SELECT COUNT(*) FROM knowledge_embedding_jobs j WHERE j.collection_id = c.id AND j.status IN ('pending', 'running')) AS pending_jobs
@@ -9228,6 +9229,7 @@ export class AgatStore {
       topK: Number(row.top_k),
       documentCount: Number(row.document_count),
       readyDocuments: Number(row.ready_documents),
+      failedDocuments: Number(row.failed_documents),
       chunkCount: Number(row.chunk_count),
       embeddedChunks: Number(row.embedded_chunks),
       pendingJobs: Number(row.pending_jobs),
@@ -10966,6 +10968,7 @@ export class AgatStore {
       SELECT c.*,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id) AS documents,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status <> 'ready') AS unready,
+        (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND d.status = 'failed') AS failed,
         (SELECT COUNT(*) FROM knowledge_documents d WHERE d.collection_id = c.id AND (d.status = 'review_required' OR (d.original_sha256 IS NOT NULL AND d.extraction_state IN ('legacy_unknown', 'review_required', 'unavailable')))) AS extraction_review,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id) AS chunks,
         (SELECT COUNT(*) FROM knowledge_chunks ch WHERE ch.collection_id = c.id AND ch.embedding_json IS NOT NULL AND ch.embedding_model = c.embedding_model) AS embedded
@@ -11272,6 +11275,15 @@ export class AgatStore {
         else add(`knowledge_missing:${id}`, "knowledge", "queue", `Выбранная коллекция ${id} недоступна в проекте.`, "knowledge", { collectionId: id }, "Выбрать доступную коллекцию");
       }
       else if (Number(collection.extraction_review)) add(`knowledge_extraction:${id}`, "knowledge", "queue", `«${collection.name}»: для ${collection.extraction_review} документов нужно исправить ошибки разбора или проверить извлечённый текст перед использованием.`, "knowledge", { collectionId: id }, "Проверить разбор и ограничения документов");
+      else if (Number(collection.failed)) {
+        // Failed documents have no automatic retry. Queueing another consumer
+        // would also keep the collection locked against reindexing.
+        const waiting = this.knowledgeCollectionUsedByActiveRun(project, id)
+          ? " До переиндексации проверьте активные запуски этой коллекции. Дождитесь завершения или согласуйте отмену зависших задач." : "";
+        add(`knowledge_index_failed:${id}`, "embeddings", "queue",
+          `«${collection.name}» — индексация завершилась ошибкой. Документов с ошибкой — ${collection.failed}.${waiting} Устраните причину и повторите индексацию.`,
+          "knowledge", { collectionId: id }, "Проверить документы и повторить индексацию");
+      }
       else if (!Number(collection.documents) || !Number(collection.chunks)) add(`knowledge_empty:${id}`, "knowledge", "run", `«${collection.name}»: нет индексированных документов.`, "knowledge", { collectionId: id }, "Добавить документы");
       else if (Number(collection.unready) || Number(collection.embedded) !== Number(collection.chunks)) add(`knowledge_embeddings:${id}`, "embeddings", "run", `«${collection.name}»: embeddings готовы для ${collection.embedded} из ${collection.chunks} фрагментов; неготовых документов: ${collection.unready}.`, "knowledge", { collectionId: id }, "Завершить индексацию коллекции");
     }
@@ -11509,6 +11521,42 @@ export class AgatStore {
     });
   }
 
+  /** Serialize process admission with changes that could strand the new run.
+   * The caller holds a write transaction. Read-only previews take no such locks. */
+  private preflightProcessWrite(processId: string, version: number, project: string, ids: string[], context?: ScenarioPreflightContext) {
+    let busy = false;
+    if (ids.length && this.stateStoreDriver === "postgresql") {
+      this.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE").get(project);
+      // Uploads may already own the collection and need the project FK. Never
+      // wait behind them. Read documents in a fresh statement after this lock.
+      const group = ids.map(() => "?").join(",");
+      const locked = this.db.prepare(`SELECT id FROM knowledge_collections
+        WHERE project_id = ? AND id IN (${group}) ORDER BY id FOR SHARE SKIP LOCKED`).all(project, ...ids);
+      busy = locked.length !== ids.length;
+      if (!busy) {
+        // Embedding failure and lease expiry update the document independently
+        // of the collection. Compare against the same snapshot to detect any
+        // skipped writer, then reread readiness under these locks.
+        const row = this.db.prepare(`WITH locked AS (
+          SELECT id FROM knowledge_documents WHERE collection_id IN (${group}) AND status <> 'ready'
+          ORDER BY id FOR SHARE SKIP LOCKED
+        ) SELECT (SELECT COUNT(*) FROM locked) AS held,
+          (SELECT COUNT(*) FROM knowledge_documents WHERE collection_id IN (${group}) AND status <> 'ready') AS needed`
+        ).get(...ids, ...ids)!;
+        busy = Number(row.held) !== Number(row.needed);
+      }
+    }
+    const result = this.preflightProcess(processId, { version, knowledgeCollectionIds: ids }, project, context)!;
+    if (busy && !result.blockers.some(item => item.code.startsWith("knowledge_missing:"))) {
+      throw new ScenarioPreflightError({ ...result, runnableNow: false, queueable: false, blockers: [{
+        code: "knowledge_busy", category: "knowledge", blocks: "queue",
+        message: "Документы обновляются. Через несколько секунд проверьте готовность ещё раз.",
+        recovery: {label: "Проверить коллекции", href: recoveryLink("knowledge", {})},
+      }, ...result.blockers] });
+    }
+    return result;
+  }
+
   startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext, files?: PreparedSanitizationFiles): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
@@ -11522,7 +11570,7 @@ export class AgatStore {
       const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
       if (graph?.allowPartialStart === false && input.startNodeId) throw new Error(graph.dataPolicy ? "Нельзя пропустить классификацию данных. Запустите процесс со стартового шага." : "Этот процесс требует полного прохождения с согласованием. Запустите его со стартового шага.");
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
-      const preflight = this.preflightProcess(processId, { version, knowledgeCollectionIds }, project, context)!;
+      const preflight = this.preflightProcessWrite(processId, version, project, knowledgeCollectionIds, context);
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
       const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version });
@@ -11723,6 +11771,7 @@ export class AgatStore {
     instanceId: string,
     input: ReplayProcessInstanceInput,
     projectId = "default",
+    context?: ScenarioPreflightContext,
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const mode = input.mode ?? "safe";
@@ -11742,6 +11791,15 @@ export class AgatStore {
       if (!["completed", "failed", "cancelled"].includes(String(source.status))) {
         throw new Error("Replay доступен только для завершённого экземпляра");
       }
+      const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(
+        project, parseJson<string[]>(source.knowledge_collection_ids_json, []));
+      if (knowledgeCollectionIds.length) {
+        // Replay retains its own rules for tools and side effects. Both modes
+        // still need usable sources and must not lock out a required reindex.
+        const state = this.preflightProcessWrite(String(source.process_id), Number(source.process_version), project, knowledgeCollectionIds, context);
+        if (state.blockers.some(item => item.blocks === "queue" &&
+          (item.category === "knowledge" || item.code.startsWith("knowledge_index_failed:")))) throw new ScenarioPreflightError(state);
+      }
       const replay = this.startProcessLocked(
         String(source.process_id),
         {
@@ -11755,14 +11813,11 @@ export class AgatStore {
           priority: clampInteger(input.priority, 0, 100, Number(source.priority)),
           resultDestination: normalizeResultDestination(source.result_destination),
           artifactPath: String(source.artifact_path ?? ""),
-          knowledgeCollectionIds: parseJson<string[]>(source.knowledge_collection_ids_json, []),
+          knowledgeCollectionIds,
         },
         project,
         {
-          knowledgeCollectionIds: this.requireKnowledgeCollectionIds(
-            project,
-            parseJson<string[]>(source.knowledge_collection_ids_json, []),
-          ),
+          knowledgeCollectionIds,
           version: Number(source.process_version),
           runtime: this.temporalProcesses ? "temporal" : "database",
           replayOfInstanceId: instanceId,

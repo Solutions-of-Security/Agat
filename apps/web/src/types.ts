@@ -424,6 +424,7 @@ export interface KnowledgeCollection {
   topK: number;
   documentCount: number;
   readyDocuments: number;
+  failedDocuments?: number;
   chunkCount: number;
   embeddedChunks: number;
   pendingJobs: number;

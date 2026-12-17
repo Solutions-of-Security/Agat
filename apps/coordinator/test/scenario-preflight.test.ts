@@ -146,6 +146,56 @@ test("selected knowledge waits for complete embeddings and retrieval support on 
   assert.equal(check(store, id, { knowledgeCollectionIds: [String(foreign.id)] }).queueable, false);
 });
 
+test("terminal indexing errors stop new queues and explain recovery of an already waiting task", async () => {
+  const store = fixture(), id = published(store);
+  const node = worker(store, {embeddingModels: ["fixture-embedding"]});
+  const collection = String(store.createKnowledgeCollection({name: "Evidence", embeddingModel: "fixture-embedding"}).id);
+  const options = {knowledgeCollectionIds: [collection]};
+  function finish() {
+    const lease = store.leaseKnowledgeEmbedding(node)!;
+    store.completeKnowledgeEmbedding(node, lease.leaseId, lease.chunks.map(item => ({chunkId: item.id, embedding: [1, 0]})));
+  }
+  store.ingestKnowledgeDocument(collection, {name: "First", content: "Already indexed."});
+  finish();
+  const doc = store.ingestKnowledgeDocument(collection, {name: "Private title", content: "New evidence."});
+  const transient = store.leaseKnowledgeEmbedding(node)!;
+  assert.deepEqual(store.failKnowledgeEmbedding(node, transient.leaseId, "Private error"), {retrying: true});
+  assert.equal(check(store, id, options).queueable, true);
+  const queued = store.startProcess(id, {input: "Queued", startMode: "queue", ...options})!;
+  const retry = store.leaseKnowledgeEmbedding(node)!;
+  assert.deepEqual(store.failKnowledgeEmbedding(node, retry.leaseId, "Private error", "embedding_input"), {retrying: false});
+  assert.equal(store.leaseNext(node), null);
+  const blocked = check(store, id, options);
+  assert.equal(blocked.queueable, false);
+  assert.equal(blocked.runnableNow, false);
+  const issue = blocked.blockers.find(item => item.code === "knowledge_index_failed:" + collection)!;
+  assert.equal(issue.blocks, "queue");
+  assert.equal(issue.category, "embeddings");
+  assert.equal(issue.recovery.href, "#knowledge?collectionId=" + collection);
+  assert.match(issue.message, /активн/);
+  assert.doesNotMatch(issue.message, /Private/);
+  assert.equal(check(store, id).queueable, true);
+  for (const startMode of ["queue", "now", undefined] as const) {
+    assert.throws(() => store.startProcess(id, {input: "Blocked", startMode, ...options}), ScenarioPreflightError);
+  }
+  await assert.rejects(store.reindexKnowledgeDocument(String(doc.id)), /активный запуск/);
+  assert.ok(store.cancelRun(String(queued.runId)));
+  for (const mode of ["safe", "live"] as const) {
+    assert.throws(() => store.replayProcessInstance(String(queued.id), {mode}),
+      (error: unknown) => error instanceof ScenarioPreflightError && error.preflight.blockers.some(item => item.code === issue.code));
+  }
+  const after = check(store, id, options);
+  assert.equal(after.queueable, false);
+  assert.doesNotMatch(after.blockers.find(item => item.code === issue.code)!.message, /активн/);
+  await store.reindexKnowledgeDocument(String(doc.id));
+  const indexing = check(store, id, options);
+  assert.equal(indexing.queueable, true);
+  assert.equal(indexing.runnableNow, false);
+  finish();
+  assert.equal(check(store, id, options).runnableNow, true);
+  assert.ok(store.startProcess(id, {input: "Recovered", startMode: "now", ...options}));
+});
+
 test("extraction review has an actionable queue blocker before embeddings and rejects failed file parses", async () => {
   const store = fixture(), id = published(store);
   const node = worker(store, { embeddingModels: ["fixture-embedding"] });
