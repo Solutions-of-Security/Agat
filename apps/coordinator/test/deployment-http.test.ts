@@ -47,6 +47,18 @@ test("explicit multiuser profile blocks every control entry instead of using loc
       assert.equal(response.status, 503, path);
     }
     assert.equal((await fetch(`${base}/health`)).status, 503);
+    assert.equal((await fetch(`${base}/health/control-plane`)).status, 503);
+  });
+});
+
+test("the control plane probe does not publish local storage errors", async () => {
+  await fixture({}, async (base, store) => {
+    const path = base + "/health/control-plane";
+    assert.equal((await fetch(path)).status, 200);
+    store.stateStoreSnapshot = () => { throw new Error("private state error"); };
+    const response = await fetch(path);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {status: "degraded"});
   });
 });
 

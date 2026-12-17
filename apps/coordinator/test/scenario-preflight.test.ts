@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, mock, test } from "node:test";
 import { AgatStore } from "../src/database.js";
+import { loadConfig } from "../src/config.js";
+import { deploymentSnapshot } from "../src/deployment.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { ScenarioPreflightError, type ScenarioPreflightContext } from "../src/scenario-preflight.js";
 import type { ProcessGraph, WorkerRegistration } from "../src/types.js";
@@ -36,6 +38,27 @@ function check(store: AgatStore, id: string, patch: Parameters<AgatStore["prefli
   return store.preflightProcess(id, { version: 1, ...patch })!;
 }
 const context: ScenarioPreflightContext = { runtime: { mode: "database", connected: true }, mcpEnabled: true };
+
+test("replay honors a durable profile even when the local database is connected", () => {
+  const store = fixture();
+  const id = published(store, {
+    nodes: [{id: "start", name: "Start", type: "start", position: {x: 0, y: 0}, config: {}},
+      {id: "end", name: "End", type: "end", position: {x: 200, y: 0}, config: {}}],
+    edges: [{id: "only", source: "start", target: "end", branch: "default"}],
+  });
+  const source = store.startProcess(id, {input: "hello", version: 1})!;
+  assert.equal(source.status, "completed");
+  const deployment = deploymentSnapshot({...loadConfig(), authMode: "local", oidcEnabled: false,
+    temporalEnabled: false, deploymentProfile: "durable"}, {runtime: context.runtime, localIdentityAvailable: true});
+  assert.equal(deployment.controlPlaneAvailable, true);
+  assert.equal(deployment.capabilities.find(item => item.operation === "processes")?.available, false);
+  for (const mode of ["safe", "live"] as const) {
+    assert.throws(() => store.replayProcessInstance(String(source.id), {mode}, "default", {...context, deployment}),
+      (error: unknown) => error instanceof ScenarioPreflightError
+        && error.preflight.blockers.some(b => b.code === "deployment:temporal_required"));
+  }
+  assert.equal(store.listProcessInstances().length, 1);
+});
 
 test("fleet readiness snapshot is project-bound and remains advisory when worker capacity changes", () => {
   const store = fixture(), id = published(store), node = worker(store);

@@ -71,6 +71,7 @@ export interface ProcessRuntime {
   deleteProcessSchedule(processId: string, projectId: string): Promise<boolean>;
   triggerProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot>;
   close(): Promise<void>;
+  probe(): Promise<ProcessRuntimeSnapshot>;
   snapshot(): ProcessRuntimeSnapshot;
 }
 
@@ -86,6 +87,7 @@ class DatabaseProcessRuntime implements ProcessRuntime {
     throw new Error("Расписания процессов требуют включённого Temporal runtime");
   }
   async close(): Promise<void> {}
+  async probe(): Promise<ProcessRuntimeSnapshot> { return this.snapshot(); }
 
   snapshot(): ProcessRuntimeSnapshot {
     return { mode: "database", connected: true, namespace: null, taskQueue: null, target: null, tls: false };
@@ -144,7 +146,8 @@ class TemporalProcessRuntime implements ProcessRuntime {
   async getProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot | null> {
     const scheduleId = processScheduleId(processId);
     try {
-      const description = await this.client.schedule.getHandle(scheduleId).describe();
+      const description = await this.readWithin(2_000,
+        () => this.client.schedule.getHandle(scheduleId).describe());
       if (!processScheduleBelongsTo(description, processId, projectId)) return null;
       return scheduleSnapshot(description, processId, projectId);
     } catch (error) {
@@ -203,7 +206,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
   async triggerProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot> {
     const handle = this.client.schedule.getHandle(processScheduleId(processId));
     try {
-      const before = await handle.describe();
+      const before = await this.readWithin(2_000, () => handle.describe());
       if (!processScheduleBelongsTo(before, processId, projectId)) {
         throw new Error("Расписание не принадлежит активному проекту");
       }
@@ -211,8 +214,8 @@ class TemporalProcessRuntime implements ProcessRuntime {
       if (snapshot.projectId !== projectId || snapshot.processId !== processId) {
         throw new Error("Расписание не принадлежит активному проекту");
       }
-      await handle.trigger(ScheduleOverlapPolicy.SKIP);
-      return scheduleSnapshot(await handle.describe(), processId, projectId);
+      await this.connection.withDeadline(Date.now() + 5_000, () => handle.trigger(ScheduleOverlapPolicy.SKIP));
+      return scheduleSnapshot(await this.readWithin(2_000, () => handle.describe()), processId, projectId);
     } catch (error) {
       if (error instanceof ScheduleNotFoundError) throw new Error("Расписание процесса не найдено");
       throw error;
@@ -223,10 +226,50 @@ class TemporalProcessRuntime implements ProcessRuntime {
     await this.connection.close();
   }
 
+  // The transport may delay retries beyond the RPC deadline. Limit the
+  // caller's wait too. A late read cannot update any cached observation.
+  private async readWithin<T>(ms: number, read: () => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("Срок ожидания ответа Temporal истёк"));
+        controller.abort();
+      }, ms);
+    });
+    try {
+      const request = this.connection.withDeadline(Date.now() + ms,
+        () => this.connection.withAbortSignal(controller.signal, read));
+      return await Promise.race([request, expired]);
+    } finally { clearTimeout(timer); }
+  }
+
+  private connected = false;
+  private pendingProbe?: Promise<ProcessRuntimeSnapshot>;
+
+  probe(): Promise<ProcessRuntimeSnapshot> {
+    // Share only a concurrent read, never a previous successful observation.
+    this.pendingProbe ??= this.observeNamespace().finally(() => { this.pendingProbe = undefined; });
+    return this.pendingProbe;
+  }
+
+  private async observeNamespace(): Promise<ProcessRuntimeSnapshot> {
+    try {
+      const {namespaceInfo} = await this.readWithin(1_000,
+        () => this.connection.workflowService.describeNamespace({ namespace: this.namespace }));
+      // temporal.api.enums.v1.NamespaceState.NAMESPACE_STATE_REGISTERED
+      this.connected = namespaceInfo?.name === this.namespace && namespaceInfo.state === 1;
+    } catch {
+      // Do not expose transport, endpoint or credential diagnostics to callers.
+      this.connected = false;
+    }
+    return this.snapshot();
+  }
+
   snapshot(): ProcessRuntimeSnapshot {
     return {
       mode: "temporal",
-      connected: true,
+      connected: this.connected,
       namespace: this.namespace,
       taskQueue: this.taskQueue,
       target: this.target,

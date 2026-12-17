@@ -69,6 +69,8 @@ test("synchronous completion before Temporal start is never proof of worker part
   const runtime = createDatabaseProcessRuntime();
   const baseSnapshot = runtime.snapshot();
   runtime.snapshot = () => ({...baseSnapshot, mode: "temporal", target: "local", namespace: "test", taskQueue: "test"});
+  let connected = true;
+  runtime.probe = async () => ({...runtime.snapshot(), connected});
   const starts: string[] = [];
   let fail = true;
   runtime.startProcess = async input => {
@@ -119,6 +121,56 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal((await tick()).status, 200);
     assert.equal((await preflight(trigger)).verification?.instanceId, starts[1]);
     assert.equal((await preflight()).verification, null);
+
+    connected = false;
+    const offline = await preflight(trigger);
+    assert.equal(offline.verification?.instanceId, starts[1]);
+    assert.equal(offline.scenarioVerified, true);
+    assert.equal(offline.runnableNow, false);
+    assert.equal(offline.queueable, false);
+    assert.ok(offline.blockers.some(item => item.code === "runtime_disconnected"));
+    const before = store.listProcessInstances().length;
+    for (const startMode of ["queue", "now"]) {
+      const blocked = await post("processes/" + id + "/start", {version: 1, input: "Test", startMode});
+      assert.equal(blocked.status, 409);
+      assert.ok((await blocked.json() as {preflight: ScenarioPreflight}).preflight.blockers.some(item => item.code === "runtime_disconnected"));
+    }
+    for (const mode of ["safe", "live"]) {
+      const replay = await post("process-instances/" + starts[1] + "/replay", {mode});
+      assert.equal(replay.status, 409, mode);
+      const {preflight} = await replay.json() as {preflight: ScenarioPreflight};
+      assert.ok(preflight.blockers.some(item => item.code === "runtime_disconnected"));
+    }
+    assert.equal((await deliver()).status, 503, "retryable delivery must keep its receipt without calling an unavailable server");
+    let triggers = 0;
+    runtime.triggerProcessSchedule = async () => { triggers++; throw new Error("private"); };
+    assert.equal((await post("processes/" + id + "/schedule/trigger", {})).status, 503);
+    assert.equal(triggers, 0);
+    const schedule = () => fetch(`http://127.0.0.1:${address.port}/api/v1/processes/${id}/schedule`,
+      {headers: {"x-agat-admin-token": "admin-test"}});
+    runtime.getProcessSchedule = async () => { throw new Error("private"); };
+    const unavailable = await schedule();
+    assert.equal(unavailable.status, 503);
+    assert.doesNotMatch(await unavailable.text(), /private/);
+    runtime.getProcessSchedule = async () => null;
+    assert.equal((await schedule()).status, 404);
+    assert.equal(starts.length, 3);
+    assert.equal(store.listProcessInstances().length, before);
+    const get = async (path: string) => {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/${path}`, {headers: {"x-agat-admin-token": "admin-test"}});
+      return await response.json() as {processRuntime: {connected: boolean}, deployment: {capabilities: {operation: string, available: boolean}[]}};
+    };
+    for (const path of ["health", "overview"]) {
+      const view = await get(path);
+      assert.equal(view.processRuntime.connected, false);
+      assert.equal(view.deployment.capabilities.find(item => item.operation === "processes")?.available, false);
+    }
+    connected = true;
+    assert.equal((await preflight(trigger)).queueable, true);
+    assert.equal((await deliver()).status, 200);
+    assert.equal(starts.at(-1), starts[1]);
+    assert.equal(store.listProcessInstances().length, before);
+    assert.equal((await get("overview")).processRuntime.connected, true);
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'process.scenario.temporal_observed'").get()?.n, 1);
   } finally {
     server.closeAllConnections();

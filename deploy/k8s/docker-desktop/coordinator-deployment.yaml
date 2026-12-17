@@ -184,21 +184,21 @@ spec:
               protocol: TCP
           startupProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/health/control-plane
               port: http
             periodSeconds: 2
             timeoutSeconds: 2
             failureThreshold: 30
           readinessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/health/control-plane
               port: http
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /api/v1/health
+              path: /api/v1/health/control-plane
               port: http
             periodSeconds: 15
             timeoutSeconds: 2

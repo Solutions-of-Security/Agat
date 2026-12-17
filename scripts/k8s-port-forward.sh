@@ -9,7 +9,7 @@ gateway_is_ready() {
   local headers
   headers="$(curl --fail --silent --show-error --max-time 2 \
     --dump-header - --output /dev/null \
-    "http://127.0.0.1:8787/api/v1/health" 2>/dev/null)" || return 1
+    "http://127.0.0.1:8787/api/v1/health/control-plane" 2>/dev/null)" || return 1
   printf '%s' "${headers}" | grep -Eiq '^server:[[:space:]]*kong/'
 }
 
