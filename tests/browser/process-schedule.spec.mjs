@@ -12,16 +12,23 @@ async function prepare(page, {store, base}, fields = {}) {
   }});
   store.publishProcess(id);
   const state = {
-    schedule: {scheduleId: "fixture", processId: id, projectId: "default", input: "Сохранённое задание",
+    schedule: {editVersion: "a".repeat(64), scheduleId: "fixture", processId: id, projectId: "default", input: "Сохранённое задание",
       kind: "calendar", calendar: {minute: 15, hour: 2}, timezone: "Europe/Minsk", priority: 50, paused: false,
       knowledgeCollectionIds: [], nextActionTimes: ["2030-01-25T23:15:00.000Z"], recentWorkflowIds: [], ...fields},
-    reads: 0, writes: 0, starts: 0, failure: false,
+    reads: 0, writes: 0, starts: 0, failure: false, missing: false, attempts: [],
   };
   await page.route("**/processes/" + id + "/schedule*", route => {
     if (route.request().method() === "PUT") {
+      const {expectedEditVersion, ...draft} = route.request().postDataJSON();
+      state.attempts.push(expectedEditVersion);
+      if (expectedEditVersion !== (state.missing ? null : state.schedule.editVersion)) {
+        return route.fulfill({status: 409, json: {error: "stale schedule"}});
+      }
       state.writes++;
-      Object.assign(state.schedule, route.request().postDataJSON());
+      state.missing = false;
+      Object.assign(state.schedule, draft, {editVersion: String(state.writes).padStart(64, "0")});
     } else state.reads++;
+    if (state.missing) return route.fulfill({status: 404, json: {error: "deleted"}});
     return state.failure ? route.fulfill({status: 503, json: {error: "fixture unavailable"}})
       : route.fulfill({json: state.schedule});
   });
@@ -182,4 +189,86 @@ test("opening version history does not request triggers", async ({page, recovery
   await page.reload();
   await expect(page.getByRole("heading", {name: "Изменения между версиями"})).toBeVisible();
   expect(requests).toHaveLength(0);
+});
+
+test("stale save requires explicit transfer and retains the newer rule, pause, priority and sources", async ({page, recovery}) => {
+  const {form, state} = await prepare(page, recovery);
+  const input = form.getByLabel("Вход процесса");
+  const save = form.getByRole("button", {name: "Сохранить расписание"});
+  await input.fill("Мой вопрос");
+  Object.assign(state.schedule, {
+    editVersion: "b".repeat(64), input: "Другой вопрос", paused: true, timezone: "UTC", priority: 84,
+    knowledgeCollectionIds: ["new"], kind: "cron", cronExpression: "0 13 * * *",
+  });
+  await save.click();
+  await expect(form).toContainText("Обновите статус и сверьте");
+  await expect(save).toBeDisabled();
+  await form.getByRole("button", {name: "Обновить статус"}).click();
+  const comparison = form.getByRole("region", {name: "Сверка расписания"});
+  await expect(comparison).toContainText("Другой вопрос");
+  await expect(input).toHaveValue("Мой вопрос");
+  await expect(save).toBeDisabled();
+  await comparison.getByRole("button", {name: "Перенести мои правки"}).click();
+  await expect(input).toHaveValue("Мой вопрос");
+  await expect(form.getByLabel("Часовой пояс")).toHaveValue("UTC");
+  await expect(form.getByLabel("Сохранить на паузе")).toBeChecked();
+  await expect(form.getByLabel("Правило cron")).toHaveValue("0 13 * * *");
+  expect(state.writes).toBe(0);
+  await save.click();
+  await expect(form.getByRole("button", {name: "Запустить сейчас"})).toBeEnabled();
+  expect(state.attempts).toEqual(["a".repeat(64), "b".repeat(64)]);
+  expect(state.schedule).toMatchObject({input: "Мой вопрос", priority: 84, paused: true, knowledgeCollectionIds: ["new"]});
+});
+
+test("refresh cannot silently recreate a deleted schedule or replace a new one", async ({page, recovery}) => {
+  const {form, state} = await prepare(page, recovery);
+  const save = form.getByRole("button", {name: "Сохранить расписание"});
+  await form.getByLabel("Вход процесса").fill("Мой вопрос");
+  state.missing = true;
+  await form.getByRole("button", {name: "Обновить статус"}).click();
+  await expect(save).toBeDisabled();
+  await form.getByRole("button", {name: "Подготовить новое расписание"}).click();
+  expect(state.writes).toBe(0);
+  state.missing = false;
+  await save.click();
+  await expect(form).toContainText("Обновите статус и сверьте");
+  expect(state.attempts).toEqual([null]);
+  expect(state.writes).toBe(0);
+  await form.getByRole("button", {name: "Обновить статус"}).click();
+  await form.getByRole("button", {name: "Отменить мои правки"}).click();
+  await page.getByRole("button", {name: "Отменить правки", exact: true}).click();
+  await expect(form.getByLabel("Вход процесса")).toHaveValue("Сохранённое задание");
+  expect(state.writes + state.starts).toBe(0);
+});
+
+test("a mixed deployment without an edit token cannot issue a blind overwrite", async ({page, recovery}) => {
+  const {form, state} = await prepare(page, recovery, {editVersion: undefined});
+  await expect(form).toContainText("Сервер не передал версию расписания");
+  await expect(form.getByLabel("Вход процесса")).toBeDisabled();
+  await expect(form.getByRole("button", {name: "Сохранить расписание"})).toBeDisabled();
+  state.schedule.editVersion = "a".repeat(64);
+  await form.getByRole("button", {name: "Обновить статус"}).click();
+  await expect(form.getByLabel("Вход процесса")).toBeEnabled();
+  expect(state.attempts).toHaveLength(0);
+});
+
+test("a lost write response blocks another submission until the operator checks status", async ({page, recovery}) => {
+  const {form, state} = await prepare(page, recovery);
+  const save = form.getByRole("button", {name: "Сохранить расписание"});
+  const url = "**/processes/" + state.schedule.processId + "/schedule";
+  await form.getByLabel("Вход процесса").fill("Новый вопрос");
+  let attempts = 0;
+  await page.route(url, async route => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    attempts++;
+    state.schedule.input = route.request().postDataJSON().input;
+    state.schedule.editVersion = "c".repeat(64);
+    await route.abort();
+  });
+  await save.click();
+  await expect(form).toContainText("Не удалось подтвердить сохранение");
+  await expect(save).toBeDisabled();
+  await form.getByRole("button", {name: "Обновить статус"}).click();
+  await expect(form.getByRole("region", {name: "Сверка расписания"})).toContainText("Новый вопрос");
+  expect(attempts).toBe(1);
 });

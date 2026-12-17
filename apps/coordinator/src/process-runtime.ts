@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 
@@ -17,6 +17,12 @@ import {
   WorkflowIdConflictPolicy,
   WorkflowIdReusePolicy,
 } from "@temporalio/client";
+// The high-level update in SDK 1.24 omits conflictToken. Use its own encoders
+// with the configured converter so conditional writes match schedule.create.
+import {
+  compileUpdatedScheduleOptions, encodeScheduleAction, encodeSchedulePolicies,
+  encodeScheduleSpec, encodeScheduleState,
+} from "@temporalio/client/lib/schedule-helpers.js";
 
 import type { CoordinatorConfig } from "./config.js";
 
@@ -37,7 +43,7 @@ export interface ProcessRuntimeSnapshot {
 }
 
 export class ScheduleUpdateConflictError extends Error {
-  constructor() {
+  constructor(readonly uncertainWrite = false) {
     super("Расписание изменилось во время сохранения. Проверьте текущие настройки перед повтором.");
   }
 }
@@ -57,6 +63,7 @@ export interface ProcessScheduleInput {
 }
 
 export interface ProcessScheduleSnapshot extends ScheduleEvidence {
+  editVersion: string;
   scheduleId: string;
   processId: string;
   projectId: string;
@@ -77,8 +84,8 @@ export interface ProcessRuntime {
   startProcess(input: DurableProcessStart): Promise<void>;
   notifyProcess(instanceId: string, reason: string): Promise<void>;
   getProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot | null>;
-  upsertProcessSchedule(input: ProcessScheduleInput): Promise<ProcessScheduleSnapshot>;
-  deleteProcessSchedule(processId: string, projectId: string): Promise<boolean>;
+  upsertProcessSchedule(input: ProcessScheduleInput, expectedEditVersion?: string | null, beforeWrite?: () => number): Promise<ProcessScheduleSnapshot>;
+  deleteProcessSchedule(processId: string, projectId: string, beforeWrite?: () => number): Promise<boolean>;
   triggerProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot>;
   close(): Promise<void>;
   probe(): Promise<ProcessRuntimeSnapshot>;
@@ -156,7 +163,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
   async getProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot | null> {
     const scheduleId = processScheduleId(processId);
     try {
-      const description = await this.readWithin(2_000,
+      const description = await this.rpcWithin(2_000,
         () => this.client.schedule.getHandle(scheduleId).describe());
       if (!processScheduleBelongsTo(description, processId, projectId)) return null;
       return scheduleSnapshot(description, processId, projectId);
@@ -166,75 +173,93 @@ class TemporalProcessRuntime implements ProcessRuntime {
     }
   }
 
-  async upsertProcessSchedule(input: ProcessScheduleInput): Promise<ProcessScheduleSnapshot> {
+  async upsertProcessSchedule(input: ProcessScheduleInput, expectedEditVersion?: string | null, beforeWrite?: () => number): Promise<ProcessScheduleSnapshot> {
     const scheduleId = processScheduleId(input.processId);
     const definition = processScheduleDefinition(input, this.taskQueue);
     let expectedRevision: string = definition.action.args[0]!.scheduleRevision;
     const handle = this.client.schedule.getHandle(scheduleId);
-    try {
-      await this.client.schedule.create({
-        scheduleId,
-        ...definition,
-        memo: {
-          agatProcessId: input.processId,
-          agatProjectId: input.projectId,
-          agatManaged: true,
-        },
+    // null = create only, digest = update only, absent = legacy upsert.
+    let update = typeof expectedEditVersion === "string";
+    let uncertainVersion: string | undefined;
+    if (!update) {
+      try {
+        const deadline = beforeWrite?.();
+        await this.rpcWithin(5_000, () => this.client.schedule.create({
+          scheduleId, ...definition,
+          memo: { agatProcessId: input.processId, agatProjectId: input.projectId, agatManaged: true },
+        }), deadline);
+      } catch (error) {
+        if (!(error instanceof ScheduleAlreadyRunning)) throw error;
+        if (expectedEditVersion === null) throw new ScheduleUpdateConflictError();
+        update = true;
+      }
+    }
+    const read = async () => {
+      const current = await this.rpcWithin(2_000, () => handle.describe()).catch((error: unknown) => {
+        if (error instanceof ScheduleNotFoundError) throw new ScheduleUpdateConflictError(uncertainVersion !== undefined);
+        throw error;
       });
-    } catch (error) {
-      if (!(error instanceof ScheduleAlreadyRunning)) throw error;
-      const current = await handle.describe();
-      const owner = (snapshot: ScheduleDescription) => {
-        if (!processScheduleBelongsTo(snapshot, input.processId, input.projectId)) {
-          throw new Error(`Temporal Schedule ${scheduleId} уже занят другим владельцем`);
-        }
-      };
-      owner(current);
+      if (!processScheduleBelongsTo(current, input.processId, input.projectId)) {
+        throw new Error(`Temporal Schedule ${scheduleId} уже занят другим владельцем`);
+      }
+      return current;
+    };
+    if (update) {
+      const current = await read();
+      const observedVersion = scheduleSnapshot(current, input.processId, input.projectId).editVersion;
+      if (expectedEditVersion !== undefined && observedVersion !== expectedEditVersion) {
+        throw new ScheduleUpdateConflictError();
+      }
       const previous = current.action.args![0] as ProcessScheduleInput & { scheduleRevision?: string };
       const { scheduleRevision, paused: _paused, ...before } = previous;
       const { paused: _nextPaused, ...after } = input;
-      if (typeof scheduleRevision === "string" && current.action.taskQueue === this.taskQueue
-        && current.action.workflowType === definition.action.workflowType && isDeepStrictEqual(before, after)) {
-        expectedRevision = scheduleRevision;
-        // The SDK's handle.update() has no compare-and-swap. Never write an
-        // old revision back over a concurrent edit, even on a pause/resume.
-        if (current.state.paused !== input.paused) {
-          const { schedule, conflictToken } = current.raw;
-          if (!schedule || !conflictToken?.length) throw new Error("Temporal не подтвердил версию расписания");
-          await this.client.workflowService.updateSchedule({
+      const same = typeof scheduleRevision === "string" && current.action.taskQueue === this.taskQueue
+        && current.action.workflowType === definition.action.workflowType && isDeepStrictEqual(before, after);
+      if (same) expectedRevision = scheduleRevision;
+      if (!same || current.state.paused !== input.paused) {
+        const { schedule, conflictToken } = current.raw;
+        if (!schedule || !conflictToken?.length) throw new Error("Temporal не подтвердил версию расписания");
+        const opts = compileUpdatedScheduleOptions(scheduleId, definition);
+        const headers = schedule.action?.startWorkflow?.header?.fields ?? {};
+        const next = same
+          ? { ...schedule, state: { ...schedule.state, paused: input.paused, notes: definition.state.note } }
+          : {
+              spec: encodeScheduleSpec(opts.spec),
+              action: await encodeScheduleAction(this.client.options.loadedDataConverter, this.namespace, opts.action, headers),
+              policies: encodeSchedulePolicies(opts.policies),
+              state: encodeScheduleState(opts.state),
+            };
+        const deadline = beforeWrite?.();
+        try {
+          await this.rpcWithin(5_000, () => this.client.workflowService.updateSchedule({
             namespace: this.namespace, scheduleId, conflictToken, requestId: randomUUID(),
-            identity: this.client.options.identity,
-            schedule: { ...schedule, state: { ...schedule.state, paused: input.paused, notes: definition.state.note } },
-          });
+            identity: this.client.options.identity, schedule: next,
+          }), deadline);
+        } catch {
+          // The server may have applied the write, refused a stale token,
+          // or lost the schedule. Distinguish those with one bounded reread.
+          uncertainVersion = observedVersion;
         }
-      } else {
-        // Every replacement has a fresh identity, including legacy migrations.
-        await handle.update((latest) => {
-          owner(latest);
-          return definition;
-        });
       }
     }
-    const description = await handle.describe();
-    if (!processScheduleBelongsTo(description, input.processId, input.projectId)) {
-      throw new Error("Владелец расписания изменился");
-    }
-    const saved = scheduleSnapshot(description, input.processId, input.projectId);
+    const saved = scheduleSnapshot(await read(), input.processId, input.projectId);
+    if (uncertainVersion === saved.editVersion) throw new Error("Не удалось подтвердить изменение расписания");
     // A stale token can result in a no-op response. Verify the actual state.
     if (saved[scheduleEvidence]?.revision !== expectedRevision || saved.paused !== input.paused) {
-      throw new ScheduleUpdateConflictError();
+      throw new ScheduleUpdateConflictError(uncertainVersion !== undefined);
     }
     return saved;
   }
 
-  async deleteProcessSchedule(processId: string, projectId: string): Promise<boolean> {
+  async deleteProcessSchedule(processId: string, projectId: string, beforeWrite?: () => number): Promise<boolean> {
     const handle = this.client.schedule.getHandle(processScheduleId(processId));
     try {
-      const existing = await handle.describe();
+      const existing = await this.rpcWithin(2_000, () => handle.describe());
       if (!processScheduleBelongsTo(existing, processId, projectId)) return false;
       const snapshot = scheduleSnapshot(existing, processId, projectId);
       if (snapshot.projectId !== projectId || snapshot.processId !== processId) return false;
-      await handle.delete();
+      const deadline = beforeWrite?.();
+      await this.rpcWithin(5_000, () => handle.delete(), deadline);
       return true;
     } catch (error) {
       if (error instanceof ScheduleNotFoundError) return false;
@@ -245,7 +270,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
   async triggerProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot> {
     const handle = this.client.schedule.getHandle(processScheduleId(processId));
     try {
-      const before = await this.readWithin(2_000, () => handle.describe());
+      const before = await this.rpcWithin(2_000, () => handle.describe());
       if (!processScheduleBelongsTo(before, processId, projectId)) {
         throw new Error("Расписание не принадлежит активному проекту");
       }
@@ -254,7 +279,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
         throw new Error("Расписание не принадлежит активному проекту");
       }
       await this.connection.withDeadline(Date.now() + 5_000, () => handle.trigger(ScheduleOverlapPolicy.SKIP));
-      return scheduleSnapshot(await this.readWithin(2_000, () => handle.describe()), processId, projectId);
+      return scheduleSnapshot(await this.rpcWithin(2_000, () => handle.describe()), processId, projectId);
     } catch (error) {
       if (error instanceof ScheduleNotFoundError) throw new Error("Расписание процесса не найдено");
       throw error;
@@ -265,20 +290,23 @@ class TemporalProcessRuntime implements ProcessRuntime {
     await this.connection.close();
   }
 
-  // The transport may delay retries beyond the RPC deadline. Limit the
-  // caller's wait too. A late read cannot update any cached observation.
-  private async readWithin<T>(ms: number, read: () => Promise<T>): Promise<T> {
+  // Limit one RPC at a time. A late describe must never resume a write
+  // sequence after timeout. A timed-out write has an unknown outcome.
+  private async rpcWithin<T>(ms: number, operation: () => Promise<T>, writeDeadline = Infinity): Promise<T> {
+    const deadline = Math.min(Date.now() + ms, writeDeadline);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new ScheduleUpdateConflictError();
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         reject(new Error("Срок ожидания ответа Temporal истёк"));
         controller.abort();
-      }, ms);
+      }, remaining);
     });
     try {
-      const request = this.connection.withDeadline(Date.now() + ms,
-        () => this.connection.withAbortSignal(controller.signal, read));
+      const request = this.connection.withDeadline(deadline,
+        () => this.connection.withAbortSignal(controller.signal, operation));
       return await Promise.race([request, expired]);
     } finally { clearTimeout(timer); }
   }
@@ -294,7 +322,7 @@ class TemporalProcessRuntime implements ProcessRuntime {
 
   private async observeNamespace(): Promise<ProcessRuntimeSnapshot> {
     try {
-      const {namespaceInfo} = await this.readWithin(1_000,
+      const {namespaceInfo} = await this.rpcWithin(1_000,
         () => this.connection.workflowService.describeNamespace({ namespace: this.namespace }));
       // temporal.api.enums.v1.NamespaceState.NAMESPACE_STATE_REGISTERED
       this.connected = namespaceInfo?.name === this.namespace && namespaceInfo.state === 1;
@@ -472,6 +500,9 @@ function scheduleSnapshot(
             ? [item.startWorkflowResult.runId] : []),
       },
     } : {}),
+    editVersion: createHash("sha256").update(JSON.stringify([
+      description.scheduleId, processId, projectId, actionInput?.scheduleRevision ?? null, description.state.paused,
+    ])).update(description.raw.conflictToken ?? new Uint8Array()).digest("hex"),
     scheduleId: description.scheduleId,
     processId,
     projectId,

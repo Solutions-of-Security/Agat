@@ -13,6 +13,7 @@ import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTab
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
 import { ProcessScheduleStatus } from "./ProcessScheduleStatus";
+import { ScheduleConflict } from "./ScheduleConflict";
 
 type ReleaseTab = "triggers" | "versions" | "bpmn";
 
@@ -93,17 +94,23 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   const [scheduleUnavailable, setScheduleUnavailable] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
-  const savedDraft = scheduleRequest(schedule);
-  const modified = scheduleDraft.input !== savedDraft.input || scheduleDraft.paused !== savedDraft.paused
-    || scheduleDraft.timezone !== savedDraft.timezone || scheduleDraft.kind !== savedDraft.kind
+  const [draftOrigin, setDraftOrigin] = useState<ProcessSchedule | null>(null);
+  const savedDraft = scheduleRequest(draftOrigin);
+  const stale = schedule?.editVersion !== draftOrigin?.editVersion || Boolean(schedule) !== Boolean(draftOrigin);
+  const ruleModified = scheduleDraft.kind !== savedDraft.kind
     || (scheduleDraft.kind === "interval" && scheduleDraft.everySeconds !== savedDraft.everySeconds)
     || (scheduleDraft.kind === "cron" && scheduleDraft.cronExpression !== savedDraft.cronExpression)
     || (scheduleDraft.kind === "calendar" && calendarText !== JSON.stringify(savedDraft.calendar, null, 2));
 
+  const modified = ruleModified || scheduleDraft.input !== savedDraft.input
+    || scheduleDraft.paused !== savedDraft.paused || scheduleDraft.timezone !== savedDraft.timezone;
+
   function displaySchedule(next: ProcessSchedule | null, keepDraft = false) {
     setSchedule(next);
-    setScheduleUnavailable(null);
+    setScheduleUnavailable(next && !/^[a-f0-9]{64}$/.test(next.editVersion ?? "")
+      ? "Сервер не передал версию расписания. Обновите координатор и прочитайте расписание снова." : null);
     if (!keepDraft) {
+      setDraftOrigin(next);
       const draft = scheduleRequest(next);
       setScheduleDraft(draft);
       setCalendarText(JSON.stringify(draft.calendar, null, 2));
@@ -175,6 +182,39 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     return () => { active = false; };
   }, [diffFrom, diffTo, open, process?.id, tab]);
 
+  function transferEdits() {
+    if (!stale || busy || scheduleUnavailable) return;
+    setDraftOrigin(schedule);
+    if (!schedule) return;
+    const latest = scheduleRequest(schedule);
+    // Periodicity and its rule are one choice. Priority and collections
+    // are not editable here and must always come from the latest server read.
+    setScheduleDraft({
+      ...latest,
+      input: scheduleDraft.input === savedDraft.input ? latest.input : scheduleDraft.input,
+      paused: scheduleDraft.paused === savedDraft.paused ? latest.paused : scheduleDraft.paused,
+      timezone: scheduleDraft.timezone === savedDraft.timezone ? latest.timezone : scheduleDraft.timezone,
+      ...(ruleModified ? {
+        kind: scheduleDraft.kind, calendar: scheduleDraft.calendar,
+        everySeconds: scheduleDraft.everySeconds, cronExpression: scheduleDraft.cronExpression,
+      } : {}),
+    });
+    if (!ruleModified) setCalendarText(JSON.stringify(latest.calendar, null, 2));
+  }
+
+  async function discardEdits() {
+    if (!process || !stale || busy) return;
+    const decision = await requestAction({
+      title: "Отменить правки расписания?",
+      description: "В форме останутся только текущие параметры с сервера.",
+      subject: process.name, subjectLabel: "Процесс",
+      impact: "Несохранённые изменения будут потеряны.",
+      recovery: "Перед отменой можно скопировать текст задания из формы.",
+      confirmLabel: "Отменить правки", tone: "danger",
+    });
+    if (decision.confirmed) displaySchedule(schedule);
+  }
+
   async function refreshSchedule() {
     if (!process || busy) return;
     setBusy(true);
@@ -183,7 +223,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     setError(null);
     try {
       const latest = await readSchedule(process.id);
-      displaySchedule(latest, modified);
+      displaySchedule(latest, modified || stale);
     } catch {
       setScheduleUnavailable(scheduleFailure);
     } finally {
@@ -193,24 +233,29 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
 
   async function saveSchedule(event: FormEvent) {
     event.preventDefault();
-    if (!process || busy || scheduleUnavailable || process.publishedVersion < 1) return;
-    setBusy(true);
+    if (!process || busy || stale || scheduleUnavailable || process.publishedVersion < 1) return;
+    let calendar = scheduleDraft.calendar;
     setSubmitted(false);
     setNotice(null);
     setError(null);
+    if (scheduleDraft.kind === "calendar") {
+      try { calendar = JSON.parse(calendarText) as Record<string, unknown>; }
+      catch { setError("Проверьте JSON календаря."); return; }
+    }
+    setBusy(true);
     try {
-      const calendar = scheduleDraft.kind === "calendar"
-        ? JSON.parse(calendarText) as Record<string, unknown>
-        : scheduleDraft.calendar;
-      const saved = await api.saveProcessSchedule(process.id, { ...scheduleDraft, calendar });
+      const saved = await api.saveProcessSchedule(process.id, {
+        ...scheduleDraft, calendar, expectedEditVersion: draftOrigin?.editVersion ?? null,
+      });
       displaySchedule(saved);
       setNotice(saved.paused ? "Расписание сохранено на паузе." : "Расписание сохранено. Автоматический запуск включён.");
     } catch (requestError) {
       if (requestError instanceof ApiError && requestError.status === 409) {
         setScheduleUnavailable("Расписание изменилось. Обновите статус и сверьте изменения.");
+      } else if (!(requestError instanceof ApiError) || requestError.status >= 500) {
+        setScheduleUnavailable("Не удалось подтвердить сохранение. Обновите статус перед повтором.");
       } else {
-        setError(requestError instanceof SyntaxError ? "Проверьте JSON календаря."
-          : requestError instanceof Error ? requestError.message : "Не удалось сохранить расписание");
+        setError(requestError.message);
       }
     } finally {
       setBusy(false);
@@ -218,7 +263,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   }
 
   async function removeSchedule() {
-    if (!process || !schedule || busy || scheduleUnavailable || modified) return;
+    if (!process || !schedule || busy || scheduleUnavailable || stale || modified) return;
     const decision = await requestAction({
       title: "Удалить расписание?",
       description: "Процесс больше не будет запускаться автоматически по текущему правилу.",
@@ -245,7 +290,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   }
 
   async function triggerSchedule() {
-    if (!process || busy || !schedule || scheduleUnavailable || modified) return;
+    if (!process || busy || !schedule || scheduleUnavailable || stale || modified) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -388,7 +433,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
               {scheduleLoading ? <p role="status" className="process-release-dialog__loading">Загружаем расписание…</p> :
               <form className="process-release-card" onChange={() => { setSubmitted(false); setNotice(null); }}
                 onSubmit={(event) => canDesign ? void saveSchedule(event) : event.preventDefault()}>
-                <fieldset className="process-access" disabled={!canDesign || busy || !!scheduleUnavailable}>
+                <fieldset className="process-access" disabled={!canDesign || busy || !!scheduleUnavailable || stale}>
                 <header><div className="trigger-card-heading"><span className="trigger-type-icon"><Icon name="clock" size={22} /></span><div><h3>По расписанию</h3><p>Запускайте процесс с нужной периодичностью.</p></div></div><span className={`trigger-state${!scheduleUnavailable && schedule && !schedule.paused ? " is-active" : ""}`}>{scheduleUnavailable ? "Нет данных" : schedule ? schedule.paused ? "На паузе" : "Включено" : "Не настроено"}</span></header>
                 <label className="field"><span>Вход процесса</span><textarea required rows={4} maxLength={100_000} value={scheduleDraft.input} onChange={(event) => setScheduleDraft((current) => ({ ...current, input: event.target.value }))} /></label>
                 <div className="process-field-grid">
@@ -401,9 +446,11 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                 <label className="approval-toggle"><input type="checkbox" checked={scheduleDraft.paused} onChange={(event) => setScheduleDraft((current) => ({ ...current, paused: event.target.checked }))} /><span><strong>Сохранить на паузе</strong><small>Автоматические запуски начнутся после снятия паузы.</small></span></label>
                 <p className="process-release-note">Если предыдущее выполнение ещё идёт, очередное срабатывание будет пропущено.</p>
                 </fieldset>
-                <ProcessScheduleStatus schedule={schedule} unavailable={scheduleUnavailable} modified={modified}
+                <ProcessScheduleStatus schedule={schedule} unavailable={scheduleUnavailable} modified={modified && !stale}
                   busy={busy} submitted={submitted} onRefresh={() => void refreshSchedule()} />
-                <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={!canRun || busy || !schedule || !!scheduleUnavailable || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={!canDesign || busy || !!scheduleUnavailable || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>
+                {stale && !scheduleUnavailable ? <ScheduleConflict current={schedule} busy={busy}
+                  onTransfer={transferEdits} onDiscard={() => void discardEdits()} /> : null}
+                <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={!canRun || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={!canDesign || busy || !!scheduleUnavailable || stale || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>
               </form>}
 
               <div className="process-release-card">

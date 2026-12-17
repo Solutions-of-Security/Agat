@@ -1821,6 +1821,8 @@ export interface ProcessVersionDiff {
 }
 
 export interface ProcessSchedule {
+  /** Opaque concurrency token. A missing token means a pre-upgrade coordinator. */
+  editVersion?: string;
   scheduleId: string;
   processId: string;
   projectId: string;

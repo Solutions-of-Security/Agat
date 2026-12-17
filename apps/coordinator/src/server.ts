@@ -728,6 +728,48 @@ export function createCoordinatorServer(
     requestAuthorizationGuards.get(request)?.();
     return runtime;
   };
+  const scheduleWrite = async <T>(request: IncomingMessage, processId: string, project: string,
+    operation: (check: () => number) => Promise<T>): Promise<T> => {
+    requestAuthorizationGuards.get(request)?.();
+    if (!store.getProcess(processId, project)) throw new HttpError(404, "Процесс не найден");
+    const started = performance.now();
+    const deadline = Date.now() + 20_000;
+    const uncertain = () => new HttpError(503, "Не удалось подтвердить изменение расписания. Обновите статус перед повтором.");
+    let claim: ReturnType<AgatStore["claimScheduleWrite"]>;
+    try { claim = runWithPostgresSystemScope(() => store.claimScheduleWrite(processId), started + 1_500); }
+    catch { throw uncertain(); }
+    if (!claim) throw new HttpError(409, "Расписание уже изменяется. Обновите статус перед повтором.");
+    let attempted = false;
+    let result: T;
+    try {
+      result = await operation(() => {
+        requestAuthorizationGuards.get(request)?.();
+        if (!runWithPostgresSystemScope(claim.current, performance.now() + 1_500)) throw new ScheduleUpdateConflictError();
+        const left = 20_000 - (performance.now() - started);
+        if (left <= 0 || Date.now() >= deadline) throw new ScheduleUpdateConflictError();
+        attempted = true;
+        return Math.min(deadline, Date.now() + left);
+      });
+    } catch (error) {
+      // A transport timeout does not prove the server dropped the request.
+      // Keep the claim until expiry when there is no definitive outcome.
+      const conflict = error instanceof ScheduleUpdateConflictError;
+      const denied = error instanceof HttpError || error instanceof AuthenticationError;
+      if (!attempted || (conflict && !error.uncertainWrite) || denied) {
+        try { runWithPostgresSystemScope(claim.release, performance.now() + 1_500); } catch { /* expires on the database clock */ }
+      }
+      if (denied) throw error;
+      if (conflict) throw new HttpError(409, error.message);
+      throw uncertain();
+    }
+    try { runWithPostgresSystemScope(claim.release, performance.now() + 1_500); } catch { throw uncertain(); }
+    requestAuthorizationGuards.get(request)?.();
+    return result;
+  };
+  const recordSchedule = (...args: Parameters<AgatStore["recordProcessScheduleEvent"]>) => {
+    try { store.recordProcessScheduleEvent(...args); }
+    catch { throw new HttpError(503, "Не удалось записать событие расписания. Обновите статус перед повтором."); }
+  };
   const scenarioContext = async (request: IncomingMessage, projectId?: string): Promise<ScenarioPreflightContext> => {
     const runtime = await liveRuntime(request);
     return {
@@ -2512,34 +2554,43 @@ export function createCoordinatorServer(
         }
         const body = await readJson<unknown>(request);
         const scheduleInput = normalizeProcessScheduleInput(body, scheduleProcessId, auth.projectId);
+        const {expectedEditVersion} = body as {expectedEditVersion?: unknown};
+        if (expectedEditVersion !== undefined && expectedEditVersion !== null
+          && (typeof expectedEditVersion !== "string" || !/^[a-f0-9]{64}$/.test(expectedEditVersion))) {
+          throw new HttpError(400, "Укажите версию прочитанного расписания или null для создания");
+        }
+        // Check the form before validating potentially removed sources.
+        // The runtime compares it again under the cross-coordinator claim.
+        if (typeof expectedEditVersion === "string") {
+          const previous = await processRuntime.getProcessSchedule(scheduleProcessId, auth.projectId)
+            .catch(() => { throw new HttpError(503, "Не удалось прочитать расписание в Temporal"); });
+          requestAuthorizationGuards.get(request)?.();
+          if (previous?.editVersion !== expectedEditVersion) throw new HttpError(409, new ScheduleUpdateConflictError().message);
+        }
         const knownCollections = new Set(
           ((store.getKnowledgeSnapshot(auth.projectId).collections ?? []) as Array<{ id?: unknown }>)
             .map((collection) => typeof collection.id === "string" ? collection.id : "")
             .filter(Boolean),
         );
         const missingCollection = scheduleInput.knowledgeCollectionIds.find((id) => !knownCollections.has(id));
-        if (missingCollection) throw new HttpError(400, `Knowledge collection ${missingCollection} не найдена`);
-        try {
-          const schedule = await processRuntime.upsertProcessSchedule(scheduleInput);
-          store.recordProcessScheduleEvent(
-            scheduleProcessId,
-            auth.projectId,
-            "process.schedule.upserted",
-            scheduleInput.paused ? "Расписание процесса сохранено на паузе" : "Расписание процесса активно",
-            {
-              scheduleId: schedule.scheduleId,
-              kind: schedule.kind,
-              everySeconds: schedule.everySeconds || null,
-              cronExpression: schedule.cronExpression || null,
-              timezone: schedule.timezone,
-              paused: schedule.paused,
-            },
-          );
-          json(response, 200, schedule);
-        } catch (error) {
-          if (error instanceof ScheduleUpdateConflictError) throw new HttpError(409, error.message);
-          throw new HttpError(503, `Temporal не сохранил расписание: ${safeMessage(error)}`);
-        }
+        if (missingCollection) throw new HttpError(400, "Коллекция расписания не найдена. Обновите статус и проверьте источники.");
+        const schedule = await scheduleWrite(request, scheduleProcessId, auth.projectId,
+          check => processRuntime.upsertProcessSchedule(scheduleInput, expectedEditVersion, check));
+        recordSchedule(
+          scheduleProcessId,
+          auth.projectId,
+          "process.schedule.upserted",
+          scheduleInput.paused ? "Расписание процесса сохранено на паузе" : "Расписание процесса активно",
+          {
+            scheduleId: schedule.scheduleId,
+            kind: schedule.kind,
+            everySeconds: schedule.everySeconds || null,
+            cronExpression: schedule.cronExpression || null,
+            timezone: schedule.timezone,
+            paused: schedule.paused,
+          },
+        );
+        json(response, 200, schedule);
         return;
       }
       if (scheduleProcessId && request.method === "DELETE") {
@@ -2548,10 +2599,11 @@ export function createCoordinatorServer(
         if (processRuntime.snapshot().mode !== "temporal") {
           throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
         }
-        if (!await processRuntime.deleteProcessSchedule(scheduleProcessId, auth.projectId)) {
+        if (!await scheduleWrite(request, scheduleProcessId, auth.projectId,
+          check => processRuntime.deleteProcessSchedule(scheduleProcessId, auth.projectId, check))) {
           throw new HttpError(404, "Расписание процесса не найдено");
         }
-        store.recordProcessScheduleEvent(
+        recordSchedule(
           scheduleProcessId,
           auth.projectId,
           "process.schedule.deleted",
