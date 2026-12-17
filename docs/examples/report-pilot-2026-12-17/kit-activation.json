@@ -1,0 +1,77 @@
+{
+  "revision": "51b68976e0fd3256a1f53f8222ee3a4d27ac00e0",
+  "node": "v24.24.0",
+  "python": "3.12.16",
+  "platform": "darwin",
+  "arch": "arm64",
+  "ollama": "0.40.22",
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+    },
+    {
+      "name": "embeddinggemma:latest",
+      "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+    }
+  ],
+  "runtimeSha256": "c6f6d9228d7cbf93e5e97cbf604c8e40fda988438dde8fbbc0d8298906e891ca",
+  "schema": 42,
+  "chrome": "159.0.8154.107",
+  "pack": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+  "csvSha256": "2103514f153f878c21412f9572d05d30e954053a777cdad5dee1e5ad31718c38",
+  "entry": "runs",
+  "initialVersion": 1,
+  "times": {
+    "preflight": 1,
+    "setup": 592,
+    "login": 1717,
+    "grant": 2237,
+    "operator": 2667,
+    "handoff": 2916,
+    "sample": 3046,
+    "collection": 3982,
+    "index": 5012,
+    "legacy": 9371,
+    "install": 9859,
+    "installed": 9937,
+    "activate": 9942,
+    "active": 10001,
+    "request": 10484,
+    "generation": 11377,
+    "draft": 30133,
+    "allowSave": 30133,
+    "downloads": 31346,
+    "decision": 31846,
+    "restart": 32998,
+    "repeat": 34507,
+    "secondGeneration": 36311,
+    "secondDraft": 52586,
+    "revoke": 52586,
+    "stored": 53195
+  },
+  "usage": [
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 673,
+      "hits": 1,
+      "dimensions": 768
+    },
+    {
+      "modelCalls": 1,
+      "inputTokens": 2415,
+      "outputTokens": 666,
+      "hits": 1,
+      "dimensions": 768
+    }
+  ],
+  "downloads": {
+    "docx": "7e4bc63f8b39c5c29ce680f1b2052b402019568c10bb521281c9b10c8a7187a6",
+    "pdf": "46202bbc8a1495c53b509313a23e4505fff20ba71e19b73761f2d34a4488dc61"
+  },
+  "saved": "612658d6be23ab159bef2304290c3b60f4e723e996fee77d8e04ba9984cf7f72",
+  "revoked": "cancelled",
+  "synthetic": true,
+  "humanReview": false
+}

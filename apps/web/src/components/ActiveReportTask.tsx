@@ -14,6 +14,7 @@ export function ActiveReportTask({ projectId, decision, installation, disabled, 
   disabled?: boolean; sourcesMissing?: boolean; open: boolean; onRun: (runId: string) => Promise<void>; onRecover?: () => void; usageEnabled?: boolean;
 }) {
   const [hasDraft, setHasDraft] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const recover = useReportRecovery(hasDraft, onRecover);
   const [attempt, setAttempt] = useState(0);
   const [preview, setPreview] = useState<ProcessPackPreview | null>(null);
@@ -52,9 +53,11 @@ export function ActiveReportTask({ projectId, decision, installation, disabled, 
     });
     return () => controller.abort();
   }, [attempt, open, projectId, decision, installation, usageEnabled]);
+  function refresh() { setChecking(true); setAttempt(n => n + 1); }
   return <>
-      {open ? <ScenarioPreflightPanel report sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={() => { setChecking(true); setAttempt(n => n + 1); }} /> : null}
-      {preview?.installation ? <ReportTaskForm onDraftChange={setHasDraft} installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || sourcesMissing || !open || checking || Boolean(error)}
+      {open ? <ScenarioPreflightPanel report refreshDisabled={submitting} sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={refresh} /> : null}
+      {preview?.installation ? <ReportTaskForm key={JSON.stringify([projectId, preview.installation.processId, preview.installation.manifestSha256, decision?.id])}
+        onSubmitting={setSubmitting} onPackChanged={refresh} onDraftChange={setHasDraft} installation={preview.installation} example={preview.example} onExamplePreview={setPreview} preflight={preview.preflight} disabled={disabled || sourcesMissing || !open || checking || Boolean(error)}
         onRejected={result => setPreview(current => current && current === preview ? { ...current, preflight: result } : current)}
         previous={decision} onRun={onRun} observation={usage} /> : null}
   </>;
