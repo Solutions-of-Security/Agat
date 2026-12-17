@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   QualificationError, requireEvidence, sha256, loopbackOrigin, temporalAddress,
   safeVersion, modelIdentity, validateVector, validateIngestion, validateCitations,
-  reportRubric, historyEvidence,
+  reportRubric, historyEvidence, processFailureCode,
 } from "./lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -157,6 +157,12 @@ async function main() {
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
   fs.mkdirSync(target, { mode: 0o700 });
   evidenceDir = target;
+  // Snapshot the checkout before the first evidence file makes it dirty.
+  let checkout;
+  try {
+    checkout = { commit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+      dirty: Boolean(execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim()) };
+  } catch { /* report missing provenance through the normal failure path below */ }
   save();
   const fixture = JSON.parse(fs.readFileSync(path.join(docRoot, "fixtures/sources.json"), "utf8"));
   const settings = await check("configuration", () => {
@@ -182,8 +188,8 @@ async function main() {
     result.versions = { node: process.version, platform: process.platform, architecture: process.arch,
       python: safeVersion(execFileSync("python3", ["--version"], { env: safeEnv, encoding: "utf8", timeout: 5000 }).trim()), temporalSdk: sdk };
     result.inputs = inputFingerprint();
-    result.git = { commit: execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
-      dirty: Boolean(execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim()) };
+    requireEvidence(checkout, "DEPENDENCIES_UNAVAILABLE");
+    result.git = checkout;
     return { model, embeddingModel: fixture.embeddingModel, namespace, timeoutSeconds,
       ollama: loopbackOrigin(process.env.AGAT_QUALIFICATION_OLLAMA_URL ?? "http://127.0.0.1:11434"),
       temporal: temporalAddress(process.env.AGAT_QUALIFICATION_TEMPORAL_ADDRESS ?? "127.0.0.1:7233") };
@@ -322,7 +328,12 @@ async function main() {
     workflow = client.workflow.getHandle(`agat-process-${instance.id}`);
     await poll(async () => {
       const state = await api(`/process-instances/${instance.id}`);
-      requireEvidence(!["failed", "cancelled"].includes(state.status), "PROCESS_FAILED");
+      if (state.status === "failed" || state.status === "cancelled") {
+        let code = "PROCESS_FAILED";
+        try { code = processFailureCode(await api(`/runs/${instance.runId}/trace`), installation); }
+        catch { /* failures to retrieve or interpret a trace must not mask the original failure */ }
+        throw new QualificationError(code);
+      }
       requireEvidence(state.runtime === "temporal" && state.runId === instance.runId, "TEMPORAL_INSTANCE_REQUIRED");
       return state.status === "waiting_approval";
     }, settings.timeoutSeconds * 1000, "GENERATION_TIMEOUT");
@@ -385,8 +396,12 @@ async function main() {
     const after = validateCitations(trace, installation, ingestion, settings.model);
     requireEvidence(JSON.stringify(after.map((item) => item.outputSha256)) === JSON.stringify(originalOutputs), "GENERATION_REPEATED_ON_RECOVERY");
     requireEvidence((await workflow.describe()).runId === beforeDescription.runId, "WORKFLOW_REPLACED");
-    requireEvidence((await api("/process-packs/internal-report/preflight", installInput)).preflight.scenarioVerified, "PACK_NOT_VERIFIED");
+    await poll(async () => (await workflow.describe()).status.name === "COMPLETED", 30_000, "TEMPORAL_COMPLETION_TIMEOUT");
+    const {preflight} = await api("/process-packs/internal-report/preflight", installInput);
+    requireEvidence(preflight.scenarioVerified && preflight.verification?.runtime === "temporal"
+      && preflight.verification.instanceId === instance.id && preflight.verification.runId === instance.runId, "PACK_NOT_VERIFIED");
     return { fault: "SIGKILL", targets: ["temporal-worker", "coordinator"], persistedApproval: true,
+      verifiedRuntime: preflight.verification.runtime, sameVerifiedInstance: true, sameVerifiedRun: true,
       decisionStatus: 204, temporalPendingWithoutWorker: true, sameTemporalRunId: true, unchangedStageOutputs: true, statusAfter: "completed" };
   });
   await check("download", async () => {
@@ -405,7 +420,6 @@ async function main() {
       sha256: sha256(bytes), artifactSha256: artifact.sha256, matchesApprovedOutput: true };
   });
   await check("history", async () => {
-    await poll(async () => (await workflow.describe()).status.name === "COMPLETED", 30_000, "TEMPORAL_COMPLETION_TIMEOUT");
     const raw = await workflow.fetchHistory();
     const durableResult = await workflow.result();
     requireEvidence(durableResult.status === "completed" && durableResult.instanceId === instance.id, "TEMPORAL_RESULT_MISMATCH");

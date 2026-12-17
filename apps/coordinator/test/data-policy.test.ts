@@ -88,6 +88,20 @@ for (const [category, input] of Object.entries({ personal: "Почта: user@exa
   });
 }
 
+test("protected scenarios keep only the evidence hash and engine in their start receipt", () => {
+  const f = fixture({pin: "cloud-answer"});
+  const instance = f.start();
+  const check = () => f.store.preflightProcess(String(f.process.id), {version: 1})!;
+  const event = f.store.db.prepare("SELECT data_json FROM events WHERE type = 'process.scenario.started' AND run_id = ?")
+    .get(String(instance.runId))!;
+  assert.deepEqual(JSON.parse(String(event.data_json)), {fingerprint: check().fingerprint, runtime: "database"});
+  assert.equal(check().scenarioVerified, false);
+  f.classify(instance);
+  const lease = f.store.leaseNext(f.cloud)!;
+  f.store.completeLease(f.cloud, lease.leaseId, "Ответ");
+  assert.equal(check().verification?.instanceId, instance.id);
+});
+
 test("public context may route to cloud and contains exactly the frozen messages", () => {
   const f = fixture({ pin: "cloud-answer" }); const instance = f.start(); const prepared = f.classify(instance);
   const lease = f.store.leaseNext(f.cloud)!; assert.ok(lease);

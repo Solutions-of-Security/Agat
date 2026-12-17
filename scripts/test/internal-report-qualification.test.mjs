@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   sha256, loopbackOrigin, temporalAddress, modelIdentity, validateVector,
-  validateIngestion, validateCitations, reportRubric, historyEvidence,
+  validateIngestion, validateCitations, reportRubric, historyEvidence, processFailureCode,
 } from "../lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -145,4 +145,20 @@ test("absent infrastructure is a nonzero FAIL with evidence, never skip or PASS"
     assert.equal(fs.readFileSync(path.join(root, output, "result.json"), "utf8"), before, "existing evidence is immutable");
     assert.doesNotMatch(before, /secret-token|Authorization|\/Users\/|stackTrace|"vector":/);
   } finally { fs.rmSync(path.join(root, output), { recursive: true, force: true }); }
+});
+
+test("failed process diagnostics use only the failed role and matching attempt's known limit", () => {
+  const install = {agentIds: {analyst: "agent"}};
+  const stage = {id: "stage", status: "failed", agent: {id: "agent"}, attempt: 2, output: "private"};
+  const event = {stageId: "stage", type: "stage.failed", message: "private", data: {attempt: 2, contextLimit: "embedding_input"}};
+  const trace = {truncated: false, run: {stages: [stage]}, events: [event]};
+  assert.equal(processFailureCode(trace, install), "PROCESS_FAILED_ANALYST_EMBEDDING_INPUT");
+  event.data.contextLimit = "private";
+  assert.equal(processFailureCode(trace, install), "PROCESS_FAILED_ANALYST");
+  event.data.contextLimit = "model_output";
+  event.data.attempt = 1;
+  assert.equal(processFailureCode(trace, install), "PROCESS_FAILED_ANALYST");
+  assert.equal(processFailureCode(trace, {agentIds: {private: "agent"}}), "PROCESS_FAILED");
+  assert.equal(processFailureCode({...trace, truncated: true}, install), "PROCESS_FAILED");
+  assert.equal(processFailureCode(undefined, install), "PROCESS_FAILED");
 });

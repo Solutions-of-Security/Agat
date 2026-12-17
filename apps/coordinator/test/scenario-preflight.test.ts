@@ -348,6 +348,29 @@ test("trigger readiness distinguishes manual, disabled runtime, missing/paused s
   assert.throws(() => check(store, id, { trigger: { kind: "invalid" } as never }), /Trigger|trigger|manual/);
 });
 
+test("verification is pinned to the execution runtime, independently of its current availability", () => {
+  const store = fixture(), id = published(store), node = worker(store);
+  const temporal: ScenarioPreflightContext = {...context, runtime: {mode: "temporal", connected: true}};
+  const full = store.startProcess(id, {input: "Database", version: 1, resultDestination: "history"})!;
+  const lease = store.leaseNext(node)!;
+  store.completeLease(node, lease.leaseId, "done");
+  const preflight = (ctx: ScenarioPreflightContext) => store.preflightProcess(id, {version: 1}, "default", ctx)!;
+  const database = preflight(context);
+  assert.equal(database.verification?.instanceId, full.id);
+  assert.equal(database.verification?.runtime, "database");
+  const offline = preflight({...context, runtime: {mode: "database", connected: false}});
+  assert.equal(offline.fingerprint, database.fingerprint);
+  assert.equal(offline.verification?.instanceId, full.id);
+  assert.equal(offline.queueable, false);
+  assert.equal(preflight(temporal).scenarioVerified, false, "a database completion cannot attest to Temporal");
+  assert.notEqual(preflight(temporal).fingerprint, database.fingerprint);
+
+  // The event and the actual instance must agree even on inconsistent historical rows.
+  store.db.prepare("UPDATE process_instances SET runtime = 'temporal' WHERE id = ?").run(String(full.id));
+  assert.equal(preflight(context).verification, null);
+  assert.equal(preflight(temporal).verification, null);
+});
+
 test("verification requires a full completed scenario, survives a worker outage and is invalidated by agent or version changes", () => {
   const store = fixture();
   const agent = store.createAgent({ name: "Researcher", role: "Research", systemPrompt: "Research", model: null });
@@ -467,7 +490,8 @@ test("verification is bound to the actual trigger; latest-version triggers rejec
   lease = store.leaseNext(node)!;
   store.completeLease(node, lease.leaseId, "Scheduled result");
   assert.equal(check(store, id).scenarioVerified, false);
-  assert.equal(store.preflightProcess(id, { version: 1, trigger: { kind: "schedule" } }, "default", scheduledContext)!.scenarioVerified, true);
+  assert.equal(store.preflightProcess(id, { version: 1, trigger: { kind: "schedule" } }, "default", scheduledContext)!.scenarioVerified,
+    false, "a simulated Temporal context cannot turn a database instance into a real scheduled verification");
   store.updateProcess(id, { name: "Scenario", graph: graph("editor") });
   store.publishProcess(id);
   assert.ok(check(store, id, { trigger }).blockers.some((item) => item.code === "trigger_version"));

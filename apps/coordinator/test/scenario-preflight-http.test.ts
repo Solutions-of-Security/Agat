@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AgatStore } from "../src/database.js";
 import { loadConfig } from "../src/config.js";
+import { createDatabaseProcessRuntime } from "../src/process-runtime.js";
 import { createCoordinatorServer } from "../src/server.js";
 import type { ScenarioPreflight } from "../src/scenario-preflight.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -59,6 +60,69 @@ test("preflight HTTP is project-scoped and read-only; start returns actionable c
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+  }
+});
+
+test("synchronous completion before Temporal start is never proof of worker participation", async () => {
+  const store = new AgatStore(":memory:", {seedDemo: false, temporalProcesses: true, credentialsKey: "only-tests"});
+  const runtime = createDatabaseProcessRuntime();
+  const baseSnapshot = runtime.snapshot();
+  runtime.snapshot = () => ({...baseSnapshot, mode: "temporal", target: "local", namespace: "test", taskQueue: "test"});
+  const starts: string[] = [];
+  let fail = true;
+  runtime.startProcess = async input => {
+    starts.push(input.instanceId);
+    if (fail) throw new Error("test startup failure");
+  };
+  const server = createCoordinatorServer({...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "admin-test",
+    oidcEnabled: false, mcpEnabled: false, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false,
+    temporalEnabled: true, temporalInternalToken: "tick-test"}, store, undefined, runtime);
+  try {
+    const process = store.createProcess({name: "Synchronous", graph: {
+      nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+        {id: "end", type: "end", name: "End", position: {x: 200, y: 0}, config: {}}],
+      edges: [{id: "e", source: "start", target: "end", branch: "default"}],
+    }});
+    const id = String(process.id);
+    store.publishProcess(id);
+    store.createProject({id: "other", name: "Other"});
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const post = (path: string, body: unknown, headers: Record<string, string> = {"x-agat-admin-token": "admin-test"}) =>
+      fetch(`http://127.0.0.1:${address.port}/api/v1/${path}`, {method: "POST",
+        headers: {"content-type": "application/json", ...headers}, body: JSON.stringify(body)});
+    const preflight = async (trigger: object = {kind: "manual"}) => {
+      const response = await post("processes/" + id + "/preflight", {version: 1, trigger});
+      assert.equal(response.status, 200);
+      return await response.json() as ScenarioPreflight;
+    };
+    assert.equal((await post("processes/" + id + "/start", {version: 1, input: "Test"})).status, 503);
+    assert.equal(store.listProcessInstances()[0]?.status, "completed");
+    assert.equal((await preflight()).scenarioVerified, false);
+    const hook = store.createProcessWebhook(id, {kind: "start", name: "Retry"});
+    const trigger = {kind: "webhook", webhookId: String(hook.id)};
+    const deliver = () => post("process-webhooks/" + hook.id, {input: "Test"},
+      {authorization: "Bearer " + hook.token, "idempotency-key": "same-delivery"});
+    assert.equal((await deliver()).status, 503);
+    assert.equal((await preflight(trigger)).scenarioVerified, false);
+    fail = false;
+    assert.equal((await deliver()).status, 200);
+    assert.equal(starts.length, 3);
+    assert.equal(starts[1], starts[2]);
+    assert.equal((await preflight(trigger)).scenarioVerified, false, "acceptance is not a terminal observation");
+    const tick = (projectId = "default") => post("internal/processes/" + starts[1] + "/tick", {projectId}, {"x-agat-temporal-token": "tick-test"});
+    assert.equal((await tick("other")).status, 404);
+    assert.equal((await preflight(trigger)).scenarioVerified, false);
+    assert.equal((await tick()).status, 200);
+    assert.equal((await tick()).status, 200);
+    assert.equal((await preflight(trigger)).verification?.instanceId, starts[1]);
+    assert.equal((await preflight()).verification, null);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'process.scenario.temporal_observed'").get()?.n, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
   }
 });
