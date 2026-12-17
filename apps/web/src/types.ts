@@ -1609,7 +1609,9 @@ export interface ModelCallSummary {
   created_at: string;
   details: {
     model?: string;
+    provider?: string;
     actualModel?: string;
+    skillId?: string;
     actualProvider?: string;
     requestId?: string;
     inputTokens?: number;
@@ -1621,10 +1623,11 @@ export interface ModelCallSummary {
 }
 export interface ModelRegistry {
   calls: ModelCallSummary[];
-  remotes: Array<{id:string;name:string;skill:string;endpoint:string;cardSha256:string}>;
+  remotes: Array<{id:string;name:string;skill:string;skillId:string;tenant:string|null;endpoint:string;cardSha256:string}>;
   endpoints: string[]; budgetMicros: number; runMicros: number; spentMicros: number;
   connections: Array<ModelConnection & {
     id: string; endpoint: string; hasKey: boolean; budgetMicros: number; spentMicros: number;
+    skillId?: string; tenant?: string | null; priceMicros?: number;
     contextWindow?: number; maxTokens: number;
   }>;
 }

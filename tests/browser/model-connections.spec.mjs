@@ -254,8 +254,8 @@ test("refresh does not change the selected external agent or move the draft to a
   const project = "models-"+info.project.name;
   const fresh = await request.post("/api/v1/projects",{data:{id:project,name:"Новый проект "+info.project.name}});
   expect(fresh.ok(),await fresh.text()).toBe(true);
-  const first = {id:"first",name:"Первый",skill:"Обзор",endpoint:"https://first.invalid/v1",cardSha256:"a".repeat(64)};
-  const second = {id:"second",name:"Второй",skill:"Отчёт",endpoint:"https://second.invalid/v1",cardSha256:"b".repeat(64)};
+  const first = {id:"first",name:"Первый",skill:"Обзор",skillId:"draft",tenant:null,endpoint:"https://first.invalid/v1",cardSha256:"a".repeat(64)};
+  const second = {id:"second",name:"Второй",skill:"Отчёт",skillId:"report",tenant:null,endpoint:"https://second.invalid/v1",cardSha256:"b".repeat(64)};
   const registry = await (await request.get(path)).json();
   registry.remotes=[first,second];
   registry.calls=["unknown","failed_unknown","failed_settled","blocked"].map((status,i)=>({

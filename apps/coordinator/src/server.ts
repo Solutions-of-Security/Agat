@@ -1,4 +1,4 @@
-import { isContextLimit } from "./context-limits.js";
+import { isWorkerContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -3273,7 +3273,7 @@ export function createCoordinatorServer(
         const node = requireWorker(request, store);
         const body = await readJson<{ error?: unknown; contextLimit?: unknown }>(request);
         if (typeof body?.error !== "string" || !body.error.trim()) throw new HttpError(400, "Описание ошибки обязательно");
-        if (body.contextLimit !== undefined && !isContextLimit(body.contextLimit)) {
+        if (body.contextLimit !== undefined && !isWorkerContextLimit(body.contextLimit)) {
           throw new HttpError(400, "Неизвестный лимит контекста");
         }
         const result = store.failLease(String(node.id), failLeaseId, body.error, body.contextLimit);

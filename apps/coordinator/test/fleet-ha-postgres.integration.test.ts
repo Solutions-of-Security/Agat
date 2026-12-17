@@ -19,6 +19,7 @@ import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.j
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
+import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -1277,6 +1278,113 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(b.modelConnections.summary(project).audit.length,0);
       });
     } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
+  });
+
+  it("keeps the selected A2A draft skill, approval and receipt across tenant-scoped replicas", async () => {
+    const project = "peer-" + randomUUID().slice(0,8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-peer-"));
+    const policy = { allowLoopback:true, timeoutMs:3000, maxResponseBytes:65536 };
+    let base = "";
+    let cardReads = 0;
+    const pending: Array<Record<string,unknown> | undefined> = [];
+    const sends: Array<{skill:string;tenant:string;price:number}> = [];
+    const peer = http.createServer(async (req,res)=>{
+      res.setHeader("content-type","application/json");
+      if (req.url === "/card") {
+        cardReads++;
+        res.end(JSON.stringify({name:"Editorial",defaultInputModes:["text/plain"],defaultOutputModes:["text/plain"], skills:[{id:"outline",name:"Draft"},{id:"article",name:"Draft"}],
+          supportedInterfaces:[{protocolBinding:"HTTP+JSON",protocolVersion:"1.0",tenant:"editor",url:base+"/a2a"}]}));
+      } else if (req.method==="POST" && req.url==="/a2a/editor/message:send") {
+        let data = "";
+        for await (const part of req) data += part;
+        const msg = JSON.parse(data);
+        sends.push({skill:msg.metadata.skillId,tenant:msg.tenant,price:msg.metadata.maxCostMicros});
+        // Observe the sender's committed state via the other replica before any reply.
+        const observer = sends.length===1 ? b : a;
+        pending.push(observer.db.prepare(`SELECT m.status,m.details_json,t.id AS outbound_id,t.state
+          FROM model_calls m JOIN a2a_outbound_tasks t ON m.project_id=t.project_id
+          WHERE m.status='reserved' AND m.project_id=? AND t.state='AGAT_OUTCOME_UNKNOWN'`).get(project));
+        const part = sends.length===1 ? {text:"Ready for review"} : {text:"Partial output",metadata:{bytes:1}};
+        res.end(JSON.stringify({message:{messageId:"answer",role:"ROLE_AGENT",contextId:msg.message.contextId,parts:[part]}}));
+      } else res.writeHead(404).end();
+    });
+    peer.listen(0,"127.0.0.1");
+    await once(peer,"listening");
+    const address = peer.address();
+    assert.ok(address && typeof address === "object");
+    base = "http://127.0.0.1:" + address.port;
+    const replica = (id:string) => new AgatStore(":postgresql:",{
+      ...storeOptions(project + id,dir), credentialsKey:"test-agat-pg-approval-" + project,
+      modelEndpoints:[base+"/a2a"], modelA2APolicy:policy,
+    });
+    const a = replica("-a"), b = replica("-b");
+    try {
+      a.createProject({id:project,name:project});
+      const card = await discoverA2ARemote(base+"/card","article",policy);
+      const {ref,writerId} = runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const r = a.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"none"}},card,project);
+        const body = {provider:"a2a",model:r.id,endpoint:card.interfaceUrl,tenant:"editor",
+          name:"Reports",upstream:card.cardSha256,budgetMicros:500,priceMicros:100};
+        assert.throws(()=>b.modelConnections.create(project,{...body,skillId:"outline"},"admin"),/не совпадает/);
+        const c = a.modelConnections.create(project,{...body,skillId:"article"},"admin");
+        a.modelConnections.limits(project,{budgetMicros:500,runMicros:100},"admin");
+        const writer = b.createAgent({name:"Writer",role:"Editor",systemPrompt:"Draft",model:c.reference},project);
+        assert.equal(b.modelConnections.summary(project).remotes[0]?.skillId,"article");
+        return {ref:c.reference+":"+c.revision,writerId:String(writer.id)};
+      });
+      const submit = (input:string) => runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        return b.createRun({name:"Editorial",agentIds:[writerId],input,approvalRequired:false,publicModelContext:[ref]},project);
+      });
+      const oversized = submit("a".repeat(100_000));
+      assert.equal((await runServerModel(a))?.reason,"lease.failed");
+      assert.equal(cardReads,1);
+      assert.equal(sends.length,0);
+      assert.equal(b.modelConnections.summary(project).calls.length,0);
+      const event = a.db.prepare("SELECT data_json FROM events WHERE type='stage.failed' AND run_id=?").get(oversized.id);
+      assert.equal(JSON.parse(String(event?.data_json)).contextLimit,"a2a_input");
+      const run = submit("Public text");
+      assert.equal((await runServerModel(a))?.reason,"lease.completed");
+      assert.equal(await runServerModel(b),null);
+      assert.equal(cardReads,2);
+      assert.deepEqual(sends,[{skill:"article",tenant:"editor",price:100}]);
+      const summary = b.modelConnections.summary(project);
+      assert.equal(summary.calls.length,1);
+      assert.equal(summary.spentMicros,100);
+      assert.equal(summary.calls[0]?.details.actualModel,"article");
+      assert.equal(a.db.prepare("SELECT status FROM runs WHERE id=?").get(run.id)?.status,"completed");
+      const interrupted = submit("Try a different draft");
+      assert.equal((await runServerModel(b))?.reason,"lease.failed");
+      assert.equal(await runServerModel(a),null);
+      const after = a.modelConnections.summary(project);
+      const failed = after.calls.find(c=>c.run_id===interrupted.id)!;
+      assert.equal(failed.status,"failed_unknown");
+      assert.equal(failed.details.contextLimit,"a2a_output");
+      assert.equal(after.spentMicros,200);
+      assert.equal(sends.length,2);
+      assert.equal(pending.length,2);
+      for (const entry of pending) {
+        assert.equal(entry?.status,"reserved");
+        const details = JSON.parse(String(entry.details_json));
+        assert.equal(details.requestId,entry.outbound_id);
+        assert.equal(details.skillId,"article");
+        assert.equal(details.provider,"a2a");
+      }
+      assert.equal(JSON.parse(String(pending[1]!.details_json)).requestId,failed.details.requestId);
+      const task = b.db.prepare("SELECT state FROM a2a_outbound_tasks WHERE id=?").get(failed.details.requestId);
+      assert.equal(task?.state,"AGAT_OUTCOME_UNKNOWN");
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope("default");
+        const foreign = a.modelConnections.summary(project);
+        assert.deepEqual(foreign.remotes,[]);
+        assert.deepEqual(foreign.calls,[]);
+      });
+    } finally {
+      peer.closeAllConnections();
+      await new Promise<void>(resolve=>peer.close(()=>resolve()));
+      a.close(); b.close(); fs.rmSync(dir,{recursive:true,force:true});
+    }
   });
 
   it("releases the remaining resources in order after a worker drain fails", async () => {

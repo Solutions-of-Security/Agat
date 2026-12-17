@@ -32,6 +32,12 @@ test("only known structured limits stop a valid HTTP lease without retries", asy
           method: "POST", headers: { authorization: "Bearer " + worker.token, "content-type": "application/json" },
           body: JSON.stringify({ error, contextLimit }),
         });
+      if (code === "a2a_input" || code === "a2a_output") {
+        assert.equal((await fail(code)).status,400);
+        assert.equal(events().some(e=>e.type==="stage.failed"),false);
+        store.cancelRun(lease.run.id);
+        continue;
+      }
       for (const bad of [null, true, [code], "__proto__", "constructor", "private text"]) {
         assert.equal((await fail(bad)).status, 400);
       }

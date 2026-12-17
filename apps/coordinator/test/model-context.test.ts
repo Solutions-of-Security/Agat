@@ -42,6 +42,8 @@ test("the JSON receipt rejects invalid UTF-8 and duplicate or escaped aliases, w
   for (const bad of ['{"x":', '{"k":1,"k":2}', '{"message":[{"usage":1,"\\u0075sage"\t:2}]}',
     '{"stop_reason":"max_tokens","stop_reason":"end_turn"}']) assert.throws(() => parse(bad), limits("incomplete_output"));
   assert.throws(() => parseModelJson(Buffer.from([34, 255, 34])), limits("incomplete_output"));
+  assert.throws(() => parse('{"content":"\\udc00"}'), limits("incomplete_output"));
+  assert.deepEqual(parse('{"content":"\\ud83d\\ude42"}'), { content:"🙂" });
 });
 
 test("text adapters require one complete answer with no mixed action or refusal", () => {
@@ -152,11 +154,12 @@ test("an oversized paid request fails before reservation, transport or follow-up
 test("a bad receipt terminates a stage after a single HTTP send and never feeds partial text to another stage", async t => {
   const bodies: Buffer[] = [];
   let next = Buffer.from("{}");
+  let httpStatus = 200, range = false;
   const server = http.createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const part of request) chunks.push(part);
     bodies.push(Buffer.concat(chunks));
-    response.writeHead(200, { "content-type": "application/json" });
+    response.writeHead(httpStatus, { "content-type": "application/json", ...(range && {"content-range":"bytes 0-99/200"}) });
     response.end(next);
   });
   server.listen(0, "127.0.0.1");
@@ -180,8 +183,12 @@ test("a bad receipt terminates a stage after a single HTTP send and never feeds 
     ["incomplete_output", JSON.stringify({ ...partial, usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 12 } })],
     ["incomplete_output", JSON.stringify(partial).replace('"stop"', '"length","finish_reason":"stop"')],
     ["incomplete_output", Buffer.from([0xff, 0x00])],
+    ["incomplete_output", JSON.stringify(partial), 206, false],
+    ["incomplete_output", JSON.stringify(partial), 200, true],
   ] as const;
-  for (const [reason, invalid] of cases) {
+  for (const [reason, invalid, status=200, partialRange=false] of cases) {
+    httpStatus = status;
+    range = partialRange;
     next = Buffer.from(invalid);
     const before = bodies.length;
     const run = store.createRun({ name: "Incomplete", agentIds, input: "Данные", approvalRequired: false });
@@ -246,18 +253,20 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   const run = () => store.createRun({ name: "Invoice", agentIds: [String(agent.id)], input: "example",
     publicModelContext: [pinned(c)], approvalRequired: false });
   const expectedReserve = Buffer.byteLength(JSON.stringify([{ role: "system", content: "Reply" }, { role: "user", content: "example" }])) + 1024 + 128;
-  for (const [reason, output, cost, expectedStatus, charged] of [
+  for (const [reason, output, cost, expectedStatus, charged, content = "result"] of [
     ["length", 128, 0.002, "failed_settled", 2000],
     ["stop", 129, 0.002, "failed_settled", 2000],
     ["length", 128, undefined, "failed_settled", 138],
     ["length", 128, 0.000123, "failed_settled", 123],
     ["stop", 80, 0.002, "settled", 2000],
+    ["stop", 80, 0.002, "failed_settled", 2000, "result\0tail"],
+    ["stop", undefined, undefined, "failed_unknown", expectedReserve, "result\0tail"],
     ["stop", -1, undefined, "failed_unknown", expectedReserve],
   ] as const) {
     const before = registry.summary("default").spentMicros;
     const count = sends;
-    receipt = { id: "receipt-123", choices: [{ finish_reason: reason, message: { content: "result" } }],
-      usage: { prompt_tokens: 10, completion_tokens: output, total_tokens: 10 + output, cost } };
+    receipt = { id: "receipt-123", choices: [{ finish_reason: reason, message: { content } }],
+      usage: output === undefined ? undefined : { prompt_tokens: 10, completion_tokens: output, total_tokens: 10 + output, cost } };
     const started = run();
     assert.equal((await runServerModel(store))?.reason, expectedStatus === "settled" ? "lease.completed" : "lease.failed");
     assert.equal(await runServerModel(store), null);
@@ -268,7 +277,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     assert.equal(extra, undefined);
     assert.equal(call!.status, expectedStatus);
     assert.equal(call!.charged_micros, charged);
-    if (output > 0) {
+    if (output !== undefined && output > 0) {
       assert.equal(call!.details.requestId, "receipt-123");
       assert.equal(call!.details.outputTokens, output);
       assert.equal(call!.details.inputTokens, 10);

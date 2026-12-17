@@ -1,4 +1,4 @@
-import { a2aHttpRequest, A2ATransportError } from "./a2a-transport.js";
+import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
 import {
   checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, tokenUsage,
@@ -45,7 +45,7 @@ function label(x: unknown) {
   return typeof x === "string" && /^[a-z0-9./_:@+ -]{1,200}$/i.test(x) ? x : undefined;
 }
 function text(x: unknown): string {
-  if (typeof x !== "string" || !x.trim() || x.length > 900_000 || /[\uD800-\uDFFF]/u.test(x)) incomplete();
+  if (typeof x !== "string" || !x.trim() || x.length > 900_000 || /[\u0000\uD800-\uDFFF]/u.test(x)) incomplete();
   return x;
 }
 export type ModelReceipt = Omit<Answer, "text">;
@@ -203,7 +203,10 @@ export async function providerRequest(c: ProviderConfig, key: string, body: stri
     throw new Error("Провайдер HTTP " + response.status + " — " + (reasons[response.status] ?? "ошибка запроса"));
   }
   let data: ObjectMap;
-  try { data = obj(parseModelJson(response.body)); }
+  try {
+    if (isPartialResponse(response)) incomplete();
+    data = obj(parseModelJson(response.body));
+  }
   catch (error) {
     if (body) throw error;
     throw new Error("Провайдер вернул некорректный каталог");

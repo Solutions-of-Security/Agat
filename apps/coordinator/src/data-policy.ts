@@ -38,7 +38,10 @@ export function contextSha256(messages: PreparedMessage[]): string {
 }
 
 const detectors: Array<[DataCategory, RegExp]> = [
-  ["personal", /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|(?:\+7|8)[\s(.-]*\d{3}[\s).\-]*\d{3}[\s.\-]*\d{2}[\s.\-]*\d{2}|(?:паспорт|снилс|персональн[\p{L}\p{N}_]* данн|дата рождения|personal data|social security)/iu],
+  // The detector only needs a boolean. A nonempty local part exists iff
+  // the character just before @ is valid. Testing only that character
+  // keeps a long word without @ from being scanned from every position.
+  ["personal", /[A-Z0-9._%+-]@[A-Z0-9.-]+\.[A-Z]{2,}|(?:\+7|8)[\s(.-]*\d{3}[\s).\-]*\d{3}[\s.\-]*\d{2}[\s.\-]*\d{2}|(?:паспорт|снилс|персональн[\p{L}\p{N}_]* данн|дата рождения|personal data|social security)/iu],
   ["commercial", /коммерческ[\p{L}\p{N}_]* тайн|непубличн[\p{L}\p{N}_]* (?:цен|выруч|договор)|маржинальност|себестоимост|trade secret|confidential (?:contract|price|revenue)/iu],
   ["medical", /диагноз|пациент|истори[яию] болезни|медицинск[\p{L}\p{N}_]* (?:данн|карт|анализ)|patient|diagnos|medical record/iu],
   ["important", /непубличн[\p{L}\p{N}_]* (?:план|решени)|критич[\p{L}\p{N}_]* систем|внутренн[\p{L}\p{N}_]* (?:стратег|план|управлен)|схем[\p{L}\p{N}_]* безопасност|internal strateg|critical infrastructure|\[(?:важно|important)\]|(?:гриф|метка)\s*:\s*важн/iu],

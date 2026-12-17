@@ -3,6 +3,7 @@ import { lookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
+import { parseStrictJson } from "./strict-json.js";
 
 import {
   A2A_MEDIA_TYPE,
@@ -168,12 +169,15 @@ export async function a2aHttpRequest(
     headers?: Record<string, string>;
     body?: Buffer | string;
     allowQuery?: boolean;
+    omitTaskHistory?: boolean;
     beforeSend?: () => void;
     signal?: AbortSignal;
   },
   policy: A2AOutboundPolicy,
 ): Promise<A2ATransportResponse> {
   const url = normalizedExternalUrl(rawUrl, "Outbound A2A URL", input.allowQuery === true);
+  // Add this fixed A2A option only after rejecting queries in the supplied URL.
+  if (input.omitTaskHistory) url.searchParams.set("historyLength", "0");
   const target = await pinnedAddress(url, policy);
   input.signal?.throwIfAborted();
   input.beforeSend?.();
@@ -232,10 +236,15 @@ export async function a2aHttpRequest(
   });
 }
 
+export function isPartialResponse(response: A2ATransportResponse): boolean {
+  return response.status === 206 || response.headers["content-range"] !== undefined;
+}
+
 function parseJsonObject(response: A2ATransportResponse, operation: string): Record<string, unknown> {
+  if (isPartialResponse(response)) throw new A2ATransportError(`${operation} вернул только часть ответа`, 502, response.status);
   let payload: unknown;
   try {
-    payload = JSON.parse(response.body.toString("utf8"));
+    payload = parseStrictJson(response.body);
   } catch {
     throw new A2ATransportError(`${operation} вернул невалидный JSON`, 502, response.status);
   }
@@ -248,13 +257,13 @@ function parseJsonObject(response: A2ATransportResponse, operation: string): Rec
   return payload as Record<string, unknown>;
 }
 
-function mediaTypeArray(value: unknown, fallback: string[], field: string): string[] {
-  if (!Array.isArray(value)) return fallback;
-  if (value.length > 64 || value.some((item) => typeof item !== "string" || !MEDIA_TYPE.test(item.trim().toLowerCase()))) {
+function mediaTypeArray(value: unknown, fallback: string[] | null, field: string): string[] {
+  if (value === undefined && fallback !== null) return fallback;
+  if (!Array.isArray(value) || value.length > 64 || value.some((item) => typeof item !== "string" || !MEDIA_TYPE.test(item.trim().toLowerCase()))) {
     throw new A2ATransportError(`${field} в Agent Card содержит некорректный media type`, 400);
   }
   const result = (value as string[]).map((item) => item.trim().toLowerCase());
-  return result.length ? [...new Set(result)] : fallback;
+  return [...new Set(result)];
 }
 
 function cardIdentifier(value: unknown, field: string, maxLength: number): string {
@@ -270,6 +279,9 @@ export async function discoverA2ARemote(
   policy: A2AOutboundPolicy,
   controls: { beforeSend?: () => void; signal?: AbortSignal } = {},
 ): Promise<DiscoveredA2ARemote> {
+  if (skillId !== undefined && (typeof skillId !== "string" || !skillId || skillId !== skillId.trim() || skillId.length > 200)) {
+    throw new A2ATransportError("Укажите непустой идентификатор навыка A2A без пробелов по краям", 400);
+  }
   const normalizedCardUrl = normalizedExternalUrl(agentCardUrl, "Agent Card URL", false).toString();
   const response = await a2aHttpRequest(normalizedCardUrl, {
     signal: controls.signal, beforeSend: controls.beforeSend,
@@ -292,22 +304,32 @@ export async function discoverA2ARemote(
   const skills = Array.isArray(card.skills) ? card.skills.filter((item): item is Record<string, unknown> => (
     Boolean(item) && typeof item === "object" && !Array.isArray(item)
   )) : [];
-  const selectedSkill = skillId
+  if (Array.isArray(card.skills) && skills.length !== card.skills.length) {
+    throw new A2ATransportError("Некорректный список навыков в Agent Card", 400);
+  }
+  const selectedSkill = skillId !== undefined
     ? skills.find((skill) => skill.id === skillId)
     : skills[0];
   if (!selectedSkill) {
     throw new A2ATransportError("Указанный A2A skill отсутствует в Agent Card", 400);
   }
   const discoveredSkillId = cardIdentifier(selectedSkill.id, "skills[].id", 200);
+  if (selectedSkill.id !== discoveredSkillId || skills.some(other => other !== selectedSkill &&
+      typeof other.id === "string" && other.id.trim() === discoveredSkillId)) {
+    throw new A2ATransportError("Идентификатор выбранного навыка в Agent Card неоднозначен", 400);
+  }
   const discoveredSkillName = cardIdentifier(selectedSkill.name, "skills[].name", 120);
   const tenant = selectedInterface.tenant === undefined || selectedInterface.tenant === ""
     ? null
     : cardIdentifier(selectedInterface.tenant, "supportedInterfaces[].tenant", 200);
+  if (tenant !== null && (tenant !== selectedInterface.tenant || tenant === "." || tenant === "..")) {
+    throw new A2ATransportError("Идентификатор tenant в Agent Card некорректен", 400);
+  }
   const capabilities = card.capabilities && typeof card.capabilities === "object" && !Array.isArray(card.capabilities)
     ? card.capabilities as Record<string, unknown>
     : {};
-  const defaultInputModes = mediaTypeArray(card.defaultInputModes, ["text/plain"], "defaultInputModes");
-  const defaultOutputModes = mediaTypeArray(card.defaultOutputModes, ["text/plain"], "defaultOutputModes");
+  const defaultInputModes = mediaTypeArray(card.defaultInputModes, null, "defaultInputModes");
+  const defaultOutputModes = mediaTypeArray(card.defaultOutputModes, null, "defaultOutputModes");
   return {
     name: typeof card.name === "string" && card.name.trim()
       ? cardIdentifier(card.name, "name", 120)
@@ -378,14 +400,16 @@ export async function invokeA2ARemote(
   operation: "message:send" | `tasks/${string}` | `tasks/${string}:cancel`,
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; signal?: AbortSignal } = {},
+  controls: { beforeSend?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   const authorization = await outboundAuthorization(auth, subjectToken, policy);
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
   const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
+  const poll = operation.startsWith("tasks/") && !operation.endsWith(":cancel");
   const response = await a2aHttpRequest(`${remote.interfaceUrl}/${tenantPrefix}${operation}`, {
+    omitTaskHistory: poll && controls.omitTaskHistory,
     signal: controls.signal, beforeSend: controls.beforeSend,
-    method: operation.startsWith("tasks/") && !operation.endsWith(":cancel") ? "GET" : "POST",
+    method: poll ? "GET" : "POST",
     headers: {
       "a2a-version": A2A_PROTOCOL_VERSION,
       ...(effectiveBody ? { "content-type": A2A_MEDIA_TYPE } : {}),
