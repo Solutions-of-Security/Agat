@@ -1,0 +1,1037 @@
+{
+  "qualification": false,
+  "humanReview": false,
+  "guided": [
+    {
+      "setup": {
+        "suite": "table-csv",
+        "profile": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+        "inventoryBefore": [
+          {
+            "name": "qwen3:8b",
+            "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+          },
+          {
+            "name": "embeddinggemma:latest",
+            "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+          }
+        ],
+        "planSha256": "391dca684d9694e998a16ae87f53c32d393a84e90283a7762188543b4723263b",
+        "casesSha256": "31dcd29f58d1076bfbe742d1d36a90b822cfab6f0df12f5acdfc61c29e0afb39",
+        "sourceSha256": "923a0e119104e5a1d9dc29598d5a16d7d9647ba880c8ff0768341ce6809dc49e",
+        "humanReview": false,
+        "citationPlanSha256": "5e68966867e0514d6b2e0341e9c3b66cbdcb050ec21290b57e8536bed617dc63",
+        "pairsPerCase": 3,
+        "attemptsPerCase": 6
+      },
+      "trials": [
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "arm": "control",
+          "position": 1,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "f973a31e53c701fd6763cd30a11c83d7badc3e7296cd0e09606f6fc43cf74342",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 35323,
+          "rules": {
+            "computeMs": 0.42,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 34445,
+            "inputTokens": 2748,
+            "outputTokens": 1471,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "arm": "guided",
+          "position": 2,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": false,
+          "noReceipt": true,
+          "codes": [],
+          "contextLimit": "model_output",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "bb558afc153a58a242575a30d243316b52dd21bd27082ee7bd6b21782d98d996",
+          "elapsedMs": 95470,
+          "rules": {
+            "computeMs": 0.175,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "coversValues": false
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": null,
+            "modelDurationMs": null,
+            "inputTokens": null,
+            "outputTokens": null,
+            "toolCalls": null
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "arm": "guided",
+          "position": 3,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "schema_invalid"
+          ],
+          "schemaIssue": {
+            "path": "/calculations/0/sourceRefs",
+            "rule": "uniqueItems"
+          },
+          "outputSha256": "3d45fa94f65409dcfaaf45400a4b3157bd0b79f9a28ba3c43810aeddec6b3189",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "bb558afc153a58a242575a30d243316b52dd21bd27082ee7bd6b21782d98d996",
+          "elapsedMs": 26150,
+          "rules": {
+            "computeMs": 0.147,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K1",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K3",
+              "K1"
+            ],
+            "coversValues": false
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 25190,
+            "inputTokens": 2688,
+            "outputTokens": 1157,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "arm": "control",
+          "position": 4,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "ee699627edd8bf3d6517f87ebc5d7eaee537b3d164a0622af061640ee170ea37",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 54911,
+          "rules": {
+            "computeMs": 0.15,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 54248,
+            "inputTokens": 2748,
+            "outputTokens": 2442,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "arm": "control",
+          "position": 5,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "f973a31e53c701fd6763cd30a11c83d7badc3e7296cd0e09606f6fc43cf74342",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 24847,
+          "rules": {
+            "computeMs": 0.184,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 24346,
+            "inputTokens": 2748,
+            "outputTokens": 1150,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "arm": "guided",
+          "position": 6,
+          "status": "failed",
+          "profile": "312dcf33442ed98297c015a28990cc9f42700125a9a6a59cc0217a3f8bded9d6",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "schema_invalid"
+          ],
+          "schemaIssue": {
+            "path": "/calculations/0/sourceRefs",
+            "rule": "uniqueItems"
+          },
+          "outputSha256": "81fdb042f209f6e1c23b7d16269dd4bd047c99b475ffcfd84da05d1201a73ff4",
+          "chunkOrdinals": [
+            0,
+            49,
+            147
+          ],
+          "fullEvidence": true,
+          "inputSha256": "bb558afc153a58a242575a30d243316b52dd21bd27082ee7bd6b21782d98d996",
+          "elapsedMs": 22236,
+          "rules": {
+            "computeMs": 0.211,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "3e562bfdada2079559bed44740f18cb45edecc709c5cdff38b1d8d1a0d002c07",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "96163e770f5ed326a32b1c9bca1e9536c253a9f06dce487f3392d7e76808ebb0"
+            },
+            {
+              "marker": "K2",
+              "sha256": "b444af784b138e18ae0f54a254eea30cccd8f2f50fe1e07171be4c8bb470975a"
+            },
+            {
+              "marker": "K3",
+              "sha256": "23c5e8c01df503dc41ab37f42a976f12edccb7589e02d9149e8a61eae32ed76e"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K1",
+              "K3"
+            ],
+            "calculationRefs": null,
+            "coversValues": false
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 21667,
+            "inputTokens": 2688,
+            "outputTokens": 1021,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        }
+      ]
+    },
+    {
+      "setup": {
+        "suite": "table-xlsx",
+        "profile": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+        "inventoryBefore": [
+          {
+            "name": "qwen3:8b",
+            "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+          },
+          {
+            "name": "embeddinggemma:latest",
+            "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+          }
+        ],
+        "planSha256": "391dca684d9694e998a16ae87f53c32d393a84e90283a7762188543b4723263b",
+        "casesSha256": "bec5e942b8f1827395722e89f9d33da05ad978aaac7c6540d6f5642c9a2cf42f",
+        "sourceSha256": "b4cf49ee8b55b7882cd5b1a44c4134227669d85ba978d15625867d5f14bd6969",
+        "humanReview": false,
+        "citationPlanSha256": "5e68966867e0514d6b2e0341e9c3b66cbdcb050ec21290b57e8536bed617dc63",
+        "pairsPerCase": 3,
+        "attemptsPerCase": 6
+      },
+      "trials": [
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "arm": "guided",
+          "position": 1,
+          "status": "waiting_approval",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": true,
+          "matched": true,
+          "codes": [],
+          "tableCells": [
+            "C125",
+            "C370"
+          ],
+          "outputSha256": "4ad9face46524ae18b9a6dd85e76c32b56d3f202d6aaafdc20775694646410fb",
+          "chunkOrdinals": [
+            0,
+            184,
+            62
+          ],
+          "fullEvidence": true,
+          "inputSha256": "759c66a2e7b9d39726268138373631313ab7520533dfd71a771297406b1d4858",
+          "elapsedMs": 37273,
+          "rules": {
+            "computeMs": 0.282,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K3",
+              "K2"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K3",
+              "K2"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 36309,
+            "inputTokens": 2656,
+            "outputTokens": 1598,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": true
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "arm": "control",
+          "position": 2,
+          "status": "failed",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "98985ff27f52994bf2aa3b262cdf88966039d6b1d821792962c32cafaf83c934",
+          "chunkOrdinals": [
+            0,
+            62,
+            184
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 66028,
+          "rules": {
+            "computeMs": 0.188,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 65404,
+            "inputTokens": 2718,
+            "outputTokens": 3000,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "arm": "control",
+          "position": 3,
+          "status": "failed",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "4835f7b9550405299d9ac9ebfb4c9c34a1c796a2ffdcf3239a29f39d24359caf",
+          "chunkOrdinals": [
+            0,
+            62,
+            184
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 86924,
+          "rules": {
+            "computeMs": 0.118,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 85959,
+            "inputTokens": 2718,
+            "outputTokens": 3850,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": false
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "arm": "guided",
+          "position": 4,
+          "status": "waiting_approval",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": true,
+          "matched": true,
+          "codes": [],
+          "tableCells": [
+            "C125",
+            "C370"
+          ],
+          "outputSha256": "725224ed265c6a2408a0642c5fad7dcf5e5e97a29d21341b9b04ca5e81b67f4a",
+          "chunkOrdinals": [
+            0,
+            184,
+            62
+          ],
+          "fullEvidence": true,
+          "inputSha256": "759c66a2e7b9d39726268138373631313ab7520533dfd71a771297406b1d4858",
+          "elapsedMs": 29421,
+          "rules": {
+            "computeMs": 0.104,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K3",
+              "K2"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K3",
+              "K2"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 29162,
+            "inputTokens": 2656,
+            "outputTokens": 1362,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": true
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "arm": "guided",
+          "position": 5,
+          "status": "waiting_approval",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": true,
+          "matched": true,
+          "codes": [],
+          "tableCells": [
+            "C125",
+            "C370"
+          ],
+          "outputSha256": "20f4638d3e27976813cbbf94846acce8cda063c23e95156e997b18bfa64df942",
+          "chunkOrdinals": [
+            0,
+            184,
+            62
+          ],
+          "fullEvidence": true,
+          "inputSha256": "759c66a2e7b9d39726268138373631313ab7520533dfd71a771297406b1d4858",
+          "elapsedMs": 24843,
+          "rules": {
+            "computeMs": 0.102,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "claimRefs": [
+              "K2",
+              "K3"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "coversValues": true
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": true,
+          "usage": {
+            "modelCalls": 1,
+            "modelDurationMs": 24504,
+            "inputTokens": 2656,
+            "outputTokens": 1142,
+            "toolCalls": 0
+          },
+          "readyBeforeExtraChecks": true
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "arm": "control",
+          "position": 6,
+          "status": "failed",
+          "profile": "b9a98bda1dad16dbcd16da8d09f3131327ca28f0340ebddf7587ea1609e56d59",
+          "trajectory": true,
+          "passed": false,
+          "matched": false,
+          "noReceipt": true,
+          "codes": [],
+          "contextLimit": "model_output",
+          "chunkOrdinals": [
+            0,
+            62,
+            184
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 90173,
+          "rules": {
+            "computeMs": 0.149,
+            "supported": true,
+            "passed": true,
+            "status": "ready",
+            "codes": [],
+            "outputSha256": "76ec306b7e516692f2651dccd3577e20624db2601520df16181fca0f4ec4dd7e",
+            "tableCells": [
+              "C125",
+              "C370"
+            ],
+            "calculationRefs": [
+              "K1",
+              "K2",
+              "K3"
+            ],
+            "claimRefs": [
+              "K2",
+              "K3"
+            ]
+          },
+          "sourceChunks": [
+            {
+              "marker": "K1",
+              "sha256": "248457f5fb7b3e101707d57a1746af6c16f32de755c9cd28842b3bef02efc751"
+            },
+            {
+              "marker": "K2",
+              "sha256": "3a0ce41bfd546f9dec2cd6e1fb41d350fefa110808f417c9e1791882c9e1004d"
+            },
+            {
+              "marker": "K3",
+              "sha256": "bca3562f8f64fb02df365326428966a4530d0fd738a0579dc4b77883fd10d26d"
+            }
+          ],
+          "verifiedSources": true,
+          "contextWindow": 16384,
+          "windowVerified": true,
+          "citations": {
+            "coversValues": false
+          },
+          "stageAttempt": 1,
+          "transformInputReferenced": false,
+          "usage": {
+            "modelCalls": null,
+            "modelDurationMs": null,
+            "inputTokens": null,
+            "outputTokens": null,
+            "toolCalls": null
+          },
+          "readyBeforeExtraChecks": false
+        }
+      ]
+    }
+  ]
+}

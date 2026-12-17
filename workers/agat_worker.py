@@ -763,6 +763,18 @@ class LocalModelClient:
         digest = hashlib.sha256(value.encode("utf-8")).digest()
         return [(byte - 127.5) / 127.5 for byte in digest]
 
+    def _shares_transform_input(self, lease: dict[str, Any]) -> bool:
+        knowledge = lease.get("knowledge")
+        context = lease.get("context")
+        run = lease.get("run")
+        return (isinstance(knowledge, dict) and knowledge.get("inputFromLastTransform") is True
+                and isinstance(knowledge.get("groups"), list) and bool(knowledge["groups"])
+                and "dataPolicy" not in lease and "embeddingProtection" not in knowledge
+                and getattr(self._tool_context, "data_guard", None) is None
+                and isinstance(context, list) and bool(context) and isinstance(context[-1], dict)
+                and isinstance(run, dict) and isinstance(run.get("input"), str) and bool(run["input"].strip())
+                and context[-1].get("output") == run["input"])
+
     def retrieve_knowledge(self, lease: dict[str, Any], *, dry_run: bool = False,
                            cancelled: threading.Event | None = None) -> str:
         knowledge = lease.get("knowledge")
@@ -819,12 +831,8 @@ class LocalModelClient:
             protection = knowledge.get("embeddingProtection")
             # A process transform may have supplied both the stage input and
             # the last history item. Validate the complete context first; only
-            # the embedding query may use one copy. Keep both for generation.
-            if (knowledge.get("inputFromLastTransform") is True
-                    and "dataPolicy" not in lease and "embeddingProtection" not in knowledge
-                    and getattr(self._tool_context, "data_guard", None) is None
-                    and len(query_parts) > 1 and query_parts[0].strip()
-                    and query_parts[-1] == query_parts[0]):
+            # the embedding query is assembled here. The lease stays intact.
+            if self._shares_transform_input(lease):
                 query_text = "\n\n".join(part for part in query_parts[:-1] if part).strip()
             for raw_group in groups:
                 check_cancelled()
@@ -955,6 +963,11 @@ class LocalModelClient:
         agent = lease["agent"]
         run = lease["run"]
         context = lease.get("context", [])
+        if not isinstance(context, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("agentName"), str)
+            or not isinstance(item.get("output"), str) for item in context
+        ):
+            raise RuntimeError("Malformed agent context")
         raw_mcp_tools = lease.get("mcpTools", [])
         if not isinstance(raw_mcp_tools, list):
             raise RuntimeError("Invalid MCP tool catalog")
@@ -983,19 +996,24 @@ class LocalModelClient:
             and isinstance(runtime_config, dict)
             and runtime_config.get("profile") == "specialist_team_v1"
         )
-        context_text = "\n\n".join(
-            f"Результат агента «{item['agentName']}»:\n{item['output']}" for item in context
-        )
-        user_message = f"Задача: {run['name']}\n\nВходные данные:\n{run['input']}"
-        if context_text:
-            user_message += f"\n\nКонтекст предыдущих этапов:\n{context_text}"
         knowledge_text = (
             self.retrieve_knowledge(lease, cancelled=_PRIMARY_CANCELLED.get())
             if knowledge_context is None
             else knowledge_context
         )
-        if knowledge_text:
-            user_message += f"\n\n{knowledge_text}"
+
+        def user_content(reference_last: bool = False) -> str:
+            user = f"Задача: {run['name']}\n\nВходные данные:\n{run['input']}"
+            if context:
+                parts = []
+                for index, item in enumerate(context):
+                    text = ("Совпадает с входными данными выше."
+                            if reference_last and index == len(context) - 1 else item["output"])
+                    parts.append(f"Результат агента «{item['agentName']}»:\n{text}")
+                user += "\n\nКонтекст предыдущих этапов:\n" + "\n\n".join(parts)
+            if knowledge_text:
+                user += f"\n\n{knowledge_text}"
+            return user
 
         system_prompt = agent["systemPrompt"]
         if self.web_toolbox and not team_profile:
@@ -1006,7 +1024,7 @@ class LocalModelClient:
             system_prompt = f"{system_prompt}\n\n{RAG_SYSTEM_PROMPT}"
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
+            {"role": "user", "content": user_content()},
         ]
 
         if runtime == "langgraph":
@@ -1022,6 +1040,24 @@ class LocalModelClient:
             raise RuntimeError(f"Unsupported agent runtime: {runtime}")
 
         if not has_tools:
+            if self._shares_transform_input(lease):
+                # Only a local admission failure can change the representation.
+                # Never retry an HTTP request or a response that exceeded a limit.
+                budget = self.model_budgets.get(model) or ModelBudget.from_profile({})
+                try:
+                    budget.check_input(self._chat_payload(model, messages, budget))
+                except ContextLimitExceeded as error:
+                    if error.code != "model_input":
+                        raise
+                    messages = [messages[0], {"role": "user", "content": user_content(reference_last=True)}]
+                    budget.check_input(self._chat_payload(model, messages, budget))
+                    if self.coordinator_client and lease.get("leaseId"):
+                        self.coordinator_client.event(
+                            lease["leaseId"],
+                            "Повтор результата преобразования заменён ссылкой на вход этапа",
+                            data={"kind": "context", "phase": "prepared", "transformInputReferenced": True,
+                                  "attempt": lease.get("stage", {}).get("attempt")},
+                        )
             message = self._chat(model, messages, with_tools=False)
             return self._message_content(message)
 
@@ -2022,6 +2058,16 @@ class LocalModelClient:
             )
         return definitions
 
+    @staticmethod
+    def _chat_payload(model: str, messages: list[dict[str, Any]], budget: ModelBudget) -> dict[str, Any]:
+        return {
+            "model": model,
+            "messages": messages,
+            "max_tokens": budget.output,
+            "temperature": 0.2,
+            "stream": False,
+        }
+
     def _chat(
         self,
         model: str,
@@ -2030,13 +2076,7 @@ class LocalModelClient:
         with_tools: bool,
     ) -> dict[str, Any]:
         budget = self.model_budgets.get(model) or ModelBudget.from_profile({})
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": budget.output,
-            "temperature": 0.2,
-            "stream": False,
-        }
+        payload = self._chat_payload(model, messages, budget)
         definitions = getattr(
             self._tool_context,
             "definitions",

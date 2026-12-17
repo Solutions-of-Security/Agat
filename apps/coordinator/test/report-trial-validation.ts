@@ -4,7 +4,11 @@ import { isWorkerContextLimit } from "../src/context-limits.js";
 export interface TrialEvent {
   type: string;
   stageId: string | null;
-  data?: Partial<BusinessValidationReceipt> & {contextLimit?: unknown};
+  data?: Partial<BusinessValidationReceipt> & {
+    contextLimit?: unknown;
+    attempt?: unknown;
+    transformInputReferenced?: unknown;
+  };
 }
 
 // Do not mistake offline parsing of an empty string for a rejected model answer.
