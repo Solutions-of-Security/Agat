@@ -2759,6 +2759,10 @@ def save_credentials(path: Path, credentials: dict[str, str]) -> None:
 
 
 def invalidate_credentials(config: WorkerConfig) -> None:
+    # In a portable profile the same vault may still match a different
+    # restored copy. Never destroy its registration on a failed heartbeat.
+    if os.getenv("AGAT_REPORT_VAULT"):
+        return
     try:
         config.credentials_path.unlink(missing_ok=True)
     except OSError as error:
@@ -3269,6 +3273,16 @@ def worker_loop(config: WorkerConfig) -> int:
         if config.embedding_idle_timeout and config.embedding_transport != "session":
             raise ValueError("Embedding idle timeout requires session transport")
         with ExitStack() as resources:
+            if os.getenv("AGAT_REPORT_VAULT"):
+                import sqlite3
+                import stat
+                lock_path = Path(os.environ["AGAT_REPORT_VAULT"]) / ".worker.lock"
+                info = lock_path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+                    raise RuntimeError("Invalid report service lock")
+                lock = sqlite3.connect(lock_path, timeout=0)
+                resources.callback(lock.close)
+                lock.execute("BEGIN EXCLUSIVE")
             embedding_request = None
             check_embedding_transport = None
             if config.embedding_transport == "session":
@@ -3304,7 +3318,22 @@ def _worker_loop_with_telemetry(
     if effective_profiles != config.model_profiles:
         config = replace(config, model_profiles=effective_profiles)
     client = CoordinatorClient(config.coordinator_url, telemetry=telemetry)
+    signal_stop_requested = False
+
+    def request_stop(_signum: int, _frame: Any) -> None:
+        # Event.set acquires a nonreentrant Condition. A handler may interrupt
+        # Event.wait while that same main thread owns it, so only set a flag here.
+        nonlocal signal_stop_requested
+        signal_stop_requested = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+
+    # A signal during registration must not interrupt the response or
+    # the atomic save of newly issued credentials.
     register_if_needed(config, client)
+    if signal_stop_requested:
+        return 0
     web_toolbox = None
     if config.web_enabled:
         web_toolbox = WebToolbox(
@@ -3331,16 +3360,6 @@ def _worker_loop_with_telemetry(
         embedding_budgets=config.embedding_budgets,
     )
     stop = threading.Event()
-    signal_stop_requested = False
-
-    def request_stop(_signum: int, _frame: Any) -> None:
-        # Event.set acquires a nonreentrant Condition. A handler may interrupt
-        # Event.wait while that same main thread owns it, so only set a flag here.
-        nonlocal signal_stop_requested
-        signal_stop_requested = True
-
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
     try:
         client.heartbeat(config)
     except ApiError as error:
@@ -3350,6 +3369,20 @@ def _worker_loop_with_telemetry(
                 "Worker credentials or runtime attestation expired; re-enrollment required"
             ) from error
         raise
+    control = os.getenv("AGAT_REPORT_CONTROL")
+    if control in ("pipe-v1", "monitor-v1"):
+        # The local launcher owns stdin and optionally descriptor 3. Only signal
+        # readiness after this process has completed its first heartbeat.
+        def watch_launcher() -> None:
+            try:
+                os.read(0, 1)
+            finally:
+                stop.set()
+
+        threading.Thread(target=watch_launcher, daemon=True).start()
+        if control == "pipe-v1":
+            os.write(3, b"ready\n")
+            os.close(3)
     heartbeat = threading.Thread(
         target=heartbeat_loop, args=(client, config, stop), daemon=True
     )

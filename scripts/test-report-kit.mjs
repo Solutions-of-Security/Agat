@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -33,16 +34,22 @@ function command(...args) {
   assert.ok(result.status === 0 || (args[0] === "health" && result.status === 2), "CLI failure: " + args[0]);
   return JSON.parse(result.stdout);
 }
-function service(...args) {
-  const child = spawn(process.execPath, [script, ...args], { cwd: dir, env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
-  const item = {child, output: "", done: new Promise(resolve => child.on("exit", resolve))};
+const launcher = path.join(current, "scripts/report-local.mjs");
+const service = (...args) => startProcess(script, ...args);
+function startProcess(...args) {
+  const child = spawn(process.execPath, args, { cwd: dir, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const item = {child, output: "", errors: "", done: new Promise(resolve => child.on("exit", resolve))};
   children.push(item);
+  child.stderr.on("data", data => { item.errors = (item.errors + data).slice(-8192); });
   child.stdout.on("data", data => { item.output = (item.output + data).slice(-8192); });
   return item;
 }
 async function waitFor(check) {
   for (let i = 0; i < 90; i++) {
-    assert.ok(children.every(x => x.child.exitCode === null && !x.child.signalCode), "Runtime stopped");
+    for (const item of children) {
+      assert.ok(item.child.exitCode === null && !item.child.signalCode, "Runtime stopped " +
+        (item.output.match(/"code":"([a-z_]+)"/)?.[1] ?? item.child.signalCode ?? item.child.exitCode));
+    }
     if (await check()) return;
     await delay(400);
   }
@@ -56,7 +63,7 @@ for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => {
   for (const {child} of children) signalGroup(child, "SIGTERM");
   process.exitCode = 1;
 });
-async function stopAll() {
+async function stopAll(expectClean = true) {
   for (const item of children.reverse()) {
     signalGroup(item.child, "SIGTERM");
     const time = setTimeout(() => signalGroup(item.child, "SIGKILL"), 20000);
@@ -67,7 +74,7 @@ async function stopAll() {
   }
   const clean = children.every(x => x.child.exitCode === 0);
   children.length = 0;
-  assert.ok(clean, "Runtime shutdown failed");
+  if (expectClean) assert.ok(clean, "Runtime shutdown failed");
 }
 function indexed(directory, documentId) {
   const db = new DatabaseSync(path.join(directory, "agat.db"), {readOnly: true});
@@ -130,7 +137,20 @@ try {
   const local = await serve();
   const busy = diagnose(local, 2);
   assert.equal(busy.canStart, false);
-  assert.deepEqual(busy.blockers.map(b => b.code), ["port_unavailable"]);
+  assert.deepEqual(busy.blockers.map(b => b.code), ["profile_busy", "port_unavailable"]);
+  const liveBackup = spawnSync(process.execPath, [script, "backup", state, vault, path.join(dir, "busy"), "--stopped"],
+    {cwd: dir, env, encoding: "utf8", timeout: 15000});
+  assert.equal(liveBackup.status, 1);
+  assert.match(liveBackup.stderr, /Профиль занят/);
+  assert.ok(!existsSync(path.join(dir, "busy")));
+  for (const name of ["restore", "rollback", "upgrade"]) {
+    const target = path.join(dir, name);
+    const maintenance = spawnSync(process.execPath, [script, name, early, before.snapshotSha256, vault, target, "--stopped"],
+      {cwd: dir, env, encoding: "utf8", timeout: 15000});
+    assert.equal(maintenance.status, 1);
+    assert.match(maintenance.stderr, /Профиль занят/);
+    assert.ok(!existsSync(target));
+  }
   const empty = command("health");
   assert.equal(empty.ready, false);
   assert.deepEqual(empty.blockers, ["internal_report_documents_required"]);
@@ -160,6 +180,14 @@ try {
   command("restore", early, before.snapshotSha256, vault, path.join(profile, "before"), "--stopped");
   const older = diagnose(portHint, 2, "before");
   assert.deepEqual(older.blockers.map(x => x.code), ["worker_registration"]);
+  // Simulate an old diagnosis whose registration became stale while
+  // waiting for Ollama. Revalidation under reservation must block the start.
+  const {checkData} = await import(pathToFileURL(launcher));
+  const {runLocal} = await import(pathToFileURL(path.join(current, "scripts/lib/report-control.mjs")));
+  const registered = readFileSync(path.join(vault, "worker.json"), "utf8");
+  assert.equal(await runLocal({root: profile, state: "before", port: Number(portHint), ollama: port},
+    undefined, assert.fail, meta.schema, checkData), "worker_registration");
+  assert.equal(readFileSync(path.join(vault, "worker.json"), "utf8"), registered);
   const restored = path.join(profile, "restored");
   command("restore", snapshot, snapshotSha256, vault, restored, "--stopped");
   assert.equal(indexed(restored, doc.documentId), originalIndex, "The stored index changed before the worker restarted");
@@ -174,8 +202,81 @@ try {
   assert.notEqual(next.documentId, doc.documentId);
   await waitFor(() => indexed(restored, next.documentId) && command("health").ready);
   await stopAll();
-  console.log(JSON.stringify({version: meta.version, revision: meta.revision, active: install.active,
+  const quick = path.join(dir, "one terminal");
+  const stopped = (...args) => {
+    const run = spawnSync(process.execPath, [launcher, ...args], {cwd: dir, env, encoding: "utf8", timeout: 35000});
+    assert.equal(run.status, 2);
+    assert.ok(!run.stdout.includes(dir) && !run.stderr.includes(dir));
+    return JSON.parse(run.stdout);
+  };
+  const start = async (settings, expectedEvents) => {
+    const item = startProcess(launcher, ...settings);
+    await waitFor(() => item.output.includes('"event":"running"'));
+    const events = item.output.trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(events.map(x => x.event), expectedEvents);
+    assert.equal(events.at(-1).url, url);
+    assert.ok(!item.output.includes(dir) && !/[0-9a-f]{64}/.test(item.output));
+    assert.ok(!item.errors.includes(dir) && !/[0-9a-f]{64}/.test(item.errors));
+    assert.equal((await (await fetch(url + "/api/v1/health", {signal: AbortSignal.timeout(5000)})).json()).status, "ok");
+    return item;
+  };
+  const chosen = await freePort();
+  const pair = [chosen, String(port)];
+  url = "http://127.0.0.1:" + chosen;
+  assert.equal(stopped("start", quick, ...pair).code, "profile_mode");
+  assert.equal(existsSync(quick), false);
+  const first = await start(["new", quick, "test-owner", ...pair], ["initialized", "running"]);
+  for (const name of ["state/agat.db", "state/.coordinator.lock", "vault/admin.token", "vault/worker.json", "vault/.worker.lock"]) {
+    assert.equal(statSync(path.join(quick, name)).mode & 0o077, 0, name);
+  }
+  const quickToken = readFileSync(path.join(quick, "vault/admin.token"), "utf8");
+  assert.equal(stopped("start", quick, await freePort(), String(port)).blockers[0].code, "profile_busy");
+  await stopAll();
+  assert.match(first.output, /"event":"stopped"/);
+  const denied = stopped("new", quick, "other-owner", ...pair);
+  assert.equal(denied.code, "profile_mode", JSON.stringify(denied.blockers?.map(x => x.code)));
+  assert.equal(readFileSync(path.join(quick, "vault/admin.token"), "utf8"), quickToken);
+  const secondStart = await start(["start", quick, ...pair], ["running"]);
+  const probeServiceLocks = (profile, names, held) => {
+    for (const name of names) {
+      const db = new DatabaseSync(path.join(profile, name), {readOnly: true});
+      try {
+        const probe = () => db.prepare("PRAGMA schema_version").get();
+        if (held) assert.throws(probe, /locked/); else probe();
+      } finally { db.close(); }
+    }
+  };
+  const locks = ["state/.coordinator.lock", "vault/.coordinator.lock", "vault/.worker.lock"];
+  probeServiceLocks(quick, locks, true);
+  const loseParent = async (wrapper, root, names) => {
+    wrapper.child.kill("SIGKILL");
+    await wrapper.done;
+    assert.equal(wrapper.child.signalCode, "SIGKILL");
+    children.splice(children.indexOf(wrapper), 1);
+    await waitFor(async () => {
+      try { probeServiceLocks(root, names, false); }
+      catch { return false; }
+      try { await fetch(url + "/api/v1/health", {signal: AbortSignal.timeout(1000)}); }
+      catch { return true; }
+      return false;
+    });
+  };
+  await loseParent(secondStart, quick, locks);
+  const separate = service("serve", path.join(quick, "state"), path.join(quick, "vault"), chosen);
+  await waitFor(() => separate.output.includes("АГАТ слушает " + url + "\n"));
+  probeServiceLocks(quick, locks.slice(0, 2), true);
+  await loseParent(separate, quick, locks.slice(0, 2));
+  await start(["start", profile, ...pair, "--state", "restored"], ["running"]);
+  assert.equal(command("health").activeSha256, install.activeSha256);
+  const third = path.join(dir, "third.csv");
+  writeFileSync(third, "Отдел,Месяц,Заявки\nАналитика,Апрель,6\n");
+  const latest = command("upload", collectionId, third);
+  await waitFor(() => indexed(restored, latest.documentId) && command("health").ready);
+  assert.equal(indexed(state, latest.documentId), null);
+  await stopAll();
+  assert.ok(diagnose(chosen, 0, "restored").canStart);
+  console.log(JSON.stringify({version: meta.version, supervised: true, profileLock: true, revision: meta.revision, active: install.active,
     profile: meta.profile, diagnostic: true, healthWithoutWorker: false, healthAfterIndexing: true, restart: true, restored: true, indexPreserved: true}));
 } finally {
-  try { await stopAll(); } finally { rmSync(dir, {recursive: true, force: true}); }
+  try { await stopAll(false); } finally { rmSync(dir, {recursive: true, force: true}); }
 }

@@ -9,7 +9,7 @@ import { AgatApiClient, AgatApiError } from "../apps/coordinator/src/api-client.
 import { getInternalReportPack, isDocumentReportPack, type ProcessPackInstallation, type ProcessPackPreview } from "../apps/coordinator/src/process-packs.js";
 import { KNOWLEDGE_DOCX_MEDIA_TYPE, KNOWLEDGE_MAX_FILE_BYTES } from "../apps/coordinator/src/knowledge-files.js";
 import { KNOWLEDGE_CSV_MEDIA_TYPE, KNOWLEDGE_XLSX_MEDIA_TYPE } from "../apps/coordinator/src/knowledge-tables.js";
-import { backupPilot, initPilot, readSecret, restorePilot } from "./lib/report-pilot-profile.js";
+import { backupPilot, initPilot, lockPilotServices, readSecret, restorePilot } from "./lib/report-pilot-profile.js";
 
 const help = `npm run report:pilot -- COMMAND
   init NEW_DIR USER
@@ -51,11 +51,12 @@ export function localModelUrl(value = "http://127.0.0.1:11434/v1") {
   return url.href.replace(/\/+$/, "");
 }
 
-async function launch(kind: string, args: string[]) {
+export function pilotService(kind: string, args: string[], inherited = process.env) {
   const coordinator = kind === "serve", [state, vault, port, model, embedding] = coordinator ? args : ["", ...args];
   if (!/^\d+$/.test(port!) || Number(port) < 1024 || Number(port) > 65535) throw usage();
   const origin = "http://127.0.0.1:" + Number(port);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AGAT_")));
+  const env = Object.fromEntries(Object.entries(inherited).filter(([k]) => !k.startsWith("AGAT_")));
+  env.AGAT_REPORT_VAULT = path.resolve(vault!);
   env.AGAT_ENROLLMENT_TOKEN = readSecret(vault!, "enrollment.token");
   if (coordinator) {
     if (lstatSync(path.resolve(state!, "snapshot.json"), {throwIfNoEntry: false})) {
@@ -70,7 +71,7 @@ async function launch(kind: string, args: string[]) {
       AGAT_REPORT_PILOT_KEY: readSecret(vault!, "participant.key") });
     for (const name of ["SAMPLE", "PROJECT", "COHORT_ID", "PARTICIPANTS"]) {
       const key = "AGAT_REPORT_USAGE_" + name;
-      if (process.env[key] !== undefined) env[key] = process.env[key];
+      if (inherited[key] !== undefined) env[key] = inherited[key];
     }
   } else {
     // Both endpoints were restricted to loopback. Keep local model inputs
@@ -86,9 +87,27 @@ async function launch(kind: string, args: string[]) {
   const server = import.meta.url.endsWith(".ts") ? ["--import", "tsx", "apps/coordinator/src/server.ts"]
     : ["apps/coordinator/src/server.js"];
   const argv = coordinator ? server : ["-B", "workers/agat_worker.py"];
-  const child = spawn(command, argv, { env, stdio: "inherit", cwd: fileURLToPath(new URL("../", import.meta.url)) });
+  return {command, argv, env, cwd: fileURLToPath(new URL("../", import.meta.url))};
+}
+
+async function withStopped<T>(states: string[], vault: string, operation: () => Promise<T>) {
+  const release = lockPilotServices(states, vault, "maintenance");
+  try { return await operation(); } finally { release(); }
+}
+
+async function launch(kind: string, args: string[]) {
+  const {command, argv, env, cwd} = pilotService(kind, args);
+  const release = lockPilotServices(kind === "serve" ? [args[0]!] : [], args[kind === "serve" ? 1 : 0]!, kind === "worker" ? "worker" : "serve");
+  try {
+    env.AGAT_REPORT_CONTROL = "monitor-v1";
+    await forwardSignals(spawn(command, argv, {env, cwd, stdio: kind === "serve"
+      ? ["ignore", "inherit", "inherit", "ipc"] : ["pipe", "inherit", "inherit"]}), kind);
+  } finally { release(); }
+}
+
+async function forwardSignals(child: ReturnType<typeof spawn>, kind: string) {
   const stop = () => child.kill("SIGTERM");
-  process.once("SIGTERM", stop); process.once("SIGINT", stop);
+  process.on("SIGTERM", stop); process.on("SIGINT", stop);
   try {
     await new Promise<void>((resolve, reject) => {
       child.on("error", reject);
@@ -142,10 +161,10 @@ export async function reportPilot(args: string[], supplied?: AgatApiClient): Pro
     case "worker": count(rest.length === 5 ? 5 : 4); return launch(command, rest);
     case "backup":
       count(4); if (fourth !== "--stopped") throw usage();
-      return backupPilot(first, third, second);
+      return withStopped([first], second, () => backupPilot(first, third, second));
     case "upgrade": case "restore": case "rollback":
       count(5); if (fifth !== "--stopped") throw usage();
-      return restorePilot(first, second, fourth, third, command === "upgrade");
+      return withStopped([], third, () => restorePilot(first, second, fourth, third, command === "upgrade"));
     case "remember": {
       count(3);
       if (!/^\d+$/.test(third)) throw usage();

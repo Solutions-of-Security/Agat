@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import { connect } from "node:net";
+import { once } from "node:events";
 import test from "node:test";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
@@ -303,4 +305,41 @@ test("shutdown drains an authenticated SSE socket instead of leaving reusable ke
     assert.equal(closed, true);
     const stopped = await f.api("/overview", f.owner.token); assert.equal(stopped.status, 503); assert.equal(stopped.headers.get("connection"), "close");
   } finally { agent.destroy(); }
+}));
+
+test("shutdown releases a browser preconnect while an admitted request still finishes", async () => fixture(async f => {
+  const accepted = once(f.server, "connection");
+  const browser = connect(Number(new URL(f.base).port), "127.0.0.1");
+  const closed = once(browser, "close");
+  const waiting = once(browser, "connect");
+  await Promise.all([accepted, waiting]);
+  const admitted = once(f.server, "request");
+  const request = http.request(f.base + "/projects", {
+    method: "POST", agent: false,
+    headers: {authorization: "Bearer " + f.owner.token, "content-type": "application/json", connection: "close"},
+  });
+  const reply = once(request, "response");
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    request.write('{"id":"draining",');
+    await admitted;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The coordinator did not drain")), 3000);
+    });
+    f.shutdown.abort();
+    const drained = new Promise<void>((resolve, reject) => f.server.close(error => error ? reject(error) : resolve()));
+    request.end('"name":"Allowed to finish"}');
+    const delivered = reply.then(async ([response]) => {
+      const ended = once(response, "end");
+      response.resume();
+      await ended;
+      assert.equal(response.statusCode, 201);
+      assert.equal(response.complete, true);
+    });
+    await Promise.race([Promise.all([closed, drained, delivered]), timeout]);
+  } finally {
+    clearTimeout(timer);
+    request.destroy();
+    browser.destroy();
+  }
 }));
