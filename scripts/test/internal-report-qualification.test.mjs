@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   sha256, loopbackOrigin, temporalAddress, modelIdentity, validateVector,
-  validateIngestion, validateCitations, reportRubric, historyEvidence, processFailureCode,
+  validateIngestion, validateCitations, reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence,
 } from "../lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -66,6 +66,48 @@ test("ingestion fails for changed content, missing or incompatible embeddings", 
     const exported = sourceExport(); mutate(exported.collections[0].documents[0]);
     assert.throws(() => validateIngestion(exported, installation, fixture, 768));
   }
+});
+
+test("original question receipts are bound to this input, role and attempt", () => {
+  const ingested = validateIngestion(sourceExport(), installation, fixture, 768);
+  const input = sha256("Исходный вопрос");
+  const trace = traceFixture();
+  const report = hash => validateCitations(trace, installation, ingested, "qwen3:8b", hash);
+  const data = {kind: "context", phase: "retrieval", attempt: 1, reportQuestionSha256: input};
+  const marker = {type: "worker.log", stageId: "stage-b", data};
+  trace.events.push({...marker, data: {...data, attempt: 0, reportQuestionSha256: sha256("другая попытка")}});
+  assert.equal(Object.hasOwn(report(input)[1], "reportQuestionSha256"), false);
+  for (const i of [1, 2]) {
+    const data = trace.events[i].data;
+    data.stageAttempt = data.queries[0].stageAttempt = 1;
+    for (const hit of data.hits) hit.stageAttempt = 1;
+  }
+  trace.events.push(marker);
+  const failed = structuredClone(trace);
+  failed.run.stages[1].status = "failed";
+  failed.run.stages[1].output = "private";
+  assert.deepEqual(reportQuestionEvidence(failed, installation, input), [
+    {role: "analyst", attempt: 1, reportQuestionSha256: input},
+  ]);
+  assert.throws(() => reportQuestionEvidence({...failed, truncated: true}, installation, input), /TRACE_TRUNCATED/);
+  assert.equal(report(input)[1].reportQuestionSha256, input);
+  const {queries} = trace.events[1].data;
+  queries.push({...queries[0]});
+  assert.throws(() => report(input), /QUERY_PROVENANCE_INVALID/);
+  queries.pop();
+  queries[0].stageAttempt = 2;
+  assert.throws(() => report(input), /QUERY_PROVENANCE_INVALID/);
+  delete queries[0].stageAttempt;
+  assert.throws(() => report(input), /QUERY_PROVENANCE_INVALID/);
+  queries[0].stageAttempt = 1;
+  assert.throws(() => report(sha256("подмена")), /REPORT_QUESTION_MISMATCH/);
+  assert.throws(() => report(), /REPORT_QUESTION_MISMATCH/);
+  marker.stageId = "stage-a";
+  assert.throws(() => report(input), /REPORT_QUESTION_MISMATCH/);
+  marker.stageId = "stage-c";
+  assert.equal(report(input)[2].reportQuestionSha256, input);
+  trace.events.push(marker);
+  assert.throws(() => report(input), /REPORT_QUESTION_MISMATCH/);
 });
 
 test("citations must resolve to both ingested sources on each real model stage", () => {

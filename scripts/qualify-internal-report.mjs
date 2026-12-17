@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   QualificationError, requireEvidence, sha256, loopbackOrigin, temporalAddress,
   safeVersion, modelIdentity, validateVector, validateIngestion, validateCitations,
-  reportRubric, historyEvidence, processFailureCode,
+  reportRubric, historyEvidence, processFailureCode, reportQuestionEvidence,
 } from "./lib/internal-report-qualification.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -319,8 +319,12 @@ async function main() {
     return { sources: ingestion };
   });
   let instance, trace, approvalStage, beforeDescription, citations, originalOutputs;
+  const qualificationInput = `${manifest.sample.input}\n\n${fixture.inputSuffix}`;
+  function recordSelections(trace) {
+    const questions = reportQuestionEvidence(trace, installation, sha256(qualificationInput));
+    if (questions.length) result.reportQuestionSelections = questions;
+  }
   await check("retrieval", async () => {
-    const qualificationInput = `${manifest.sample.input}\n\n${fixture.inputSuffix}`;
     await api(`/processes/${installation.processId}/start`, { input: manifest.sample.input, version: installation.processVersion,
       startMode: "now", startNodeId: "artifact" }, 400);
     instance = await api(`/processes/${installation.processId}/start`, { input: qualificationInput, version: installation.processVersion,
@@ -330,7 +334,11 @@ async function main() {
       const state = await api(`/process-instances/${instance.id}`);
       if (state.status === "failed" || state.status === "cancelled") {
         let code = "PROCESS_FAILED";
-        try { code = processFailureCode(await api(`/runs/${instance.runId}/trace`), installation); }
+        try {
+          const failed = await api(`/runs/${instance.runId}/trace`);
+          code = processFailureCode(failed, installation);
+          recordSelections(failed);
+        }
         catch { /* failures to retrieve or interpret a trace must not mask the original failure */ }
         throw new QualificationError(code);
       }
@@ -338,7 +346,8 @@ async function main() {
       return state.status === "waiting_approval";
     }, settings.timeoutSeconds * 1000, "GENERATION_TIMEOUT");
     trace = await api(`/runs/${instance.runId}/trace`);
-    citations = validateCitations(trace, installation, ingestion, settings.model);
+    recordSelections(trace);
+    citations = validateCitations(trace, installation, ingestion, settings.model, sha256(qualificationInput));
     approvalStage = trace.run.stages.find((stage) => stage.status === "waiting_approval");
     requireEvidence(approvalStage && trace.artifacts.length === 0, "ARTIFACT_BEFORE_APPROVAL");
     originalOutputs = citations.map((item) => item.outputSha256);
@@ -393,7 +402,7 @@ async function main() {
     await readyPollers("qualification-worker-2");
     await poll(async () => (await api(`/process-instances/${instance.id}`)).status === "completed", 90_000, "RECOVERY_TIMEOUT");
     trace = await api(`/runs/${instance.runId}/trace`);
-    const after = validateCitations(trace, installation, ingestion, settings.model);
+    const after = validateCitations(trace, installation, ingestion, settings.model, sha256(qualificationInput));
     requireEvidence(JSON.stringify(after.map((item) => item.outputSha256)) === JSON.stringify(originalOutputs), "GENERATION_REPEATED_ON_RECOVERY");
     requireEvidence((await workflow.describe()).runId === beforeDescription.runId, "WORKFLOW_REPLACED");
     await poll(async () => (await workflow.describe()).status.name === "COMPLETED", 30_000, "TEMPORAL_COMPLETION_TIMEOUT");
