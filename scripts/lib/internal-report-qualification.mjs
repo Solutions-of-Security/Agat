@@ -83,22 +83,49 @@ export function processFailureCode(trace, installation) {
   return limits.has(code) ? prefix + "_" + code.toUpperCase() : prefix;
 }
 
-export function validateCitations(trace, installation, ingestion, model) {
+// This records only a verified worker selection. Retrieval and citation
+// evidence are evaluated independently and still require a completed stage.
+export function reportQuestionEvidence(trace, installation, inputSha256) {
+  requireEvidence(trace.truncated === false, "TRACE_TRUNCATED");
+  const result = [];
+  for (const role of ["researcher", "analyst", "reviewer"]) {
+    const agentId = installation.agentIds?.[role];
+    const stages = trace.run.stages.filter(stage => agentId && stage.agent?.id === agentId);
+    if (stages.length !== 1) continue;
+    const [stage] = stages;
+    const selected = trace.events.filter(event => event.type === "worker.log" && event.stageId === stage.id
+      && event.data?.kind === "context" && event.data.phase === "retrieval"
+      && Object.hasOwn(event.data, "reportQuestionSha256") && event.data.attempt === stage.attempt);
+    if (!selected.length) continue;
+    requireEvidence(selected.length === 1 && role !== "researcher" && stage.id
+      && Number.isSafeInteger(stage.attempt) && stage.attempt > 0
+      && typeof inputSha256 === "string" && /^[a-f0-9]{64}$/.test(inputSha256)
+      && selected[0].data.reportQuestionSha256 === inputSha256, "REPORT_QUESTION_MISMATCH");
+    result.push({role, attempt: stage.attempt, reportQuestionSha256: inputSha256});
+  }
+  return result;
+}
+
+export function validateCitations(trace, installation, ingestion, model, inputSha256) {
   requireEvidence(trace.truncated === false, "TRACE_TRUNCATED");
   const roles = Object.entries(installation.agentIds);
   requireEvidence(roles.length === 3 && ["researcher", "analyst", "reviewer"].every((role) => Object.hasOwn(installation.agentIds, role)), "PACK_ROLES_MISMATCH");
   const events = trace.events.filter((event) => event.type === "knowledge.retrieved");
   requireEvidence(events.length === roles.length, "RETRIEVAL_COUNT_MISMATCH");
   const known = new Map();
+  const questions = reportQuestionEvidence(trace, installation, inputSha256);
   const retrievals = roles.map(([role, agentId]) => {
     const stages = trace.run.stages.filter((stage) => stage.agent?.id === agentId);
     requireEvidence(stages.length === 1 && stages[0].status === "completed", "AGENT_STAGE_INCOMPLETE");
     const stage = stages[0];
+    const selected = questions.find(item => item.role === role);
     const retrieval = events.filter((event) => event.stageId === stage.id);
     requireEvidence(retrieval.length === 1, "RETRIEVAL_COUNT_MISMATCH");
     const data = retrieval[0].data;
     requireEvidence(matchesAttempt(data.stageAttempt, stage.attempt)
       && data.hits.every(hit => hit.stageAttempt === data.stageAttempt), "RETRIEVAL_ATTEMPT_MISMATCH");
+    if (selected) requireEvidence(data.queries.length === 1 && data.stageAttempt === stage.attempt
+      && data.queries[0].stageAttempt === stage.attempt, "QUERY_PROVENANCE_INVALID");
     requireEvidence(data.queries.length > 0 && data.queries.every((query) => !Object.hasOwn(query, "vector")
       && /^[a-f0-9]{64}$/.test(query.vectorSha256) && query.dimensions === ingestion[0].chunks[0].dimensions
       && query.embeddingModel === "embeddinggemma"
@@ -119,6 +146,7 @@ export function validateCitations(trace, installation, ingestion, model) {
     requireEvidence(ingestion.every((source) => markers.some((marker) => known.get(marker) === source.sourceUri)), "REQUIRED_SOURCE_NOT_CITED");
     requireEvidence(stage.agent.model === model && stage.metrics?.model === model && stage.metrics.modelCalls > 0, "EXECUTED_MODEL_MISMATCH");
     return { role, stageId: stage.id, model, outputSha256: sha256(stage.output), markers, hits,
+      ...(selected ? {reportQuestionSha256: selected.reportQuestionSha256} : {}),
       modelCalls: stage.metrics.modelCalls,
       queries: data.queries.map((query) => ({ dimensions: query.dimensions, vectorSha256: query.vectorSha256 })) };
   });

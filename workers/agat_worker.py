@@ -775,6 +775,32 @@ class LocalModelClient:
                 and isinstance(run, dict) and isinstance(run.get("input"), str) and bool(run["input"].strip())
                 and context[-1].get("output") == run["input"])
 
+    def _report_question(self, lease: dict[str, Any]) -> str | None:
+        """Use only the exact question marked by the installed report graph."""
+        if not self._shares_transform_input(lease) or lease.get("mcpTools"):
+            return None
+        knowledge = lease["knowledge"]
+        marker = knowledge.get("reportQuestion")
+        stage = lease.get("stage")
+        agent = lease.get("agent")
+        if (not isinstance(marker, dict) or marker.get("profile") != "internal-report.v1"
+                or set(marker) != {"profile", "bytes", "sha256"}
+                or type(marker["bytes"]) is not int or marker["bytes"] <= 0
+                or len(knowledge["groups"]) != 1
+                or not isinstance(stage, dict) or stage.get("processNodeId") not in ("analyst", "reviewer")
+                or not isinstance(agent, dict) or agent.get("runtime") != "single"
+                or not isinstance(agent.get("role"), str) or not agent["role"]):
+            return None
+        prefix = (agent["role"] + "\nИсходный вопрос:\n").encode("utf-8")
+        original = lease["run"]["input"].encode("utf-8")
+        end = len(prefix) + marker["bytes"]
+        if not original.startswith(prefix) or not original.startswith("\nПредыдущий результат:\n".encode("utf-8"), end):
+            return None
+        question = original[len(prefix):end]
+        if hashlib.sha256(question).hexdigest() != marker["sha256"]:
+            return None
+        return question.decode("utf-8")
+
     def retrieve_knowledge(self, lease: dict[str, Any], *, dry_run: bool = False,
                            cancelled: threading.Event | None = None) -> str:
         knowledge = lease.get("knowledge")
@@ -852,7 +878,26 @@ class LocalModelClient:
                     raise RuntimeError("Knowledge lease contains invalid retrieval parameters")
                 # Check every model before sending the query to the first one.
                 protected = isinstance(protection, dict) and embedding_model in protection.get("models", [])
-                self.embedding_budget(embedding_model, protected=protected).check_inputs([query_text])
+                budget = self.embedding_budget(embedding_model, protected=protected)
+                try:
+                    budget.check_inputs([query_text])
+                except ContextLimitExceeded as error:
+                    if (error.code != "embedding_input" or embedding_model != "embeddinggemma"
+                            or len(collection_ids) != 1 or len(groups) != 1):
+                        raise
+                    question = self._report_question(lease)
+                    if not question or not question.strip():
+                        raise
+                    budget.check_inputs([question])
+                    query_text = question
+                    if self.coordinator_client and lease.get("leaseId"):
+                        self.coordinator_client.event(
+                            lease["leaseId"],
+                            "Для поиска выбран полный исходный вопрос отчёта",
+                            data={"kind": "context", "phase": "retrieval",
+                                  "reportQuestionSha256": knowledge["reportQuestion"]["sha256"],
+                                  "attempt": lease["stage"].get("attempt")},
+                        )
                 validated.append((embedding_model, collection_ids, top_k))
 
             queries: list[dict[str, Any]] = []

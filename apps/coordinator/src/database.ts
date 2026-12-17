@@ -13443,6 +13443,30 @@ export class AgatStore {
     return this.claimStage(nodeId, workerVersion, false, mcpEnabled);
   }
 
+  // Only the pinned, unprotected v1 graph provides this exact prefix. Mark
+  // bytes that already exist in the stage input, never forward another copy
+  // of user data or infer boundaries from a delimiter inside the question.
+  private reportQuestion(candidate: Row, snapshot: AgentExecutionSnapshot, knowledge: LeasePayload["knowledge"]) {
+    const node = candidate.process_node_id;
+    if ((node !== "analyst" && node !== "reviewer") || snapshot.runtime !== "single"
+      || knowledge.groups.length !== 1 || knowledge.groups[0]!.collectionIds.length !== 1
+      || typeof candidate.run_input !== "string" || !candidate.run_input.trim()
+      || typeof candidate.stage_input !== "string") return;
+    const pack = this.getProcessPackInstallation("internal-report", String(candidate.project_id), 1);
+    if (!pack || pack.packId !== "internal-report" || pack.version !== 1 || pack.processId !== candidate.instance_process_id
+      || pack.processVersion !== Number(candidate.instance_process_version) || pack.agentIds?.[node] !== snapshot.id
+      || pack.model !== snapshot.model || pack.knowledgeCollectionIds?.length !== 1
+      || pack.knowledgeCollectionIds[0] !== knowledge.groups[0]!.collectionIds[0]) return;
+    const manifest = getInternalReportPack();
+    const role = manifest.roles.find(item => item.id === node);
+    if (pack.manifestSha256 !== manifest.manifestSha256 || knowledge.groups[0]!.embeddingModel !== manifest.defaults.embeddingModel
+      || !role || role.responsibility !== snapshot.role || role.systemPrompt !== snapshot.systemPrompt
+      || canonicalJson(parseJson(candidate.process_graph_json, null)) !== canonicalJson(internalReportGraph(pack.agentIds, pack.knowledgeCollectionIds, 1))) return;
+    const prefix = `${role.responsibility}\nИсходный вопрос:\n${candidate.run_input}\nПредыдущий результат:\n`;
+    if (!candidate.stage_input.startsWith(prefix)) return;
+    knowledge.reportQuestion = {profile: "internal-report.v1", bytes: Buffer.byteLength(candidate.run_input), sha256: sha256Text(candidate.run_input)};
+  }
+
   private claimStage(nodeId: string, workerVersion: string, serverModel: boolean, mcpEnabled = false): LeasePayload | null {
     this.enforceRunIdentities();
     let startedLeaseId: string | null = null;
@@ -13489,6 +13513,8 @@ export class AgatStore {
             r.name AS run_name,
             r.input AS run_input,
             pi.graph_json AS process_graph_json,
+            pi.process_id AS instance_process_id,
+            pi.process_version AS instance_process_version,
             protected.run_id AS protected_run_id,
             r.project_id,
             r.result_destination,
@@ -13758,6 +13784,7 @@ export class AgatStore {
         && previous?.stage_kind === "transform" && previous.process_token_id === candidate.process_token_id
         && Number(previous.position) + 1 === Number(candidate.position) && previous.output === candidate.stage_input) {
         knowledge.inputFromLastTransform = true;
+        if (!serverModel && !selectedMcpTools.length) this.reportQuestion(candidate, candidateSnapshot, knowledge);
       }
       const rawActivity = parseJson<Record<string, unknown>>(candidate.activity_json, {});
       let decisionShadow: DecisionShadowLease | undefined;

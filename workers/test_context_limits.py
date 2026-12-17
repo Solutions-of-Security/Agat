@@ -1,3 +1,5 @@
+import copy
+import hashlib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -28,6 +30,102 @@ class ContextLimitTests(unittest.TestCase):
 
     def retrieve(self):
         return self.model.retrieve_knowledge(self.lease)
+
+    def report_stage(self, question="Вопрос 🍎", previous="д" * 1100):
+        self.group["embeddingModel"] = "embeddinggemma"
+        self.knowledge.update(inputFromLastTransform=True, reportQuestion={
+            "profile": "internal-report.v1", "bytes": len(question.encode()),
+            "sha256": hashlib.sha256(question.encode()).hexdigest(),
+        })
+        self.lease["agent"].update(role="Анализ", runtime="single")
+        self.lease["stage"].update(processNodeId="analyst")
+        value = f"Анализ\nИсходный вопрос:\n{question}\nПредыдущий результат:\n{previous}"
+        self.lease["run"]["input"] = value
+        self.lease["context"] = [{"output": "Ранее"}, {"output": previous}, {"output": value}]
+
+    def test_v1_report_overflow_uses_the_whole_original_question_for_retrieval_only(self):
+        question = "Сопоставь 🍎\nПредыдущий результат:\nвторой вопрос\nконец"
+        self.report_stage(question)
+        before = copy.deepcopy(self.lease)
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], [question])
+        self.assertEqual(self.lease, before)
+        self.assertIn("выбран", self.coordinator.event.call_args.args[1])
+        data = self.coordinator.event.call_args.kwargs["data"]
+        self.assertEqual(data["reportQuestionSha256"], hashlib.sha256(question.encode()).hexdigest())
+        self.assertEqual(data["attempt"], 1)
+        self.assertNotIn(question, str(data))
+        self.assertNotIn("дд", str(data))
+
+    def test_v1_report_keeps_the_existing_query_when_it_fits(self):
+        self.report_stage(previous="кратко")
+        self.retrieve()
+        self.assertEqual(self.model.embed.call_args.args[1], [
+            self.lease["run"]["input"] + "\n\nРанее\n\nкратко"])
+        self.coordinator.event.assert_not_called()
+
+    def test_v1_report_refuses_invalid_bindings_and_an_oversized_original(self):
+        self.report_stage()
+        template = copy.deepcopy(self.lease)
+        for change in ["missing", "profile", "hash", "size", "shape", "format", "role", "model", "tools", "protected",
+                       "guard", "scope", "groups", "transform", "mismatch", "runtime", "source", "large", "empty"]:
+            self.lease = copy.deepcopy(template)
+            self.knowledge = k = self.lease["knowledge"]
+            m = k["reportQuestion"]
+            g = k["groups"][0]
+            if change == "missing":
+                del k["reportQuestion"]
+            elif change == "profile":
+                m["profile"] = "internal-report.v2"
+            elif change == "hash":
+                m["sha256"] = "0" * 64
+            elif change == "size":
+                m["bytes"] = True
+            elif change == "shape":
+                m["raw"] = "other"
+            elif change == "format":
+                self.lease["run"]["input"] = self.lease["run"]["input"].replace("Предыдущий", "Другой")
+                self.lease["context"][-1]["output"] = self.lease["run"]["input"]
+            elif change == "role":
+                self.lease["stage"]["processNodeId"] = "other"
+            elif change == "model":
+                g["embeddingModel"] = "another"
+                self.model.embedding_budgets["another"] = EmbeddingBudget(2048)
+            elif change == "tools":
+                self.lease["mcpTools"] = [{}]
+            elif change == "protected":
+                self.lease["dataPolicy"] = {"version": 1}
+            elif change == "guard":
+                k["embeddingProtection"] = {"models": ["embeddinggemma"]}
+            elif change == "scope":
+                g["collectionIds"].append("different")
+            elif change == "groups":
+                k["groups"].append(copy.deepcopy(g))
+            elif change == "transform":
+                k["inputFromLastTransform"] = False
+            elif change == "mismatch":
+                self.lease["context"][-1]["output"] = "other"
+            elif change == "runtime":
+                self.lease["agent"]["runtime"] = "langgraph"
+            elif change == "source":
+                self.lease["agent"]["role"] = "Автор"
+            elif change in ("large", "empty"):
+                self.group = g
+                self.report_stage(question="я" * 1021 if change == "large" else "")
+            with self.subTest(change=change), self.assertRaises(ContextLimitExceeded) as failure:
+                self.retrieve()
+            self.assertEqual(failure.exception.code, "embedding_input")
+        self.model.embed.assert_not_called()
+        self.coordinator.knowledge_search.assert_not_called()
+        self.coordinator.event.assert_not_called()
+
+    def test_v1_report_does_not_retry_failed_embedding_requests(self):
+        self.report_stage()
+        self.model.embed.side_effect = ContextLimitExceeded("embedding_input")
+        with self.assertRaises(ContextLimitExceeded):
+            self.retrieve()
+        self.model.embed.assert_called_once()
+        self.coordinator.knowledge_search.assert_not_called()
 
     def test_memory_is_preserved_including_last_character_and_all_wrappers(self):
         self.knowledge["memory"] = [memory("🌍" * 9999 + "OK")]

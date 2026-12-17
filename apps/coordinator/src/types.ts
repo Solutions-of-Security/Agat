@@ -1381,6 +1381,7 @@ export interface LeasePayload {
   knowledge: {
     memoryLimited?: true;
     inputFromLastTransform?: true;
+    reportQuestion?: {profile: "internal-report.v1"; bytes: number; sha256: string};
     embeddingProtection?: { version: 1; endpoint: string; models: string[] };
     groups: Array<{
       embeddingModel: string;
