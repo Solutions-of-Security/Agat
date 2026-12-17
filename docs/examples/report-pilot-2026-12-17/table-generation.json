@@ -1,0 +1,195 @@
+{
+  "scenario": "report-pilot.table-long.v1",
+  "date": "2026-12-17",
+  "environment": "local",
+  "worker": "Python",
+  "ollama": "0.40.22",
+  "contextWindow": 16384,
+  "maxOutputTokens": 4096,
+  "collection": {
+    "chunkSize": 400,
+    "chunkOverlap": 80,
+    "topK": 3
+  },
+  "score": "through_approval_queue_only",
+  "humanReview": false,
+  "matchedFields": [
+    "status",
+    "outputSha256",
+    "tableCells",
+    "schemaIssue",
+    "codes"
+  ],
+  "series": [
+    {
+      "setup": {
+        "suite": "table-csv",
+        "profile": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+        "inventoryBefore": [
+          {
+            "name": "qwen3:8b",
+            "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+          },
+          {
+            "name": "embeddinggemma:latest",
+            "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+          }
+        ],
+        "casesSha256": "31dcd29f58d1076bfbe742d1d36a90b822cfab6f0df12f5acdfc61c29e0afb39",
+        "sourceSha256": "923a0e119104e5a1d9dc29598d5a16d7d9647ba880c8ff0768341ce6809dc49e",
+        "humanReview": false,
+        "attemptsPerCase": 3
+      },
+      "trials": [
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "status": "failed",
+          "profile": "fb3a441c72f3ef1d1a8de0a2df4ec5aa58838ec5371ba6b4780f09dcd664159c",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "insufficient_evidence"
+          ],
+          "outputSha256": "bb980de207bab88e2bcbaf501e22035e248278a3c1467d48ddb842f15c693d25",
+          "chunkOrdinals": [
+            49,
+            147,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 76644
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "status": "failed",
+          "profile": "fb3a441c72f3ef1d1a8de0a2df4ec5aa58838ec5371ba6b4780f09dcd664159c",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "f3212548f41361a02e352d0ede015b7c7ce050016f48fd3426d201f36d784b1b",
+          "chunkOrdinals": [
+            49,
+            147,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 35980
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "status": "failed",
+          "profile": "fb3a441c72f3ef1d1a8de0a2df4ec5aa58838ec5371ba6b4780f09dcd664159c",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "a51db76ffa0855b60a3ca45287938aeafa9290f838e0fd58ac087c2a39d88838",
+          "chunkOrdinals": [
+            49,
+            147,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "a077c76ce4183fb546306715b024e387a67198dd7dac234667203902b04a9472",
+          "elapsedMs": 34688
+        }
+      ]
+    },
+    {
+      "setup": {
+        "suite": "table-xlsx",
+        "profile": "b80a1d508db8e0b6db35bafd46622c80e47b8180013d9ca5af659ca6f77dc09e",
+        "inventoryBefore": [
+          {
+            "name": "qwen3:8b",
+            "digest": "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
+          },
+          {
+            "name": "embeddinggemma:latest",
+            "digest": "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1"
+          }
+        ],
+        "casesSha256": "bec5e942b8f1827395722e89f9d33da05ad978aaac7c6540d6f5642c9a2cf42f",
+        "sourceSha256": "b4cf49ee8b55b7882cd5b1a44c4134227669d85ba978d15625867d5f14bd6969",
+        "humanReview": false,
+        "attemptsPerCase": 3
+      },
+      "trials": [
+        {
+          "id": "accounting_growth",
+          "trial": 1,
+          "status": "failed",
+          "profile": "647c9b596f23330c36c4cd91ec4bfed9b97b0cb4c49e3eac995aff1ea0c297b8",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "6c78c250a04491852e052c0b5a19b7ee2bc6435da259816d92ac2a694a30c864",
+          "chunkOrdinals": [
+            184,
+            62,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 31416
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 2,
+          "status": "failed",
+          "profile": "647c9b596f23330c36c4cd91ec4bfed9b97b0cb4c49e3eac995aff1ea0c297b8",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "ad10bbdb25b9aa883725bb27ce8dc7a582134eba53d38009f0fbfdfe5810c5ba",
+          "chunkOrdinals": [
+            184,
+            62,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 38596
+        },
+        {
+          "id": "accounting_growth",
+          "trial": 3,
+          "status": "failed",
+          "profile": "647c9b596f23330c36c4cd91ec4bfed9b97b0cb4c49e3eac995aff1ea0c297b8",
+          "trajectory": true,
+          "passed": false,
+          "matched": true,
+          "codes": [
+            "table_citation_mismatch"
+          ],
+          "outputSha256": "e013c4868f1dfe5151c8b8d6d06f40ce9eae20c75723ab08cc0b2ccd3cb7c880",
+          "chunkOrdinals": [
+            184,
+            62,
+            0
+          ],
+          "fullEvidence": true,
+          "inputSha256": "39920fe1ff1a9d851b9717d06e3407285c2039dbe63e5f27ddeff9464d4e1cc4",
+          "elapsedMs": 42533
+        }
+      ]
+    }
+  ]
+}

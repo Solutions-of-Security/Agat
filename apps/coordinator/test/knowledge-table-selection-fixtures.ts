@@ -16,11 +16,12 @@ export function tableWorkbook(rows: (string | number)[][]) {
     }).join("");
     return `<row r="${i + 1}">${cells}</row>`;
   }).join("");
+  // ZIP stores local date fields. Use the same wall clock in every time zone.
   return Buffer.from(zipSync({
     "xl/workbook.xml": strToU8(`<workbook xmlns="${ns}" xmlns:r="${rel}"><sheets><sheet name="Данные" sheetId="1" r:id="rId1"/></sheets></workbook>`),
     "xl/_rels/workbook.xml.rels": strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
     "xl/worksheets/sheet1.xml": strToU8(`<worksheet xmlns="${ns}"><sheetData>${data}</sheetData></worksheet>`),
-  }));
+  }, { mtime: new Date(2020, 0, 1, 0, 0, 0) }));
 }
 
 export function selectionSample(format: "csv" | "xlsx") {

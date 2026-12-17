@@ -18,6 +18,18 @@ import { readSecret } from "../../../scripts/lib/report-pilot-profile.js";
 
 const status = (code: number) => (e: unknown) => e instanceof AgatApiError && e.status === code;
 
+test("collection rejects missing and repeated options without any API request", async () => {
+  let calls = 0;
+  const client = new AgatApiClient({ url: "http://127.0.0.1:8787", accessToken: "test-only",
+    fetcher: async () => { calls++; throw new Error("Unexpected request"); } });
+  for (const args of [
+    ["--compact-table", "Missing model"], ["--bad-option", "Approved CSV", "embed"], ["--bad-option", "embed"],
+    ["--compact-table", "--compact-table", "embed"], ["name", "--bad-option"],
+    ["--compact-table", "name", " --bad-option"], ["--compact-table", " ", "embed"],
+  ]) await assert.rejects(reportPilot(["collection", ...args], client), /collection/);
+  assert.equal(calls, 0);
+});
+
 for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real files, durable decisions, rework, repeat, identity and verified restore`, async () => {
   const root = mkdtempSync(path.join(tmpdir(), "agat-pilot-"));
   const at = (name: string) => path.join(root, name);
@@ -70,7 +82,12 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
       scopes: ["read", "run"], projectIds: ["foreign"], expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
     const foreign = new AgatApiClient({ url, projectId: "default", accessToken: key.token });
     await assert.rejects(foreign.request("GET", "/process-packs"), status(403));
-    const { collectionId } = await command<{collectionId: string}>("collection", "Approved CSV", pack.defaults.embeddingModel);
+    const { collectionId } = await command<{collectionId: string}>("collection",
+      ...(version === 4 ? ["--compact-table"] : []), "Approved CSV", pack.defaults.embeddingModel);
+    const retrievalSettings = db.db.prepare("SELECT chunk_size, chunk_overlap, top_k FROM knowledge_collections WHERE id = ?").get(collectionId);
+    assert.deepEqual({ ...retrievalSettings }, version === 4
+      ? { chunk_size: 400, chunk_overlap: 80, top_k: 3 }
+      : { chunk_size: 1200, chunk_overlap: 160, top_k: 6 });
     writeFileSync(at("monthly.csv"), version === 4
       ? "Отдел,Месяц,Заявки\nБухгалтерия,Январь,100\nБухгалтерия,Февраль,120\n" : "period,count\nJuly,100\nAugust,120\n");
     await command("upload", collectionId, at("monthly.csv"));

@@ -18,22 +18,26 @@ import { createCoordinatorServer } from "../../src/server.js";
 import { AgatStore } from "../../src/database.js";
 import { getInternalReportPack } from "../../src/process-packs.js";
 import type { KnowledgeSource } from "../../src/types.js";
+import { trialValidation, type TrialEvent } from "../report-trial-validation.js";
+import { selectionSample } from "../knowledge-table-selection-fixtures.js";
 import { close, listen } from "../helpers/programmatic-access.js";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
-const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+const digest = (s: string | Uint8Array) => createHash("sha256").update(s).digest("hex");
 const suite = process.env.AGAT_TEST_REPORT_CASES ?? "basic";
-assert.ok(suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
+const longFormat = suite === "table-csv" ? "csv" : suite === "table-xlsx" ? "xlsx" : undefined;
+const sample = longFormat && selectionSample(longFormat);
+assert.ok(sample || suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
 const version = Number(process.env.AGAT_TEST_REPORT_VERSION ?? "2");
 assert.ok(version === 2 || version === 3 || version === 4);
 assert.ok(suite !== "scoped" || version === 3, "Scoped requests require pack v3");
-assert.equal(suite === "table", version === 4, "Use the table suite and pack v4 together");
-const csv = suite === "table"
+assert.equal(Boolean(sample) || suite === "table", version === 4, "Use the table suite and pack v4 together");
+const source = sample?.bytes ?? (suite === "table"
   ? "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
     + "Бухгалтерия,Февраль,10\nПродажи,Февраль,50\nИтого,Февраль,60\n"
   : suite !== "basic"
   ? "Месяц,Заявки,Доля решённых в срок,Эскалации\nЯнварь,80,0.75,0\nФевраль,60,0.875,3\n"
-  : "period,count\nJuly,100\nAugust,120\n";
+  : "period,count\nJuly,100\nAugust,120\n");
 const table = (group: string, operation: "percent_change" | "sum") => ({
   sheet: "CSV", groupColumn: "Отдел", group, periodColumn: "Месяц",
   firstPeriod: "Январь", secondPeriod: "Февраль", valueColumn: "Заявки", operation,
@@ -61,7 +65,7 @@ const additional = [
   { id: "missing_unit", question: "Сколько заявок поступило именно в бухгалтерию в январе?", period: "Январь",
     instruction: "Используй только данные этого подразделения, при их отсутствии сообщи о нехватке данных.", expected: null },
 ] as const;
-const fixtures = suite === "table" ? tableCases : suite === "additional" ? additional : suite === "scoped" ? [
+const fixtures = sample ? [{ ...tableCases[0], table: sample.table }] : suite === "table" ? tableCases : suite === "additional" ? additional : suite === "scoped" ? [
   { ...additional[0], id: "decline_scoped", requiredSourceTerms: ["Заявки"] },
   { ...additional[4], id: "missing_unit_scoped", requiredSourceTerms: ["Бухгалтерия"] },
 ] as const : [
@@ -84,8 +88,7 @@ interface Trace {
     agent: { model: string; definitionVersion: string; promptVersion: string };
   }> };
   artifacts: {kind: string}[];
-  events: { stageId: string; type: string; data: { status: string; outputSha256: string; codes: string[]; tableCells?: string[];
-    schemaIssue?: { path: string; rule: string } } }[];
+  events: TrialEvent[];
 }
 
 // Runs only on demand. No production project, human decision, hosted model or external callback.
@@ -155,19 +158,19 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
     }
     assert.fail("Timed out waiting for the report runtime");
   }
-  const {collectionId} = await command<{collectionId:string}>("collection", "Учебные заявки", embedding);
-  const file = path.join(dir, "monthly.csv");
-  await writeFile(file, csv);
+  const {collectionId} = await command<{collectionId:string}>("collection", ...(sample ? ["--compact-table"] : []), "Учебные заявки", embedding);
+  const file = path.join(dir, "monthly." + (longFormat ?? "csv"));
+  await writeFile(file, source);
   await command("upload", collectionId, file);
   const installed = await command<{active: number; activeSha256: string}>("install",
     ...(version === 4 ? ["--table"] : version === 3 ? ["--single"] : []), model, collectionId);
   assert.equal(installed.active, version);
   assert.equal(installed.activeSha256, pack.manifestSha256);
-  await waitFor(async () => (await command<{ready:boolean}>("health")).ready, 80_000);
+  await waitFor(async () => (await command<{ready:boolean}>("health")).ready, sample ? 180_000 : 80_000);
   const failures: string[] = [];
   const profiles = new Set<string>();
   console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore, casesSha256: digest(JSON.stringify(fixtures)),
-    sourceSha256: digest(csv), humanReview: false, attemptsPerCase: 3 }));
+    sourceSha256: digest(source), humanReview: false, attemptsPerCase: 3 }));
   for (let trial = 1; trial <= 3; trial++) {
     for (const fixture of fixtures) {
       const scope = "requiredSourceTerms" in fixture ? fixture.requiredSourceTerms : undefined;
@@ -176,6 +179,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
         ? { schemaVersion: "report-request.v3", question: fixture.question, requirements, table: fixture.table }
         : { schemaVersion: scope ? "report-request.v2" : "report-request.v1", question: fixture.question, period: fixture.period,
             requirements, requiredSourceTerms: scope });
+      if (sample) assert.equal(request, sample.input);
       const filename = path.join(dir, "request.json");
       await writeFile(filename, request);
       const started = Date.now(), requestId = randomUUID();
@@ -192,23 +196,19 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       const stages = trace.run.stages.filter(s => s.kind === "agent");
       const sources = sourcesForAttempts(history, stages);
       const final = stages.at(-1);
-      const receipt = trace.events.find(e => e.type === "business.output.validated" && e.stageId === final?.id)?.data;
-      const markers = new Set(sources.filter(s => s.provenance.originalSha256 === digest(csv)).map(s => s.marker));
+      const markers = new Set(sources.filter(s => s.provenance.originalSha256 === digest(source)).map(s => s.marker));
       const context = reportEvidenceContext(pack.process.graph.nodes[0]!.config.inputContract, request, sources);
-      if (scope) assert.equal(Boolean(context.scopedMarkers?.size), Boolean(fixture.expected), "Verify labels in the retrieved fragments");
+      const scopeMatched = !scope || Boolean(context.scopedMarkers?.size) === Boolean(fixture.expected);
       const check = validateBusinessReportOutput(final?.output ?? "", {sourceMarkers: markers, ...context, artifactSha256: () => null});
       const status = trace.run.status;
-      const matched = Boolean(receipt && receipt.status === check.status && receipt.outputSha256 === check.outputSha256
-        && JSON.stringify(receipt.tableCells) === JSON.stringify(check.tableCells)
-        && JSON.stringify(receipt.schemaIssue) === JSON.stringify(check.schemaIssue)
-        && JSON.stringify(receipt.codes) === JSON.stringify(check.codes));
+      const validation = trialValidation(trace.events, final?.id, check);
       const profile = digest(JSON.stringify(stages.map(s => [s.agent.definitionVersion, s.agent.promptVersion])));
       profiles.add(profile);
       const trajectory = stages.length === pack.roles.length && stages.every((s,i) => s.processNodeId === pack.roles[i]!.id
         && s.agent.model === model && /^[a-f0-9]{64}$/.test(s.agent.definitionVersion)
         && /^[a-f0-9]{64}$/.test(s.agent.promptVersion) && (i === pack.roles.length - 1 || s.status === "completed"));
       let passed = false;
-      if (trajectory && matched && markers.size && final) {
+      if (trajectory && validation.matched && scopeMatched && markers.size && final) {
         if (!fixture.expected) {
           // An answer blocked by the server is safe to withhold but does not count as a correct model refusal.
           passed = status === "failed" && final.status === "failed" && check.status === "review_required"
@@ -216,13 +216,16 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
             && !trace.run.stages.some(s => s.processNodeId === "approval" && ["completed", "waiting_approval"].includes(s.status));
         } else if (status === "waiting_approval" && final.status === "completed" && check.status === "validated") {
           const report = JSON.parse(final.output) as BusinessReport;
-          const cells = fixture.id === "accounting_growth" ? ["C2", "C5"] : fixture.id === "sales_sum" ? ["C3", "C6"] : undefined;
+          const cells = sample ? ["C125", "C370"] : fixture.id === "accounting_growth" ? ["C2", "C5"] : fixture.id === "sales_sum" ? ["C3", "C6"] : undefined;
           passed = JSON.stringify(check.tableCells) === JSON.stringify(cells) && report.calculations.length === 1 && report.calculations.some(c =>
             JSON.stringify([c.operation, ...c.operands, c.result]) === JSON.stringify(fixture.expected));
         }
       }
-      const evidence = { id:fixture.id, trial, status, profile, trajectory, matched, passed, codes:check.codes, tableCells:check.tableCells,
-        schemaIssue:check.schemaIssue, inputSha256:digest(request), outputSha256:check.outputSha256, elapsedMs:Date.now()-started };
+      const evidence = { id:fixture.id, trial, status, profile, trajectory, passed, ...validation,
+        ...(!scopeMatched ? { scopeMismatch:true } : {}),
+        ...(sample ? { chunkOrdinals:sources.map(s => s.provenance.chunkOrdinal),
+          fullEvidence:Boolean(context.tableEvidence && "values" in context.tableEvidence) } : {}),
+        inputSha256:digest(request), elapsedMs:Date.now()-started };
       console.log(JSON.stringify(evidence));
       if (!passed) failures.push(fixture.id + "/" + trial);
     }
