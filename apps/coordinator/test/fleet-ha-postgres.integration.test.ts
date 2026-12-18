@@ -2019,7 +2019,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.ok(address && typeof address !== "string");
       await locker.connect();
       owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
-      for (const ttl of ["60", "900"]) {
+      // Warm a transaction-local activity snapshot before either replica
+      // connects, just like a poll that gets ahead of a fresh pool client.
+      // The stage itself is created later by another connection.
+      const begin = "BEGIN ISOLATION LEVEL READ COMMITTED";
+      await locker.query(begin);
+      await locker.query("SELECT count(*) FROM pg_stat_activity");
+      let primed = true;
+      const replicas = ["60", "900"];
+      const applications = replicas.map(ttl => `agat-${project}-${ttl}-system`);
+      for (const ttl of replicas) {
         children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`${project}-${ttl}`, artifacts, {
           AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_APPROVAL_TTL_SECONDS: ttl,
         })));
@@ -2042,13 +2051,25 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return { status: response.status, data: await response.json() };
       };
       const compete = async (tool: string, key: string, values: unknown[], expire = false) => {
-        await locker.query("BEGIN");
-        await locker.query("SELECT id FROM stages WHERE lease_id = $1 FOR UPDATE", [lease.leaseId]);
+        if (!primed) await locker.query(begin);
+        primed = false;
+        const locked = await locker.query("SELECT id FROM stages WHERE lease_id = $1 FOR UPDATE", [lease.leaseId]);
+        assert.equal(locked.rowCount, 1);
         const requests = values.map((args, index) => invoke(index, tool, key, args));
         try {
           await eventually(async () => {
-            const waiting = await locker.query(`SELECT DISTINCT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-              WHERE NOT l.granted AND a.application_name LIKE $1`, [`agat-${project}-%-system`]);
+            // The second session can wait on the first instead of us. Require
+            // a stage claim from each distinct replica in our blocking chain.
+            await locker.query("SELECT pg_stat_clear_snapshot()");
+            const waiting = await locker.query(`WITH RECURSIVE waiters(pid) AS (
+              SELECT pg_backend_pid()
+              UNION
+              SELECT a.pid FROM pg_stat_activity a JOIN waiters w ON w.pid = ANY(pg_blocking_pids(a.pid))
+              WHERE a.application_name = ANY($1::text[])
+            )
+            SELECT DISTINCT a.application_name FROM pg_stat_activity a JOIN waiters USING (pid)
+            WHERE a.pid <> pg_backend_pid() AND a.query LIKE '%FROM stages s%' AND a.query LIKE '%FOR UPDATE OF s%'`,
+            [applications]);
             return waiting.rows.length === requests.length;
           }, "MCP requests did not compete for the same stage");
           if (expire) await locker.query("UPDATE stages SET lease_expires_at = $1 WHERE lease_id = $2",
