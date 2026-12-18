@@ -569,12 +569,10 @@ export interface UploadKnowledgeDocumentRequest {
   contentBase64: string;
 }
 
-export interface SaveMemoryRequest {
-  kind: "working" | "episodic";
+export type SaveMemoryRequest = {
   content: string;
   agentId?: string | null;
-  ttlSeconds?: number;
-}
+} & ({kind: "working"; ttlSeconds?: number} | {kind: "episodic"; ttlSeconds?: never});
 
 export interface LocalModelInfo {
   name: string;

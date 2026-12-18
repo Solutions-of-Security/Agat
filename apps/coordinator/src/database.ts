@@ -7,6 +7,7 @@ import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-
 import { missingReplayResult } from "./replay-result.js";
 import { actionReconciliation, type ActionReceipt } from "./action-reconciliation.js";
 import { approvalHistory } from "./approval-history.js";
+import { memoryColumns, memoryHistorySchema } from "./memory-schema.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
@@ -460,8 +461,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 44;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-process-intent-v44";
+export const POSTGRES_SCHEMA_VERSION = 45;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-memory-history-v45";
 
 // Metadata for lists and revision checks. Do not select document content or file bytes.
 const KNOWLEDGE_DOCUMENT_METADATA = `SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
@@ -2704,6 +2705,14 @@ export class AgatStore {
       VALUES ('mcp_emergency_deny', '{"enabled":false,"reason":"","actor":null,"changedAt":null,"pendingCallsDenied":0}', CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING;
     `);
 
+    const existingMemoryColumns = this.db.prepare("PRAGMA table_info(memory_entries)").all() as Row[];
+    for (const [name, definition] of Object.entries(memoryColumns(this.stateStoreDriver === "sqlite"))) {
+      if (!existingMemoryColumns.some(column => column.name === name)) {
+        this.db.exec(`ALTER TABLE memory_entries ADD COLUMN ${name} ${definition};`);
+      }
+    }
+    this.db.exec(memoryHistorySchema(this.stateStoreDriver === "sqlite"));
+
     const receiptColumns = this.db.prepare("PRAGMA table_info(report_pilot_runs)").all() as Row[];
     if (!receiptColumns.some(column => column.name === "submission_id")) {
       this.db.exec("ALTER TABLE report_pilot_runs ADD COLUMN submission_id TEXT;");
@@ -3902,6 +3911,7 @@ export class AgatStore {
       knowledge_embedding_jobs: "project_id = agat_current_project()",
       knowledge_retrievals: "project_id = agat_current_project()",
       memory_entries: "project_id = agat_current_project()",
+      memory_entry_history: "project_id = agat_current_project()",
       prompt_registry: "project_id = agat_current_project()",
       eval_datasets: "project_id = agat_current_project()",
       eval_experiments: "project_id = agat_current_project()",

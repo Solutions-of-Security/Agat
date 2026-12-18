@@ -42,7 +42,7 @@ describe("SQLite to PostgreSQL migration integration", {
     let packProcessId = "";
     const byProject: { project_id: string; process_id: string; credential_id: string; secret_blob: string }[] = [];
     let usageFact = "";
-    let mcpBinding = "", mcpRunId = "", checkpointStage = "";
+    let mcpBinding = "", mcpRunId = "", checkpointStage = "", memoryId = "";
     const checkpointState = JSON.stringify({output: "migration fixture"});
     const intentState = encryptCredential({value: "Согласованное уточнение"}, randomUUID());
     const checkpointSha = createHash("sha256").update(checkpointState).digest("hex");
@@ -210,6 +210,11 @@ describe("SQLite to PostgreSQL migration integration", {
       source.db.prepare(`INSERT INTO stage_checkpoints(stage_id, format_version, binding_sha256, revision,
         source_attempt, source_lease_id, state_json, state_sha256, updated_at) VALUES (?, 1, ?, 3, 1, ?, ?, ?, ?)`)
         .run(checkpointStage, "a".repeat(64), "old-lease", checkpointState, checkpointSha, new Date().toISOString());
+      memoryId = String(source.saveMemory({kind: "episodic", content: "Revised reference", agentId: "collector"}).id);
+      source.db.prepare("UPDATE memory_entries SET lineage_id='first-note',entry_version=2,writer_ref='internal' WHERE id=?").run(memoryId);
+      source.db.prepare(`INSERT INTO memory_entry_history(project_id,id,kind,agent_id,writer_ref,created_at,status,closed_at,closed_by,successor_id)
+        VALUES ('default','first-note','episodic','collector','legacy',?,'superseded',?,'internal',?)`)
+        .run(intentTime, intentTime, memoryId);
     } finally {
       source.close();
     }
@@ -239,6 +244,10 @@ describe("SQLite to PostgreSQL migration integration", {
       const client = new pg.Client({ connectionString: systemUrl, ssl: false });
       await client.connect();
       try {
+        const memory = await client.query(`SELECT h.status,m.entry_version,m.agent_id,m.writer_ref
+          FROM memory_entry_history h JOIN memory_entries m ON h.project_id=m.project_id
+          AND h.successor_id=m.id AND h.id=m.lineage_id WHERE m.id=$1`, [memoryId]);
+        assert.deepEqual(memory.rows, [{status: "superseded", entry_version: 2, agent_id: "collector", writer_ref: "internal"}]);
         const mcpStage = await client.query("SELECT mcp_lease_json FROM stages WHERE run_id = $1", [mcpRunId]);
         assert.equal(mcpStage.rows[0].mcp_lease_json, mcpBinding);
         const transferred = await client.query(`SELECT cmd.revision, cmd.mode, cmd.state_json FROM process_intent_commands cmd

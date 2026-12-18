@@ -221,10 +221,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     const data = new FormData(event.currentTarget);
     const kind = data.get("kind") === "episodic" ? "episodic" : "working";
     void mutate("memory", () => api.saveMemory({
-      kind,
       content: String(data.get("content") ?? ""),
       agentId: String(data.get("agentId") ?? "") || null,
-      ttlSeconds: kind === "working" ? Number(data.get("ttlSeconds") ?? 86_400) : undefined,
+      ...(kind === "working" ? {kind, ttlSeconds: Number(data.get("ttlSeconds") ?? 86_400)} : {kind}),
     }), () => setMemoryOpen(false));
   }
 
