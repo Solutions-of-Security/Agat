@@ -225,7 +225,13 @@ export class StageCheckpoints {
         if (item.kind === "read") check(this.read(stage, item).receipt === receipts[index++]);
       }
     }
-    return {revision: log.length, sealed, pendingAssignment: log.at(-1)?.kind === "assign"};
+    // A specialist assignment and its reply occupy two revisions but
+    // account for a single completed delegation. A finish is not work to repeat.
+    const units = config.profile === "tool_loop_v1"
+      ? {kind: "reads" as const, confirmed: log.filter(item => item.kind === "read").length, limit: config.maxIterations}
+      : {kind: "delegations" as const,
+          confirmed: log.filter(item => item.kind === "handoff" || item.kind === "result").length, limit: config.maxHandoffs};
+    return {revision: log.length, sealed, pendingAssignment: log.at(-1)?.kind === "assign", units};
   }
 
   claim(stage: string, attempt: number, lease: string, binding: string | null,

@@ -1,3 +1,5 @@
+import type { IntentReceipt } from "./process-intent-contract.js";
+export type { IntentReceipt } from "./process-intent-contract.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { decideIntent, intentCommand, intentRequestDigest, type IntentBoundary,
   type IntentCommand, type IntentDecision, type ProcessIntent } from "./process-intent.js";
@@ -7,20 +9,6 @@ export interface IntentScope {
   projectId: string;
   runId: string;
   instanceId: string;
-}
-
-export interface IntentReceipt {
-  commandId: string;
-  actorSubject: string;
-  kind: IntentCommand["kind"];
-  stageId: string;
-  expectedRevision: number;
-  revision: number | null;
-  checkpointRevision: number | null;
-  status: IntentDecision["status"];
-  reason: string | null;
-  createdAt: string;
-  decidedAt: string | null;
 }
 
 export interface IntentHead {
