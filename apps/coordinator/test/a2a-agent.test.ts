@@ -461,3 +461,44 @@ for (const units of [900_000,900_001]) test("response budget is separate from tr
   else await assert.rejects(invoke(),(e:unknown)=>e instanceof ModelContextError && e.limit==="a2a_output");
   assert.equal(state.sends,1);
 });
+
+test("source-bound reports cannot spend an A2A budget even with recipient consent", async t => {
+  const {state, store, connection, lease} = await fixture(t);
+  store.cancelRun(lease.run.id);
+  const models = store.modelConnections;
+  models.limits("default", {budgetMicros: 100, runMicros: 50}, "admin");
+  const c = models.create("default", {...connection, provider: "a2a", name: "Report peer", budgetMicros: 50}, "admin");
+  const agent = store.createAgent({model: c.reference, name: "Remote writer", role: "Writer", systemPrompt: "Write a report."});
+  const position = {x: 0, y: 0};
+  const nodes = [
+    {id: "start", name: "Start", type: "start" as const, position, config: {}},
+    {id: "writer", name: "Writer", type: "agent" as const, position,
+      config: {agentId: String(agent.id), outputContract: "business-report.v1" as const}},
+    {id: "end", name: "End", type: "end" as const, position, config: {}},
+  ];
+  const edges = nodes.slice(1).map((node, i) => ({id: "e" + i, source: nodes[i]!.id, target: node.id, branch: "default" as const}));
+  const id = String(store.createProcess({name: "Remote report", graph: {nodes, edges}}).id);
+  store.publishProcess(id);
+  const input = {input: "Describe July", publicModelContext: [c.reference + ":" + c.revision]};
+  const before = store.listProcessInstances().length;
+  const plan = store.preflightProcess(id, {version: 1})!;
+  assert.equal(plan.queueable, false);
+  assert.ok(plan.blockers.some(item => item.code === "server_report_contract:" + id + ":writer"));
+  assert.throws(() => store.startProcess(id, input), /модель на воркере/u);
+  assert.equal(store.listProcessInstances().length, before);
+  assert.equal(await runServerModel(store), null);
+
+  // A standalone node test left in the queue by a previous version has
+  // the descriptor in its activity but no process instance.
+  const old = store.createRun({name: "Legacy node", ...input, approvalRequired: false, agentIds: [String(agent.id)]});
+  store.db.prepare("UPDATE stages SET activity_json = ? WHERE run_id = ?")
+    .run(JSON.stringify({businessOutputContract: {id: "business-report.v1"}}), old.id);
+  const reads = state.cardReads;
+  assert.equal((await runServerModel(store))?.reason, "lease.failed");
+  assert.equal(store.getRun(old.id)?.status, "failed");
+  assert.equal(state.cardReads, reads);
+  assert.equal(state.sends, 0);
+  assert.equal(models.summary("default").spentMicros, 0);
+  assert.equal(models.summary("default").calls.length, 0);
+  assert.equal(store.listRecentA2AOutboundTasks().length, 0);
+});

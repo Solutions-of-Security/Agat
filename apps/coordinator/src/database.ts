@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
-import { ModelConnections, MODEL_SCHEMA, EXECUTOR, isBinding, pinned } from "./model-connections.js";
+import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
@@ -388,6 +388,7 @@ const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.ru
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
 
+class IncompatibleServerModel extends Error {}
 export class ProcessDraftConflict extends Error {}
 export class McpCallConflict extends Error {
   constructor() {
@@ -564,6 +565,20 @@ function specialistExecutionSnapshot(row: Record<string, unknown>): SpecialistEx
     promptVersion: sha256Text(definition.systemPrompt),
     definitionVersion: sha256Text(JSON.stringify(definition)),
   };
+}
+
+function deriveAgentSnapshot(
+  snapshot: AgentExecutionSnapshot,
+  source: AgentExecutionSnapshot["source"],
+  capturedAt: string,
+  model: string | null | undefined,
+  systemPrompt = snapshot.systemPrompt,
+): AgentExecutionSnapshot {
+  return agentSnapshot({
+    id: snapshot.id, name: snapshot.name, role: snapshot.role, system_prompt: systemPrompt,
+    model: snapshot.model, runtime: snapshot.runtime, runtime_config_json: JSON.stringify(snapshot.runtimeConfig),
+    registry_prompt_id: snapshot.registryPromptId, registry_prompt_version: snapshot.registryPromptVersion,
+  }, source, capturedAt, model, snapshot.specialists);
 }
 
 function parseAgentSnapshot(value: unknown): AgentExecutionSnapshot | null {
@@ -11538,6 +11553,11 @@ export class AgatStore {
         const previewAgent = previewAgents.find((agent) => agent.id === node.config.agentId);
         const agent = previewAgent ?? this.effectiveAgentRow(node.config.agentId ?? "", project);
         if (!agent) { add(`agent_missing:${owner}:${node.id}`, "team", "queue", `«${node.name}»: назначьте агента проекта.`, "processes", stepTarget, "Назначить агента этому шагу"); continue; }
+        if (node.config.outputContract && isBinding(agent.model)) {
+          add(`server_report_contract:${owner}:${node.id}`, "model", "queue",
+            SERVER_REPORT_CONSTRAINT, "agents", {agentId: String(agent.id)}, "Проверить модель агента");
+          continue;
+        }
         let snapshot: AgentExecutionSnapshot;
         try {
           const effectiveAgent = processAgentForNode(agent, node);
@@ -11836,6 +11856,16 @@ export class AgatStore {
       if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined)) {
         throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
       }
+      // Check before child insertion. A nested rejection must commit the already
+      // completed parent step without creating an orphan run.
+      const providerTargets = graph.nodes.flatMap(node => {
+        if (node.type !== "agent" && node.type !== "data_classification") return [];
+        const model = this.effectiveAgentRow(node.config.agentId ?? "", project)?.model;
+        if (node.config.outputContract && isBinding(model)) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+        return isBinding(model) ? [model] : [];
+      });
+      if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
+        throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
       let protectedTarget: AgentExecutionSnapshot | undefined;
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
@@ -11850,6 +11880,7 @@ export class AgatStore {
           const agent = this.effectiveAgentRow(node.config.agentId!, project);
           if (!agent) throw new Error("Агент защищённого процесса не найден");
           const snapshot = this.captureAgentSnapshot(processAgentForNode(agent, node), "process_queue", project);
+          if (isBinding(snapshot.model)) throw new IncompatibleServerModel("Серверное подключение несовместимо с sensitive-v1");
           if (snapshot.runtime !== "single") throw new Error("Защищённый процесс поддерживает только single runtime");
           if (node.type === "agent") protectedTarget = snapshot;
         }
@@ -11909,13 +11940,6 @@ export class AgatStore {
           runTrace.spanId,
         );
       this.runIdentityGuard?.bindRun(runId, project, options.parentRunId);
-      const providerTargets = graph.nodes.flatMap(node => {
-        if (node.type !== "agent" && node.type !== "data_classification") return [];
-        const model = this.effectiveAgentRow(node.config.agentId ?? "", project)?.model;
-        return isBinding(model) ? [model] : [];
-      });
-      if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
-        throw new Error("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
       this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext);
       this.db
         .prepare(`
@@ -12084,35 +12108,38 @@ export class AgatStore {
     }
 
     if (node.type === "agent") {
-      if (!node.config.agentId) throw new Error("Для тестового шага выберите агента");
-      const created = this.createRun({
-        name: `Тест шага · ${node.name || "Агент"}`,
-        input: testInput,
-        executionMode: "sequential",
-        priority: 50,
-        approvalRequired: false,
-        agentIds: [node.config.agentId],
-        resultDestination: "history",
-      }, project);
-      const stage = this.db.prepare("SELECT id FROM stages WHERE run_id = ? ORDER BY position LIMIT 1").get(created.id) as Row;
-      this.db.prepare("UPDATE stages SET process_node_id = ?, activity_json = ? WHERE id = ?").run(
-        node.id, JSON.stringify({
-          ...(node.config.decisionShadow ? { decisionShadowConfig: node.config.decisionShadow } : {}),
-          ...(node.config.outputContract ? { businessOutputContract: businessOutputContractDescriptor(node.config.outputContract) } : {}),
-        }), String(stage.id),
-      );
-      if (node.config.outputContract) {
-        const agent = this.effectiveAgentRow(node.config.agentId, project)!;
-        const snapshot = this.captureAgentSnapshot({ ...agent,
-          system_prompt: businessOutputSystemPrompt(String(agent.system_prompt), node.config.outputContract),
-        }, "process_queue", project);
-        this.db.prepare("UPDATE stages SET agent_snapshot_json = ? WHERE id = ?").run(JSON.stringify(snapshot), String(stage.id));
-      }
-      this.addEvent(created.id, String(stage.id), null, "info", "process.node.test.created", `Создан тест шага «${node.name}»`, {
-        processNodeId: node.id,
-        agentId: node.config.agentId,
+      const agentId = node.config.agentId;
+      if (!agentId) throw new Error("Для тестового шага выберите агента");
+      // A second replica must never see the test before its prompt and validation
+      // descriptor are pinned. Use the snapshot captured for this exact run.
+      return this.transaction(() => {
+        if (node.config.outputContract && isBinding(this.effectiveAgentRow(agentId, project)?.model)) {
+          throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+        }
+        const created = this.createRun({
+          name: `Тест шага · ${node.name || "Агент"}`,
+          input: testInput, executionMode: "sequential", priority: 50, approvalRequired: false,
+          agentIds: [agentId], resultDestination: "history",
+        }, project);
+        const stage = this.db.prepare("SELECT id, agent_snapshot_json FROM stages WHERE run_id = ? AND position = 0").get(created.id) as Row;
+        let snapshot = parseAgentSnapshot(stage.agent_snapshot_json);
+        if (!snapshot) throw new Error("Не удалось зафиксировать конфигурацию агента");
+        if (node.config.outputContract) {
+          if (isBinding(snapshot.model)) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+          snapshot = deriveAgentSnapshot(snapshot, "process_queue", snapshot.capturedAt, snapshot.model,
+            businessOutputSystemPrompt(snapshot.systemPrompt, node.config.outputContract));
+        }
+        this.db.prepare("UPDATE stages SET process_node_id = ?, activity_json = ?, agent_snapshot_json = ? WHERE id = ?").run(
+          node.id, JSON.stringify({
+            ...(node.config.decisionShadow ? {decisionShadowConfig: node.config.decisionShadow} : {}),
+            ...(node.config.outputContract ? {businessOutputContract: businessOutputContractDescriptor(node.config.outputContract)} : {}),
+          }), JSON.stringify(snapshot), String(stage.id),
+        );
+        this.addEvent(created.id, String(stage.id), null, "info", "process.node.test.created", `Создан тест шага «${node.name}»`, {
+          processNodeId: node.id, agentId,
+        });
+        return {kind: "queued", runId: created.id, status: created.status, output: "", branch: null};
       });
-      return { kind: "queued", runId: created.id, status: created.status, output: "", branch: null };
     }
 
     if (node.type === "http") {
@@ -12485,6 +12512,7 @@ export class AgatStore {
     const initiallyAwaitingApproval = approvalRequired && requestedAgentIds.length === 1;
     const initialRunStatus = initiallyAwaitingApproval ? "waiting_approval" : "queued";
     const runTrace = this.telemetry.startRun({ runId, projectId: project, traceparent });
+    if (this.transactionDepth > 0) this.transactionProcessSpans.add(runId);
 
     try {
       this.transaction(() => {
@@ -12564,6 +12592,7 @@ export class AgatStore {
         }
       });
     } catch (error) {
+      this.transactionProcessSpans.delete(runId);
       this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
       throw error;
     }
@@ -13647,6 +13676,7 @@ export class AgatStore {
             r.id AS run_id,
             r.name AS run_name,
             r.input AS run_input,
+            r.replay_of_run_id,
             pi.id AS lease_instance_id,
             pi.graph_json AS process_graph_json,
             pi.process_id AS instance_process_id,
@@ -13812,6 +13842,7 @@ export class AgatStore {
           return null;
         }
       }
+      this.restoreReplayContract(candidate, String(candidate.stage_id));
       const sanitization = this.processSanitizationState(String(candidate.run_id));
       if (sanitization) candidate.run_input = sanitization.sanitizedInput;
       const routingDecision = selectedRouting as ModelRoutingDecision | null;
@@ -14355,7 +14386,7 @@ export class AgatStore {
     const result = this.transaction(() => {
       const stage = this.db
         .prepare(`
-          SELECT s.*, r.project_id, r.result_destination, r.artifact_path, a.name AS agent_name
+          SELECT s.*, r.project_id, r.replay_of_run_id, r.result_destination, r.artifact_path, a.name AS agent_name
           FROM stages s
           JOIN runs r ON r.id = s.run_id
           JOIN agents a ON a.id = s.agent_id
@@ -14395,6 +14426,7 @@ export class AgatStore {
           .get(String(contractInstance.id)) as Row | undefined;
         return {runCompleted: false, processInstanceId: String(parent?.parent_instance_id ?? contractInstance.id)};
       }
+      this.restoreReplayContract(stage, String(stage.id));
       const shadowActivity = parseJson<Record<string, unknown>>(stage.activity_json, {});
       if (shadowActivity.dataPhase === "classify") {
         const verdict = this.dataPolicies.completeClassification(String(stage.run_id), leaseId, output);
@@ -15061,6 +15093,35 @@ export class AgatStore {
     };
   }
 
+  // Older replays copied the system prompt but dropped the validation descriptor.
+  // Match the original stage by project, agent and position. Never infer a
+  // contract from text or copy tool calls, shadow state or an earlier verdict.
+  private replayContract(stage: Row, parent: unknown, project: string) {
+    const descriptor = (json: unknown) => parseJson<Record<string, unknown>>(json, {})?.businessOutputContract;
+    const direct = descriptor(stage.activity_json);
+    if (direct || typeof parent !== "string") return direct;
+    const origin = this.db.prepare(`
+      WITH RECURSIVE prior(id, parent_id) AS (
+        SELECT id, replay_of_run_id FROM runs WHERE id = ? AND project_id = ?
+        UNION
+        SELECT r.id, r.replay_of_run_id FROM runs r JOIN prior p ON p.parent_id = r.id WHERE r.project_id = ?
+      )
+      SELECT s.activity_json FROM prior p JOIN stages s ON s.run_id = p.id
+      WHERE p.parent_id IS NULL AND s.agent_id = ? AND s.position = ?
+    `).get(parent, project, project, String(stage.agent_id), Number(stage.position)) as Row | undefined;
+    return descriptor(origin?.activity_json);
+  }
+
+  private restoreReplayContract(stage: Row, stageId: string): void {
+    if (typeof stage.replay_of_run_id !== "string") return;
+    const activity = parseJson<Record<string, unknown>>(stage.activity_json, {});
+    if (activity?.businessOutputContract) return;
+    const contract = this.replayContract(stage, stage.replay_of_run_id, String(stage.project_id));
+    if (!contract) return;
+    stage.activity_json = JSON.stringify({...activity, businessOutputContract: contract});
+    this.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?").run(String(stage.activity_json), stageId);
+  }
+
   replayRun(
     runId: string,
     input: ReplayRunInput,
@@ -15090,6 +15151,7 @@ export class AgatStore {
       if (!snapshot) throw new Error("Execution manifest запуска неполон; безопасный replay невозможен");
       return snapshot;
     });
+    const contracts = sourceStages.map(stage => this.replayContract(stage, source.replay_of_run_id, project));
     const knownAgentIds = new Set(snapshots.map((snapshot) => snapshot.id));
     const hasKnowledge = parseJson<string[]>(source.knowledge_collection_ids_json, []).length > 0;
     const rawVariants = input.variants ?? [{ name: "Повтор" }];
@@ -15121,6 +15183,7 @@ export class AgatStore {
         snapshot.runtime,
         hasKnowledge,
       ).execution);
+      if (models.some((model, index) => contracts[index] && isBinding(model))) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
       return { name, modelOverrides: overrides, models };
     });
     if (new Set(variants.map((variant) => variant.name.toLocaleLowerCase("ru"))).size !== variants.length) {
@@ -15153,8 +15216,8 @@ export class AgatStore {
         const insertStage = this.db.prepare(`
           INSERT INTO stages(
             id, run_id, agent_id, position, status, requires_approval,
-            agent_snapshot_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+            agent_snapshot_json, activity_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
         `);
         for (const variant of variants) {
           const replayId = randomUUID();
@@ -15187,17 +15250,7 @@ export class AgatStore {
           );
           this.runIdentityGuard?.bindRun(replayId, project);
           snapshots.forEach((snapshot, index) => {
-            const replaySnapshot = agentSnapshot({
-              id: snapshot.id,
-              name: snapshot.name,
-              role: snapshot.role,
-              system_prompt: snapshot.systemPrompt,
-              model: snapshot.model,
-              runtime: snapshot.runtime,
-              runtime_config_json: JSON.stringify(snapshot.runtimeConfig),
-              registry_prompt_id: snapshot.registryPromptId,
-              registry_prompt_version: snapshot.registryPromptVersion,
-            }, "replay", timestamp, variant.models[index], snapshot.specialists);
+            const replaySnapshot = deriveAgentSnapshot(snapshot, "replay", timestamp, variant.models[index]);
             insertStage.run(
               randomUUID(),
               replayId,
@@ -15205,6 +15258,7 @@ export class AgatStore {
               index,
               index === 0 ? "queued" : "pending",
               JSON.stringify(replaySnapshot),
+              contracts[index] ? JSON.stringify({businessOutputContract: contracts[index]}) : null,
               timestamp,
               timestamp,
             );
@@ -17356,7 +17410,7 @@ export class AgatStore {
     lastOutput: string | null,
   ): boolean {
     const instance = this.db.prepare(`
-      SELECT id, run_id, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
+      SELECT id, run_id, status, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
              sanitization_files_json IS NOT NULL AS has_prepared_files
       FROM process_instances WHERE id = ?
     `).get(instanceId) as Row | undefined;
@@ -17364,6 +17418,9 @@ export class AgatStore {
     const token = this.db.prepare("SELECT * FROM process_tokens WHERE id = ? AND instance_id = ?")
       .get(tokenId, instanceId) as Row | undefined;
     if (!token) throw new Error("Execution token процесса не найден");
+    // An earlier parallel branch can stop this instance and cancel the siblings
+    // that the fork has already enumerated. Never reactivate one of those tokens.
+    if (token.status !== "active" || ["failed", "cancelled", "completed", "compensating"].includes(String(instance.status))) return false;
     const graph = parseJson<ProcessGraph>(instance.graph_json, { nodes: [], edges: [] });
     const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
     const loopCounts = parseJson<Record<string, number>>(instance.loop_counts_json, {});
@@ -17775,6 +17832,11 @@ export class AgatStore {
       // worker's completed output and schedule its side effects a second time.
       if (!isBinding(effectiveAgent.model) || !(error instanceof Error) || "code" in error) throw error;
       this.failProcessInstance(instanceId, runId, `Подключение модели шага «${node.name}» недоступно. Проверьте версию и доступ.`);
+      return;
+    }
+    if (isBinding(snapshot.model) && (protectedRun || node.config.outputContract)) {
+      this.failProcessInstance(instanceId, runId, protectedRun
+        ? "Серверное подключение несовместимо с sensitive-v1" : SERVER_REPORT_CONSTRAINT);
       return;
     }
     this.db
@@ -18250,7 +18312,7 @@ export class AgatStore {
         },
       );
     } catch (error) {
-      if (!(error instanceof BusinessInputValidationError)) throw error;
+      if (!(error instanceof BusinessInputValidationError || error instanceof IncompatibleServerModel)) throw error;
       this.triggerProcessFailure(instanceId, runId, error.message, "failed");
       return;
     }
