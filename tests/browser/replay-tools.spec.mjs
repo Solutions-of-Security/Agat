@@ -226,7 +226,10 @@ test("manual reconciliation survives a lost reply and a conflicting decision wit
   const decision = (id, data, options = {}) => page.request.post(base + path(id), {headers, data, ...options});
   expect((await decision(lost, payload, {headers: {}})).status()).toBe(401);
   expect((await decision(lost, {...payload, comment: "sensitive text"})).status()).toBe(400);
-  expect((await decision(lost, JSON.stringify(payload).replace("{", '{"outcome":"not_applied",'))).status()).toBe(400);
+  const duplicate = '{"outcome":"not_applied","runId":' + JSON.stringify(payload.runId)
+    + ',"outcome":"applied","evidence":"target_log"}';
+  expect(JSON.parse(duplicate)).toEqual(payload);
+  expect((await decision(lost, duplicate)).status()).toBe(400);
   expect((await decision(lost, {...payload, runId: answered})).status()).toBe(404);
   await page.goto(base + "/#runs/" + source.id);
   const list = page.getByRole("region", {name: "Внешние действия MCP"});

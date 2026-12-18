@@ -98,7 +98,7 @@ test("invalid collapsed settings open on submit and retain overrides including z
   const overlap = form.getByLabel("Перекрытие", { exact: true });
   const create = form.getByRole("button", { name: "Создать коллекцию" });
   const summary = form.locator("summary");
-  const name = "Явные настройки " + testInfo.project.name;
+  const name = "Явные настройки " + testInfo.project.name + "-" + testInfo.repeatEachIndex;
   await title.fill(name);
   await summary.press("Enter");
   await model.fill("   ");
@@ -122,11 +122,21 @@ test("invalid collapsed settings open on submit and retain overrides including z
   await overlap.press("Tab");
   const limit = form.getByLabel("Top K", { exact: true });
   await expect(limit).toBeFocused();
-  await expect.poll(() => limit.evaluate(input => {
+  // Fast consecutive focus changes can interrupt a smooth scroll midway.
+  // The next field must be fully usable as soon as the focus event settles.
+  const canReachEdges = field => field.evaluate(input => new Promise(resolve => requestAnimationFrame(() => {
     const rect = input.getBoundingClientRect();
     const x = rect.left + rect.width / 2;
-    return [rect.top + 3, rect.bottom - 3].every(y => document.elementFromPoint(x, y) === input);
-  }), { timeout: 3_000 }).toBe(true);
+    resolve(input === document.activeElement
+      && [rect.top + 3, rect.bottom - 3].every(y => document.elementFromPoint(x, y) === input));
+  })));
+  expect(await canReachEdges(limit)).toBe(true);
+  await limit.press("Shift+Tab");
+  await expect(overlap).toBeFocused();
+  expect(await canReachEdges(overlap)).toBe(true);
+  await overlap.press("Tab");
+  await expect(limit).toBeFocused();
+  await expect.poll(() => canReachEdges(limit), {timeout: 3_000}).toBe(true);
   await expect(page.getByRole("link", { name: "Перейти к основному содержимому" })).not.toBeInViewport();
   await page.screenshot({ path: testInfo.outputPath("collection-advanced.png"), scale: "css" });
   expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
