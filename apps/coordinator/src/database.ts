@@ -221,11 +221,34 @@ type Row = Record<string, SqlScalar>;
 
 type McpLeaseCandidate = McpLeaseTool & { contractSha256: string };
 type McpLeaseGrant = Pick<McpLeaseCandidate, "contractSha256" | "requiredApprovals" | "riskTier">;
-type McpLeaseBinding = { leaseId: string; contracts: Record<string, McpLeaseGrant> };
+type McpLeaseBinding = { leaseId: string; offerSha256: string; contracts: Record<string, McpLeaseGrant> };
+
+function canOfferMcp(graph: ProcessGraph): boolean {
+  return !graph.dataPolicy && graph.mcpToolAllowlist?.length !== 0;
+}
+
+function toolsForGraph(tools: McpLeaseCandidate[], graph: ProcessGraph): McpLeaseCandidate[] {
+  if (!canOfferMcp(graph)) return [];
+  const allowlist = graph.mcpToolAllowlist;
+  return allowlist === undefined ? tools : tools.filter(tool => allowlist.includes(tool.publicName));
+}
+
+// Compare the effective offer, not catalog timestamps, discovery order or display names.
+// A tool can influence a model's answer even if the model never calls it.
+function mcpOfferSha256(tools: McpLeaseCandidate[]): string {
+  return sha256Text(canonicalJson(Object.fromEntries(tools.map(tool => [tool.publicName, [
+    tool.contractSha256, tool.riskTier, tool.policy, tool.requiredApprovals, tool.policyVersion, tool.policySha256,
+  ]]))));
+}
+
+function scenarioStepKey(processId: string | null, version: number | null, nodeId: string): string {
+  return JSON.stringify([processId, version, nodeId]);
+}
 
 function mcpLeaseBinding(leaseId: string, tools: McpLeaseCandidate[]): McpLeaseBinding {
   return {
     leaseId,
+    offerSha256: mcpOfferSha256(tools),
     contracts: Object.fromEntries(tools.map(({ publicName, contractSha256, requiredApprovals, riskTier }) =>
       [publicName, { contractSha256, requiredApprovals, riskTier }])),
   };
@@ -5939,7 +5962,7 @@ export class AgatStore {
 
   private processMcpTools(projectId: string, graphJson: unknown): McpLeaseCandidate[] {
     const graph = parseJson<ProcessGraph>(graphJson, { nodes: [], edges: [] });
-    return this.mcpLeaseTools(projectId).filter((tool) => graph.mcpToolAllowlist === undefined || graph.mcpToolAllowlist.includes(tool.publicName));
+    return toolsForGraph(this.mcpLeaseTools(projectId), graph);
   }
 
   resolveMcpLeaseTool(nodeId: string, leaseId: string, publicName: string): ResolvedMcpLeaseTool | null {
@@ -11197,6 +11220,46 @@ export class AgatStore {
     `).all(project, ...ids) as Row[];
   }
 
+  // Agent settings and tool access may change and revert before verification.
+  // Match the completed attempts, including nested processes. Do not transfer
+  // prompts or whole catalogs over the PostgreSQL bridge.
+  private matchesScenarioSteps(instanceId: string, project: string,
+    definitions: Map<string, string>, offers: Map<string, string | null>): boolean {
+    if (!definitions.size) return true;
+    const field = (key: "leaseId" | "offerSha256" | "definitionVersion") => {
+      const column = key === "definitionVersion" ? "s.agent_snapshot_json" : "s.mcp_lease_json";
+      return this.stateStoreDriver === "postgresql"
+        ? "(CASE WHEN " + column + " IS JSON OBJECT THEN CAST(" + column + " AS json) ->> '" + key + "' END)"
+        : "(CASE WHEN json_valid(" + column + ") THEN json_extract(" + column + ", '$." + key + "') END)";
+    };
+    const actual = this.db.prepare(`
+      WITH RECURSIVE execution(id) AS (
+        SELECT pi.id FROM process_instances pi JOIN runs r ON r.id = pi.run_id
+        WHERE pi.id = ? AND r.project_id = ?
+        UNION
+        SELECT child.id FROM execution parent
+        JOIN process_subprocess_links link ON link.parent_instance_id = parent.id
+        JOIN process_instances child ON child.id = link.child_instance_id
+        JOIN runs r ON r.id = child.run_id WHERE r.project_id = ?
+      )
+      SELECT DISTINCT pi.process_id, pi.process_version, s.process_node_id,
+        ${field("definitionVersion")} AS definition_sha256,
+        CASE WHEN s.node_id = ? THEN 1 ELSE 0 END AS is_server,
+        CASE WHEN s.lease_id = ${field("leaseId")} THEN ${field("offerSha256")} END AS offer_sha256
+      FROM execution e JOIN process_instances pi ON e.id = pi.id
+      JOIN stages s ON s.run_id = pi.run_id
+      WHERE s.stage_kind = 'agent' AND s.status = 'completed'
+    `).all(instanceId, project, project, EXECUTOR) as Row[];
+    return actual.every(row => {
+      const key = scenarioStepKey(String(row.process_id), Number(row.process_version), String(row.process_node_id));
+      if (typeof row.definition_sha256 !== "string" || definitions.get(key) !== row.definition_sha256) return false;
+      const expected = offers.get(key);
+      if (expected === undefined) return row.offer_sha256 == null;
+      if (expected === null) return Number(row.is_server) === 1 && row.offer_sha256 == null;
+      return Number(row.is_server) === 0 && expected === row.offer_sha256;
+    });
+  }
+
   private scenarioTools(required: string[], project: string, enabled: boolean, sandbox?: ScenarioPreflightContext["sandbox"]) {
     const blockers: ScenarioBlocker[] = [];
     const signatures: unknown[] = [];
@@ -11474,17 +11537,19 @@ export class AgatStore {
     if (trigger.kind === "webhook" && selectedIds.length) add("trigger_knowledge", "trigger", "queue", "Стартовый webhook не передаёт локальные знания. Уберите выбор коллекций или выберите ручной запуск.", "processes", { ...processTarget, tab: "readiness", field: "knowledge" }, "Исправить выбор знаний или trigger");
 
     const graphs: Array<{ processId: string | null; graph: ProcessGraph }> = [];
-    const visit = (owner: string | null, candidate: ProcessGraph, ancestors: string[]) => {
+    const versions = new Map<ProcessGraph, number | null>();
+    const visit = (owner: string | null, candidate: ProcessGraph, ancestors: string[], pin: number | null) => {
+      versions.set(candidate, pin);
       graphs.push({ processId: owner, graph: candidate });
       for (const node of candidate.nodes.filter((item) => item.type === "subprocess")) {
         const id = node.config.subprocessProcessId ?? "";
         const child = node.config.subprocessVersion ? this.getProcessVersion(id, node.config.subprocessVersion, project) : null;
         if (!child || ancestors.includes(id) || ancestors.length >= 8) {
           add(`subprocess:${owner}:${node.id}`, "version", "queue", `«${node.name}»: закреплённая версия вложенного процесса недоступна.`, "processes", { ...(owner ? { processId: owner } : {}), tab: "schema", nodeId: node.id }, "Настроить вложенный процесс");
-        } else visit(id, child.graph as ProcessGraph, [...ancestors, id]);
+        } else visit(id, child.graph as ProcessGraph, [...ancestors, id], node.config.subprocessVersion!);
       }
     };
-    visit(processId, graph, processId ? [processId] : []);
+    visit(processId, graph, processId ? [processId] : [], version);
     for (const required of new Set(graphs.flatMap((item) => item.graph.requiredKnowledgeCollectionIds ?? []))) {
       if (!ids.includes(required)) add(`knowledge_required:${required}`, "knowledge", "queue", `Для процесса обязательна коллекция ${required}. Верните её в выбор знаний.`, "knowledge", { collectionId: required }, "Открыть обязательную коллекцию и выбрать её при запуске");
     }
@@ -11526,8 +11591,12 @@ export class AgatStore {
     const protectedEmbeddings = new Set(knowledge.filter(row => this.dataPolicies.collectionProtected(String(row.id)))
       .map(row => String(row.embedding_model)));
     const projectTools = context.mcpEnabled ? this.mcpLeaseTools(project) : [];
+    const definitions = new Map<string, string>();
+    const offers = new Map<string, string | null>();
     const router = this.getModelRouterPolicy();
     for (const { processId: owner, graph: candidate } of graphs) {
+      const offered = toolsForGraph(projectTools, candidate);
+      const offerSha256 = mcpOfferSha256(offered);
       const target: Record<string, string> = owner ? { processId: owner } : {};
       try { normalizeProcessGraph(candidate, new Set([...this.knownAgentIds(project), ...previewAgents.map((agent) => String(agent.id))])); }
       catch (error) { add(`graph:${owner}`, "graph", "queue", error instanceof Error ? error.message : "Схема неполна.", "processes", { ...target, tab: "schema" }, "Исправить схему"); }
@@ -11567,6 +11636,13 @@ export class AgatStore {
         } catch {
           add(`team_invalid:${owner}:${node.id}`, "team", "queue", `«${node.name}»: состав команды недоступен или недопустим.`, "agents", { agentId: String(agent.id) }, "Исправить состав команды"); continue;
         }
+        const key = scenarioStepKey(owner, versions.get(candidate) ?? null, node.id);
+        definitions.set(key, snapshot.definitionVersion);
+        if (node.type === "agent" && canOfferMcp(candidate)) {
+          // A server model receives no worker lease. A later switch to a worker
+          // must not attest to that server, even if it was the only agent.
+          offers.set(key, isBinding(snapshot.model) ? null : offerSha256);
+        }
         if (isBinding(snapshot.model)) {
           const connection = this.modelConnections.resolve(project, snapshot.model);
           if (!connection.local) {
@@ -11583,7 +11659,7 @@ export class AgatStore {
         }
         const runtimeNodes = nodes.filter((item) => item.runtimes.has(snapshot.runtime)
           && (snapshot.runtime !== "langgraph" || item.runtimeProfiles.has(snapshot.runtimeConfig.profile))
-          && !(item.row.trust_kind === "hardware_attested" && (ids.length > 0 || projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName)))));
+          && !(item.row.trust_kind === "hardware_attested" && (ids.length > 0 || offered.length > 0)));
         if (!runtimeNodes.length) add(`agent_runtime:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет свободного online worker для ${snapshot.runtime}/${snapshot.runtimeConfig.profile}.`, "nodes", { runtime: snapshot.runtime, profile: snapshot.runtimeConfig.profile }, "Подключить совместимый worker");
         const requiredModels = pinnedAgentModels(snapshot);
         const modelNodes = runtimeNodes.filter((item) => !item.models.length || requiredModels.every((model) => item.models.includes(model)));
@@ -11616,7 +11692,7 @@ export class AgatStore {
             && (!protectedEmbeddings.has(model) || this.dataPolicies.internal(String(item.row.id), model)));
         });
         if (admittedNodes.length && !retrievalNodes.length) add(`embedding_worker:${owner}:${node.id}`, "embeddings", "run", `«${node.name}»: worker должен поддерживать embeddings выбранных знаний: ${embeddingModels.join(", ")}.`, "nodes", { embeddingModel: embeddingModels[0] ?? "" }, "Подключить embeddings на worker агента");
-        const usesTools = projectTools.some((tool) => candidate.mcpToolAllowlist === undefined || candidate.mcpToolAllowlist.includes(tool.publicName));
+        const usesTools = offered.length > 0;
         const routedNode = router.enabled
           ? retrievalNodes.find((item) => this.routeAgentStage({ attempt: 0 }, snapshot, String(item.row.id), router, retrievalNodes, usesTools))
           : undefined;
@@ -11668,7 +11744,9 @@ export class AgatStore {
       deployment: context.deployment ? { contractVersion: context.deployment.contractVersion, profile: context.deployment.profile,
         authenticationMode: context.deployment.authentication.mode, stateStore: context.deployment.stateStore } : undefined,
       agents: snapshots.map(({ capturedAt: _captured, source: _source, ...snapshot }) => snapshot),
-      knowledge: knowledge.map((row) => ({ id: row.id, model: row.embedding_model, updatedAt: row.updated_at })), documents, tools: tools.signatures, httpCredentials }));
+      knowledge: knowledge.map((row) => ({ id: row.id, model: row.embedding_model, updatedAt: row.updated_at })), documents,
+      tools: tools.signatures.map(signature => sha256Text(canonicalJson(signature))), httpCredentials,
+      offers: offers.size ? [...offers] : undefined }));
     // Only a parent Run reported by this Schedule can confirm delivery.
     // Keep the API fingerprint stable across ticks and persist only a digest.
     const receipt = (runId: string) => sha256Text(scope + ":" + runId);
@@ -11681,7 +11759,8 @@ export class AgatStore {
         SELECT 1 FROM events observed WHERE observed.run_id = pi.run_id AND observed.type = 'process.scenario.temporal_observed'
       )) ORDER BY pi.completed_at DESC`)
       .all(project, processId, version, runtime) as Row[])
-      .find((row) => eligible.has(parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint ?? "")) : undefined;
+      .find((row) => eligible.has(parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint ?? "")
+        && this.matchesScenarioSteps(String(row.id), project, definitions, offers)) : undefined;
     const verification = evidence ? { runtime, instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
     const queueable = processId !== null && !blockers.some((item) => item.blocks === "queue");
@@ -13834,9 +13913,10 @@ export class AgatStore {
         return true;
       });
       if (!candidate) return null;
-      if (candidate.lease_instance_id && candidate.stage_kind !== "compensation") {
-        const graph = parseJson<ProcessGraph>(candidate.process_graph_json, {nodes: [], edges: []});
-        const problem = this.storedContractFailure(String(candidate.run_id), graph, String(candidate.run_input));
+      const processGraph = candidate.lease_instance_id
+        ? parseJson<ProcessGraph>(candidate.process_graph_json, {nodes: [], edges: []}) : null;
+      if (processGraph && candidate.stage_kind !== "compensation") {
+        const problem = this.storedContractFailure(String(candidate.run_id), processGraph, String(candidate.run_input));
         if (problem) {
           this.failProcessInstance(String(candidate.lease_instance_id), String(candidate.run_id), problem);
           return null;
@@ -14100,7 +14180,8 @@ export class AgatStore {
         UPDATE stages SET lease_traceparent = ?, mcp_lease_json = ?, worker_snapshot_json = ?, routing_json = ? WHERE id = ?
       `).run(
         stageTrace.traceparent,
-        selectedMcpTools.length ? JSON.stringify(mcpLeaseBinding(leaseId, selectedMcpTools)) : null,
+        selectedMcpTools.length || (processGraph && canOfferMcp(processGraph) && !serverModel && !protectedState && candidate.stage_kind === "agent")
+          ? JSON.stringify(mcpLeaseBinding(leaseId, selectedMcpTools)) : null,
         JSON.stringify({
           schemaVersion: 2,
           capturedAt: timestamp,

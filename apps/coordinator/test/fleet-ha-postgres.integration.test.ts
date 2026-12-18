@@ -1577,13 +1577,18 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       first.updateMcpServer(id, { endpoint: "https://new.invalid" }, project);
       assert.throws(() => second.saveMcpCatalog(id, tools, 600_000, "private", pending), /изменён/);
       second.saveMcpCatalogError(id, "Stale failure", pending);
-      assert.equal(first.listMcpServers(project)[0].lastError, null);
-      assert.deepEqual(first.listMcpServers(project)[0].tools, []);
+      const currentServer = () => {
+        const [current] = first.listMcpServers(project);
+        assert.ok(current);
+        return current;
+      };
+      assert.equal(currentServer().lastError, null);
+      assert.deepEqual(currentServer().tools, []);
       const updated = first.getMcpServerConnection(id, project)!;
       second.saveMcpCatalog(id, tools, 600_000, "private", updated);
       assert.throws(() => first.saveMcpCatalog(id, [], 600_000, "private", updated), /изменён/);
       second.saveMcpCatalogError(id, "broken\0response", first.getMcpServerConnection(id, project)!);
-      assert.equal(first.listMcpServers(project)[0].lastError, "broken\uFFFDresponse");
+      assert.equal(currentServer().lastError, "broken\uFFFDresponse");
       assert.equal(first.getMcpServerConnection(id, project)!.catalogFailed, true);
       first.saveMcpCatalog(id, tools, 60_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.getMcpServerConnection(id, project)!.catalogFailed, false);
@@ -1600,8 +1605,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return snapshot;
       };
       assert.throws(() => first.updateMcpServer(id, { name: "Stale" }, project), /изменились/);
-      assert.equal(first.listMcpServers(project)[0].lastError, "New failure");
-      assert.equal(first.listMcpServers(project)[0].name, project);
+      assert.equal(currentServer().lastError, "New failure");
+      assert.equal(currentServer().name, project);
     } finally {
       first.close(); second.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -1923,6 +1928,99 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("checks which agent version really ran across replicas with tools explicitly disabled", () => {
+    const project = "steps-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-steps-"));
+    const first = store(project + "-a", dir), second = store(project + "-b", dir);
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const config = {name: "Author", role: "Author", systemPrompt: "Write", model: project};
+      const author = first.createAgent(config, project);
+      const worker = second.registerNode({name: project, platform: "test", models: [project], enrollmentToken: "test",
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const process = first.createProcess({name: "Two steps", graph: {mcpToolAllowlist: [], nodes: [
+        {id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+        {id: "a", type: "agent", name: "Outline", position: {x: 200, y: 0}, config: {agentId: String(author.id)}},
+        {id: "b", type: "agent", name: "Write", position: {x: 400, y: 0}, config: {agentId: String(author.id)}},
+        {id: "end", type: "end", name: "End", position: {x: 600, y: 0}, config: {}},
+      ], edges: [{id: "f", source: "start", target: "a", branch: "default"},
+        {id: "g", source: "a", target: "b", branch: "default"}, {id: "h", source: "b", target: "end", branch: "default"}]}}, project);
+      const id = String(process.id);
+      first.publishProcess(id, project);
+      const check = () => second.preflightProcess(id, {version: 1}, project)!;
+      const original = check().fingerprint;
+      for (const change of [true, false]) {
+        const run = first.startProcess(id, {input: "write", version: 1, resultDestination: "history"}, project);
+        assert.ok(run);
+        const lease = second.leaseNext(worker.id)!;
+        if (change) first.updateAgent(String(author.id), {...config, role: "Guest"}, project);
+        second.completeLease(worker.id, lease.leaseId, "outline");
+        if (change) first.updateAgent(String(author.id), config, project);
+        const next = first.leaseNext(worker.id)!;
+        assert.equal(next.agent.role, change ? "Guest" : "Author");
+        second.completeLease(worker.id, next.leaseId, "done");
+        assert.equal(first.getProcessInstance(String(run.id), project)?.status, "completed");
+        assert.equal(check().fingerprint, original);
+        assert.equal(check().verification?.instanceId, change ? undefined : run.id);
+        if (!change) {
+          first.db.prepare("UPDATE stages SET agent_snapshot_json = ? WHERE lease_id = ?").run("{", next.leaseId);
+          assert.equal(check().scenarioVerified, false);
+        }
+      }
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("matches an executed subprocess tool offer across replicas even after a policy round trip", () => {
+    const project = "grant-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-grant-"));
+    const first = store(project + "-a", dir), second = store(project + "-b", dir);
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const agent = first.createAgent({name: "Reader", role: "Reader", systemPrompt: "Read", model: project}, project);
+      const worker = second.registerNode({name: project, platform: "test", models: [project], enrollmentToken: "test",
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const server = first.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval"}, project);
+      first.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{name: "read", inputSchema: {type: "object"}}]), 600_000, "private");
+      const start = {id: "start", type: "start" as const, name: "Start", position: {x: 0, y: 0}, config: {}};
+      const end = {id: "end", type: "end" as const, name: "End", position: {x: 400, y: 0}, config: {}};
+      const position = {x: 200, y: 0};
+      const edges = [{id: "a", source: "start", target: "work", branch: "default" as const},
+        {id: "b", source: "work", target: "end", branch: "default" as const}];
+      const child = first.createProcess({name: "Child", graph: {nodes: [start,
+        {id: "work", type: "agent", name: "Read", position, config: {agentId: String(agent.id)}}, end], edges}}, project);
+      first.publishProcess(String(child.id), project);
+      const parent = first.createProcess({name: "Parent", graph: {mcpToolAllowlist: [], nodes: [start,
+        {id: "work", type: "subprocess", name: "Run", position, config: {subprocessProcessId: String(child.id),
+          subprocessVersion: 1, subprocessInputTemplate: "{{ input }}"}}, end], edges}}, project);
+      const id = String(parent.id);
+      first.publishProcess(id, project);
+      const check = () => second.preflightProcess(id, {version: 1}, project)!;
+      const original = check().fingerprint;
+      for (const changed of [true, false]) {
+        const instance = first.startProcess(id, {input: "read", version: 1, resultDestination: "history"}, project);
+        assert.ok(instance);
+        if (changed) second.setMcpToolPolicy(String(server.id), "read", "deny", project);
+        const lease = first.leaseNext(worker.id)!;
+        assert.deepEqual(lease.mcpTools?.map(tool => tool.publicName), changed ? [] : ["crm__read"]);
+        if (changed) second.setMcpToolPolicy(String(server.id), "read", "approval", project);
+        second.completeLease(worker.id, lease.leaseId, "done");
+        assert.equal(first.getProcessInstance(String(instance.id), project)?.status, "completed");
+        assert.equal(check().fingerprint, original);
+        assert.equal(check().verification?.instanceId, changed ? undefined : instance.id);
+      }
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("pins a node test before another replica can lease it and restores old contract replays", () => {
     const project = "node-test-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-node-test-"));
@@ -2097,7 +2195,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal((await runServerModel(b))?.reason,"lease.failed");
       assert.equal(await runServerModel(a),null);
       const after = a.modelConnections.summary(project);
-      const failed = after.calls.find(c=>c.run_id===interrupted.id)!;
+      const failed = after.calls.find(c => "run_id" in c && c.run_id === interrupted.id);
+      assert.ok(failed && "status" in failed);
       assert.equal(failed.status,"failed_unknown");
       assert.equal(failed.details.contextLimit,"a2a_output");
       assert.equal(after.spentMicros,200);
