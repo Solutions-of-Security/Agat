@@ -196,6 +196,9 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/processes/:id/test-node` | Выполнить/поставить в очередь один draft node |
 | `GET` | `/process-instances` | Список экземпляров процессов |
 | `GET` | `/process-instances/:id` | Один экземпляр и история переходов |
+| `GET` | `/process-instances/:id/intent` | [Цель и состояние этапа](./process-intent.md#запросы-к-координатору) для роли с правом запуска |
+| `POST` | `/process-instances/:id/intent/commands` | Передать команду с идентификатором и ожидаемой версией |
+| `GET` | `/process-instances/:id/intent/commands/:commandId` | Проверить решение и применение команды |
 | `POST` | `/process-instances/:id/replay` | Safe/live replay terminal instance |
 | `POST` | `/process-instances/:id/cancel` | Отменить активный экземпляр и его run |
 | `GET` | `/runs/:id` | Один запуск и его этапы. В процессе `process.version` и `stages[].processNodeName` соответствуют версии на момент старта. Название шага доступно при наличии узла в сохранённой схеме. Для [итога после объединения веток](./processes.md#результат-после-объединения-веток) признак `process.result.source = "instance"` в `/overview` означает, что текст нужно читать из `process.result.text` в деталях запуска или `run.process.result.text` в трассировке. Для конечного оформленного отчёта используйте выход этапа отчёта |

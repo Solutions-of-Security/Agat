@@ -214,6 +214,8 @@ class WorkerTelemetry:
             context=parent,
             kind=self._span_kind.INTERNAL,
             attributes=attributes,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             try:
                 yield span
@@ -240,6 +242,8 @@ class WorkerTelemetry:
             f"chat {model}",
             kind=self._span_kind.CLIENT,
             attributes=attributes,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             try:
                 yield span
@@ -263,6 +267,8 @@ class WorkerTelemetry:
             f"execute_tool {name}",
             kind=self._span_kind.INTERNAL,
             attributes=attributes,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as span:
             try:
                 yield span
@@ -270,6 +276,8 @@ class WorkerTelemetry:
                 self._mark_error(span, error)
                 raise
 
+    # Exception bodies and stack traces can contain request data. The
+    # explicit code and exception type replace automatic SDK recording.
     def _mark_error(self, span: Any, error: BaseException) -> None:
         status, status_code = self._status_code
         error_type = type(error).__name__

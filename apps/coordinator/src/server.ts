@@ -1,3 +1,5 @@
+import { InvalidIntentCommand } from "./process-intent.js";
+import { IntentJournalConflict } from "./process-intent-journal.js";
 import { CheckpointConflict, checkpointCapability } from "./stage-checkpoints.js";
 import { parseStrictJson } from "./strict-json.js";
 import { isWorkerContextLimit } from "./context-limits.js";
@@ -657,12 +659,16 @@ export function validateRemoteBinding(config: CoordinatorConfig): void {
   }
 }
 
-function notifyProcessRuntime(runtime: ProcessRuntime, store: AgatStore, instanceId: string | null, reason: string): void {
+async function notifyProcessRuntime(runtime: ProcessRuntime, store: AgatStore, instanceId: string | null,
+  reason: string, updateId?: string): Promise<void> {
   if (!instanceId) return;
-  const ownerInstanceId = store.processRuntimeOwnerInstance(instanceId) ?? instanceId;
-  void runtime.notifyProcess(ownerInstanceId, reason).catch((error) => {
-    console.warn(`Не удалось отправить сигнал Temporal для ${ownerInstanceId}: ${safeMessage(error)}`);
-  });
+  // The caller has already committed. A wake-up failure must not invalidate its receipt.
+  try {
+    const ownerInstanceId = store.processRuntimeOwnerInstance(instanceId) ?? instanceId;
+    await runtime.notifyProcess(ownerInstanceId, reason, updateId);
+  } catch (error) {
+    console.warn(`Не удалось отправить уведомление Temporal для ${instanceId}` + (updateId ? "" : ": " + safeMessage(error)));
+  }
 }
 
 export function createCoordinatorServer(
@@ -2850,6 +2856,37 @@ export function createCoordinatorServer(
         return;
       }
 
+      const intentPath = /^\/api\/v1\/process-instances\/([a-zA-Z0-9_-]{1,80})\/intent(\/commands(?:\/([a-zA-Z0-9_-]{1,80}))?)?$/.exec(pathname);
+      if (intentPath?.[1]) {
+        const instanceId = intentPath[1], commands = intentPath[2], commandId = intentPath[3];
+        const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
+        if (request.method === "GET" && (!commands || commandId)) {
+          const value = commandId ? store.getProcessIntentReceipt(instanceId, commandId, auth.projectId)
+            : store.getProcessIntent(instanceId, auth.projectId);
+          if (!value) throw new HttpError(404, "Экземпляр или команда не найдены");
+          json(response, 200, value);
+          return;
+        }
+        if (request.method !== "POST" || !commands || commandId) throw new HttpError(405, "Метод не поддерживается");
+        const input = await readJson<unknown>(request, 32 * 1024, true);
+        // readJson rechecks local credentials. Check OIDC expiry again after a slow upload.
+        if (authenticationMode(config) === "oidc") await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
+        const result = store.commandProcessIntent(instanceId, auth.subject, input, auth.projectId);
+        if (!result) throw new HttpError(404, "Экземпляр процесса не найден");
+        const { receipt } = result;
+        if (receipt.status === "stale" || receipt.status === "rejected") {
+          const stale = receipt.status === "stale";
+          json(response, 409, { ...result, code: stale ? "INTENT_STALE" : "INTENT_REJECTED",
+            error: stale ? "Состояние изменилось или срок ответа истёк" : "Команда сейчас недоступна" });
+          return;
+        }
+        // A retry after committing but before notification must wake the same owner with the same Update ID.
+        const updateId = "intent-v1-" + sha256Text(JSON.stringify([auth.projectId, instanceId, receipt.commandId]));
+        notifyProcessRuntime(processRuntime, store, instanceId, "process.intent.changed", updateId);
+        json(response, receipt.status === "accepted" ? 202 : 200, result);
+        return;
+      }
+
       const cancelProcessInstanceId = routeParam(pathname, /^\/api\/v1\/process-instances\/([^/]+)\/cancel$/);
       if (request.method === "POST" && cancelProcessInstanceId) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
@@ -3604,6 +3641,11 @@ export function createCoordinatorServer(
       }
       if (error instanceof ScenarioPreflightError) {
         json(response, 409, { error: safeMessage(error), preflight: error.preflight });
+        return;
+      }
+      if (error instanceof InvalidIntentCommand || error instanceof IntentJournalConflict) {
+        const invalid = error instanceof InvalidIntentCommand;
+        json(response, invalid ? 400 : 409, { error: error.message, code: invalid ? "INTENT_INVALID" : "INTENT_CONFLICT" });
         return;
       }
       if (error instanceof ModelRevisionConflict) {

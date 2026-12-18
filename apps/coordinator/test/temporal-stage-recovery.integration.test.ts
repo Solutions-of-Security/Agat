@@ -12,17 +12,18 @@ import {AgatStore} from "../src/database.js";
 import {createProcessRuntime} from "../src/process-runtime.js";
 import {createCoordinatorServer} from "../src/server.js";
 import type {LeasePayload} from "../src/types.js";
+import {allowOriginalWrite, checkGuidedPrompt, guidance, intervention} from "./helpers/temporal-intent.js";
 import {cleanEnv, close, eventually, listen, processChild, root, within} from "./helpers/temporal.js";
 
 const address = process.env.AGAT_TEST_TEMPORAL_ADDRESS;
 const model = "checkpoint-fixture", name = "audit__lookup";
 const evidence = "only the first worker saw this receipt";
 const outcome = "answer confirmed";
-const boundaries = ["read", "handoff", "assign", "result", "finish", "before-write", "after-write"] as const;
+const boundaries = ["read", "handoff", "assign", "result", "finish", "before-write", "after-write", "intent"] as const;
 type Boundary = typeof boundaries[number];
 const assignments = (boundary: Boundary) => boundary === "assign" || boundary === "result";
 const team = (boundary: Boundary) => boundary === "handoff" || assignments(boundary);
-const writing = (boundary: Boundary) => boundary === "before-write" || boundary === "after-write";
+const writing = (boundary: Boundary) => boundary === "before-write" || boundary === "after-write" || boundary === "intent";
 
 async function body(req: IncomingMessage) {
   let raw = "";
@@ -84,6 +85,7 @@ function fixture(boundary: Boundary, firstMember: string) {
       const request = JSON.parse(await body(req));
       assert.equal(request.model, model);
       const prompt = JSON.stringify(request.messages);
+      if (boundary === "intent" && calls.length) checkGuidedPrompt(request.messages);
       let reply: object = {content: outcome};
       if ((boundary === "read" || writing(boundary)) && !calls.length) {
         assert.equal(request.tools.length, writing(boundary) ? 2 : 1);
@@ -178,8 +180,9 @@ function interrupt(base: string, boundary: Boundary) {
         const prefix = route.path.slice(0, -"tools/call".length);
         register("GET", prefix + "tool-calls/" + pending.callId);
       }
-      if (!held && (writing(boundary) ? approvals.length > 0
-          : route.path.endsWith("/checkpoint") && JSON.parse(raw).operation.kind === boundary)) {
+      const stopAt = boundary === "intent" ? "read" : boundary;
+      if (!held && (writing(stopAt) ? approvals.length > 0
+          : route.path.endsWith("/checkpoint") && JSON.parse(raw).operation.kind === stopAt)) {
         held = true;
         res.on("close", () => { released = true; });
         return;
@@ -204,12 +207,13 @@ for (const boundary of boundaries) {
         temporalEnabled: true, temporalAddress: address!, temporalTaskQueue: taskQueue, temporalNamespace: "default",
         temporalInternalToken: randomUUID(), temporalTarget: "local" as const, temporalTls: false, temporalApiKey: "",
       };
-      const runtime = await createProcessRuntime(config);
+      let runtime = await createProcessRuntime(config);
       const temporary = await mkdtemp(path.join(tmpdir(), "agat-temporal-progress-"));
       const credentialsKey = randomUUID();
       const open = () => new AgatStore(path.join(temporary, "state.sqlite"), {seedDemo: false, temporalProcesses: true,
         credentialsKey, leaseTtlSeconds: 10, artifactsDir: path.join(temporary, "artifacts")});
       let store = open();
+      let storeOpen = true, runtimeOpen = true;
       let server = createCoordinatorServer(config, store, undefined, runtime);
       const base = await listen(server);
       const forwarding = interrupt(base, boundary);
@@ -251,6 +255,7 @@ for (const boundary of boundaries) {
           await post("mcp/servers", {name: "Receipt", namespace: "audit", endpoint: mcp + "/mcp",
             enabled: true, allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "auto"}, 201);
         }
+        if (boundary === "intent") allowOriginalWrite(store);
         const agentId = team(boundary) ? String(store.createAgent({...definition, name: "Supervisor",
           runtimeConfig: {profile: "specialist_team_v1", maxIterations: 1, maxHandoffs: 1, stateSchema: "specialist_team_state_v1",
             specialistAgentIds: [firstMember, String(store.createAgent({...definition, name: "Second"}).id)]}}).id) : firstMember;
@@ -285,7 +290,7 @@ for (const boundary of boundaries) {
         const instance = await post(route + "/start", {input: "Check facts", version: 1}, 201);
         assert.equal(store.getProcessInstance(instance.id)?.runtime, "temporal");
         const workflowId = "agat-process-" + instance.id;
-        const handle = client.workflow.getHandle(workflowId), execution = (await handle.describe()).runId;
+        const handle = client.workflow.getHandle(workflowId), execution = (await handle.client.withDeadline(Date.now() + 5000, () => handle.describe())).runId;
         await eventually(() => {
           assert.deepEqual([...probe.errors, ...forwarding.errors], []);
           return forwarding.held();
@@ -295,7 +300,13 @@ for (const boundary of boundaries) {
         const owner = store.db.prepare("SELECT node_id FROM stages WHERE id = ? AND lease_id = ?").get(stage, before.leaseId)?.node_id;
         assert.ok(owner);
         const decision = (id: string, status = 200) => post("mcp/tool-calls/" + id + "/decision", {decision: "approve"}, status);
-        if (writes) {
+        const operator = boundary === "intent" ? intervention(instance.id, stage, handle, runtime, post) : null;
+        if (operator) {
+          assert.equal(before.mcpTools.find(tool => tool.publicName === "audit__send")?.policy, "allow");
+          await operator.pauseAndAsk();
+          assert.equal(store.renewLease(String(owner), before.leaseId), false);
+          assert.deepEqual(probe.effects, []);
+        } else if (writes) {
           assert.equal(forwarding.approvals.length, 1);
           assert.deepEqual(probe.effects, []);
         }
@@ -334,17 +345,39 @@ for (const boundary of boundaries) {
           ...(saved === 2 ? [{version: 1, revision: 2, operationId: stage + "/2"}] : []),
         ]);
         assert.equal(store.db.prepare("SELECT revision FROM stage_checkpoints WHERE stage_id = ?").get(stage)?.revision, saved);
-        if (boundary === "finish") {
+        if (boundary === "finish" || operator) {
           await close(server);
           store.close();
+          storeOpen = false;
           store = open();
+          storeOpen = true;
+          if (operator) {
+            await runtime.close();
+            runtimeOpen = false;
+            runtime = await createProcessRuntime(config);
+            runtimeOpen = true;
+          }
           server = createCoordinatorServer(config, store, undefined, runtime);
           await new Promise<void>((resolve, reject) => {
             server.once("error", reject);
             server.listen(Number(new URL(base).port), "127.0.0.1", resolve);
           });
         }
+        if (operator) await operator.afterRestart(store, runtime);
         const second = startWorker("after");
+        if (operator) {
+          await eventually(() => {
+            assert.deepEqual([...probe.errors, ...forwarding.errors], []);
+            return forwarding.approvals.length === 1;
+          }, "Changed guidance did not require approval", 25_000);
+          assert.deepEqual(probe.effects, []);
+          const next = forwarding.leases[1]!;
+          assert.deepEqual(next.intent, {version: 1, revision: 6, guidance});
+          assert.equal(next.mcpTools.find(tool => tool.publicName === "audit__send")?.policy, "approval");
+          await operator.whileApproving(store);
+          assert.deepEqual(probe.effects, []);
+          assert.equal((await decision(forwarding.approvals[0]!)).status, "completed");
+        }
         if (boundary === "before-write") {
           await eventually(() => {
             assert.deepEqual([...probe.errors, ...forwarding.errors], []);
@@ -359,7 +392,7 @@ for (const boundary of boundaries) {
         const result = await within(handle.result(), "Process did not terminate", 45_000);
         const blocked = boundary === "after-write" || boundary === "assign";
         assert.equal((result as {status: string}).status, blocked ? "failed" : "completed");
-        assert.equal((await handle.describe()).runId, execution);
+        assert.equal((await handle.client.withDeadline(Date.now() + 5000, () => handle.describe())).runId, execution);
         assert.equal(second.child.exitCode, null);
         assert.deepEqual([...probe.errors, ...forwarding.errors], []);
         assert.equal(forwarding.leases.length, blocked ? 1 : 2);
@@ -383,11 +416,18 @@ for (const boundary of boundaries) {
         }
         const failures = store.db.prepare("SELECT type, data_json FROM events WHERE type IN ('lease.expired', 'stage.failed') AND stage_id = ?")
           .all(stage);
-        assert.equal(failures.length, 1);
-        assert.equal(failures[0]!.type, blocked ? "stage.failed" : "lease.expired");
-        const failure = JSON.parse(String(failures[0]!.data_json));
-        assert.equal(failure.sideEffectGuard, boundary === "after-write");
-        assert.equal(failure.interruptedAssignment, boundary === "assign" ? true : undefined);
+        if (operator) {
+          assert.deepEqual(failures, [], "explicit pause must not spend an expiry retry");
+          const intent = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.intent' AND stage_id = ?").all(stage);
+          assert.equal(intent.length, 1);
+          assert.equal(JSON.parse(String(intent[0]!.data_json)).revision, 6);
+        } else {
+          assert.equal(failures.length, 1);
+          assert.equal(failures[0]!.type, blocked ? "stage.failed" : "lease.expired");
+          const failure = JSON.parse(String(failures[0]!.data_json));
+          assert.equal(failure.sideEffectGuard, boundary === "after-write");
+          assert.equal(failure.interruptedAssignment, boundary === "assign" ? true : undefined);
+        }
         if (assignments(boundary)) {
           const receipts = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.checkpoint' AND stage_id = ?")
             .all(stage).map(row => JSON.parse(String(row.data_json)));
@@ -421,13 +461,15 @@ for (const boundary of boundaries) {
         const expected = {
           assign: ["supervisor"], result: ["supervisor", "member", "final"],
           handoff: ["supervisor", "member", "final"], read: ["choose", "final"], finish: ["final"],
+          intent: ["choose", "send", "final"],
           "before-write": ["choose", "send", "send", "final"], "after-write": ["choose", "send"],
         };
         assert.deepEqual(probe.calls, expected[boundary]);
         assert.equal(probe.methods.filter(method => method === "tools/call").length, writes ? 2 : boundary === "read" ? 1 : 0);
         const revisions = boundary === "finish" || blocked ? [1] : boundary === "result" ? [1, 2, 3] : [1, 2];
         assert.deepEqual(forwarding.receipts.map(r => r.operationId), revisions.map(n => stage + "/" + n));
-        const history = await handle.fetchHistory();
+        const history = await handle.client.withDeadline(Date.now() + 10_000, () => handle.fetchHistory());
+        operator?.verify(history);
         const codePath = path.join(root, "apps/temporal-worker/dist/workflow-bundle.js");
         const observed = () => JSON.stringify([probe.calls, probe.methods, probe.effects, forwarding.receipts,
           store.getRunTrace(instance.runId)]);
@@ -439,15 +481,18 @@ for (const boundary of boundaries) {
       } catch (error) {
         t.diagnostic(JSON.stringify({errors: [...probe.errors, ...forwarding.errors], calls: probe.calls, methods: probe.methods,
           leases: forwarding.leases.map(l => [l.stage.attempt, l.checkpoint?.revision]), receipts: forwarding.receipts.length,
-          stages: store.db.prepare("SELECT status, attempt FROM stages").all()}));
+          stages: storeOpen ? store.db.prepare("SELECT status, attempt FROM stages").all() : []}));
         throw error;
       } finally {
         try {
           await Promise.all(children.map(child => child.stop()));
-          await Promise.all([connection?.close(), close(server), close(forwarding.proxy), close(probe.inference), close(probe.mcp), runtime.close()]);
+          await Promise.all([connection?.close(), close(server), close(forwarding.proxy), close(probe.inference), close(probe.mcp), runtimeOpen ? runtime.close() : undefined]);
         } finally {
-          store.close();
-          await rm(temporary, {recursive: true, force: true});
+          try {
+            if (storeOpen) store.close();
+          } finally {
+            await rm(temporary, {recursive: true, force: true});
+          }
         }
       }
     });

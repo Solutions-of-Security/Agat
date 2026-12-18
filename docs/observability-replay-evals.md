@@ -30,6 +30,13 @@ Coordinator передаёт контекст worker через W3C `traceparent
 
 `gen_ai.input.messages`, `gen_ai.output.messages`, system prompt, tool payload и model output не экспортируются. Официальный registry OpenTelemetry прямо предупреждает, что message-атрибуты могут содержать PII; точный контент остаётся только в защищённом SQLite trace АГАТ.
 
+В трассировках исполнителя Python при ошибке сохраняются статус и класс
+исключения. Автоматическая запись текста исключения и стека отключена
+для вызовов агентов, модели и инструментов. При работе с [уточнениями
+пользователя](./process-intent.md) исполнитель берёт имя инструмента из
+выданного каталога. Ключи аргументов и имя модели из ответа сервера
+в телеметрию этого этапа не попадают.
+
 Ссылки на используемые спецификации:
 
 - [OpenTelemetry GenAI agent spans](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md);
