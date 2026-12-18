@@ -2435,6 +2435,98 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     });
   });
 
+  it("serializes concurrent webhook retries and checks the token after a rotation", async () => {
+    const id = "hook-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-webhook-"));
+    const database = store(id, dir);
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    const replicas: Worker[] = [];
+    try {
+      await locker.connect();
+      database.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const process = database.createProcess({name: id, graph: {
+        nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+          {id: "signal", type: "signal", name: "Continue", position: {x: 100, y: 0},
+            config: {signalName: "resume", signalTimeoutSeconds: 3600}},
+          {id: "end", type: "end", name: "End", position: {x: 200, y: 0}, config: {}}],
+        edges: [{id: "before", source: "start", target: "signal", branch: "default"},
+          {id: "after", source: "signal", target: "end", branch: "default"}],
+      }}, id);
+      const processId = String(process.id);
+      database.publishProcess(processId, id);
+      const start = database.createProcessWebhook(processId, {name: "Start", kind: "start"}, id);
+      const resume = database.createProcessWebhook(processId, {name: "Resume", kind: "signal", signalName: "resume"}, id);
+      async function race(hook: Record<string, unknown>, key: string, rotate = false) {
+        const names = [id + "-first", id + "-second"];
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM process_webhooks WHERE id=$1 FOR UPDATE", [hook.id]);
+        const results = Promise.all(names.map(async (name, index) => {
+          const replica = new Worker(new URL("./webhook-replica.mjs", import.meta.url), {
+            workerData: {options: storeOptions(name, dir), webhookId: hook.id, token: hook.token, key,
+              input: {input: "Order " + index, priority: 37 + index, payload: "Resume " + index}},
+          });
+          replicas.push(replica);
+          const [[result], [code]] = await Promise.all([once(replica, "message"), once(replica, "exit")]);
+          assert.equal(code, 0);
+          return result;
+        }));
+        const barrier = async () => {
+          try {
+            await eventually(async () => {
+              await locker.query("SELECT pg_stat_clear_snapshot()");
+              const waits = await locker.query(`SELECT application_name, query LIKE '%process_webhooks%' AS hook FROM pg_stat_activity
+                WHERE application_name = ANY($1::text[]) AND wait_event_type = 'Lock'`,
+                [names.map(name => name + "-system")]);
+              return waits.rowCount === 2 && waits.rows.every(row => row.hook);
+            }, "both replicas must contend for the same webhook");
+            if (rotate) await locker.query("UPDATE process_webhooks SET token_hash=$1 WHERE id=$2", [randomUUID(), hook.id]);
+            await locker.query("COMMIT");
+          } catch (error) { await locker.query("ROLLBACK"); throw error; }
+        };
+        const [responses] = await Promise.all([results, barrier()]);
+        return responses;
+      }
+
+      const started = await race(start, "one");
+      assert.deepEqual(started.map(r => r.duplicate).sort(), [false, true]);
+      assert.equal(started[0].instance, started[1].instance);
+      assert.equal(started[0].priority, started[1].priority);
+      const winner = started.findIndex(r => r.duplicate === false);
+      assert.equal(started[0].priority, 37 + winner);
+      const instance = database.getProcessInstance(started[0].instance, id)!;
+      assert.equal(instance.input, "Order " + winner);
+      assert.equal(Number(database.db.prepare("SELECT priority FROM runs WHERE id = ?").get(String(instance.runId))?.priority),
+        started[0].priority);
+      assert.equal(database.listProcessInstances(100, id).length, 1);
+      const continued = await race(resume, "one");
+      assert.deepEqual(continued.map(r => r.duplicate).sort(), [false, true]);
+      for (const result of continued) {
+        assert.equal(result.delivered, true);
+        assert.deepEqual(result.instanceIds, [started[0].instance]);
+      }
+      assert.equal(database.getProcessInstance(started[0].instance, id)?.status, "completed");
+      assert.equal(database.listEvents(0, 1000, id).filter(e => e.type === "process.signal.received").length, 1);
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM process_webhooks WHERE id=$1 FOR UPDATE", [start.id]);
+      try {
+        assert.throws(() => database.atomic(() => {
+          database.db.exec("SET LOCAL lock_timeout = '250ms'");
+          database.invokeProcessWebhook(String(start.id), String(start.token), {input: "Retry"}, "one");
+        }), (error: unknown) => (error as {code?: string}).code === "55P03");
+      } finally { await locker.query("ROLLBACK"); }
+      const recovered = database.invokeProcessWebhook(String(start.id), String(start.token), {input: "Retry"}, "one");
+      assert.equal(recovered?.duplicate, true);
+      assert.equal(recovered?.priority, 37 + winner);
+      assert.deepEqual(await race(start, "two", true), [null, null]);
+      assert.equal(database.listProcessInstances(100, id).length, 1);
+    } finally {
+      await locker.end();
+      await Promise.all(replicas.map(replica => replica.terminate()));
+      database.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("records one completed Temporal observation for simultaneous tick retries across replicas", async () => {
     const id = "tick-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-tick-"));
