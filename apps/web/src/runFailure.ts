@@ -1,5 +1,22 @@
 import { contextLimitHints, isContextLimit } from "../../coordinator/src/context-limits";
-import type { AgatEvent, Run, Stage } from "./types";
+import type { AgatEvent, QueueHint, Run, Stage } from "./types";
+
+const waits: Record<QueueHint["reason"], string> = {
+  worker_unavailable: "Нет доступного узла для этого проекта. Попросите администратора проверить подключение и допуск узла.",
+  runtime_missing: "Узлы не поддерживают режим работы этого агента. Попросите администратора проверить настройки исполнителя.",
+  model_missing: "На доступных узлах нет полного набора моделей для этапа. Попросите администратора проверить модели на одном узле.",
+  embeddings_missing: "На узлах агента нет нужной модели для поиска по документам. Попросите администратора подключить её на том же узле.",
+  scheduler_capacity: "Достигнут лимит одновременных задач. Запуск продолжится автоматически, когда освободится место.",
+  worker_busy: "Подходящие узлы заняты или перегружены. Запуск уже в очереди, повторять его не нужно.",
+};
+
+// A newer overview can differ from a cached trace without a change in run.updatedAt.
+export function explainQueue(run: Pick<Run, "status" | "queueHint">, stage?: Pick<Stage, "id" | "status">) {
+  const hint = run.queueHint;
+  if (!hint || !stage || !["queued", "running"].includes(run.status) || stage.id !== hint.stageId
+    || stage.status !== "queued" || !Object.hasOwn(waits, hint.reason)) return null;
+  return waits[hint.reason];
+}
 
 type OutcomeStage = Pick<Stage, "id" | "attempt" | "maxAttempts" | "status">;
 

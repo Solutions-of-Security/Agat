@@ -6244,6 +6244,108 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("explains the same queued stage after a capability change on another replica", () => {
+    const scope = "queued-" + randomUUID().slice(0, 8);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agat-queue-"));
+    const options = storeOptions(scope + "-b", root);
+    const a = store(scope + "-a", root);
+    const b = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    try {
+      a.createProject({id: scope, name: scope, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const tenant = <T>(read: () => T) => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(scope);
+        return read();
+      });
+      const model = scope + "-text", embedding = scope + "-vectors";
+      const node = a.registerNode({name: scope, platform: "test", enrollmentToken: "fixture",
+        region: cellRegion, residencyDomain: cellResidencyDomain, models: [model], embeddingModels: [embedding]});
+      const source = String(a.createKnowledgeCollection({name: scope, embeddingModel: embedding}, scope).id);
+      a.ingestKnowledgeDocument(source, {name: scope, content: "Fixture source."}, scope);
+      const index = b.leaseKnowledgeEmbedding(node.id)!;
+      b.completeKnowledgeEmbedding(node.id, index.leaseId, index.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+      const agent = a.createAgent({name: "Test " + scope, model, role: "Review", systemPrompt: "Review."}, scope);
+      const run = a.createRun({name: scope, agentIds: [String(agent.id)], input: "Fixture", approvalRequired: false,
+        priority: 100, knowledgeCollectionIds: [source]}, scope);
+      // A project-scoped run read must also work with more than one
+      // PostgreSQL response buffer of unrelated worker capabilities.
+      const extra: string[] = [];
+      const cursor = Number(a.db.prepare("SELECT MAX(id) AS last FROM events").get()!.last);
+      try {
+        const models = Array.from({length: 512}, (_, index) => scope + "-" + index + "-" + "x".repeat(126));
+        for (let i = 0; i < 16; i++) {
+          extra.push(a.registerNode({name: scope + "-list-" + i, platform: "test", enrollmentToken: "fixture",
+            region: cellRegion, residencyDomain: cellResidencyDomain, models}).id);
+        }
+        assert.ok(Buffer.byteLength(JSON.stringify(models)) * extra.length > 1024 * 1024);
+        assert.equal(b.getRun(run.id, scope)?.status, "queued");
+        assert.equal((b.getOverview(scope).runs as Array<{id: string}>)[0]?.id, run.id);
+        assert.equal((b.getRunTrace(run.id, scope)?.run as {id: string}).id, run.id);
+        const registered = b.listEvents(cursor, 200, scope).filter(item => item.type === "node.registered");
+        assert.deepEqual(registered.map(item => item.nodeId), extra);
+        assert.equal(b.listEvents(registered.at(-1)!.id, 200, scope).length, 0);
+      } finally {
+        for (const id of extra) a.heartbeatNode(id, {}, {models: [scope + "-other"]});
+      }
+      // Even a single registration that fits the HTTP limit can expand
+      // past the bridge limit when its models_json is encoded a second time.
+      const many = Array.from({length: 8000}, (_, i) => String(i).padStart(5, "0") + "-" + "x".repeat(121));
+      const registration = {name: scope + "-wide", models: many, enrollmentToken: "fixture", platform: "test",
+        region: cellRegion, residencyDomain: cellResidencyDomain};
+      assert.ok(Buffer.byteLength(JSON.stringify(registration)) < 1_048_576);
+      assert.ok(Buffer.byteLength(JSON.stringify(JSON.stringify(many))) > 1_048_576);
+      const from = Number(a.db.prepare("SELECT MAX(id) AS last FROM events").get()!.last);
+      const wide = a.registerNode(registration);
+      try {
+        tenant(() => {
+          assert.equal(b.getRun(run.id, scope)?.status, "queued");
+          const overview = b.getOverview(scope);
+          const item = (overview.nodes as Array<{id: string; models: string[]}>).find(node => node.id === wide.id)!;
+          assert.deepEqual(item.models, many);
+          // Global registration events stay outside the project RLS scope.
+          assert.deepEqual(b.listEvents(from, 10, scope), []);
+        });
+        const events = b.listEvents(from, 10, scope);
+        assert.deepEqual(events.map(e => e.nodeId), [wide.id]);
+        assert.deepEqual(events[0]!.data?.models, many);
+      } finally { a.heartbeatNode(wide.id, {}, {models: [scope + "-other"]}); }
+      const first = tenant(() => b.getRun(run.id, scope))!;
+      const stageId = (first.stages as Array<{id: string}>)[0]!.id;
+      assert.equal(first.queueHint, undefined);
+      assert.equal(b.getRun(run.id, "default"), null);
+      a.heartbeatNode(node.id, {}, {models: [model], embeddingModels: []});
+      tenant(() => {
+        const hint = {stageId, reason: "embeddings_missing"};
+        assert.deepEqual(b.getRun(run.id, scope)?.queueHint, hint);
+        assert.deepEqual((b.getRunTrace(run.id, scope)?.run as Record<string, unknown>).queueHint, hint);
+        assert.deepEqual((b.getOverview(scope).runs as Array<Record<string, unknown>>)[0]?.queueHint, hint);
+      });
+      b.heartbeatNode(node.id, {}, {models: [model], embeddingModels: [embedding]});
+      const neighbor = scope + "-other";
+      a.createProject({id: neighbor, name: neighbor, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const elsewhere = String(a.createKnowledgeCollection({name: "Private", embeddingModel: embedding}, neighbor).id);
+      a.ingestKnowledgeDocument(elsewhere, {name: "Private", content: "Private tenant data."}, neighbor);
+      const other = a.leaseKnowledgeEmbedding(node.id)!;
+      tenant(() => {
+        assert.deepEqual(b.getRun(run.id, scope)?.queueHint, {stageId, reason: "worker_busy"});
+        assert.equal(b.db.prepare("SELECT id FROM knowledge_collections WHERE id=?").get(elsewhere), undefined);
+      });
+      a.completeKnowledgeEmbedding(node.id, other.leaseId, other.chunks.map(c => ({chunkId: c.id, embedding: [1, 0]})));
+      const refreshed = (tenant(() => a.getOverview(scope)).runs as Array<Record<string, unknown>>).find(item => item.id === run.id)!;
+      assert.equal(refreshed.queueHint, undefined);
+      assert.equal(refreshed.updatedAt, first.updatedAt);
+      const lease = a.leaseNext(node.id)!;
+      assert.equal(lease.run.id, run.id);
+      assert.equal(b.leaseNext(node.id), null);
+      assert.equal(b.getRun(run.id, scope)?.status, "running");
+      a.completeLease(node.id, lease.leaseId, "Done.");
+      assert.equal(b.getRun(run.id, scope)?.status, "completed");
+    } finally {
+      a.close();
+      b.close();
+      fs.rmSync(root, {recursive: true, force: true});
+    }
+  });
+
   it("shares state between replicas, serializes project quota and enforces RLS", () => {
     const suffix = randomUUID().slice(0, 8);
     const region = cellRegion;

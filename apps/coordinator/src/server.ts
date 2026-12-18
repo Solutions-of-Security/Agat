@@ -1401,12 +1401,17 @@ export function createCoordinatorServer(
 
       if (request.method === "GET" && pathname === "/api/v1/overview") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        // liveRuntime refreshes local permissions after the asynchronous probe.
         const runtime = await liveRuntime(request);
         const overview = store.getOverview(auth.projectId);
         const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
         json(response, 200, {
           ...overview,
+          ...(localIdentities ? { localAccess: {
+            subject: auth.subject, roles: [...auth.roles], scopes: [...(auth.scopes ?? [])],
+            globalProjectAccess: hasGlobalProjectAccess(auth), projectIds: [...auth.projectIds],
+          } } : {}),
           reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
           reportUsageEnabled: reportUsageEnabled(auth),
           reportExampleAllowed: reportExampleAllowed(auth.projectId),

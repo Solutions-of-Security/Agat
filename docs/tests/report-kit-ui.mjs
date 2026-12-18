@@ -573,6 +573,15 @@ async function main() {
     const afterRevoke = runtime.observe(project, "status", next);
     assert.equal(afterRevoke.status, "cancelled");
     assert.ok(!afterRevoke.artifactId);
+    await field(owner.getByRole("dialog", {name: "Пользователи и доступ"}), "Закрыть управление доступом").click();
+    await expect(field(owner, "Активный проект")).toHaveValue(project);
+    await owner.goto(runtime.origin + "/#runs/" + next);
+    const stopped = owner.locator("#active-run .run-summary");
+    await expect(stopped).toContainText("Полномочия на выполнение этого запуска больше не действуют");
+    await expect(stopped).toContainText("Обратитесь к администратору проекта");
+    await expect(stopped).not.toContainText("новый запуск от вашего имени");
+    await expect(button(stopped, "Повторить")).toBeDisabled();
+    await expect(stopped).toContainText("Повтор процесса из карточки запуска недоступен.");
     for (const tab of [operator, owner]) {
       assert.equal(await tab.evaluate(() => /agat_personal_/.test(JSON.stringify([localStorage, sessionStorage]))), false);
     }

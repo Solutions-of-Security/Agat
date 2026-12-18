@@ -210,3 +210,60 @@ test("failed indexing explains the existing wait, stops new queues and allows re
   await expect(panel.getByText("Блокирующих причин сейчас нет.")).toBeVisible();
   await expect(panel.getByText("Передать вопрос администратору")).toHaveCount(0);
 });
+
+test("the queue explains a missing worker or model and refreshes a pinned run without a new attempt", async ({ page, recovery }, info) => {
+  const { store, base } = recovery;
+  const model = "queue-pinned";
+  const agent = store.createAgent({name: "Сверка заказов", model, role: "Проверка", systemPrompt: "Check the input."});
+  const run = store.createRun({name: "Проверка очереди", input: "Учебные данные", agentIds: [agent.id], approvalRequired: false});
+  const updated = store.getRun(run.id).updatedAt;
+  const summary = page.getByRole("region", {name: "Текущее состояние запуска"});
+  await page.goto(base + "/#runs/" + run.id);
+  await expect(summary).toContainText("Нет доступного узла для этого проекта");
+  await expect(summary.getByRole("button", {name: "Повторить", exact: true})).toHaveCount(0);
+  await expect(summary.getByRole("button", {name: "Остановить", exact: true})).toBeVisible();
+  // The cached trace remains valid. Only the worker roster changes.
+  await page.locator(".run-technical summary").first().click();
+  await expect(page.locator(".run-technical").getByRole("tab", {name: /Ход и логи/})).toBeVisible();
+  const other = store.registerNode({name: "private-other-worker", platform: "test", models: ["other-model"]});
+  await expect(summary).toContainText("нет полного набора моделей", {timeout: 22_000});
+  await expect(summary).not.toContainText(/private-other-worker|other-model/);
+  await summary.scrollIntoViewIfNeeded();
+  await page.screenshot({path: info.outputPath("model-missing.png")});
+  expect(await summary.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  expect(store.leaseNext(other.id)).toBeNull();
+  const worker = store.registerNode({name: "available", platform: "test", models: [model]});
+  await expect(summary).toContainText("Запуск в очереди", {timeout: 22_000});
+  await expect(summary).not.toContainText("нет полного набора моделей");
+  const current = store.getRun(run.id);
+  expect(current.updatedAt).toBe(updated);
+  expect(current.stages[0].attempt).toBe(0);
+  expect(store.leaseNext(worker.id).run.id).toBe(run.id);
+  await expect(summary).toContainText("Агент выполняет задачу", {timeout: 22_000});
+  expect(store.getRun(run.id).stages[0].attempt).toBe(1);
+});
+
+test("a queued second stage keeps the previous failure visible while a different model is needed", async ({ page, recovery }) => {
+  const {store, base} = recovery;
+  const worker = store.registerNode({name: "queue-hand-off", platform: "test", models: ["plan"]});
+  const ids = ["plan", "review"].map(model => store.createAgent({name: model, model, role: "Этап", systemPrompt: "Verify."}).id);
+  const run = store.createRun({name: "Второй этап", input: "Текст", agentIds: ids, approvalRequired: false});
+  store.completeLease(worker.id, store.leaseNext(worker.id).leaseId, "Первый ответ");
+  expect(store.getRun(run.id).status).toBe("running");
+  await page.goto(base + "/#runs/" + run.id);
+  const summary = page.getByRole("region", {name: "Текущее состояние запуска"});
+  await expect(summary).toContainText("нет полного набора моделей");
+  store.heartbeatNode(worker.id, {}, {models: ["review"]});
+  await page.reload();
+  await expect(summary).toContainText("Запуск в очереди");
+  await expect(summary).not.toContainText("Агент выполняет задачу");
+  const result = store.failLease(worker.id, store.leaseNext(worker.id).leaseId, "Model endpoint returned HTTP 503: private-response");
+  expect(result.retrying).toBe(true);
+  store.heartbeatNode(worker.id, {}, {models: ["plan"]});
+  await page.reload();
+  await expect(summary).toContainText("нет полного набора моделей");
+  await expect(summary).toContainText("HTTP 503");
+  await expect(summary).toContainText("Следующая попытка 2 из 3");
+  await expect(summary).not.toContainText("private-response");
+  expect(await summary.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+});

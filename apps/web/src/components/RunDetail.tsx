@@ -27,7 +27,7 @@ import type {
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { reportRejection, unsavedReport } from "../reportPreview";
-import { explainFailure, failureEvent } from "../runFailure";
+import { explainFailure, explainQueue, failureEvent } from "../runFailure";
 import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
 import { DecisionObservations } from "./DecisionObservations";
@@ -370,17 +370,22 @@ interface EvaluationPanelProps {
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }
 
+function replayBlockReason(run: Run, canReplayRuns: boolean): string | null {
+  if (run.process !== null) return "Повтор процесса из карточки запуска недоступен.";
+  if (!run.stages.length || run.stages.some(stage => stage.kind !== "agent")) {
+    return "Из карточки можно повторить только цепочку агентов без внешних шагов.";
+  }
+  if (!["completed", "failed", "cancelled"].includes(run.status)) return "Повтор доступен после завершения запуска.";
+  return canReplayRuns ? null : "Для повтора нужно право запуска задач в этом проекте.";
+}
+
 function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: EvaluationPanelProps) {
   const [primaryModel, setPrimaryModel] = useState("");
   const [secondaryModel, setSecondaryModel] = useState("");
   const [compare, setCompare] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const modelOptions = useMemo(() => [...new Set(models)].sort(), [models]);
-  const replayEligible = ["completed", "failed", "cancelled"].includes(run.status)
-    && run.process === null
-    && run.stages.length > 0
-    && run.stages.every((stage) => stage.kind === "agent");
-  const canReplay = canReplayRuns && replayEligible;
+  const replayBlock = replayBlockReason(run, canReplayRuns);
 
   useEffect(() => {
     setPrimaryModel("");
@@ -485,7 +490,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 
       <div className="replay-card">
         <div><strong>Replay / A/B</strong><small>Новый запуск получит точный input и immutable agent snapshots.</small></div>
-        {canReplay ? (
+        {!replayBlock ? (
           <div className="replay-form">
             <label><span>Версия A</span><select value={primaryModel} onChange={(event) => setPrimaryModel(event.target.value)}>
               <option value="">Модели из manifest</option>
@@ -503,9 +508,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
           </div>
         ) : (
           <p className="evaluation-note evaluation-note--warn">
-            {canReplayRuns
-              ? "Этот запуск нельзя безопасно повторить: нужен терминальный run только из agent stages."
-              : "Режим просмотра: replay доступен администратору, проектировщику или оператору."}
+            {replayBlock}
           </p>
         )}
       </div>
@@ -754,10 +757,7 @@ export function RunDetail({
     : detailedRun.status === "cancelled"
       ? detailedRun.stages.find((stage) => stage.status === "cancelled")
       : [...detailedRun.stages].reverse().find((stage) => stage.status === "completed");
-  const replayEligible = terminal
-    && detailedRun.process === null
-    && detailedRun.stages.length > 0
-    && detailedRun.stages.every((stage) => stage.kind === "agent");
+  const replayBlock = replayBlockReason(detailedRun, canReplayRuns);
   const issueStage = attemptedStage(detailedRun);
   const issue = failureEvent(detailedRun, issueStage, traceEvents) ?? failureEvent(detailedRun, issueStage, fallbackEvents);
   const guidance = explainFailure(issueStage, issue);
@@ -776,12 +776,20 @@ export function RunDetail({
     && !detailedRun.stages.some(stage => stage.status === "running")
     ? collections.find(collection => (collection.failedDocuments ?? 0) > 0 && detailedRun.knowledgeCollectionIds.includes(collection.id))
     : undefined;
-  const stateDescription = failedSource
+  const wait = !staleMessage && run.status === detailedRun.status
+    ? explainQueue(run, current) : null;
+  const authorizationLost = detailedRun.status === "cancelled" && detailedRun.stopReason === "authorization_lost";
+  const stateDescription = authorizationLost
+    ? "Полномочия на выполнение этого запуска больше не действуют. Обратитесь к администратору проекта."
+      + (!replayBlock ? " При повторе будет создан новый запуск от вашего имени." : "")
+    : failedSource
     ? "Подготовка документов завершилась ошибкой. Проверьте выбранные коллекции."
+    : wait ? [guidance, wait].filter(Boolean).join(" ")
+    : detailedRun.status === "queued" || (detailedRun.status === "running" && current?.status === "queued"
+      && !detailedRun.stages.some(stage => stage.status === "running"))
+      ? guidance ?? "Запуск в очереди. Статус обновится автоматически."
     : detailedRun.status === "running"
-    ? "Агент выполняет задачу. Статус обновится автоматически."
-    : detailedRun.status === "queued"
-      ? guidance ?? "Запуск начнётся, когда планировщик освободит подходящий узел."
+      ? "Агент выполняет задачу. Статус обновится автоматически."
       : detailedRun.status === "waiting_approval"
         ? "Для продолжения требуется решение оператора."
         : detailedRun.status === "waiting_external"
@@ -907,7 +915,7 @@ export function RunDetail({
               <Icon name="save" size={17} />Открыть результат
             </button>
           ) : null}
-          {replayEligible && canReplayRuns ? (
+          {!replayBlock ? (
             <button className={`button ${result && detailedRun.status === "completed" ? "button--secondary" : "button--primary"}`} type="button" disabled={busy} onClick={() => void repeatRun()}>
               <Icon name="repeat" size={17} />{busy ? "Создаём…" : "Повторить"}
             </button>
@@ -929,14 +937,12 @@ export function RunDetail({
             ? "Если прервать процесс безопасно, остановите ожидающий запуск."
             : "Отмену ожидающего запуска согласуйте с оператором."}
         </p> : null}
-        {terminal && (!replayEligible || !canReplayRuns) ? (
+        {terminal && replayBlock ? (
           <p className="run-summary__reason" id="run-replay-reason">
-            {!canReplayRuns
-              ? "Повтор доступен администратору, проектировщику или оператору."
-              : "Процессы и цепочки с внешними шагами повторяются из раздела «Процессы»."}
+            {replayBlock}
           </p>
         ) : null}
-        {confirmCancel ? (
+        {confirmCancel && canCancelRuns && cancellable ? (
           <div className="run-cancel-confirm" role="group" aria-label="Подтверждение остановки запуска">
             <p><strong>Остановить запуск?</strong><span>Активный этап будет отменён, уже сохранённые данные останутся доступны.</span></p>
             <div>
