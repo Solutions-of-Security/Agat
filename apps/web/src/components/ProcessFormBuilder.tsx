@@ -51,7 +51,7 @@ export function ProcessFormBuilder({ form, onChange, start = false }: {
               <label className="field"><span>Ключ поля {index + 1}</span><input maxLength={64} value={field.id} onChange={(event) => update(index, { id: event.target.value })} /></label>
             </div>
             {field.type === "select" ? <label className="field"><span>Варианты поля {index + 1}, по одному в строке</span><textarea rows={4} value={field.options?.join("\n") ?? ""} onChange={(event) => update(index, { options: event.target.value.split("\n") })} /></label> : null}
-            {["text", "textarea", "number"].includes(field.type) ? <label className="field"><span>Подсказка поля {index + 1}</span><input maxLength={300} value={field.placeholder ?? ""} onChange={(event) => update(index, { placeholder: event.target.value })} /></label> : null}
+            {["text", "textarea", "number", "url"].includes(field.type) ? <label className="field"><span>Подсказка поля {index + 1}</span><input maxLength={300} value={field.placeholder ?? ""} onChange={(event) => update(index, { placeholder: event.target.value })} /></label> : null}
             <label className="approval-toggle"><input type="checkbox" checked={field.required} onChange={(event) => update(index, { required: event.target.checked })} /><span>Обязательное поле {index + 1}</span></label>
             <div className="process-form-builder__actions">
               <button type="button" disabled={index === 0} onClick={() => move(index, -1)} aria-label={`Переместить поле ${index + 1} вверх`}>↑</button>

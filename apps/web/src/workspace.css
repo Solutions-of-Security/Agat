@@ -669,6 +669,45 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .report-table-fields > p { color: var(--muted-strong); font-size: 13px; line-height: 1.45; }
 .report-table-fields > p:last-child { margin-bottom: 0; }
 .report-launch .process-pack > *, .report-launch .dialog-head > div { min-width: 0; overflow-wrap: anywhere; }
+.run-dialog.published-forms { margin: auto; padding: 22px; max-height: calc(100dvh - 32px); }
+.published-forms .dialog-head { gap: 16px; margin-bottom: 16px; }
+.published-forms .field { width: 100%; margin-bottom: 12px; }
+.published-forms ul { display: grid; gap: 8px; list-style: none; padding: 0; margin: 0; }
+.published-forms li { min-width: 0; }
+.share-form, .linked-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.share-form { margin-bottom: 12px; }
+.share-form .field { flex: 0 0 100%; min-width: 0; }
+.share-form textarea { width: 100%; overflow-wrap: anywhere; }
+.share-form small, .linked-form small { color: var(--muted); }
+.linked-form {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  justify-content: space-between;
+}
+.linked-form > div { min-width: 0; overflow-wrap: anywhere; }
+.linked-form p { margin: 4px 0; font-size: 14px; }
+.linked-form small { font-size: 12px; }
+.published-forms li > button {
+  display: flex;
+  width: 100%;
+  min-height: 64px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+  text-align: left;
+}
+.published-forms li > button:is(:hover, :focus-visible) { border-color: var(--accent); }
+.published-forms li span { min-width: 0; overflow-wrap: anywhere; }
+.published-forms li strong { display: block; font-size: 15px; }
+.published-forms li small { display: block; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.published-forms li svg { color: var(--accent); flex-shrink: 0; }
 .runs-page__tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .runs-page__tools:empty { display: none; }
 .report-sources details + details { margin-top: 8px; }

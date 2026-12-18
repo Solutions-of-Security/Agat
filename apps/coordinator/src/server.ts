@@ -1410,6 +1410,10 @@ export function createCoordinatorServer(
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
         json(response, 200, {
           ...overview,
+          ...(authenticationMode(config) === "oidc" ? { oidcAccess: {
+            subject: auth.subject, roles: [...auth.roles],
+            globalProjectAccess: hasGlobalProjectAccess(auth), projectIds: [...auth.projectIds],
+          } } : {}),
           ...(localIdentities ? { localAccess: {
             subject: auth.subject, roles: [...auth.roles], scopes: [...(auth.scopes ?? [])],
             globalProjectAccess: hasGlobalProjectAccess(auth), projectIds: [...auth.projectIds],

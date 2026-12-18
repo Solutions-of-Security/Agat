@@ -2,9 +2,10 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { useMobileLayout } from "../hooks/useMobileLayout";
 import { api, ApiError } from "../lib/api";
 import type { ProcessPackInstallation } from "../processPacks";
-import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
-import type { RoleCapabilities } from "../navigation";
+import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ProcessDefinition, ReplayRunRequest, Run, SchedulerMode } from "../types";
+import type { PublishedFormTarget, RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
+import { PublishedFormPicker } from "./PublishedFormPicker";
 import { RunDetail } from "./RunDetail";
 import { RunQueue } from "./RunQueue";
 import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
@@ -24,6 +25,10 @@ interface RunsPageProps {
   busy: boolean;
   detailOpen: boolean;
   onCreate: () => void;
+  formTarget?: PublishedFormTarget | null;
+  checkingForm?: boolean;
+  onOpenLinkedForm?: () => void;
+  onStartProcess?: (process: ProcessDefinition) => void;
   canSaveReportFacts?: boolean;
   access: RoleCapabilities;
   onReportRun?: (runId: string) => Promise<void>;
@@ -104,6 +109,10 @@ export function RunsPage({
   busy,
   detailOpen,
   onCreate,
+  formTarget,
+  checkingForm,
+  onOpenLinkedForm,
+  onStartProcess,
   canSaveReportFacts,
   access,
   onReportRun,
@@ -126,6 +135,12 @@ export function RunsPage({
   if (setup && (!canSetup || setup !== projectId)) setSetup(null);
   const mobile = useMobileLayout();
   const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
+  // Never look up a form by an untrusted id. Match the active project's
+  // published versions that the current operator is already allowed to see.
+  const target = canCreateRuns && formTarget && formTarget.projectId === projectId && overview.project?.id === projectId
+    ? overview.processes.find(item => item.id === formTarget.processId && item.publishedVersion === formTarget.version
+      && item.publishedForm && typeof item.publishedForm.name === "string" && typeof item.publishedForm.title === "string")
+    : undefined;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
@@ -141,6 +156,8 @@ export function RunsPage({
         <div className="runs-page__tools">
           {pack || canSetup ? <button type="button" className="button button--secondary report-launch__open"
             onClick={() => pack ? setReport({ projectId, pack }) : setSetup(projectId)}>Отчёты</button> : null}
+          {mode === "runs" && canCreateRuns && onStartProcess &&
+            <PublishedFormPicker processes={overview.processes} busy={busy} onChoose={onStartProcess} />}
           {mode === "runs" && overview.counts.publishedProcesses > 0 && <button className="button button--secondary"
             type="button" onClick={() => setLookup(true)}>Найти событие</button>}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
@@ -151,6 +168,17 @@ export function RunsPage({
           ) : null}
         </div>
       </div>
+      {mode === "runs" && !detailOpen && formTarget !== undefined &&
+        <section className="linked-form" aria-label="Форма по ссылке">
+          {checkingForm ? <p role="status">Проверяем доступность формы…</p> : target?.publishedForm && onOpenLinkedForm ? <>
+            <div>
+              <strong>{target.publishedForm.name}</strong>
+              <p>{target.publishedForm.title} · Версия {target.publishedVersion}</p>
+              <small>ID {target.id}</small>
+            </div>
+            <button type="button" className="button button--primary" disabled={busy} onClick={onOpenLinkedForm}>Заполнить форму</button>
+          </> : <p role="status">Форма недоступна. Проверьте выбранный проект или запросите новую ссылку.</p>}
+        </section>}
       {setup === projectId && canSetup && <Suspense fallback={<span role="status">Загружаем подсказки…</span>}>
         <ReportSetupDialog allowExample={overview.reportExampleAllowed !== false} canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
           onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />

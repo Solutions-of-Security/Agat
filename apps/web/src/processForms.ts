@@ -1,7 +1,7 @@
 import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType, ProcessVersionDocument } from "./types";
 
 export const formFieldLabels: Record<ProcessFormFieldType, string> = {
-  text: "Текст", textarea: "Многострочный текст", number: "Число", date: "Дата", select: "Список выбора", checkbox: "Флажок",
+  text: "Текст", textarea: "Многострочный текст", number: "Число", date: "Дата", select: "Список выбора", checkbox: "Флажок", url: "HTTPS-ссылка",
 };
 
 export function formDefinitionIssues(form: ProcessApprovalForm): string[] {
@@ -25,6 +25,19 @@ export function formDefinitionIssues(form: ProcessApprovalForm): string[] {
   return issues;
 }
 
+// The answer stays a string. Never fetch, resolve or rewrite a submitted URL.
+function isFormLink(value: string): boolean {
+  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@") || /[\s\\<>"\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+    || /%(?![a-f\d]{2})/i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 export function prepareProcessFormData(form: ProcessApprovalForm, values: ProcessFormData): { data: ProcessFormData; errors: Record<string, string> } {
   const data: ProcessFormData = {};
   const errors: Record<string, string> = {};
@@ -43,12 +56,14 @@ export function prepareProcessFormData(form: ProcessApprovalForm, values: Proces
       else data[field.id] = number;
     } else if (typeof value !== "string") {
       errors[field.id] = "Введите текст";
+    } else if (value.length > 10_000) {
+      errors[field.id] = "Максимум 10000 символов";
+    } else if (field.type === "url" && !isFormLink(value)) {
+      errors[field.id] = "Введите HTTPS-ссылку без логина, пароля и пробелов";
     } else if (field.type === "select" && !field.options?.includes(value)) {
       errors[field.id] = "Выберите вариант из списка";
     } else if (field.type === "date" && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) {
       errors[field.id] = "Укажите корректную дату";
-    } else if (value.length > 10_000) {
-      errors[field.id] = "Максимум 10000 символов";
     } else data[field.id] = value;
   }
   return { data, errors };

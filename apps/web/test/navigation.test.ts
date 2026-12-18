@@ -11,6 +11,7 @@ import {
   getRoleCapabilities,
   workspaceCapabilities,
   parseAppRoute,
+  publishedFormRoute,
   outboundTaskRoute,
 } from "../src/navigation.ts";
 import type { AgatRole, AuthUser, ViewId } from "../src/types.ts";
@@ -176,4 +177,19 @@ test("A2A receipts target exactly one local task and never infer a task from a b
     "#a2a/other?outbound=" + id, outboundTaskRoute(id) + "&outbound=" + id, "#a2a?outbound=%E0%A4%A"]) {
     assert.equal(parseAppRoute(link).outboundTaskId, null);
   }
+});
+
+test("a published form link pins one project, UUID and positive version without run data", () => {
+  const target = {projectId: "team-1", processId: "0c96a01a-2990-4329-9983-f20c8d1466c6", version: 23};
+  const hash = publishedFormRoute(target);
+  const route = {view: "runs", runId: null, approvalId: null};
+  assert.deepEqual(parseAppRoute(hash), {...route, formTarget: target});
+  for (const invalid of [
+    hash.replace("23", "0"), hash.replace("23", "023"), hash.replace("23", "1.5"), hash.replace("23", "1e2"),
+    hash.replace("23", "9007199254740992"), hash.replace("team-1", ".."), hash.replace("team-1", ""),
+    hash.replace(target.processId, "unknown"), hash.replace(target.processId, ""),
+    hash.replace("#runs?", "#runs/run-id?"), hash + "&version=23", hash + "&projectId=team-1",
+    hash + "&formId=" + target.processId, hash + "&input=data", hash.split("&version")[0]!,
+  ]) assert.deepEqual(parseAppRoute(invalid), {...route, formTarget: null}, invalid);
+  assert.deepEqual(parseAppRoute("#runs"), route);
 });

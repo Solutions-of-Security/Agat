@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {acceptedLink, rejectedLinks} from "../../../tests/fixtures/form-links.mjs";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { normalizeProcessGraph } from "../src/process-engine.js";
@@ -18,6 +19,7 @@ const form: ProcessStartForm = {
     { id: "asOf", type: "date", label: "Дата", required: true },
     { id: "kind", type: "select", label: "Вид", required: true, options: ["План", "Факт"] },
     { id: "approved", type: "checkbox", label: "Проверено", required: true },
+    { id: "source", type: "url", label: "Источник", required: false },
   ],
 };
 
@@ -81,6 +83,47 @@ test("the published form rejects bad fields, partial starts and ambiguous JSON b
     const run = store.startProcess(id, {input: JSON.stringify({details: " ", ...answers}, null, 2)})!;
     assert.equal(store.getRun(String(run.runId))!.input, input);
   } finally { store.close(); }
+});
+
+test("HTTPS form answers are validated as data without resolving or changing the address", () => {
+  const {store, id, worker} = setup();
+  try {
+    const submit = (source: unknown) => store.startProcess(id, {input: JSON.stringify({...answers, source})});
+    for (const address of rejectedLinks) assert.throws(() => submit(address), /HTTPS/);
+    assert.throws(() => submit(8), /строка/);
+    assert.throws(() => submit("https://example.org/".padEnd(10_001, "x")), /10000/);
+    assert.equal(store.listProcessInstances().length, 0);
+    const source = acceptedLink;
+    const started = submit(source)!;
+    assert.equal(JSON.parse(store.getRun(String(started.runId))!.input).source, source);
+    const lease = store.leaseNext(worker)!;
+    store.completeLease(worker, lease.leaseId, "verified");
+    const replay = store.replayProcessInstance(String(started.id), {mode: "safe"});
+    assert.equal(JSON.parse(store.getRun(String(replay!.runId))!.input).source, source);
+  } finally { store.close(); }
+});
+
+test("the picker describes only a published form, never a draft or a regular process mentioning inputForm", () => {
+  const store = new AgatStore(":memory:", {seedDemo: false});
+  try {
+    const doc = store.createProcess({name: "Форма", graph: graph()});
+    const id = String(doc.id);
+    assert.ok(!Object.hasOwn(doc, "publishedForm"));
+    store.publishProcess(id);
+    const next = graph();
+    next.nodes[0]!.config = {inputTemplate: "inputForm"};
+    store.updateProcess(id, {name: "Новый черновик", graph: next});
+    assert.deepEqual(store.getProcess(id)?.publishedForm, {name: "Форма", title: form.title});
+    assert.equal(store.getProcess(id, "elsewhere"), null);
+    store.publishProcess(id);
+    store.updateProcess(id, {name: "Только в черновике", graph: graph()});
+    const current = store.listProcesses().find(row => row.id === id)!;
+    assert.equal(current.publishedVersion, 2);
+    assert.ok(!Object.hasOwn(current, "publishedForm"));
+    assert.equal(JSON.stringify(current.versions).includes("inputForm"), false);
+  } finally {
+    store.close();
+  }
 });
 
 test("a pinned form survives a newer publication, repeat and queued input checks", () => {
@@ -161,6 +204,11 @@ test("API enforces the published form, rejects attachments before parsing and re
     const invalid = await post({input: JSON.stringify({...answers, secretKey: "private-value"})});
     assert.equal(invalid.status, 400);
     assert.doesNotMatch(await invalid.text(), /secretKey|private-value/);
+    const link = await post({input: JSON.stringify({...answers, source: "https://me:private-value@example.org"})});
+    assert.equal(link.status, 400);
+    const message = await link.text();
+    assert.match(message, /HTTPS/);
+    assert.doesNotMatch(message, /private-value|example.org/);
     const file = await post({files: [{name: "bad.pdf", contentBase64: "???"}]});
     assert.equal(file.status, 400);
     assert.match(await file.text(), /не принимает вложения/);

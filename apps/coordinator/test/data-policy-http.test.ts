@@ -34,6 +34,12 @@ test("only admins grant deployment trust; document marks require project admin/d
     const doc = store.ingestKnowledgeDocument(String(collection.id), { name: "Source", content: "Public text", mediaType: "text/plain" });
     store.createProject({ id: "isolated", name: "Isolated" });
     for (const role of ["operator", "viewer"]) {
+      const overview = await fetch(`${base}/overview`, {headers: headers(role)});
+      assert.equal(overview.status, 200);
+      const snapshot = await overview.json();
+      assert.deepEqual(snapshot.oidcAccess.roles, [role]);
+      assert.equal(snapshot.oidcAccess.subject, role);
+      assert.equal(snapshot.localAccess, undefined);
       assert.equal((await fetch(`${base}/knowledge/documents/${doc.id}/publication`, { method: "PUT", headers: headers(role), body: JSON.stringify({ isPublic: true }) })).status, 403);
     }
     const missing = await Promise.all([

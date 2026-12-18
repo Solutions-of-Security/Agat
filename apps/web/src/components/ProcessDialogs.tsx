@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEve
 import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ProcessVersionDocument, ResultDestination, StartProcessRequest } from "../types";
 import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
 import { api } from "../lib/api";
+import { publishedFormRoute } from "../navigation";
 import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
 import { Icon } from "./Icon";
 import { KnowledgeCollectionPicker } from "./KnowledgeCollectionPicker";
@@ -176,13 +177,36 @@ export function NewProcessDialog({ open, busy, error, processes, agents, onClose
   );
 }
 
+function SharePublishedForm({path}: {path: string}) {
+  // Neither the current query nor the submitted answers belong in a shared link.
+  const link = window.location.origin + "/" + path;
+  const [copied, setCopied] = useState<boolean>();
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+  return <div className="share-form">
+    <button className="button button--secondary" type="button" onClick={() => void copy()}>Скопировать ссылку на форму</button>
+    {copied === true && <small role="status">Ссылка скопирована. Для запуска нужны права в этом проекте.</small>}
+    {copied === false && <label className="field"><span>Скопируйте ссылку вручную</span>
+      <textarea rows={3} readOnly value={link} onFocus={e => e.target.select()} />
+    </label>}
+  </div>;
+}
+
 interface StartProcessDialogProps extends DialogStateProps {
-  process: ProcessDefinition | null;
+  shareProjectId?: string;
+  showProcessId?: boolean;
+  process: Pick<ProcessDefinition, "id" | "publishedVersion"> | null;
   collections: KnowledgeCollection[];
   onSubmit: (payload: StartProcessRequest) => void;
 }
 
-export function StartProcessDialog({ process, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
+export function StartProcessDialog({ process, showProcessId, shareProjectId, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [priority, setPriority] = useState(50);
@@ -262,11 +286,14 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
           <div>
             <h2 id="start-process-dialog-title">{draftOnly ? "Входные данные процесса" : "Запустить процесс"}</h2>
             <p>{versionReady && versionInfo ? `${versionInfo.name} · ${draftOnly ? "черновик" : `версия ${pinnedVersion}`}` : "Входные данные процесса"}</p>
+            {versionReady && showProcessId && <small className="process-field-help">ID {process?.id}</small>}
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть">
             <Icon name="close" />
           </button>
         </div>
+        {open && versionReady && shareProjectId && process && pinnedVersion &&
+          <SharePublishedForm path={publishedFormRoute({projectId: shareProjectId, processId: process.id, version: pinnedVersion})} />}
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion ?? "draft"} onVersionLoaded={versionLoaded}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
           onTextChange={() => { setPublicConfirmed(false); setConsent(""); }} />
