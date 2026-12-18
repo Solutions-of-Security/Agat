@@ -67,7 +67,7 @@
 Неверные параметры дают 400, конфликт начала даёт 409. Если окно превышает
 лимит снимка, API возвращает 413. Недоступные для проверки данные дают 503.
 Перед запуском на PostgreSQL требуется
-[миграция до схемы 42](./postgresql-migration-job-runtime-role.md#обновление-с-версии-41).
+[миграция до схемы 43](./postgresql-migration-job-runtime-role.md#обновление-с-версии-42).
 
 ## Новые операции в схеме 39
 
@@ -494,7 +494,7 @@ DOCX отклоняются до создания запуска. Оценка O
 Файловый вход несовместим с `startNodeId` для такой цепочки.
 OCR — до 20 страниц за запуск и до 20 страниц в PDF, требующем OCR.
 Подготовка ограничена 120 секундами, очищенный набор — 25 МиБ, один PDF — 20 МиБ.
-Для PostgreSQL выполните [миграцию схемы v42](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
+Для PostgreSQL выполните [миграцию схемы v43](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
 
 ```json
 {
@@ -833,6 +833,7 @@ Wipe acknowledgement:
 | `POST` | `/workers/knowledge/leases/:id/fail` | Повторить job или зафиксировать ошибку |
 | `POST` | `/workers/lease` | Получить следующий этап; `204` означает отсутствие работы |
 | `POST` | `/leases/:id/renew` | Продлить TTL |
+| `POST` | `/leases/:id/checkpoint` | Сохранить следующую [контрольную точку](./stage-recovery.md) в пределах действующей аренды. Требуется согласование версии через `/workers/lease` |
 | `POST` | `/leases/:id/events` | Добавить live-событие |
 | `POST` | `/leases/:id/knowledge/search` | Выполнить поиск только по collections snapshot текущего stage |
 | `POST` | `/leases/:id/complete` | Сохранить output, опциональные текстовые artifacts и разблокировать следующий этап |

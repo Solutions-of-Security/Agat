@@ -1355,6 +1355,7 @@ export interface CreateAgentInput {
 }
 
 export interface LeasePayload {
+  checkpoint?: import("./stage-checkpoints.js").StageCheckpoint;
   dataPolicy?: ProtectedLease;
   decisionShadow?: DecisionShadowLease;
   leaseId: string;

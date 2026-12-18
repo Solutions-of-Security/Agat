@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { localEndpoint, snapshot } from "./compose-ha-snapshot.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const previous = "dd7ec83ace86edced4cbd886042dfc45ebd66163";
+const previous = "64fef946a1ab590fc646b7db79e5ea82bd05bf42";
 const secret = () => randomBytes(32).toString("hex");
 const keys = () => JSON.stringify({ drill: generateKeyPairSync("ed25519").publicKey.export({type: "spki", format: "pem"}) });
 const project = "agat-drill-" + secret().slice(0, 16);
@@ -106,17 +106,18 @@ try {
     compose(start, "run", "-T", "--rm", "--no-deps", name);
   }
   up(start, "coordinator");
-  const seed = probe(start, "seed", 41);
+  const seed = probe(start, "seed", 42);
   assert.throws(() => take(["backup", project, join(dir, "busy")]), /остановите/);
-  const before = copy(start, 41);
+  const before = copy(start, 42);
   docker("image", "tag", before.coordinatorImage, tag);
   tagged = true;
 
   console.log("Upgrading through compose-ha-up.sh");
   assigned.set(project, current);
   run("bash", ["scripts/compose-ha-up.sh"], current);
-  const updated = probe(current, "upgraded", 42, seed.digest);
+  const updated = probe(current, "upgraded", 43, seed.digest);
   assert.ok(updated.marker);
+  assert.match(updated.checkpoint, /^[0-9a-f]{64}$/);
   compose(current, "stop", "coordinator");
   const rollback = join(dir, "rollback.yml");
   writeFileSync(rollback, override + "\n    image: " + tag + "\n");
@@ -124,19 +125,19 @@ try {
     "coordinator", "node", "--input-type=module", "-e", `
       import { spawnSync } from "node:child_process";
       const result = spawnSync("node", ["apps/coordinator/dist/server.js"], { timeout: 15_000, encoding: "utf8" });
-      if (!result.status || !result.stderr.includes("PostgreSQL schema v42 новее поддерживаемой версии")) process.exit(1);
+      if (!result.status || !result.stderr.includes("PostgreSQL schema v43 новее поддерживаемой версии")) process.exit(1);
       console.log("Schema mismatch rejected");
     `);
-  const after = copy(current, 42);
-  for (const [schema, manifest] of [[42, after], [41, before]]) {
+  const after = copy(current, 43);
+  for (const [schema, manifest] of [[43, after], [42, before]]) {
     const restored = take(["restore", manifest.path, manifest.manifestSha256]);
     assert.match(restored.project, /^agat-restore-[0-9a-f]{16}$/);
     const config = join(dir, "restored-" + schema + ".yml");
     const documented = readFileSync(join(root, "docs/compose-ha-recovery.md"), "utf8").split("```yaml\n")[1]?.split("```")[0];
     assert.ok(documented, "Missing recovery override");
     writeFileSync(config, documented);
-    const target = options(restored.project, schema === 41 ? old : root, config);
-    target.env.RECOVERY_IMAGE = schema === 41 ? tag : project + "-coordinator:latest";
+    const target = options(restored.project, schema === 42 ? old : root, config);
+    target.env.RECOVERY_IMAGE = schema === 42 ? tag : project + "-coordinator:latest";
     assigned.set(restored.project, target);
     up(target, "postgres");
     assert.equal(docker("network", "inspect", "--format", "{{.Internal}}", restored.project + "_default"), "true");
@@ -145,7 +146,8 @@ try {
     const cid = compose(target, "ps", "-q", "coordinator");
     assert.equal(docker("inspect", "--format", "{{.Image}}", cid), manifest.coordinatorImage);
     const outcome = probe(target, "restored", schema, seed.digest);
-    assert.equal(outcome.marker, schema === 41 ? null : updated.marker);
+    assert.equal(outcome.marker, schema === 42 ? null : updated.marker);
+    assert.equal(outcome.checkpoint, schema === 42 ? null : updated.checkpoint);
     compose(target, "stop", "coordinator");
     compose(target, "stop", "postgres");
   }

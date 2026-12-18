@@ -41,7 +41,9 @@ describe("SQLite to PostgreSQL migration integration", {
     let packProcessId = "";
     const byProject: { project_id: string; process_id: string; credential_id: string; secret_blob: string }[] = [];
     let usageFact = "";
-    let mcpBinding = "", mcpRunId = "";
+    let mcpBinding = "", mcpRunId = "", checkpointStage = "";
+    const checkpointState = JSON.stringify({output: "migration fixture"});
+    const checkpointSha = createHash("sha256").update(checkpointState).digest("hex");
     let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
     let extractionRevision = "";
@@ -194,6 +196,12 @@ describe("SQLite to PostgreSQL migration integration", {
           timestamp,
         );
       }
+      const queued = source.createRun({name: "Queued checkpoint", input: "text", agentIds: ["collector"], approvalRequired: false});
+      checkpointStage = String(source.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(String(queued.id))!.id);
+      source.db.prepare("UPDATE stages SET attempt = 1 WHERE id = ?").run(checkpointStage);
+      source.db.prepare(`INSERT INTO stage_checkpoints(stage_id, format_version, binding_sha256, revision,
+        source_attempt, source_lease_id, state_json, state_sha256, updated_at) VALUES (?, 1, ?, 3, 1, ?, ?, ?, ?)`)
+        .run(checkpointStage, "a".repeat(64), "old-lease", checkpointState, checkpointSha, new Date().toISOString());
     } finally {
       source.close();
     }
@@ -225,6 +233,10 @@ describe("SQLite to PostgreSQL migration integration", {
       try {
         const mcpStage = await client.query("SELECT mcp_lease_json FROM stages WHERE run_id = $1", [mcpRunId]);
         assert.equal(mcpStage.rows[0].mcp_lease_json, mcpBinding);
+        const progress = await client.query(`SELECT format_version, revision, source_attempt, source_lease_id,
+          state_json, state_sha256 FROM stage_checkpoints WHERE stage_id = $1`, [checkpointStage]);
+        assert.deepEqual(progress.rows, [{format_version: 1, revision: 3, source_attempt: 1,
+          source_lease_id: "old-lease", state_json: checkpointState, state_sha256: checkpointSha}]);
         const policy = await client.query(`SELECT r.context_sha256, r.verdict_json, r.messages_json, p.zone, k.enabled, d.is_public
           FROM request_data_runs r JOIN model_data_policies p ON p.node_id = $2
           JOIN knowledge_documents doc ON doc.id = $3 JOIN knowledge_collection_data_policies k ON doc.collection_id = k.collection_id

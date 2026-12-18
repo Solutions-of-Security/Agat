@@ -287,10 +287,11 @@ async function retrievalLeaseRaceFixture() {
   }
 }
 
-async function stageMaintenanceFixture(replicas: number) {
+async function stageMaintenanceFixture(replicas: number, checkpoint = false) {
   const suffix = randomUUID().slice(0, 8), project = `maintenance-${suffix}`;
   const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-maintenance-"));
-  const first = store(`maintenance-store-${suffix}`, artifacts);
+  const credentialsKey = randomUUID();
+  const first = new AgatStore(":postgresql:", {...storeOptions(`maintenance-store-${suffix}`, artifacts), credentialsKey});
   const writer = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
   const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>> & { instance: string }> = [];
   const pending: Promise<unknown>[] = [];
@@ -298,16 +299,18 @@ async function stageMaintenanceFixture(replicas: number) {
     await writer.connect(); first.updateScheduler("parallel", 10);
     first.createProject({ id: project, name: project, homeRegion: cellRegion,
       allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
-    const agent = first.createAgent({ name: "Primary", role: "Test", systemPrompt: "Fixture", model: project }, project);
+    const agent = first.createAgent({ name: "Primary", role: "Test", systemPrompt: "Fixture", model: project,
+      runtime: checkpoint ? "langgraph" : "single" }, project);
     const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
-      maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      agentRuntimes: checkpoint ? ["single", "langgraph"] : ["single"], maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
     const run = first.createRun({ name: project, input: "Synthetic source", agentIds: [String(agent.id)],
       approvalRequired: false, resultDestination: "artifacts" }, project);
-    const lease = first.leaseNext(worker.id)!; assert.equal(lease.run.id, run.id);
+    const lease = first.leaseNext(worker.id, "test", true, undefined,
+      checkpoint ? {version: 1, fallbackModel: project, maxToolRounds: 6} : undefined)!; assert.equal(lease.run.id, run.id);
     for (let index = 0; index < replicas; index++) {
       const instance = `maintenance-${suffix}-${index}`;
       children.push({ instance, ...await startCoordinatorProcess(coordinatorProcessEnvironment(instance, artifacts,
-        { AGAT_KNOWLEDGE_SEARCH_EXECUTION: "sync" })) });
+        { AGAT_KNOWLEDGE_SEARCH_EXECUTION: "sync", AGAT_CREDENTIALS_KEY: credentialsKey })) });
     }
     const heartbeatAfter = async (index: number, timestamp: number) => {
       await delay(Math.max(0, timestamp - Date.now()));
@@ -662,6 +665,111 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       author.cancelProcessInstance(String(run.id), project);
     } finally {
       await releaseResources(() => author.close(), () => reviewer.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
+  it("serializes conflicting checkpoint operations and resumes on a replacement worker", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const f = await stageMaintenanceFixture(2, true);
+      try {
+        const {stage, leaseId, checkpoint} = f.lease;
+        assert.ok(checkpoint);
+        const post = (index: number, output: string) => fetch(
+          `http://127.0.0.1:${f.children[index]!.port}/api/v1/leases/${leaseId}/checkpoint`, {
+            method: "POST", headers: {authorization: "Bearer " + f.worker.token, "content-type": "application/json"},
+            body: JSON.stringify({version: 1, binding: checkpoint.binding, revision: 1, operationId: stage.id + "/1",
+              operation: {kind: "finish", output}}), signal: AbortSignal.timeout(15_000),
+          }).then(async response => ({output, status: response.status, body: await response.text()}));
+        const race = await Promise.all([post(0, "first"), post(1, "second")]);
+        assert.deepEqual(race.map(result => result.status).sort(), [200, 409], JSON.stringify(race));
+        const winner = race.find(result => result.status === 200)!;
+        const again = await post(1 - race.indexOf(winner), winner.output);
+        assert.deepEqual(again, winner);
+        assert.equal(f.first.db.prepare("SELECT count(*)::int AS n FROM events WHERE stage_id = ? AND type = 'stage.checkpoint'")
+          .get(stage.id)?.n, 1);
+        assert.equal(f.first.failLease(f.worker.id, leaseId, "lost result").retrying, true);
+        const other = f.first.registerNode({enrollmentToken: "test", name: "new-" + f.project, platform: "test",
+          models: [f.project], agentRuntimes: ["single", "langgraph"], region: cellRegion, residencyDomain: cellResidencyDomain});
+        assert.equal(f.first.leaseNext(other.id), null);
+        const next = f.first.leaseNext(other.id, "test", true, undefined, {version: 1, fallbackModel: f.project, maxToolRounds: 6});
+        assert.deepEqual(next?.checkpoint?.operations, [{kind: "finish", output: winner.output}]);
+        assert.equal((await post(0, winner.output)).status, 409);
+        f.first.completeLease(other.id, next!.leaseId, winner.output);
+        assert.equal(f.first.getRun(f.run.id, f.project)!.status, "completed");
+        assert.equal(f.first.db.prepare("SELECT revision FROM stage_checkpoints WHERE stage_id = ?").get(stage.id), undefined);
+      } finally { await f.close(); }
+    });
+  });
+
+  it("rolls back a stage checkpoint and its event when the lease expires during persistence", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const f = await stageMaintenanceFixture(1, true);
+      try {
+        const {stage, leaseId, checkpoint} = f.lease;
+        assert.ok(checkpoint);
+        const expires = Date.now() + 5000;
+        f.first.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(new Date(expires).toISOString(), leaseId);
+        await f.writer.query("BEGIN");
+        await f.writer.query("LOCK TABLE events IN SHARE MODE");
+        const pending = fetch(`http://127.0.0.1:${f.children[0]!.port}/api/v1/leases/${leaseId}/checkpoint`, {
+          method: "POST", headers: {authorization: "Bearer " + f.worker.token, "content-type": "application/json"},
+          body: JSON.stringify({version: 1, binding: checkpoint.binding, revision: 1, operationId: stage.id + "/1",
+            operation: {kind: "finish", output: "late"}}), signal: AbortSignal.timeout(15_000),
+        }).then(async response => ({status: response.status, body: await response.text()})).catch(() => ({status: 0, body: ""}));
+        f.pending.push(pending);
+        await eventually(async () => {
+          await f.writer.query("SELECT pg_stat_clear_snapshot()");
+          const waiting = await f.writer.query("SELECT query FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+            [`agat-${f.children[0]!.instance}-system`]);
+          return waiting.rows.some(row => /INSERT INTO events/i.test(row.query));
+        }, "Checkpoint did not block on the event insert");
+        assert.ok(Date.now() < expires);
+        await delay(Math.max(0, expires - Date.now() + 50));
+        await f.writer.query("ROLLBACK");
+        const response = await within(pending, 5000, "Checkpoint waited after event lock release");
+        assert.equal(response.status, 409, response.body);
+        assert.equal(f.first.db.prepare("SELECT revision FROM stage_checkpoints WHERE stage_id = ?").get(stage.id)?.revision, 0);
+        assert.equal(f.first.db.prepare("SELECT id FROM events WHERE stage_id = ? AND type = 'stage.checkpoint'").get(stage.id), undefined);
+      } finally { await f.close(); }
+    });
+  });
+
+  it("keeps stage checkpoints behind the stage project and drops them with the run", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "checkpoint-" + suffix, other = "other-" + suffix;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-checkpoint-"));
+    const author = store("author-" + suffix, dir);
+    const tenant = new pg.Client({connectionString: tenantUrl, ssl: false});
+    try {
+      for (const id of [project, other]) author.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const id = String(author.createProcess({name: "Checkpoint", graph: approvalGraph}, project).id);
+      author.publishProcess(id, project);
+      const run = String(author.startProcess(id, {input: "test"}, project)!.runId);
+      const stage = String(author.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run)!.id);
+      const values = [stage, "a".repeat(64), "lease", new Date().toISOString()];
+      const insert = `INSERT INTO stage_checkpoints(stage_id, format_version, binding_sha256, revision, source_attempt, source_lease_id, updated_at)
+        VALUES ($1, 1, $2, 0, 1, $3, $4)`;
+      await tenant.connect();
+      const scope = async (name: string) => {
+        await tenant.query("BEGIN");
+        await tenant.query("SELECT set_config('agat.current_project_id', $1, true)", [name]);
+      };
+      await scope(other);
+      await assert.rejects(tenant.query(insert, values), {code: "42501"});
+      await tenant.query("ROLLBACK");
+      await scope(project);
+      await tenant.query(insert, values);
+      await tenant.query("COMMIT");
+      await scope(other);
+      assert.equal((await tenant.query("SELECT * FROM stage_checkpoints WHERE stage_id = $1", [stage])).rowCount, 0);
+      assert.equal((await tenant.query("UPDATE stage_checkpoints SET source_attempt = 2 WHERE stage_id = $1", [stage])).rowCount, 0);
+      assert.equal((await tenant.query("DELETE FROM stage_checkpoints WHERE stage_id = $1", [stage])).rowCount, 0);
+      await tenant.query("COMMIT");
+      assert.equal(author.db.prepare("SELECT source_attempt FROM stage_checkpoints WHERE stage_id = ?").get(stage)!.source_attempt, 1);
+      author.db.prepare("DELETE FROM runs WHERE id = ?").run(run);
+      assert.equal(author.db.prepare("SELECT 1 FROM stage_checkpoints WHERE stage_id = ?").get(stage), undefined);
+    } finally {
+      await tenant.end();
+      await releaseResources(() => author.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
     }
   });
 
@@ -4512,7 +4620,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           return status.knowledgeSearch.queued === 1;
         }, "The second retrieval was not queued before main's lock wait");
         const renewal = post(`/leases/${f.lease.leaseId}/renew`, {});
-        await f.waitForLock(/SELECT id, lease_expires_at FROM stages[\s\S]*FOR UPDATE/, `agat-${instance}-system`);
+        // Match the locked relation and lease owner, independently of the projected policy columns.
+        await f.waitForLock(/FROM stages\s+WHERE node_id = \$1 AND lease_id = \$2 AND status = 'running'\s+FOR UPDATE/, `agat-${instance}-system`);
         const health = fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) }).then(async response => ({ status: response.status, body: await response.json() }));
         pending.push(health);
         // Parent is independent of main's blocked event loop. Keep the run lock

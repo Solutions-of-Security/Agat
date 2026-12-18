@@ -1,3 +1,4 @@
+import { CheckpointConflict, checkpointCapability } from "./stage-checkpoints.js";
 import { parseStrictJson } from "./strict-json.js";
 import { isWorkerContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
@@ -3395,14 +3396,25 @@ export function createCoordinatorServer(
 
       if (request.method === "POST" && pathname === "/api/v1/workers/lease") {
         const node = requireWorker(request, store);
-        const body = await readJson<{ workerVersion?: string }>(request);
+        const body = await readJson<{ workerVersion?: string; stageCheckpoints?: unknown }>(request, JSON_LIMIT_BYTES, true);
+        requireWorker(request, store);
         const workerVersion = typeof body.workerVersion === "string" ? body.workerVersion : "unknown";
-        const lease = store.leaseNext(String(node.id), workerVersion, config.mcpEnabled, mcpGateway.sandboxSnapshot());
+        const lease = store.leaseNext(String(node.id), workerVersion, config.mcpEnabled, mcpGateway.sandboxSnapshot(),
+          checkpointCapability(body.stageCheckpoints));
         if (!lease) {
           noContent(response);
           return;
         }
         json(response, 200, lease);
+        return;
+      }
+
+      const checkpointLeaseId = routeParam(pathname, /^\/api\/v1\/leases\/([^/]+)\/checkpoint$/);
+      if (request.method === "POST" && checkpointLeaseId) {
+        requireWorker(request, store);
+        const body = await readJson<unknown>(request, JSON_LIMIT_BYTES, true);
+        const node = requireWorker(request, store);
+        json(response, 200, store.saveCheckpoint(String(node.id), checkpointLeaseId, body));
         return;
       }
 
@@ -3602,6 +3614,7 @@ export function createCoordinatorServer(
         return;
       }
       const status = error instanceof HttpError
+        || error instanceof CheckpointConflict
         || error instanceof ApprovalConflict
         || error instanceof ChatError
         || error instanceof DataPolicyTargetNotFound

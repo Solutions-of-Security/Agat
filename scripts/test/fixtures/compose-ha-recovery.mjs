@@ -45,8 +45,31 @@ try {
   if (action === "upgraded") {
     store.createCredential({ name: "After update", type: "api_key", data: { apiKey: randomUUID() } }, secondary);
   }
+  let checkpoint = null;
+  if (schema === "43") {
+    // Seed only the storage contract. No active workers or model calls.
+    const state = JSON.stringify({output: "synthetic restored result"});
+    if (action === "upgraded") {
+      assert.equal(store.db.prepare("SELECT 1 FROM stage_checkpoints").get(), undefined);
+      const queued = store.createRun({name: "Recovery", input: "test", agentIds: ["collector"], approvalRequired: false});
+      const stage = store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(queued.id);
+      store.db.prepare("UPDATE stages SET attempt = 1 WHERE id = ?").run(stage.id);
+      store.db.prepare(`INSERT INTO stage_checkpoints(stage_id, format_version, binding_sha256, revision, source_attempt,
+        source_lease_id, state_json, state_sha256, updated_at) VALUES (?, 1, ?, 1, 1, ?, ?, ?, ?)`)
+        .run(stage.id, sha(stage.id), randomUUID(), state, sha(state), new Date().toISOString());
+    }
+    const entries = store.db.prepare(`SELECT c.* FROM stage_checkpoints c JOIN stages s ON c.stage_id = s.id
+      WHERE s.status = 'queued' AND s.attempt = c.source_attempt ORDER BY c.stage_id`).all();
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].state_json, state);
+    assert.equal(entries[0].state_sha256, sha(state));
+    assert.equal(entries[0].binding_sha256, sha(entries[0].stage_id));
+    checkpoint = sha(JSON.stringify(entries[0]));
+  } else {
+    assert.equal(store.db.prepare("SELECT to_regclass('public.stage_checkpoints') AS name").get().name, null);
+  }
   const afterUpdate = store.listCredentials(secondary);
-  assert.deepEqual(afterUpdate.map(c => c.name), schema === "42" ? ["After update"] : []);
+  assert.deepEqual(afterUpdate.map(c => c.name), schema === "43" ? ["After update"] : []);
   const content = store.credentialData(credential.id, "default")?.data.apiKey;
   assert.ok(content && content.length === 36, "Не сохранился учебный ключ");
   const rows = store.db.prepare("SELECT id, run_id, sha256, relative_path, storage_backend FROM artifacts WHERE kind = 'process_artifact'").all();
@@ -76,7 +99,7 @@ try {
   const digest = sha(JSON.stringify({ projects, events, artifact, credential: credential.id, binding: binding.id, key: sha(content) }));
   if (action !== "seed") assert.equal(digest, expected);
   console.log(JSON.stringify({ action, schema: Number(schema), digest, events: events.length, bytes: payload.length,
-    marker: afterUpdate[0]?.id ?? null }));
+    checkpoint, marker: afterUpdate[0]?.id ?? null }));
 } finally {
   store.close();
 }

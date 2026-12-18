@@ -9,9 +9,9 @@ BEGIN
     SELECT 1 FROM (SELECT version, contract_id, admission_status
       FROM public.agat_schema_migrations ORDER BY version DESC LIMIT 1) m
     WHERE admission_status = 'passed' AND (version, contract_id) IN
-      ((41, 'agat-project-names-v41'), (42, 'agat-mcp-lease-v42'))
+      ((41, 'agat-project-names-v41'), (42, 'agat-mcp-lease-v42'), (43, 'agat-stage-checkpoint-v43'))
   ) THEN
-    RAISE EXCEPTION 'Expected admitted Agat schema 41 or 42 on the primary';
+    RAISE EXCEPTION 'Expected admitted Agat schema 41, 42 or 43 on the primary';
   END IF;
   IF EXISTS (
     SELECT 1 FROM public.artifacts a
