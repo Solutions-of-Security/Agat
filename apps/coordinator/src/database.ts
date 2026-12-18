@@ -60,6 +60,7 @@ import { chunkTabularKnowledgeText, KNOWLEDGE_CSV_MEDIA_TYPE, KNOWLEDGE_XLSX_MED
 import type { KnowledgePageLocation, KnowledgeSource, UploadKnowledgeDocumentInput } from "./types.js";
 import { sourcesForAttempts } from "./knowledge-attempts.js";
 import { appendKnowledgeSources } from "./knowledge-citations.js";
+import { parseStrictJsonText } from "./strict-json.js";
 import { BusinessInputValidationError, businessOutputContractDescriptor, businessOutputSystemPrompt, normalizeBusinessInputContract,
   normalizeBusinessOutputContract, reportEvidenceContext, tableSearchInput, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
 import { tableDocuments } from "./business-report-inventory.js";
@@ -13646,6 +13647,7 @@ export class AgatStore {
             r.id AS run_id,
             r.name AS run_name,
             r.input AS run_input,
+            pi.id AS lease_instance_id,
             pi.graph_json AS process_graph_json,
             pi.process_id AS instance_process_id,
             pi.process_version AS instance_process_version,
@@ -13802,6 +13804,14 @@ export class AgatStore {
         return true;
       });
       if (!candidate) return null;
+      if (candidate.lease_instance_id && candidate.stage_kind !== "compensation") {
+        const graph = parseJson<ProcessGraph>(candidate.process_graph_json, {nodes: [], edges: []});
+        const problem = this.storedContractFailure(String(candidate.run_id), graph, String(candidate.run_input));
+        if (problem) {
+          this.failProcessInstance(String(candidate.lease_instance_id), String(candidate.run_id), problem);
+          return null;
+        }
+      }
       const sanitization = this.processSanitizationState(String(candidate.run_id));
       if (sanitization) candidate.run_input = sanitization.sanitizedInput;
       const routingDecision = selectedRouting as ModelRoutingDecision | null;
@@ -14356,6 +14366,35 @@ export class AgatStore {
       // Admit the terminal transition under the row lock, before artifacts or state writes.
       assertUnexpiredStageLease(stage);
       if (output.length > 900_000) throw new Error("Результат этапа превышает лимит 900000 символов");
+      const executingMcpCalls = Number((this.db.prepare(`
+        SELECT COUNT(*) AS count FROM mcp_tool_calls
+        WHERE lease_id = ? AND status = 'executing'
+      `).get(leaseId) as Row).count);
+      if (executingMcpCalls > 0) {
+        throw new Error("Нельзя завершить аренду, пока MCP-вызов ещё выполняется");
+      }
+      this.expireWaitingMcpCallsForLease(leaseId, "Lease завершён до получения approval");
+      const contractInstance = this.db.prepare(`
+        SELECT pi.id, pi.graph_json, pi.loop_counts_json, r.input
+        FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.run_id = ?
+      `).get(String(stage.run_id)) as Row | undefined;
+      const graph = contractInstance ? parseJson<ProcessGraph>(contractInstance.graph_json, {nodes: [], edges: []}) : undefined;
+      const contractNode = graph?.nodes.find(node => node.id === stage.process_node_id);
+      const problem = contractInstance && graph
+        ? this.storedContractFailure(String(stage.run_id), graph, String(contractInstance.input)) : null;
+      if (contractInstance && problem && stage.stage_kind !== "compensation") {
+        // An older coordinator may already have dispatched this HTTP request. Preserve
+        // its configured undo operation, but never publish artifacts or take the next edge.
+        if (stage.stage_kind === "http" && contractNode?.type === "http") {
+          this.armProcessCompensation(contractInstance, stage, contractNode, output);
+        }
+        this.failProcessInstance(String(contractInstance.id), String(stage.run_id), problem);
+        outputRejected = true;
+        completedRunId = String(stage.run_id);
+        const parent = this.db.prepare("SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?")
+          .get(String(contractInstance.id)) as Row | undefined;
+        return {runCompleted: false, processInstanceId: String(parent?.parent_instance_id ?? contractInstance.id)};
+      }
       const shadowActivity = parseJson<Record<string, unknown>>(stage.activity_json, {});
       if (shadowActivity.dataPhase === "classify") {
         const verdict = this.dataPolicies.completeClassification(String(stage.run_id), leaseId, output);
@@ -14372,26 +14411,11 @@ export class AgatStore {
         this.addDecisionShadowEvent(String(stage.run_id), String(stage.id), nodeId,
           shadowActivity.decisionShadowObservation as DecisionShadowObservation);
       }
-      const executingMcpCalls = Number((this.db.prepare(`
-        SELECT COUNT(*) AS count FROM mcp_tool_calls
-        WHERE lease_id = ? AND status = 'executing'
-      `).get(leaseId) as Row).count);
-      if (executingMcpCalls > 0) {
-        throw new Error("Нельзя завершить аренду, пока MCP-вызов ещё выполняется");
-      }
-      this.expireWaitingMcpCallsForLease(leaseId, "Lease завершён до получения approval");
       completedRunId = String(stage.run_id);
       const snapshot = parseAgentSnapshot(stage.agent_snapshot_json);
       if (snapshot) stage.agent_name = snapshot.name;
       const timestamp = nowIso();
 
-      const contractInstance = this.db.prepare(`
-        SELECT pi.id, pi.graph_json FROM process_instances pi WHERE pi.run_id = ?
-      `).get(String(stage.run_id)) as Row | undefined;
-      const contractNode = contractInstance
-        ? parseJson<ProcessGraph>(contractInstance.graph_json, { nodes: [], edges: [] }).nodes
-          .find((node) => node.id === stage.process_node_id)
-        : undefined;
       const selectedOutputContract = contractNode?.config.outputContract
         ?? (shadowActivity.businessOutputContract as { id?: unknown } | undefined)?.id;
       if (selectedOutputContract !== undefined) {
@@ -14452,11 +14476,11 @@ export class AgatStore {
         SELECT t.id FROM a2a_tasks t JOIN a2a_endpoints e ON e.id = t.endpoint_id
         WHERE t.run_id = ? AND e.file_artifacts_enabled = 1 LIMIT 1
       `).get(String(stage.run_id)));
-      if (artifactDestination) {
+      if (!problem && artifactDestination) {
         this.persistStageOutputArtifact(stage, output);
         storedArtifacts += 1;
       }
-      if (artifactDestination || a2aFileOutput) {
+      if (!problem && (artifactDestination || a2aFileOutput)) {
         storedArtifacts += this.persistWorkerArtifacts(stage, workerArtifacts);
       }
       this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "stage.completed", "Этап завершён", {
@@ -17290,6 +17314,41 @@ export class AgatStore {
     return files;
   }
 
+  // A rolling upgrade can leave requests queued, leased or waiting for a decision.
+  // Old coordinators also accepted duplicate keys in structured answers. Only
+  // completed contract steps are JSON here. Ordinary drafts must stay text.
+  private storedContractFailure(runId: string, graph: ProcessGraph, input: string): string | null {
+    const contract = graph.nodes.find(node => node.type === "start")?.config.inputContract;
+    if (contract !== undefined) {
+      try { validateBusinessReportInput(input, contract); }
+      catch (error) {
+        const reason = error instanceof BusinessInputValidationError ? error.message : "Контракт входных данных: validator_unavailable";
+        return reason + ". Проверьте запрос и создайте новый запуск.";
+      }
+    }
+    const nodes = graph.nodes.filter(node => node.config.outputContract).map(node => node.id);
+    if (!nodes.length) return null;
+    // Positions are unique within a run. Fetch only one bounded report at a time
+    // so an otherwise valid chain cannot exceed the PostgreSQL response budget.
+    const next = this.db.prepare(`
+      SELECT position, CASE WHEN status = 'completed' THEN output END AS output, status
+      FROM stages WHERE run_id = ? AND position > ? AND stage_kind = 'agent'
+        AND (status = 'completed' OR (status = 'failed' AND output IS NOT NULL))
+        AND process_node_id IN (${nodes.map(() => "?").join(",")})
+      ORDER BY position LIMIT 1
+    `);
+    let after = -1;
+    for (;;) {
+      const row = next.get(runId, after, ...nodes) as Row | undefined;
+      if (!row) return null;
+      // A failed contract step can still have an outstanding HTTP compensation.
+      if (row.status === "failed") return "Проверка бизнес-результата не пройдена.";
+      try { parseStrictJsonText(typeof row.output === "string" ? row.output : ""); }
+      catch { return "Контракт бизнес-результата: invalid_json. Проверьте ответ и создайте новый запуск."; }
+      after = Number(row.position);
+    }
+  }
+
   private advanceProcessToken(
     instanceId: string,
     tokenId: string,
@@ -17310,6 +17369,11 @@ export class AgatStore {
     const loopCounts = parseJson<Record<string, number>>(instance.loop_counts_json, {});
     const runId = String(instance.run_id);
     const run = this.db.prepare("SELECT input, artifact_path, result_destination FROM runs WHERE id = ?").get(runId) as Row;
+    const problem = this.storedContractFailure(runId, graph, String(run.input));
+    if (problem) {
+      this.failProcessInstance(instanceId, runId, problem);
+      return false;
+    }
     const expressionContext = () => ({
       input: this.processSanitizationState(runId)?.sanitizedInput ?? String(run.input),
       lastOutput,

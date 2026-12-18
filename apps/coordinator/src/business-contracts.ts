@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Ajv, type ErrorObject } from "ajv";
 import { distinctTableSelectors, normalizeLabel, tableReportError, tableReportEvidence,
   type TableComparison, type TableEvidence, type TableInventory } from "./business-report-table.js";
+import { parseStrictJsonText } from "./strict-json.js";
 import type { KnowledgeSource } from "./types.js";
 
 export const BUSINESS_REPORT_CONTRACT = "business-report.v1" as const;
@@ -159,7 +160,7 @@ export class BusinessInputValidationError extends Error {
 export function validateBusinessReportInput(input: string, contract: BusinessInputContract = BUSINESS_REPORT_INPUT_CONTRACT) {
   if (Buffer.byteLength(input, "utf8") > 100_000) throw new BusinessInputValidationError("input_too_large");
   let value: unknown;
-  try { value = JSON.parse(input); } catch { throw new BusinessInputValidationError("invalid_json"); }
+  try { value = parseStrictJsonText(input); } catch { throw new BusinessInputValidationError("invalid_json"); }
   const { validate, schemaSha256 } = inputContracts[normalizeBusinessInputContract(contract)];
   if (!validate(value) || (contract === TABLE_REPORT_INPUT_CONTRACT
     && !distinctTableSelectors((value as { table: TableComparison }).table))) throw new BusinessInputValidationError("schema_invalid");
@@ -176,7 +177,12 @@ export function tableSearchInput(contract: BusinessInputContract | undefined, in
 export function reportEvidenceContext(contract: BusinessInputContract | undefined, input: string, sources: readonly KnowledgeSource[],
   inventory?: TableInventory)
   : Pick<BusinessValidationContext, "scopedMarkers" | "tableEvidence"> {
-  if (contract === undefined || contract === BUSINESS_REPORT_INPUT_CONTRACT) return {};
+  if (contract === undefined) return {};
+  if (contract === BUSINESS_REPORT_INPUT_CONTRACT) {
+    // A run accepted before strict parsing still needs an unambiguous request.
+    validateBusinessReportInput(input, contract);
+    return {};
+  }
   if (contract === SCOPED_REPORT_INPUT_CONTRACT) return { scopedMarkers: scopedReportMarkers(input, sources) };
   validateBusinessReportInput(input, contract);
   return { tableEvidence: tableReportEvidence((JSON.parse(input) as { table: TableComparison }).table, sources, inventory) };
@@ -234,7 +240,7 @@ export function validateBusinessReportOutput(output: string, context: BusinessVa
   const fail = (code: string) => ({ ...receipt, codes: [code] });
   if (Buffer.byteLength(output, "utf8") > 200_000) return fail("output_too_large");
   let value: unknown;
-  try { value = JSON.parse(output); } catch { return fail("invalid_json"); }
+  try { value = parseStrictJsonText(output); } catch { return fail("invalid_json"); }
   if (!validateSchema(value)) {
     const issue = schemaIssue(validateSchema.errors?.[0]);
     if (issue) receipt.schemaIssue = issue;

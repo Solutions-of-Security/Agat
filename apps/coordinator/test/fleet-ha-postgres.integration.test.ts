@@ -1324,6 +1324,151 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("resumes completed contract outputs exceeding 1 MiB in total through a bounded PostgreSQL bridge", () => {
+    const project = "reports-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-report-page-"));
+    const options = storeOptions(project, dir);
+    const db = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    let workerId: string | undefined;
+    try {
+      db.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const model = project;
+      const agent = db.createAgent({name: "Writer", role: "Writer", systemPrompt: "Write a report", model}, project);
+      const collection = String(db.createKnowledgeCollection({name: "Totals", embeddingModel: model}, project).id);
+      db.ingestKnowledgeDocument(collection, {name: "July", content: "July had ten requests."}, project);
+      const worker = db.registerNode({enrollmentToken: "test", platform: "test", name: model, models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const job = db.leaseKnowledgeEmbedding(worker.id)!;
+      db.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      const position = {x: 0, y: 0};
+      const nodes = [
+        {id: "start", type: "start" as const, name: "Start", position, config: {}},
+        ...Array.from({length: 6}, (_, i) => ({id: "report-" + i, name: "Report " + i, type: "agent" as const, position,
+          config: {agentId: String(agent.id), outputContract: "business-report.v1" as const}})),
+        {id: "end", type: "end" as const, name: "End", position, config: {}},
+      ];
+      const edges = nodes.slice(1).map(({id}, i) => ({id: "e" + i, source: nodes[i]!.id, target: id, branch: "default" as const}));
+      const process = db.createProcess({name: "Large reports", graph: {nodes, edges, requiredKnowledgeCollectionIds: [collection]}}, project);
+      db.publishProcess(String(process.id), project);
+      const instance = db.startProcess(String(process.id), {input: "Describe July", startMode: "queue"}, project)!;
+      const output = JSON.stringify({schemaVersion: "business-report.v1", status: "ready", summary: "July",
+        claims: [{id: "july", text: "Ten requests", sourceRefs: ["K1"]}], calculations: [], artifactRefs: [],
+        limitations: Array.from({length: 24}, (_, i) => String(i) + "a".repeat(7520))});
+      assert.ok(Buffer.byteLength(output) * 6 > 1_048_576);
+      for (let i = 0; i < 6; i++) {
+        const lease = db.leaseNext(worker.id)!;
+        assert.equal(lease.stage.processNodeId, "report-" + i);
+        if (i === 0) {
+          const {hits} = db.searchKnowledge(worker.id, lease.leaseId, {
+            queries: [{embeddingModel: model, collectionIds: [collection], topK: 1, vector: [1, 0]}],
+          });
+          assert.equal(hits[0]?.marker, "K1");
+        }
+        assert.equal(db.completeLease(worker.id, lease.leaseId, output).runCompleted, i === 5);
+      }
+      assert.equal(db.db.prepare("SELECT status FROM runs WHERE id = ?").get(String(instance.runId))?.status, "completed");
+    } finally {
+      if (workerId) db.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      db.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("finishes compensation without fetching an oversized rejected report over a 1 MiB bridge", () => {
+    const project = "undo-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-report-undo-"));
+    const options = storeOptions(project, dir);
+    const db = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    let workerId: string | undefined;
+    try {
+      db.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const agent = db.createAgent({name: "Check", role: "Check", systemPrompt: "Review", model: project}, project);
+      const worker = db.registerNode({enrollmentToken: "test", platform: "test", name: project, models: [project],
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const position = {x: 0, y: 0};
+      const request = {method: "POST" as const, url: "https://example.test/orders", headers: {}, body: "{}", timeoutSeconds: 10};
+      const nodes = [
+        {id: "start", type: "start" as const, name: "Start", position, config: {}},
+        {id: "create", type: "http" as const, name: "Create", position,
+          config: {...request, compensation: {...request, url: request.url + "/undo"}}},
+        {id: "review", type: "agent" as const, name: "Review", position,
+          config: {agentId: String(agent.id), outputContract: "business-report.v1" as const}},
+        {id: "end", type: "end" as const, name: "End", position, config: {}},
+      ];
+      const edges = nodes.slice(1).map(({id}, i) => ({id: "e" + i, source: nodes[i]!.id, target: id, branch: "default" as const}));
+      const process = db.createProcess({name: "Undo", graph: {nodes, edges}}, project);
+      db.publishProcess(String(process.id), project);
+      for (const oversized of [true, false]) {
+        const instance = db.startProcess(String(process.id), {input: "Check", startMode: "queue", resultDestination: "artifacts"}, project)!;
+        const runId = String(instance.runId);
+        db.completeLease(worker.id, db.leaseNext(worker.id)!.leaseId, "done");
+        const before = db.listRunArtifacts(runId).length;
+        const review = db.leaseNext(worker.id)!;
+        assert.equal(review.stage.processNodeId, "review");
+        if (oversized) db.completeLease(worker.id, review.leaseId, "я".repeat(524_278));
+        else {
+          db.db.prepare("UPDATE stages SET max_attempts = 1 WHERE id = ?").run(review.stage.id);
+          db.failLease(worker.id, review.leaseId, "offline");
+        }
+        const undo = db.leaseNext(worker.id)!;
+        assert.equal(undo.activity?.request.url, request.url + "/undo");
+        db.completeLease(worker.id, undo.leaseId, "undone");
+        assert.equal(db.db.prepare("SELECT status FROM runs WHERE id = ?").get(runId)?.status, "failed");
+        assert.equal(db.listRunArtifacts(runId).length, before + (oversized ? 0 : 1));
+      }
+    } finally {
+      if (workerId) db.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      db.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("rejects an ambiguous v2 report request before a second replica can lease or finish the researcher", () => {
+    const suffix = randomUUID().slice(0, 8), project = "strict-" + suffix;
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-strict-"));
+    const first = store(project + "-a", artifacts), second = store(project + "-b", artifacts);
+    let workerId: string | undefined;
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const pack = getInternalReportPack(2), model = "report-" + suffix;
+      const collection = String(first.createKnowledgeCollection({ name: model, embeddingModel: model }, project).id);
+      first.ingestKnowledgeDocument(collection, {name: "Totals", content: "July 100 requests and August 120 requests."}, project);
+      const worker = first.registerNode({enrollmentToken: "test", name: model, platform: "test", models: [model],
+        embeddingModels: [model], region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      for (let job = first.leaseKnowledgeEmbedding(worker.id); job; job = first.leaseKnowledgeEmbedding(worker.id)) {
+        first.completeKnowledgeEmbedding(worker.id, job.leaseId, job.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+      }
+      const installed = first.installProcessPack(pack.id, {model, version: 2, manifestSha256: pack.manifestSha256,
+        knowledgeCollectionIds: [collection]}, project).installation!;
+      for (const leased of [false, true]) {
+        const instance = first.startProcess(installed.processId, {
+          input: pack.sample.input, startMode: "queue", resultDestination: "artifacts",
+        }, project)!;
+        const runId = String(instance.runId);
+        const lease = leased ? first.leaseNext(worker.id) : null;
+        if (leased) assert.equal(lease?.run.id, runId);
+        const steps = () => first.db.prepare("SELECT process_node_id, status FROM stages WHERE run_id = ? ORDER BY position")
+          .all(runId).map(row => [row.process_node_id, row.status]);
+        assert.deepEqual(steps(), [["researcher-input", "completed"], ["researcher", leased ? "running" : "queued"]]);
+        assert.deepEqual(first.listRunArtifacts(runId), []);
+        // Simulate an in-flight request accepted by the earlier parser.
+        first.db.prepare("UPDATE runs SET input = ? WHERE id = ?")
+          .run(pack.sample.input.replace("{", '{"question":"different",'), runId);
+        if (lease) second.completeLease(worker.id, lease.leaseId, "discard", [{name: "unused.txt", content: "discard"}]);
+        else assert.equal(second.leaseNext(worker.id), null);
+        const stopped = first.getRun(runId, project)!;
+        assert.equal(stopped.status, "failed");
+        assert.deepEqual(steps(), [["researcher-input", "completed"], ["researcher", "failed"]]);
+        assert.deepEqual(first.listRunArtifacts(runId), []);
+        assert.match(String(second.getProcessInstance(String(instance.id), project)?.error), /invalid_json/);
+      }
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(artifacts, {recursive: true, force: true});
+    }
+  });
+
   it("serializes report completion and cancellation on two replicas without changing a terminal fact", async () => {
     const suffix = randomUUID().slice(0, 8), project = "terminal-" + suffix, token = randomUUID(), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-terminal-"));

@@ -17,6 +17,18 @@ The bundled draft-07 JSON Schema is in
 object requires `schemaVersion`, `status`, `summary`, `claims`, `calculations`,
 `artifactRefs` and `limitations`. Unknown properties, implicit conversions, Markdown
 fences, non-finite numbers and outputs over 200,000 UTF-8 bytes are rejected.
+The parser rejects duplicate field names at any depth, including names written
+using equivalent Unicode escapes. It also rejects unpaired surrogates. A second
+`status` cannot silently turn a refusal into a ready result. These errors yield
+`invalid_json` before the schema or arithmetic checks and are also rejected
+when regenerating Markdown from JSON. Exporting DOCX or PDF from previously
+saved Markdown does not parse the original JSON again. Before a running process
+issues or completes an ordinary lease or resumes a token, the coordinator checks
+the JSON syntax and key uniqueness of completed contract stages in that run.
+This catches ambiguous answers that an older version accepted before a human
+decision. Ordinary text drafts are exempt from this check. It does not repeat
+the full evidence review or modify a completed run.
+
 Arrays and individual strings have bounded sizes. Users select a supported contract
 ID rather than submitting arbitrary schemas or remote references.
 
