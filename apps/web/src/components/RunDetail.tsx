@@ -438,7 +438,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
           </p>
         ) : null}
         {migratedSnapshot ? <p className="evaluation-note evaluation-note--warn">Legacy stage был зафиксирован при миграции; snapshot мог быть создан позже исходного выполнения.</p> : null}
-        <p className="evaluation-note">External tool results не считаются детерминированными; process/HTTP replay намеренно запрещён.</p>
+        <p className="evaluation-note">При повторе цепочки агентам доступны только инструменты MCP для чтения. Ответы модели и внешних источников могут измениться.</p>
       </div>
 
       {golden ? (
@@ -520,6 +520,7 @@ interface RunDetailProps {
   visible: boolean;
   collections: KnowledgeCollection[];
   canManageSources: boolean;
+  mcpEnabled: boolean;
   projectId?: string;
   staleMessage?: string | undefined;
   onRefresh?: () => void;
@@ -560,6 +561,7 @@ export function RunDetail({
   visible,
   collections,
   canManageSources,
+  mcpEnabled,
   projectId = "default",
   staleMessage,
   onRefresh,
@@ -916,7 +918,7 @@ export function RunDetail({
             </button>
           ) : null}
           {!replayBlock ? (
-            <button className={`button ${result && detailedRun.status === "completed" ? "button--secondary" : "button--primary"}`} type="button" disabled={busy} onClick={() => void repeatRun()}>
+            <button className={`button ${result && detailedRun.status === "completed" ? "button--secondary" : "button--primary"}`} type="button" disabled={busy} aria-describedby={mcpEnabled ? "run-replay-policy" : undefined} onClick={() => void repeatRun()}>
               <Icon name="repeat" size={17} />{busy ? "Создаём…" : "Повторить"}
             </button>
           ) : terminal ? (
@@ -937,6 +939,9 @@ export function RunDetail({
             ? "Если прервать процесс безопасно, остановите ожидающий запуск."
             : "Отмену ожидающего запуска согласуйте с оператором."}
         </p> : null}
+        {!replayBlock && mcpEnabled ? (
+          <p className="run-summary__reason" id="run-replay-policy">При повторе агенту доступны только инструменты MCP для чтения.</p>
+        ) : null}
         {terminal && replayBlock ? (
           <p className="run-summary__reason" id="run-replay-reason">
             {replayBlock}

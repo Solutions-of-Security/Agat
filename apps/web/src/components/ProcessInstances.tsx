@@ -1,3 +1,4 @@
+import { useId, useState } from "react";
 import type { ProcessInstance, RunStatus } from "../types";
 import { Icon } from "./Icon";
 
@@ -48,7 +49,7 @@ interface ProcessInstancesProps {
   onSelect?: (instance: ProcessInstance) => void;
   onOpenRun: (runId: string) => void;
   onCancel: (instanceId: string) => void;
-  onReplay: (instanceId: string, mode: "safe" | "live") => void;
+  onReplay: (instanceId: string, mode: "safe" | "live") => Promise<void>;
 }
 
 export function ProcessInstances({
@@ -60,6 +61,17 @@ export function ProcessInstances({
   onCancel,
   onReplay,
 }: ProcessInstancesProps) {
+  const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
+  const failureId = useId();
+  async function repeat(id: string) {
+    setFailure(null);
+    try {
+      await onReplay(id, "safe");
+    } catch (error) {
+      setFailure({id, message: error instanceof Error ? error.message : "Не удалось повторить экземпляр процесса"});
+    }
+  }
+
   return (
     <section className="process-instances">
       <header>
@@ -75,19 +87,20 @@ export function ProcessInstances({
         <div className="process-instances__table-wrap">
           <table className="process-instances__table">
             <thead>
-              <tr><th>Экземпляр</th><th>Версия</th><th>Runtime</th><th>Статус</th><th>Текущий шаг</th><th>Итерация</th><th>Длительность</th><th /></tr>
+              <tr><th>Экземпляр</th><th>Версия</th><th>Среда</th><th>Статус</th><th>Текущий шаг</th><th>Итерация</th><th>Длительность</th><th /></tr>
             </thead>
-            <tbody>
-              {instances.map((instance) => {
-                const active = ["queued", "running", "waiting_approval", "waiting_external", "compensating"].includes(instance.status);
-                const workflowUrl = temporalWorkflowUrl(instance);
-                return (
-                  <tr className={instance.id === selectedInstanceId ? "is-selected" : ""} key={instance.id}>
+            {instances.map((instance) => {
+              const cancellable = ["queued", "running", "waiting_approval", "waiting_external"].includes(instance.status);
+              const terminal = ["completed", "failed", "cancelled"].includes(instance.status);
+              const workflowUrl = temporalWorkflowUrl(instance);
+              return (
+                <tbody key={instance.id}>
+                  <tr className={instance.id === selectedInstanceId ? "is-selected" : ""}>
                     <td>
                       <button type="button" onClick={() => onSelect ? onSelect(instance) : onOpenRun(instance.runId)}>{shortInstanceId(instance)}</button>
                     </td>
-                    <td className="mono">v{instance.processVersion}</td>
-                    <td>
+                    <td data-label="Версия" className="mono">v{instance.processVersion}</td>
+                    <td data-label="Среда">
                       {workflowUrl ? (
                         <a
                           className="process-runtime process-runtime--temporal"
@@ -103,41 +116,45 @@ export function ProcessInstances({
                       )}
                     </td>
                     <td><span className={`run-status run-status--${instance.status}`}><i className="run-status__dot" />{statusLabels[instance.status]}</span></td>
-                    <td>
+                    <td data-label="Текущий шаг">
                       {instance.activeNodes?.length > 1
                         ? `${instance.activeNodes.length} параллельных шага`
                         : instance.pendingSignals?.[0]
                           ? `Signal: ${instance.pendingSignals[0].name}`
                           : instance.currentNode?.name ?? "—"}
                     </td>
-                    <td className="mono">{instance.maxIterations ? `${instance.currentIteration} / ${instance.maxIterations}` : "—"}</td>
-                    <td className="mono">{duration(instance)}</td>
+                    <td data-label="Итерация" className="mono">{instance.maxIterations ? `${instance.currentIteration} / ${instance.maxIterations}` : "—"}</td>
+                    <td data-label="Длительность" className="mono">{duration(instance)}</td>
                     <td>
-                      {active ? (
-                        <button
-                          className="row-open"
-                          type="button"
-                          disabled={busy}
-                          onClick={() => onCancel(instance.id)}
-                          aria-label={`Остановить ${shortInstanceId(instance)}`}
-                        >
-                          <Icon name="close" size={16} />
+                      <span className="process-instance-actions">
+                        {cancellable && (
+                          <button className="row-open" type="button" disabled={busy} onClick={() => onCancel(instance.id)}
+                            aria-label={`Остановить ${shortInstanceId(instance)}`} title="Остановить">
+                            <Icon name="close" size={16} /><span>Остановить</span>
+                          </button>
+                        )}
+                        {terminal && (
+                          <button className="row-open" type="button" disabled={busy} onClick={() => void repeat(instance.id)}
+                            aria-label="Безопасно повторить экземпляр" title="Безопасно повторить экземпляр"
+                            aria-describedby={failure?.id === instance.id ? failureId : undefined}>
+                            <Icon name="repeat" size={15} /><span>Повторить</span>
+                          </button>
+                        )}
+                        <button className="row-open" type="button" onClick={() => onOpenRun(instance.runId)}
+                          aria-label="Открыть запуск" title="Открыть запуск">
+                          <Icon name="chevron" size={16} /><span>Открыть</span>
                         </button>
-                      ) : (
-                        <span className="process-instance-actions">
-                          <button className="row-open" type="button" disabled={busy} onClick={() => onReplay(instance.id, "safe")} aria-label="Безопасно повторить экземпляр" title="Safe replay">
-                            <Icon name="repeat" size={15} />
-                          </button>
-                          <button className="row-open" type="button" onClick={() => onOpenRun(instance.runId)} aria-label="Открыть запуск">
-                            <Icon name="chevron" size={16} />
-                          </button>
-                        </span>
-                      )}
+                      </span>
                     </td>
                   </tr>
-                );
-              })}
-            </tbody>
+                  {failure?.id === instance.id && (
+                    <tr className="process-replay-error">
+                      <td colSpan={8}><div id={failureId} role="alert">{failure.message}</div></td>
+                    </tr>
+                  )}
+                </tbody>
+              );
+            })}
           </table>
         </div>
       )}

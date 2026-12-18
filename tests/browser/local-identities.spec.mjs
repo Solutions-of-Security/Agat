@@ -139,7 +139,20 @@ test("local identity login, access management, restart and logout on desktop/mob
     const logout = page.getByRole("button", {name: "Выйти", exact: true});
     if (!await logout.isVisible()) await page.getByLabel("Открыть меню профиля").click();
     await logout.click();
+    const job = store.createProcess({name: "Ограниченный ключ", graph: {
+      nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+        {id: "end", type: "end", name: "End", position: {x: 200, y: 0}, config: {}}],
+      edges: [{id: "edge", source: "start", target: "end", branch: "default"}],
+    }}, "alpha");
+    store.publishProcess(job.id, "alpha");
+    withLocalIdentityScope(() => {
+      enterLocalIdentity(identities.verify(owner.token));
+      store.startProcess(job.id, {input: "Просмотр"}, "alpha");
+    });
     await login(designToken);
+    await page.goto(origin + "/#processes?processId=" + job.id + "&tab=executions");
+    await expect(page.getByRole("button", {name: "Безопасно повторить экземпляр"})).toBeDisabled();
+    await expect(page.getByRole("button", {name: "Открыть запуск", exact: true})).toBeEnabled();
     await page.goto(origin + "/#runs/" + blocked.id);
     await expect(summary).toContainText("Для повтора нужно право запуска задач в этом проекте.");
     await expect(repeat).toBeDisabled();
@@ -196,6 +209,7 @@ test("local identity login, access management, restart and logout on desktop/mob
     await page.getByText("Технические детали", {exact: true}).click();
     await page.getByText("Replay / Eval", {exact: false}).first().click();
     await expect(page.locator(".replay-card")).toContainText("Для повтора нужно право запуска задач в этом проекте.");
+    await expect(page.getByText(/При повторе цепочки агентам доступны только инструменты MCP для чтения/)).toBeVisible();
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(openedAt);
     identities.updatePrincipal(operator.subject, {projectIds: ["beta"]});
     await expect(page.getByRole("heading", {name: "Вход в Агат"})).toBeVisible({timeout: 22000});

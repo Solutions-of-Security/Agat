@@ -240,6 +240,14 @@ type McpLeaseCandidate = McpLeaseTool & { contractSha256: string };
 type McpLeaseGrant = Pick<McpLeaseCandidate, "contractSha256" | "requiredApprovals" | "riskTier">;
 type McpLeaseBinding = { leaseId: string; offerSha256: string; contracts: Record<string, McpLeaseGrant> };
 
+// A comparison or manual replay is not permission to repeat an external write.
+// Check both the offer and admission, including leases issued before an upgrade.
+const MCP_REPLAY_DENIED = "В повторе доступны только инструменты MCP для чтения";
+
+function allowedReplayTool(run: Row, tool: Pick<McpLeaseTool, "risk">): boolean {
+  return (run.replay_of_run_id == null && run.process_replay_mode !== "safe") || tool.risk === "read";
+}
+
 function canOfferMcp(graph: ProcessGraph): boolean {
   return !graph.dataPolicy && graph.mcpToolAllowlist?.length !== 0;
 }
@@ -5998,7 +6006,7 @@ export class AgatStore {
   private activeMcpStage(nodeId: string, leaseId: string, lock = false): Row | null {
     const stage = this.db.prepare(`
       SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, s.lease_expires_at, s.mcp_lease_json,
-        r.project_id, pi.graph_json AS process_graph_json
+        r.project_id, r.replay_of_run_id, pi.replay_mode AS process_replay_mode, pi.graph_json AS process_graph_json
       FROM stages s JOIN runs r ON r.id = s.run_id
       LEFT JOIN process_instances pi ON pi.run_id = r.id
       WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running' AND s.lease_expires_at > ?
@@ -6010,7 +6018,7 @@ export class AgatStore {
   }
 
   private currentMcpLeaseTool(nodeId: string, leaseId: string, publicName: string, stage = this.activeMcpStage(nodeId, leaseId)): {
-    resolved: ResolvedMcpLeaseTool; pinned: boolean;
+    resolved: ResolvedMcpLeaseTool; pinned: boolean; replayBlocked: boolean;
   } | null {
     if (!stage) return null;
     const graph = parseJson<ProcessGraph>(stage.process_graph_json, { nodes: [], edges: [] });
@@ -6030,7 +6038,8 @@ export class AgatStore {
       if (server.credentialId && (!server.credential || server.credential.updatedAt !== serverDto.credentialUpdatedAt)) return null;
       const lease = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
       const grant = lease?.leaseId === leaseId ? lease.contracts?.[publicName] : undefined;
-      const pinned = !!grant && [0, 1, 2].includes(grant.requiredApprovals) &&
+      const replayBlocked = !allowedReplayTool(stage, tool);
+      const pinned = !!grant && !replayBlocked && [0, 1, 2].includes(grant.requiredApprovals) &&
         ["low", "elevated", "high", "critical"].includes(grant.riskTier) &&
         grant.contractSha256 === mcpToolContract(serverDto, tool);
       const decision = mcpLeaseDecision(tool.decision, pinned ? grant : undefined);
@@ -6048,7 +6057,7 @@ export class AgatStore {
         policy: decision.effect,
         decision,
       };
-      return { resolved, pinned };
+      return { resolved, pinned, replayBlocked };
     }
     return null;
   }
@@ -6315,6 +6324,16 @@ export class AgatStore {
       this.ensureNewMcpVote(callId, actor);
       const timestamp = nowIso();
       if (!this.mcpWindowsValidAt(row, timestamp)) return null;
+      if (current.replayBlocked) {
+        this.db.prepare(`
+          UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'waiting_approval'
+        `).run(MCP_REPLAY_DENIED, timestamp, timestamp, callId);
+        this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "error", "mcp.call.replay_blocked",
+          MCP_REPLAY_DENIED, { callId, tool: resolved.publicName });
+        const rejected = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
+        return { call: this.mcpCallResponse(rejected, false), execution: null };
+      }
       const profileChanged = !mcpExecutableProfileMatches(row, resolved) || (!pinned && row.risk === resolved.risk);
       if (profileChanged || row.risk !== resolved.risk) {
         const field = profileChanged ? "tool profile" : "tool risk";
@@ -6548,7 +6567,8 @@ export class AgatStore {
     const row = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
       .get(callId) as Row | undefined;
     if (!row) throw new Error("MCP-вызов больше не разрешён к выполнению");
-    const resolved = this.resolveMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    const resolved = current?.pinned ? current.resolved : null;
     const approvalCount = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM mcp_tool_call_approvals WHERE call_id = ? AND decision = 'approve'
     `).get(callId) as Row).count);
@@ -6558,7 +6578,7 @@ export class AgatStore {
         resolved.risk === "destructive" || resolved.decision.tier === "critical" ? 2 : 0,
       )
       : Number.POSITIVE_INFINITY;
-    const reason = !resolved
+    const reason = current?.replayBlocked ? MCP_REPLAY_DENIED : !resolved
       ? "MCP server/tool больше не доступен этой аренде"
       : row.risk !== resolved.risk
         ? "Класс риска изменён после создания вызова"
@@ -11361,26 +11381,40 @@ export class AgatStore {
     const blockers: ScenarioBlocker[] = [];
     const signatures: unknown[] = [];
     const notices: string[] = [];
-    if (!required.length) return { blockers, signatures, notices };
+    const blockedTools = new Set<string>();
+    if (!required.length) return { blockers, signatures, notices, blockedTools };
     const servers = this.listMcpServers(project);
-    for (const publicName of [...new Set(required)].sort()) {
-      const candidates = servers.filter((item) => (item.tools as McpCatalogTool[]).some((tool) => tool.publicName === publicName));
-      const server = candidates.find(item => item.enabled && item.lastError == null) ?? candidates[0];
+    type CatalogEntry = McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
+    const names = new Set(required);
+    const entries = new Map<string, { server: Record<string, unknown>; tool: CatalogEntry }>();
+    const connections = new Map<string, McpServerConnection | null>();
+    for (const server of servers) {
+      for (const tool of server.tools as CatalogEntry[]) {
+        if (!names.has(tool.publicName)) continue;
+        const previous = entries.get(tool.publicName)?.server;
+        if (!previous || ((!previous.enabled || previous.lastError != null) && server.enabled && server.lastError == null)) {
+          entries.set(tool.publicName, {server, tool});
+        }
+      }
+    }
+    for (const publicName of [...names].sort()) {
+      const entry = entries.get(publicName);
       // An unverified tool is absent from the catalog, but its existing server can still be fixed.
-      const matching = servers.filter((item) => publicName.startsWith(String(item.namespace) + "__"));
-      const recoveryServer = server ?? (matching.length === 1 ? matching[0] : undefined);
+      const matching = entry ? [] : servers.filter((item) => publicName.startsWith(String(item.namespace) + "__"));
+      const recoveryServer = entry?.server ?? (matching.length === 1 ? matching[0] : undefined);
       const target = { ...(recoveryServer ? { serverId: String(recoveryServer.id) } : {}), tool: publicName };
       const add = (code: string, category: ScenarioBlocker["category"], message: string, blocks: "queue" | "run" = "queue") => {
+        blockedTools.add(publicName);
         blockers.push({ code: `${code}:${publicName}`, category, blocks, message: `${publicName}: ${message}`, recovery: { label: `Настроить ${publicName}`, href: recoveryLink("tools", target) } });
       };
       if (!enabled) add("mcp_disabled", "tools", "MCP gateway выключен.");
-      if (!server) {
+      if (!entry) {
         if (recoveryServer?.requiresToolReview) add("tool_catalog", "tools", "сверьте описание и схему с исходным определением.");
         else if (recoveryServer && (recoveryServer.lastError || !recoveryServer.lastSyncAt)) add("tool_catalog", "tools", "проверьте и синхронизируйте существующий сервер.");
         else add("tool_missing", "tools", "инструмент отсутствует в каталоге проекта.");
         continue;
       }
-      const tool = (server.tools as Array<McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string }>).find((item) => item.publicName === publicName)!;
+      const { server, tool } = entry;
       if (!server.enabled) add("tool_disabled", "tools", "сервер отключён.");
       if (server.lastError != null) add("tool_catalog", "tools", "обновите каталог MCP после ошибки синхронизации.");
       if (server.transport !== "http" && sandbox !== undefined) {
@@ -11391,9 +11425,15 @@ export class AgatStore {
       else if (tool.policy === "deny") add("tool_denied", "tools", "действующая policy запрещает вызов.");
       if (server.lastError == null && server.transport === "http" && (!server.catalogExpiresAt || String(server.catalogExpiresAt) <= nowIso())) add("tool_catalog", "tools", "обновите недоступный или устаревший каталог.", "run");
       if (tool.policy === "approval") notices.push(`${publicName}: перед действием потребуется согласование (${tool.requiredApprovals}).`);
-      const credential = server.credentialId ? this.db.prepare("SELECT updated_at FROM credentials WHERE id = ? AND project_id = ?").get(String(server.credentialId), project) as Row | undefined : null;
       try {
-        const connection = this.getMcpServerConnection(String(server.id), project)!;
+        // Cache only inside this preflight. Even an unreadable connection fails closed for every tool.
+        const key = String(server.id);
+        if (!connections.has(key)) {
+          connections.set(key, null);
+          connections.set(key, this.getMcpServerConnection(key, project));
+        }
+        const connection = connections.get(key);
+        if (!connection) throw new Error("Сервер недоступен");
         if (connection.credentialId && !connection.credential) throw new Error("Credentials не найдены");
         scopedMcpServerCredential(connection, "tool", tool);
       } catch (error) {
@@ -11402,9 +11442,9 @@ export class AgatStore {
         add("tool_scope", "scopes", reason);
         blockers[blockers.length - 1]!.recovery = { label: `Исправить credentials ${publicName}`, href: recoveryLink("tools", { ...target, credentials: String(server.credentialId ?? "") }) };
       }
-      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId, credentialUpdatedAt: credential?.updated_at });
+      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt ?? undefined });
     }
-    return { blockers, signatures, notices };
+    return { blockers, signatures, notices, blockedTools };
   }
 
   getProcessPackInstallation(packId: string, projectId = "default", version?: number): ProcessPackInstallation | null {
@@ -12009,6 +12049,7 @@ export class AgatStore {
       runtime?: "database" | "temporal" | "embedded";
       replayOfInstanceId?: string | null;
       replayMode?: "safe" | "live";
+      replayTools?: Pick<ScenarioPreflightContext, "mcpEnabled" | "sandbox">;
       parentRunId?: string;
       files?: PreparedSanitizationFiles;
     },
@@ -12028,6 +12069,14 @@ export class AgatStore {
         .get(processId, version) as Row | undefined;
       if (!versionRow) throw new Error("Опубликованная версия процесса не найдена");
       const graph = parseJson<ProcessGraph>(versionRow.graph_json, { nodes: [], edges: [] });
+      if (options.replayMode === "safe" && graph.requiredTools?.length) {
+        const state = this.scenarioTools(graph.requiredTools, project, options.replayTools?.mcpEnabled ?? true,
+          options.replayTools?.sandbox ?? null);
+        if (state.blockers.length) throw new Error(`Безопасный повтор невозможен. ${state.blockers[0]!.message}`);
+        const tools = toolsForGraph(this.mcpLeaseTools(project), graph);
+        const missing = graph.requiredTools.find(name => !tools.some(tool => tool.publicName === name && tool.risk === "read"));
+        if (missing) throw new Error(`Безопасный повтор невозможен. Обязательный инструмент ${missing} недоступен для чтения. Проверьте доступ и назначение инструмента.`);
+      }
       if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined)) {
         throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
       }
@@ -12249,6 +12298,7 @@ export class AgatStore {
           runtime: this.temporalProcesses ? "temporal" : "database",
           replayOfInstanceId: instanceId,
           replayMode: mode,
+          replayTools: context,
           files: this.preparedProcessFiles(source),
         },
       );
@@ -13748,9 +13798,10 @@ export class AgatStore {
     return this.claimStage(EXECUTOR, "coordinator", true);
   }
 
-  leaseNext(nodeId: string, workerVersion = "unknown", mcpEnabled = true): LeasePayload | null {
+  leaseNext(nodeId: string, workerVersion = "unknown", mcpEnabled = true,
+    sandbox?: ScenarioPreflightContext["sandbox"]): LeasePayload | null {
     if (nodeId === EXECUTOR) return null;
-    return this.claimStage(nodeId, workerVersion, false, mcpEnabled);
+    return this.claimStage(nodeId, workerVersion, false, mcpEnabled, sandbox);
   }
 
   // Only the pinned, unprotected v1 graph provides this exact prefix. Mark
@@ -13795,7 +13846,8 @@ export class AgatStore {
     knowledge.reportHistorySha256 = sha256Text(JSON.stringify(history.map(item => [item.agentName, item.output])));
   }
 
-  private claimStage(nodeId: string, workerVersion: string, serverModel: boolean, mcpEnabled = false): LeasePayload | null {
+  private claimStage(nodeId: string, workerVersion: string, serverModel: boolean, mcpEnabled = false,
+    sandbox?: ScenarioPreflightContext["sandbox"]): LeasePayload | null {
     this.enforceRunIdentities();
     let startedLeaseId: string | null = null;
     try {
@@ -13842,6 +13894,7 @@ export class AgatStore {
             r.input AS run_input,
             r.replay_of_run_id,
             pi.id AS lease_instance_id,
+            pi.replay_mode AS process_replay_mode,
             pi.graph_json AS process_graph_json,
             pi.process_id AS instance_process_id,
             pi.process_version AS instance_process_version,
@@ -13943,7 +13996,8 @@ export class AgatStore {
         if (knowledge.some(collection => Number(collection.extraction_review) > 0)) return false;
         if (!this.workerEligibleForRollout(node, String(row.project_id))) return false;
         if (row.process_graph_json) {
-          if (this.scenarioTools(requiredTools, String(row.project_id), mcpEnabled).blockers.length) return false;
+          const readSandbox = row.process_replay_mode === "safe" ? sandbox ?? null : undefined;
+          if (this.scenarioTools(requiredTools, String(row.project_id), mcpEnabled, readSandbox).blockers.length) return false;
           if (needsQuery && knowledge.some(collection => !Number(collection.documents) || !Number(collection.chunks)
             || Number(collection.unready) > 0 || Number(collection.embedded) !== Number(collection.chunks))) return false;
         }
@@ -13966,7 +14020,14 @@ export class AgatStore {
         }
         if (!supportsAgentRuntime(snapshot, agentRuntimes, agentRuntimeProfiles)
           || !supportsAgentModels(pinnedAgentModels(snapshot), models)) return false;
-        selectedMcpTools = protectedState || !mcpEnabled ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json);
+        selectedMcpTools = protectedState || !mcpEnabled ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json)
+          .filter(tool => allowedReplayTool(row, tool));
+        if (row.process_replay_mode === "safe" && selectedMcpTools.length) {
+          // An optional tool with a stale grant should not prevent the rest of the replay.
+          const optional = selectedMcpTools.map(tool => tool.publicName).filter(name => !requiredTools.includes(name));
+          const {blockedTools} = this.scenarioTools(optional, String(row.project_id), mcpEnabled, sandbox ?? null);
+          selectedMcpTools = selectedMcpTools.filter(tool => !blockedTools.has(tool.publicName));
+        }
         if (requiredTools.some(name => !selectedMcpTools.some(tool => tool.publicName === name))) return false;
         if (hardwareAttestedEdge && selectedMcpTools.length > 0) return false;
         if (!modelRouterPolicy.enabled && !protectedState) return true;
@@ -15409,6 +15470,7 @@ export class AgatStore {
           });
           this.addEvent(replayId, null, null, "info", "run.replayed", "Создан воспроизводимый replay запуска", {
             sourceRunId: runId,
+            mcpAccess: "read_only",
             evaluationGroupId,
             variantName: variant.name,
             modelOverrides: variant.modelOverrides,

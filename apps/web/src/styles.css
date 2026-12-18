@@ -5475,8 +5475,6 @@ p {
   .process-library__list { max-height: 240px; }
   .process-inspector__body { padding: 11px; }
   .process-title-input { width: 240px; }
-  .process-instances__table th:nth-child(7),
-  .process-instances__table td:nth-child(7) { display: none; }
 }
 
 @media (max-width: 760px) {
@@ -5889,8 +5887,7 @@ p {
     flex: 1;
     min-height: 0;
   }
-  .process-library,
-  .process-instances { display: none; }
+  .process-library { display: none; }
   .process-canvas {
     position: absolute;
     inset: 0 0 70px;

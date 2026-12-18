@@ -544,13 +544,10 @@ export default function App() {
 
   async function replayProcessInstance(instanceId: string, mode: "safe" | "live") {
     setBusy(true);
-    setProcessError(null);
     try {
       const instance = await api.replayProcessInstance(instanceId, mode);
       await refresh();
       if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
-    } catch (requestError) {
-      setProcessError(requestError instanceof Error ? requestError.message : "Не удалось повторить экземпляр процесса");
     } finally {
       setBusy(false);
     }
@@ -781,7 +778,7 @@ export default function App() {
                 onPublish={publishProcess}
                 onStart={openStartProcessDialog}
                 onCancel={(instanceId) => void cancelProcessInstance(instanceId)}
-                onReplay={(instanceId, mode) => void replayProcessInstance(instanceId, mode)}
+                onReplay={replayProcessInstance}
                 onOpenRun={(runId) => void openRun(runId)}
                 onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
                 onChanged={refresh}

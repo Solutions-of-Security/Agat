@@ -96,7 +96,9 @@ Replay разрешён только если одновременно выпо�
 - все его stage имеют kind `agent`;
 - у каждого stage есть execution snapshot.
 
-Такой предел намеренно исключает повторное выполнение HTTP/process side effects. Agent может снова вызвать read-only web tools, но их ответы и состояние модели недетерминированы; replay означает одинаковый input/config manifest, а не побитово одинаковый output.
+В повторе цепочки агентов, в том числе при сравнении A/B, [шлюз MCP](./mcp-gateway.md#повтор-цепочки-агентов) допускает только инструменты чтения. Это ограничение действует и при повторе уже повторённого задания. В событии `run.replayed` записаны непосредственный источник `sourceRunId` и режим `mcpAccess: "read_only"`. Исторические события с прежних версий этого поля не имеют.
+
+Если внешний сервис принял запись, но ответ потерялся, сверьте состояние с владельцем сервиса. Повтор цепочки не подтверждает и не отменяет предыдущую запись. Модель и внешние источники могут вернуть другой ответ на те же входные данные.
 
 Ad-hoc replay переносит тот же список knowledge collection IDs. Содержимое collection остаётся управляемым live-ресурсом, поэтому изменённый документ может изменить ответ. Golden eval 0.8 отдельно фиксирует fingerprint collection settings, documents и chunk hashes в dataset version и блокирует запуск либо promotion при drift. Полный chunk text не дублируется в каждый run.
 
@@ -121,7 +123,7 @@ Content-Type: application/json
 }
 ```
 
-Новые runs получают точный исходный input, stage snapshots исходного запуска, отдельные trace IDs и общий `evaluationGroupId`. Approval выключен, destination принудительно равен `history`. `modelOverrides` может изменить только model pin известного snapshot-агента; prompt/runtime не меняются.
+Новые runs получают точный исходный input, stage snapshots исходного запуска, отдельные trace IDs и общий `evaluationGroupId`. Согласование самих этапов выключено. При чтении через MCP действуют требования политики, включая согласование инструментов. Результат сохраняется в истории (`history`). `modelOverrides` может изменить только model pin известного snapshot-агента; prompt/runtime не меняются.
 
 ## Eval comparison
 

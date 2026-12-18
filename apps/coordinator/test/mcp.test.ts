@@ -978,6 +978,111 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.outcome_unknown'").get()?.n, 1);
   });
 
+  it("never reissues a write to an agent replay after a timeout, including a comparison and replay of the replay", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool("status"), {name: "send", description: "Write", inputSchema: {type: "object", properties: {}}}];
+    await gateway.createServer({
+      name: "Sender", namespace: "sender", endpoint: "https://mcp.example/mcp", defaultPolicy: "auto", trustAnnotations: true,
+    }, "default");
+    const call = upstream.callTool.bind(upstream);
+    upstream.callTool = async (...args) => {
+      const result = await call(...args);
+      if (args[1].name === "send") throw new Error("Response timed out after delivery");
+      return result;
+    };
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const send = (id: string) => gateway.callLeaseTool({nodeId, leaseId: id, publicName: "sender__send", clientCallId: "send", arguments: {}});
+    const attempted = await send(lease.leaseId);
+    assert.equal(attempted.status, "waiting_approval");
+    assert.equal((await gateway.decideCall(attempted.callId, "approve", "default", "operator")).status, "failed");
+    assert.equal(store.failLease(nodeId, lease.leaseId, "Timeout after sending").retrying, false);
+    const batch = store.replayRun(lease.run.id, {variants: [{name: "A"}, {name: "B"}]})!;
+    const checkReplay = async () => {
+      const retry = store.leaseNext(nodeId, "test", true)!;
+      assert.ok(retry);
+      assert.deepEqual(retry.mcpTools.map(t => t.publicName), ["sender__status"]);
+      assert.equal(store.resolveMcpLeaseTool(nodeId, retry.leaseId, "sender__send"), null);
+      await assert.rejects(send(retry.leaseId), /не разрешён/);
+      const read = await gateway.callLeaseTool({
+        nodeId, leaseId: retry.leaseId, publicName: "sender__status", clientCallId: "read", arguments: {},
+      });
+      assert.equal(read.status, "completed");
+      store.completeLease(nodeId, retry.leaseId, "Read only");
+      return retry.run.id;
+    };
+    const a = await checkReplay(), b = await checkReplay();
+    assert.deepEqual([a, b].sort(), batch.runs.map(r => r.id).sort());
+    const next = store.replayRun(a, {variants: [{name: "C"}]})!;
+    const c = await checkReplay();
+    assert.equal(c, next.runs[0]!.id);
+    assert.equal(store.getRun(a)?.replayOfRunId, lease.run.id);
+    assert.equal(store.getRun(c)?.replayOfRunId, a);
+    const audit = store.listEvents().filter(event => event.type === "run.replayed");
+    assert.deepEqual(audit.map(event => event.runId).sort(), [a, b, c].sort());
+    for (const event of audit) {
+      assert.equal(event.data?.sourceRunId, event.runId === c ? a : lease.run.id);
+      assert.equal(event.data?.mcpAccess, "read_only");
+    }
+    assert.equal(upstream.calls.filter(item => item.tool === "send").length, 1);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_calls WHERE risk <> 'read'").get()?.n, 1);
+  });
+
+  it("revokes old replay grants at admission and before an outstanding approval", async () => {
+    const {store, upstream, gateway} = setup();
+    upstream.tools = [
+      {name: "write", inputSchema: {type: "object"}, annotations: {idempotentHint: true}},
+      {name: "remove", inputSchema: {type: "object"}, annotations: {destructiveHint: true, readOnlyHint: true}},
+      {name: "unknown", inputSchema: {type: "object"}},
+    ];
+    await gateway.createServer({name: "Former", namespace: "old", endpoint: "https://mcp.example/mcp",
+      defaultPolicy: "auto", trustAnnotations: true}, "default");
+    const source = store.createRun({name: "Original", agentIds: ["collector"], input: "Task", approvalRequired: false});
+    store.cancelRun(source.id);
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const tools = lease.mcpTools.map(tool => tool.publicName);
+    assert.deepEqual(tools.sort(), ["old__remove", "old__unknown", "old__write"]);
+    const start = (publicName: string) => gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName, clientCallId: publicName, arguments: {},
+    });
+    const pending = await start("old__write");
+    assert.equal(pending.status, "waiting_approval");
+    // Model an in-flight replay issued before the read-only rule.
+    store.db.prepare("UPDATE runs SET replay_of_run_id = ? WHERE id = ?").run(source.id, lease.run.id);
+    for (const tool of tools) {
+      assert.equal(store.resolveMcpLeaseTool(nodeId, lease.leaseId, tool), null);
+      await assert.rejects(start(tool), /не разрешён/);
+    }
+    const decided = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(decided.status, "rejected");
+    assert.match(decided.error!, /повторе доступны только инструменты MCP для чтения/);
+    const events = store.listEvents().filter(event => event.data?.callId === pending.callId);
+    assert.equal(events.filter(event => event.type === "mcp.call.replay_blocked").length, 1);
+    assert.ok(!events.some(event => event.type === "mcp.call.profile_changed"));
+    assert.equal(upstream.calls.length, 0);
+  });
+
+  it("blocks a write from an old replay lease at final admission without recording a profile change", async () => {
+    const {store, upstream, gateway} = setup();
+    upstream.tools = [{name: "write", inputSchema: {type: "object"}, annotations: {idempotentHint: true}}];
+    await gateway.createServer({name: "Former", namespace: "old", endpoint: "https://mcp.example/mcp",
+      defaultPolicy: "auto", trustAnnotations: true}, "default");
+    const source = store.createRun({name: "Original", agentIds: ["collector"], input: "Task", approvalRequired: false});
+    store.cancelRun(source.id);
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({
+      nodeId, leaseId: lease.leaseId, publicName: "old__write", clientCallId: "old", arguments: {},
+    });
+    // The earlier admission succeeded on the previous version.
+    upstream.beforeCall = () => {
+      store.db.prepare("UPDATE runs SET replay_of_run_id = ? WHERE id = ?").run(source.id, lease.run.id);
+    };
+    const decided = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.notEqual(decided.status, "completed");
+    assert.equal(upstream.calls.length, 0);
+    const blocked = store.listEvents().find(e => e.type === "mcp.call.execution_blocked" && e.data?.callId === pending.callId);
+    assert.match(String(blocked?.data?.reason), /повторе доступны только инструменты MCP для чтения/);
+  });
+
   it("disables stage retry after a non-read MCP call with an uncertain side effect", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [{
