@@ -3,6 +3,17 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
+if [[ "${1:-}" == --local-mcp-model ]]; then
+  if [[ $# != 1 || "${AGAT_TEST_TEMPORAL_FIXTURE_ONLY:-false}" == true || "${AGAT_TEST_TEMPORAL_STATE_STORE:-sqlite}" != sqlite ]]; then
+    echo "Run --local-mcp-model separately with SQLite and no test filters" >&2
+    exit 2
+  fi
+  if [[ ! "${AGAT_TEST_REPORT_OLLAMA_PORT:-}" =~ ^[1-9][0-9]{3,4}$ ]] || (( AGAT_TEST_REPORT_OLLAMA_PORT < 1024 || AGAT_TEST_REPORT_OLLAMA_PORT > 65535 )); then
+    echo "Set AGAT_TEST_REPORT_OLLAMA_PORT to the local Ollama port (1024–65535)" >&2
+    exit 2
+  fi
+fi
+
 temporal_container="agat-temporal-rag-${$}-$(date +%s)"
 cleanup() {
   docker rm --force --volumes "${temporal_container}" >/dev/null 2>&1 || true
@@ -29,6 +40,14 @@ if [[ "${ready}" != true ]]; then
 fi
 
 test_files=(apps/coordinator/test/temporal-*.integration.test.ts)
+if [[ "${1:-}" == --local-mcp-model ]]; then
+  # Keep host proxies, credentials, telemetry and deployment settings out of the test and its workers.
+  env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C.UTF-8}" \
+    NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost no_grpc_proxy=127.0.0.1,localhost \
+    AGAT_TEST_TEMPORAL_ADDRESS="127.0.0.1:${temporal_port}" AGAT_TEST_REPORT_OLLAMA_PORT="$AGAT_TEST_REPORT_OLLAMA_PORT" \
+    node --import tsx --test apps/coordinator/test/qualify-temporal-tool.ts
+  exit 0
+fi
 if [[ "${AGAT_TEST_TEMPORAL_FIXTURE_ONLY:-false}" == true ]]; then
   if [[ "${AGAT_TEST_TEMPORAL_STATE_STORE:-sqlite}" == postgresql ]]; then
     test_files=(apps/coordinator/test/temporal-rag.integration.test.ts)
