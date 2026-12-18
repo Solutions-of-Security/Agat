@@ -9408,6 +9408,7 @@ body {
   background: var(--surface);
 }
 
+.notification-item--recovery .notification-item__icon,
 .notification-item--action .notification-item__icon {
   border-color: rgb(24 117 92 / 25%);
   color: var(--lime);

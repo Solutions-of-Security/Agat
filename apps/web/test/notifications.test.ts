@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildNotifications, notificationStorageKey, unreadNotificationIds } from "../src/notifications.ts";
+import { buildNotifications, createRuntimeObserver, notificationStorageKey, unreadNotificationIds } from "../src/notifications.ts";
 import type { Overview } from "../src/types.ts";
 
 const run = {
@@ -46,4 +46,82 @@ test("unread state хранит только идентификаторы и и�
   assert.deepEqual(unreadNotificationIds(notifications, new Set(["one"])), ["two"]);
   assert.equal(notificationStorageKey("main"), "agat:notifications:v1:main");
   assert.notEqual(notificationStorageKey("main"), notificationStorageKey("audit"));
+});
+
+function overviewAt(second: number, connected: boolean, mode: "temporal" | "database" = "temporal") {
+  const generatedAt = new Date(Date.UTC(2026, 8, 1, 10, 0, second)).toISOString();
+  return {
+    generatedAt,
+    processRuntime: { mode, connected, namespace: "private namespace", taskQueue: "private queue" },
+    approvals: [], runs: [],
+    events: ["process.schedule.triggered", "process.scenario.temporal_observed"].map((type, id) => ({
+      id, type, createdAt: generatedAt, message: "Успех", level: "info" as const,
+      runId: null, nodeId: null, stageId: null, data: null,
+    })),
+  };
+}
+
+test("Temporal shows one current state per incident and only recovers from an observed outage", () => {
+  const data = new Map<string, string>();
+  const storage = () => ({
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); },
+    removeItem: (key: string) => { data.delete(key); },
+  });
+  let observe = createRuntimeObserver(storage);
+  function tick(second: number, connected: boolean, project = "a") {
+    const sample = overviewAt(second, connected);
+    return buildNotifications(sample, observe(project, sample));
+  }
+  assert.deepEqual(tick(1, true), []);
+  const first = tick(2, false);
+  assert.equal(first.length, 1);
+  assert.equal(first[0]?.tone, "warning");
+  assert.deepEqual(tick(3, false), first);
+  assert.deepEqual(tick(4, true, "b"), []);
+  assert.doesNotMatch(JSON.stringify([...data.values()]), /private/);
+  observe = createRuntimeObserver(storage);
+  assert.deepEqual(tick(5, false), first);
+  const restored = tick(6, true);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0]?.tone, "recovery");
+  assert.deepEqual(tick(7, true), restored);
+  assert.notEqual(tick(8, false)[0]?.id, first[0]?.id);
+  assert.equal(observe("a", overviewAt(9, true, "database")), null);
+  assert.equal(data.size, 0);
+  assert.deepEqual(tick(10, true), []);
+});
+
+test("an outage on first load survives storage failure and a full feed", () => {
+  const observe = createRuntimeObserver(() => { throw new Error("disabled"); });
+  const first = observe("a", overviewAt(1, false));
+  assert.ok(first && !first.connected);
+  const sample = overviewAt(5, false);
+  const again = observe("a", sample);
+  assert.deepEqual(again, first);
+  const backlog = {
+    ...sample,
+    runs: [],
+    approvals: Array.from({length: 30}, (_, i) => ({
+      kind: "stage" as const, stageId: String(i), runId: run.id, runName: run.name, agentName: "Редактор", summary: "Проверка",
+    })),
+  };
+  const feed = buildNotifications(backlog, again);
+  assert.equal(feed.length, 25);
+  assert.equal(feed[0]?.tone, "warning");
+  assert.equal(feed[1]?.tone, "action");
+  for (const second of [10, 15]) {
+    const online = overviewAt(second, true);
+    const recovered = buildNotifications({...backlog, generatedAt: online.generatedAt}, observe("a", online));
+    assert.equal(recovered[0]?.tone, "recovery");
+    assert.equal(recovered.filter(item => item.tone === "action").length, 24);
+    assert.ok(recovered.every(item => item.tone !== "warning"));
+  }
+});
+
+test("invalid storage cannot invent a recovery or break the drawer", () => {
+  for (const json of ["{", '{"connected":false,"createdAt":"yesterday"}', '{"connected":"false"}']) {
+    const observe = createRuntimeObserver(() => ({getItem: () => json, removeItem() {}, setItem() {}}));
+    assert.equal(observe("a", overviewAt(1, true)), null);
+  }
 });

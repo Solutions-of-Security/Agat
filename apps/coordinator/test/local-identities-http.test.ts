@@ -308,7 +308,11 @@ test("local preflight and API keep unqualified endpoint/schedule identities bloc
     const response = await f.api(`/processes/${process.id}/preflight`, f.keys[0]!.token, "alpha", "POST", { trigger }); assert.equal(response.status, 200);
     const preflight = await response.json(); assert.equal(preflight.queueable, false); assert.ok(preflight.blockers.some((issue: { code: string }) => issue.code === code));
   }
-  assert.equal((await f.api(`/processes/${process.id}/schedule`, f.keys[0]!.token, "alpha", "PUT", {})).status, 503);
+  for (const [path, method] of [["schedule", "PUT"], ["schedule/trigger", "POST"]] as const) {
+    const schedule = await f.api(`/processes/${process.id}/${path}`, f.keys[0]!.token, "alpha", method, {});
+    assert.equal(schedule.status, 503);
+    assert.equal((await schedule.json()).code, "schedule_identity_unqualified");
+  }
   assert.equal((await f.api("/process-webhooks/unknown", "unknown-endpoint-token", "alpha", "POST", {})).status, 503);
   const response = await fetch(f.base.replace("/api/v1", "/a2a/unknown"), { method: "POST", body: "{}" }); assert.equal(response.status, 503);
   const started = await f.api(`/processes/${process.id}/start`, f.keys[0]!.token, "alpha", "POST", { input: "Manual synthetic" }); assert.equal(started.status, 201);

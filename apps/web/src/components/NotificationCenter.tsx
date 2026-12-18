@@ -12,13 +12,24 @@ interface NotificationCenterProps {
   onOpenApprovals: () => void;
 }
 
-function readSeenIds(storageKey: string): Set<string> {
+// A project switch remounts the drawer even if session storage is unavailable.
+const readInTab = new Map<string, string>();
+
+function readSeenIds(storageKey: string, runtimeKey: string): Set<string> {
+  const seen = new Set<string>();
+  let runtimeId = readInTab.get(runtimeKey);
+  try { runtimeId ??= window.sessionStorage.getItem(runtimeKey) ?? undefined; }
+  catch { /* Tab storage is optional. */ }
+  if (runtimeId?.startsWith("temporal:")) seen.add(runtimeId);
   try {
     const value = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]");
-    return new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
+    if (Array.isArray(value)) {
+      for (const id of value) if (typeof id === "string" && !id.startsWith("temporal:")) seen.add(id);
+    }
   } catch {
-    return new Set();
+    // Older browsers can disable shared storage independently.
   }
+  return seen;
 }
 
 function shortDate(value: string): string {
@@ -32,35 +43,38 @@ function shortDate(value: string): string {
 
 export function NotificationCenter({ notifications, projectId, onOpen, onOpenApprovals }: NotificationCenterProps) {
   const storageKey = notificationStorageKey(projectId);
+  const runtimeKey = `agat:runtime-read:v1:${projectId}`;
   const [open, setOpen] = useState(false);
-  const [seenIds, setSeenIds] = useState<Set<string>>(() => readSeenIds(storageKey));
+  const [seenIds, setSeenIds] = useState<Set<string>>(() => readSeenIds(storageKey, runtimeKey));
   const unreadIds = useMemo(() => unreadNotificationIds(notifications, seenIds), [notifications, seenIds]);
   const unreadSet = useMemo(() => new Set(unreadIds), [unreadIds]);
   const unreadCount = unreadIds.length;
 
-  function persist(next: Set<string>) {
+  function markRead(ids: string[]) {
+    const next = new Set([...seenIds, ...readSeenIds(storageKey, runtimeKey), ...ids]);
     setSeenIds(next);
-    try {
-      window.localStorage.setItem(storageKey, JSON.stringify([...next].slice(-200)));
-    } catch {
-      // Private browsing or storage policy may reject persistence; session state still works.
+    const runtimeId = ids.find(id => id.startsWith("temporal:"));
+    if (runtimeId) {
+      readInTab.set(runtimeKey, runtimeId);
+      try { window.sessionStorage.setItem(runtimeKey, runtimeId); }
+      catch { /* The in-memory copy survives project switches. */ }
+    }
+    if (ids.some(id => !id.startsWith("temporal:"))) {
+      try {
+        const shared = [...next].filter(id => !id.startsWith("temporal:"));
+        window.localStorage.setItem(storageKey, JSON.stringify(shared.slice(-200)));
+      } catch {
+        // Private browsing or storage policy may reject persistence.
+      }
     }
   }
 
-  function markRead(notification: AppNotification) {
-    const next = new Set(seenIds);
-    next.add(notification.id);
-    persist(next);
-  }
-
   function markAllRead() {
-    const next = new Set(seenIds);
-    notifications.forEach((notification) => next.add(notification.id));
-    persist(next);
+    markRead(notifications.map(item => item.id));
   }
 
   function openNotification(notification: AppNotification) {
-    markRead(notification);
+    markRead([notification.id]);
     setOpen(false);
     onOpen(notification);
   }
@@ -103,7 +117,7 @@ export function NotificationCenter({ notifications, projectId, onOpen, onOpenApp
                   onClick={() => openNotification(notification)}
                   key={notification.id}
                 >
-                  <span className="notification-item__icon"><Icon name={notification.tone === "action" ? "check" : "warning"} size={18} /></span>
+                  <span className="notification-item__icon"><Icon name={notification.tone === "action" || notification.tone === "recovery" ? "check" : "warning"} size={18} /></span>
                   <span className="notification-item__body">
                     <span className="notification-item__meta"><strong>{notification.source}</strong><time dateTime={notification.createdAt}>{shortDate(notification.createdAt)}</time></span>
                     <b>{notification.title}</b>

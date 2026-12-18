@@ -25,7 +25,7 @@ import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { api, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
 import { activeProjectId, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
-import { buildNotifications, type AppNotification } from "./notifications";
+import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
 import type {
   Agent,
   Approval,
@@ -61,6 +61,8 @@ function routeFromLocation() {
 export default function App() {
   const requestAction = useActionDialog();
   const [overview, setOverview] = useState<Overview | null>(null);
+  const [observeRuntime] = useState(createRuntimeObserver);
+  const [runtimeChange, setRuntimeChange] = useState<ReturnType<typeof observeRuntime>>(null);
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
   const [outboundTaskId, setOutboundTaskId] = useState(() => routeFromLocation().outboundTaskId);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => routeFromLocation().runId);
@@ -103,6 +105,7 @@ export default function App() {
     try {
       const next = await api.overview(signal);
       if (stale()) return;
+      setRuntimeChange(observeRuntime(projectId, next));
       setOverview(next);
       setError(null);
       const route = routeFromLocation();
@@ -116,7 +119,7 @@ export default function App() {
       if (stale() || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
       setError(requestError instanceof Error ? requestError.message : "Координатор недоступен");
     }
-  }, []);
+  }, [observeRuntime]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -294,7 +297,7 @@ export default function App() {
   );
 
   const activeApproval = overview?.approvals.find((approval) => approval.runId === selectedRunId) ?? null;
-  const notifications = useMemo(() => overview ? buildNotifications(overview) : [], [overview]);
+  const notifications = useMemo(() => overview ? buildNotifications(overview, runtimeChange) : [], [overview, runtimeChange]);
   const health = useMemo(() => {
     if (!overview || overview.counts.nodes === 0) return { label: "без узлов", status: "waiting" as const };
     if (overview.counts.onlineNodes === 0) return { label: "офлайн", status: "offline" as const };
