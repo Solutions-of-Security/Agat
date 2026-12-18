@@ -90,3 +90,26 @@ test("missing OIDC identity and unavailable local provider fail closed", async (
     assert.equal((await fetch(`${base}/auth/me`)).status, 401);
   });
 });
+
+test("disabled Temporal is distinct from an unknown schedule and still allows a manual process", async () => {
+  await fixture({}, async (base, store) => {
+    const {id} = store.createProcess({name: "Manual", graph: {
+      nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+        {id: "end", type: "end", name: "End", position: {x: 100, y: 0}, config: {}}],
+      edges: [{id: "out", source: "start", target: "end", branch: "default"}],
+    }});
+    store.publishProcess(String(id));
+    const headers = {"x-agat-admin-token": "deployment-test-token", "content-type": "application/json"};
+    const url = base + "/processes/" + id;
+    for (const method of ["GET", "PUT", "DELETE", "POST"]) {
+      const response = await fetch(url + "/schedule" + (method === "POST" ? "/trigger" : ""), {headers, method});
+      assert.equal(response.status, 503);
+      assert.equal((await response.json()).code, "schedule_temporal_disabled");
+    }
+    assert.equal((await fetch(base + "/processes/unknown/schedule", {headers})).status, 404);
+    assert.equal(store.listProcessInstances().length, 0);
+    const start = await fetch(url + "/start", {method: "POST", headers, body: JSON.stringify({input: "Manual"})});
+    assert.ok(start.ok);
+    assert.equal(store.listProcessInstances()[0]?.status, "completed");
+  });
+});

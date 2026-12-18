@@ -184,7 +184,10 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal((await deliver()).status, 503, "retryable delivery must keep its receipt without calling an unavailable server");
     let triggers = 0;
     runtime.triggerProcessSchedule = async () => { triggers++; throw new Error("private"); };
-    assert.equal((await post("processes/" + id + "/schedule/trigger", {})).status, 503);
+    const triggerNow = () => post("processes/" + id + "/schedule/trigger", {});
+    const refused = await triggerNow();
+    assert.equal(refused.status, 503);
+    assert.equal((await refused.json()).code, "temporal_unavailable");
     assert.equal(triggers, 0);
     const schedule = () => fetch(`http://127.0.0.1:${address.port}/api/v1/processes/${id}/schedule`,
       {headers: {"x-agat-admin-token": "admin-test"}});
@@ -206,6 +209,12 @@ test("synchronous completion before Temporal start is never proof of worker part
       assert.equal(view.deployment.capabilities.find(item => item.operation === "processes")?.available, false);
     }
     connected = true;
+    const unknown = await triggerNow();
+    assert.equal(unknown.status, 503);
+    const failure = await unknown.json();
+    assert.equal(failure.code, undefined);
+    assert.doesNotMatch(failure.error, /private/);
+    assert.equal(triggers, 1);
     assert.equal((await preflight(trigger)).queueable, true);
     assert.equal((await deliver()).status, 200);
     assert.equal(starts.at(-1), starts[1]);

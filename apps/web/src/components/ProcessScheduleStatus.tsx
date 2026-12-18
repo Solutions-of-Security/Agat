@@ -76,11 +76,12 @@ type Props = ResultProps & {
   modified: boolean;
   busy: boolean;
   submitted: boolean;
+  restricted: boolean;
   onRefresh: () => void;
 };
 
-export function ProcessScheduleStatus({schedule, unavailable, modified, busy, submitted, onRefresh, publishedVersion, onOpenResult}: Props) {
-  const next = schedule?.nextActionTimes[0];
+export function ProcessScheduleStatus({schedule, restricted, unavailable, modified, busy, submitted, onRefresh, publishedVersion, onOpenResult}: Props) {
+  const next = restricted ? undefined : schedule?.nextActionTimes[0];
   const formatted = schedule && next ? scheduleTime(next, schedule.timezone) : null;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -98,8 +99,9 @@ export function ProcessScheduleStatus({schedule, unavailable, modified, busy, su
       <div aria-live="polite">
         {unavailable ? <strong>{unavailable}</strong> : schedule ? (
           <>
-            <strong>{schedule.paused ? "На паузе" : "Следующий запуск"}</strong>
+            <strong>{schedule.paused ? "На паузе" : restricted ? "Правило сохранено" : "Следующий запуск"}</strong>
             {schedule.paused ? <p>Автоматические запуски приостановлены.</p>
+              : restricted ? null
               : !next ? <p>Следующая дата не назначена.</p>
               : !formatted ? <p>Служба вернула некорректную дату. Обновите статус.</p>
               : Date.parse(next) <= now ? <p>Время наступило. Обновите статус.</p>

@@ -376,3 +376,51 @@ test("a new publication hides stale proof without resetting a conflicting schedu
   await expect(page).toHaveURL(recovery.base + "/#runs/second");
   expect(state.starts + state.writes).toBe(0);
 });
+
+for (const method of ["POST", "DELETE", "PUT"]) {
+  test("disabled scheduler blocks stale controls and keeps drafts after " + method, async ({page, recovery}) => {
+    const {form, state, status} = await prepare(page, recovery);
+    const url = "**/processes/" + state.schedule.processId + "/schedule" + (method === "POST" ? "/trigger" : "");
+    await page.route(url, route => route.request().method() !== method ? route.fallback()
+      : route.fulfill({status: 503, json: {code: "schedule_temporal_disabled", error: "PRIVATE response"}}));
+    const save = form.getByRole("button", {name: "Сохранить расписание"});
+    const remove = form.getByRole("button", {name: "Удалить", exact: true});
+    const trigger = form.getByRole("button", {name: "Запустить сейчас"});
+    const input = form.getByLabel("Вход процесса");
+    if (method === "PUT") {
+      await input.fill("Мой черновик");
+      await save.click();
+    } else if (method === "DELETE") {
+      await remove.click();
+      await page.getByRole("button", {name: "Удалить расписание"}).click();
+    } else await trigger.click();
+    await expect(status).toContainText("Temporal выключен");
+    await expect(status).not.toContainText("Следующий запуск");
+    await expect(page.getByText("PRIVATE response", { exact: false })).toHaveCount(0);
+    for (const action of [save, remove, trigger]) await expect(action).toBeDisabled();
+    await form.getByRole("button", {name: "Обновить статус"}).click();
+    await expect(status).toContainText("Следующий запуск");
+    if (method === "PUT") await expect(input).toHaveValue("Мой черновик");
+    else await expect(trigger).toBeEnabled();
+    expect(state.writes + state.starts).toBe(0);
+  });
+}
+
+for (const rejected of [true, false]) {
+  test("trigger distinguishes " + (rejected ? "failed readiness" : "unknown outcome"), async ({page, recovery}) => {
+    const {form, status, state} = await prepare(page, recovery);
+    await page.route("**/processes/" + state.schedule.processId + "/schedule/trigger", route => route.fulfill({
+      status: 503, json: {code: rejected ? "temporal_unavailable" : undefined, error: "PRIVATE response"},
+    }));
+    const trigger = form.getByRole("button", {name: "Запустить сейчас"});
+    await trigger.click();
+    const refused = "Запрос на запуск не отправлен";
+    const ambiguous = "проверьте историю запусков";
+    await expect(status).toContainText(rejected ? refused : ambiguous);
+    await expect(status).not.toContainText(rejected ? ambiguous : refused);
+    await expect(page.getByText("PRIVATE response", {exact: false})).toHaveCount(0);
+    await expect(trigger).toBeDisabled();
+    await form.getByRole("button", {name: "Обновить статус"}).click();
+    await expect(trigger).toBeEnabled();
+  });
+}

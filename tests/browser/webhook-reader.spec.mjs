@@ -33,7 +33,7 @@ test("a project reader finds a historical webhook without process editor access"
     const delivered = store.deliverProcessSignal(id, "confirm", {instanceId: instance.id, payload: "Отправка согласована"});
     expect(delivered.delivered).toBe(true);
     const provider = new LocalIdentityProvider(store.db, origin);
-    provider.bootstrap("receipt-owner");
+    const owner = provider.bootstrap("receipt-owner");
     const principal = provider.createPrincipal({username: "receipt-viewer", kind: "user", roles: ["viewer"], projectIds: ["default"]});
     const key = provider.issueCredential(principal.subject, {label: "Fixture", purpose: "personal", application: "agat-web",
       roles: ["viewer"], scopes: scopesForRoles(["viewer"]), projectIds: ["default"],
@@ -65,6 +65,62 @@ test("a project reader finds a historical webhook without process editor access"
     await expect(page.locator("#active-run #run-result")).toContainText("Отправка согласована");
     await page.goto(origin + "/#processes");
     await expect(page.locator("main#overview")).toBeVisible();
+
+    await page.context().clearCookies();
+    await page.reload();
+    await page.getByLabel("Персональный ключ", {exact: true}).fill(owner.token);
+    await page.getByRole("button", {name: "Войти"}).click();
+    await expect(page.locator("main#overview")).toBeVisible();
+    const scheduleUrl = "**/processes/" + id + "/schedule";
+    let paused = false;
+    await page.route(scheduleUrl, route => route.fulfill({json: {
+      editVersion: "a".repeat(64), scheduleId: "legacy", processId: id, projectId: "default", input: "Сохранено",
+      kind: "interval", everySeconds: 3600, timezone: "UTC", priority: 50, paused,
+      knowledgeCollectionIds: [], nextActionTimes: ["2030-01-01T12:00:00Z"], recentWorkflowIds: [],
+    }}));
+    await page.goto(origin + "/#processes?processId=" + id + "&tab=triggers");
+    const form = page.locator("form").filter({has: page.getByRole("heading", {name: "По расписанию"})});
+    await expect(form).toContainText("нужна поддержка служебной учётной записи");
+    await expect(form).toContainText("Правило сохранено");
+    await expect(form).not.toContainText("Следующий запуск");
+    await expect(form.getByRole("button", {name: "Сохранить расписание"})).toBeDisabled();
+    await expect(form.getByRole("button", {name: "Запустить сейчас"})).toBeDisabled();
+    await expect(form.getByRole("button", {name: "Удалить", exact: true})).toBeEnabled();
+    await expect(page.getByText("Приём вебхуков отключён")).toBeVisible();
+    await expect(page.getByText("1 настроено")).toBeVisible();
+    await expect(page.getByText("Как подключить внешнюю систему")).toHaveCount(0);
+    paused = true;
+    await form.getByRole("button", {name: "Обновить статус"}).click();
+    await expect(form.getByRole("region", {name: "Сохранённое расписание"})).toContainText("На паузе");
+    await expect(form).not.toContainText("после снятия паузы");
+    await form.getByRole("button", {name: "Удалить", exact: true}).click();
+    const remove = page.getByRole("dialog", {name: "Удалить расписание?"});
+    await expect(remove).toContainText("создать расписание заново нельзя");
+    await remove.getByRole("button", {name: "Отмена"}).click();
+    const setup = page.locator("form.process-webhook-form");
+    await setup.getByLabel("Название").fill("Настройки для проверки");
+    await setup.getByRole("button", {name: "Создать webhook"}).click();
+    const notice = page.locator(".process-webhook-secret");
+    await expect(notice.locator("small")).toHaveText("Приём событий останется отключён.");
+    const token = notice.locator("code");
+    const initial = await token.textContent();
+    expect(Boolean(initial)).toBe(true);
+    const created = page.locator(".process-webhook-list article").filter({hasText: "Настройки для проверки"});
+    await created.getByTitle("Обновить токен").click();
+    const rotate = page.getByRole("dialog", {name: "Ротировать token webhook?"});
+    await expect(rotate).toContainText("Приём вебхуков останется отключён");
+    const renewed = page.waitForResponse(r => r.url().endsWith("/rotate"));
+    await rotate.getByRole("button", {name: "Ротировать token"}).click();
+    expect((await renewed).ok()).toBe(true);
+    await expect.poll(async () => {
+      const current = await token.textContent();
+      return Boolean(current) && current !== initial;
+    }).toBe(true);
+    await expect(notice.locator("small")).toHaveText("Приём событий останется отключён.");
+    await page.unroute(scheduleUrl);
+    await form.getByRole("button", {name: "Обновить статус"}).click();
+    await expect(form).toContainText("В этой установке Temporal выключен");
+    await expect(form).not.toContainText("попросите администратора подключить Temporal");
   } finally {
     await page.close();
     shutdown.abort();

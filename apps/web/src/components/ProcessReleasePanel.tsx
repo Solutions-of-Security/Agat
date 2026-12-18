@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
 import { ApiError, api } from "../lib/api";
+import { localAuthEnabled } from "../lib/auth";
 import type {
   ProcessDefinition,
   ProcessSchedule,
@@ -71,10 +72,25 @@ async function readSchedule(processId: string) {
   }
 }
 
-const scheduleFailure = "Не удалось прочитать расписание. Проверьте подключение к Temporal с администратором.";
+function scheduleBlock(error: unknown) {
+  if (!(error instanceof ApiError) || error.status !== 503) return null;
+  if (error.code === "schedule_identity_unqualified") {
+    return "Локальные учётные записи не поддерживают автоматический запуск. Проверьте ручной запуск на вкладке «Готовность».";
+  }
+  if (error.code === "schedule_temporal_disabled") {
+    return localAuthEnabled() ? "В этой установке Temporal выключен."
+      : "Temporal выключен. Для запусков по времени попросите администратора подключить Temporal и запустить воркер. Затем обновите статус.";
+  }
+  return null;
+}
+
+function scheduleFailure(error: unknown) {
+  return scheduleBlock(error) ?? "Не удалось прочитать расписание. Обновите статус. Если ошибка повторится, проверьте связь с Temporal вместе с администратором.";
+}
 
 export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesign, canRun, embedded = false, initialTab = "triggers" }: ProcessReleasePanelProps) {
   const requestAction = useActionDialog();
+  const local = localAuthEnabled();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<ReleaseTab>("triggers");
   const [schedule, setSchedule] = useState<ProcessSchedule | null>(null);
@@ -149,7 +165,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     displaySchedule(null);
     void readSchedule(process.id)
       .then(result => { if (active) displaySchedule(result); })
-      .catch(() => { if (active) setScheduleUnavailable(scheduleFailure); })
+      .catch(error => { if (active) setScheduleUnavailable(scheduleFailure(error)); })
       .finally(() => { if (active) setScheduleLoading(false); });
     return () => { active = false; };
   }, [initialTab, open, process?.id]);
@@ -246,16 +262,30 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     try {
       const latest = await readSchedule(process.id);
       displaySchedule(latest, modified || stale);
-    } catch {
-      setScheduleUnavailable(scheduleFailure);
+    } catch (error) {
+      setScheduleUnavailable(scheduleFailure(error));
     } finally {
       setBusy(false);
     }
   }
 
+  function scheduleActionFailed(error: unknown, message: string) {
+    setNotice(null);
+    setSubmitted(false);
+    const reason = scheduleBlock(error);
+    if (reason) setScheduleUnavailable(reason);
+    else if (error instanceof ApiError && error.status === 409) {
+      setScheduleUnavailable("Расписание изменилось. Обновите статус и сверьте изменения.");
+    } else if (!(error instanceof ApiError) || error.status >= 500) {
+      setScheduleUnavailable(message);
+    } else {
+      setError(error.message);
+    }
+  }
+
   async function saveSchedule(event: FormEvent) {
     event.preventDefault();
-    if (!process || busy || stale || scheduleUnavailable || process.publishedVersion < 1) return;
+    if (local || !process || busy || stale || scheduleUnavailable || process.publishedVersion < 1) return;
     let calendar = scheduleDraft.calendar;
     setSubmitted(false);
     setNotice(null);
@@ -272,13 +302,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
       displaySchedule(saved);
       setNotice(saved.paused ? "Расписание сохранено на паузе." : "Расписание сохранено. Автоматический запуск включён.");
     } catch (requestError) {
-      if (requestError instanceof ApiError && requestError.status === 409) {
-        setScheduleUnavailable("Расписание изменилось. Обновите статус и сверьте изменения.");
-      } else if (!(requestError instanceof ApiError) || requestError.status >= 500) {
-        setScheduleUnavailable("Не удалось подтвердить сохранение. Обновите статус перед повтором.");
-      } else {
-        setError(requestError.message);
-      }
+      scheduleActionFailed(requestError, "Не удалось подтвердить сохранение. Обновите статус перед повтором.");
     } finally {
       setBusy(false);
     }
@@ -288,11 +312,12 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     if (!process || !schedule || busy || scheduleUnavailable || stale || modified) return;
     const decision = await requestAction({
       title: "Удалить расписание?",
-      description: "Процесс больше не будет запускаться автоматически по текущему правилу.",
+      description: local ? "Сохранённое правило будет удалено из Temporal." : "Процесс больше не будет запускаться автоматически по текущему правилу.",
       subject: process.name,
       subjectLabel: "Процесс",
       impact: "Будущие срабатывания расписания отменятся. Уже созданные и выполняющиеся запуски продолжат работу.",
-      recovery: "Расписание можно создать заново, но его параметры потребуется настроить повторно.",
+      recovery: local ? "В текущем режиме создать расписание заново нельзя. Заранее сохраните его параметры."
+        : "Расписание можно создать заново, но его параметры потребуется настроить повторно.",
       confirmLabel: "Удалить расписание",
       tone: "danger",
     });
@@ -305,14 +330,14 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
       setSubmitted(false);
       setNotice("Расписание удалено.");
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось удалить расписание");
+      scheduleActionFailed(requestError, "Не удалось подтвердить удаление. Обновите статус перед повтором.");
     } finally {
       setBusy(false);
     }
   }
 
   async function triggerSchedule() {
-    if (!process || busy || !schedule || scheduleUnavailable || stale || modified) return;
+    if (local || !process || busy || !schedule || scheduleUnavailable || stale || modified) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -321,7 +346,10 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
       displaySchedule(await api.triggerProcessSchedule(process.id));
       setSubmitted(true);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось запустить расписание");
+      const rejected = requestError instanceof ApiError && requestError.status === 503 && requestError.code === "temporal_unavailable";
+      scheduleActionFailed(requestError, rejected
+        ? "Запрос на запуск не отправлен. Проверьте связь с Temporal вместе с администратором и обновите статус."
+        : "Не удалось подтвердить запуск. Обновите статус и проверьте историю запусков перед повтором.");
     } finally {
       setBusy(false);
     }
@@ -355,11 +383,13 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   async function rotateWebhook(webhook: ProcessWebhook) {
     const decision = await requestAction({
       title: "Ротировать token webhook?",
-      description: "Все отправители должны перейти на новый token без задержки.",
+      description: local ? "Сохранённый токен будет заменён. Приём вебхуков останется отключён."
+        : "Все отправители должны перейти на новый token без задержки.",
       subject: webhook.name,
       subjectLabel: "Webhook",
-      impact: "Старый token перестанет работать сразу после ротации. Новый секрет будет показан только один раз.",
-      recovery: "Старый token вернуть нельзя. Скопируйте новый и обновите каждый вызывающий сервис.",
+      impact: "Прежний токен станет недействительным. Новый секрет будет показан только один раз.",
+      recovery: local ? "Старый токен вернуть нельзя. Сохраните новый в защищённом месте."
+        : "Старый token вернуть нельзя. Скопируйте новый и обновите каждый вызывающий сервис.",
       confirmLabel: "Ротировать token",
       tone: "warning",
     });
@@ -380,11 +410,13 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   async function removeWebhook(webhook: ProcessWebhook) {
     const decision = await requestAction({
       title: "Удалить webhook?",
-      description: "Входящие вызовы на этот endpoint больше не будут запускать процесс или отправлять signal.",
+      description: local ? "Сохранённые параметры вебхука будут удалены."
+        : "Входящие вызовы на этот endpoint больше не будут запускать процесс или отправлять signal.",
       subject: webhook.name,
       subjectLabel: "Webhook",
-      impact: "Endpoint и его token будут удалены. История уже созданных запусков останется в АГАТ.",
-      recovery: "Создайте новый webhook и обновите URL и token во всех вызывающих системах.",
+      impact: "Адрес, токен и квитанции событий будут удалены. История запусков останется в Агате.",
+      recovery: local ? "Новый вебхук можно подготовить заранее, но старые квитанции восстановить нельзя."
+        : "Создайте новый webhook и обновите URL и token во всех вызывающих системах.",
       confirmLabel: "Удалить webhook",
       tone: "danger",
     });
@@ -450,13 +482,13 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
         <div className="process-release-dialog__body">
           <TabPanel active={tab === "triggers"} idPrefix={`process-release-${initialTab}`} tabId="triggers">
             <>
-            {process.publishedVersion < 1 ? <p className="process-trigger-prerequisite"><Icon name="publish" size={18} />Сначала опубликуйте процесс на вкладке «Схема», чтобы подключить автоматический запуск.</p> : null}
+            {process.publishedVersion < 1 ? <p className="process-trigger-prerequisite"><Icon name="publish" size={18} />Сначала опубликуйте процесс на вкладке «Схема», чтобы настроить триггеры.</p> : null}
             <div className="process-release-grid">
               {scheduleLoading ? <p role="status" className="process-release-dialog__loading">Загружаем расписание…</p> :
               <form className="process-release-card" onChange={() => { setSubmitted(false); setNotice(null); }}
                 onSubmit={(event) => canDesign ? void saveSchedule(event) : event.preventDefault()}>
-                <fieldset className="process-access" disabled={!canDesign || busy || !!scheduleUnavailable || stale}>
-                <header><div className="trigger-card-heading"><span className="trigger-type-icon"><Icon name="clock" size={22} /></span><div><h3>По расписанию</h3><p>Запускайте процесс с нужной периодичностью.</p></div></div><span className={`trigger-state${!scheduleUnavailable && schedule && !schedule.paused ? " is-active" : ""}`}>{scheduleUnavailable ? "Нет данных" : schedule ? schedule.paused ? "На паузе" : "Включено" : "Не настроено"}</span></header>
+                <fieldset className="process-access" disabled={local || !canDesign || busy || !!scheduleUnavailable || stale}>
+                <header><div className="trigger-card-heading"><span className="trigger-type-icon"><Icon name="clock" size={22} /></span><div><h3>По расписанию</h3>{!local && <p>Запускайте процесс с нужной периодичностью.</p>}</div></div><span className={`trigger-state${!local && !scheduleUnavailable && schedule && !schedule.paused ? " is-active" : ""}`}>{local ? "Запуск недоступен" : scheduleUnavailable ? "Нет данных" : schedule ? schedule.paused ? "На паузе" : "Включено" : "Не настроено"}</span></header>
                 <label className="field"><span>Вход процесса</span><textarea required rows={4} maxLength={100_000} value={scheduleDraft.input} onChange={(event) => setScheduleDraft((current) => ({ ...current, input: event.target.value }))} /></label>
                 <div className="process-field-grid">
                   <label className="field"><span>Периодичность</span><select value={scheduleDraft.kind} onChange={(event) => setScheduleDraft((current) => ({ ...current, kind: event.target.value as SaveProcessScheduleRequest["kind"] }))}><option value="interval">Через интервал</option><option value="cron">По правилу cron</option><option value="calendar">По календарю</option></select></label>
@@ -465,27 +497,31 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                 {scheduleDraft.kind === "interval" ? <label className="field"><span>Каждые, секунд</span><input type="number" min={60} max={31_536_000} value={scheduleDraft.everySeconds ?? 3_600} onChange={(event) => setScheduleDraft((current) => ({ ...current, everySeconds: Number(event.target.value) }))} /></label> : null}
                 {scheduleDraft.kind === "cron" ? <label className="field"><span>Правило cron</span><input required value={scheduleDraft.cronExpression ?? ""} placeholder="0 8 * * MON-FRI" onChange={(event) => setScheduleDraft((current) => ({ ...current, cronExpression: event.target.value }))} /><small>Например, 0 8 * * MON-FRI — по будням в 08:00 в выбранном часовом поясе.</small></label> : null}
                 {scheduleDraft.kind === "calendar" ? <label className="field"><span>Правило календаря (JSON)</span><textarea rows={6} value={calendarText} onChange={(event) => setCalendarText(event.target.value)} /></label> : null}
-                <label className="approval-toggle"><input type="checkbox" checked={scheduleDraft.paused} onChange={(event) => setScheduleDraft((current) => ({ ...current, paused: event.target.checked }))} /><span><strong>Сохранить на паузе</strong><small>Автоматические запуски начнутся после снятия паузы.</small></span></label>
-                <p className="process-release-note">Если предыдущее выполнение ещё идёт, очередное срабатывание будет пропущено.</p>
+                <label className="approval-toggle"><input type="checkbox" checked={scheduleDraft.paused} onChange={(event) => setScheduleDraft((current) => ({ ...current, paused: event.target.checked }))} /><span><strong>Сохранить на паузе</strong>{!local && <small>Автоматические запуски начнутся после снятия паузы.</small>}</span></label>
+                {!local && <p className="process-release-note">Если предыдущее выполнение ещё идёт, очередное срабатывание будет пропущено.</p>}
                 </fieldset>
-                <ProcessScheduleStatus schedule={schedule} unavailable={scheduleUnavailable} modified={modified && !stale}
+                {local && <p className="process-release-note">С локальными учётными записями Агат не может запускать процессы по расписанию.
+                  Для автоматического запуска нужна поддержка служебной учётной записи. На вкладке «Готовность» выберите «Вручную» и проверьте процесс.</p>}
+                <ProcessScheduleStatus restricted={local} schedule={schedule} unavailable={scheduleUnavailable} modified={modified && !stale}
                   publishedVersion={process.publishedVersion} onOpenResult={openResult}
                   busy={busy} submitted={submitted} onRefresh={() => void refreshSchedule()} />
                 {stale && !scheduleUnavailable ? <ScheduleConflict current={schedule} busy={busy}
                   onTransfer={transferEdits} onDiscard={() => void discardEdits()} /> : null}
-                <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={!canRun || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={!canDesign || busy || !!scheduleUnavailable || stale || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>
+                <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={local || !canRun || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={local || !canDesign || busy || !!scheduleUnavailable || stale || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>
               </form>}
 
               <div className="process-release-card">
-                <header><div className="trigger-card-heading"><span className="trigger-type-icon trigger-type-icon--event"><Icon name="network" size={22} /></span><div><h3>По входящему событию</h3><p>Принимайте обращения из внешней системы через webhook.</p></div></div><span className="trigger-state">{webhookState === "ready" ? `${webhooks.length} подключено`
+                <header><div className="trigger-card-heading"><span className="trigger-type-icon trigger-type-icon--event"><Icon name="network" size={22} /></span><div><h3>По входящему событию</h3><p>{local ? "Приём вебхуков отключён" : "Принимайте обращения из внешней системы через webhook."}</p></div></div><span className="trigger-state">{webhookState === "ready" ? `${webhooks.length} ${local ? "настроено" : "подключено"}`
                   : webhookState === "loading" ? "Загрузка…" : "Нет данных"}</span></header>
+                {local && <p className="process-release-note">В режиме локальных учётных записей можно подготовить настройки и искать прежние события.
+                  Новый запрос с токеном вебхука не запустит процесс и не доставит сигнал. Используйте авторизованный запрос к API процесса.</p>}
                 {webhookState === "error" ? <>
                   <p role="alert">Не удалось загрузить вебхуки процесса.</p>
                   <button type="button" className="button button--secondary" onClick={() => setWebhookRefresh(v => v + 1)}>
                     Обновить вебхуки
                   </button>
                 </> : null}
-                {secret ? <div className="process-webhook-secret"><strong>Сохраните токен доступа — он показан один раз</strong><code>{secret.token}</code><small>POST /api/v1/process-webhooks/{secret.id}</small></div> : null}
+                {secret ? <div className="process-webhook-secret"><strong>Сохраните токен доступа — он показан один раз</strong><code>{secret.token}</code>{local ? <small>Приём событий останется отключён.</small> : <small>POST /api/v1/process-webhooks/{secret.id}</small>}</div> : null}
                 <fieldset className="process-access" disabled={!canDesign || webhookState !== "ready"}>
                 <form ref={webhookForm} className="process-webhook-form" onSubmit={(event) => void createWebhook(event)}>
                   <label className="field"><span>Название</span><input name="name" required maxLength={100} /></label>
@@ -494,7 +530,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                   <button className="button button--secondary" type="submit" disabled={busy || process.publishedVersion < 1}><Icon name="plus" size={15} />Создать webhook</button>
                 </form>
                 </fieldset>
-                <details className="process-trigger-help"><summary>Как подключить внешнюю систему</summary><p>После создания сохраните выданный токен. Отправляйте POST-запрос на адрес webhook с заголовком Authorization: Bearer. Для запуска передавайте уникальный Idempotency-Key, чтобы повторная доставка события не создала дубликат.</p></details>
+                {!local && <details className="process-trigger-help"><summary>Как подключить внешнюю систему</summary><p>После создания сохраните выданный токен. Отправляйте POST-запрос на адрес webhook с заголовком Authorization: Bearer. Для запуска передавайте уникальный Idempotency-Key, чтобы повторная доставка события не создала дубликат.</p></details>}
                 <div className="process-webhook-list">{webhooks.map((webhook) => <article key={webhook.id}><span><strong>{webhook.name}</strong><small>{webhook.kind === "start" ? "Запуск процесса" : "Продолжение по событию"}{webhook.signalName ? ` · ${webhook.signalName}` : ""}</small></span><button type="button" disabled={!canDesign || busy} onClick={() => void rotateWebhook(webhook)} title="Обновить токен"><Icon name="repeat" size={14} /></button><button type="button" disabled={!canDesign || busy} onClick={() => void removeWebhook(webhook)} title="Удалить"><Icon name="trash" size={14} /></button></article>)}</div>
                 {webhookState === "ready" ? <WebhookReceiptLookup key={process.id}
                   webhooks={webhooks.filter(hook => hook.processId === process.id)} onOpenResult={openResult}/> : null}

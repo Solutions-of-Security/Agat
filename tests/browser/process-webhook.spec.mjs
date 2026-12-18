@@ -34,6 +34,11 @@ test("an external sender retries a start, delivers a signal and the operator fin
   const send = (target, event, data) => request.post(base + "/api/v1/process-webhooks/" + target.id, {
     headers: {Authorization: "Bearer " + target.token, "Idempotency-Key": event}, data,
   });
+  const schedule = page.getByRole("region", {name: "Сохранённое расписание"});
+  await expect(schedule).toContainText("Temporal выключен");
+  await expect(schedule).toContainText("попросите администратора");
+  await expect(schedule).toContainText("запустить воркер");
+  await expect(page.getByRole("button", {name: "Сохранить расписание"})).toBeDisabled();
   const external = "external-34079";
   const launch = await send(start, external, {input: "private-order"});
   expect(launch.status()).toBe(201);

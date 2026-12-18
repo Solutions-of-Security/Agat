@@ -1,7 +1,7 @@
 import { approvalIdentity } from "./approvalInbox";
 import type { Overview, ViewId } from "./types";
 
-export type NotificationTone = "action" | "warning" | "error";
+export type NotificationTone = "action" | "warning" | "error" | "recovery";
 
 export interface AppNotification {
   id: string;
@@ -22,7 +22,66 @@ function timestamp(value: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function buildNotifications(source: NotificationSource): AppNotification[] {
+interface RuntimeChange {
+  connected: boolean;
+  createdAt: string;
+}
+
+type RuntimeStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function previousChange(json: string | null): RuntimeChange | null {
+  if (!json) return null;
+  const value = JSON.parse(json);
+  if (typeof value?.connected !== "boolean" || typeof value.createdAt !== "string"
+    || !timestamp(value.createdAt) || new Date(value.createdAt).toISOString() !== value.createdAt) return null;
+  return { connected: value.connected, createdAt: value.createdAt };
+}
+
+// Observe accepted overviews only. Losing the HTTP connection does not tell us
+// whether Temporal is down. The tab remembers a transition across page reloads.
+export function createRuntimeObserver(storage: () => RuntimeStorage = () => window.sessionStorage) {
+  const changes = new Map<string, RuntimeChange | null>();
+  return (projectId: string, {processRuntime, generatedAt}: Pick<Overview, "processRuntime" | "generatedAt">) => {
+    const key = `agat:runtime-change:v1:${projectId}`;
+    if (!changes.has(key)) {
+      try { changes.set(key, previousChange(storage().getItem(key))); }
+      catch { changes.set(key, null); }
+    }
+    const previous = changes.get(key) ?? null;
+    let change = previous;
+    if (processRuntime.mode !== "temporal") change = null;
+    else if ((previous?.connected ?? true) !== processRuntime.connected) {
+      change = {connected: processRuntime.connected, createdAt: generatedAt};
+    }
+    if (change !== previous) {
+      changes.set(key, change);
+      try {
+        if (change) storage().setItem(key, JSON.stringify(change));
+        else storage().removeItem(key);
+      } catch {
+        // Storage can be disabled. The in-memory observation still works.
+      }
+    }
+    return change;
+  };
+}
+
+function runtimeNotification({connected, createdAt}: RuntimeChange): AppNotification {
+  return {
+    id: `temporal:${connected ? "restored" : "unavailable"}:${createdAt}`,
+    tone: connected ? "recovery" : "warning",
+    title: connected ? "Связь с Temporal восстановлена" : "Не удалось проверить связь с Temporal",
+    message: connected
+      ? "Проверка связи прошла. Сверьте ожидаемые запуски с историей и проверьте результаты."
+      : "Автоматические запуски могут задержаться. Проверьте историю и обратитесь к администратору.",
+    source: "Автоматизация",
+    createdAt,
+    targetView: "runs",
+    runId: null,
+  };
+}
+
+export function buildNotifications(source: NotificationSource, change: RuntimeChange | null = null): AppNotification[] {
   const runById = new Map(source.runs.map((run) => [run.id, run]));
   const approvalRunIds = new Set(source.approvals.map((approval) => approval.runId));
 
@@ -60,9 +119,10 @@ export function buildNotifications(source: NotificationSource): AppNotification[
       };
     });
 
-  return [...approvals, ...events]
-    .sort((left, right) => timestamp(right.createdAt) - timestamp(left.createdAt))
-    .slice(0, 24);
+  const feed = [...approvals, ...events];
+  const recent = feed.sort((left, right) => timestamp(right.createdAt) - timestamp(left.createdAt)).slice(0, 24);
+  // Reserve one independent slot so neither a transition nor an approval is displaced.
+  return change ? [runtimeNotification(change), ...recent] : recent;
 }
 
 export function unreadNotificationIds(

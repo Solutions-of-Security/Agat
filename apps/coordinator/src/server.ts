@@ -782,6 +782,11 @@ export function createCoordinatorServer(
   const scenarioContext = async (request: IncomingMessage, projectId?: string) =>
     readinessSnapshot(await liveRuntime(request), projectId);
 
+  const disabledSchedule = {
+    code: "schedule_temporal_disabled",
+    error: "Расписания процессов требуют включённого Temporal runtime",
+  };
+
   function scheduleResponse(schedule: ProcessScheduleSnapshot, processId: string, projectId: string) {
     if (schedule.processId !== processId || schedule.projectId !== projectId) {
       throw new HttpError(404, "Расписание процесса не найдено");
@@ -2596,7 +2601,8 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         if (!store.getProcess(scheduleProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
         if (processRuntime.snapshot().mode !== "temporal") {
-          throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
+          json(response, 503, disabledSchedule);
+          return;
         }
         const schedule = await processRuntime.getProcessSchedule(scheduleProcessId, auth.projectId)
           .catch(() => { throw new HttpError(503, "Не удалось прочитать расписание в Temporal"); });
@@ -2608,9 +2614,14 @@ export function createCoordinatorServer(
       if (scheduleProcessId && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         if (!store.getProcess(scheduleProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
-        if (localIdentities) throw new HttpError(503, "Расписание требует квалифицированной индивидуальной service binding; используйте REST запуск");
+        if (localIdentities) {
+          json(response, 503, {code: "schedule_identity_unqualified",
+            error: "Расписание требует квалифицированной индивидуальной service binding; используйте REST запуск"});
+          return;
+        }
         if (processRuntime.snapshot().mode !== "temporal") {
-          throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
+          json(response, 503, disabledSchedule);
+          return;
         }
         const body = await readJson<unknown>(request);
         const scheduleInput = normalizeProcessScheduleInput(body, scheduleProcessId, auth.projectId);
@@ -2657,7 +2668,8 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         if (!store.getProcess(scheduleProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
         if (processRuntime.snapshot().mode !== "temporal") {
-          throw new HttpError(503, "Расписания процессов требуют включённого Temporal runtime");
+          json(response, 503, disabledSchedule);
+          return;
         }
         if (!await scheduleWrite(request, scheduleProcessId, auth.projectId,
           check => processRuntime.deleteProcessSchedule(scheduleProcessId, auth.projectId, check))) {
@@ -2680,7 +2692,11 @@ export function createCoordinatorServer(
         if (!store.getProcess(triggerScheduleProcessId, auth.projectId)) throw new HttpError(404, "Процесс не найден");
         const deployment = deploymentStatus(auth.projectId, await liveRuntime(request));
         const schedules = deployment.capabilities.find(item => item.operation === "schedules");
-        if (!schedules?.available) throw new HttpError(503, schedules?.message ?? "Расписание недоступно");
+        if (!schedules?.available) {
+          json(response, 503, !localIdentities && processRuntime.snapshot().mode !== "temporal"
+            ? disabledSchedule : {code: schedules?.code, error: schedules?.message ?? "Расписание недоступно"});
+          return;
+        }
         try {
           const schedule = await processRuntime.triggerProcessSchedule(triggerScheduleProcessId, auth.projectId);
           requestAuthorizationGuards.get(request)?.();
