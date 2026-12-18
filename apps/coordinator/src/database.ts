@@ -11050,6 +11050,29 @@ export class AgatStore {
     }));
   }
 
+  // A deleted and recreated Temporal Schedule can reuse its conflict token.
+  // Serialize only edits of that ID. No SQL transaction spans a network call.
+  // These transient settings are system-scoped and contain no workflow data.
+  claimScheduleWrite(processId: string) {
+    const key = "schedule_write:" + sha256Text(processId);
+    const owner = randomUUID();
+    const postgres = this.stateStoreDriver === "postgresql";
+    // settings.updated_at is TEXT. Keep comparisons independent of PG DateStyle.
+    const timestamp = (seconds: 0 | 20 | 30) => postgres
+      ? `to_char((clock_timestamp() AT TIME ZONE 'UTC') - INTERVAL '${seconds} seconds', 'YYYY-MM-DD HH24:MI:SS.US')`
+      : `datetime('now', '-${seconds} seconds')`;
+    const claimed = this.db.prepare(`INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ${timestamp(0)})
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      WHERE settings.updated_at <= ${timestamp(30)}`).run(key, owner);
+    if (Number(claimed.changes) !== 1) return null;
+    return {
+      // Leave room for a bounded 5s RPC before another coordinator can take over.
+      current: () => !!this.db.prepare(`SELECT 1 FROM settings WHERE key = ? AND value = ?
+        AND updated_at > ${timestamp(20)}`).get(key, owner),
+      release: () => { this.db.prepare("DELETE FROM settings WHERE key = ? AND value = ?").run(key, owner); },
+    };
+  }
+
   recordProcessScheduleEvent(
     processId: string,
     projectId: string,

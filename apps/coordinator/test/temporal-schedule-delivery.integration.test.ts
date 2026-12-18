@@ -87,7 +87,8 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       await delay(first - Date.now() + 1200);
       assert.equal(store.listProcessInstances().length, 0);
       assert.equal((await request<ProcessScheduleSnapshot>("GET", "schedule")).recentWorkflowIds.length, 0);
-      const active = await save(false);
+      const active = await save(false, {expectedEditVersion: created.editVersion});
+      assert.notEqual(active.editVersion, created.editVersion);
       assert.equal(active.paused, false);
       assert.equal(Date.parse(active.nextActionTimes[0]!), second);
       const initial = await preflight();
@@ -99,7 +100,9 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       assert.equal(instance!.runtime, "temporal");
       assert.equal(instance!.status, "completed");
       // Prevent the next minute from racing result and lineage checks.
-      assert.equal((await save(true)).paused, true);
+      const paused = await save(true, {expectedEditVersion: active.editVersion});
+      assert.equal(paused.paused, true);
+      assert.notEqual(paused.editVersion, active.editVersion);
       const occurrence = await request<ProcessScheduleSnapshot>("GET", "schedule");
       assert.equal(occurrence.recentWorkflowIds.length, 1);
       const schedule = await within(handle.describe(), "schedule history unavailable", 5000);
@@ -134,34 +137,48 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       assert.equal((await within(copy.result(), "manual copy did not finish") as {status: string}).status, "completed");
       assert.equal(store.listProcessInstances().length, 2);
       assert.equal((await preflight()).verification?.instanceId, instance!.id);
-      // Force an edit to land between the stale resume's read and write.
-      const original = ScheduleClient.prototype.getHandle;
-      let raced = false;
-      const intercept = t.mock.method(ScheduleClient.prototype, "getHandle", function(this: ScheduleClient, target: string) {
-        const h = original.call(this, target);
-        const read = h.describe.bind(h);
-        h.describe = async () => {
-          const current = await read();
-          if (target === created.scheduleId && !raced) {
-            raced = true;
-            await save(true, {input: "Different input"});
-          }
-          return current;
-        };
-        return h;
-      });
-      try {
-        await request("PUT", "schedule", {kind: "calendar", calendar, timezone, paused: false, input: "Scheduled fixture"}, 409);
-      } finally { intercept.mock.restore(); }
-      assert.ok(raced);
+      // Force the competing PUT to land after describe() but before update().
+      async function raceSave(stale: Record<string, unknown>, concurrent: () => Promise<unknown>, underClaim = false) {
+        const original = ScheduleClient.prototype.getHandle;
+        let reads = 0;
+        let raced = false;
+        const intercept = t.mock.method(ScheduleClient.prototype, "getHandle", function(this: ScheduleClient, target: string) {
+          const h = original.call(this, target);
+          const read = h.describe.bind(h);
+          h.describe = async () => {
+            const current = await read();
+            if (target === created.scheduleId && !raced && ++reads === (underClaim ? 2 : 1)) {
+              raced = true;
+              await concurrent();
+            }
+            return current;
+          };
+          return h;
+        });
+        try {
+          await request("PUT", "schedule", stale, underClaim ? 200 : 409);
+        } finally { intercept.mock.restore(); }
+        assert.ok(raced);
+      }
+      await raceSave({kind: "calendar", calendar, timezone, paused: false, input: "Scheduled fixture",
+        expectedEditVersion: occurrence.editVersion}, () => save(true, {input: "Different input"}));
       const edited = await request<ProcessScheduleSnapshot>("GET", "schedule");
       assert.equal(edited.input, "Different input");
+      assert.match(edited.editVersion, /^[a-f0-9]{64}$/);
+      assert.notEqual(edited.editVersion, occurrence.editVersion);
+      const stale = {kind: "calendar", calendar, timezone, paused: false, input: "Stale form"};
+      for (const expectedEditVersion of [occurrence.editVersion, null]) {
+        await request("PUT", "schedule", {...stale, expectedEditVersion}, 409);
+      }
+      await request("PUT", "schedule", {...stale, expectedEditVersion: "invalid"}, 400);
+      assert.equal((await request<ProcessScheduleSnapshot>("GET", "schedule")).editVersion, edited.editVersion);
       assert.equal(edited.paused, true);
       assert.equal(edited.recentWorkflowIds[0], workflowId, "old action should still exist");
       const changed = await preflight();
       assert.notEqual(changed.fingerprint, proof.fingerprint);
       assert.equal(changed.scenarioVerified, false);
-      await save(true);
+      const restoredSchedule = await save(true, {expectedEditVersion: edited.editVersion});
+      assert.notEqual(restoredSchedule.editVersion, edited.editVersion);
       const restored = await preflight();
       assert.equal(restored.scenarioVerified, false, "restoring old settings creates a new revision");
       let previous = restored;
@@ -173,12 +190,34 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
         assert.equal(next.scenarioVerified, false);
         previous = next;
       }
-      await request("DELETE", "schedule", undefined, 204);
+      const last = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      // A stale full replacement should not win a concurrent edit either.
+      await raceSave({...stale, expectedEditVersion: last.editVersion},
+        () => save(true, {input: "Newer full edit", expectedEditVersion: last.editVersion}));
+      const winner = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      assert.equal(winner.input, "Newer full edit");
+      await raceSave({...stale, expectedEditVersion: winner.editVersion},
+        () => request("DELETE", "schedule", undefined, 204));
+      await request("PUT", "schedule", {...stale, expectedEditVersion: winner.editVersion}, 409);
       await request("GET", "schedule", undefined, 404);
       const removed = await preflight();
       assert.equal(removed.queueable, false);
       assert.equal(removed.scenarioVerified, false);
-      await save(true);
+      const recreated = await save(true, {expectedEditVersion: null});
+      assert.notEqual(recreated.editVersion, restoredSchedule.editVersion);
+      await raceSave({...stale, expectedEditVersion: recreated.editVersion}, async () => {
+        await request("DELETE", "schedule", undefined, 204);
+        await save(true, {input: "New schedule with reused ID", expectedEditVersion: null});
+      });
+      const latest = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      assert.equal(latest.input, "New schedule with reused ID");
+      // Once the second read has the database claim, a parallel replacement
+      // or delete is rejected until this PUT has finished.
+      await raceSave({...stale, input: "Guarded replacement", paused: true, expectedEditVersion: latest.editVersion}, async () => {
+        await request("DELETE", "schedule", undefined, 409);
+        await request("PUT", "schedule", {...stale, expectedEditVersion: latest.editVersion}, 409);
+      }, true);
+      assert.equal((await request<ProcessScheduleSnapshot>("GET", "schedule")).input, "Guarded replacement");
       assert.equal((await preflight()).scenarioVerified, false, "recreation is not delivery");
       assert.equal(store.listProcessInstances().length, 2);
 

@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { scheduleDelivery, scheduleEvidence, type ScenarioPreflightContext } from "../src/scenario-preflight.js";
 import { loadConfig } from "../src/config.js";
 import { createCoordinatorServer } from "../src/server.js";
+import { createDatabaseProcessRuntime, ScheduleUpdateConflictError } from "../src/process-runtime.js";
 import type { ProcessGraph } from "../src/types.js";
 
 const key = (value: string) => `agat-scheduled-v1:${value.repeat(64)}`;
@@ -191,4 +192,79 @@ test("schedule evidence needs both the saved revision and one observed parent Ru
     assert.equal(read(revision, [other]).scenarioVerified, false, "a retry cannot rewrite provenance");
     assert.equal(read(revision, [other, runId]).verification?.instanceId, first.instanceId);
   } finally { store.close(); }
+});
+
+test("schedule guards expire stale writers and keep transport or audit failures distinct from conflicts", async t => {
+  const store = new AgatStore(":memory:", {seedDemo: false, temporalProcesses: true});
+  const runtime = createDatabaseProcessRuntime();
+  const snapshot = runtime.snapshot();
+  runtime.snapshot = () => ({...snapshot, mode: "temporal", target: "local", namespace: "test", taskQueue: "test"});
+  const config = {...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "schedule-test",
+    oidcEnabled: false, mcpEnabled: false, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false,
+    temporalEnabled: true, temporalInternalToken: "schedule-internal"};
+  const server = createCoordinatorServer(config, store, undefined, runtime);
+  const claim = store.claimScheduleWrite.bind(store);
+  const failure = () => { throw new Error("PRIVATE transport detail"); };
+  try {
+    const id = String(store.createProcess({name: "Write test", graph}).id);
+    store.publishProcess(id);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address(); assert.ok(addr && typeof addr === "object");
+    const endpoint = "http://127.0.0.1:" + addr.port + "/api/v1/processes/" + id + "/schedule";
+    const remove = async (status: number) => {
+      const response = await fetch(endpoint, {method: "DELETE", headers: {"x-agat-admin-token": config.adminToken}});
+      const text = await response.text();
+      assert.equal(response.status, status, text);
+      assert.doesNotMatch(text, /PRIVATE/);
+    };
+    let attempts = 0;
+    const complete = async (_id: string, _project: string, check?: () => number) => {
+      const deadline = check!();
+      assert.ok(deadline > Date.now() && deadline <= Date.now() + 20_000);
+      attempts++;
+      return true;
+    };
+    runtime.deleteProcessSchedule = complete;
+    const delayed = t.mock.method(store, "claimScheduleWrite", (processId: string) => {
+      const lock = claim(processId)!;
+      return {...lock, current: () => {
+        const result = lock.current();
+        const now = performance.now();
+        t.mock.method(performance, "now", () => now + 25_000, {times: 1});
+        return result;
+      }};
+    });
+    await remove(409);
+    assert.equal(attempts, 0);
+    delayed.mock.restore();
+    const audit = t.mock.method(store, "recordProcessScheduleEvent", failure);
+    await remove(503);
+    audit.mock.restore();
+    const releaseFailure = t.mock.method(store, "claimScheduleWrite", (processId: string) => {
+      const lock = claim(processId)!;
+      return {...lock, release: () => { lock.release(); failure(); }};
+    });
+    await remove(503);
+    runtime.deleteProcessSchedule = async () => { throw new ScheduleUpdateConflictError(); };
+    await remove(409);
+    releaseFailure.mock.restore();
+    runtime.deleteProcessSchedule = async (...args) => { await complete(...args); return failure(); };
+    await remove(503);
+    assert.equal(claim(id), null, "an uncertain mutation must keep the claim until expiry");
+    await remove(409);
+    assert.equal(attempts, 3);
+    store.db.prepare("UPDATE settings SET updated_at = ? WHERE key LIKE 'schedule_write:%'").run("2000-01-01 00:00:00");
+    runtime.deleteProcessSchedule = async (...args) => {
+      await complete(...args);
+      throw new ScheduleUpdateConflictError(true);
+    };
+    await remove(409);
+    assert.equal(claim(id), null, "a changed reread after a timeout is not definitive rejection");
+    store.db.prepare("UPDATE settings SET updated_at = ? WHERE key LIKE 'schedule_write:%'").run("2000-01-01 00:00:00");
+    runtime.deleteProcessSchedule = complete;
+    await remove(204);
+    assert.equal(attempts, 5);
+  } finally {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close();
+  }
 });

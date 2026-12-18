@@ -702,6 +702,40 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("coordinates schedule writes across replicas and recovers orphaned claims", () => {
+    const id = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-schedule-"));
+    const a = store("schedule-a-" + id, dir), b = store("schedule-b-" + id, dir);
+    const key = "schedule_write:" + createHash("sha256").update(id).digest("hex");
+    try {
+      runWithPostgresSystemScope(() => {
+        const original = a.atomic(() => {
+          a.db.exec("SET LOCAL DateStyle = 'SQL, DMY'");
+          return a.claimScheduleWrite(id)!;
+        });
+        const row = a.db.prepare("SELECT updated_at FROM settings WHERE key = ?").get(key);
+        assert.match(String(row?.updated_at), /^\d{4}-\d\d-\d\d /);
+        assert.ok(original.current());
+        assert.equal(b.claimScheduleWrite(id), null);
+        const unrelated = b.claimScheduleWrite(randomUUID())!;
+        assert.ok(unrelated.current());
+        unrelated.release();
+        // A crashed replica cannot release the row. Simulate expiry without sleeping.
+        a.db.prepare("UPDATE settings SET updated_at = ? WHERE key = ?").run("2000-01-01 00:00:00", key);
+        assert.equal(original.current(), false);
+        const replacement = b.claimScheduleWrite(id)!;
+        original.release();
+        assert.ok(replacement.current());
+        assert.equal(a.claimScheduleWrite(id), null);
+        replacement.release();
+        assert.equal(b.getSetting(key), null);
+      });
+    } finally {
+      a.close(); b.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("starts another replica without rewriting already assigned built-in agents", async () => {
     const id = "bootstrap-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-bootstrap-"));

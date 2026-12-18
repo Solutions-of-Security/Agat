@@ -539,9 +539,9 @@ export const api = {
   },
   processSchedule: (processId: string) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, { signal: AbortSignal.timeout(10_000) }),
-  saveProcessSchedule: (processId: string, payload: SaveProcessScheduleRequest) =>
+  saveProcessSchedule: (processId: string, payload: SaveProcessScheduleRequest & {expectedEditVersion: string | null}) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, {
-      method: "PUT",
+      method: "PUT", signal: AbortSignal.timeout(20_000),
       body: JSON.stringify(payload),
     }),
   deleteProcessSchedule: (processId: string) =>
