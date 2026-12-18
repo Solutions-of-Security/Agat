@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { IntentJournalConflict } from "../src/process-intent-journal.js";
-import { localIntent } from "./helpers/intent.js";
+import { localIntent, recovery } from "./helpers/intent.js";
 
 test("the inspector requires enrollment, checks project and exposes no saved text", t => {
   const {store, view, claim, save, node, instanceId} = localIntent(t);
@@ -51,6 +51,7 @@ test("reads require a confirmed receipt, an intact result and the same MCP polic
     assert.ok(!JSON.stringify(view()).includes("private-"));
     if (policy) store.setMcpToolPolicy(serverId, "read", "approval");
     else store.db.exec("UPDATE mcp_tool_calls SET result_sha256 = 'damaged'");
+    assert.equal(view().progress, undefined);
     assert.equal(view().obstacle, "checkpoint_conflict");
   }
 });
@@ -76,11 +77,14 @@ test("an issued assignment stays fenced until an independent specialist response
   assert.equal(view().obstacle, undefined);
   const task = save(lease, {kind: "assign", attempt: 1, specialistId: member, goal: "private-assignment"}).assignment!;
   assert.equal(view().obstacle, "assignment_pending");
+  const pending = {kind: "delegations", confirmed: 0, limit: 2, pendingAssignment: true, leased: true, issuedRevision: null};
+  assert.deepEqual(view().progress, pending);
   assert.ok(!JSON.stringify(view()).includes("private-assignment"));
   save(lease, {kind: "result", taskId: task.taskId, taskSha256: task.taskSha256,
     attempt: 1, specialistId: member, output: "private-output", tokens: 10}, 2);
   assert.equal(view().obstacle, undefined);
   assert.equal(view().checkpointRevision, 2);
+  assert.deepEqual(view().progress, {...pending, confirmed: 1, pendingAssignment: false});
   assert.ok(!JSON.stringify(view()).includes("private-output"));
 });
 
@@ -102,6 +106,7 @@ test("inspection checks the original binding at zero progress and the stage inpu
     if (sealed) store.db.exec("UPDATE stages SET stage_input = 'replacement'");
     else store.db.prepare("UPDATE stage_checkpoints SET binding_sha256 = ?").run("a".repeat(64));
     assert.equal(view().obstacle, "checkpoint_conflict");
+    assert.equal(view().progress, undefined);
     assert.equal(claim(), null);
   }
 });
@@ -182,4 +187,53 @@ test("a different team start time or a shadow decision invalidates an enrolled s
     else store.db.prepare("UPDATE stages SET activity_json = ?").run(JSON.stringify({decisionShadowConfig: {}}));
     assert.equal(view().obstacle, "checkpoint_conflict");
   }
+});
+
+test("the view counts confirmed reads, not the finish, and reports the effective worker limit", t => {
+  const {store, node, claim, call, view, save} = localIntent(t, "tools");
+  const lease = claim({...recovery, maxToolRounds: 1});
+  const original = {kind: "reads", confirmed: 0, limit: 1, pendingAssignment: false, leased: true, issuedRevision: null};
+  assert.deepEqual(view().progress, original);
+  const read = call(lease, "read")!.call;
+  assert.deepEqual(view().progress, original);
+  store.completeMcpToolCall(read.callId, {text: "private-read"});
+  save(lease, {kind: "read", callId: read.callId});
+  assert.deepEqual(view().progress, {...original, confirmed: 1});
+  save(lease, {kind: "finish", output: "private-output"}, 2);
+  assert.equal(view().sealed, true);
+  assert.equal(view().checkpointRevision, 2);
+  assert.deepEqual(view().progress, {...original, confirmed: 1});
+  assert.ok(!JSON.stringify(view()).includes("private-"));
+  store.completeLease(node.id, lease.leaseId, "private-output");
+  assert.equal(view().progress, undefined);
+});
+
+test("a paused or expired lease cannot be presented as executing the new goal", t => {
+  const {store, instanceId, claim, view} = localIntent(t);
+  const stageId = claim().stage.id;
+  const send = (kind: string, expectedRevision: number, extra = {}) =>
+    store.commandProcessIntent(instanceId, "editor", {version: 1, commandId: kind, stageId, kind, expectedRevision, ...extra})!.receipt;
+  assert.equal(send("pause", 0).status, "applied");
+  assert.equal(send("steer", 1, {goal: "new"}).status, "applied");
+  const paused = {kind: "reads", confirmed: 0, limit: 3, pendingAssignment: false, leased: false, issuedRevision: null};
+  assert.deepEqual(view().progress, paused);
+  assert.equal(send("resume", 2).status, "accepted");
+  assert.deepEqual(view().progress, paused);
+  assert.equal(view().appliedRevision, 2);
+  const replacement = claim({...recovery, processIntent: 1});
+  assert.equal(replacement.intent?.revision, 3);
+  assert.deepEqual(view().progress, {...paused, leased: true, issuedRevision: 3});
+  store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE id = ?").run(new Date(0).toISOString(), stageId);
+  assert.equal(view().obstacle, "lease_expired");
+  assert.deepEqual(view().progress, paused);
+});
+
+test("legacy handoffs and structured delegations count a specialist reply once", t => {
+  const {member, claim, view, save} = localIntent(t, "team");
+  const lease = claim({version: 1, maxToolRounds: 4, fallbackModel: "local"});
+  assert.equal(lease.checkpoint?.team, undefined);
+  save(lease, {kind: "handoff", specialistId: member, output: "private-reply"});
+  assert.deepEqual(view().progress,
+    {kind: "delegations", confirmed: 1, limit: 2, pendingAssignment: false, leased: true, issuedRevision: null});
+  assert.ok(!JSON.stringify(view()).includes("private-reply"));
 });

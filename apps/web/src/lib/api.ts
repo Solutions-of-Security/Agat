@@ -1,3 +1,4 @@
+import {readCommandReceipt, readIntentView, type IntentCommand, type IntentTarget} from "../processIntent";
 import type { ApprovalHistoryPage } from "../../../coordinator/src/approval-history-contract";
 import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../reportFacts";
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
@@ -149,7 +150,7 @@ export function provideAdminToken(token: string | null): void {
   resolve?.(normalized || null);
 }
 
-type RequestOptions = RequestInit & {attemptTimeoutMs?: number};
+type RequestOptions = RequestInit & {attemptTimeoutMs?: number; checkContext?: () => void};
 
 async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
   const token = localAuthEnabled() ? null : window.localStorage.getItem(TOKEN_KEY);
@@ -164,12 +165,13 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
 
   // Human authentication may take longer than a network attempt. Recreate
   // its deadline on retry without discarding a caller's cancellation signal.
-  const {attemptTimeoutMs, ...options} = init ?? {};
+  const {attemptTimeoutMs, checkContext, ...options} = init ?? {};
   if (attemptTimeoutMs !== undefined) {
     const deadline = AbortSignal.timeout(attemptTimeoutMs);
     options.signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   }
   const response = await fetch(`${API_ROOT}${path}`, { ...options, credentials: "same-origin", headers });
+  checkContext?.();
   if (response.status === 401 && localAuthEnabled()) expireLocalSession();
   if (response.status === 401 && retryAuth && !init?.signal?.aborted && !oidcEnabled() && !localAuthEnabled()) {
     window.localStorage.removeItem(TOKEN_KEY);
@@ -192,6 +194,35 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
     throw new ApiError(response.status, "Не удалось получить полный результат сверки");
   }
   return parseResponse<T>(response);
+}
+
+async function processIntentResponse(target: IntentTarget, suffix: string, signal: AbortSignal,
+  prompt: boolean, command?: IntentCommand): Promise<{status: number; value: unknown}> {
+  const path = "/process-instances/" + encodeURIComponent(target.instanceId) + "/intent" + suffix;
+  const checkContext = () => {
+    signal.throwIfAborted();
+    if (target.projectId !== activeProjectId()) throw new DOMException("Активный проект изменился", "AbortError");
+  };
+  try {
+    const response = await authorizedFetch(path, {
+      ...(command && {method: "POST", body: JSON.stringify(command)}),
+      attemptTimeoutMs: 12_000, signal, checkContext, cache: "no-store", redirect: "error",
+    }, prompt, target.projectId);
+    const status = response.status;
+    if (!response.ok && !(command && status === 409)) return await parseResponse(response);
+    if (response.redirected || response.headers.has("content-range") ||
+        !(status === 200 || (command && (status === 202 || status === 409)))) {
+      throw new ApiError(status, "Нет полного подтверждения команды");
+    }
+    const value = await response.json();
+    if (status === 409 && value?.code === "INTENT_CONFLICT") {
+      throw new ApiError(409, "Состояние команды не совпало с журналом", null, "INTENT_CONFLICT");
+    }
+    return {status, value};
+  } finally {
+    // Reading an error body and waiting for a token can both outlive the selected project.
+    checkContext();
+  }
 }
 
 async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
@@ -675,6 +706,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ node, input }),
     }),
+  processIntent: async (target: IntentTarget, signal: AbortSignal, prompt = false) => {
+    const response = await processIntentResponse(target, "", signal, prompt);
+    return readIntentView(response.value, target);
+  },
+  sendProcessIntent: async (target: IntentTarget, command: IntentCommand, signal: AbortSignal) => {
+    const response = await processIntentResponse(target, "/commands", signal, true, command);
+    return readCommandReceipt(response.value, command, response.status);
+  },
+  processIntentReceipt: async (target: IntentTarget, command: IntentCommand, signal: AbortSignal) => {
+    const response = await processIntentResponse(target, "/commands/" + encodeURIComponent(command.commandId), signal, false);
+    return readCommandReceipt(response.value, command);
+  },
   cancelProcessInstance: (instanceId: string) =>
     request<void>(`/process-instances/${encodeURIComponent(instanceId)}/cancel`, {
       method: "POST",

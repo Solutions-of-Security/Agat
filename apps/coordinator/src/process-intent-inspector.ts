@@ -1,5 +1,5 @@
 import { CheckpointConflict, type CheckpointConfig, type StageCheckpoints } from "./stage-checkpoints.js";
-import type { IntentObstacle } from "./process-intent.js";
+import type { IntentObstacle, IntentProgress, IntentView } from "./process-intent-contract.js";
 import { coversIntentProgress, IntentJournalConflict, type IntentHead, type IntentScope, type ProcessIntentJournal } from "./process-intent-journal.js";
 import type { SyncDatabase } from "./sync-database.js";
 
@@ -11,6 +11,7 @@ interface Inspection {
   maxAttempts: number;
   sealed: boolean;
   checkpointRevision: number | null;
+  progress?: IntentProgress;
   obstacle?: IntentObstacle;
 }
 
@@ -86,20 +87,23 @@ export class ProcessIntentInspector {
       }
       view.checkpointRevision = progress.revision;
       view.sealed = progress.sealed;
+      const leased = stage.status === "running" && !!stage.lease_id && Date.parse(String(stage.lease_expires_at)) > Date.now();
+      view.progress = {...progress.units, pendingAssignment: progress.pendingAssignment,
+        leased, issuedRevision: leased ? marker ?? null : null};
       if (progress.pendingAssignment) return blocked("assignment_pending");
     } catch (error) {
       if (error instanceof CheckpointConflict) return blocked("checkpoint_conflict");
       throw error;
     }
     if (effectObstacle) return blocked(effectObstacle);
-    if (stage.status === "running" && (!stage.lease_id || !(Date.parse(String(stage.lease_expires_at)) > Date.now()))) {
+    if (stage.status === "running" && !view.progress.leased) {
       return {...view, obstacle: "lease_expired"};
     }
     if (view.attempt >= view.maxAttempts) return {...view, obstacle: "attempt_limit"};
     return view;
   }
 
-  view(scope: IntentScope) {
+  view(scope: IntentScope): IntentView {
     const head = this.journal.current(scope);
     const inspection = this.inspect(scope, undefined, head);
     const state = head?.state.stageId === inspection.stageId ? head.state : undefined;
@@ -109,6 +113,7 @@ export class ProcessIntentInspector {
     const last = this.db.prepare(`SELECT MAX(revision) AS revision FROM process_intent_commands
       WHERE instance_id = ? AND status = 'applied'`).get(scope.instanceId);
     return {
+      projectId: scope.projectId, instanceId: scope.instanceId,
       ...inspection, stageId: inspection.stageId || null, revision: head?.state.revision ?? 0,
       appliedRevision: Number(last?.revision ?? 0), resuming,
       mode: inspection.stageId ? state?.mode ?? "active" : null,
