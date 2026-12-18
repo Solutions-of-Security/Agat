@@ -130,30 +130,52 @@ function interrupt(base: string, boundary: Boundary) {
   const receipts: Array<{revision: number; operationId: string}> = [];
   let held = false, released = false;
   const errors: string[] = [];
+  // Only addresses registered by the harness or returned by our local
+  // coordinator can be contacted. Incoming URLs are lookup keys only.
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const routes: {method: "GET" | "POST"; path: string; target: URL}[] = [];
+  function register(method: "GET" | "POST", path: string) {
+    const target = new URL(path, base);
+    assert.equal(target.origin, base);
+    routes.push({method, path, target});
+  }
+  for (const path of ["register", "heartbeat", "lease", "knowledge/lease"]) {
+    register("POST", "/api/v1/workers/" + path);
+  }
+  const findRoute = (method?: string, path?: string) =>
+    routes.find(item => item.method === method && item.path === path);
   const proxy = createServer(async (req, res) => {
+    const route = findRoute(req.method, req.url);
+    if (!route) { res.writeHead(404).end(); return; }
     try {
-      assert.ok(req.method === "POST" || req.method === "GET");
-      assert.ok(req.url && req.url.startsWith("/api/v1/"));
       const headers = new Headers({"content-type": "application/json"});
       if (req.headers.authorization) headers.set("authorization", req.headers.authorization);
       const raw = await body(req);
-      const response = await fetch(base + req.url, {method: req.method, headers, body: raw || undefined,
+      const response = await fetch(route.target, {method: route.method, headers, body: raw || undefined,
         redirect: "error", signal: AbortSignal.timeout(10_000)});
       const data = Buffer.from(await response.arrayBuffer());
-      if (req.url.endsWith("/workers/lease") && response.status === 200) {
-        leases.push(JSON.parse(data.toString("utf8")));
+      if (route.path === "/api/v1/workers/lease" && response.status === 200) {
+        const granted = JSON.parse(data.toString("utf8")) as LeasePayload;
+        assert.match(granted.leaseId, /^[a-zA-Z0-9_-]+$/);
+        leases.push(granted);
+        for (const suffix of ["checkpoint", "renew", "events", "complete", "fail", "mcp/tools/call"]) {
+          register("POST", "/api/v1/leases/" + granted.leaseId + "/" + suffix);
+        }
       }
-      if (req.url.endsWith("/checkpoint")) {
+      if (route.path.endsWith("/checkpoint")) {
         assert.equal(response.status, 200, "checkpoint request");
         receipts.push(JSON.parse(data.toString("utf8")));
       }
-      if (req.url.endsWith("/mcp/tools/call") && response.status === 202) {
+      if (route.path.endsWith("/mcp/tools/call") && response.status === 202) {
         const pending = JSON.parse(data.toString("utf8"));
         assert.equal(pending.status, "waiting_approval");
+        assert.match(pending.callId, /^[a-zA-Z0-9_-]+$/);
         approvals.push(pending.callId);
+        const prefix = route.path.slice(0, -"tools/call".length);
+        register("GET", prefix + "tool-calls/" + pending.callId);
       }
       if (!held && (writing(boundary) ? approvals.length > 0
-          : req.url.endsWith("/checkpoint") && JSON.parse(raw).operation.kind === boundary)) {
+          : route.path.endsWith("/checkpoint") && JSON.parse(raw).operation.kind === boundary)) {
         held = true;
         res.on("close", () => { released = true; });
         return;
@@ -195,6 +217,11 @@ for (const boundary of boundaries) {
       let connection: Connection | undefined;
       try {
         const workerBase = await listen(forwarding.proxy);
+        for (const [method, suffix] of [["GET", "workers/lease"], ["POST", "workers/lease?extra=1"],
+          ["POST", "leases/missing/checkpoint"], ["GET", "health"]] as const) {
+          const rejected = await fetch(workerBase + "/api/v1/" + suffix, {method, redirect: "error"});
+          assert.equal(rejected.status, 404);
+        }
         const mcp = await listen(probe.mcp), inference = await listen(probe.inference);
         const env = {...cleanEnv(), NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
           AGAT_OTEL_ENABLED: "false", OTEL_SDK_DISABLED: "true"};
