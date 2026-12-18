@@ -1,3 +1,5 @@
+import { MemoryConflict, memoryWriter } from "./memory-lifecycle.js";
+import { historyCursor } from "./memory-history.js";
 import { InvalidIntentCommand } from "./process-intent.js";
 import { IntentJournalConflict } from "./process-intent-journal.js";
 import { CheckpointConflict, checkpointCapability } from "./stage-checkpoints.js";
@@ -2336,7 +2338,7 @@ export function createCoordinatorServer(
           json(response, 200, store.previewReportFacts(raw, auth.projectId));
           return;
         }
-        const saved = store.saveReportFact(raw, auth.projectId, auth.subject);
+        const saved = store.saveReportFact(raw, auth.projectId, auth.subject, memoryWriter(auth, auth.projectId, config.oidcIssuer));
         json(response, saved.created ? 201 : 200, saved);
         return;
       }
@@ -2344,14 +2346,31 @@ export function createCoordinatorServer(
       if (request.method === "POST" && pathname === "/api/v1/knowledge/memory") {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const body = await readJson<SaveMemoryInput>(request, JSON_LIMIT_BYTES, true);
-        json(response, 201, store.saveMemory(body, auth.projectId));
+        json(response, 201, store.saveMemory(body, auth.projectId, memoryWriter(auth, auth.projectId, config.oidcIssuer)));
+        return;
+      }
+
+      const changesId = routeParam(pathname, /^\/api\/v1\/knowledge\/memory\/([^/]+)\/changes$/);
+      const historyId = routeParam(pathname, /^\/api\/v1\/knowledge\/memory\/([^/]+)\/history$/);
+      if ((request.method === "POST" && changesId) || (request.method === "GET" && historyId)) {
+        const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        if (auth.local && auth.principalKind === "service") throw new HttpError(403, "Нужна личная учётная запись");
+        if (historyId) {
+          const result = store.memoryHistory(historyId, auth.projectId, historyCursor(url.searchParams));
+          if (!result) throw new HttpError(404, "Запись памяти не найдена");
+          json(response, 200, result);
+          return;
+        }
+        if (url.searchParams.size) throw new HttpError(400, "Передайте параметры изменения только в теле запроса");
+        const raw = await readJson<unknown>(request, JSON_LIMIT_BYTES, true);
+        json(response, 200, store.changeMemory(changesId!, raw, auth.projectId, memoryWriter(auth, auth.projectId, config.oidcIssuer)));
         return;
       }
 
       const memoryId = routeParam(pathname, /^\/api\/v1\/knowledge\/memory\/([^/]+)$/);
       if (request.method === "DELETE" && memoryId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        if (!store.deleteMemory(memoryId, auth.projectId)) throw new HttpError(404, "Memory entry не найдена");
+        if (!store.deleteMemory(memoryId, auth.projectId, memoryWriter(auth, auth.projectId, config.oidcIssuer))) throw new HttpError(404, "Memory entry не найдена");
         noContent(response);
         return;
       }
@@ -3650,6 +3669,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof ScenarioPreflightError) {
         json(response, 409, { error: safeMessage(error), preflight: error.preflight });
+        return;
+      }
+      if (error instanceof MemoryConflict) {
+        json(response, 409, {error: error.message, code: "MEMORY_VERSION_CONFLICT"});
         return;
       }
       if (error instanceof InvalidIntentCommand || error instanceof IntentJournalConflict) {

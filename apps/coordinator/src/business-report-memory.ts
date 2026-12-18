@@ -4,6 +4,8 @@ import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import { normalizeReportEvalRequest, type BusinessReportEvalCandidate } from "./business-report-eval.js";
 import type { BusinessReport } from "./business-contracts.js";
 import type { AgatStore } from "./database.js";
+import type { MemoryWriter } from "./memory-lifecycle.js";
+import { validMemory } from "./memory-records.js";
 import { detectDataCategories } from "./data-policy.js";
 import type { KnowledgeSource } from "./types.js";
 
@@ -42,7 +44,11 @@ export const REPORT_MEMORY_VALID = `(m.id NOT LIKE 'rf-%' OR EXISTS (
   GROUP BY f.memory_id HAVING COUNT(*)=MAX(f.source_count)
 ))`;
 export const REPORT_MEMORY_INFO = `(SELECT f.provenance_json FROM report_memory_sources f
-  WHERE f.memory_id=m.id AND f.project_id=m.project_id LIMIT 1) AS report_provenance`;
+  WHERE f.memory_id=m.id AND f.project_id=m.project_id LIMIT 1) AS report_provenance,
+  (SELECT f.process_id FROM report_memory_sources f
+    WHERE f.memory_id=m.id AND f.project_id=m.project_id LIMIT 1) AS report_process_id,
+  (SELECT f.process_version FROM report_memory_sources f
+    WHERE f.memory_id=m.id AND f.project_id=m.project_id LIMIT 1) AS report_process_version`;
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 function refused(): never {
@@ -105,15 +111,16 @@ export function availableReportFacts(store: AgatStore, candidate: BusinessReport
 }
 
 export function recordReportFact(store: AgatStore, candidate: BusinessReportEvalCandidate,
-  input: ReturnType<typeof parseReportFact>, sources: KnowledgeSource[], actor: string) {
+  input: ReturnType<typeof parseReportFact>, sources: KnowledgeSource[], actor: string, writer: MemoryWriter) {
   const source = candidate.source, project = source.projectId;
   const { agent, pack, claims } = eligibleClaims(store, candidate, input, sources);
   const claim = claims.find(c => c.id === input.claimId);
   if (!claim) refused();
   const id = "rf-" + digest(JSON.stringify([project, agent, source.decisionId, claim.id]));
   const db = store.db;
+  if (db.prepare("SELECT 1 FROM memory_entry_history WHERE project_id=? AND id=?").get(project, id)) refused();
   const prior = db.prepare("SELECT ttl_seconds FROM report_memory_sources WHERE project_id=? AND memory_id=? LIMIT 1").get(project, id);
-  const visible = () => db.prepare(`SELECT m.expires_at FROM memory_entries m WHERE m.project_id=? AND m.id=? AND m.expires_at>? AND ${REPORT_MEMORY_VALID}`)
+  const visible = () => db.prepare(`SELECT m.expires_at FROM memory_entries m WHERE m.project_id=? AND m.id=? AND m.expires_at>? AND ${validMemory(db)} AND ${REPORT_MEMORY_VALID}`)
     .get(project, id, new Date().toISOString());
   if (prior) {
     const existing = visible();
@@ -133,8 +140,8 @@ export function recordReportFact(store: AgatStore, candidate: BusinessReportEval
     revision: source.decisionRevision, claimId: claim.id, citations };
   const now = new Date(), expiresAt = new Date(now.getTime() + input.ttl * 1000).toISOString();
   const hash = digest(claim.text);
-  db.prepare(`INSERT INTO memory_entries(id,project_id,agent_id,kind,content,content_sha256,expires_at,explicitly_saved,created_at,updated_at)
-    VALUES (?,?,?,'episodic',?,?,?,1,?,?)`).run(id, project, agent, claim.text, hash, expiresAt, now.toISOString(), now.toISOString());
+  db.prepare(`INSERT INTO memory_entries(id,project_id,agent_id,kind,content,content_sha256,expires_at,explicitly_saved,created_at,updated_at,writer_ref)
+    VALUES (?,?,?,'episodic',?,?,?,1,?,?,?)`).run(id, project, agent, claim.text, hash, expiresAt, now.toISOString(), now.toISOString(), writer);
   for (const cite of citations) db.prepare(`INSERT INTO report_memory_sources(
     project_id,memory_id,agent_id,process_id,process_version,decision_id,artifact_id,artifact_sha256,
     claim_id,content_sha256,actor_sha256,source_count,marker,collection_id,document_id,document_sha256,

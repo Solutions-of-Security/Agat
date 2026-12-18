@@ -111,5 +111,11 @@ test("manual memory rejects fake provenance and silent indefinite retention on H
     body: '{"kind":"working","kind":"episodic","content":"duplicate"}'});
   assert.equal(duplicate.status, 400);
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM memory_entries WHERE project_id='alpha'").get()?.n, 0);
-  assert.equal((await f.api(token, endpoint, "POST", note)).status, 201);
+  const saved = await f.api(token, endpoint, "POST", note);
+  assert.equal(saved.status, 201);
+  const record = await saved.json();
+  assert.equal(record.lifecycle.writer, memoryWriter({local: false, subject: "subject-operator"}, "alpha",
+    "https://identity.example/realms/agat"));
+  assert.doesNotMatch(JSON.stringify(record), /subject-operator|identity\.example/);
+  assert.equal(record.lifecycle.version, 1);
 });

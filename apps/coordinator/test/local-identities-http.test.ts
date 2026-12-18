@@ -188,7 +188,21 @@ test("local execution scope covers process cancellation and memory, independentl
   assert.equal((await f.api("/artifacts/missing/export", runner.token, "alpha", "POST", exportBody)).status, 403);
   const memory = { kind: "episodic", content: "Synthetic note" };
   assert.equal((await f.api("/knowledge/memory", editor.token, "alpha", "POST", memory)).status, 403);
-  assert.equal((await f.api("/knowledge/memory", runner.token, "alpha", "POST", memory)).status, 201);
+  const created = await f.api("/knowledge/memory", runner.token, "alpha", "POST", memory);
+  assert.equal(created.status, 201);
+  const note = await created.json();
+  const route = "/knowledge/memory/" + note.id;
+  const command = {version: 1, action: "correct", content: "personal edit", expectedVersion: 1};
+  const robot = f.issue(f.identities.createPrincipal({username: "note-bot", kind: "service", roles: ["designer"], projectIds: ["alpha"]}));
+  for (const token of [robot.token, runner.token, reader.token]) {
+    assert.equal((await f.api(route + "/changes", token, "alpha", "POST", command)).status, 403);
+    assert.equal((await f.api(route + "/history", token, "alpha")).status, 403);
+  }
+  const inspect = f.issue(designer, {scopes: ["read"]});
+  assert.equal((await f.api(route + "/changes", inspect.token, "alpha", "POST", command)).status, 403);
+  assert.equal((await f.api(route + "/history", editor.token, "alpha")).status, 403);
+  assert.equal((await f.api(route + "/changes", editor.token, "alpha", "POST", command)).status, 200);
+  assert.equal((await f.api(route + "/history", inspect.token, "alpha")).status, 200);
   assert.equal((await f.api("/agents", runner.token, "alpha", "POST", {})).status, 403);
 }));
 
