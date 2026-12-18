@@ -168,6 +168,8 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `GET` | `/runs/:id/knowledge` | Сохранённые цитаты/provenance результата, project-scoped `{ sources: [...] }` |
 | `DELETE` | `/knowledge/documents/:id` | Удалить document/chunks (`admin/designer`) |
 | `POST` | `/knowledge/memory` | [Ручное сохранение памяти](./memory-lifecycle.md) (`admin/designer/operator`). `ttlSeconds` допускается только для `working`. В `episodic` даже явный `null` и лишние поля возвращают 400. |
+| `POST` | `/knowledge/memory/:id/changes` | [Исправить или отозвать](./memory-lifecycle.md#версии-через-http) прочитанную версию (`admin/designer`). Конфликт версии возвращает 409 |
+| `GET` | `/knowledge/memory/:id/history` | [История версий](./memory-lifecycle.md#версии-через-http) без старого текста, до 50 записей, продолжение по `before` (`admin/designer`) |
 | `DELETE` | `/knowledge/memory/:id` | Удалить memory (`admin/designer`) |
 | `GET` | `/knowledge/export` | Скачать project JSON (`admin/designer/auditor`) |
 | `GET` | `/processes` | Список процессов с черновиками и опубликованными версиями |

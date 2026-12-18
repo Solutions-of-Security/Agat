@@ -196,6 +196,15 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     const memories = () => db.getKnowledgeSnapshot().memory as {content: string; provenance: {claimId: string}}[];
     assert.equal(memories()[0]!.content, "100 to 120");
     assert.equal(memories()[0]!.provenance.claimId, "volume");
+    const binding = db.db.prepare("SELECT process_id, process_version FROM report_memory_sources WHERE memory_id=?").get(fact.id)!;
+    const lifecycle = (db.getKnowledgeSnapshot().memory as {lifecycle: {scope: Record<string, unknown>; writer: string}}[])[0]!.lifecycle;
+    assert.equal(lifecycle.scope.kind, "report-claim");
+    assert.equal(lifecycle.scope.processId, binding.process_id);
+    assert.equal(lifecycle.scope.processVersion, binding.process_version);
+    assert.match(lifecycle.writer, /^user:[a-f0-9]{64}$/);
+    assert.throws(() => db.changeMemory(fact.id, {version: 1, action: "correct", expectedVersion: 1, content: "unverified"},
+      "default", "internal"), /подтверждения источников/);
+    assert.equal(memories()[0]!.content, "100 to 120");
     const document = db.db.prepare("SELECT id,updated_at FROM knowledge_documents WHERE collection_id=?").get(collectionId)!;
     db.db.prepare("UPDATE knowledge_documents SET updated_at='changed' WHERE id=?").run(String(document.id));
     assert.equal(memories().length, 0, "a changed source cannot supply memory");
@@ -213,6 +222,9 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.equal(memories().length, 1);
     await command("forget", lastFact.id);
     assert.equal(memories().length, 0);
+    const closed = db.db.prepare("SELECT status,closed_by FROM memory_entry_history WHERE id=?").get(lastFact.id);
+    assert.equal(closed?.status, "deleted");
+    assert.match(String(closed?.closed_by), /^user:[a-f0-9]{64}$/);
     await assert.rejects(command("remember", final.previous, "volume", "3600"), status(409));
     const afterDeletion = await admin.request("POST", previewRoute, JSON.parse(readFileSync(final.previous, "utf8"))) as typeof options;
     assert.deepEqual(afterDeletion.claims.map(c => c.id), ["latest"]);

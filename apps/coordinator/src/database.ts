@@ -7,6 +7,9 @@ import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-
 import { missingReplayResult } from "./replay-result.js";
 import { actionReconciliation, type ActionReceipt } from "./action-reconciliation.js";
 import { approvalHistory } from "./approval-history.js";
+import { readMemoryHistory } from "./memory-history.js";
+import { MemoryConflict, memoryTransition, parseMemoryChange, type MemoryWriter } from "./memory-lifecycle.js";
+import { activeMemoryMetadata, addManualEntry, closeMemory, discardClosedCopy, expireMemory, lockMemory, validMemory } from "./memory-records.js";
 import { memoryColumns, memoryHistorySchema } from "./memory-schema.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
@@ -1553,7 +1556,7 @@ export class AgatStore {
   private readonly transactionLeaseFailures = new Set<string>();
   private readonly leaseFailureListeners = new Set<(instanceId: string) => void>();
   private readonly transactionFiles = new Set<ArtifactFile>();
-  private artifactFailure: Error | null = null;
+  private transactionFailure: Error | null = null;
   private legacySqliteGuard = false;
 
   constructor(dbPath: string, options: StoreOptions = {}) {
@@ -9563,7 +9566,7 @@ export class AgatStore {
   knowledgeOverview(projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     this.cleanupExpiredKnowledgeLeases();
-    this.cleanupExpiredMemory();
+    this.cleanupExpiredMemory(project);
     const rows = this.db.prepare(`
       SELECT c.*,
         (SELECT enabled FROM knowledge_collection_data_policies WHERE collection_id = c.id AND project_id = c.project_id) AS data_protected,
@@ -9616,7 +9619,7 @@ export class AgatStore {
     }));
     const activeMemory = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM memory_entries m
-      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
+      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
     `).get(project, nowIso()) as Row).count);
     return {
       collections,
@@ -9676,7 +9679,7 @@ export class AgatStore {
       SELECT m.*, a.name AS agent_name, ${REPORT_MEMORY_INFO}
       FROM memory_entries m
       LEFT JOIN agents a ON a.id = m.agent_id
-      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
+      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
       ORDER BY m.created_at DESC
       LIMIT 500
     `).all(project, nowIso()) as Row[]).map((row) => this.memoryDto(row));
@@ -10082,13 +10085,25 @@ export class AgatStore {
     return availableReportFacts(this, candidate, input, sources);
   }
 
-  saveReportFact(raw: unknown, projectId: string, actor: string) {
+  // An outer atomic callback may catch an error after the live entry was
+  // removed. In that case the transaction must not be allowed to commit.
+  private memoryWrite<T>(write: () => T, isolation: "default" | "read_committed" = "default"): T {
+    if (!this.transactionDepth) return this.transaction(write, isolation);
+    try {
+      return this.transaction(write, isolation);
+    } catch (error) {
+      this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось обновить память");
+      throw error;
+    }
+  }
+
+  saveReportFact(raw: unknown, projectId: string, actor: string, writer: MemoryWriter = "internal") {
     const project = this.requireProject(projectId);
     const input = parseReportFact(raw);
     // Reuse the canonical artifact, frozen output, graph and revision checks.
     const candidate = this.prepareBusinessReportEvalCandidate(input.artifactId, input.expected, project);
     if (!candidate) throw new BusinessReportDecisionError("report_missing", "Отчёт не найден", 404);
-    return this.transaction(() => {
+    return this.memoryWrite(() => {
       // Serialize fact saves and decisions, while allowing an upload holding
       // a collection lock to complete its foreign-key check on this project.
       if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE").get(project);
@@ -10096,72 +10111,76 @@ export class AgatStore {
       if (validateBusinessReportOutput(candidate.observedOutput, context).status !== "validated") {
         throw new BusinessReportDecisionError("stale_fact", "Источники отчёта изменились", 409);
       }
-      const result = recordReportFact(this, candidate, input, sources, actor);
+      const result = recordReportFact(this, candidate, input, sources, actor, writer);
       if (result.created) this.addEvent(candidate.source.runId, null, null, "info", "memory.report.saved", "Сохранён факт из принятого отчёта", {
         projectId: project, memoryId: result.id, agentId: result.agentId, expiresAt: result.expiresAt,
-        artifactId: input.artifactId, decisionId: input.decisionId, actorSha256: sha256Text(actor),
+        artifactId: input.artifactId, decisionId: input.decisionId, writer,
       });
       return result;
     });
   }
 
-  saveMemory(input: SaveMemoryInput, projectId = "default"): Record<string, unknown> {
+  saveMemory(input: SaveMemoryInput, projectId = "default", writer: MemoryWriter = "internal"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const memory = normalizeMemoryInput(input);
-    if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
-      throw new Error("Агент для memory entry не найден в проекте");
-    }
-    const id = randomUUID();
-    const timestamp = nowIso();
-    const expiresAt = memory.ttlSeconds === null
-      ? null
-      : new Date(Date.now() + memory.ttlSeconds * 1_000).toISOString();
-    this.db.prepare(`
-      INSERT INTO memory_entries(
-        id, project_id, agent_id, kind, content, content_sha256,
-        expires_at, explicitly_saved, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `).run(
-      id,
-      project,
-      memory.agentId,
-      memory.kind,
-      memory.content,
-      sha256Text(memory.content),
-      expiresAt,
-      timestamp,
-      timestamp,
-    );
-    this.addEvent(null, null, null, "info", "memory.saved", `${memory.kind === "episodic" ? "Episodic" : "Working"} memory сохранена явно`, {
-      projectId: project,
-      memoryId: id,
-      kind: memory.kind,
-      agentId: memory.agentId,
-      expiresAt,
-      contentSha256: sha256Text(memory.content),
+    return this.memoryWrite(() => {
+      if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
+        throw new Error("Агент для memory entry не найден в проекте");
+      }
+      const id = randomUUID();
+      const now = new Date();
+      const expiresAt = memory.ttlSeconds === null ? null : new Date(now.getTime() + memory.ttlSeconds * 1_000).toISOString();
+      const row = addManualEntry(this.db, {
+        id, projectId: project, agentId: memory.agentId, kind: memory.kind, expiresAt, lineageId: null, version: 1, writer,
+      }, memory.content, now.toISOString());
+      this.addEvent(null, null, null, "info", "memory.saved", "Запись памяти сохранена", {
+        projectId: project, memoryId: id, kind: memory.kind, agentId: memory.agentId, expiresAt, writer, version: 1,
+      });
+      return this.memoryDto(row);
     });
-    const row = this.db.prepare(`
-      SELECT m.*, a.name AS agent_name FROM memory_entries m
-      LEFT JOIN agents a ON a.id = m.agent_id WHERE m.id = ?
-    `).get(id) as Row;
-    return this.memoryDto(row);
   }
 
-  deleteMemory(memoryId: string, projectId = "default"): boolean {
+  memoryHistory(memoryId: string, projectId: string, before?: number) {
     const project = this.requireProject(projectId);
-    const row = this.db.prepare("SELECT kind FROM memory_entries WHERE id = ? AND project_id = ?")
-      .get(memoryId, project) as Row | undefined;
-    if (!row) return false;
-    const result = this.db.prepare("DELETE FROM memory_entries WHERE id = ? AND project_id = ?")
-      .run(memoryId, project);
-    if (result.changes === 1) {
-      this.addEvent(null, null, null, "warn", "memory.deleted", "Memory entry удалена по явному запросу", {
-        projectId: project,
-        memoryId,
-        kind: row.kind,
+    return this.readSnapshot("Memory history", () => readMemoryHistory(this.db, project, memoryId, before));
+  }
+
+  changeMemory(memoryId: string, raw: unknown, projectId: string, writer: MemoryWriter) {
+    const project = this.requireProject(projectId);
+    const change = parseMemoryChange(raw);
+    return this.memoryWrite(() => {
+      const head = lockMemory(this.db, project, memoryId, change.action);
+      if (!head) throw new MemoryConflict();
+      const now = new Date();
+      const transition = memoryTransition(head, change, now.getTime());
+      const successor = closeMemory(this.db, head, transition.close, now.toISOString(), writer);
+      const audit = {projectId: project, memoryId, kind: head.kind, version: head.version, writer};
+      if (transition.close === "revoked") {
+        this.addEvent(null, null, null, "warn", "memory.revoked", "Запись памяти отозвана", audit);
+        return {status: "revoked", id: memoryId, version: head.version} as const;
+      }
+      if (!successor) throw new MemoryConflict();
+      const {content, ...next} = transition.next;
+      const row = addManualEntry(this.db, {...next, id: successor, writer}, content, now.toISOString());
+      this.addEvent(null, null, null, "info", "memory.corrected", "Запись памяти исправлена", {...audit, successor});
+      return {status: "superseded", id: memoryId, version: head.version, entry: this.memoryDto(row)} as const;
+    }, "read_committed");
+  }
+
+  deleteMemory(memoryId: string, projectId = "default", writer: MemoryWriter = "internal"): boolean {
+    const project = this.requireProject(projectId);
+    return this.memoryWrite(() => {
+      if (discardClosedCopy(this.db, project, memoryId)) return true;
+      const head = lockMemory(this.db, project, memoryId, "delete");
+      if (!head) return false;
+      const timestamp = nowIso();
+      const expired = head.expiresAt !== null && head.expiresAt <= timestamp;
+      closeMemory(this.db, head, expired ? "expired" : "deleted", timestamp, writer);
+      if (!expired) this.addEvent(null, null, null, "warn", "memory.deleted", "Запись памяти удалена", {
+        projectId: project, memoryId, kind: head.kind, version: head.version, writer,
       });
-    }
-    return result.changes === 1;
+      return true;
+    }, "read_committed");
   }
 
   exportKnowledge(projectId = "default"): Record<string, unknown> {
@@ -10237,7 +10256,7 @@ export class AgatStore {
       memory: this.snapshotRows(`
         SELECT m.*, a.name AS agent_name, ${REPORT_MEMORY_INFO} FROM memory_entries m
         LEFT JOIN agents a ON a.id = m.agent_id
-        WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
+        WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
         ORDER BY m.created_at, m.id
       `, [project, exportedAt], 6).map(row => this.memoryDto(row)),
       retrievals: this.snapshotRows(`
@@ -10842,11 +10861,11 @@ export class AgatStore {
       group.topK = Math.min(20, group.topK + Number(collection.top_k) - (group.collectionIds.length === 1 ? 1 : 0));
       groupsByModel.set(model, group);
     }
-    this.cleanupExpiredMemory();
+    this.cleanupExpiredMemory(projectId);
     const memoryRows = this.db.prepare(`
       SELECT m.* FROM memory_entries m
       WHERE m.project_id = ? AND (m.agent_id IS NULL OR m.agent_id = ?)
-        AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
+        AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
         AND (m.id NOT LIKE 'rf-%' OR EXISTS (
           SELECT 1 FROM report_memory_sources s JOIN process_instances pi
             ON pi.process_id=s.process_id AND pi.process_version=s.process_version
@@ -10896,8 +10915,8 @@ export class AgatStore {
     });
   }
 
-  private cleanupExpiredMemory(): void {
-    this.db.prepare("DELETE FROM memory_entries WHERE expires_at IS NOT NULL AND expires_at <= ?").run(nowIso());
+  private cleanupExpiredMemory(project?: string): void {
+    this.memoryWrite(() => expireMemory(this.db, nowIso(), project));
   }
 
   private cleanupEdgeEnrollmentChallenges(): void {
@@ -10956,8 +10975,9 @@ export class AgatStore {
     };
   }
 
-  private memoryDto(row: Row): Record<string, unknown> {
+  private memoryDto(row: Record<string, unknown>): Record<string, unknown> {
     return {
+      lifecycle: activeMemoryMetadata(row),
       id: String(row.id),
       kind: String(row.kind),
       content: String(row.content),
@@ -20187,7 +20207,7 @@ export class AgatStore {
       } catch (error) {
         // SQLite FAIL can leave an inserted row even after a statement
         // error. A caught inner exception must still abort the outer unit.
-        this.artifactFailure ??= error instanceof Error ? error : new Error("Не удалось сохранить артефакт");
+        this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось сохранить артефакт");
         throw error;
       }
     });
@@ -20498,7 +20518,7 @@ export class AgatStore {
   private transaction<T>(callback: () => T, isolation: "default" | "read_committed" = "default"): T {
     const freshReads = isolation === "read_committed" && this.stateStoreDriver === "postgresql";
     if (this.transactionDepth > 0) {
-      if (this.artifactFailure) throw this.artifactFailure;
+      if (this.transactionFailure) throw this.transactionFailure;
       this.ensureTransactionActive();
       if (freshReads && this.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation !== "read committed") {
         throw new Error("Для повторной проверки записи требуется транзакция READ COMMITTED");
@@ -20520,7 +20540,7 @@ export class AgatStore {
         this.legacySqliteGuard = true;
       }
       const result = callback();
-      if (this.artifactFailure) throw this.artifactFailure;
+      if (this.transactionFailure) throw this.transactionFailure;
       this.ensureTransactionActive();
       if (legacy) this.db.exec("DELETE FROM agat_transaction_guard");
       committing = true;
@@ -20560,7 +20580,7 @@ export class AgatStore {
       throw error;
     } finally {
       this.transactionProcessSpans.clear();
-      this.artifactFailure = null;
+      this.transactionFailure = null;
       this.legacySqliteGuard = false;
       this.transactionFiles.clear();
       this.transactionDepth = 0;

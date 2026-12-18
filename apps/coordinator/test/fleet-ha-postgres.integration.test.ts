@@ -1106,6 +1106,117 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes concurrent memory changes at the tenant row and rechecks expiry after the lock", async () => {
+    const project = "memory-race-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-memory-race-"));
+    const owner = store(project + "-owner", dir);
+    const lock = new pg.Client({connectionString: tenantUrl, ssl: false});
+    const workers: Worker[] = [];
+    type Outcome = {status: "revoked" | "superseded"; writer: string} | {status: "conflict"};
+    try {
+      owner.createProject({id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      await lock.connect();
+      const correct = {version: 1, expectedVersion: 1, action: "correct", content: "candidate"};
+      const revoke = {version: 1, expectedVersion: 1, action: "revoke"};
+      let failure: unknown;
+      const start = (id: string, change: object) => {
+        const subject = project + "-" + workers.length;
+        const worker = new Worker(new URL("./memory-replica.mjs", import.meta.url), {
+          execArgv: [], workerData: {options: storeOptions(subject, dir), project, id, change, subject},
+        });
+        workers.push(worker);
+        const result = Promise.all([once(worker, "message"), once(worker, "exit")]).then(([[value], [code]]) => {
+          assert.equal(code, 0);
+          assert.equal(owner.db.prepare("SELECT status FROM coordinator_replicas WHERE instance_id=?").get(subject)?.status,
+            "stopped", "a finished memory worker must not block the next schema migration");
+          return value as Outcome;
+        });
+        void result.catch(error => { failure = error; });
+        return result;
+      };
+      for (const mode of ["edit", "withdraw", "expire"] as const) {
+        const id = String(owner.saveMemory({kind: "working", content: "original"}, project).id);
+        await lock.query("BEGIN");
+        await lock.query("SELECT set_config('agat.current_project_id',$1,true)", [project]);
+        assert.equal((await lock.query("SELECT id FROM memory_entries WHERE project_id=$1 AND id=$2 FOR UPDATE", [project, id])).rowCount, 1);
+        const waiting = [start(id, correct)];
+        if (mode !== "expire") waiting.push(start(id, mode === "edit" ? {...correct, content: "other"} : revoke));
+        await eventually(async () => {
+          if (failure) throw failure;
+          await lock.query("SELECT pg_stat_clear_snapshot()");
+          const result = await lock.query(`SELECT query FROM pg_stat_activity
+            WHERE application_name LIKE $1 AND wait_event_type='Lock'`, [project + "-%-tenant"]);
+          return result.rows.filter(r => r.query.includes("FROM memory_entries m WHERE m.project_id")).length === waiting.length;
+        }, "all contenders must wait on the same memory row");
+        if (mode === "expire") {
+          // The deadline is strictly after an early clock read in the waiting
+          // process and before its row lock is granted. No race with startup.
+          const deadline = Date.now() + 10;
+          await lock.query("UPDATE memory_entries SET expires_at=$1 WHERE id=$2", [new Date(deadline).toISOString(), id]);
+          await delay(Math.max(1, deadline - Date.now() + 1));
+          assert.ok(Date.now() >= deadline);
+        }
+        await lock.query("COMMIT");
+        const outcomes = await Promise.all(waiting);
+        assert.equal(outcomes.filter(o => o.status === "conflict").length, 1);
+        const winner = outcomes.find(o => o.status !== "conflict");
+        owner.knowledgeOverview(project);
+        const record = owner.db.prepare("SELECT status,closed_by,successor_id FROM memory_entry_history WHERE id=? AND project_id=?")
+          .get(id, project)!;
+        assert.equal(record.status, mode === "expire" ? "expired" : winner?.status);
+        assert.equal(record.closed_by, winner?.writer ?? null);
+        const live = owner.db.prepare("SELECT id,writer_ref FROM memory_entries WHERE lineage_id=? AND project_id=?").all(id, project);
+        if (winner?.status === "superseded") {
+          assert.equal(live.length, 1);
+          assert.equal(live[0]?.id, record.successor_id);
+          assert.equal(live[0]?.writer_ref, winner.writer);
+        } else assert.deepEqual(live, []);
+        const page = owner.memoryHistory(id, project);
+        assert.equal(page?.history.length, 1);
+        assert.equal(page?.history[0]?.status, record.status);
+      }
+    } finally {
+      await releaseResources(() => lock.end(), () => Promise.all(workers.map(w => w.terminate())),
+        () => owner.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
+  it("persists an audited memory correction, revocation and expiry across independent stores", async () => {
+    const project = "memory-write-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-memory-write-"));
+    const owner = store(project + "-author", dir);
+    let second: AgatStore | undefined;
+    try {
+      owner.createProject({id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      second = store(project + "-reader", dir);
+      const note = owner.saveMemory({kind: "working", content: "original"}, project);
+      const change = {version: 1, action: "correct", expectedVersion: 1, content: "replacement"};
+      const result = second.changeMemory(String(note.id), change, project, "internal");
+      assert.equal(result.status, "superseded");
+      assert.equal(result.entry.expiresAt, note.expiresAt);
+      assert.deepEqual(owner.getKnowledgeSnapshot(project).memory, [result.entry]);
+      assert.deepEqual(owner.exportKnowledge(project).memory, [result.entry]);
+      assert.throws(() => owner.changeMemory(String(note.id), change, project, "internal"), /изменилась/);
+      assert.equal(owner.deleteMemory(String(note.id), project), false);
+      const revoke = {version: 1, action: "revoke", expectedVersion: 2};
+      assert.equal(owner.changeMemory(String(result.entry.id), revoke, project, "internal").status, "revoked");
+      const other = owner.saveMemory({kind: "working", content: "soon expired"}, project);
+      owner.db.prepare("UPDATE memory_entries SET expires_at=? WHERE project_id=? AND id=?")
+        .run("9999-02-29T00:00:00.000Z", project, String(other.id));
+      assert.deepEqual(second.getKnowledgeSnapshot(project).memory, []);
+      owner.db.prepare("UPDATE memory_entries SET expires_at=? WHERE project_id=? AND id=?")
+        .run("2000-01-01T00:00:00.000Z", project, String(other.id));
+      assert.deepEqual(second.getKnowledgeSnapshot(project).memory, []);
+      assert.deepEqual(owner.db.prepare("SELECT status FROM memory_entry_history WHERE project_id=? ORDER BY status")
+        .all(project).map(row => row.status), ["expired","revoked","superseded"]);
+      assert.equal(owner.db.prepare("SELECT id FROM memory_entries WHERE project_id=?").get(project), undefined);
+    } finally {
+      await releaseResources(() => second?.close(), () => owner.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
   it("keeps closed memory revisions project-local and enforces a single live revision", async () => {
     const suffix = randomUUID().slice(0, 8), project = "memory-" + suffix, other = project + "-other";
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-memory-pg-"));
