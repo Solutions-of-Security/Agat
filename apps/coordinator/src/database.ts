@@ -25,7 +25,8 @@ import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, runWithPostgresSystemScope, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { DelegationReceipt, DelegationTask } from "./delegation.js";
-import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, type CheckpointCapability } from "./stage-checkpoints.js";
+import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
+import type { TeamTerms } from "./team-delegation.js";
 import type { SyncDatabase } from "./sync-database.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -774,14 +775,33 @@ function supportsAgentRuntime(agent: AgentExecutionSnapshot, runtimes: ReadonlyS
   return runtimes.has(agent.runtime) && (agent.runtime !== "langgraph" || profiles.has(agent.runtimeConfig.profile));
 }
 
-function checkpointRuntime(agent: unknown, worker: unknown): AgentRuntimeConfig | undefined {
+// Verify the small snapshot against the independent checkpoint, without
+// materializing agent prompts or executing JSON casts on damaged rows.
+function teamProblem(stage: Record<string, unknown>, binding: unknown) {
+  const saved = parseJson<{checkpointWorker?: {teamVersion?: number; team?: TeamTerms}} | null>(
+    stage.worker_snapshot_json, null)?.checkpointWorker;
+  const team = saved?.team;
+  if (saved?.teamVersion !== 1 || team?.version !== 1 || team.stageId !== (stage.id ?? stage.stage_id)
+      || team.runId !== stage.run_id || !Number.isSafeInteger(team.deadlineMs)
+      || teamBinding(team) !== binding) return "checkpoint_conflict";
+  if (!(Date.now() < team.deadlineMs)) return "team_expired";
+}
+
+function checkpointRuntime(agent: unknown, worker: unknown): CheckpointConfig | undefined {
   const previous = parseJson<Record<string, unknown> | null>(worker, null);
   if (!previous || !Object.hasOwn(previous, "checkpointWorker")) return;
-  const limit = (previous.checkpointWorker as {maxToolRounds?: number} | null)?.maxToolRounds;
+  const saved = previous.checkpointWorker as {maxToolRounds?: number; teamVersion?: number; team?: TeamTerms} | null;
+  const limit = saved?.maxToolRounds;
   const snapshot = parseAgentSnapshot(agent);
   if (!snapshot || snapshot.runtime !== "langgraph" || typeof limit !== "number"
     || !Number.isInteger(limit) || limit < 1 || limit > 12) throw new CheckpointConflict();
   const config = snapshot.runtimeConfig;
+  if (saved?.teamVersion !== undefined || saved?.team !== undefined) {
+    if (saved.teamVersion !== 1 || saved.team?.version !== 1 || config.profile !== "specialist_team_v1") {
+      throw new CheckpointConflict();
+    }
+    return {...config, team: saved.team};
+  }
   return {...config, maxIterations: Math.min(config.maxIterations, limit)};
 }
 
@@ -14018,7 +14038,7 @@ export class AgatStore {
     try {
       return this.transaction(() => {
       this.completeAutomaticWaitStages();
-      this.cleanupExpiredLeases();
+      const dueTeams = this.cleanupExpiredLeases();
       const slot = this.schedulingNode(nodeId);
       if (!slot) return null;
       const {node, schedulerMode} = slot;
@@ -14040,7 +14060,11 @@ export class AgatStore {
       const hardwareAttestedEdge = node.trust_kind === "hardware_attested";
       const pollTime = nowIso();
       const postgres = this.stateStoreDriver === "postgresql";
-      const constraint = (field: "maxToolRounds" | "fallbackModel") => postgres
+      // A deadline is independent of lease_expires_at. Use the same due
+      // set for skipped rows and their siblings as for the maintenance pass.
+      const dueTeamIds = postgres && dueTeams.length ? "SELECT jsonb_array_elements_text(CAST(? AS jsonb))" : "";
+      const dueArgs = dueTeamIds ? [JSON.stringify(dueTeams)] : [];
+      const constraint = (field: "maxToolRounds" | "fallbackModel" | "teamVersion") => postgres
         ? "(s.worker_snapshot_json::jsonb -> 'checkpointWorker' ->> '" + field + "')"
         : "CAST(json_extract(s.worker_snapshot_json, '$.checkpointWorker." + field + "') AS TEXT)";
       const candidates = this.db
@@ -14058,6 +14082,7 @@ export class AgatStore {
             s.idempotency_key,
             s.agent_snapshot_json,
             cp.stage_id AS checkpoint_stage,
+            s.started_at AS first_start,
             s.worker_snapshot_json AS previous_worker,
             s.routing_json,
             a.id AS agent_id,
@@ -14099,10 +14124,11 @@ export class AgatStore {
             AND s.stage_kind IN ('agent', 'http', 'compensation')
             AND ${serverModel ? "" : "NOT"} (${this.serverModelPredicate()})
             ${checkpointWorker && !hardwareAttestedEdge
-              ? `AND (cp.stage_id IS NULL OR (
+              ? `AND ${dueTeamIds ? "CASE WHEN s.id IN (" + dueTeamIds + ") THEN FALSE ELSE " : ""}(cp.stage_id IS NULL OR (
                   COALESCE(${constraint("maxToolRounds")}, ?) = ?
                   AND COALESCE(${constraint("fallbackModel")}, ?) = ?
-                ))`
+                  ${checkpointWorker.teamAssignments ? "" : "AND " + constraint("teamVersion") + " IS NULL"}
+                ))${dueTeamIds ? " END" : ""}`
               : "AND cp.stage_id IS NULL"}
             AND (s.available_at IS NULL OR s.available_at <= ?)
             AND r.status IN ('queued', 'running', 'compensating')
@@ -14115,7 +14141,8 @@ export class AgatStore {
             ${postgres ? `AND (s.process_node_id IS NULL OR NOT EXISTS (
               SELECT 1 FROM stages expired JOIN runs parent_run ON parent_run.id = expired.run_id
               WHERE parent_run.project_id = p.id AND expired.process_node_id IS NOT NULL
-                AND expired.status = 'running' AND expired.lease_expires_at <= ?
+                AND ((expired.status = 'running' AND expired.lease_expires_at <= ?)
+                  ${dueTeamIds ? "OR (expired.status IN ('running','queued') AND expired.id IN (" + dueTeamIds + "))" : ""})
             ))` : ""}
             AND (s.process_node_id IS NOT NULL OR NOT EXISTS (
               SELECT 1 FROM stages previous
@@ -14127,9 +14154,9 @@ export class AgatStore {
           LIMIT 100
           ${postgres ? "FOR UPDATE OF p, s SKIP LOCKED" : ""}
         `)
-        .all(...(checkpointWorker && !hardwareAttestedEdge ? [String(checkpointWorker.maxToolRounds), String(checkpointWorker.maxToolRounds),
+        .all(...(checkpointWorker && !hardwareAttestedEdge ? [...dueArgs, String(checkpointWorker.maxToolRounds), String(checkpointWorker.maxToolRounds),
           checkpointWorker.fallbackModel, checkpointWorker.fallbackModel] : []),
-          pollTime, this.region, this.residencyDomain, ...(postgres ? [pollTime] : [])) as Row[];
+          pollTime, this.region, this.residencyDomain, ...(postgres ? [pollTime, ...dueArgs] : [])) as Row[];
 
       // READ COMMITTED takes a snapshot before LockRows. A competing lease
       // may commit after that snapshot but before we lock its project. Query
@@ -14335,7 +14362,9 @@ export class AgatStore {
         agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
         output: String(row.output ?? ""),
       }));
+      const timestamp = nowIso();
       let checkpoint: LeasePayload["checkpoint"];
+      let team: TeamTerms | undefined;
       let policyRevision: string | undefined;
       if (candidate.stage_kind === "agent") {
         // Run inputs and tool contracts are snapshotted again on re-lease.
@@ -14345,7 +14374,7 @@ export class AgatStore {
           && !knowledge.groups.length && !knowledge.memory.length && !knowledge.memoryLimited
           && !knowledge.embeddingProtection && !serverModel && !hardwareAttestedEdge;
         if (eligible && checkpointWorker) policyRevision = this.checkpointPolicy(String(candidate.run_id));
-        const binding = eligible && checkpointWorker ? sha256Text(canonicalJson({
+        const contextSha256 = eligible && checkpointWorker ? sha256Text(canonicalJson({
           version: 1, project: candidate.project_id, run: candidate.run_id, stage: candidate.stage_id,
           instance: candidate.lease_instance_id, process: candidate.instance_process_id,
           processVersion: candidate.instance_process_version, token: candidate.process_token_id,
@@ -14354,17 +14383,40 @@ export class AgatStore {
           context: contextSnapshot, agent: candidateSnapshot, model: selectedModel ?? checkpointWorker.fallbackModel,
           maxToolRounds: checkpointWorker.maxToolRounds, router: modelRouterPolicy,
           regions: candidate.allowed_regions_json, region: candidate.home_region, domain: candidate.residency_domain,
-          offer: mcpOfferSha256(selectedMcpTools),
-          policyRevision,
+          offer: mcpOfferSha256(selectedMcpTools), policyRevision,
         })) : null;
+        const teamProfile = candidateSnapshot.runtimeConfig;
+        const previousWorker = parseJson<{checkpointWorker?: {teamVersion?: number; team?: TeamTerms}} | null>(
+          candidate.previous_worker, null)?.checkpointWorker;
+        if (contextSha256 && checkpointWorker?.teamAssignments && teamProfile.profile === "specialist_team_v1"
+          && !selectedMcpTools.length && (Number(candidate.attempt) === 0 || previousWorker?.teamVersion === 1)) {
+          // One supervisor and one member call per slot, then one finalizer.
+          // Never reset the absolute deadline or the shared context limit.
+          // Another node may advertise a different window for the same
+          // model. Keep the original ceiling and recheck its binding below.
+          let tokenWindow = previousWorker?.team?.tokenWindow;
+          if (Number(candidate.attempt) === 0 || tokenWindow === undefined) {
+            const profiles = normalizeModelProfiles(parseJson<unknown>(node.model_profiles_json, []), [...models]);
+            tokenWindow = Math.max(...candidateSnapshot.specialists.map(specialist => {
+              const name = specialist.model ?? selectedModel ?? checkpointWorker.fallbackModel;
+              return profiles.find(profile => profile.name === name)?.contextWindow ?? 16_384;
+            }));
+          }
+          team = {version: 1, contextSha256, profileSha256: teamProfileDigest(teamProfile), stageId: String(candidate.stage_id), runId: String(candidate.run_id),
+            projectId: String(candidate.project_id), tokenWindow,
+            deadlineMs: Date.parse(String(candidate.first_start ?? timestamp)) + (2 * teamProfile.maxHandoffs + 1) * 900_000};
+        }
+        const binding = team ? teamBinding(team, teamProfile) : contextSha256;
         try {
           const prior = checkpointRuntime(candidate.agent_snapshot_json, candidate.previous_worker);
           // The prior lease independently records enrollment. Do not
           // downgrade to legacy execution if the checkpoint row is lost.
-          if (!!prior !== !!candidate.checkpoint_stage) throw new CheckpointConflict();
+          if (!!prior !== !!candidate.checkpoint_stage || (prior && !isDeepStrictEqual(prior.team, team))) {
+            throw new CheckpointConflict();
+          }
           if (checkpointWorker) {
             checkpoint = this.checkpoints.claim(String(candidate.stage_id), Number(candidate.attempt) + 1, leaseId,
-              binding, prior ?? candidateSnapshot.runtimeConfig);
+              binding, prior ?? {...candidateSnapshot.runtimeConfig, team});
           }
         } catch (error) {
           if (!(error instanceof CheckpointConflict)) throw error;
@@ -14383,7 +14435,6 @@ export class AgatStore {
           return null;
         }
       }
-      const timestamp = nowIso();
       const expiresAt = futureIso(this.leaseTtlSeconds);
       const result = this.db
         .prepare(`
@@ -14603,7 +14654,7 @@ export class AgatStore {
           workerVersion: workerVersion.slice(0, 80),
           ...(checkpoint && checkpointWorker ? {checkpointWorker: {model: selectedModel ?? checkpointWorker.fallbackModel,
             fallbackModel: selectedModel ? null : checkpointWorker.fallbackModel,
-            maxToolRounds: checkpointWorker.maxToolRounds, policyRevision}} : {}),
+            maxToolRounds: checkpointWorker.maxToolRounds, ...(team ? {teamVersion: 1, team} : {}), policyRevision}} : {}),
           models: [...models],
           agentRuntimes: [...agentRuntimes],
           agentRuntimeProfiles: [...agentRuntimeProfiles],
@@ -14787,9 +14838,27 @@ export class AgatStore {
     }));
   }
 
+  private teamCheckpointProblem(stage: Record<string, unknown>, expected = false) {
+    const row = this.db.prepare(`
+      SELECT s.id, s.run_id, s.worker_snapshot_json, cp.binding_sha256
+      FROM stage_checkpoints cp JOIN stages s ON s.id = cp.stage_id
+      WHERE cp.stage_id = ? AND cp.format_version = 2
+    `).get(String(stage.id ?? stage.stage_id));
+    if (row) return teamProblem(row, row.binding_sha256);
+    if (expected) return "checkpoint_conflict";
+  }
+
   private checkpointPolicyCurrent(stage: Record<string, unknown>): boolean {
-    const worker = parseJson<{checkpointWorker?: {policyRevision?: string}} | null>(stage.worker_snapshot_json, null);
-    return !worker?.checkpointWorker || worker.checkpointWorker.policyRevision === this.checkpointPolicy(String(stage.run_id));
+    const worker = parseJson<{checkpointWorker?: {policyRevision?: string; teamVersion?: number; team?: TeamTerms}} | null>(
+      stage.worker_snapshot_json, null);
+    const saved = worker?.checkpointWorker;
+    // Policy reads may wait for a lock. Sample time after the last read.
+    if (saved && saved.policyRevision !== this.checkpointPolicy(String(stage.run_id))) return false;
+    const expected = saved?.teamVersion !== undefined || saved?.team !== undefined;
+    if (Object.hasOwn(stage, "team_binding")) {
+      return (!expected && stage.team_binding === null) || !teamProblem(stage, stage.team_binding);
+    }
+    return !this.teamCheckpointProblem(stage, expected);
   }
 
   saveCheckpoint(nodeId: string, leaseId: string, input: unknown) {
@@ -14816,11 +14885,16 @@ export class AgatStore {
             .run(JSON.stringify({...binding, contracts: {}}), String(stage.id));
         }
       }
-      const changed = this.checkpoints.save(String(stage.id), Number(stage.attempt), leaseId, config, write);
-      const receipt = {version: 1, operationId: write.operationId, revision: write.revision};
+      if (config.team && (config.team.runId !== stage.run_id || config.team.projectId !== stage.project_id)) {
+        throw new CheckpointConflict();
+      }
+      const {changed, assignment, result} = this.checkpoints.save(String(stage.id), Number(stage.attempt), leaseId, config, write);
+      const receipt = {version: 1, operationId: write.operationId, revision: write.revision, ...(assignment ? {assignment} : {})};
       if (changed) this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "stage.checkpoint",
-        "Прогресс этапа сохранён", {...receipt, kind: write.operation.kind, attempt: Number(stage.attempt)});
-      if (!this.checkpointPolicyCurrent(stage) || !(Date.parse(String(stage.lease_expires_at)) > Date.now())) {
+        "Прогресс этапа сохранён", {...receipt, kind: write.operation.kind, attempt: Number(stage.attempt),
+          ...(result ? {result} : {})});
+      if (!this.checkpointPolicyCurrent(stage) || !(Date.parse(String(stage.lease_expires_at)) > Date.now()) ||
+          (config.team && !(Date.now() < config.team.deadlineMs))) {
         throw new CheckpointConflict();
       }
       return receipt;
@@ -14837,19 +14911,23 @@ export class AgatStore {
     try {
       return this.transaction(() => {
         const lease = this.db.prepare(`
-          SELECT id, lease_expires_at ${table === "stages" ? ", run_id, worker_snapshot_json" : ""} FROM ${table}
+          SELECT id, lease_expires_at ${table === "stages" ? `, run_id, worker_snapshot_json,
+            (SELECT binding_sha256 FROM stage_checkpoints cp WHERE cp.stage_id = stages.id AND cp.format_version = 2)
+              AS team_binding` : ""} FROM ${table}
           WHERE node_id = ? AND lease_id = ? AND status = 'running'
           ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE" : ""}
         `).get(nodeId, leaseId) as Row | undefined;
         const expiresAt = unexpiredLeaseDeadline(lease);
-        if (expiresAt === null || !this.checkpointPolicyCurrent(lease!)) return false;
+        if (expiresAt === null || (table === "stages" && !this.checkpointPolicyCurrent(lease!))) return false;
         const result = this.db.prepare(`
           UPDATE ${table} SET lease_expires_at = ?, updated_at = ?
           WHERE node_id = ? AND lease_id = ? AND status = 'running'
         `).run(futureIso(this.leaseTtlSeconds), nowIso(), nodeId, leaseId);
         // A table lock can delay UPDATE after the ownership row was acquired.
         // Rejecting must roll the written deadline back before returning false.
-        if (expiresAt <= Date.now()) throw expiredDuringWrite;
+        if ((table === "stages" && !this.checkpointPolicyCurrent(lease!)) || expiresAt <= Date.now()) {
+          throw expiredDuringWrite;
+        }
         return result.changes === 1;
       });
     } catch (error) {
@@ -14951,7 +15029,11 @@ export class AgatStore {
       assertUnexpiredStageLease(stage);
       if (stage.stage_kind === "agent") {
         if (!this.checkpointPolicyCurrent(stage)) throw new CheckpointConflict();
-        this.checkpoints.finish(String(stage.id), output, checkpointRuntime(stage.agent_snapshot_json, stage.worker_snapshot_json));
+        assertUnexpiredStageLease(stage);
+        const runtime = checkpointRuntime(stage.agent_snapshot_json, stage.worker_snapshot_json);
+        this.checkpoints.finish(String(stage.id), output, runtime);
+        if (runtime?.team && !(Date.now() < runtime.team.deadlineMs)) throw new CheckpointConflict();
+        assertUnexpiredStageLease(stage);
       }
       if (output.length > 900_000) throw new Error("Результат этапа превышает лимит 900000 символов");
       const executingMcpCalls = Number((this.db.prepare(`
@@ -15215,7 +15297,14 @@ export class AgatStore {
         .get(String(stage.run_id)) as Row | undefined;
       this.expireWaitingMcpCallsForLease(leaseId, "Worker завершил lease с ошибкой");
       const sideEffectGuard = this.leaseHasUncertainMcpSideEffects(leaseId);
-      const retrying = !contextLimit && Number(stage.attempt) < Number(stage.max_attempts) && !sideEffectGuard;
+      const interruptedAssignment = this.checkpoints.unfinishedAssignment(String(stage.id));
+      const problem = this.teamCheckpointProblem(stage);
+      const teamExpired = problem === "team_expired";
+      const retrying = !contextLimit && Number(stage.attempt) < Number(stage.max_attempts)
+        && !sideEffectGuard && !interruptedAssignment && !problem;
+      if (problem === "checkpoint_conflict") errorMessage = new CheckpointConflict().message;
+      if (teamExpired) errorMessage = "Срок работы команды истёк, повтор остановлен";
+      if (interruptedAssignment) errorMessage = "Результат назначенного специалиста не подтверждён, повтор остановлен";
       if (!retrying) this.checkpoints.forget(String(stage.id));
       const timestamp = nowIso();
 
@@ -15259,7 +15348,8 @@ export class AgatStore {
         "error",
         retrying ? "stage.retrying" : "stage.failed",
         errorMessage.slice(0, 4_000),
-        { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard, ...(contextLimit && { contextLimit }) },
+        { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard, ...(interruptedAssignment && {interruptedAssignment}),
+          ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}), ...(contextLimit && { contextLimit }) },
       );
       const parentLink = processInstance ? this.db.prepare(`
         SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?
@@ -17489,32 +17579,56 @@ export class AgatStore {
     return () => { this.leaseFailureListeners.delete(listener); };
   }
 
-  private cleanupExpiredLeases(): void {
+  private cleanupExpiredLeases(): string[] {
     // Claim only currently expired, unlocked rows. Keep state transitions and
     // their events atomic, including maintenance outside a dispatch transaction.
-    this.transaction(() => {
+    return this.transaction(() => {
       // SKIP LOCKED alone can split a process across maintainers. One
       // coordinator could requeue a POST while another stops a sibling or
       // a parent. Keep expiration of related processes on one transaction.
       // Project is shared even by nested runs. A hash collision can only
       // defer expiration to a later tick, never transfer access or a lease.
       const postgres = this.stateStoreDriver === "postgresql";
+      // A retry can outlive the team even if no capable worker polls.
+      // Read deadlines only for the small set of active team checkpoints.
+      const teamRows = this.db.prepare(`
+        SELECT s.id, s.run_id, s.worker_snapshot_json, cp.binding_sha256
+        FROM stage_checkpoints cp JOIN stages s ON s.id = cp.stage_id
+        WHERE cp.format_version = 2 AND s.status IN ('running', 'queued')
+      `);
+      const due: string[] = [];
+      // Stream active profiles in one snapshot, keeping just the affected
+      // IDs. Full worker metadata across a fleet can exceed the IPC limit.
+      for (const row of teamRows.iterateBatched?.(16) ?? teamRows.all()) {
+        if (teamProblem(row, row.binding_sha256)) due.push(String(row.id));
+      }
+      const dueIds = postgres ? "SELECT jsonb_array_elements_text(CAST(? AS jsonb))" : "SELECT value FROM json_each(?)";
+      const poll = nowIso();
       const expired = this.db.prepare(`
-        SELECT s.id, s.run_id, s.node_id, s.lease_id, s.attempt, s.max_attempts, s.stage_kind
+        SELECT s.id, s.status, s.run_id, s.node_id, s.lease_id, s.attempt, s.max_attempts, s.stage_kind,
+          s.lease_expires_at
         FROM stages s ${postgres ? "JOIN runs r ON r.id = s.run_id" : ""}
-        WHERE s.status = 'running' AND s.lease_expires_at <= ?
+        WHERE ((s.status = 'running' AND s.lease_expires_at <= ?)
+          ${due.length ? "OR (s.status IN ('running', 'queued') AND s.id IN (" + dueIds + "))" : ""})
         ${postgres ? `AND CASE WHEN s.process_node_id IS NULL THEN TRUE
           ELSE pg_try_advisory_xact_lock(867530902, hashtext(r.project_id)) END
           FOR UPDATE OF s SKIP LOCKED` : ""}
-      `).all(nowIso()) as Row[];
-      if (expired.length === 0) return;
+      `).all(poll, ...(due.length ? [JSON.stringify(due)] : [])) as Row[];
 
       const timestamp = nowIso();
       for (const stage of expired) {
         const sideEffectGuard = typeof stage.lease_id === "string"
           ? this.leaseHasUncertainMcpSideEffects(stage.lease_id)
           : false;
-        const retrying = Number(stage.attempt) < Number(stage.max_attempts) && !sideEffectGuard;
+        const interruptedAssignment = this.checkpoints.unfinishedAssignment(String(stage.id));
+        // Another coordinator can finish or reassign work after the first scan.
+        const problem = this.teamCheckpointProblem(stage);
+        const teamExpired = problem === "team_expired";
+        const queued = stage.status === "queued";
+        if (!problem && (queued || String(stage.lease_expires_at) > poll)) continue;
+        const failure = teamExpired ? "TeamDeadlineExpired" : problem ? "CheckpointConflict" : "LeaseExpired";
+        const retrying = Number(stage.attempt) < Number(stage.max_attempts)
+          && !sideEffectGuard && !interruptedAssignment && !problem;
         const processInstance = this.db.prepare("SELECT id FROM process_instances WHERE run_id = ?")
           .get(String(stage.run_id)) as Row | undefined;
         // An earlier terminal failure (even a child compensation) can end
@@ -17523,15 +17637,16 @@ export class AgatStore {
           UPDATE stages
           SET status = ?, node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
               completed_at = COALESCE(?, completed_at), updated_at = ?
-          WHERE id = ? AND status = 'running' AND lease_id = ?
-        `).run(retrying ? "queued" : "failed", retrying ? null : timestamp, timestamp, String(stage.id), String(stage.lease_id));
+          WHERE id = ? AND ${queued ? "status = 'queued' AND lease_id IS NULL" : "status = 'running' AND lease_id = ?"}
+        `).run(retrying ? "queued" : "failed", retrying ? null : timestamp, timestamp, String(stage.id),
+          ...(queued ? [] : [String(stage.lease_id)]));
         if (changed.changes !== 1) continue;
         if (!retrying) {
           this.checkpoints.forget(String(stage.id));
           if (processInstance) this.transactionLeaseFailures.add(String(processInstance.id));
         }
         if (typeof stage.lease_id === "string") {
-          this.telemetry.endStage(stage.lease_id, { status: "failed", errorType: "LeaseExpired" });
+          this.telemetry.endStage(stage.lease_id, { status: "failed", errorType: failure });
         }
         if (retrying) {
           const retryStatus = stage.stage_kind === "compensation" ? "compensating" : "queued";
@@ -17555,11 +17670,11 @@ export class AgatStore {
               .run(timestamp, String(stage.run_id));
             this.queueNextCompensation(String(processInstance.id), String(stage.run_id));
           } else if (processInstance) {
-            this.triggerProcessFailure(String(processInstance.id), String(stage.run_id), "LeaseExpired", "failed");
+            this.triggerProcessFailure(String(processInstance.id), String(stage.run_id), failure, "failed");
           } else {
             this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?")
               .run(timestamp, timestamp, String(stage.run_id));
-            this.telemetry.endRun(String(stage.run_id), { status: "failed", errorType: "LeaseExpired" });
+            this.telemetry.endRun(String(stage.run_id), { status: "failed", errorType: failure });
           }
         }
         this.addEvent(
@@ -17572,10 +17687,15 @@ export class AgatStore {
             ? "Аренда истекла, этап возвращён в очередь"
             : sideEffectGuard
               ? "Аренда истекла после рискованного MCP-вызова; повтор заблокирован"
+              : interruptedAssignment ? "Аренда истекла до подтверждения результата специалиста, повтор остановлен"
+              : problem === "checkpoint_conflict" ? new CheckpointConflict().message
+              : teamExpired ? "Срок работы команды истёк, повтор остановлен"
               : "Аренда истекла, попытки этапа исчерпаны",
-          { attempt: Number(stage.attempt), maxAttempts: Number(stage.max_attempts), retrying, sideEffectGuard },
+          { attempt: Number(stage.attempt), maxAttempts: Number(stage.max_attempts), retrying, sideEffectGuard,
+            ...(interruptedAssignment && {interruptedAssignment}), ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}) },
         );
       }
+      return due;
     });
   }
 

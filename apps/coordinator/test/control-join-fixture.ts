@@ -11,7 +11,7 @@ function node(id: string, type: ProcessGraphNode["type"], config: ProcessGraphNo
 // any stage to own result.md. A start form gives the branches a nonempty value.
 export function verifyControlJoin(author: AgatStore, reader: AgatStore, project = "default") {
   const nodes = [
-    node("start", "start", {inputForm: {title: "Заявка", fields: [{id: "ref", type: "text", label: "Код", required: true}]}}),
+    node("start", "start", {inputForm: {title: "Заявка", description: "Введите код заявки", fields: [{id: "ref", type: "text", label: "Код", required: true}]}}),
     node("fork", "parallel_fork"),
     node("loop", "loop", {condition: {source: "last_output", operator: "contains", value: "again", caseSensitive: true}, maxIterations: 1}),
     node("redo", "transform", {template: "unexpected"}),

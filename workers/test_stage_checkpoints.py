@@ -6,10 +6,12 @@ from io import BytesIO
 
 import embedding_http
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from agat_worker import CoordinatorClient, LocalModelClient, execute_lease, supported_agent_runtimes
+from model_budget import ModelBudget
 from test_primary_http_cancellation import lease
 
 TOOL = {"publicName": "crm__lookup", "risk": "read", "policy": "allow", "inputSchema": {"type": "object"}}
@@ -45,6 +47,58 @@ def run(item, replies, configure=lambda _: None):
     return client, model._chat
 
 
+def assigned(*operations, revision=None, window=16_384):
+    item = job(*operations, team=True, revision=2 * len(operations) if revision is None else revision)
+    item["checkpoint"]["team"] = {
+        "version": 1, "deadlineMs": time.time_ns() // 1_000_000 + 300_000, "tokenWindow": window,
+    }
+    return item
+
+
+def run_assigned(item, *, edit=lambda x: x, usage=None, enabled=True, window=16_384,
+                 url="http://127.0.0.1:1/v1", expire=False):
+    """Use the real graph, client receipt decoder and model usage parser."""
+    client = CoordinatorClient("http://127.0.0.1:1", node_token="local")
+    client.checkpoint_capability = {"teamAssignments": 1} if enabled else {}
+    for name in ("event", "complete", "fail", "renew", "mcp_call"):
+        setattr(client, name, Mock())
+    client.complete.return_value = {}
+    model = LocalModelClient(url, "", coordinator_client=client,
+                             model_budgets={"local": ModelBudget.from_profile({"contextWindow": window})})
+    terms = item["checkpoint"]["team"]
+    trace, writes, calls = [], [], []
+
+    def inference(_url, payload, _headers, **kwargs):
+        calls.append((payload, kwargs))
+        n = len(calls)
+        trace.append("model")
+        text = ['{"action":"delegate","specialistId":"first","task":"Check 1"}', "verified 1",
+                '{"action":"finish","answer":"ready answer"}'][n-1]
+        counts = usage if n == 2 and usage is not None else {"prompt_tokens": 120, "completion_tokens": 30}
+        return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": text}}],
+                           "usage": counts}).encode()
+
+    def checkpoint(_url, body, _headers, **_kwargs):
+        writes.append(body)
+        trace.append(body["operation"]["kind"])
+        receipt = {k: body[k] for k in ["version", "revision", "operationId"]}
+        if trace[-1] == "assign":
+            receipt["assignment"] = {"version": 1, "taskId": "a" * 64, "taskSha256": "b" * 64,
+                                     "slot": (body["revision"] + 1) // 2, "attempt": item["stage"]["attempt"],
+                                     "deadlineMs": terms["deadlineMs"], "reservedTokens": terms["tokenWindow"]}
+            receipt = edit(receipt)
+            if expire:
+                now.return_value = terms["deadlineMs"] * 1_000_000
+        return json.dumps(receipt).encode()
+
+    initial = time.time_ns()
+    with (patch("agat_worker.request_coordinator_response", side_effect=checkpoint),
+          patch("agat_worker.request_model_response", side_effect=inference),
+          patch("agat_worker.time.time_ns", return_value=initial) as now):
+        execute_lease(client, model, item, "local", False)
+    return client, trace, writes, calls
+
+
 class Protocol(unittest.TestCase):
     def test_lease_eligibility_depends_on_confirmed_heartbeat(self):
         client = CoordinatorClient("http://127.0.0.1:1", node_token="test")
@@ -64,6 +118,14 @@ class Protocol(unittest.TestCase):
                 self.assertEqual("stageCheckpoints" in body, enabled)
                 if enabled:
                     self.assertEqual(body["stageCheckpoints"], {"version": 1, "fallbackModel": "local", "maxToolRounds": 4})
+            config.team_assignments = True
+            config.dry_run = False
+            for url, allowed in [("http://127.0.0.1:8000/v1", True), ("http://[::1]/v1/", True),
+                                 ("http://127.0.0.1.invalid/v1", False), ("https://service.test/v1", False)]:
+                config.model_base_url = url
+                client.heartbeat(config)
+                client.lease()
+                self.assertEqual("teamAssignments" in client.request.call_args.args[2]["stageCheckpoints"], allowed)
             runtimes.return_value = ["single"]
             config.dry_run = False
             client.heartbeat(config)
@@ -111,6 +173,41 @@ class Protocol(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         embedding_http._fetch(request)
 
+    def test_local_team_transport_uses_loopback_and_requires_one_complete_http_200(self):
+        data = b'{"choices":[]}'
+        base = "http://127.0.0.1:12345/v1"
+        request = {"url": base + "/chat/completions", "headers": {}, "payload": {}, "timeout": 1,
+                   "maxResponseBytes": 2048, "maxErrorBytes": 2048, "endpointName": "Model", "localTeam": True}
+        # Preserve opener selection, including its environment-derived proxy
+        # handlers. Intercept HTTP at the final boundary instead of connecting.
+        for status, extra, missing in [(202, "", 0), (206, "Content-Range: bytes 0-4/8\r\n", 0),
+                                       (200, "Content-Range: bytes 0-4/8\r\n", 0),
+                                       (200, "Content-Length: 0\r\n", 0), (200, "", 8), (200, "", 0)]:
+            wire = (f"HTTP/1.1 {status} Reply\r\nContent-Length: {len(data)+missing}\r\n{extra}\r\n").encode() + data
+            sock = Mock()
+            sock.makefile.return_value = BytesIO(wire)
+            response = HTTPResponse(sock)
+            response.begin()
+            with (patch.dict("os.environ", {"http_proxy": "http://proxy.invalid:3128", "NO_PROXY": "", "no_proxy": ""}),
+                  patch("embedding_http.urllib.request.proxy_bypass", return_value=False),
+                  patch("embedding_http.urllib.request.HTTPHandler.http_open", return_value=response) as transport):
+                if status == 200 and not extra and not missing:
+                    self.assertEqual(embedding_http._fetch(request), data)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        embedding_http._fetch(request)
+                transport.assert_called_once()
+                req = transport.call_args.args[0]
+                self.assertFalse(req.has_proxy())
+                self.assertEqual(req.host, "127.0.0.1:12345")
+        for url in ["http://127.0.0.1:0/v1", "http://[::1]:65536/v1", "http://localhost/v1",
+                    "http://127.0.0.1@other.invalid/v1", base + "/extra"]:
+            self.assertIsNone(embedding_http.local_model_origin(url))
+            with patch("embedding_http.urllib.request.build_opener") as opener:
+                with self.assertRaises(RuntimeError):
+                    embedding_http._fetch({**request, "url": url + "/chat/completions"})
+                opener.assert_not_called()
+
     def test_final_ready_has_no_inference_or_tools(self):
         for team in (True, False):
             client, chat = run(job(FINISH, revision=3, team=team), [])
@@ -138,6 +235,72 @@ class Protocol(unittest.TestCase):
 
 @unittest.skipUnless("langgraph" in supported_agent_runtimes(), "requires LangGraph")
 class GraphRecovery(unittest.TestCase):
+    def test_assigned_work_persists_before_dispatch_and_reports_checked_usage(self):
+        for previous in ([], [HANDOFF]):
+            for local, limit, output in [(32768, 8192, 2048), (8192, 32768, 2048)]:
+                client, trace, writes, calls = run_assigned(assigned(*previous, window=limit), window=local)
+                client.fail.assert_not_called()
+                client.complete.assert_called_once()
+                client.mcp_call.assert_not_called()
+                self.assertEqual(trace, ["model", "assign", "model", "result", "model", "finish"])
+                start = len(previous) * 2 + 1
+                self.assertEqual([w["operationId"] for w in writes], [f"stage/{i}" for i in range(start, start + 3)])
+                self.assertEqual(writes[0]["operation"], {"kind": "assign", "specialistId": "first",
+                                                          "attempt": 2, "goal": "Check 1"})
+                self.assertEqual(writes[1]["operation"], {"kind": "result", "specialistId": "first", "attempt": 2,
+                    "output": "verified 1", "tokens": 150, "taskId": "a" * 64, "taskSha256": "b" * 64})
+                self.assertEqual(calls[1][0]["max_tokens"], output)
+                self.assertEqual(calls[-1][0]["max_tokens"], ModelBudget.from_profile({"contextWindow": local}).output)
+                for payload, options in calls:
+                    self.assertNotIn("tools", payload)
+                    self.assertFalse(options["allow_redirects"])
+                    self.assertTrue(options["local_team"])
+                    self.assertTrue(0 < options["timeout"] <= 300)
+
+    def test_assignment_receipt_must_match_the_reserved_slot_before_inference(self):
+        for change in [{"slot": True}, {"attempt": 1}, {"version": 1.0}, {"reservedTokens": 2},
+                       {"deadlineMs": 1}, {"taskId": "?" * 64}, {"taskSha256": None}, {"extra": 3}]:
+            with self.subTest(change=change):
+                client, trace, _, _ = run_assigned(assigned(), edit=lambda r: {
+                    **r, "assignment": {**r["assignment"], **change}})
+                client.fail.assert_called_once()
+                self.assertEqual(trace, ["model", "assign"])
+        for edit in [lambda r: {}, lambda r: {**r, "assignment": None}, lambda r: {**r, "revision": 3},
+                     lambda r: {**r, "unrecognized": "field"}, lambda r: {**r, "operationId": "other/1"}]:
+            client, trace, _, _ = run_assigned(assigned(), edit=edit)
+            client.fail.assert_called_once()
+            self.assertEqual(trace, ["model", "assign"])
+
+    def test_assignment_does_not_dispatch_after_deadline_or_accept_missing_usage(self):
+        client, trace, _, _ = run_assigned(assigned(), expire=True)
+        self.assertEqual(trace, ["model", "assign"])
+        client.fail.assert_called_once()
+        for usage in [{}, {"prompt_tokens": 1}, {"prompt_tokens": 0, "completion_tokens": 0},
+                      {"prompt_tokens": 16384, "completion_tokens": 12}, {"prompt_tokens": True, "completion_tokens": 2}]:
+            client, trace, _, _ = run_assigned(assigned(), usage=usage)
+            self.assertEqual(trace, ["model", "assign", "model"])
+            client.fail.assert_called_once()
+            client.complete.assert_not_called()
+
+    def test_incompatible_or_ambiguous_team_cannot_start(self):
+        for item, options in [
+            (assigned(), {"enabled": False}), (assigned(), {"url": "https://service.test/v1"}),
+            (assigned(HANDOFF, revision=1), {}), (assigned(FINISH, revision=2), {}),
+            (assigned(revision=1), {}), ({**assigned(), "mcpTools": [TOOL]}, {}),
+        ]:
+            client, trace, _, _ = run_assigned(item, **options)
+            self.assertEqual(trace, [])
+            client.fail.assert_called_once()
+        for key, value in [("version", True), ("deadlineMs", 1), ("tokenWindow", 2_000_001), ("extra", 1)]:
+            item = assigned()
+            item["checkpoint"]["team"][key] = value
+            client, trace, _, _ = run_assigned(item)
+            self.assertEqual(trace, [])
+            client.fail.assert_called_once()
+        client, trace, _, _ = run_assigned(assigned(FINISH, revision=5))
+        self.assertEqual(trace, [])
+        client.complete.assert_called_once()
+
     def test_real_graph_restores_exact_read_prefix_without_model_or_tool_repetition(self):
         for rounds in (1, 2):
             original, calls = run(job(rounds=rounds), [deepcopy(CALL), {"content": FINISH["output"]}])

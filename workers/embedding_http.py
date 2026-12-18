@@ -54,12 +54,17 @@ class EmbeddingInputRejected(RuntimeError):
     """A complete, exact context rejection from the native embedding API."""
 
 
-def local_ollama_embed_url(base_url: str) -> str:
+def local_model_origin(base_url: str) -> str | None:
     # Do not reinterpret arbitrary compatible endpoints, credentials or path prefixes.
     match = re.fullmatch(r"(https?://(?:127\.0\.0\.1|\[::1\])(?::([1-9][0-9]{0,4}))?)/v1/?", base_url)
-    if not match or (match[2] and int(match[2]) > 65535):
+    return match[1] if match and (not match[2] or int(match[2]) <= 65535) else None
+
+
+def local_ollama_embed_url(base_url: str) -> str:
+    origin = local_model_origin(base_url)
+    if not origin:
         raise ValueError("Ollama embeddings require a literal 127.0.0.1 or [::1] model URL ending in /v1")
-    return match[1] + "/api/embed"
+    return origin + "/api/embed"
 
 
 class HttpResponseError(RuntimeError):
@@ -88,10 +93,11 @@ def request_embedding_response(url: str, payload: dict, headers: dict[str, str],
 
 def request_model_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                            cancelled: threading.Event | None, max_response_bytes: int,
-                           max_error_bytes: int, allow_redirects: bool = True) -> bytes:
+                           max_error_bytes: int, allow_redirects: bool = True, local_team: bool = False) -> bytes:
     return _request_response(url, payload, headers, timeout=timeout, cancelled=cancelled,
                              max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
-                             endpoint_name="Model", allow_redirects=allow_redirects)
+                             endpoint_name="Model", allow_redirects=allow_redirects and not local_team,
+                             local_team=local_team)
 
 
 def request_knowledge_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
@@ -112,7 +118,8 @@ def request_coordinator_response(url: str, payload: dict, headers: dict[str, str
 
 def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                       cancelled: threading.Event | None, max_response_bytes: int,
-                      max_error_bytes: int, endpoint_name: str, allow_redirects: bool = True, native_ollama: bool = False) -> bytes:
+                      max_error_bytes: int, endpoint_name: str, allow_redirects: bool = True,
+                      native_ollama: bool = False, local_team: bool = False) -> bytes:
     """Bound DNS, connect, redirects and response reads without orphaning a thread.
 
     Only the helper's private pipes are discarded on cancellation. No request is
@@ -132,7 +139,7 @@ def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeo
     pending = json.dumps({"url": url, "payload": payload, "headers": headers,
                           "timeout": timeout, "maxResponseBytes": max_response_bytes,
                           "maxErrorBytes": max_error_bytes, "endpointName": endpoint_name, "allowRedirects": allow_redirects,
-                          "nativeOllama": native_ollama}, ensure_ascii=False).encode("utf-8")
+                          "nativeOllama": native_ollama, "localTeam": local_team}, ensure_ascii=False).encode("utf-8")
     check_deadline()
     with subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve()), *parent_watch_arguments()],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -184,6 +191,12 @@ def _complete_embedding_body(headers, body: bytes) -> bool:
 def _fetch(request: dict) -> bytes:
     endpoint_name = request.get("endpointName", "Embedding")
     native = endpoint_name == "Embedding" and request.get("nativeOllama") is True
+    team = endpoint_name == "Model" and request.get("localTeam") is True
+    if team:
+        url = request["url"]
+        origin = local_model_origin(url.removesuffix("/chat/completions"))
+        if not origin or url != origin + "/v1/chat/completions":
+            raise RuntimeError("Invalid local team model URL")
     if native:
         url = request["url"]
         if local_ollama_embed_url(url.removesuffix("/api/embed") + "/v1") != url:
@@ -197,22 +210,19 @@ def _fetch(request: dict) -> bytes:
         data=json.dumps(request["payload"], ensure_ascii=False).encode("utf-8"),
         headers=headers, method="POST")
     try:
-        if native:
+        if native or team:
             open_request = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
         else:
             open_request = urllib.request.urlopen if request.get("allowRedirects", True) else urllib.request.build_opener(_NoRedirect()).open
         with open_request(http_request, timeout=request["timeout"]) as response:
-            if endpoint_name == "Checkpoint" and response.status != 200:
-                raise RuntimeError("Unexpected checkpoint HTTP response")
-            if endpoint_name == "Embedding" and response.status != 200:
-                raise RuntimeError("Unexpected embedding HTTP response")
+            strict = team or endpoint_name in {"Checkpoint", "Embedding"}
+            if strict and response.status != 200:
+                raise RuntimeError(f"Unexpected {endpoint_name.lower()} HTTP response")
             body = response.read(request["maxResponseBytes"] + 1)
             if len(body) > request["maxResponseBytes"]:
                 raise RuntimeError(f"{endpoint_name} endpoint response exceeds {request['maxResponseBytes']} bytes")
-            if endpoint_name == "Checkpoint" and not _complete_embedding_body(response.headers, body):
-                raise RuntimeError("Incomplete checkpoint HTTP response")
-            if endpoint_name == "Embedding" and not _complete_embedding_body(response.headers, body):
-                raise RuntimeError("Incomplete embedding HTTP response")
+            if strict and not _complete_embedding_body(response.headers, body):
+                raise RuntimeError(f"Incomplete {endpoint_name.lower()} HTTP response")
         return body
     except urllib.error.HTTPError as error:
         with error:

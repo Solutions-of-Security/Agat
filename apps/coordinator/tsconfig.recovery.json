@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": [
+    "test/fleet-ha-postgres.integration.test.ts",
+    "test/temporal-stage-recovery.integration.test.ts",
+    "test/stage-checkpoint-schema.test.ts",
+    "test/stage-checkpoints.test.ts",
+    "test/delegation.test.ts",
+    "test/a2a-agent.test.ts",
+    "test/a2a-interoperability.test.ts"
+  ]
+}

@@ -28,7 +28,7 @@ import { runServerModel } from "../src/model-executor.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
-import type { ProcessGraph } from "../src/types.js";
+import type { AgentRuntimeProfile, ProcessGraph } from "../src/types.js";
 import { prepareProcessFormFiles } from "../src/process-input-files.js";
 import { interceptCallerAccountingCommit, interceptEmbeddingCommit, interceptRetrievalCommit, interceptScheduledStartCommit } from "./postgres-commit-proxy.js";
 import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js";
@@ -287,7 +287,7 @@ async function retrievalLeaseRaceFixture() {
   }
 }
 
-async function stageMaintenanceFixture(replicas: number, checkpoint = false) {
+async function stageMaintenanceFixture(replicas: number, checkpoint: boolean | "team" = false) {
   const suffix = randomUUID().slice(0, 8), project = `maintenance-${suffix}`;
   const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-maintenance-"));
   const credentialsKey = randomUUID();
@@ -299,14 +299,23 @@ async function stageMaintenanceFixture(replicas: number, checkpoint = false) {
     await writer.connect(); first.updateScheduler("parallel", 10);
     first.createProject({ id: project, name: project, homeRegion: cellRegion,
       allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+    const specialistAgentIds = checkpoint === "team" ? ["Member A", "Member B"].map(name =>
+      String(first.createAgent({name, role: "Test", systemPrompt: "Fixture", model: project, runtime: "langgraph"}, project).id)) : [];
     const agent = first.createAgent({ name: "Primary", role: "Test", systemPrompt: "Fixture", model: project,
-      runtime: checkpoint ? "langgraph" : "single" }, project);
+      runtime: checkpoint ? "langgraph" : "single", ...(checkpoint === "team" ? {runtimeConfig: {
+        profile: "specialist_team_v1", stateSchema: "specialist_team_state_v1", maxIterations: 2, maxHandoffs: 2, specialistAgentIds,
+      }} : {}) }, project);
     const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+      ...(checkpoint === "team" ? {modelProfiles: [{name: project, contextWindow: 8192}],
+        agentRuntimeProfiles: ["tool_loop_v1", "specialist_team_v1"] as AgentRuntimeProfile[]} : {}),
       agentRuntimes: checkpoint ? ["single", "langgraph"] : ["single"], maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
-    const run = first.createRun({ name: project, input: "Synthetic source", agentIds: [String(agent.id)],
-      approvalRequired: false, resultDestination: "artifacts" }, project);
+    const run = checkpoint === "team"
+      ? {id: first.testProcessNode({input: "Synthetic source", node: {id: "team", name: "Team", type: "agent",
+          position: {x: 0, y: 0}, config: {agentId: String(agent.id)}}}, project).runId!}
+      : first.createRun({ name: project, input: "Synthetic source", agentIds: [String(agent.id)],
+          approvalRequired: false, resultDestination: "artifacts" }, project);
     const lease = first.leaseNext(worker.id, "test", true, undefined,
-      checkpoint ? {version: 1, fallbackModel: project, maxToolRounds: 6} : undefined)!; assert.equal(lease.run.id, run.id);
+      checkpoint ? {version: 1, fallbackModel: project, maxToolRounds: 6, teamAssignments: checkpoint === "team" ? 1 : undefined} : undefined)!; assert.equal(lease.run.id, run.id);
     for (let index = 0; index < replicas; index++) {
       const instance = `maintenance-${suffix}-${index}`;
       children.push({ instance, ...await startCoordinatorProcess(coordinatorProcessEnvironment(instance, artifacts,
@@ -668,6 +677,151 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes team assignments and keeps the original window after checkpoint takeover", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const f = await stageMaintenanceFixture(2, "team");
+      try {
+        const {stage, leaseId, checkpoint} = f.lease;
+        assert.ok(checkpoint?.team);
+        assert.equal(checkpoint.team.tokenWindow, 8192);
+        const specialistId = f.lease.agent.specialists[0]!.id;
+        const post = async (replica: number, revision: number, operation: object) => {
+          const response = await fetch(`http://127.0.0.1:${f.children[replica]!.port}/api/v1/leases/${leaseId}/checkpoint`, {
+            method: "POST", headers: {authorization: "Bearer " + f.worker.token, "content-type": "application/json"},
+            body: JSON.stringify({version: 1, binding: checkpoint.binding, revision, operationId: stage.id + "/" + revision, operation}),
+            signal: AbortSignal.timeout(15_000),
+          });
+          return {status: response.status, body: await response.text()};
+        };
+        const assign = {kind: "assign", specialistId, attempt: 1, goal: "Draft a paragraph"};
+        const start = await Promise.all([post(0, 1, assign), post(1, 1, assign)]);
+        assert.equal(start[0]!.status, 200);
+        assert.deepEqual(start[0], start[1]);
+        const issued = JSON.parse(start[0]!.body).assignment;
+        const answer = {kind: "result", specialistId, taskId: issued.taskId, taskSha256: issued.taskSha256, attempt: 1, tokens: 777};
+        const race = await Promise.all(["one", "two"].map((output, i) => post(i, 2, {...answer, output})));
+        assert.deepEqual(race.map(item => item.status).sort(), [200, 409]);
+        assert.equal(f.first.failLease(f.worker.id, leaseId, "lost").retrying, true);
+        const replacement = f.first.registerNode({enrollmentToken: "test", name: "new-" + f.project, platform: "test",
+          models: [f.project], modelProfiles: [{name: f.project, contextWindow: 32768}], agentRuntimes: ["single", "langgraph"],
+          agentRuntimeProfiles: ["specialist_team_v1", "tool_loop_v1"], region: cellRegion, residencyDomain: cellResidencyDomain});
+        const base = {version: 1, fallbackModel: f.project, maxToolRounds: 6} as const;
+        assert.equal(f.first.leaseNext(replacement.id, "test", true, undefined, base), null);
+        const next = f.first.leaseNext(replacement.id, "test", true, undefined, {...base, teamAssignments: 1});
+        assert.deepEqual(next?.checkpoint?.team, checkpoint.team);
+        assert.deepEqual(next?.checkpoint?.operations, [{kind: "handoff", specialistId, output: race[0]!.status === 200 ? "one" : "two"}]);
+        assert.equal(f.first.db.prepare("SELECT count(*)::int AS n FROM events WHERE type='stage.checkpoint' AND stage_id=?")
+          .get(stage.id)?.n, 2);
+        assert.equal(f.first.cancelRun(String(f.run.id), f.project), true);
+      } finally { await f.close(); }
+    });
+  });
+
+  it("expires queued team assignments without a polling worker", async t => {
+    await runWithPostgresSystemScope(async () => {
+      const f = await stageMaintenanceFixture(0, "team");
+      try {
+        const {stage, leaseId, checkpoint} = f.lease;
+        assert.ok(checkpoint?.team);
+        assert.equal(f.first.failLease(f.worker.id, leaseId, "lost").retrying, true);
+        f.first.maintenanceTick();
+        assert.equal(f.first.db.prepare("SELECT status FROM stages WHERE id = ?").get(stage.id)?.status, "queued");
+        const clock = Date.now;
+        const offset = checkpoint.team.deadlineMs - clock();
+        t.mock.method(Date, "now", () => clock() + offset);
+        f.first.maintenanceTick();
+        f.first.maintenanceTick();
+        assert.equal(f.first.db.prepare("SELECT status FROM stages WHERE id = ?").get(stage.id)?.status, "failed");
+        assert.equal(f.first.db.prepare("SELECT 1 FROM stage_checkpoints WHERE stage_id = ?").get(stage.id), undefined);
+        const events = f.first.db.prepare("SELECT data_json FROM events WHERE stage_id = ? AND type = 'stage.failed'").all(stage.id);
+        assert.equal(events.length, 1);
+        assert.equal(JSON.parse(String(events[0]!.data_json)).teamExpired, true);
+      } finally {
+        t.mock.restoreAll();
+        await f.close();
+      }
+    });
+  });
+
+  it("checks more than one batch of paused team assignments at the deadline", async t => {
+    await runWithPostgresSystemScope(async () => {
+      const f = await stageMaintenanceFixture(0, "team");
+      const runs: string[] = [];
+      try {
+        let lease = f.lease;
+        for (let n = 0; n < 19; n++) {
+          assert.ok(lease.checkpoint?.team);
+          assert.equal(f.first.failLease(f.worker.id, lease.leaseId, "lost").retrying, true);
+          f.first.db.prepare("UPDATE stages SET available_at = ? WHERE id = ?")
+            .run("2099-01-01T00:00:00.000Z", lease.stage.id);
+          if (n === 18) break;
+          const {runId} = f.first.testProcessNode({input: "Batch " + n, node: {id: "check", name: "Check", type: "agent",
+            position: {x: 0, y: 0}, config: {agentId: f.lease.agent.id}}}, f.project);
+          runs.push(runId!);
+          lease = f.first.leaseNext(f.worker.id, "test", true, undefined,
+            {version: 1, fallbackModel: f.project, maxToolRounds: 6, teamAssignments: 1})!;
+          assert.equal(lease.run.id, runId);
+        }
+        const count = (status: string) => f.first.db.prepare(
+          "SELECT count(*)::int AS n FROM runs WHERE project_id = ? AND status = ?").get(f.project, status)?.n;
+        assert.equal(count("queued"), 19);
+        const clock = Date.now;
+        const offset = lease.checkpoint!.team!.deadlineMs - clock() + 1000;
+        t.mock.method(Date, "now", () => clock() + offset);
+        f.first.maintenanceTick();
+        assert.equal(count("failed"), 19);
+      } finally {
+        t.mock.restoreAll();
+        for (const id of runs) f.first.cancelRun(id, f.project);
+        await f.close();
+      }
+    });
+  });
+
+  for (const mode of ["deadline", "corrupt"]) {
+    it("blocks adjacent POST during locked team assignments cleanup, " + mode, async t => {
+      await runWithPostgresSystemScope(async () => {
+        const f = await stageMaintenanceFixture(0, "team");
+        let post: string | null = null;
+        try {
+          const {stage, leaseId, checkpoint} = f.lease;
+          assert.ok(checkpoint?.team && stage.processNodeId);
+          assert.equal(f.first.failLease(f.worker.id, leaseId, "lost").retrying, true);
+          post = f.first.testProcessNode({input: "probe", node: {
+            id: "probe", name: "Probe", position: {x: 0, y: 0}, type: "http",
+            config: {method: "POST", url: "https://example.test/probe", body: "{}", headers: {}},
+          }}, f.project).runId;
+          assert.ok(post);
+          if (mode === "deadline") {
+            const clock = Date.now;
+            const offset = checkpoint.team.deadlineMs - clock();
+            t.mock.method(Date, "now", () => clock() + offset);
+          } else {
+            f.first.db.prepare("UPDATE stages SET worker_snapshot_json = ? WHERE id = ?").run("{", stage.id);
+          }
+          await f.writer.query("BEGIN");
+          await f.writer.query("SELECT pg_advisory_xact_lock(867530902, hashtext($1))", [f.project]);
+          const capability = {version: 1, fallbackModel: f.project, maxToolRounds: 6, teamAssignments: 1} as const;
+          // Keep the worker fresh at the simulated deadline.
+          f.first.db.prepare("UPDATE nodes SET last_seen = ? WHERE id = ?")
+            .run(new Date(Date.now()).toISOString(), f.worker.id);
+          assert.equal(f.first.leaseNext(f.worker.id, "test", true, undefined, capability), null);
+          assert.equal(f.first.db.prepare("SELECT status FROM stages WHERE id = ?").get(stage.id)?.status, "queued");
+          assert.equal(f.first.db.prepare("SELECT attempt FROM stages WHERE run_id = ?").get(post)?.attempt, 0);
+          await f.writer.query("COMMIT");
+          const released = f.first.leaseNext(f.worker.id, "test", true, undefined, capability);
+          assert.equal(f.first.db.prepare("SELECT status FROM stages WHERE id = ?").get(stage.id)?.status, "failed");
+          assert.equal(released?.run.id, post);
+        } finally {
+          t.mock.restoreAll();
+          await f.writer.query("ROLLBACK").catch(() => {});
+          if (post) f.first.cancelRun(post, f.project);
+          await f.close();
+        }
+      });
+    });
+  }
+
   it("serializes conflicting checkpoint operations and resumes on a replacement worker", async () => {
     await runWithPostgresSystemScope(async () => {
       const f = await stageMaintenanceFixture(2, true);
@@ -862,7 +1016,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       author.publishProcess(key, project);
       const copy = author.replayProcessInstance(String(submitted.id), {mode: "safe"}, project)!;
       assert.equal(copy.processVersion, 3);
-      assert.deepEqual(JSON.parse(operator.getRun(String(copy.runId), project)!.input), {source});
+      const copiedInput = operator.getRun(String(copy.runId), project)!.input;
+      assert.ok(typeof copiedInput === "string");
+      assert.deepEqual(JSON.parse(copiedInput), {source});
       for (const runId of [submitted.runId, copy.runId]) {
         const stages = operator.getRun(String(runId), project)!.stages as {processNodeName?: string}[];
         assert.equal(stages[0]?.processNodeName, "Список");
@@ -2056,9 +2212,11 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const key = initial.activity!.request.headers["Idempotency-Key"];
       assert.match(key ?? "", /^agat-[a-f0-9]{64}$/);
       assert.equal(first.failLease(worker.id, initial.leaseId, "Timeout after delivery").retrying, true);
+      assert.ok(typeof instance.runId === "string" && instance.runId.length > 0);
       // Earlier coordinators could persist an alias after the canonical header.
       const row = second.db.prepare("SELECT id, activity_json FROM stages WHERE run_id = ? AND stage_kind = 'http'").get(instance.runId)!;
       const activity = JSON.parse(String(row.activity_json));
+      assert.ok(typeof row.id === "string" && row.id.length > 0);
       activity.request.headers["idempotency-KEY"] = "old alias";
       second.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?").run(JSON.stringify(activity), row.id);
       second.updateCredential(credentialId, marker("IDEMPOTENCY-key"), project);
@@ -2080,6 +2238,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const stopped = first.replayProcessInstance(String(live.id), {mode: "safe"}, project)!;
       assert.equal(stopped.status, "failed");
       assert.equal(second.getProcessInstance(String(stopped.id), project)!.replayOfInstanceId, live.id);
+      assert.ok(typeof stopped.runId === "string" && stopped.runId.length > 0);
       const audit = second.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'stage.failed'").get(stopped.runId)!;
       assert.equal(JSON.parse(String(audit.data_json)).sourceStageId, uncertain.stage.id);
       assert.equal(second.leaseNext(worker.id), null);

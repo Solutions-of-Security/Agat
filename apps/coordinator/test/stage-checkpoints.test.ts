@@ -420,3 +420,244 @@ test("rejected recovery wakes the process exactly once, while an ordinary retry 
     assert.deepEqual(notices, change === "none" ? [] : [[instance.id, "failed"]]);
   }
 });
+
+const teams = {...capability, teamAssignments: 1} as const;
+
+function negotiatedTeam() {
+  const data = fixture(true);
+  const {store, member, run, a} = data;
+  const runId = run();
+  const acquire = (node: string) => store.leaseNext(node, "with-team-assignments", true, undefined, teams);
+  const initial = acquire(a.id)!;
+  const task = {kind: "assign", attempt: 1, specialistId: member, goal: "private assignment"};
+  const submit = (operation: object, revision: number) =>
+    store.saveCheckpoint(a.id, initial.leaseId, write(initial, operation, revision));
+  return {...data, initial, runId, task, submit, acquire};
+}
+
+test("team v2 binds one result to each issued assignment and resumes only committed pairs", () => {
+  const {store, runId, a, b, task, member, initial, submit, acquire, claim, saved} = negotiatedTeam();
+  const budget = initial.checkpoint?.team;
+  assert.equal(budget?.version, 1);
+  assert.equal(budget.tokenWindow, 16_384);
+  assert.ok(budget.deadlineMs > Date.now());
+  assert.equal(saved()?.format_version, 2);
+  for (const invalid of [{...task, attempt: 2}, {...task, specialistId: "foreign"}, {...task, grant: true},
+      {kind: "handoff", specialistId: member, output: "unbound"}]) {
+    assert.throws(() => submit(invalid, 1), CheckpointConflict);
+  }
+  const receipt = submit(task, 1);
+  assert.deepEqual(submit(task, 1), receipt);
+  const issued = receipt.assignment!;
+  assert.equal(issued.slot, 1);
+  assert.equal(issued.reservedTokens, budget.tokenWindow);
+  const result = {kind: "result", taskId: issued.taskId, taskSha256: issued.taskSha256, attempt: 1,
+    specialistId: member, output: "private result", tokens: 40};
+  for (const invalid of [task, answer, {...result, tokens: 16_385}, {...result, attempt: 2},
+      {...result, specialistId: initial.agent.specialists[1]!.id}, {...result, taskId: "wrong"},
+      {...result, taskSha256: "mismatch"}, {...result, tokens: null}]) {
+    assert.throws(() => submit(invalid, 2), CheckpointConflict);
+  }
+  const done = submit(result, 2);
+  assert.deepEqual(submit(result, 2), done);
+  assert.throws(() => submit({...result, output: "conflict"}, 2), CheckpointConflict);
+  const audit = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.checkpoint' ORDER BY id").all();
+  assert.equal(audit.length, 2);
+  const recorded = JSON.parse(String(audit[1]!.data_json)).result;
+  assert.equal(recorded.taskId, issued.taskId);
+  assert.deepEqual(recorded.usage, {costMicros: null, tokens: 40});
+  assert.doesNotMatch(JSON.stringify([saved(), audit]), /private assignment|private result/);
+  assert.equal(store.failLease(a.id, initial.leaseId, "lost").retrying, true);
+  assert.equal(claim(b.id), null, "an older worker must leave the new checkpoint intact");
+  const second = acquire(b.id)!;
+  assert.equal(second.stage.attempt, 2);
+  assert.deepEqual(second.checkpoint?.team, budget);
+  assert.equal(second.checkpoint?.revision, 2);
+  assert.deepEqual(second.checkpoint?.operations, [{kind: "handoff", specialistId: member, output: result.output}]);
+  assert.throws(() => submit(result, 2), CheckpointConflict);
+  const resume = (op: object, revision: number) => store.saveCheckpoint(b.id, second.leaseId, write(second, op, revision));
+  const next = resume({...task, attempt: 2}, 3).assignment!;
+  assert.equal(next.slot, 2);
+  assert.notEqual(next.taskId, issued.taskId);
+  assert.throws(() => resume({...result, attempt: 2}, 4), CheckpointConflict);
+  resume({...result, taskId: next.taskId, taskSha256: next.taskSha256, attempt: 2}, 4);
+  assert.throws(() => resume({...task, attempt: 2}, 5), CheckpointConflict);
+  resume(answer, 5);
+  store.completeLease(b.id, second.leaseId, answer.output);
+  assert.equal(store.getRun(runId)?.status, "completed");
+  assert.equal(saved(), undefined);
+});
+
+test("a lost specialist invocation cannot restart with a new budget", () => {
+  for (const reason of ["failure", "expiry", "cancellation"]) {
+    const {store, initial, runId, submit, task, a, b, acquire, saved} = negotiatedTeam();
+    submit(task, 1);
+    if (reason === "failure") assert.equal(store.failLease(a.id, initial.leaseId, "lost").retrying, false);
+    if (reason === "expiry") store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+      .run(new Date(0).toISOString(), initial.leaseId);
+    if (reason === "cancellation") store.cancelRun(runId);
+    assert.equal(acquire(b.id), null);
+    assert.equal(store.getRun(runId)?.status, reason === "cancellation" ? "cancelled" : "failed");
+    assert.equal(saved(), undefined);
+    assert.throws(() => submit(task, 1), CheckpointConflict);
+  }
+});
+
+for (const contextWindow of [8192, 32768]) {
+  test("a replacement offering " + contextWindow + " tokens keeps the original assignment allowance", () => {
+    const {store, initial, submit, task, acquire, a} = negotiatedTeam();
+    const {taskId, taskSha256} = submit(task, 1).assignment!;
+    submit({kind: "result", taskId, taskSha256, attempt: 1, specialistId: task.specialistId, output: "first", tokens: 40}, 2);
+    assert.equal(store.failLease(a.id, initial.leaseId, "lost").retrying, true);
+    const next = store.registerNode({name: "replacement", platform: "test", models: ["local"],
+      modelProfiles: [{name: "local", contextWindow}], agentRuntimes: ["single", "langgraph"],
+      agentRuntimeProfiles: ["tool_loop_v1", "specialist_team_v1"], enrollmentToken: "unused"});
+    const resumed = acquire(next.id)!;
+    assert.deepEqual(resumed.checkpoint?.team, initial.checkpoint!.team);
+    assert.equal(resumed.checkpoint?.revision, 2);
+    const issued = store.saveCheckpoint(next.id, resumed.leaseId, write(resumed, {...task, attempt: 2}));
+    assert.equal(issued.assignment?.reservedTokens, 16_384);
+    assert.equal(issued.assignment?.slot, 2);
+  });
+}
+
+test("the assignment deadline is absolute even when the lease is renewed", t => {
+  const {store, a, initial, submit, task, saved} = negotiatedTeam();
+  const deadline = initial.checkpoint!.team!.deadlineMs;
+  store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+    .run(new Date(deadline + 50_000).toISOString(), initial.leaseId);
+  t.mock.method(Date, "now", () => deadline);
+  assert.equal(store.renewLease(a.id, initial.leaseId), false);
+  assert.throws(() => submit(task, 1), CheckpointConflict);
+  assert.equal(saved()?.revision, 0);
+});
+
+test("an already sealed team answer cannot be completed after the deadline", t => {
+  const {store, a, initial, submit} = negotiatedTeam();
+  const deadline = initial.checkpoint!.team!.deadlineMs;
+  submit(answer, 1);
+  store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+    .run(new Date(deadline + 50_000).toISOString(), initial.leaseId);
+  t.mock.method(Date, "now", () => deadline);
+  assert.throws(() => store.completeLease(a.id, initial.leaseId, answer.output), CheckpointConflict);
+});
+
+for (const action of ["renew", "complete"]) {
+  test("the deadline passes during the last policy read for " + action, t => {
+    const {store, a, initial, submit, saved} = negotiatedTeam();
+    const deadline = initial.checkpoint!.team!.deadlineMs;
+    submit(answer, 1);
+    const expires = new Date(deadline + 50_000).toISOString();
+    store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(expires, initial.leaseId);
+    // Simulate a blocked policy lookup, without racing a real clock.
+    const policies = store as unknown as {checkpointPolicy(id: string): string};
+    const read = policies.checkpointPolicy.bind(store);
+    let reads = 0, now = deadline - 1;
+    t.mock.method(Date, "now", () => now);
+    t.mock.method(policies, "checkpointPolicy", (id: string) => {
+      const result = read(id);
+      if (++reads === (action === "renew" ? 2 : 1)) now = deadline;
+      return result;
+    });
+    if (action === "renew") {
+      assert.equal(store.renewLease(a.id, initial.leaseId), false);
+      assert.equal(store.db.prepare("SELECT lease_expires_at FROM stages WHERE lease_id = ?")
+        .get(initial.leaseId)?.lease_expires_at, expires);
+    } else {
+      assert.throws(() => store.completeLease(a.id, initial.leaseId, answer.output), CheckpointConflict);
+    }
+    assert.equal(now, deadline);
+    assert.equal(saved()?.revision, 1);
+  });
+}
+
+for (const mode of ["fail", "running", "queued"]) {
+  test("an expired team cannot be requeued or stranded without a new worker, " + mode, t => {
+    const {store, a, initial, submit, task, saved, runId} = negotiatedTeam();
+    const {taskId, taskSha256} = submit(task, 1).assignment!;
+    submit({kind: "result", taskId, taskSha256, attempt: 1, specialistId: task.specialistId, output: "first", tokens: 40}, 2);
+    const deadline = initial.checkpoint!.team!.deadlineMs;
+    if (mode === "queued") assert.equal(store.failLease(a.id, initial.leaseId, "lost").retrying, true);
+    else store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+      .run(new Date(deadline + 50_000).toISOString(), initial.leaseId);
+    t.mock.method(Date, "now", () => deadline);
+    if (mode === "fail") assert.equal(store.failLease(a.id, initial.leaseId, "late").retrying, false);
+    store.maintenanceTick();
+    store.maintenanceTick();
+    assert.equal(saved(), undefined);
+    assert.equal(store.db.prepare("SELECT status FROM runs WHERE id = ?").get(runId)?.status, "failed");
+    const events = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.failed' AND stage_id = ?")
+      .all(initial.stage.id);
+    assert.equal(events.length, 1);
+    assert.equal(JSON.parse(String(events[0]!.data_json)).teamExpired, true);
+  });
+}
+
+for (const afterDispatch of [false, true]) {
+  test("a changed window cannot replace a reservation, dispatched=" + afterDispatch, () => {
+    const {store, initial, submit, task, saved} = negotiatedTeam();
+    if (afterDispatch) submit(task, 1);
+    const row = store.db.prepare("SELECT worker_snapshot_json FROM stages WHERE id = ?").get(initial.stage.id)!;
+    const snapshot = JSON.parse(String(row.worker_snapshot_json));
+    snapshot.checkpointWorker.team.tokenWindow = 32768;
+    store.db.prepare("UPDATE stages SET worker_snapshot_json = ? WHERE id = ?")
+      .run(JSON.stringify(snapshot), initial.stage.id);
+    assert.throws(() => submit(task, 1), CheckpointConflict);
+    assert.equal(saved()?.revision, afterDispatch ? 1 : 0);
+  });
+}
+
+for (const damage of ["later", "missing", "json", "null", "empty", "stripped"]) {
+  test("team maintenance isolates a damaged deadline, " + damage, () => {
+    const {store, a, initial, saved, runId} = negotiatedTeam();
+    const row = store.db.prepare("SELECT worker_snapshot_json FROM stages WHERE id = ?").get(initial.stage.id)!;
+    const snapshot = JSON.parse(String(row.worker_snapshot_json));
+    if (damage === "later") snapshot.checkpointWorker.team.deadlineMs += 100_000;
+    else delete snapshot.checkpointWorker.team.deadlineMs;
+    if (damage === "stripped") {
+      delete snapshot.checkpointWorker.teamVersion;
+      delete snapshot.checkpointWorker.team;
+    }
+    const value = damage === "json" ? "{" : damage === "null" ? null : damage === "empty" ? "" : JSON.stringify(snapshot);
+    store.db.prepare("UPDATE stages SET worker_snapshot_json = ? WHERE id = ?").run(value, initial.stage.id);
+    assert.equal(store.renewLease(a.id, initial.leaseId), false);
+    store.maintenanceTick();
+    assert.equal(saved(), undefined);
+    assert.equal(store.db.prepare("SELECT status FROM runs WHERE id = ?").get(runId)?.status, "failed");
+    const event = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.failed' AND stage_id = ?")
+      .get(initial.stage.id);
+    assert.equal(JSON.parse(String(event!.data_json)).reason, "checkpoint_conflict");
+  });
+}
+
+test("a deadline during the sealed read rolls back removal on completion", t => {
+  const {store, a, initial, submit, saved} = negotiatedTeam();
+  submit(answer, 1);
+  const deadline = initial.checkpoint!.team!.deadlineMs;
+  store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+    .run(new Date(deadline + 50_000).toISOString(), initial.leaseId);
+  let now = deadline - 1;
+  t.mock.method(Date, "now", () => now);
+  const {checkpoints} = store as unknown as {checkpoints: {forget(stage: string): void}};
+  const remove = checkpoints.forget.bind(checkpoints);
+  t.mock.method(checkpoints, "forget", (id: string) => {
+    remove(id);
+    now = deadline;
+  });
+  assert.throws(() => store.completeLease(a.id, initial.leaseId, answer.output), CheckpointConflict);
+  assert.equal(saved()?.revision, 1);
+});
+
+test("a capable worker still restores the existing handoff format without promotion", () => {
+  const {store, a, b, claim, member, run} = fixture(true);
+  run();
+  const legacy = claim(a.id);
+  const old = {kind: "handoff", specialistId: member, output: "kept"};
+  store.saveCheckpoint(a.id, legacy.leaseId, write(legacy, old));
+  assert.equal(store.failLease(a.id, legacy.leaseId, "lost").retrying, true);
+  const next = store.leaseNext(b.id, "new", true, undefined, teams)!;
+  assert.equal(next.checkpoint?.team, undefined);
+  assert.deepEqual(next.checkpoint?.operations, [old]);
+  store.saveCheckpoint(b.id, next.leaseId, write(next, answer));
+  store.completeLease(b.id, next.leaseId, answer.output);
+});
