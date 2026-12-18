@@ -33,7 +33,11 @@ test("a correction is a new immutable version in the same project, agent and ori
     }
     assert.throws(() => s.changeMemory(id, {...correct(1, "x"), agentId: null}, "default", editor));
     assert.deepEqual(history(s), []);
+    const prior = s.knowledgeOverview().memoryRevision;
+    const other = s.knowledgeOverview("other").memoryRevision;
     const result = s.changeMemory(id, correct(1, "UPDATED-BETA"), "default", editor);
+    assert.notEqual(s.knowledgeOverview().memoryRevision, prior);
+    assert.equal(s.knowledgeOverview("other").memoryRevision, other);
     assert.equal(result.status, "superseded");
     const next = result.entry;
     assert.notEqual(next.id, id);
@@ -234,5 +238,43 @@ test("a non-calendar deadline cannot grant perpetual access or prevent explicit 
     assert.deepEqual(lease(s), []);
     assert.equal(s.deleteMemory(id), true);
     assert.equal(count(s), 0);
+  } finally { s.close(); }
+});
+
+test("a same-count replacement still invalidates the overview even with equal timestamps and version totals", () => {
+  const s = new AgatStore(":memory:", {seedDemo: false});
+  try {
+    const save = (content: string) => String(s.saveMemory({kind: "episodic", content}).id);
+    const a = save("A");
+    const b = s.changeMemory(save("B"), correct(1, "B2"), "default", editor);
+    assert.equal(b.status, "superseded");
+    const c = save("C");
+    s.db.prepare("UPDATE memory_entries SET created_at=?, updated_at=? WHERE id=?")
+      .run("2099-01-01T00:00:00.000Z", "2099-01-01T00:00:00.000Z", c);
+    const first = s.knowledgeOverview();
+    assert.equal(s.deleteMemory(String(b.entry.id)), true);
+    s.changeMemory(a, correct(1, "A2"), "default", editor);
+    save("D");
+    const second = s.knowledgeOverview();
+    assert.deepEqual(second.counts, first.counts);
+    assert.notEqual(second.memoryRevision, first.memoryRevision);
+    assert.equal(s.knowledgeOverview().memoryRevision, second.memoryRevision);
+  } finally { s.close(); }
+});
+
+test("knowledge page count and revision come from the returned entries even if another write follows the overview", t => {
+  const s = new AgatStore(":memory:", {seedDemo: false});
+  try {
+    const overview = s.knowledgeOverview.bind(s);
+    const spy = t.mock.method(s, "knowledgeOverview", () => {
+      const initial = overview();
+      s.saveMemory({kind: "working", content: "during page read"});
+      return initial;
+    });
+    const page = s.getKnowledgeSnapshot();
+    spy.mock.restore();
+    assert.equal((page.memory as unknown[]).length, 1);
+    assert.equal((page.counts as {activeMemory: number}).activeMemory, 1);
+    assert.equal(page.memoryRevision, overview().memoryRevision);
   } finally { s.close(); }
 });

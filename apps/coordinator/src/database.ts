@@ -9563,6 +9563,12 @@ export class AgatStore {
     };
   }
 
+  private memoryPageSql() {
+    return `SELECT m.id, m.project_id, COUNT(*) OVER () AS count FROM memory_entries m
+      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
+      ORDER BY m.created_at DESC, m.id DESC LIMIT 500`;
+  }
+
   knowledgeOverview(projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     this.cleanupExpiredKnowledgeLeases();
@@ -9617,12 +9623,13 @@ export class AgatStore {
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }));
-    const activeMemory = Number((this.db.prepare(`
-      SELECT COUNT(*) AS count FROM memory_entries m
-      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
-    `).get(project, nowIso()) as Row).count);
+    // Hash the same bounded page of immutable ids the UI will display.
+    // Corrections can leave the count, latest timestamp and version sum
+    // unchanged across replicas. Never load the contents for the overview.
+    const memory = this.db.prepare(this.memoryPageSql()).all(project, nowIso()) as Row[];
     return {
       collections,
+      memoryRevision: sha256Text(JSON.stringify(memory.map(row => row.id))),
       counts: {
         collections: collections.length,
         documents: collections.reduce((sum, collection) => sum + collection.documentCount, 0),
@@ -9630,7 +9637,7 @@ export class AgatStore {
         chunks: collections.reduce((sum, collection) => sum + collection.chunkCount, 0),
         embeddedChunks: collections.reduce((sum, collection) => sum + collection.embeddedChunks, 0),
         pendingJobs: collections.reduce((sum, collection) => sum + collection.pendingJobs, 0),
-        activeMemory,
+        activeMemory: Number(memory[0]?.count ?? 0),
       },
     };
   }
@@ -9675,15 +9682,17 @@ export class AgatStore {
       ORDER BY d.created_at DESC, d.id DESC
       LIMIT 500
     `).all(project) as Row[]).map((row) => this.knowledgeDocumentDto(row));
-    const memory = (this.db.prepare(`
-      SELECT m.*, a.name AS agent_name, ${REPORT_MEMORY_INFO}
-      FROM memory_entries m
-      LEFT JOIN agents a ON a.id = m.agent_id
-      WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
-      ORDER BY m.created_at DESC
-      LIMIT 500
-    `).all(project, nowIso()) as Row[]).map((row) => this.memoryDto(row));
-    return { ...overview, documents, memory };
+    const rows = this.db.prepare(`
+      SELECT m.*, a.name AS agent_name, page.count AS active_count, ${REPORT_MEMORY_INFO}
+      FROM (${this.memoryPageSql()}) page JOIN memory_entries m ON m.project_id=page.project_id AND m.id=page.id
+      LEFT JOIN agents a ON a.id=m.agent_id
+      ORDER BY m.created_at DESC, m.id DESC
+    `).all(project, nowIso());
+    const memory = rows.map(row => this.memoryDto(row));
+    // Another replica can write between the overview and the detailed page.
+    // Describe the ids actually returned so a newer overview can invalidate it.
+    const counts = {...(overview.counts as Record<string, number>), activeMemory: Number(rows[0]?.active_count ?? 0)};
+    return { ...overview, counts, documents, memory, memoryRevision: sha256Text(JSON.stringify(memory.map(entry => entry.id))) };
   }
 
   createKnowledgeCollection(

@@ -24,6 +24,14 @@ test("local project and global credentials expose only the applicable operations
     scopes: ["admin", "read", "run", "approve"], globalProjectAccess: false };
   const project = workspaceCapabilities(principal);
   assert.equal(project.canManageProject, true);
+  assert.equal(project.canReadMemoryHistory, true);
+  assert.equal(project.canChangeMemory, false);
+  for (const kind of ["user", "service"] as const) {
+    const editor = workspaceCapabilities({...principal, principalKind: kind, roles: ["designer"], scopes: ["design"]});
+    assert.equal(editor.canReadMemoryHistory, false);
+    assert.equal(editor.canChangeMemory, kind === "user");
+    assert.equal(workspaceCapabilities({...principal, principalKind: kind}).canReadMemoryHistory, kind === "user");
+  }
   assert.equal(project.canManageGlobal, false);
   assert.equal(project.canReadWorkerPools, false);
   assert.equal(project.canManageScheduler, false);

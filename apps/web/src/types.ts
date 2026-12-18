@@ -509,6 +509,18 @@ export interface KnowledgeSource {
 }
 
 export interface MemoryEntry {
+  lifecycle: {
+    lineageId: string;
+    version: number;
+    status: "active";
+    owner: {kind: "project"; id: string};
+    scope: {kind: "project"} | {kind: "agent"; agentId: string}
+      | {kind: "report-claim"; agentId: string; processId: string; processVersion: number};
+    purpose: "reference" | "task-context" | "internal-report";
+    writer: string;
+    source: "manual" | "correction" | "report-claim.v1" | "legacy";
+    retention: {rule: "until-removed"} | {rule: "deadline"; expiresAt: string};
+  };
   provenance?: {
     profile: "report-claim.v1";
     runId: string;
@@ -529,6 +541,7 @@ export interface MemoryEntry {
 }
 
 export interface KnowledgeOverview {
+  memoryRevision?: string;
   collections: KnowledgeCollection[];
   counts: {
     collections: number;
