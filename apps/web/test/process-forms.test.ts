@@ -3,7 +3,7 @@ import {acceptedLink, rejectedLinks} from "../../../tests/fixtures/form-links.mj
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import React, { createElement } from "react";
-import { formDefinitionIssues, prepareProcessFormData, prepareStartForm } from "../src/processForms.ts";
+import { formDefinitionIssues, prepareProcessFormData, prepareStartForm, readStartFields } from "../src/processForms.ts";
 import { ProcessFormFields } from "../src/components/ProcessFormFields.tsx";
 import { processReadiness } from "../src/processReadiness.ts";
 import type { ProcessApprovalForm, ProcessGraph } from "../src/types.ts";
@@ -99,4 +99,23 @@ test("HTTPS links validate the same way in the start and human forms, without fe
   assert.equal(prepareStartForm(schema, {}).input, "");
   assert.deepEqual(prepareProcessFormData(schema, {source: valid}), {data: {source: valid}, errors: {}});
   assert.equal(prepareStartForm(schema, {source: valid}).input, JSON.stringify({source: valid}));
+});
+
+test("a file field is restricted to start forms, has a specific format and never accepts inline text", () => {
+  const fileForm: ProcessApprovalForm = {title: "Вход", description: "", fields: [
+    {id: "file", label: "Текст", type: "file", format: "txt", required: true},
+  ]};
+  assert.match(formDefinitionIssues(fileForm).join(" "), /только в форму запуска/);
+  assert.deepEqual(formDefinitionIssues(fileForm, true), []);
+  const read = (schema: ProcessApprovalForm) => readStartFields({processId: "p", version: 1, name: "Обработка",
+    graph: {nodes: [{type: "start", config: {inputForm: schema}}]}} as Parameters<typeof readStartFields>[0], "p", 1);
+  assert.equal(read(fileForm).schema, fileForm);
+  for (const format of [undefined, "", "TXT", "abc", ["txt"]]) {
+    const broken = {...fileForm, fields: [{...fileForm.fields[0], format}]} as ProcessApprovalForm;
+    assert.throws(() => read(broken), /схему формы/);
+  }
+  assert.equal(prepareStartForm(fileForm, {file: "Не файл"}).input, "{}");
+  const html = renderToStaticMarkup(createElement(ProcessFormFields, {form: fileForm, values: {}, onChange() {}}));
+  assert.doesNotMatch(html, /<input/);
+  assert.match(html, /Выбор файла доступен при запуске/);
 });

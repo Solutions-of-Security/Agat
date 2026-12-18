@@ -1,8 +1,13 @@
+import { parse } from "csv-parse/sync";
 import { parseStrictJsonText } from "./strict-json.js";
 import { checkStoredText } from "./stored-text.js";
-import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType } from "./types.js";
+import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType, ProcessFormFileFormat } from "./types.js";
 
 const FIELD_TYPES = new Set<ProcessFormFieldType>(["text", "textarea", "number", "date", "select", "checkbox", "url"]);
+const FILE_FORMATS = new Set<ProcessFormFileFormat>(["txt", "md", "csv", "tsv", "json", "pdf", "docx"]);
+
+// Supplied by the server's extraction step, never from JSON settings in the request.
+export type PreparedFormFiles = ReadonlyMap<string, { format: ProcessFormFileFormat; text: string }>;
 const RESERVED_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
 function record(value: unknown, field: string): Record<string, unknown> {
@@ -19,7 +24,7 @@ function text(value: unknown, field: string, max: number, required = false): str
   return result;
 }
 
-export function normalizeProcessApprovalForm(raw: unknown, strict = true): ProcessApprovalForm {
+export function normalizeProcessApprovalForm(raw: unknown, strict = true, kind: "approval" | "start" = "approval"): ProcessApprovalForm {
   const form = record(raw, "Форма");
   if (!Array.isArray(form.fields) || form.fields.length > 20 || (strict && !form.fields.length)) {
     throw new Error("Форма должна содержать от 1 до 20 полей");
@@ -32,7 +37,11 @@ export function normalizeProcessApprovalForm(raw: unknown, strict = true): Proce
     if (ids.has(id)) throw new Error(`Ключи полей должны быть уникальны: ${id}`);
     ids.add(id);
     const type = field.type as ProcessFormFieldType;
-    if (!FIELD_TYPES.has(type)) throw new Error(`Поле ${id}: неизвестный тип`);
+    let format: ProcessFormFileFormat | undefined;
+    if (type === "file" && kind === "start") {
+      format = field.format as ProcessFormFileFormat;
+      if (!FILE_FORMATS.has(format)) throw new Error(`Поле ${id}: выберите формат файла`);
+    } else if (!FIELD_TYPES.has(type)) throw new Error(`Поле ${id}: неизвестный тип`);
     if (field.required !== undefined && typeof field.required !== "boolean") throw new Error(`Поле ${id}: required должен быть boolean`);
     let options: string[] | undefined;
     if (type === "select") {
@@ -48,6 +57,7 @@ export function normalizeProcessApprovalForm(raw: unknown, strict = true): Proce
       required: field.required === true,
       placeholder: text(field.placeholder, `Поле ${id}: подсказка`, 300),
       ...(options ? { options } : {}),
+      ...(format ? { format } : {}),
     };
   });
   return { title: text(form.title, "Название формы", 160), description: text(form.description, "Описание формы", 2_000), fields };
@@ -111,29 +121,78 @@ export function validateProcessFormData(form: ProcessApprovalForm | undefined, r
   return result;
 }
 
+function validTable(text: string, format: "csv" | "tsv"): boolean {
+  // A tab outside quoted cells denotes TSV, even when the header also
+  // contains commas. Check each supported CSV separator on the full table.
+  if (format === "csv" && text.includes("\t")) {
+    let quoted = false;
+    for (const char of text) {
+      if (char === '"') quoted = !quoted;
+      if (char === "\t" && !quoted) return false;
+    }
+  }
+  return (format === "csv" ? [",", ";"] : ["\t"]).some(delimiter => {
+    try {
+      const rows = parse(text, {delimiter, record_delimiter: ["\r\n", "\n", "\r"], skip_empty_lines: true}) as string[][];
+      return !!rows.length && rows[0]!.length >= 2;
+    } catch {
+      return false;
+    }
+  });
+}
+
+// Check the text again on replay. File names, originals and parser objects
+// never become process answers. Only the extracted, validated text does.
+function checkFileAnswer(format: ProcessFormFileFormat, value: string, label: string) {
+  if (value.length > 10_000) throw new Error(`Поле «${label}»: максимум 10000 символов`);
+  try {
+    if (!value.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(value)) throw new Error();
+    if (format !== "pdf" && format !== "docx" && value.trimStart().startsWith("%PDF-")) throw new Error();
+    if (format === "json") parseStrictJsonText(value);
+    if ((format === "csv" || format === "tsv") && !validTable(value, format)) throw new Error();
+  } catch {
+    throw new Error(`Поле «${label}»: проверьте содержимое файла ${format.toUpperCase()}`);
+  }
+}
+
 export class ProcessStartFormError extends Error {}
 
 /** An immutable version accepts only its declared fields. Never reflect
  * a submitted key or value in errors (including webhook and child errors). */
-export function processStartFormInput(form: ProcessApprovalForm, input: string): string {
-  try { return validatedFormInput(form, input); }
+export function processStartFormInput(form: ProcessApprovalForm, input: string, files?: PreparedFormFiles | "stored"): string {
+  try { return validatedFormInput(form, input, files); }
   catch (error) {
     throw new ProcessStartFormError(error instanceof Error ? error.message : "Не удалось проверить форму запуска");
   }
 }
 
-function validatedFormInput(form: ProcessApprovalForm, input: string): string {
+function validatedFormInput(form: ProcessApprovalForm, input: string, files?: PreparedFormFiles | "stored"): string {
   let value: unknown;
   try { value = parseStrictJsonText(input); }
   catch { throw new Error("Форма запуска требует JSON без повторяющихся ключей"); }
   const answers = record(value, "Форма запуска");
-  const schema = normalizeProcessApprovalForm(form);
+  const schema = normalizeProcessApprovalForm(form, true, "start");
+  if (files !== "stored") {
+    for (const field of schema.fields) {
+      if (field.type === "file" && Object.hasOwn(answers, field.id)) {
+        throw new Error(`Поле «${field.label}»: передайте файл отдельно от текстовых ответов`);
+      }
+    }
+    for (const [id, file] of files ?? []) {
+      const field = schema.fields.find(item => item.id === id);
+      if (!field || field.type !== "file" || field.format !== file.format) throw new Error("Вложение не соответствует форме запуска");
+      answers[id] = file.text;
+    }
+  }
   const keys = new Set(schema.fields.map(field => field.id));
   if (Object.keys(answers).some(key => !keys.has(key))) throw new Error("В форме запуска есть неизвестное поле");
   for (const field of schema.fields) {
     if (!Object.hasOwn(answers, field.id)) continue;
     const answer = answers[field.id];
-    if (typeof answer === "string") checkStoredText(answer, field.label);
+    if (typeof answer === "string") {
+      checkStoredText(answer, field.label);
+      if (field.type === "file") checkFileAnswer(field.format!, answer, field.label);
+    }
     if (field.type !== "number" && field.type !== "checkbox" && typeof answer !== "string") {
       throw new Error(`Поле «${field.label}»: нужна строка`);
     }

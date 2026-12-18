@@ -75,7 +75,7 @@ import { BUSINESS_REPORT_EVAL_PROFILE, BusinessReportEvalError, normalizeReportE
 import { BUSINESS_REPORT_EVAL_IMPORT_PROFILE, normalizeReportEvalImport, reportEvalDatasetId, type BusinessReportEvalImportReceipt } from "./business-report-eval-import.js";
 import { rankKnowledgeCandidates } from "./knowledge-ranking.js";
 import { renderProcessTemplate } from "./process-expressions.js";
-import { ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
+import { type PreparedFormFiles, ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { createToken, hashToken, tokensEqual } from "./security.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
@@ -12067,7 +12067,10 @@ export class AgatStore {
     return result;
   }
 
-  startProcess(processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext, files?: PreparedSanitizationFiles): Record<string, unknown> | null {
+  startProcess(
+    processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext,
+    files?: PreparedSanitizationFiles, formFiles?: PreparedFormFiles,
+  ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!processInput) throw new Error("Входные данные процесса обязательны");
@@ -12082,7 +12085,7 @@ export class AgatStore {
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcessWrite(processId, version, project, knowledgeCollectionIds, context);
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files });
+      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files, formFiles });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version, runtime: instance.runtime });
       return instance;
     });
@@ -12101,6 +12104,7 @@ export class AgatStore {
       replayTools?: Pick<ScenarioPreflightContext, "mcpEnabled" | "sandbox">;
       parentRunId?: string;
       files?: PreparedSanitizationFiles;
+      formFiles?: PreparedFormFiles;
     },
   ): Record<string, unknown> | null {
       if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
@@ -12169,9 +12173,11 @@ export class AgatStore {
       }
       const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
       const inputContract = startConfig?.inputContract;
+      if (options.formFiles && !startConfig?.inputForm) throw new Error("Версия не принимает файлы формы");
       if (startConfig?.inputForm !== undefined) {
-        if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без вложений");
-        processInput = processStartFormInput(startConfig.inputForm, processInput);
+        if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без отдельных вложений");
+        processInput = processStartFormInput(startConfig.inputForm, processInput,
+          options.replayOfInstanceId ? "stored" : options.formFiles);
       }
       const inputReceipt = inputContract === undefined ? null : (() => {
         const contract = normalizeBusinessInputContract(inputContract);
@@ -18041,7 +18047,7 @@ export class AgatStore {
     const start = graph.nodes.find(node => node.type === "start")?.config;
     if (start?.inputForm !== undefined) {
       try {
-        if (processStartFormInput(start.inputForm, input) !== input) return "Данные формы запуска изменились. Создайте новый запуск.";
+        if (processStartFormInput(start.inputForm, input, "stored") !== input) return "Данные формы запуска изменились. Создайте новый запуск.";
       } catch { return "Не удалось проверить форму запуска. Создайте новый запуск."; }
     }
     const contract = start?.inputContract;

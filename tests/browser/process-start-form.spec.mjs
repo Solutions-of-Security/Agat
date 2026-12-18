@@ -124,6 +124,8 @@ routedTest("only the selected version's readiness can show recipients and editin
     const response = await route.fetch();
     const version = await response.json();
     version.graph.requiredKnowledgeCollectionIds = ["published-source"];
+    version.graph.nodes.find(node => node.type === "start").config.inputForm.fields.push(
+      {id: "table", label: "Таблица", type: "file", format: "csv", required: false});
     await route.fulfill({response, json: version});
   });
   await page.route("**/processes/" + id + "/preflight", async route => {
@@ -156,6 +158,17 @@ routedTest("only the selected version's readiness can show recipients and editin
   await expect(consent).toBeChecked();
   await dialog.getByLabel("Пояснения").fill("Другой ответ");
   await expect(consent).not.toBeChecked();
+  const attachment = dialog.locator('input[type="file"]');
+  for (const contents of ["a,b", "c,d"]) {
+    await consent.check();
+    await attachment.setInputFiles({name: "table.csv", mimeType: "text/csv", buffer: Buffer.from(contents)});
+    await expect(consent).not.toBeChecked();
+    await expect(consent).toBeEnabled();
+  }
+  await consent.check();
+  await dialog.getByRole("button", {name: "Убрать файл из поля «Таблица»"}).click();
+  await expect(consent).not.toBeChecked();
+  await expect(consent).toBeEnabled();
   expect(requests).toHaveLength(3);
   for (const payload of requests) expect(payload).toMatchObject({version: 1, knowledgeCollectionIds: ["published-source"]});
   expect(store.listProcessInstances()).toHaveLength(0);

@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { api } from "../lib/api";
-import { PROCESS_INPUT_FILE_ACCEPT, readProcessInputFiles } from "../processInputFiles";
+import { PROCESS_INPUT_FILE_ACCEPT, ProcessInputFileError, readProcessFormFiles, readProcessInputFiles } from "../processInputFiles";
 import { prepareStartForm, readStartFields } from "../processForms";
 import type { ProcessFormData, ProcessInputFile, ProcessStartForm, ProcessVersionDocument } from "../types";
 import { ProcessFormFields } from "./ProcessFormFields";
@@ -23,10 +23,13 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
   const [form, setForm] = useState<ProcessStartForm>();
   const [values, setValues] = useState<ProcessFormData>({});
   const prepared = useMemo(() => form && prepareStartForm(form, values), [form, values]);
-  const formReady = !form || Boolean(prepared?.input);
   const [files, setFiles] = useState<ProcessInputFile[]>([]);
+  const [chosenFiles, setChosenFiles] = useState<ReadonlyMap<string, File>>(() => new Map());
+  const hasFileFields = form?.fields.some(field => field.type === "file");
+  const formReady = !form || Boolean(prepared?.input && files.length === chosenFiles.size && form.fields.every(field =>
+    field.type !== "file" || (!field.required && !chosenFiles.has(field.id)) || files.some(file => file.fieldId === field.id)));
   const [readingFiles, setReadingFiles] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<ProcessInputFileError | null>(null);
   const [hasTemplate, setHasTemplate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +44,7 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
     setInput("");
     setForm(undefined);
     setValues({});
+    setChosenFiles(new Map());
     setHasTemplate(false);
     setFiles([]);
     setFileError(null);
@@ -64,10 +68,19 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
   }, [processId, version, open, attempt, onReadyChange, onFilesChange, onVersionLoaded]);
 
   useEffect(() => {
-    onReadyChange(Boolean(open && processId && !loading && !error && !readingFiles && !fileError && formReady));
-  }, [open, processId, loading, error, readingFiles, fileError, formReady, onReadyChange]);
+    onReadyChange(Boolean(open && processId && !loading && !error && !readingFiles && fileError === null && formReady));
+  }, [open, processId, loading, error, readingFiles, fileError, formReady, files, onReadyChange]);
 
-  async function selectFiles(selected: File[]) {
+  function chooseFormFile(key: string, file?: File) {
+    if (!form) return;
+    const next = new Map(chosenFiles);
+    if (file) next.set(key, file);
+    else next.delete(key);
+    setChosenFiles(next);
+    void selectFiles(() => readProcessFormFiles(form.fields, next));
+  }
+
+  async function selectFiles(read: () => Promise<ProcessInputFile[]>) {
     const requestId = ++selection.current;
     setReadingFiles(true);
     setFileError(null);
@@ -75,12 +88,15 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
     onFilesChange([]);
     onReadyChange(false);
     try {
-      const next = await readProcessInputFiles(selected);
+      const next = await read();
       if (selection.current !== requestId) return;
       setFiles(next);
       onFilesChange(next);
     } catch (error) {
-      if (selection.current === requestId) setFileError(error instanceof Error ? error.message : "Не удалось прочитать файлы");
+      if (selection.current === requestId) {
+        setFileError(error instanceof ProcessInputFileError ? error
+          : new ProcessInputFileError(error instanceof Error && error.message.trim() ? error.message : "Не удалось прочитать файлы"));
+      }
     } finally {
       if (selection.current === requestId) setReadingFiles(false);
     }
@@ -107,10 +123,14 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
   if (form && prepared) return (
     <div className="process-start-form">
       <ProcessFormFields form={form} defaultTitle="Входные данные" values={values}
-        errors={prepared.visibleErrors} disabled={busy}
+        errors={fileError?.field ? {...prepared.visibleErrors, [fileError.field.id]: fileError.message} : prepared.visibleErrors}
+        disabled={busy} chosenFiles={chosenFiles} onFileChange={chooseFormFile}
         onChange={next => { setValues(next); onTextChange?.(); }} />
       <input type="hidden" name="input" value={prepared.input} />
-      {prepared.tooLong ? <p className="form-error" role="alert">Сократите ответы. Форма вместе с разметкой превышает 100 000 символов.</p>
+      {hasFileFields && <p className="process-field-help">Всего до 5 МиБ. Из каждого файла в запуск попадёт только текст, до 10 000 символов. На все ответы отведено 100 000 символов.</p>}
+      {fileError ? !fileError.field && <p role="alert" className="form-error">{fileError.message}</p>
+        : readingFiles ? <p role="status" className="process-field-help">Читаем файлы…</p>
+        : prepared.tooLong ? <p className="form-error" role="alert">Сократите ответы. Форма вместе с разметкой превышает 100 000 символов.</p>
         : !formReady ? <p className="process-field-help" role="status">Заполните обязательные поля со звёздочкой и проверьте ответы.</p> : null}
       {form.resultExample ? <details className="process-start-example">
         <summary>Пример результата</summary>
@@ -147,7 +167,7 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
           onChange={event => {
             const selected = Array.from(event.currentTarget.files ?? []);
             event.currentTarget.value = "";
-            if (selected.length) void selectFiles(selected);
+            if (selected.length) void selectFiles(() => readProcessInputFiles(selected));
           }} />
         <button type="button" className="button button--secondary" disabled={busy || readingFiles}
           aria-describedby={`${fileId}-help`} onClick={() => filePicker.current?.click()}>Выбрать файлы</button>
@@ -158,7 +178,7 @@ export function ProcessInputField({ processId, version, open, busy, onReadyChang
           <li key={`${index}:${file.name}`}><span>{file.name}</span><button type="button" className="button button--secondary"
             aria-label={`Удалить файл ${file.name}`} disabled={busy || readingFiles} onClick={() => removeFile(index)}>Удалить</button></li>
         )}</ul> : null}
-        {fileError ? <div role="alert"><p className="form-error">{fileError}</p><button type="button" className="button button--secondary" disabled={busy}
+        {fileError ? <div role="alert"><p className="form-error">{fileError.message}</p><button type="button" className="button button--secondary" disabled={busy}
           onClick={() => { setFileError(null); }}>Продолжить без файлов</button></div> : null}
       </div>
     </>

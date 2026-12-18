@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { formDefinitionIssues, formFieldLabels, prepareStartForm } from "../processForms";
-import type { ProcessStartForm, ProcessFormData, ProcessFormField, ProcessFormFieldType } from "../types";
+import { formFileFormats } from "../processInputFiles";
+import type { ProcessFormFileFormat, ProcessStartForm, ProcessFormData, ProcessFormField, ProcessFormFieldType } from "../types";
 import { ProcessFormFields } from "./ProcessFormFields";
 
 export function ProcessFormBuilder({ form, onChange, start = false }: {
@@ -29,7 +30,7 @@ export function ProcessFormBuilder({ form, onChange, start = false }: {
     <section className="process-form-builder" aria-label="Конструктор формы">
       <h3>{start ? "Форма запуска" : "Форма для человека"}</h3>
       <p className="process-field-help">{start
-        ? "Соберите поля для запуска. Первый шаг получит ответы в виде JSON. Форма заменяет свободный ввод и вложения."
+        ? "Соберите поля для запуска. Первый шаг получит ответы в виде JSON. Для каждого вложения добавьте поле «Файл»."
         : "Соберите поля, которые оператор заполнит перед продолжением процесса."}</p>
       {form ? <>
         <label className="field"><span>Заголовок формы</span><input maxLength={160} value={form.title} onChange={(event) => onChange({ ...form, title: event.target.value })} /></label>
@@ -45,11 +46,19 @@ export function ProcessFormBuilder({ form, onChange, start = false }: {
             <legend>Поле {index + 1}</legend>
             <label className="field"><span>Название поля {index + 1}</span><input maxLength={160} value={field.label} onChange={(event) => update(index, { label: event.target.value })} /></label>
             <div className="process-field-grid">
-              <label className="field"><span>Тип поля {index + 1}</span><select value={field.type} onChange={(event) => update(index, { type: event.target.value as ProcessFormFieldType, options: event.target.value === "select" ? ["Да", "Нет"] : undefined })}>
-                {Object.entries(formFieldLabels).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+              <label className="field"><span>Тип поля {index + 1}</span><select value={field.type} onChange={(event) => update(index, { type: event.target.value as ProcessFormFieldType, options: event.target.value === "select" ? ["Да", "Нет"] : undefined, format: event.target.value === "file" ? "txt" : undefined })}>
+                {Object.entries(formFieldLabels).filter(([type]) => start || type !== "file").map(([type, label]) => <option key={type} value={type}>{label}</option>)}
               </select></label>
               <label className="field"><span>Ключ поля {index + 1}</span><input maxLength={64} value={field.id} onChange={(event) => update(index, { id: event.target.value })} /></label>
             </div>
+            {start && field.type === "file" && <label className="field">
+              <span>Формат файла {index + 1}</span>
+              <select value={field.format ?? ""} onChange={event => update(index, {format: event.target.value as ProcessFormFileFormat})}>
+                {!field.format && <option value="" disabled>Выберите формат</option>}
+                {formFileFormats.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}
+              </select>
+              <small>Один файл. В шаг перейдёт только его текст, до 10 000 символов.</small>
+            </label>}
             {field.type === "select" ? <label className="field"><span>Варианты поля {index + 1}, по одному в строке</span><textarea rows={4} value={field.options?.join("\n") ?? ""} onChange={(event) => update(index, { options: event.target.value.split("\n") })} /></label> : null}
             {["text", "textarea", "number", "url"].includes(field.type) ? <label className="field"><span>Подсказка поля {index + 1}</span><input maxLength={300} value={field.placeholder ?? ""} onChange={(event) => update(index, { placeholder: event.target.value })} /></label> : null}
             <label className="approval-toggle"><input type="checkbox" checked={field.required} onChange={(event) => update(index, { required: event.target.checked })} /><span>Обязательное поле {index + 1}</span></label>
@@ -61,7 +70,7 @@ export function ProcessFormBuilder({ form, onChange, start = false }: {
             <small className="process-field-help">{start ? "В первом шаге" : "Ответ"} <code>{start ? `{{ json.${field.id} }}` : `{{ json.form.${field.id} }}`}</code></small>
           </fieldset>
         ))}
-        {formDefinitionIssues(form).map((issue, index) => <p className="process-human-form__error" key={index}>{issue}</p>)}
+        {formDefinitionIssues(form, start).map((issue, index) => <p className="process-human-form__error" key={index}>{issue}</p>)}
       </> : null}
       <div className="process-form-builder__actions">
         <button className="process-inline-action" type="button" disabled={(form?.fields.length ?? 0) >= 20} onClick={addField}>{start && !form ? "Добавить форму запуска" : "Добавить поле"}</button>
@@ -84,7 +93,7 @@ function StartFormPreview({form}: {form: ProcessStartForm}) {
   const [values, setValues] = useState<ProcessFormData>({});
   const prepared = prepareStartForm(form, values);
   return <>
-    <button type="button" className="button button--secondary" disabled={formDefinitionIssues(form).length > 0}
+    <button type="button" className="button button--secondary" disabled={formDefinitionIssues(form, true).length > 0}
       onClick={() => { dialog.current?.showModal(); dialog.current?.scrollTo(0, 0); }}>
       Предпросмотр формы
     </button>

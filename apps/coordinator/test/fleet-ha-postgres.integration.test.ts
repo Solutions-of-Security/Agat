@@ -28,6 +28,7 @@ import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
 import type { ProcessGraph } from "../src/types.js";
+import { prepareProcessFormFiles } from "../src/process-input-files.js";
 import { interceptCallerAccountingCommit, interceptEmbeddingCommit, interceptRetrievalCommit, interceptScheduledStartCommit } from "./postgres-commit-proxy.js";
 import { DECISION_CALLER_ACCOUNTING } from "../src/decision-caller-accounting.js";
 import { buildPreservedFileStart } from "../src/preserved-file-output.js";
@@ -641,7 +642,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const graph: ProcessGraph = {
         nodes: [
           { id: "start", name: "Start", type: "start", position: { x: 0, y: 0 }, config: {
-            inputForm: { title: "Сводка", fields: [{id: "day", label: "День", type: "date", required: true}] },
+            inputForm: { title: "Сводка", description: "", fields: [{id: "day", label: "День", type: "date", required: true}] },
           } },
           { id: "end", name: "End", type: "end", position: { x: 240, y: 0 }, config: {} },
         ],
@@ -657,6 +658,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(current().publishedForm, undefined);
       const run = operator.startProcess(key, {version: 1, input: '{"day":"2026-12-18"}'}, project)!;
       assert.equal(run.processVersion, 1);
+      graph.nodes[0]!.config = {inputForm: {title: "Таблица", description: "", fields: [
+        {id: "source", label: "Таблица", type: "file", format: "csv", required: true},
+      ]}};
+      author.updateProcess(key, {name: "Файлы", graph}, project);
+      author.publishProcess(key, project);
+      const source = 'name;count\r\n"Строка";2';
+      const parsed = await prepareProcessFormFiles({files: [
+        {fieldId: "source", name: "source.csv", contentBase64: Buffer.from(source).toString("base64")},
+      ]}, graph.nodes[0]!.config.inputForm!);
+      assert.throws(() => operator.startProcess(key, {input: JSON.stringify({source}), version: 3}, project), /отдельно/);
+      const submitted = operator.startProcess(key, {...parsed.body, version: 3}, project, undefined, undefined, parsed.files)!;
+      const copy = author.replayProcessInstance(String(submitted.id), {mode: "safe"}, project)!;
+      assert.equal(copy.processVersion, 3);
+      assert.deepEqual(JSON.parse(operator.getRun(String(copy.runId), project)!.input), {source});
     } finally {
       await releaseResources(() => author.close(), () => operator.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
     }

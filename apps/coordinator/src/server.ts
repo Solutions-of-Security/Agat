@@ -10,7 +10,7 @@ import { ADMIN_ROLES, APPROVE_ROLES, DESIGN_ROLES, EXECUTE_ROLES, EXPORT_ROLES, 
 import { availableOperations, invocationOpenApi } from "./operations.js";
 import { DataPolicyTargetNotFound, DocumentPublicationConflict } from "./data-policy-store.js";
 import { getProcessTemplateCatalog } from "./process-catalog.js";
-import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
+import { prepareProcessFormFiles, prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
 import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
 import { scheduleDelivery, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
@@ -2604,19 +2604,25 @@ export function createCoordinatorServer(
         // the version first, but preserve normal 409 preflight for text.
         if (!document && raw?.files?.length) throw new HttpError(400, "Для запуска выберите опубликованную версию процесса");
         const graph = document?.graph as import("./types.js").ProcessGraph | undefined;
-        if (graph?.nodes.some(node => node.type === "start" && node.config.inputForm) && raw?.files?.length) {
-          throw new HttpError(400, "Эта форма запуска не принимает вложения");
+        const form = graph?.nodes.find(node => node.type === "start")?.config.inputForm;
+        if (!form && Array.isArray(raw?.files) && raw.files.some(file => file?.fieldId !== undefined)) {
+          throw new HttpError(400, "Эта версия не принимает файлы формы");
         }
         const sanitizer = graph ? fileSanitizationNode(graph) : null;
         if (sanitizer && raw?.files?.length && raw.startNodeId) throw new HttpError(400, "Очистка файлов требует полного запуска со стартового шага");
         let body: Awaited<ReturnType<typeof prepareProcessStartInput>>;
         let files: PreparedSanitizationFiles | undefined;
-        if (sanitizer && raw?.files?.length) {
+        let formFiles: Awaited<ReturnType<typeof prepareProcessFormFiles>>["files"] | undefined;
+        if (form && raw?.files?.length) {
+          const prepared = await prepareProcessFormFiles(raw, form);
+          body = prepared.body;
+          formFiles = prepared.files;
+        } else if (sanitizer && raw?.files?.length) {
           const { settings, input } = validateProcessStartInput(raw);
           const prepared = await preparePreservedFileStart({ files: raw.files, text: input, nodeId: sanitizer.id, config: sanitizer.config.sanitization! });
           body = { ...settings, input: prepared.input }; files = prepared.files;
         } else body = await prepareProcessStartInput(raw);
-        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, await scenarioContext(request, auth.projectId), files);
+        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, await scenarioContext(request, auth.projectId), files, formFiles);
         if (!instance) throw new HttpError(404, "Процесс не найден");
         const instanceId = String(instance.id);
         try {

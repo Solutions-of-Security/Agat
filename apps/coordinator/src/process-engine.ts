@@ -189,7 +189,7 @@ function normalizeNode(raw: unknown, knownAgentIds: Set<string>, strict: boolean
     if (config.inputContract !== undefined || config.inputTemplate) {
       throw new Error("Форма запуска несовместима с шаблоном ввода или контрактом отчёта");
     }
-    const form = normalizeProcessApprovalForm(config.inputForm, strict);
+    const form = normalizeProcessApprovalForm(config.inputForm, strict, "start");
     const example = optionalText((config.inputForm as Record<string, unknown>).resultExample, "Пример результата", 2_000);
     for (const value of [form.title, form.description, example]) checkStoredText(value, "Форма запуска");
     for (const field of form.fields) {
