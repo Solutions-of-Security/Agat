@@ -199,6 +199,7 @@ class CoordinatorClient:
         self.base_url = base_url.rstrip("/")
         self.node_token = node_token
         self.node_id: str | None = None
+        self.checkpoint_capability: dict[str, Any] | None = None
         self.attestation_expires_at: datetime | None = None
         self.telemetry = telemetry or WorkerTelemetry(enabled=False)
 
@@ -402,6 +403,7 @@ class CoordinatorClient:
         return result
 
     def heartbeat(self, config: WorkerConfig) -> None:
+        runtimes = supported_agent_runtimes()
         self.request(
             "POST",
             "/api/v1/workers/heartbeat",
@@ -414,7 +416,7 @@ class CoordinatorClient:
                     "vramMb": config.vram_mb,
                     "maxConcurrency": config.concurrency,
                     "labels": worker_labels(config),
-                    "agentRuntimes": supported_agent_runtimes(),
+                    "agentRuntimes": runtimes,
                     "agentRuntimeProfiles": supported_agent_runtime_profiles(),
                     "modelProfiles": list(config.model_profiles),
                     "region": config.region,
@@ -424,8 +426,53 @@ class CoordinatorClient:
             },
         )
 
+        self.checkpoint_capability = (
+            {"version": 1, "fallbackModel": config.models[0], "maxToolRounds": config.web_max_tool_rounds}
+            if "langgraph" in runtimes and config.models and not config.dry_run and not config.web_enabled else None
+        )
+
     def lease(self) -> dict[str, Any] | None:
-        return self.request("POST", "/api/v1/workers/lease", {"workerVersion": VERSION})
+        body: dict[str, Any] = {"workerVersion": VERSION}
+        capability = self.checkpoint_capability
+        if capability:
+            body["stageCheckpoints"] = capability
+        return self.request("POST", "/api/v1/workers/lease", body)
+
+    def save_checkpoint(self, lease_id: str, payload: dict[str, Any], cancelled: threading.Event) -> None:
+        if not self.node_token:
+            raise RuntimeError("Checkpoint requires a registered worker")
+        headers = {"Accept": "application/json", "Content-Type": "application/json",
+                   "User-Agent": f"agat-worker/{VERSION}", "Authorization": f"Bearer {self.node_token}"}
+        self.telemetry.inject(headers)
+        expected = {key: payload[key] for key in ("version", "revision", "operationId")}
+        # A lost response may follow a committed write. Retry only the same
+        # revision and the same body, never advance on an ambiguous receipt.
+        for attempt in range(2):
+            if cancelled.is_set():
+                break
+            try:
+                raw = request_coordinator_response(
+                    f"{self.base_url}/api/v1/leases/{lease_id}/checkpoint", payload, headers,
+                    timeout=8, cancelled=cancelled, checkpoint=True,
+                    max_response_bytes=2048, max_error_bytes=2048,
+                )
+            except HttpResponseError as error:
+                if error.status != 503:
+                    break
+            except (RuntimeError, OSError):
+                pass
+            else:
+                try:
+                    receipt = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_model_fields)
+                except (UnicodeError, ValueError, ContextLimitExceeded):
+                    break
+                if (receipt == expected and type(receipt["version"]) is int
+                        and type(receipt["revision"]) is int and not cancelled.is_set()):
+                    return
+                break
+            if attempt == 0:
+                cancelled.wait(0.05)
+        raise RuntimeError("Stage checkpoint was not acknowledged")
 
     def renew(self, lease_id: str, *, timeout: float = 30,
               cancelled: threading.Event | None = None) -> None:
@@ -649,6 +696,151 @@ def _same_table_extraction(hits: list[dict[str, Any]]) -> bool:
         return False
     return all(all(p.get(k) == first.get(k) for k in (*fields, "sourceUri", "extraction"))
                for p in provenance[1:])
+
+
+class _StageProgress:
+    """Per-attempt view of the coordinator log. No process-local recovery state."""
+
+    def __init__(self, client: CoordinatorClient, lease: dict[str, Any], cancelled: threading.Event,
+                 max_rounds: int) -> None:
+        self.client = client
+        self.cancelled = cancelled
+        self.lease_id = lease.get("leaseId")
+        self.stage_id = lease["stage"].get("id")
+        checkpoint = lease["checkpoint"]
+        if (not isinstance(checkpoint, dict)
+                or set(checkpoint) != {"version", "binding", "revision", "operations"}
+                or type(checkpoint["version"]) is not int or checkpoint["version"] != 1
+                or not isinstance(checkpoint["binding"], str) or not re.fullmatch(r"[0-9a-f]{64}", checkpoint["binding"])
+                or not isinstance(checkpoint["operations"], list) or type(checkpoint["revision"]) is not int
+                or not 0 <= checkpoint["revision"] <= 13
+                or not isinstance(self.lease_id, str) or not re.fullmatch(r"[\w-]{1,128}", self.lease_id)
+                or not isinstance(self.stage_id, str) or not re.fullmatch(r"[\w-]{1,128}", self.stage_id)
+                or lease["agent"].get("runtime") != "langgraph"):
+            raise RuntimeError("Invalid stage checkpoint")
+        self.binding = checkpoint["binding"]
+        self.revision = checkpoint["revision"]
+        self.final: str | None = None
+        self.tool_messages: list[dict[str, Any]] = []
+        self.read_ids: set[str] = set()
+        self.exchanges: dict[str, tuple[str, str, WebToolResult]] = {}
+        self.contiguous = True
+        self.visited: list[str] = []
+        self.outputs: dict[str, str] = {}
+        config = lease["agent"]["runtimeConfig"]
+        profile = config.get("profile")
+        if profile not in ("tool_loop_v1", "specialist_team_v1"):
+            raise RuntimeError("Invalid checkpoint profile")
+        reads = {tool["publicName"] for tool in lease.get("mcpTools", []) if tool.get("risk") == "read"}
+        operations = checkpoint["operations"]
+        ready = len(operations) == 1 and isinstance(operations[0], dict) and operations[0].get("kind") == "finish"
+        budget = config["maxHandoffs"] if profile == "specialist_team_v1" else min(config["maxIterations"], max_rounds)
+        if ((ready and (not 1 <= self.revision <= budget + 1 or lease.get("mcpTools")))
+                or (not ready and len(operations) != self.revision)):
+            raise RuntimeError("Invalid checkpoint revision")
+        for index, item in enumerate(operations):
+            if not isinstance(item, dict):
+                raise RuntimeError("Invalid checkpoint operation")
+            output = item.get("output")
+            if item.get("kind") == "finish":
+                if (not ready or set(item) != {"kind", "output"}
+                        or not isinstance(output, str) or not output.strip()
+                        or len(output) > (200_000 if profile == "specialist_team_v1" else 900_000)):
+                    raise RuntimeError("Invalid checkpoint result")
+                self.final = output
+            elif item.get("kind") == "read":
+                if (profile != "tool_loop_v1" or index >= min(config["maxIterations"], max_rounds)
+                        or set(item) != {"kind", "callId", "name", "arguments", "clientCallId", "result"}
+                        or not all(isinstance(item[key], str) and item[key] for key in ("callId", "name", "clientCallId"))
+                        or item["name"] not in reads or item["callId"] in self.read_ids
+                        or item["clientCallId"] in self.exchanges or not isinstance(item["arguments"], dict)):
+                    raise RuntimeError("Invalid checkpoint read")
+                self.read_ids.add(item["callId"])
+                messages = self._exchange(item)
+                self.tool_messages.extend(messages)
+                ok = not (isinstance(item["result"], dict) and item["result"].get("isError") is True)
+                self._remember(item["clientCallId"], item["name"], item["arguments"], WebToolResult(
+                    content=messages[-1]["content"], success=ok, audit={"callId": item["callId"], "tool": item["name"],
+                    "status": "completed", "success": ok, "risk": "read"},
+                ))
+            elif item.get("kind") == "handoff":
+                member = item.get("specialistId")
+                if (profile != "specialist_team_v1" or index >= config["maxHandoffs"]
+                        or set(item) != {"kind", "specialistId", "output"}
+                        or member not in config["specialistAgentIds"] or not isinstance(output, str) or not output.strip()):
+                    raise RuntimeError("Invalid checkpoint handoff")
+                self.outputs[member] = self.combine(self.outputs, member, output, index + 1)
+                if len(self.outputs[member]) > 60_000:
+                    raise RuntimeError("Invalid checkpoint output length")
+                self.visited.append(member)
+            else:
+                raise RuntimeError("Invalid checkpoint operation")
+
+    @staticmethod
+    def combine(outputs: dict[str, str], member: str, output: str, handoff: int) -> str:
+        return (outputs[member] + f"\n\nПовторное назначение {handoff}:\n" + output
+                if member in outputs else output)
+
+    @staticmethod
+    def _exchange(item: dict[str, Any]) -> list[dict[str, Any]]:
+        call = {"id": item["clientCallId"], "type": "function", "function": {
+            "name": item["name"], "arguments": _StageProgress._arguments(item["arguments"]),
+        }}
+        return [{"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": call["id"],
+                 "content": json.dumps(item["result"], ensure_ascii=False, allow_nan=False)}]
+
+    def append(self, operation: dict[str, Any]) -> None:
+        if self.cancelled.is_set():
+            raise RuntimeError("Stage cancelled before saving progress")
+        revision = self.revision + 1
+        self.client.save_checkpoint(self.lease_id, {
+            "version": 1, "revision": revision, "operationId": f"{self.stage_id}/{revision}",
+            "binding": self.binding, "operation": operation,
+        }, self.cancelled)
+        self.revision = revision
+
+    @staticmethod
+    def _arguments(arguments: dict[str, Any]) -> str:
+        # JSON in the coordinator uses a single number type, and JS orders
+        # integer-like field names first. Use the same model input before
+        # and after the round trip, including nested objects and negative zero.
+        def normalized(value: Any) -> Any:
+            if isinstance(value, float) and value.is_integer():
+                return int(value)
+            if isinstance(value, dict):
+                return {key: normalized(field) for key, field in value.items()}
+            if isinstance(value, list):
+                return [normalized(field) for field in value]
+            return value
+        return json.dumps(normalized(arguments), sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+    def _remember(self, key: str, name: str, arguments: dict[str, Any], result: WebToolResult) -> None:
+        self.exchanges[key] = (name, self._arguments(arguments), result)
+
+    def previous(self, key: str, name: str, arguments: dict[str, Any]) -> WebToolResult | None:
+        # A new lease changes the gateway's idempotency scope. Keep the
+        # original client IDs reserved across that boundary.
+        seen = self.exchanges.get(key)
+        if seen is None:
+            return None
+        if seen[:2] != (name, self._arguments(arguments)):
+            raise RuntimeError("Conflicting tool invocation after checkpoint")
+        return replace(seen[2], audit={**seen[2].audit, "replayed": True})
+
+    def record_read(self, key: str, name: str, arguments: dict[str, Any], result: WebToolResult) -> bool:
+        audit = result.audit
+        # Only an unbroken prefix can be resumed. Later reads after a
+        # rejection or a write cannot stand in for a missing earlier round.
+        call_id = audit.get("callId")
+        if (not self.contiguous or audit.get("risk") != "read" or audit.get("status") != "completed"
+                or not isinstance(call_id, str) or not call_id or call_id in self.read_ids):
+            self.contiguous = False
+            return False
+        self.append({"kind": "read", "callId": call_id})
+        self.read_ids.add(call_id)
+        self._remember(key, name, arguments, result)
+        return True
 
 
 class LocalModelClient:
@@ -1027,10 +1219,11 @@ class LocalModelClient:
         knowledge_context: str | None = None,
         *,
         cancelled: threading.Event | None = None,
+        progress: _StageProgress | None = None,
     ) -> str:
         token = _PRIMARY_CANCELLED.set(cancelled)
         try:
-            return self._complete(lease, fallback_model, tool_observer, knowledge_context)
+            return self._complete(lease, fallback_model, tool_observer, knowledge_context, progress)
         finally:
             _PRIMARY_CANCELLED.reset(token)
 
@@ -1040,6 +1233,7 @@ class LocalModelClient:
         fallback_model: str,
         tool_observer: ToolObserver | None,
         knowledge_context: str | None,
+        progress: _StageProgress | None = None,
     ) -> str:
         if lease.get("dataPolicy"):
             raise RuntimeError("Protected requests require the protected execution path")
@@ -1119,6 +1313,7 @@ class LocalModelClient:
                 runtime_config,
                 tool_observer,
                 agent.get("specialists"),
+                **({"progress": progress} if progress else {}),
             )
         if runtime != "single":
             raise RuntimeError(f"Unsupported agent runtime: {runtime}")
@@ -1316,13 +1511,9 @@ class LocalModelClient:
         specialists: Any = None,
         *,
         tool_call_prefix: str = "",
+        progress: _StageProgress | None = None,
     ) -> str:
-        """Run one bounded agent lease as a LangGraph StateGraph.
-
-        The graph is deliberately per-lease and has no checkpointer. Coordinator
-        leases and Temporal own durable recovery; this runtime only orchestrates
-        the model/tool loop inside one stage attempt.
-        """
+        """Start a fresh graph from the coordinator's confirmed prefix."""
 
         try:
             from langgraph.graph import END, START, StateGraph
@@ -1347,10 +1538,12 @@ class LocalModelClient:
                 runtime_config,
                 specialists,
                 tool_observer,
+                progress=progress,
             )
         if profile != "tool_loop_v1":
             raise RuntimeError(f"Unsupported LangGraph runtime profile: {profile}")
         max_iterations = max(1, min(12, requested_iterations, self.max_tool_rounds))
+        completed_rounds = len(progress.read_ids) if progress else 0
         toolbox = self.web_toolbox
         has_tools = bool(getattr(self._tool_context, "definitions", []))
 
@@ -1447,15 +1640,24 @@ class LocalModelClient:
                 name = function["name"]
                 arguments = self._tool_arguments(function.get("arguments"))
                 request_audit = self._request_audit(name, arguments, tool_round)
+                key = str(tool_call["id"])
+                prior = progress.previous(key, name, arguments) if progress else None
+                if prior is not None:
+                    request_audit["replayed"] = True
                 self._observe(tool_observer, "started", request_audit)
-                result = self._execute_tool(
+                result = prior or self._execute_tool(
                     toolbox,
                     name,
                     arguments,
                     allowed_fetch_urls,
                     request_audit,
-                    str(tool_call["id"]),
+                    key,
                 )
+                if progress and progress.record_read(key, name, arguments, result):
+                    # Keep the same structured exchange on this attempt and
+                    # after recovery. Intermediate assistant prose is private.
+                    canonical = {**tool_call, "function": {**function, "arguments": progress._arguments(arguments)}}
+                    messages[-1] = {**messages[-1], "content": "", "tool_calls": [canonical]}
                 allowed_fetch_urls.update(result.allowed_urls)
                 for target in result.fetch_targets:
                     if target not in fetch_targets:
@@ -1588,7 +1790,7 @@ class LocalModelClient:
         builder.add_node("tools", tools_node)
         builder.add_node("auto_fetch", automatic_fetch_node)
         builder.add_node("finalize", finalize_node)
-        builder.add_edge(START, "model")
+        builder.add_edge(START, "finalize" if completed_rounds >= max_iterations else "model")
         builder.add_conditional_edges(
             "model",
             lambda state: state["next_node"],
@@ -1610,8 +1812,8 @@ class LocalModelClient:
         graph = builder.compile()
         result = graph.invoke(
             {
-                "messages": list(initial_messages),
-                "tool_round": 0,
+                "messages": [*initial_messages, *(progress.tool_messages if progress else [])],
+                "tool_round": completed_rounds,
                 "pending_tool_calls": [],
                 "next_node": "model",
                 "search_succeeded": False,
@@ -1867,6 +2069,8 @@ class LocalModelClient:
         runtime_config: Any,
         raw_specialists: Any,
         tool_observer: ToolObserver | None,
+        *,
+        progress: _StageProgress | None = None,
     ) -> str:
         """Run a version-pinned supervisor and specialist subgraphs inside one lease."""
 
@@ -2033,11 +2237,12 @@ class LocalModelClient:
                     self._observe(tool_observer, "failed", audit)
                     raise
                 outputs = dict(current["specialist_outputs"])
-                combined = (outputs[member_id] + f"\n\nПовторное назначение {handoff}:\n" + output
-                            if member_id in outputs else output)
+                combined = _StageProgress.combine(outputs, member_id, output, handoff)
                 if not output.strip() or len(combined) > 60_000:
                     self._observe(tool_observer, "failed", audit)
                     raise ContextLimitExceeded("model_output" if output.strip() else "incomplete_output")
+                if progress:
+                    progress.append({"kind": "handoff", "specialistId": member_id, "output": output})
                 self._observe(
                     tool_observer,
                     "completed",
@@ -2113,9 +2318,9 @@ class LocalModelClient:
             {
                 "schema_version": 1,
                 "task": run_input,
-                "specialist_outputs": {},
-                "visited_specialists": [],
-                "handoff_count": 0,
+                "specialist_outputs": dict(progress.outputs) if progress else {},
+                "visited_specialists": list(progress.visited) if progress else [],
+                "handoff_count": len(progress.visited) if progress else 0,
                 "next_node": "supervisor",
                 "next_specialist_id": "",
                 "assignment": "",
@@ -3185,7 +3390,17 @@ def _execute_lease_body(
             },
         )
         activity = lease.get("activity")
-        if lease.get("dataPolicy"):
+        progress = None
+        if "checkpoint" in lease:
+            knowledge = lease.get("knowledge") or {}
+            if (dry_run or model_client.web_toolbox or activity or lease.get("dataPolicy") or lease.get("decisionShadow")
+                    or knowledge.get("groups") or knowledge.get("memory") or knowledge.get("memoryLimited")
+                    or knowledge.get("embeddingProtection")):
+                raise RuntimeError("Incompatible stage checkpoint")
+            progress = _StageProgress(client, lease, cancelled, model_client.max_tool_rounds)
+        if progress and progress.final is not None:
+            output = progress.final
+        elif lease.get("dataPolicy"):
             if dry_run:
                 raise RuntimeError("Dry-run cannot certify protected inference")
             token = _PRIMARY_CANCELLED.set(cancelled)
@@ -3311,7 +3526,10 @@ def _execute_lease_body(
                 report_tool,
                 knowledge_context=knowledge_context,
                 cancelled=cancelled,
+                **({"progress": progress} if progress else {}),
             )
+            if progress:
+                progress.append({"kind": "finish", "output": output})
             current_metrics = metrics.payload()
             client.event(
                 lease_id,

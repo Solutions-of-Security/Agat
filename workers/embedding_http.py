@@ -104,10 +104,10 @@ def request_knowledge_response(url: str, payload: dict, headers: dict[str, str],
 
 def request_coordinator_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
                                 cancelled: threading.Event | None, max_response_bytes: int,
-                                max_error_bytes: int) -> bytes:
+                                max_error_bytes: int, checkpoint: bool = False) -> bytes:
     return _request_response(url, payload, headers, timeout=timeout, cancelled=cancelled,
                              max_response_bytes=max_response_bytes, max_error_bytes=max_error_bytes,
-                             endpoint_name="Coordinator")
+                             endpoint_name="Checkpoint" if checkpoint else "Coordinator", allow_redirects=not checkpoint)
 
 
 def _request_response(url: str, payload: dict, headers: dict[str, str], *, timeout: float,
@@ -202,11 +202,15 @@ def _fetch(request: dict) -> bytes:
         else:
             open_request = urllib.request.urlopen if request.get("allowRedirects", True) else urllib.request.build_opener(_NoRedirect()).open
         with open_request(http_request, timeout=request["timeout"]) as response:
+            if endpoint_name == "Checkpoint" and response.status != 200:
+                raise RuntimeError("Unexpected checkpoint HTTP response")
             if endpoint_name == "Embedding" and response.status != 200:
                 raise RuntimeError("Unexpected embedding HTTP response")
             body = response.read(request["maxResponseBytes"] + 1)
             if len(body) > request["maxResponseBytes"]:
                 raise RuntimeError(f"{endpoint_name} endpoint response exceeds {request['maxResponseBytes']} bytes")
+            if endpoint_name == "Checkpoint" and not _complete_embedding_body(response.headers, body):
+                raise RuntimeError("Incomplete checkpoint HTTP response")
             if endpoint_name == "Embedding" and not _complete_embedding_body(response.headers, body):
                 raise RuntimeError("Incomplete embedding HTTP response")
         return body
@@ -252,7 +256,7 @@ def main() -> None:
         # the HTTP status without parsing a human-readable error message. Knowledge
         # requests also retain the bounded JSON error body for the coordinator API.
         output = (b"H" + json.dumps({"status": error.status, "detail": error.detail}).encode("utf-8")
-                  if request.get("endpointName") in {"Model", "Knowledge", "Coordinator"}
+                  if request.get("endpointName") in {"Model", "Knowledge", "Coordinator", "Checkpoint"}
                   else b"E" + str(error)[:1200].encode("utf-8", errors="replace"))
     except Exception as error:
         output = b"E" + str(error)[:1200].encode("utf-8", errors="replace")

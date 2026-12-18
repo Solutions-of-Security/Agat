@@ -79,13 +79,13 @@ Worker отклоняет неизвестный ID, пустую/слишком
 | `assignment` | до 20 000 символов |
 | `final_output` | до 200 000 символов |
 
-Состояние не записывается в отдельный checkpointer. При потере worker coordinator возвращает весь stage в очередь по обычному lease TTL; новый attempt начинает bounded team заново из immutable stage snapshot.
+После каждого завершённого назначения [исполнитель с поддержкой восстановления](./stage-recovery.md) передаёт только ID специалиста и результат. При смене исполнителя восстанавливаются порядок назначений, накопленные ответы и израсходованный лимит. С исчерпанным лимитом вызывается только итоговая модель. Незавершённое назначение может повториться. Для старой аренды без контрольной точки команда начинает сначала.
 
 ## Tools, MCP и идемпотентность
 
 Specialists получают только tools текущего lease: контролируемые web tools и project-scoped MCP catalog после существующих policy/RBAC checks. MCP approvals, four-eyes, scoped credentials и emergency deny продолжают исполняться gateway, а не LangGraph.
 
-Каждый handoff добавляет к model-generated tool call ID scope на основе номера handoff и SHA-256 member ID. Поэтому одинаковые call IDs от разных specialist subgraphs не сталкиваются в уникальном `(lease_id, client_call_id)` и не превращаются в ложную дедупликацию. Side effects всё равно остаются at-least-once между lease attempts и обязаны соблюдать MCP policy/idempotency контракт.
+Каждый handoff добавляет к model-generated tool call ID scope на основе номера handoff и SHA-256 member ID. Поэтому одинаковые call IDs от разных specialist subgraphs не сталкиваются в уникальном `(lease_id, client_call_id)` и не превращаются в ложную дедупликацию. После начала внешней записи [автоматический повтор запрещён](./stage-recovery.md#отказы-и-восстановление). Сначала сверьте исход.
 
 ## Совместимость worker fleet
 
@@ -100,7 +100,7 @@ Specialists получают только tools текущего lease: конт
 
 Worker без LangGraph публикует пустой список profiles. Legacy worker, который не знает нового поля, мигрируется к безопасному `tool_loop_v1` и не получает team stage. Scheduler также требует, чтобы один worker объявил runtime/profile и все pinned supervisor/specialist models; команда не распределяется между несколькими machines внутри одного lease.
 
-SQLite schema version — `16`; в `nodes` добавлено `agent_runtime_profiles_json`. Изменений в Temporal Workflow history нет, поэтому существующие replay fixtures остаются совместимыми.
+В схеме SQLite 16 в `nodes` добавлено `agent_runtime_profiles_json`. Изменений в Temporal Workflow history нет, поэтому существующие replay fixtures остаются совместимыми.
 
 ## Audit и эксплуатация
 
@@ -116,7 +116,7 @@ SQLite schema version — `16`; в `nodes` добавлено `agent_runtime_pro
 2. Создайте минимум двух обычных агентов и проведите их prompts/models через нужный quality gate.
 3. Создайте team, ограничьте subgraph iterations и handoffs минимально достаточными значениями.
 4. Запустите team и проверьте paired `agent_handoff started/completed`, definition hashes и manifest v3.
-5. Остановите worker во время handoff и подтвердите, что coordinator повторяет весь stage, не пытаясь восстановить частичный LangGraph state.
+5. На одноразовом стенде с запасом попыток задержите ответ следующей модели. После `stage.checkpoint` с `kind=handoff` принудительно завершите только тестовый процесс исполнителя. Обычные SIGTERM и SIGINT позволяют ему закончить работу. Дождитесь истечения аренды. На совместимом исполнителе проверьте `stage.resumed` и продолжение с сохранённым числом назначений. Отдельно проверьте полный повтор старой аренды.
 6. Для MCP side effects проверьте approvals, idempotency и emergency deny на каждом specialist tool call.
 
 Базовые контракты: [Runtime агентов](./agent-runtimes.md), [API](./api.md#агенты), [Security](./security.md) и [Durable runtime](./durable-runtime.md).

@@ -3646,6 +3646,10 @@ export function createCoordinatorServer(
       else response.end();
     });
   });
+  if (processRuntime.snapshot().mode === "temporal") {
+    const unsubscribe = store.onProcessLeaseFailure(id => notifyProcessRuntime(processRuntime, store, id, "lease.failed"));
+    server.once("close", unsubscribe);
+  }
   const providerStop = new AbortController();
   const providerSignal = shutdownSignal ? AbortSignal.any([shutdownSignal, providerStop.signal]) : providerStop.signal;
   let providerBusy = false;

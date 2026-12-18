@@ -79,20 +79,28 @@ HTTP stages не зависят от agent runtime. В UI готовность �
 
 ## Граница долговечности
 
-Граф LangGraph компилируется **без checkpointer** и живёт только в рамках одного lease attempt. Это осознанная граница:
+Исполнитель создаёт новый граф LangGraph на каждую аренду. База координатора
+хранит состояние этапа. Temporal управляет процессом. Встроенный
+[механизм сохранения графа](https://docs.langchain.com/oss/python/langgraph/persistence)
+для этого не требуется.
 
-- SQLite остаётся источником истины для run, stage, trace, approvals и artifacts;
-- Temporal остаётся владельцем долговечного lifecycle процесса;
-- потеря worker возвращает весь stage в очередь после lease TTL;
-- внутреннее состояние незавершённого graph attempt не переносится на другой worker.
+Python-исполнитель с LangGraph и отключённым веб-поиском согласует
+[контрольные точки версии 1](./stage-recovery.md). После потери исполнителя
+следующая попытка получает непрерывную последовательность подтверждённых
+чтений MCP или результаты завершённых назначений специалистам. Модель
+видит структурированный вызов и полученные данные. Промежуточный текст
+ассистента при чтении в историю восстановления не входит. Готовый ответ
+передаётся координатору без нового вызова модели.
 
-LangGraph поддерживает checkpoints, threads и fault-tolerant resume, когда граф компилируется с checkpointer. В АГАТ это пока не включено: отдельный checkpointer создал бы третий durable state, который пришлось бы согласованно восстанавливать вместе с SQLite и Temporal. Официальное описание механизма: [LangGraph Persistence](https://docs.langchain.com/oss/python/langgraph/persistence).
-
-Следствие at-least-once: read-only `web_search` и `web_fetch` можно безопасно повторить, а MCP tools с side effects обязаны соблюдать gateway idempotency и policy/approval до исполнения. Внутренний handoff добавляется в scope client call ID, чтобы одинаковые model-generated IDs разных specialists не столкнулись внутри одного lease. При потере worker повторяется вся team, а не отдельный subgraph.
+При отключённом протоколе сохраняется повтор всего этапа в пределах
+лимита попыток. Инструменты записи всегда требуют допуска шлюза.
+Начатое внешнее действие блокирует автоматический повтор при потере
+аренды. Внутри команды идентификатор вызова включает номер назначения
+и специалиста.
 
 ## Установка
 
-Docker image worker уже устанавливает закреплённый `langgraph==1.2.9` из `workers/requirements.txt`.
+Docker image worker уже устанавливает закреплённый `langgraph==1.2.12` из `workers/requirements.txt`.
 
 Для отдельного Python worker:
 
@@ -115,7 +123,7 @@ python3 workers/agat_worker.py
 
 - реализованы только известные профили `tool_loop_v1` и `specialist_team_v1`, а не произвольная загрузка Python-графов пользователем;
 - LangGraph graph не пересекает границу одного stage и не управляет approval/wait процесса;
-- durable memory и LangGraph checkpoints не включены;
+- незавершённая работа после последнего сохранения может повториться в рамках бюджета этапа, для команды граница сохранения проходит после ответа специалиста;
 - specialist team не распределяется между несколькими workers и не допускает nested teams или динамическое изменение каталога участников.
 
 Полный контракт состояния, handoff и эксплуатации: [LangGraph specialist teams 1.3](./langgraph-specialist-teams.md).

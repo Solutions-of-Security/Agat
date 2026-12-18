@@ -130,6 +130,9 @@ jobs:
         if: startsWith(matrix.suite, 'temporal-')
         with:
           python-version: "3.13"
+      - name: Install graph runtime for the Temporal recovery tests
+        if: matrix.suite == 'temporal-rag'
+        run: python -m pip install --requirement workers/requirements.txt
       - name: Run against disposable integration services
         if: ${{ !startsWith(matrix.suite, 'temporal-') }}
         run: npm run fleet:test-${{ matrix.suite }}
@@ -137,7 +140,7 @@ jobs:
         if: startsWith(matrix.suite, 'temporal-')
         env:
           AGAT_TEST_TEMPORAL_FIXTURE_ONLY: "true"
-          AGAT_CI_MIN_PASSED_TESTS: ${{ matrix.suite == 'temporal-rag' && 26 || 16 }}
+          AGAT_CI_MIN_PASSED_TESTS: ${{ matrix.suite == 'temporal-rag' && 34 || 16 }}
           AGAT_CI_TEMPORAL_SUITE: ${{ matrix.suite }}
         run: |
           npm run "fleet:test-${AGAT_CI_TEMPORAL_SUITE}" -- \

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { afterEach, test } from "node:test";
 import { loadConfig } from "../src/config.js";
-import { AgatStore } from "../src/database.js";
+import { AgatStore, McpCallConflict } from "../src/database.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { CheckpointConflict, checkpointCapability } from "../src/stage-checkpoints.js";
@@ -85,6 +85,7 @@ test("team checkpoint preserves completed handoffs across retry and enforces pin
   run();
   const first = claim(a.id);
   const result = {kind: "handoff", specialistId: member, output: "verified 1"};
+  assert.throws(() => store.saveCheckpoint(a.id, first.leaseId, write(first, {...answer, output: "x".repeat(200_001)})), CheckpointConflict);
   assert.throws(() => store.saveCheckpoint(a.id, first.leaseId, write(first, {...result, specialistId: "unknown"})), CheckpointConflict);
   store.saveCheckpoint(a.id, first.leaseId, write(first, result));
   store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(new Date(0).toISOString(), first.leaseId);
@@ -191,6 +192,15 @@ test("only coordinator-confirmed reads are restored and policy changes stop cont
     }
     assert.deepEqual(next.checkpoint!.operations, [{...value, name: "crm__read", clientCallId: "one",
       arguments: {id: "42"}, result: {text: "private tool value"}}]);
+    const repeat = (publicName: string, id = "42") => store.beginMcpToolCall({
+      nodeId: b.id, leaseId: next.leaseId, publicName, arguments: {id}, clientCallId: "one",
+      approvalTtlSeconds: 180, executionTtlSeconds: 90,
+    });
+    assert.equal(repeat("crm__read")?.execution, null);
+    assert.equal(repeat("crm__read")?.call.callId, call.callId);
+    assert.throws(() => repeat("crm__send"), McpCallConflict);
+    assert.throws(() => repeat("crm__read", "other"), McpCallConflict);
+    assert.equal(store.listRecentMcpToolCalls().length, 1);
     store.saveCheckpoint(b.id, next.leaseId, write(next, answer));
     store.completeLease(b.id, next.leaseId, answer.output);
     assert.equal(store.getRun(String(instance.runId))!.status, "completed");
@@ -364,4 +374,49 @@ test("fallback compatibility is applied before the scheduler queue limit", () =>
   const last = create(0);
   const available = store.leaseNext(b.id, "worker", true, undefined, {...capability, fallbackModel: "new"});
   assert.equal(available?.run.id, last);
+});
+
+test("terminal lease expiry wakes the process only after the outer commit and never after rollback", () => {
+  const {store, b, lease, execute, claim, instance} = withTools();
+  const send = execute("send", "send");
+  assert.ok(store.approveMcpToolCall(send.callId, "default", "operator", 90)?.execution);
+  store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(new Date(0).toISOString(), lease.leaseId);
+  const notices: unknown[] = [];
+  const inactive = store.onProcessLeaseFailure(() => notices.push("detached"));
+  inactive();
+  store.onProcessLeaseFailure(id => {
+    // Starting a distinct SQLite transaction is also supported on older Node releases.
+    store.db.exec("BEGIN");
+    notices.push([id, store.getRun(lease.run.id)?.status, store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'stage.failed'").get()?.n]);
+    store.db.exec("COMMIT");
+  });
+  store.db.exec(`CREATE TRIGGER interrupt_expiry BEFORE INSERT ON events WHEN NEW.type = 'stage.failed'
+    BEGIN SELECT RAISE(ABORT, 'interrupt expiry'); END`);
+  assert.throws(() => claim(b.id), /interrupt expiry/);
+  assert.deepEqual(notices, []);
+  assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "running");
+  store.db.exec("DROP TRIGGER interrupt_expiry");
+  assert.equal(store.renewLease(b.id, "not-owned"), false);
+  assert.deepEqual(notices, []);
+  assert.equal(claim(b.id), null);
+  assert.equal(claim(b.id), null);
+  assert.deepEqual(notices, [[instance.id, "failed", 1]]);
+});
+
+test("rejected recovery wakes the process exactly once, while an ordinary retry stays silent", () => {
+  for (const change of ["none", "policy", "receipt"]) {
+    const {store, a, b, lease, execute, claim, serverId, instance} = withTools();
+    const {callId} = execute("read", "read");
+    store.completeMcpToolCall(callId, {text: "ok"});
+    store.saveCheckpoint(a.id, lease.leaseId, write(lease, {kind: "read", callId}));
+    const notices: unknown[] = [];
+    store.onProcessLeaseFailure(id => notices.push([id, store.getRun(lease.run.id)?.status]));
+    store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(new Date(0).toISOString(), lease.leaseId);
+    if (change === "policy") store.setMcpToolPolicy(serverId, "read", "approval");
+    if (change === "receipt") store.db.exec("UPDATE mcp_tool_calls SET result_sha256 = 'damaged'");
+    const next = claim(b.id);
+    assert.equal(next === null, change !== "none");
+    store.maintenanceTick();
+    assert.deepEqual(notices, change === "none" ? [] : [[instance.id, "failed"]]);
+  }
 });
