@@ -7,6 +7,7 @@ import { AgatStore } from "../../apps/coordinator/dist/database.js";
 import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
+import { enterLocalIdentity, withLocalIdentityScope } from "../../apps/coordinator/dist/local-identity-context.js";
 test.use({ actionTimeout: 15000 });
 
 test("local identity login, access management, restart and logout on desktop/mobile", async ({ page, context }, testInfo) => {
@@ -55,6 +56,12 @@ test("local identity login, access management, restart and logout on desktop/mob
     await page.getByLabel("Открыть меню профиля").click(); await page.getByRole("button", { name: "Пользователи и доступ", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Пользователи и доступ" }); await expect(dialog).toBeVisible();
     const bootstrapToken = owner.token;
+    const identities = new LocalIdentityProvider(store.db, origin);
+    const agent = store.createAgent({name: "Проверка доступа", role: "Тест", systemPrompt: "Test", model: "test-model"}, "alpha");
+    const blocked = withLocalIdentityScope(() => {
+      enterLocalIdentity(identities.verify(bootstrapToken));
+      return store.createRun({name: "До замены ключа", input: "Test", agentIds: [agent.id], approvalRequired: false}, "alpha");
+    });
     await dialog.getByRole("button", { name: "Заменить ключ", exact: true }).click();
     const replacement = dialog.getByLabel("Новый индивидуальный ключ"); await expect(replacement).toBeVisible(); owner.token = await replacement.inputValue();
     await dialog.getByRole("button", { name: "Скрыть ключ", exact: true }).click();
@@ -84,6 +91,35 @@ test("local identity login, access management, restart and logout on desktop/mob
     const designToken = await tokenField.inputValue();
     await dialog.getByRole("button", {name: "Скрыть ключ", exact: true}).click();
     await dialog.getByLabel("Закрыть управление доступом").click();
+    await page.getByLabel("Активный проект").selectOption("alpha");
+    await expect(page.getByLabel("Активный проект")).toHaveValue("alpha");
+    await page.goto(origin + "/#runs/" + blocked.id);
+    const summary = page.locator("#active-run .run-summary");
+    const repeat = summary.getByRole("button", {name: "Повторить", exact: true});
+    await expect(summary).toContainText("Полномочия на выполнение этого запуска больше не действуют");
+    await expect(summary).toContainText("новый запуск от вашего имени");
+    await expect(summary).not.toContainText(owner.credential.id);
+    await expect(repeat).toBeEnabled();
+    await expect.poll(() => summary.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await summary.evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+    await expect.poll(() => repeat.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.height >= 44 && rect.width >= 44 && [rect.left + 10, rect.right - 10].every(x =>
+        [rect.top + 5, rect.bottom - 5].every(y => el.contains(document.elementFromPoint(x, y))));
+    })).toBe(true);
+    await summary.screenshot({path: testInfo.outputPath("authorization-stop.png")});
+    await testInfo.attach("authorization-stop", {path: testInfo.outputPath("authorization-stop.png"), contentType: "image/png"});
+    const created = page.waitForResponse(r => r.url().endsWith("/" + blocked.id + "/replay") && r.request().method() === "POST");
+    await repeat.click();
+    const response = await created;
+    expect(response.status()).toBe(201);
+    const retry = (await response.json()).runs[0].id;
+    expect(retry).not.toBe(blocked.id);
+    expect(identities.runAudit(retry).credentialId).toBe(identities.verify(owner.token).credentialId);
+    expect(store.getRun(retry, "alpha").replayOfRunId).toBe(blocked.id);
+    expect(store.getRun(blocked.id, "alpha").status).toBe("cancelled");
+    await expect(page).toHaveURL(origin + "/#runs/" + retry);
+    await expect(summary).not.toContainText("Полномочия на выполнение");
     if (!await page.getByRole("button", { name: "Выйти", exact: true }).isVisible()) await page.getByLabel("Открыть меню профиля").click();
     await page.getByRole("button", { name: "Выйти", exact: true }).click(); await expect(page.getByRole("heading", { name: "Вход в Агат" })).toBeVisible();
     await page.reload(); await expect(page.getByRole("heading", { name: "Вход в Агат" })).toBeVisible(); await login(viewerToken);
@@ -92,6 +128,10 @@ test("local identity login, access management, restart and logout on desktop/mob
     await page.goto(origin + "/#runs");
     await expect(page.getByRole("heading", {name: "Запуски", level: 1, exact: true})).toBeVisible();
     await expect(page.getByRole("button", {name: "Отчёты", exact: true})).toHaveCount(0);
+    await page.goto(origin + "/#runs/" + blocked.id);
+    await expect(summary).toContainText("Обратитесь к администратору проекта");
+    await expect(summary).not.toContainText("от вашего имени");
+    await expect(repeat).toBeDisabled();
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
     expect(storage.includes(owner.token)).toBe(false); expect(storage.includes(bootstrapToken)).toBe(false); expect(storage.includes(viewerToken)).toBe(false);
     expect(await page.evaluate(() => document.cookie.includes("agat-local-session"))).toBe(false);
@@ -100,6 +140,9 @@ test("local identity login, access management, restart and logout on desktop/mob
     if (!await logout.isVisible()) await page.getByLabel("Открыть меню профиля").click();
     await logout.click();
     await login(designToken);
+    await page.goto(origin + "/#runs/" + blocked.id);
+    await expect(summary).toContainText("Для повтора нужно право запуска задач в этом проекте.");
+    await expect(repeat).toBeDisabled();
     await page.goto(origin + "/#runs");
     await page.getByRole("button", {name: "Отчёты", exact: true}).click();
     const setup = page.getByRole("dialog", {name: "Отчёты по документам"});
@@ -124,6 +167,43 @@ test("local identity login, access management, restart and logout on desktop/mob
     await expect(setup.getByText(/В этом режиме можно посмотреть показатели/)).toBeVisible();
     await setup.getByText("Передать вопрос администратору").click();
     await expect(setup.getByLabel("Описание для администратора")).toHaveValue(/кто сможет запустить/);
+    await page.reload();
+    await page.getByLabel("Открыть меню профиля").click();
+    await page.getByRole("button", {name: "Выйти", exact: true}).click();
+    const operator = identities.createPrincipal({username: "active-operator", kind: "user", roles: ["operator", "viewer"], projectIds: ["alpha", "beta"]});
+    const grant = identities.issueCredential(operator.subject, {
+      label: "Narrow access", purpose: "personal", application: "browser", roles: operator.roles, scopes: ["read", "run"],
+      projectIds: ["alpha", "beta"], expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    });
+    const active = withLocalIdentityScope(() => {
+      enterLocalIdentity(identities.verify(grant.token));
+      return store.createRun({name: "В ожидании узла", input: "Test", agentIds: [agent.id], approvalRequired: false}, "alpha");
+    });
+    await login(grant.token);
+    await page.goto(origin + "/#runs/" + active.id);
+    await expect(summary).toContainText("В очереди");
+    await summary.getByRole("button", {name: "Остановить", exact: true}).click();
+    const cancelGroup = page.getByRole("group", {name: "Подтверждение остановки запуска"});
+    await expect(cancelGroup).toBeVisible();
+    const openedAt = await page.evaluate(() => performance.timeOrigin);
+    identities.updatePrincipal(operator.subject, {roles: ["viewer"]});
+    store.enforceRunIdentities();
+    await expect(summary).toContainText("Полномочия на выполнение", {timeout: 22000});
+    await expect(summary).not.toContainText("от вашего имени");
+    await expect(repeat).toBeDisabled();
+    await expect(cancelGroup).toHaveCount(0);
+    await expect(page.locator("#run-replay-reason")).toHaveText("Для повтора нужно право запуска задач в этом проекте.");
+    await page.getByText("Технические детали", {exact: true}).click();
+    await page.getByText("Replay / Eval", {exact: false}).first().click();
+    await expect(page.locator(".replay-card")).toContainText("Для повтора нужно право запуска задач в этом проекте.");
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(openedAt);
+    identities.updatePrincipal(operator.subject, {projectIds: ["beta"]});
+    await expect(page.getByRole("heading", {name: "Вход в Агат"})).toBeVisible({timeout: 22000});
+    await expect(summary).toHaveCount(0);
+    await expect(page).toHaveURL(origin + "/#overview");
+    await login(grant.token);
+    await expect(page.getByLabel("Активный проект").locator("option")).toHaveText(["Beta"]);
+    await expect(page.getByText("В ожидании узла", {exact: true})).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally { await stop(); await rm(directory, { recursive: true, force: true }); }
 });

@@ -162,7 +162,51 @@ for (const change of ["revoke", "expiry", "permissions"] as const) test(`${chang
     const response = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "test__read", arguments: {}, clientCallId: "first" });
     assert.notEqual(response.status, "completed"); assert.equal(effects, 0);
     assert.equal(store.renewLease(worker.id, lease.leaseId), false); assert.equal(store.getRun(run.id)?.status, "cancelled");
+    assert.equal(store.getRun(run.id)?.stopReason, "authorization_lost");
     assert.throws(() => store.completeLease(worker.id, lease.leaseId, "FORGED RESULT"));
+  } finally { store.close(); }
+});
+
+test("authorization stop survives event turnover, differs from manual cancel and permits a fresh authorized replay", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  try {
+    const identities = new LocalIdentityProvider(store.db);
+    const owner = identities.bootstrap("owner");
+    const operator = identities.createPrincipal({ username: "initiator", kind: "user", roles: ["operator"], projectIds: ["default"] });
+    const key = identities.issueCredential(operator.subject, input(operator));
+    store.setRunIdentityGuard(identities);
+    const start = (name: string) => withLocalIdentityScope(() => {
+      enterLocalIdentity(identities.verify(key.token));
+      return store.createRun({ name, input: "Test", agentIds: ["collector"], approvalRequired: false });
+    });
+    const manual = start("Manual");
+    const lost = start("Revoked");
+    assert.equal(store.cancelRun(manual.id), true);
+    identities.revokeCredential(key.credential.id);
+    store.enforceRunIdentities();
+    store.enforceRunIdentities();
+    assert.equal(store.listEvents().filter(e => e.runId === lost.id && e.type === "identity.run.blocked").length, 1);
+    assert.equal(store.getRun(manual.id)?.stopReason, undefined);
+    assert.equal(store.getRun(lost.id)?.stopReason, "authorization_lost");
+    assert.equal(store.getRun(lost.id)?.status, "cancelled");
+    assert.throws(() => identities.verify(key.token));
+    for (let i = 0; i < 81; i++) store.recordPlatformEvent("fixture", "Unrelated activity");
+    const overview = store.getOverview() as { runs: Record<string, unknown>[]; events: { type: string }[] };
+    assert.ok(!overview.events.some(e => e.type === "identity.run.blocked"));
+    assert.equal(overview.runs.find(r => r.id === lost.id)?.stopReason, "authorization_lost");
+    assert.equal((store.getRunTrace(lost.id)?.run as Record<string, unknown>).stopReason, "authorization_lost");
+    const retry = withLocalIdentityScope(() => {
+      enterLocalIdentity(identities.verify(owner.token));
+      return store.replayRun(lost.id, { variants: [{ name: "Approved" }] })!.runs[0]!;
+    });
+    assert.notEqual(retry.id, lost.id);
+    assert.equal(store.getRun(retry.id)?.replayOfRunId, lost.id);
+    assert.equal(store.getRun(retry.id)?.stopReason, undefined);
+    assert.equal(identities.runAudit(retry.id)?.subject, owner.principal.subject);
+    assert.equal(identities.runAudit(lost.id)?.subject, operator.subject);
+    store.enforceRunIdentities();
+    assert.equal(store.getRun(lost.id)?.status, "cancelled");
+    assert.equal(store.getRun(retry.id)?.status, "queued");
   } finally { store.close(); }
 });
 
@@ -198,6 +242,7 @@ test("a subprocess inherits its initiating credential, even when a different loc
     assert.ok(bindings.every(binding => binding.credential_id === owner.credential.id));
     identities.revokeCredential(owner.credential.id); store.enforceRunIdentities();
     assert.equal(store.getRun(String(started.runId))?.status, "cancelled");
+    assert.equal(store.getRun(String(started.runId))?.stopReason, "authorization_lost");
     assert.ok(store.db.prepare("SELECT status FROM runs").all().every(run => run.status === "cancelled"));
   } finally { store.close(); }
 });
@@ -217,6 +262,7 @@ test("revocation stops an armed compensation without creating a new side effect"
     assert.equal(store.db.prepare("SELECT status FROM process_compensations").get()?.status, "armed");
     identities.revokeCredential(owner.credential.id); store.enforceRunIdentities();
     assert.equal(store.getRun(String(started.runId))?.status, "cancelled");
+    assert.equal(store.getRun(String(started.runId))?.stopReason, "authorization_lost");
     assert.equal(store.db.prepare("SELECT status FROM process_compensations").get()?.status, "cancelled");
     assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM stages WHERE stage_kind = 'compensation'").get()?.count, 0);
     assert.equal(store.leaseNext(worker.id), null);

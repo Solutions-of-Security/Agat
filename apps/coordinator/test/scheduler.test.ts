@@ -94,15 +94,76 @@ function loopingProcessGraph(): ProcessGraph {
   };
 }
 
+describe("queue diagnostics", () => {
+  it("explains the pinned stage on direct reads and overview refreshes without leasing or editing the run", () => {
+    const store = createStore();
+    const source = { name: "Pinned", role: "Report", systemPrompt: "Read.", model: "required" };
+    const agent = String(store.createAgent(source).id);
+    const created = store.createRun({ name: "Pending", input: "Private input", agentIds: [agent], approvalRequired: false });
+    const initial = store.getRun(created.id)!;
+    const stageId = (initial.stages as Array<{id: string}>)[0]!.id;
+    const verify = (reason?: string) => {
+      const direct = store.getRun(created.id)!;
+      const overview = store.getOverview().runs as Array<Record<string, unknown>>;
+      const trace = store.getRunTrace(created.id)!;
+      for (const row of [direct, overview.find(row => row.id === created.id)!, trace.run as Record<string, unknown>]) {
+        assert.deepEqual(row.queueHint, reason ? {stageId, reason} : undefined);
+        assert.equal(row.updatedAt, initial.updatedAt);
+        assert.equal(row.status, "queued");
+      }
+    };
+    verify("worker_unavailable");
+    store.updateAgent(agent, { ...source, runtime: "langgraph", runtimeConfig: {profile: "tool_loop_v1", maxIterations: 3} });
+    const different = addNode(store, "new runtime", 1, ["required"], ["langgraph"]);
+    verify("runtime_missing");
+    assert.equal(store.leaseNext(different), null);
+    const incompatible = addNode(store, "other-private-name", 1, ["other"]);
+    verify("model_missing");
+    assert.equal(store.leaseNext(incompatible), null);
+    const correct = addNode(store, "right", 1, ["required"]);
+    verify();
+    store.db.prepare("UPDATE nodes SET last_seen=? WHERE id=?").run(new Date(Date.now() - 120000).toISOString(), correct);
+    verify("model_missing");
+    store.heartbeatNode(correct, {cpuPercent: 99});
+    store.updateScheduler("auto");
+    verify("worker_busy");
+    assert.equal(store.leaseNext(correct), null);
+    store.heartbeatNode(correct, {cpuPercent: 10});
+    verify();
+    const lease = store.leaseNext(correct)!;
+    assert.equal(lease.run.id, created.id);
+    assert.equal(store.getRun(created.id)?.queueHint, undefined);
+  });
+
+  it("distinguishes occupied and unmatched workers, including unrestricted model lists", () => {
+    const store = createStore();
+    store.updateScheduler("parallel");
+    const model = "pinned";
+    const agent = String(store.createAgent({ name: "Blocked", role: "Report", model, systemPrompt: "Read." }).id);
+    const run = (name: string) => store.createRun({name, input: name, agentIds: [agent], approvalRequired: false});
+    const worker = addNode(store, "busy", 1, [model]);
+    const first = run("first");
+    const active = store.leaseNext(worker)!;
+    assert.equal(active.run.id, first.id);
+    const waiting = run("waiting");
+    addNode(store, "other", 1, ["other"]);
+    assert.equal((store.getRun(waiting.id)?.queueHint as {reason: string}).reason, "worker_busy");
+    const flexible = addNode(store, "any", 1, []);
+    assert.equal(store.getRun(waiting.id)?.queueHint, undefined);
+    assert.equal(store.leaseNext(flexible)?.run.id, waiting.id);
+  });
+});
+
 describe("scheduler", () => {
   it("globally serializes work in sequential mode", () => {
     const store = createStore();
     const firstNode = addNode(store, "node-a");
     const secondNode = addNode(store, "node-b");
-    store.createRun({ name: "Run A", input: "Input A", approvalRequired: false });
-    store.createRun({ name: "Run B", input: "Input B", approvalRequired: false });
+    store.createRun({ name: "Run A", input: "Input A", priority: 100, approvalRequired: false });
+    const pending = store.createRun({ name: "Run B", input: "Input B", approvalRequired: false });
 
     const firstLease = store.leaseNext(firstNode);
+    assert.equal((store.getRun(pending.id)?.queueHint as {reason: string}).reason, "scheduler_capacity");
     const blockedLease = store.leaseNext(secondNode);
 
     assert.ok(firstLease);
@@ -188,6 +249,11 @@ describe("scheduler", () => {
     store.completeKnowledgeEmbedding(ready, batch.leaseId, batch.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
     const run = store.createRun({ name: "Question", input: "Use the source", approvalRequired: false,
       agentIds: ["collector"], knowledgeCollectionIds: [collection] });
+    store.db.prepare("UPDATE nodes SET credential_state = 'revoked' WHERE id = ?").run(ready);
+    assert.equal((store.getRun(run.id)?.queueHint as {reason: string}).reason, "embeddings_missing");
+    assert.equal(store.leaseNext(ready), null);
+    store.db.prepare("UPDATE nodes SET credential_state = 'active' WHERE id = ?").run(ready);
+    assert.equal(store.getRun(run.id)?.queueHint, undefined);
     assert.equal(store.leaseNext(wrong)?.run.id, undefined);
     const lease = store.leaseNext(ready);
     assert.equal(lease?.run.id, run.id);
@@ -863,6 +929,10 @@ describe("scheduler", () => {
       approvalRequired: false,
       agentIds: [String(team.id)],
     });
+    store.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(completeNode);
+    assert.equal((store.getRun(run.id)?.queueHint as {reason: string}).reason, "model_missing");
+    store.heartbeatNode(completeNode, {});
+    assert.equal(store.getRun(run.id)?.queueHint, undefined);
 
     const updatedResearcher = store.updateAgent(String(researcher.id), {
       name: "Renamed researcher",

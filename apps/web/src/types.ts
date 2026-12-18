@@ -305,7 +305,14 @@ export interface RequestDataPolicy {
   version: number; contextSha256: string | null; blockReason: string | null;
   verdict: { categories: DataCategory[]; uncertain: boolean; cloudAllowed: boolean; reasons: string[] } | null;
 }
+export type QueueHint = {
+  stageId: string;
+  reason: "worker_unavailable" | "worker_busy" | "scheduler_capacity" | "runtime_missing" | "model_missing" | "embeddings_missing";
+};
+
 export interface Run {
+  queueHint?: QueueHint;
+  stopReason?: "authorization_lost";
   dataPolicy?: RequestDataPolicy | null;
   id: string;
   name: string;
@@ -1641,6 +1648,7 @@ export interface ModelRegistry {
   }>;
 }
 export interface Overview {
+  localAccess?: Pick<AuthUser, "subject" | "roles" | "scopes" | "projectIds" | "globalProjectAccess">;
   reportPack?: import("./processPacks").ProcessPackInstallation | null;
   reportExampleAllowed?: boolean;
   reportUsageEnabled?: boolean;

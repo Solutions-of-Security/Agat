@@ -22,8 +22,8 @@ import { NewProcessDialog, StartProcessDialog } from "./components/ProcessDialog
 import { RunsPage } from "./components/RunsPage";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
-import { api, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
-import { activeProjectId, logout, setActiveProjectId } from "./lib/auth";
+import { api, ApiError, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
+import { activeProjectId, expireLocalSession, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
 import type {
@@ -55,6 +55,12 @@ const KnowledgePage = lazy(() => import("./components/KnowledgePage").then((modu
 const EvalsPage = lazy(() => import("./components/EvalsPage").then((module) => ({ default: module.EvalsPage })));
 const A2APage = lazy(() => import("./components/A2APage").then((module) => ({ default: module.A2APage })));
 const FleetPage = lazy(() => import("./components/FleetPage").then((module) => ({ default: module.FleetPage })));
+function leaveLocalProject() {
+  // A deep link from the previous project must not be opened under the next login.
+  window.history.replaceState(null, "", "#overview");
+  expireLocalSession();
+}
+
 function routeFromLocation() {
   return parseAppRoute(window.location.hash);
 }
@@ -97,6 +103,7 @@ export default function App() {
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
   const refreshSequence = useRef(0);
+  const localSubject = useRef<string | null>(null);
   const discardedDrafts = useRef(new Set<string>());
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -106,6 +113,22 @@ export default function App() {
     try {
       const next = await api.overview(signal);
       if (stale()) return;
+      const access = next.localAccess;
+      if (access) {
+        if (access.subject !== localSubject.current) {
+          // A second tab may have signed in as a different user.
+          leaveLocalProject();
+          return;
+        }
+        setUser(previous => {
+          if (!previous || previous.subject !== access.subject) return previous;
+          // Keep the SSE subscription when the effective permissions have not changed.
+          const same = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every((v, i) => v === b[i]);
+          if (same(previous.roles, access.roles) && same(previous.scopes, access.scopes)
+            && same(previous.projectIds, access.projectIds) && previous.globalProjectAccess === access.globalProjectAccess) return previous;
+          return { ...previous, ...access };
+        });
+      }
       setRuntimeChange(observeRuntime(projectId, next));
       setOverview(next);
       setError(null);
@@ -118,6 +141,11 @@ export default function App() {
       });
     } catch (requestError) {
       if (stale() || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
+      if (localSubject.current && requestError instanceof ApiError && requestError.status === 403) {
+        // No overview for this project: do not retain its old content or controls.
+        leaveLocalProject();
+        return;
+      }
       setError(requestError instanceof Error ? requestError.message : "Координатор недоступен");
     }
   }, [observeRuntime]);
@@ -134,6 +162,7 @@ export default function App() {
         setCurrentProjectId(nextProjects.activeProjectId);
         const nextUser = await api.me();
         if (controller.signal.aborted) return;
+        localSubject.current = nextUser.authenticationMode === "local" ? nextUser.subject : null;
         setUser(nextUser);
         await refresh(controller.signal);
       } catch (requestError) {
@@ -590,6 +619,9 @@ export default function App() {
   const roles = user.roles;
   const access = workspaceCapabilities(user);
   const { canCreateRuns, canDesign, canManageGlobal, canManageProject } = access;
+  const canManageAccess = user.authenticationMode === "local" && user.globalProjectAccess && user.scopes?.includes("admin");
+  const accessibleProjects = user.authenticationMode === "local" && !user.globalProjectAccess
+    ? projects.filter(project => user.projectIds.includes(project.id)) : projects;
   const canViewNodes = canAccessView("nodes", roles);
   // Do not mount a forbidden page or start its requests while the route is being replaced.
   if (!canAccessView(activeView, roles)) return null;
@@ -654,12 +686,12 @@ export default function App() {
           onNotification={openNotification}
           onApprovals={() => navigate("approvals")}
           user={user}
-          projects={projects}
+          projects={accessibleProjects}
           activeProjectId={currentProjectId}
           onProjectChange={(projectId) => void changeProject(projectId)}
           onCreateProject={() => { setProjectError(null); setProjectDialogOpen(true); }}
           onLogout={() => void leaveSession().catch(failure => setError(failure instanceof Error ? failure.message : "Ошибка выхода"))}
-          onManageAccess={user?.authenticationMode === "local" && user.globalProjectAccess && user.scopes?.includes("admin") ? () => setLocalAccessOpen(true) : undefined}
+          onManageAccess={canManageAccess ? () => setLocalAccessOpen(true) : undefined}
         />
         {activeView !== "processes" ? <Breadcrumbs activeView={activeView} onNavigate={navigate} /> : null}
         <DeploymentStatus deployment={overview?.deployment} />
@@ -892,7 +924,7 @@ export default function App() {
         onSave={(id, payload) => void saveCredential(id, payload)}
         onDelete={(credential) => void deleteCredential(credential)}
       />
-      {localAccessOpen ? <Suspense fallback={null}><LocalAccessDialog projects={projects} onClose={() => setLocalAccessOpen(false)} /></Suspense> : null}
+      {canManageAccess && localAccessOpen ? <Suspense fallback={null}><LocalAccessDialog projects={projects} onClose={() => setLocalAccessOpen(false)} /></Suspense> : null}
       <ProjectDialog
         open={canManageGlobal && projectDialogOpen}
         busy={busy}

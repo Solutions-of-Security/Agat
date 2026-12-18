@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explainFailure, failureEvent } from "../src/runFailure.ts";
+import { explainFailure, explainQueue, failureEvent } from "../src/runFailure.ts";
 import type { AgatEvent } from "../src/types.ts";
 
 const run = { id: "r1", status: "failed" as const };
@@ -53,4 +53,17 @@ test("only a known terminal context limit produces a static handoff and side eff
   assert.equal(explainFailure(stage, { ...limited, data: { contextLimit: "__proto__" } }), null);
   assert.equal(explainFailure(stage, { ...limited, type: "stage.retrying" }), null);
   assert.match(explainFailure(stage, { ...limited, data: { ...limited.data, sideEffectGuard: true } })!, /внешнего действия/);
+});
+
+test("queue notices require the current queued stage and a known reason", () => {
+  const run = {status: "running" as const, queueHint: {stageId: "one", reason: "model_missing" as const}};
+  const stage = {id: "one", status: "queued" as const};
+  assert.match(explainQueue(run, stage)!, /моделей/);
+  assert.match(explainQueue({...run, status: "queued"}, stage)!, /моделей/);
+  assert.equal(explainQueue(run), null);
+  assert.equal(explainQueue({...run, queueHint: undefined}, stage), null);
+  assert.equal(explainQueue({...run, status: "failed"}, stage), null);
+  assert.equal(explainQueue(run, {...stage, id: "two"}), null);
+  assert.equal(explainQueue(run, {...stage, status: "completed"}), null);
+  assert.equal(explainQueue({...run, queueHint: {...run.queueHint, reason: "constructor" as never}}, stage), null);
 });

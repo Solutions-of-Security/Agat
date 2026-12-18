@@ -19,7 +19,7 @@ import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-p
 import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from "./data-policy-store.js";
 import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
-import { PostgresDatabaseSync, type PostgresDatabaseOptions } from "./postgres-database.js";
+import { PostgresDatabaseSync, runWithPostgresSystemScope, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { SyncDatabase } from "./sync-database.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -218,6 +218,23 @@ import type {
 
 type SqlScalar = string | number | bigint | Uint8Array | null;
 type Row = Record<string, SqlScalar>;
+
+// Diagnostic codes must survive event pagination and exclude audit payloads.
+const RUN_SELECT = `SELECT runs.*, CASE
+  WHEN runs.status = 'cancelled' AND EXISTS (
+    SELECT 1 FROM events e WHERE e.run_id = runs.id AND e.project_id = runs.project_id
+      AND e.type = 'identity.run.blocked'
+  ) THEN 'authorization_lost'
+  END AS stop_reason`;
+const RUN_LIST_ORDER = `CASE status
+    WHEN 'running' THEN 0
+    WHEN 'compensating' THEN 1
+    WHEN 'queued' THEN 2
+    WHEN 'waiting_approval' THEN 3
+    WHEN 'waiting_external' THEN 4
+    ELSE 5
+  END,
+  created_at DESC`;
 
 type McpLeaseCandidate = McpLeaseTool & { contractSha256: string };
 type McpLeaseGrant = Pick<McpLeaseCandidate, "contractSha256" | "requiredApprovals" | "riskTier">;
@@ -696,6 +713,14 @@ function pinnedAgentModels(snapshot: AgentExecutionSnapshot): string[] {
     snapshot.model,
     ...snapshot.specialists.map((specialist) => specialist.model),
   ].filter((model): model is string => typeof model === "string" && model.length > 0))];
+}
+
+function supportsAgentRuntime(agent: AgentExecutionSnapshot, runtimes: ReadonlySet<AgentRuntime>, profiles: ReadonlySet<AgentRuntimeProfile>) {
+  return runtimes.has(agent.runtime) && (agent.runtime !== "langgraph" || profiles.has(agent.runtimeConfig.profile));
+}
+
+function supportsAgentModels(required: string[], offered: ReadonlySet<string>) {
+  return !offered.size || required.every(model => offered.has(model));
 }
 
 function normalizeExecutionMetrics(value: unknown): WorkerExecutionMetrics {
@@ -9865,12 +9890,13 @@ export class AgatStore {
     return this.readSnapshot("Knowledge export", () => this.knowledgeExportSnapshot(projectId));
   }
 
-  // A single forward cursor avoids re-scanning the entire prefix of memory
-  // entries on every small FETCH. Consume it fully inside the read snapshot.
-  private knowledgeExportRows(sql: string, params: SqlScalar[], batchRows: number): Row[] {
+  // One forward cursor avoids scanning prior pages again. PostgreSQL
+  // requires a transaction for the whole lifetime of that cursor.
+  private snapshotRows(sql: string, params: SqlScalar[], batchRows: number): Row[] {
     const statement = this.db.prepare(sql);
-    return (statement.iterateBatched
-      ? Array.from(statement.iterateBatched(batchRows, ...params)) : statement.all(...params)) as Row[];
+    if (!statement.iterateBatched) return statement.all(...params) as Row[];
+    const read = () => Array.from(statement.iterateBatched!(batchRows, ...params)) as Row[];
+    return this.transactionDepth ? read() : this.readSnapshot("Paged query", read);
   }
 
   private knowledgeExportDocument(documentId: string, project: string) {
@@ -9908,7 +9934,7 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     const exportedAt = nowIso();
     const projectRow = this.db.prepare("SELECT id, name FROM projects WHERE id = ?").get(project) as Row;
-    const collections = this.knowledgeExportRows(
+    const collections = this.snapshotRows(
       "SELECT * FROM knowledge_collections WHERE project_id = ? ORDER BY created_at, id", [project], 64);
     // Keep ordinary retrievals in their page. Larger JSON values use the
     // same fixed-size text reader as documents. Never truncate the result.
@@ -9926,17 +9952,17 @@ export class AgatStore {
         chunkSize: Number(collection.chunk_size),
         chunkOverlap: Number(collection.chunk_overlap),
         topK: Number(collection.top_k),
-        documents: this.knowledgeExportRows(
+        documents: this.snapshotRows(
           "SELECT id FROM knowledge_documents WHERE collection_id = ? ORDER BY created_at, id",
           [String(collection.id)], 512).map(row => this.knowledgeExportDocument(String(row.id), project)),
       })),
-      memory: this.knowledgeExportRows(`
+      memory: this.snapshotRows(`
         SELECT m.*, a.name AS agent_name, ${REPORT_MEMORY_INFO} FROM memory_entries m
         LEFT JOIN agents a ON a.id = m.agent_id
         WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
         ORDER BY m.created_at, m.id
       `, [project, exportedAt], 6).map(row => this.memoryDto(row)),
-      retrievals: this.knowledgeExportRows(`
+      retrievals: this.snapshotRows(`
         SELECT id, run_id, stage_id, node_id, query_sha256,
           ${retrievalField("queries_json")}, ${retrievalField("hits_json")}, created_at
         FROM knowledge_retrievals WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1000
@@ -11728,12 +11754,11 @@ export class AgatStore {
             add(`server_model:${owner}:${node.id}`, "model", "queue", "Серверное подключение требует текстовый шаг без RAG, инструментов и sensitive-v1.", "models", {}, "Проверить подключение");
           continue;
         }
-        const runtimeNodes = nodes.filter((item) => item.runtimes.has(snapshot.runtime)
-          && (snapshot.runtime !== "langgraph" || item.runtimeProfiles.has(snapshot.runtimeConfig.profile))
+        const runtimeNodes = nodes.filter((item) => supportsAgentRuntime(snapshot, item.runtimes, item.runtimeProfiles)
           && !(item.row.trust_kind === "hardware_attested" && (ids.length > 0 || offered.length > 0)));
         if (!runtimeNodes.length) add(`agent_runtime:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет свободного online worker для ${snapshot.runtime}/${snapshot.runtimeConfig.profile}.`, "nodes", { runtime: snapshot.runtime, profile: snapshot.runtimeConfig.profile }, "Подключить совместимый worker");
         const requiredModels = pinnedAgentModels(snapshot);
-        const modelNodes = runtimeNodes.filter((item) => !item.models.length || requiredModels.every((model) => item.models.includes(model)));
+        const modelNodes = runtimeNodes.filter((item) => supportsAgentModels(requiredModels, new Set(item.models)));
         if (runtimeNodes.length && !modelNodes.length) {
           const closest = [...runtimeNodes].sort((left, right) => requiredModels.filter((model) => right.models.includes(model)).length - requiredModels.filter((model) => left.models.includes(model)).length)[0]!;
           const missing = requiredModels.filter((model) => !closest.models.includes(model));
@@ -13939,12 +13964,8 @@ export class AgatStore {
           && this.dataPolicies.allowed(String(item.row.id), requestedModel, protectedState, dataPhase === "classify"))) {
           this.dataPolicies.block(String(row.run_id), `Закреплённая модель «${requestedModel}»: нет развёртывания с требуемыми допусками`);
         }
-        const requestedRuntime = snapshot.runtime;
-        const requiredModels = pinnedAgentModels(snapshot);
-        const modelCompatible = models.size === 0 || requiredModels.every((model) => models.has(model));
-        const profileCompatible = requestedRuntime !== "langgraph"
-          || agentRuntimeProfiles.has(snapshot.runtimeConfig.profile);
-        if (!modelCompatible || !agentRuntimes.has(requestedRuntime) || !profileCompatible) return false;
+        if (!supportsAgentRuntime(snapshot, agentRuntimes, agentRuntimeProfiles)
+          || !supportsAgentModels(pinnedAgentModels(snapshot), models)) return false;
         selectedMcpTools = protectedState || !mcpEnabled ? [] : this.processMcpTools(String(row.project_id), row.process_graph_json);
         if (requiredTools.some(name => !selectedMcpTools.some(tool => tool.publicName === name))) return false;
         if (hardwareAttestedEdge && selectedMcpTools.length > 0) return false;
@@ -14959,40 +14980,24 @@ export class AgatStore {
     const schedulerMode = this.getSetting("scheduler_mode") ?? "sequential";
     const globalMaxConcurrency = Number(this.getSetting("global_max_concurrency") ?? "1");
     const modelRouterPolicy = this.getModelRouterPolicy();
-    const nodes = (this.db
-      .prepare(`
-        SELECT n.*,
-          (SELECT COUNT(*) FROM stages s WHERE s.node_id = n.id AND s.status = 'running')
-          + (SELECT COUNT(*) FROM knowledge_embedding_jobs j WHERE j.node_id = n.id AND j.status = 'running') AS used_concurrency
-        FROM nodes n WHERE n.trust_kind <> 'server'
-        ORDER BY CASE n.status WHEN 'online' THEN 0 WHEN 'sleeping' THEN 1 ELSE 2 END, n.created_at, n.id
-      `)
-      .all() as Row[]).map((row) => this.nodeDto(row));
+    const workerRows = this.workerRows();
+    const nodes = workerRows.map(row => this.nodeDto(row));
 
     const runRows = this.db
       .prepare(`
-        SELECT * FROM runs
-        WHERE project_id = ?
-        ORDER BY
-          CASE status
-            WHEN 'running' THEN 0
-            WHEN 'compensating' THEN 1
-            WHEN 'queued' THEN 2
-            WHEN 'waiting_approval' THEN 3
-            WHEN 'waiting_external' THEN 4
-            ELSE 5
-          END,
-          created_at DESC
-        LIMIT 100
+        ${RUN_SELECT} FROM (
+          SELECT * FROM runs WHERE project_id = ? ORDER BY ${RUN_LIST_ORDER} LIMIT 100
+        ) AS runs ORDER BY ${RUN_LIST_ORDER}
       `)
       .all(project) as Row[];
-    const runs = runRows.map((run) => this.runDto(run));
-    const events = (this.db.prepare(`
+    const inspect = this.queueInspector(project, workerRows, schedulerMode);
+    const runs = runRows.map((run) => this.runDto(run, inspect));
+    const events = this.overviewRows(`
       SELECT e.* FROM events e
       LEFT JOIN runs r ON r.id = e.run_id
       WHERE e.project_id IN ('global', ?)
       ORDER BY e.id DESC LIMIT 80
-    `).all(project) as Row[])
+    `, [project])
       .reverse()
       .map((row) => this.eventDto(row));
     const approvals = this.db
@@ -15161,17 +15166,15 @@ export class AgatStore {
   }
 
   getRun(runId: string, projectId = "default"): Record<string, unknown> | null {
-    const run = this.db.prepare("SELECT * FROM runs WHERE id = ? AND project_id = ?").get(runId, normalizeProjectId(projectId)) as Row | undefined;
+    const run = this.db.prepare(`${RUN_SELECT} FROM runs WHERE id = ? AND project_id = ?`).get(runId, normalizeProjectId(projectId)) as Row | undefined;
     return run ? this.runDto(run) : null;
   }
 
   getRunTrace(runId: string, projectId = "default"): Record<string, unknown> | null {
     const project = normalizeProjectId(projectId);
-    const run = this.db.prepare("SELECT * FROM runs WHERE id = ? AND project_id = ?").get(runId, project) as Row | undefined;
+    const run = this.db.prepare(`${RUN_SELECT} FROM runs WHERE id = ? AND project_id = ?`).get(runId, project) as Row | undefined;
     if (!run) return null;
-    const eventRows = this.db
-      .prepare("SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 10001")
-      .all(runId) as Row[];
+    const eventRows = this.overviewRows("SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 10001", [runId]);
     const truncated = eventRows.length > 10_000;
     const events = eventRows.slice(0, 10_000).map((row) => this.eventDto(row));
     const artifacts = this.listRunArtifacts(runId);
@@ -16323,13 +16326,11 @@ export class AgatStore {
   }
 
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {
-    return (this.db
-      .prepare(`
-        SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
-        WHERE e.id > ? AND e.project_id IN ('global', ?)
-        ORDER BY e.id ASC LIMIT ?
-      `)
-      .all(afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)) as Row[]).map((row) => this.eventDto(row));
+    return this.overviewRows(`
+      SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
+      WHERE e.id > ? AND e.project_id IN ('global', ?)
+      ORDER BY e.id ASC LIMIT ?
+    `, [afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)]).map(row => this.eventDto(row));
   }
 
   listIdentityAudit(afterId = 0, limit = 200): EventRecord[] {
@@ -17062,13 +17063,136 @@ export class AgatStore {
     });
   }
 
-  private runDto(run: Row): Record<string, unknown> {
+  // Frequent reads (including empty event polls) normally fit one round
+  // trip. If the PostgreSQL bridge rejected the entire response, start a
+  // fresh snapshot and page the same ordered SELECT. No prefix was sent.
+  private overviewRows(sql: string, params: SqlScalar[]): Row[] {
+    try { return this.db.prepare(sql).all(...params) as Row[]; }
+    catch (error) {
+      if (!(this.db instanceof PostgresDatabaseSync) || !(error instanceof Error)
+        || error.name !== "PostgresResponseTooLarge") throw error;
+      // Even a single worker row or registration event can exceed the
+      // buffer after JSON escaping. Split its JSON on character boundaries.
+      // The ordered queries below select only scalar columns (no bytea).
+      const batch = 8;
+      const width = Math.floor(this.db.responseBytes / (batch * 8));
+      const pieces = this.snapshotRows(`
+        WITH documents AS MATERIALIZED (
+          SELECT row_number() OVER () AS ordinal, row_to_json(item)::text AS payload
+          FROM (${sql}) item
+        )
+        SELECT ordinal, substr(payload, piece, ${width}) AS fragment
+        FROM documents CROSS JOIN LATERAL generate_series(1, length(payload), ${width}) parts(piece)
+        ORDER BY ordinal, piece
+      `, params, batch);
+      const result: Row[] = [];
+      let line = "";
+      for (const part of pieces) {
+        if (line && Number(part.ordinal) !== result.length + 1) {
+          result.push(JSON.parse(line) as Row);
+          line = "";
+        }
+        line += String(part.fragment);
+      }
+      if (line) result.push(JSON.parse(line) as Row);
+      return result;
+    }
+  }
+
+  private workerRows(): Row[] {
+    return this.overviewRows(`
+        SELECT n.*,
+          (SELECT COUNT(*) FROM stages s WHERE s.node_id = n.id AND s.status = 'running')
+          + (SELECT COUNT(*) FROM knowledge_embedding_jobs j WHERE j.node_id = n.id AND j.status = 'running') AS used_concurrency
+        FROM nodes n WHERE n.trust_kind <> 'server'
+        ORDER BY CASE n.status WHEN 'online' THEN 0 WHEN 'sleeping' THEN 1 ELSE 2 END, n.created_at, n.id
+      `, []);
+  }
+
+  // Inspect the pinned step, not the agent's current editor definition.
+  // Report missing prerequisites only. A matching node is not a lease:
+  // routing, capacity, tool grants and policy still apply at dispatch.
+  private queueInspector(projectId: string, rows?: Row[], schedulerMode?: string) {
+    const load = () => {
+      const project = this.db.prepare(`SELECT queue_name, home_region, residency_domain, allowed_regions_json,
+        CASE WHEN ${PROJECT_HAS_CAPACITY} THEN 1 ELSE 0 END AS has_capacity FROM projects p WHERE p.id = ?`)
+        .get(projectId) as Row | undefined;
+      const mode = schedulerMode ?? this.getSetting("scheduler_mode");
+      const limit = mode === "sequential" ? Number(this.getSetting("global_max_concurrency") ?? "1") : Infinity;
+      const online = (rows ?? this.workerRows()).filter(node => {
+        const age = Date.now() - Date.parse(String(node.last_seen));
+        return node.status === "online" && (node.credential_state ?? "active") === "active"
+          && !String(node.id).startsWith("demo-") && Number.isFinite(age) && age <= 90_000
+          && node.region === this.region && node.residency_domain === this.residencyDomain;
+      });
+      // Rollout trust is not tenant-readable. RLS hides slots occupied by
+      // peers. Only availability for the authenticated project crosses
+      // this boundary. No assignment, prompt or tenant identity is read.
+      const {eligible, busy, globalFull} = runWithPostgresSystemScope(() => {
+        const slots = this.db.prepare(`SELECT node_id, COUNT(*) AS used FROM (
+          SELECT node_id FROM stages WHERE status = 'running'
+          UNION ALL SELECT node_id FROM knowledge_embedding_jobs WHERE status = 'running'
+        ) AS work GROUP BY node_id`).all() as Row[];
+        const used = new Map(slots.map(row => [String(row.node_id), Number(row.used)]));
+        const eligible = new Set<string>(), busy = new Set<string>();
+        for (const node of online) {
+          if (!this.workerEligibleForRollout(node, projectId)) continue;
+          const id = String(node.id);
+          eligible.add(id);
+          if ((used.get(id) ?? 0) >= Number(node.max_concurrency)) busy.add(id);
+        }
+        return {eligible, busy, globalFull: slots.reduce((sum, row) => sum + Number(row.used), 0) >= limit};
+      });
+      const nodes = online.filter(row => eligible.has(String(row.id))).map(row => ({
+        row,
+        runtimes: new Set(normalizeAgentRuntimes(parseJson<unknown>(row.agent_runtimes_json, ["single"]))),
+        runtimeProfiles: new Set(normalizeAgentRuntimeProfiles(parseJson<unknown>(row.agent_runtime_profiles_json, ["tool_loop_v1"]))),
+        models: new Set(parseJson<string[]>(row.models_json, [])),
+        busy: busy.has(String(row.id))
+          || (mode === "auto" && !acceptsAutomaticWork(parseJson<WorkerMetrics>(row.metrics_json, {}))),
+      }));
+      return {project, nodes, globalFull};
+    };
+    // Share one lazy view of capacity across all runs in an overview.
+    let view: ReturnType<typeof load> | undefined;
+    let collections: Map<string, Row> | undefined;
+    return (run: Row, agent: AgentExecutionSnapshot, ids: string[]) => {
+      const required = pinnedAgentModels(agent);
+      // Never switch an existing tenant transaction into a different role.
+      if (required.some(isBinding) || (this.db instanceof PostgresDatabaseSync && this.transactionDepth > 0)) return;
+      const {project, nodes, globalFull} = view ??= load();
+      if (!project || run.queue_name !== project.queue_name || run.region !== project.home_region
+        || run.residency_domain !== project.residency_domain || project.home_region !== this.region
+        || project.residency_domain !== this.residencyDomain
+        || !parseJson<string[]>(project.allowed_regions_json, []).includes(this.region)) return;
+      const workers = ids.length ? nodes.filter(item => item.row.trust_kind !== "hardware_attested") : nodes;
+      if (!workers.length) return "worker_unavailable";
+      const runtime = workers.filter(item => supportsAgentRuntime(agent, item.runtimes, item.runtimeProfiles));
+      if (!runtime.length) return "runtime_missing";
+      const models = runtime.filter(item => supportsAgentModels(required, item.models));
+      if (!models.length) return "model_missing";
+      if (ids.length) {
+        collections ??= new Map(this.overviewRows(`SELECT id, embedding_model FROM knowledge_collections
+          WHERE project_id = ? ORDER BY id`, [projectId]).map(row => [String(row.id), row]));
+        const sources = ids.map(id => collections!.get(id)).filter((row): row is Row => Boolean(row));
+        if (sources.length !== ids.length) return;
+        const compatible = models.filter(item => supportsQueryEmbeddings(item.row, sources));
+        if (!compatible.length) return "embeddings_missing";
+        if (compatible.every(item => item.busy)) return "worker_busy";
+      } else if (models.every(item => item.busy)) return "worker_busy";
+      if (globalFull || !Number(project.has_capacity)) return "scheduler_capacity";
+      return;
+    };
+  }
+
+  private runDto(run: Row, inspect = this.queueInspector(String(run.project_id))): Record<string, unknown> {
+    const snapshots = new Map<string, AgentExecutionSnapshot>();
     const stages = (this.db
       .prepare(`
         SELECT
           s.id, s.position, s.status, s.node_id, s.attempt, s.max_attempts,
           s.requires_approval, s.started_at, s.completed_at, s.output, s.process_node_id,
-          s.stage_kind, s.stage_input, s.agent_snapshot_json, s.metrics_json,
+          s.stage_kind, s.stage_input, s.agent_snapshot_json, s.metrics_json, s.available_at,
           s.lease_traceparent, s.worker_snapshot_json, s.routing_json,
           a.id AS agent_id, a.name AS agent_name, a.role AS agent_role,
           a.system_prompt, a.model, a.runtime, a.runtime_config_json,
@@ -17090,6 +17214,8 @@ export class AgatStore {
             runtime: stage.runtime,
             runtime_config_json: stage.runtime_config_json,
           }, "migration_backfill");
+        if (stage.stage_kind === "agent" && stage.status === "queued"
+          && (!stage.available_at || String(stage.available_at) <= nowIso())) snapshots.set(String(stage.id), snapshot);
         return {
           id: stage.id,
           position: stage.position,
@@ -17131,8 +17257,19 @@ export class AgatStore {
       `)
       .get(String(run.id)) as Row | undefined;
 
+    const dataPolicy = this.dataPolicies.summary(String(run.id));
+    const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(parseJson<unknown>(run.knowledge_collection_ids_json, []));
+    const waiting = stages.filter(stage => stage.status === "queued");
+    const current = waiting[0];
+    const ready = !dataPolicy && (run.status === "queued" || run.status === "running")
+      && !stages.some(stage => ["running", "waiting_approval", "waiting_external"].includes(String(stage.status)))
+      && (processInstance ? waiting.length === 1 : current === stages.find(stage => stage.status !== "completed"));
+    const snapshot = current && ready ? snapshots.get(String(current.id)) : undefined;
+    const reason = snapshot && inspect(run, snapshot, knowledgeCollectionIds);
     return {
-      dataPolicy: this.dataPolicies.summary(String(run.id)),
+      dataPolicy,
+      ...(reason && current ? {queueHint: {stageId: current.id, reason}} : {}),
+      ...(run.stop_reason ? { stopReason: run.stop_reason } : {}),
       id: run.id,
       name: run.name,
       input: run.input,
@@ -17149,9 +17286,7 @@ export class AgatStore {
       replayOfRunId: typeof run.replay_of_run_id === "string" ? run.replay_of_run_id : null,
       evaluationGroupId: typeof run.evaluation_group_id === "string" ? run.evaluation_group_id : null,
       variantName: typeof run.variant_name === "string" && run.variant_name ? run.variant_name : null,
-      knowledgeCollectionIds: normalizeKnowledgeCollectionIds(
-        parseJson<unknown>(run.knowledge_collection_ids_json, []),
-      ),
+      knowledgeCollectionIds,
       createdAt: run.created_at,
       updatedAt: run.updated_at,
       startedAt: run.started_at,
