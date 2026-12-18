@@ -11,6 +11,8 @@
     "test/temporal-stage-recovery.integration.test.ts",
     "test/stage-checkpoint-schema.test.ts",
     "test/stage-checkpoints.test.ts",
+    "test/process-intent.test.ts",
+    "test/process-intent-schema.test.ts",
     "test/delegation.test.ts",
     "test/a2a-agent.test.ts",
     "test/a2a-interoperability.test.ts"

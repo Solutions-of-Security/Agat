@@ -457,8 +457,8 @@ const reportEvidenceErrors: Record<string, string> = {
   table_refusal_mismatch: "Модель сообщила о нехватке данных, но включила утверждения, расчёты или файлы.",
 };
 
-export const POSTGRES_SCHEMA_VERSION = 43;
-export const POSTGRES_SCHEMA_CONTRACT = "agat-stage-checkpoint-v43";
+export const POSTGRES_SCHEMA_VERSION = 44;
+export const POSTGRES_SCHEMA_CONTRACT = "agat-process-intent-v44";
 
 // Metadata for lists and revision checks. Do not select document content or file bytes.
 const KNOWLEDGE_DOCUMENT_METADATA = `SELECT d.id, d.collection_id, d.name, d.source_uri, d.media_type, d.content_sha256,
@@ -2038,6 +2038,46 @@ export class AgatStore {
         started_at TEXT,
         completed_at TEXT
       );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_instance_run_key ON process_instances(id, run_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_stage_run_key ON stages(id, run_id);
+      CREATE TABLE IF NOT EXISTS process_intent_commands (
+        instance_id TEXT NOT NULL,
+        command_id TEXT NOT NULL CHECK (length(command_id) BETWEEN 1 AND 80),
+        stage_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        actor_subject TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL CHECK (length(request_sha256) = 64),
+        kind TEXT NOT NULL CHECK (kind IN ('pause', 'resume', 'steer', 'ask', 'answer', 'cancel')),
+        expected_revision INTEGER NOT NULL CHECK (expected_revision BETWEEN 0 AND 2147483646),
+        revision INTEGER CHECK (revision BETWEEN 1 AND 2147483647),
+        head INTEGER CHECK (head IS NULL OR head = 1),
+        status TEXT NOT NULL CHECK (status IN ('accepted', 'applied', 'stale', 'rejected')),
+        mode TEXT CHECK (mode IN ('active', 'waiting', 'paused', 'cancelled')),
+        checkpoint_revision INTEGER CHECK (checkpoint_revision BETWEEN 0 AND 2147483647),
+        state_json TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        PRIMARY KEY (instance_id, command_id),
+        FOREIGN KEY (instance_id, run_id) REFERENCES process_instances(id, run_id) ON DELETE CASCADE,
+        FOREIGN KEY (stage_id, run_id) REFERENCES stages(id, run_id) ON DELETE CASCADE,
+        UNIQUE (instance_id, revision),
+        UNIQUE (instance_id, head),
+        CHECK ((revision IS NULL AND head IS NULL AND mode IS NULL AND state_json IS NULL
+                  AND status IN ('stale', 'rejected'))
+            OR (revision IS NOT NULL AND revision = expected_revision + 1 AND mode IS NOT NULL
+                  AND state_json IS NOT NULL AND status IN ('accepted', 'applied', 'rejected'))),
+        CHECK (revision IS NULL OR status <> 'rejected' OR (kind = 'resume' AND head IS NULL)),
+        CHECK (revision IS NULL OR (kind = 'resume' AND mode = 'active')
+            OR (kind IN ('pause', 'answer') AND mode = 'paused') OR (kind = 'ask' AND mode = 'waiting')
+            OR (kind = 'steer' AND mode IN ('active', 'paused')) OR (kind = 'cancel' AND mode = 'cancelled')),
+        CHECK ((status = 'accepted' AND decided_at IS NULL AND kind = 'resume' AND head IS NOT NULL)
+            OR (status <> 'accepted' AND decided_at IS NOT NULL)),
+        CHECK ((status IN ('rejected', 'stale') AND reason IS NOT NULL)
+            OR (status IN ('accepted', 'applied') AND reason IS NULL))
+      )${this.stateStoreDriver === "sqlite" ? " STRICT" : ""};
+      CREATE INDEX IF NOT EXISTS idx_process_intent_stage ON process_intent_commands(stage_id, head);
 
       CREATE TABLE IF NOT EXISTS process_tokens (
         id TEXT PRIMARY KEY,
@@ -3845,6 +3885,7 @@ export class AgatStore {
       artifacts: "EXISTS (SELECT 1 FROM runs r WHERE r.id = artifacts.run_id AND r.project_id = agat_current_project())",
       process_versions: "EXISTS (SELECT 1 FROM processes p WHERE p.id = process_versions.process_id AND p.project_id = agat_current_project())",
       process_instances: "EXISTS (SELECT 1 FROM runs r WHERE r.id = process_instances.run_id AND r.project_id = agat_current_project())",
+      process_intent_commands: "EXISTS (SELECT 1 FROM process_instances pi JOIN runs r ON r.id = pi.run_id JOIN stages s ON s.run_id = r.id WHERE pi.id = process_intent_commands.instance_id AND s.id = process_intent_commands.stage_id AND r.project_id = agat_current_project())",
       process_tokens: "EXISTS (SELECT 1 FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.id = process_tokens.instance_id AND r.project_id = agat_current_project())",
       process_join_arrivals: "EXISTS (SELECT 1 FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.id = process_join_arrivals.instance_id AND r.project_id = agat_current_project())",
       process_subprocess_links: "EXISTS (SELECT 1 FROM process_instances pi JOIN runs r ON r.id = pi.run_id WHERE pi.id = process_subprocess_links.parent_instance_id AND r.project_id = agat_current_project())",

@@ -28,7 +28,7 @@ and the [roadmap](./roadmap.md) are currently in Russian.
 
 See the guides for [project model connections](./model-connections.md), [chat](./chat-bots.md), [isolated Git patches](./developer-workspace.md), [the report pilot](./report-pilot.md) and [A2A drafts](./a2a-agent.md).
 
-Back up existing data before upgrading. PostgreSQL requires [schema version 43](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
+Back up existing data before upgrading. PostgreSQL requires [schema version 44](./postgresql-migration-job-runtime-role.md) even with routing disabled. The linked guides are in Russian.
 
 ## Quick start
 
@@ -36,20 +36,23 @@ Install Git, **Node.js 24**, **Python 3.10+** and [Ollama](https://ollama.com/do
 Keep Ollama running. Memory requirements depend on the model and context size.
 The commands below use `main`. To reproduce the 1.7.0 preview, replace `--branch main` with `--branch v1.7.0`.
 
+Use a password manager to generate a random enrollment token for this local installation.
+Set the same `AGAT_ENROLLMENT_TOKEN` environment variable in both terminals.
+The coordinator and worker read it from the environment. Keep its value out of shell history.
+
 ```bash
 git clone --branch main https://github.com/Solutions-of-Security/Agat.git
 cd Agat
 npm ci
 npm run build
-npm start
+AGAT_ENROLLMENT_TOKEN="${AGAT_ENROLLMENT_TOKEN:?Set AGAT_ENROLLMENT_TOKEN in this terminal}" npm start
 ```
 
 From the same directory in another terminal:
 
 ```bash
 ollama pull llama3.2:latest
-python3 workers/agat_worker.py \
-  --enrollment-token agat-local-enrollment \
+AGAT_ENROLLMENT_TOKEN="${AGAT_ENROLLMENT_TOKEN:?Set AGAT_ENROLLMENT_TOKEN in this terminal}" python3 workers/agat_worker.py \
   --credentials "$HOME/.config/agat/preview/worker.json" \
   --models llama3.2:latest \
   --no-web
@@ -72,7 +75,7 @@ Open **http://127.0.0.1:8787**. The UI currently uses Russian labels:
    **Разрешить продолжение** (Allow continuation).
 7. Open the completed result. Check that it preserves 12 received, nine completed and three awaiting approval.
 
-The local profile listens on loopback and uses a development enrollment token.
+The local profile listens on loopback.
 Configure separate secrets and HTTPS before exposing it to a network.
 See [Docker Compose](./local-docker.md) and [other model servers](./getting-started.md).
 

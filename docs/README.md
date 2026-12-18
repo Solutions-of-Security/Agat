@@ -45,7 +45,7 @@
 Для проверки используйте тестовые документы. Сверьте распознанный текст и результат очистки перед передачей файлов.
 
 По умолчанию политика `sensitive-v1` выключена. Для обновления PostgreSQL нужна
-[миграция до схемы 43](./postgresql-migration-job-runtime-role.md) даже при выключенной политике.
+[миграция до схемы 44](./postgresql-migration-job-runtime-role.md) даже при выключенной политике.
 Перед обновлением сохраните резервную копию. [Результаты испытаний и ограничения классификатора](./request-data-routing/validation.md).
 
 В этой версии доступны [подключения моделей по проектам](./model-connections.md),
@@ -74,20 +74,24 @@
 
 В первом терминале выполните команды из примера.
 
+Для этой установки создайте случайный токен регистрации в менеджере паролей.
+Задайте одно и то же значение переменной окружения `AGAT_ENROLLMENT_TOKEN`
+в обоих терминалах. Координатор и воркер читают её из окружения.
+Не записывайте значение в историю команд.
+
 ```bash
 git clone --branch main https://github.com/Solutions-of-Security/Agat.git
 cd Agat
 npm ci
 npm run build
-npm start
+AGAT_ENROLLMENT_TOKEN="${AGAT_ENROLLMENT_TOKEN:?Задайте AGAT_ENROLLMENT_TOKEN в этом терминале}" npm start
 ```
 
 Во втором терминале, из корня репозитория, загрузите модель и подключите воркер:
 
 ```bash
 ollama pull llama3.2:latest
-python3 workers/agat_worker.py \
-  --enrollment-token agat-local-enrollment \
+AGAT_ENROLLMENT_TOKEN="${AGAT_ENROLLMENT_TOKEN:?Задайте AGAT_ENROLLMENT_TOKEN в этом терминале}" python3 workers/agat_worker.py \
   --credentials "$HOME/.config/agat/preview/worker.json" \
   --models llama3.2:latest \
   --no-web
@@ -103,8 +107,7 @@ python3 workers/agat_worker.py \
 готовые имя, инструкция, входной текст и критерии ответа. Результат появится в **«Запуски»**.
 
 Этот сценарий использует один coordinator, SQLite и локальный доступ без
-администраторского токена. Встроенный enrollment token предназначен для
-знакомства на своём компьютере. Для сети настройте отдельные секреты и HTTPS
+администраторского токена. Для сети настройте отдельные секреты и HTTPS
 по [руководству по установке](./getting-started.md).
 
 Альтернативы: [Docker Compose](./local-docker.md), [другие модели и удалённые машины](./getting-started.md),

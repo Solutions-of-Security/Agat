@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import pg from "pg";
 
 import { AgatStore } from "../src/database.js";
+import { encryptCredential } from "../src/credentials.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { DATA_CATEGORIES } from "../src/data-policy.js";
 import { migrateSqliteToPostgres } from "../src/sqlite-postgres-migrator.js";
@@ -43,6 +44,7 @@ describe("SQLite to PostgreSQL migration integration", {
     let usageFact = "";
     let mcpBinding = "", mcpRunId = "", checkpointStage = "";
     const checkpointState = JSON.stringify({output: "migration fixture"});
+    const intentState = encryptCredential({value: "Согласованное уточнение"}, randomUUID());
     const checkpointSha = createHash("sha256").update(checkpointState).digest("hex");
     let requestRunId = "", routeNodeId = "", protectedDocumentId = "", contextSha256 = "";
     let reviewedDocumentId = "";
@@ -163,6 +165,12 @@ describe("SQLite to PostgreSQL migration integration", {
       });
       contextSha256 = source.prepareDataContext(routeNodeId, classification.leaseId).contextSha256;
       source.completeLease(routeNodeId, classification.leaseId, JSON.stringify({ categories: [], uncertain: false, contextSha256 }));
+      const intentInstance = String(source.db.prepare("SELECT id FROM process_instances WHERE run_id = ?").get(requestRunId)!.id);
+      const intentTime = new Date().toISOString();
+      source.db.prepare(`INSERT INTO process_intent_commands(instance_id, command_id, stage_id, run_id, actor_subject, request_sha256,
+        kind, expected_revision, revision, head, status, mode, state_json, created_at, decided_at)
+        VALUES (?, 'migration-test', ?, ?, 'fixture', ?, 'pause', 0, 1, 1, 'applied', 'paused', ?, ?, ?)`)
+        .run(intentInstance, classification.stage.id, requestRunId, "b".repeat(64), intentState, intentTime, intentTime);
 
       const scheduledProcess = source.createProcess({
         name: "Self-reference migration",
@@ -233,6 +241,10 @@ describe("SQLite to PostgreSQL migration integration", {
       try {
         const mcpStage = await client.query("SELECT mcp_lease_json FROM stages WHERE run_id = $1", [mcpRunId]);
         assert.equal(mcpStage.rows[0].mcp_lease_json, mcpBinding);
+        const transferred = await client.query(`SELECT cmd.revision, cmd.mode, cmd.state_json FROM process_intent_commands cmd
+          JOIN process_instances pi ON pi.id = cmd.instance_id JOIN stages s ON s.id = cmd.stage_id AND pi.run_id = s.run_id
+          WHERE pi.run_id = $1 AND cmd.head = 1 AND cmd.command_id = 'migration-test'`, [requestRunId]);
+        assert.deepEqual(transferred.rows, [{revision: 1, mode: "paused", state_json: intentState}]);
         const progress = await client.query(`SELECT format_version, revision, source_attempt, source_lease_id,
           state_json, state_sha256 FROM stage_checkpoints WHERE stage_id = $1`, [checkpointStage]);
         assert.deepEqual(progress.rows, [{format_version: 1, revision: 3, source_attempt: 1,

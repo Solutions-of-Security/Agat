@@ -2,7 +2,7 @@
 
 ## Решение и граница
 
-`fleet:migrate-state` переносит одну остановленную Agat HA-cell с текущей schema v43 из SQLite в новую PostgreSQL database. Это canonical offline cutover: dual-write, online catch-up и автоматическое переключение трафика не входят в контракт.
+`fleet:migrate-state` переносит одну остановленную Agat HA-cell с текущей schema v44 из SQLite в новую PostgreSQL database. Это canonical offline cutover: dual-write, online catch-up и автоматическое переключение трафика не входят в контракт.
 
 База с local identity schema FB-002 требует отдельного квалифицированного mapping subjects/credentials и этим migrator не переносится: preflight отказывает до подключения к target, данные не отбрасываются. Для нового SQLite lite среза используйте согласованный backup/restore из [runbook локальных идентичностей](./local-identities.md).
 
@@ -34,7 +34,7 @@
 ## Неизменяемые условия
 
 - оператор обязан остановить coordinator, workers и все другие SQLite writers и явно передать `SOURCE_AND_WRITERS_STOPPED`;
-- source открывается через `BEGIN IMMEDIATE`, переводится в query-only и должен иметь текущую schema v43, исправные foreign keys и ровно одну `region/residencyDomain` cell;
+- source открывается через `BEGIN IMMEDIATE`, переводится в query-only и должен иметь текущую schema v44, исправные foreign keys и ровно одну `region/residencyDomain` cell;
 - активные stages, executing MCP calls, running embedding jobs и locked SIEM outbox запрещают cutover;
 - `apply` и `rehearse` принимают только target без Agat schema; повторный запуск требует новой database;
 - все durable tables импортируются в детерминированном foreign-key order; self-referencing rows идут parent-before-child, а cycle отклоняется; только `coordinator_replicas` сознательно сбрасывается как runtime liveness state;
@@ -56,7 +56,7 @@
    Такой запуск пропускает заполнение агентами, очистку демоданных
    и регистрацию реплики. С версии 40 проверьте также
    [индексы и ссылки на реквизиты](./postgresql-migration-job-runtime-role.md#обновление-с-версии-40).
-3. Выполните запрос `PRAGMA user_version;` и проверьте, что он вернул **43**.
+3. Выполните запрос `PRAGMA user_version;` и проверьте, что он вернул **44**.
    `PRAGMA integrity_check;` должен вернуть `ok`, а `PRAGMA foreign_key_check;` — ноль строк.
    Не присваивайте номер версии вручную.
 4. Снимите новый согласованный снимок источника. На копии проверьте перенос
@@ -123,7 +123,7 @@ Report schema v1 содержит SHA-256 SQLite database/WAL snapshot, cell, fo
 ## Cutover runbook
 
 1. Зафиксировать maintenance window, владельца решения, свежий согласованный backup SQLite/WAL/artifacts и проверенный restore.
-2. Остановить coordinator, workers и внешние writers; подготовить schema 43 по разделу выше, снять source snapshot и убедиться, что lock файла получает только migrator.
+2. Остановить coordinator, workers и внешние writers; подготовить schema 44 по разделу выше, снять source snapshot и убедиться, что lock файла получает только migrator.
 3. Выполнить `rehearse` на disposable database, приложить report к change record и удалить rehearsal target.
 4. Создать новый production target и выполнить `apply`; при любом несовпадении transaction откатывается.
 5. Выполнить отдельный `verify`, выборочный artifact download и `fleet:migrate-schema`; только successful admission marker разрешает coordinator runtime role.
@@ -161,7 +161,7 @@ Report schema v1 содержит SHA-256 SQLite database/WAL snapshot, cell, fo
 | MIG-02 | filesystem artifact snapshot расходится с SQLite | immutable snapshot, size/SHA-256 fail-closed | zero mismatches / Data owner |
 | MIG-03 | неизвестен исход commit при потере соединения | apply не повторяется, verify read-only | verified report или восстановление target / Incident commander |
 | MIG-04 | migration credential имеет DDL | credential scoped offline/Job, runtime не owner и без CREATE | закрыто schema v21 boundary; short-lived secret остаётся hardening / Security+DBA |
-| MIG-05 | SQLite schema кроме v43 | exact-version fail-closed | отдельный source upgrade/rehearsal / Application owner |
+| MIG-05 | SQLite schema кроме v44 | exact-version fail-closed | отдельный source upgrade/rehearsal / Application owner |
 | MIG-06 | multi-cell source нельзя разделить автоматически | ровно одна cell в preflight | отдельный утверждённый migration plan / Data + Residency owner |
 
 ## Acceptance evidence

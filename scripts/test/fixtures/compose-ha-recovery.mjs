@@ -46,10 +46,10 @@ try {
     store.createCredential({ name: "After update", type: "api_key", data: { apiKey: randomUUID() } }, secondary);
   }
   let checkpoint = null;
-  if (schema === "43") {
+  {
     // Seed only the storage contract. No active workers or model calls.
     const state = JSON.stringify({output: "synthetic restored result"});
-    if (action === "upgraded") {
+    if (action === "seed") {
       assert.equal(store.db.prepare("SELECT 1 FROM stage_checkpoints").get(), undefined);
       const queued = store.createRun({name: "Recovery", input: "test", agentIds: ["collector"], approvalRequired: false});
       const stage = store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(queued.id);
@@ -65,11 +65,29 @@ try {
     assert.equal(entries[0].state_sha256, sha(state));
     assert.equal(entries[0].binding_sha256, sha(entries[0].stage_id));
     checkpoint = sha(JSON.stringify(entries[0]));
+  }
+  let intent = null;
+  if (schema === "44") {
+    if (action === "upgraded") {
+      assert.equal(store.db.prepare("SELECT 1 FROM process_intent_commands").get(), undefined);
+      const completed = store.db.prepare(`
+        SELECT pi.id AS instance, pi.run_id, s.id AS stage FROM process_instances pi JOIN stages s ON pi.run_id = s.run_id
+        WHERE pi.status = 'completed' ORDER BY s.position LIMIT 1`).get();
+      const at = new Date().toISOString();
+      store.db.prepare(`INSERT INTO process_intent_commands(instance_id, command_id, stage_id, run_id, actor_subject,
+        request_sha256, kind, expected_revision, status, reason, created_at, decided_at)
+        VALUES (?, ?, ?, ?, 'operator', ?, 'pause', 0, 'rejected', 'terminal', ?, ?)`)
+        .run(completed.instance, randomUUID(), completed.stage, completed.run_id, sha(completed.stage), at, at);
+    }
+    const commands = store.db.prepare("SELECT * FROM process_intent_commands").all();
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].reason, "terminal");
+    intent = sha(JSON.stringify(commands[0]));
   } else {
-    assert.equal(store.db.prepare("SELECT to_regclass('public.stage_checkpoints') AS name").get().name, null);
+    assert.equal(store.db.prepare("SELECT to_regclass('public.process_intent_commands') AS name").get().name, null);
   }
   const afterUpdate = store.listCredentials(secondary);
-  assert.deepEqual(afterUpdate.map(c => c.name), schema === "43" ? ["After update"] : []);
+  assert.deepEqual(afterUpdate.map(c => c.name), schema === "44" ? ["After update"] : []);
   const content = store.credentialData(credential.id, "default")?.data.apiKey;
   assert.ok(content && content.length === 36, "Не сохранился учебный ключ");
   const rows = store.db.prepare("SELECT id, run_id, sha256, relative_path, storage_backend FROM artifacts WHERE kind = 'process_artifact'").all();
@@ -99,7 +117,7 @@ try {
   const digest = sha(JSON.stringify({ projects, events, artifact, credential: credential.id, binding: binding.id, key: sha(content) }));
   if (action !== "seed") assert.equal(digest, expected);
   console.log(JSON.stringify({ action, schema: Number(schema), digest, events: events.length, bytes: payload.length,
-    checkpoint, marker: afterUpdate[0]?.id ?? null }));
+    checkpoint, intent, marker: afterUpdate[0]?.id ?? null }));
 } finally {
   store.close();
 }

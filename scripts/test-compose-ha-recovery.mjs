@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { localEndpoint, snapshot } from "./compose-ha-snapshot.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const previous = "64fef946a1ab590fc646b7db79e5ea82bd05bf42";
+const previous = "06a1265cfc458c76c4d65d82835240a1e49774a3";
 const secret = () => randomBytes(32).toString("hex");
 const keys = () => JSON.stringify({ drill: generateKeyPairSync("ed25519").publicKey.export({type: "spki", format: "pem"}) });
 const project = "agat-drill-" + secret().slice(0, 16);
@@ -106,18 +106,21 @@ try {
     compose(start, "run", "-T", "--rm", "--no-deps", name);
   }
   up(start, "coordinator");
-  const seed = probe(start, "seed", 42);
+  const seed = probe(start, "seed", 43);
   assert.throws(() => take(["backup", project, join(dir, "busy")]), /остановите/);
-  const before = copy(start, 42);
+  const before = copy(start, 43);
   docker("image", "tag", before.coordinatorImage, tag);
   tagged = true;
 
   console.log("Upgrading through compose-ha-up.sh");
   assigned.set(project, current);
   run("bash", ["scripts/compose-ha-up.sh"], current);
-  const updated = probe(current, "upgraded", 43, seed.digest);
+  const updated = probe(current, "upgraded", 44, seed.digest);
   assert.ok(updated.marker);
-  assert.match(updated.checkpoint, /^[0-9a-f]{64}$/);
+  assert.match(seed.checkpoint, /^[0-9a-f]{64}$/);
+  assert.equal(updated.checkpoint, seed.checkpoint);
+  assert.equal(seed.intent, null);
+  assert.match(updated.intent, /^[0-9a-f]{64}$/);
   compose(current, "stop", "coordinator");
   const rollback = join(dir, "rollback.yml");
   writeFileSync(rollback, override + "\n    image: " + tag + "\n");
@@ -125,19 +128,19 @@ try {
     "coordinator", "node", "--input-type=module", "-e", `
       import { spawnSync } from "node:child_process";
       const result = spawnSync("node", ["apps/coordinator/dist/server.js"], { timeout: 15_000, encoding: "utf8" });
-      if (!result.status || !result.stderr.includes("PostgreSQL schema v43 новее поддерживаемой версии")) process.exit(1);
+      if (!result.status || !result.stderr.includes("PostgreSQL schema v44 новее поддерживаемой версии")) process.exit(1);
       console.log("Schema mismatch rejected");
     `);
-  const after = copy(current, 43);
-  for (const [schema, manifest] of [[43, after], [42, before]]) {
+  const after = copy(current, 44);
+  for (const [schema, manifest] of [[44, after], [43, before]]) {
     const restored = take(["restore", manifest.path, manifest.manifestSha256]);
     assert.match(restored.project, /^agat-restore-[0-9a-f]{16}$/);
     const config = join(dir, "restored-" + schema + ".yml");
     const documented = readFileSync(join(root, "docs/compose-ha-recovery.md"), "utf8").split("```yaml\n")[1]?.split("```")[0];
     assert.ok(documented, "Missing recovery override");
     writeFileSync(config, documented);
-    const target = options(restored.project, schema === 42 ? old : root, config);
-    target.env.RECOVERY_IMAGE = schema === 42 ? tag : project + "-coordinator:latest";
+    const target = options(restored.project, schema === 43 ? old : root, config);
+    target.env.RECOVERY_IMAGE = schema === 43 ? tag : project + "-coordinator:latest";
     assigned.set(restored.project, target);
     up(target, "postgres");
     assert.equal(docker("network", "inspect", "--format", "{{.Internal}}", restored.project + "_default"), "true");
@@ -146,8 +149,9 @@ try {
     const cid = compose(target, "ps", "-q", "coordinator");
     assert.equal(docker("inspect", "--format", "{{.Image}}", cid), manifest.coordinatorImage);
     const outcome = probe(target, "restored", schema, seed.digest);
-    assert.equal(outcome.marker, schema === 42 ? null : updated.marker);
-    assert.equal(outcome.checkpoint, schema === 42 ? null : updated.checkpoint);
+    assert.equal(outcome.marker, schema === 43 ? null : updated.marker);
+    assert.equal(outcome.checkpoint, seed.checkpoint);
+    assert.equal(outcome.intent, schema === 43 ? null : updated.intent);
     compose(target, "stop", "coordinator");
     compose(target, "stop", "postgres");
   }
