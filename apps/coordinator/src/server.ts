@@ -12,7 +12,7 @@ import { getProcessTemplateCatalog } from "./process-catalog.js";
 import { prepareProcessStartInput, validateProcessStartInput, PROCESS_INPUT_JSON_LIMIT_BYTES, type StartProcessFileInput } from "./process-input-files.js";
 import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
-import { scheduleDelivery, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
+import { scheduleDelivery, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
 import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./deployment.js";
 import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
@@ -64,6 +64,8 @@ import {
   normalizeProcessScheduleInput,
   ScheduleUpdateConflictError,
   type ProcessRuntime,
+  type ProcessRuntimeSnapshot,
+  type ProcessScheduleSnapshot,
 } from "./process-runtime.js";
 import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
@@ -770,14 +772,44 @@ export function createCoordinatorServer(
     try { store.recordProcessScheduleEvent(...args); }
     catch { throw new HttpError(503, "Не удалось записать событие расписания. Обновите статус перед повтором."); }
   };
-  const scenarioContext = async (request: IncomingMessage, projectId?: string): Promise<ScenarioPreflightContext> => {
-    const runtime = await liveRuntime(request);
+  const readinessSnapshot = (runtime: ProcessRuntimeSnapshot, projectId?: string): ScenarioPreflightContext => {
     return {
       deployment: deploymentStatus(projectId, runtime),
       runtime, mcpEnabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot(),
       ...(projectId ? { fleet: runWithPostgresSystemScope(() => store.scenarioFleetReadiness(projectId)) } : {}),
     };
   };
+  const scenarioContext = async (request: IncomingMessage, projectId?: string) =>
+    readinessSnapshot(await liveRuntime(request), projectId);
+
+  function scheduleResponse(schedule: ProcessScheduleSnapshot, processId: string, projectId: string) {
+    if (schedule.processId !== processId || schedule.projectId !== projectId) {
+      throw new HttpError(404, "Расписание процесса не найдено");
+    }
+    if (!schedule[scheduleEvidence]?.recentRunIds.length) return {...schedule, lastVerified: null};
+    // Read evidence against the same Schedule description. Temporal success
+    // alone does not mean the current process version produced a result.
+    try {
+      const process = store.getProcess(processId, projectId);
+      if (!process) throw new HttpError(404, "Процесс не найден");
+      const version = Number(process.publishedVersion);
+      const check = store.preflightProcess(processId, {
+        version, trigger: {kind: "schedule"},
+        knowledgeCollectionIds: schedule.knowledgeCollectionIds,
+      }, projectId, {...readinessSnapshot(processRuntime.snapshot(), projectId), schedule});
+      if (!check) throw new HttpError(404, "Процесс не найден");
+      // A different coordinator may have published another version while
+      // we were gathering evidence. Pause and availability are independent.
+      const proof = check.version === version && !check.blockers.some(b => b.code === "trigger_version")
+        ? check.verification : null;
+      return {...schedule, lastVerified: proof ? {runId: proof.runId, completedAt: proof.completedAt, version} : null};
+    } catch (error) {
+      if (error instanceof HttpError || error instanceof AuthenticationError) throw error;
+      // Preserve schedule controls during an evidence read failure. Omission
+      // is distinct from a completed lookup with no matching run.
+      return schedule;
+    }
+  }
   const a2aPublicBaseUrl = normalizeA2APublicBaseUrl(
     config.a2aPublicBaseUrl,
     `http://127.0.0.1:${config.port}`,
@@ -2542,7 +2574,7 @@ export function createCoordinatorServer(
           .catch(() => { throw new HttpError(503, "Не удалось прочитать расписание в Temporal"); });
         requestAuthorizationGuards.get(request)?.();
         if (!schedule) throw new HttpError(404, "Расписание процесса не найдено");
-        json(response, 200, schedule);
+        json(response, 200, scheduleResponse(schedule, scheduleProcessId, auth.projectId));
         return;
       }
       if (scheduleProcessId && request.method === "PUT") {
@@ -2590,7 +2622,7 @@ export function createCoordinatorServer(
             paused: schedule.paused,
           },
         );
-        json(response, 200, schedule);
+        json(response, 200, scheduleResponse(schedule, scheduleProcessId, auth.projectId));
         return;
       }
       if (scheduleProcessId && request.method === "DELETE") {
@@ -2623,15 +2655,17 @@ export function createCoordinatorServer(
         if (!schedules?.available) throw new HttpError(503, schedules?.message ?? "Расписание недоступно");
         try {
           const schedule = await processRuntime.triggerProcessSchedule(triggerScheduleProcessId, auth.projectId);
+          requestAuthorizationGuards.get(request)?.();
           store.recordProcessScheduleEvent(
             triggerScheduleProcessId,
             auth.projectId,
             "process.schedule.triggered",
-            "Расписание процесса запущено вручную",
+            "Принят запрос на ручной запуск расписания",
             { scheduleId: schedule.scheduleId },
           );
-          json(response, 202, schedule);
-        } catch {
+          json(response, 202, scheduleResponse(schedule, triggerScheduleProcessId, auth.projectId));
+        } catch (error) {
+          if (error instanceof HttpError || error instanceof AuthenticationError) throw error;
           throw new HttpError(503, "Не удалось подтвердить запуск расписания. Перед повтором проверьте историю запусков.");
         }
         return;

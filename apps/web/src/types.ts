@@ -1820,7 +1820,17 @@ export interface ProcessVersionDiff {
   }>;
 }
 
+export interface ScheduleDelivery {
+  started: number;
+  skippedOverlap: number;
+  missedWindow: number;
+  latest: { scheduledAt: string; startedAt: string;
+    status: "running" | "completed" | "failed" | "cancelled" | "terminated" | "continued" | "timed_out" | "paused" | "unknown" } | null;
+}
+
 export interface ProcessSchedule {
+  delivery?: ScheduleDelivery;
+  lastVerified?: {runId: string; completedAt: string; version: number} | null;
   /** Opaque concurrency token. A missing token means a pre-upgrade coordinator. */
   editVersion?: string;
   scheduleId: string;

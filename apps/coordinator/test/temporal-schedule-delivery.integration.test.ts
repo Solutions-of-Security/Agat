@@ -68,6 +68,8 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
         {kind: "calendar", calendar, timezone, paused, input: "Scheduled fixture", ...changes});
       const created = await save(true);
       assert.equal(created.paused, true);
+      assert.equal(created.lastVerified, null);
+      assert.deepEqual(created.delivery, { started: 0, skippedOverlap: 0, missedWindow: 0, latest: null });
       assert.equal(created.timezone, timezone);
       const handle = client.schedule.getHandle(created.scheduleId);
       const saved = await within(handle.describe(), "paused schedule unavailable", 5000);
@@ -124,6 +126,35 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
       assert.equal(proof.scenarioVerified, true);
       assert.equal(proof.verification?.instanceId, instance!.id);
       assert.equal(proof.verification?.runId, instance!.runId);
+      const completed = await request<ProcessScheduleSnapshot>("GET", "schedule");
+      assert.equal(completed.delivery.started, 1);
+      assert.equal(completed.delivery.latest?.status, "completed");
+      assert.equal(completed.delivery.latest?.scheduledAt, new Date(second).toISOString());
+      assert.deepEqual(completed.lastVerified, {runId: instance!.runId, completedAt: proof.verification!.completedAt, version: 1});
+      const read = store.getProcess.bind(store);
+      const evaluate = store.preflightProcess.bind(store);
+      let superseded: ScenarioPreflight | null = null;
+      const published = t.mock.method(store, "preflightProcess", (...args: Parameters<typeof evaluate>) => {
+        const changed = t.mock.method(store, "getProcess", (...params: Parameters<typeof read>) => {
+          const row = read(...params);
+          return row && params[0] === id ? {...row, publishedVersion: 2} : row;
+        });
+        try { return superseded = evaluate(...args); } finally { changed.mock.restore(); }
+      });
+      try {
+        const changed = await request<ProcessScheduleSnapshot>("GET", "schedule");
+        const stale = superseded as ScenarioPreflight | null;
+        assert.equal(stale?.verification?.runId, instance!.runId);
+        assert.ok(stale?.blockers.some(b => b.code === "trigger_version"));
+        assert.equal(changed.lastVerified, null, "do not present a superseded version as current");
+      } finally { published.mock.restore(); }
+      const unavailable = t.mock.method(store, "preflightProcess", () => { throw new Error("PRIVATE preflight"); });
+      try {
+        const partial = await request<ProcessScheduleSnapshot>("GET", "schedule");
+        assert.equal(partial.lastVerified, undefined);
+        assert.deepEqual(partial.delivery, completed.delivery);
+        assert.doesNotMatch(JSON.stringify(partial), /PRIVATE/);
+      } finally { unavailable.mock.restore(); }
       assert.equal((await preflight("manual")).scenarioVerified, false);
       assert.equal(store.listProcessInstances().length, 1);
       assert.equal(proof.queueable, false);
@@ -164,6 +195,8 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
         expectedEditVersion: occurrence.editVersion}, () => save(true, {input: "Different input"}));
       const edited = await request<ProcessScheduleSnapshot>("GET", "schedule");
       assert.equal(edited.input, "Different input");
+      assert.equal(edited.delivery.latest?.status, "completed", "history is schedule-wide");
+      assert.equal(edited.lastVerified, null, "old delivery is not a result for the new revision");
       assert.match(edited.editVersion, /^[a-f0-9]{64}$/);
       assert.notEqual(edited.editVersion, occurrence.editVersion);
       const stale = {kind: "calendar", calendar, timezone, paused: false, input: "Stale form"};
@@ -244,6 +277,16 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
         assert.equal((await within(interrupted.describe(), "missing parent")).status.name, "RUNNING");
         assert.equal(store.listProcessInstances().filter(item => item.status === "completed").length, 3);
         assert.equal((await preflight()).scenarioVerified, false);
+        await request("POST", "schedule/trigger", {}, 202);
+        await eventually(async () => (await request<ProcessScheduleSnapshot>("GET", "schedule")).delivery.skippedOverlap === 1,
+          "overlapping delivery was not recorded as skipped");
+        const skipped = await request<ProcessScheduleSnapshot>("GET", "schedule");
+        assert.deepEqual(store.listEvents(0, 1000).filter(e => e.type === "process.schedule.triggered")
+          .map(e => e.message), Array(2).fill("Принят запрос на ручной запуск расписания"));
+        assert.equal(skipped.delivery.started, 1);
+        assert.equal(skipped.delivery.latest?.status, "running");
+        assert.equal(skipped.lastVerified, null);
+        assert.equal(store.listProcessInstances().length, 3);
         await within(interrupted.terminate("fixture lost terminal response"), "termination stalled");
         const stopped = await within(interrupted.describe(), "termination unavailable");
         assert.equal(stopped.status.name, "TERMINATED");
@@ -251,6 +294,9 @@ test("Temporal calendar skips a paused time and delivers a resumed run through t
           action => action.startWorkflowResult?.runId === parentRun.firstExecutionRunId
             && action.startWorkflowStatus === stopped.status.code) === true, "termination not reflected in Schedule");
         assert.equal((await preflight()).scenarioVerified, false);
+        const terminated = await request<ProcessScheduleSnapshot>("GET", "schedule");
+        assert.equal(terminated.delivery.latest?.status, "terminated");
+        assert.equal(terminated.lastVerified, null);
       } finally {
         loss.mock.restore();
         server.off("request", capture);

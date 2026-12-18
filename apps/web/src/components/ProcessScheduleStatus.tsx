@@ -1,5 +1,5 @@
-import {useEffect, useState} from "react";
-import type {ProcessSchedule} from "../types";
+import {useEffect, useState, type MouseEventHandler} from "react";
+import type {ProcessSchedule, ScheduleDelivery} from "../types";
 
 export function scheduleTime(value: string, timezone: string) {
   const instant = new Date(value);
@@ -16,7 +16,61 @@ export function scheduleTime(value: string, timezone: string) {
   }
 }
 
-type Props = {
+const deliveryStatus: Record<NonNullable<ScheduleDelivery["latest"]>["status"], string> = {
+  running: "Выполняется", completed: "Завершена", failed: "Ошибка", cancelled: "Отменена",
+  terminated: "Прервана", continued: "Продолжена", timed_out: "Время истекло", paused: "На паузе",
+  unknown: "Статус неизвестен",
+};
+
+function HistoryTime({value, zone}: {value: string; zone: string}) {
+  const formatted = scheduleTime(value, zone);
+  return formatted ? <time dateTime={value}>{formatted.text}{formatted.zone === zone ? "" : " (UTC)"}</time> : <>дата неизвестна</>;
+}
+
+type ResultProps = {
+  publishedVersion: number;
+  onOpenResult: MouseEventHandler<HTMLAnchorElement>;
+};
+
+function ScheduleHistory({schedule, publishedVersion, onOpenResult}: ResultProps & {schedule: ProcessSchedule}) {
+  const {timezone, delivery, lastVerified} = schedule;
+  if (!delivery) return null;
+  const {started, latest, skippedOverlap, missedWindow} = delivery;
+  return (
+    <section className="process-schedule-history" aria-label="История расписания">
+      <div>
+        <strong>Последняя доставка в Temporal</strong>
+        {latest ? <>
+          <p>{deliveryStatus[latest.status] ?? deliveryStatus.unknown}</p>
+          <p>Назначена на <HistoryTime value={latest.scheduledAt} zone={timezone}/></p>
+          <p>Началась <HistoryTime value={latest.startedAt} zone={timezone}/></p>
+        </> : <p>В недавней истории нет доставок.</p>}
+      </div>
+      <div>
+        <strong>Последний подтверждённый результат</strong>
+        {lastVerified === undefined ? <p>Не удалось проверить результат. Обновите статус.</p>
+          : lastVerified === null ? <p>Среди недавних запусков нет подтверждения для текущих настроек.</p>
+          : lastVerified.version !== publishedVersion ? <p>Версия процесса изменилась. Обновите статус.</p>
+          : <>
+            <p>Версия {lastVerified.version} · <HistoryTime value={lastVerified.completedAt} zone={timezone}/></p>
+            <a href={"#runs/" + encodeURIComponent(lastVerified.runId)} onClick={onOpenResult}>Открыть результат</a>
+          </>}
+      </div>
+      <div>
+        <strong>За всё время</strong>
+        <p>Запусков · {started}</p>
+        <p>Пропущено из-за пересечения · {skippedOverlap}</p>
+        <p>Истёк срок запуска · {missedWindow}</p>
+      </div>
+      <p>История включает ручные запуски расписания и предыдущие редакции.
+        Источник отдельной доставки неизвестен. Ручной запрос не проверяет срабатывание по времени.
+        Завершение доставки само по себе не подтверждает результат процесса.
+        Счётчики не показывают время отдельных пропусков.</p>
+    </section>
+  );
+}
+
+type Props = ResultProps & {
   schedule: ProcessSchedule | null;
   unavailable: string | null;
   modified: boolean;
@@ -25,7 +79,7 @@ type Props = {
   onRefresh: () => void;
 };
 
-export function ProcessScheduleStatus({schedule, unavailable, modified, busy, submitted, onRefresh}: Props) {
+export function ProcessScheduleStatus({schedule, unavailable, modified, busy, submitted, onRefresh, publishedVersion, onOpenResult}: Props) {
   const next = schedule?.nextActionTimes[0];
   const formatted = schedule && next ? scheduleTime(next, schedule.timezone) : null;
   const [now, setNow] = useState(Date.now);
@@ -61,6 +115,7 @@ export function ProcessScheduleStatus({schedule, unavailable, modified, busy, su
       <button className="button button--secondary" type="button" onClick={onRefresh} disabled={busy}>
         Обновить статус
       </button>
+      {schedule && !unavailable ? <ScheduleHistory schedule={schedule} publishedVersion={publishedVersion} onOpenResult={onOpenResult}/> : null}
     </section>
   );
 }

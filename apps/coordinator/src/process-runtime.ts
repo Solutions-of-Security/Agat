@@ -62,7 +62,17 @@ export interface ProcessScheduleInput {
   knowledgeCollectionIds: string[];
 }
 
+export interface ScheduleDelivery {
+  started: number;
+  skippedOverlap: number;
+  missedWindow: number;
+  latest: { scheduledAt: string; startedAt: string;
+    status: "running" | "completed" | "failed" | "cancelled" | "terminated" | "continued" | "timed_out" | "paused" | "unknown" } | null;
+}
+
 export interface ProcessScheduleSnapshot extends ScheduleEvidence {
+  delivery: ScheduleDelivery;
+  lastVerified?: {runId: string; completedAt: string; version: number} | null;
   editVersion: string;
   scheduleId: string;
   processId: string;
@@ -278,8 +288,10 @@ class TemporalProcessRuntime implements ProcessRuntime {
       if (snapshot.projectId !== projectId || snapshot.processId !== processId) {
         throw new Error("Расписание не принадлежит активному проекту");
       }
-      await this.connection.withDeadline(Date.now() + 5_000, () => handle.trigger(ScheduleOverlapPolicy.SKIP));
-      return scheduleSnapshot(await this.rpcWithin(2_000, () => handle.describe()), processId, projectId);
+      await this.rpcWithin(5_000, () => handle.trigger(ScheduleOverlapPolicy.SKIP));
+      const after = await this.rpcWithin(2_000, () => handle.describe());
+      if (!processScheduleBelongsTo(after, processId, projectId)) throw new Error("Владелец расписания изменился");
+      return scheduleSnapshot(after, processId, projectId);
     } catch (error) {
       if (error instanceof ScheduleNotFoundError) throw new Error("Расписание процесса не найдено");
       throw error;
@@ -476,6 +488,26 @@ function processScheduleBelongsTo(
 // Stable protobuf value of temporal.api.enums.v1.WorkflowExecutionStatus.
 // The high-level client projects only the Run ID, dropping the status.
 const WORKFLOW_EXECUTION_STATUS_COMPLETED = 2;
+const scheduleStatuses = ["unknown", "running", "completed", "failed", "cancelled", "terminated",
+  "continued", "timed_out", "paused"] as const;
+
+function scheduleDeliverySnapshot(description: ScheduleDescription): ScheduleDelivery {
+  const { info } = description;
+  // Recent actions are ordered oldest first and also include manual triggers.
+  // Never infer a skip at an individual time from the cumulative counters.
+  const last = info.recentActions.at(-1);
+  const parent = last?.action.workflow;
+  const code = parent?.firstExecutionRunId ? description.raw.info?.recentActions?.find(action =>
+    action.startWorkflowResult?.runId === parent.firstExecutionRunId
+    && action.startWorkflowResult?.workflowId === parent.workflowId)?.startWorkflowStatus : null;
+  return {
+    started: info.numActionsTaken,
+    skippedOverlap: info.numActionsSkippedOverlap,
+    missedWindow: info.numActionsMissedCatchupWindow,
+    latest: last ? { scheduledAt: last.scheduledAt.toISOString(), startedAt: last.takenAt.toISOString(),
+      status: scheduleStatuses[code ?? 0] ?? "unknown" } : null,
+  };
+}
 
 function scheduleSnapshot(
   description: ScheduleDescription,
@@ -500,6 +532,7 @@ function scheduleSnapshot(
             ? [item.startWorkflowResult.runId] : []),
       },
     } : {}),
+    delivery: scheduleDeliverySnapshot(description),
     editVersion: createHash("sha256").update(JSON.stringify([
       description.scheduleId, processId, projectId, actionInput?.scheduleRevision ?? null, description.state.paused,
     ])).update(description.raw.conflictToken ?? new Uint8Array()).digest("hex"),
