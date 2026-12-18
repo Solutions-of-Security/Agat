@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -557,7 +558,7 @@ describe("process builder 1.2", () => {
     const sent = store.leaseNext(workerId)!;
     const key = sent.activity!.request.headers["Idempotency-Key"];
     assert.ok(key);
-    store.db.prepare("UPDATE runs SET input = ? WHERE id = ?").run(input.replace("{", '{"question":"Old",'), runId);
+    store.db.prepare("UPDATE runs SET input = ? WHERE id = ?").run(duplicateReportMember(input, '"question":"Old"'), runId);
     const files = [{name: "unused.txt", content: "not for export"}];
     store.completeLease(workerId, sent.leaseId, '{"order":"7"}', files);
     assert.equal(store.getProcessInstance(String(instance.id))?.status, "compensating");

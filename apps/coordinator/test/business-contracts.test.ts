@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,7 +41,7 @@ test("fixed schema validates without coercion or mutation, exposes the boundary 
 test("a structured result cannot hide a conflicting status, calculation, reference or malformed text", () => {
   const valid = JSON.stringify(report());
   for (const raw of [
-    valid.replace("{", '{"status":"insufficient",'),
+    duplicateReportMember(valid, '"status":"insufficient"'),
     valid.replace('"result":', '"re\\u0073ult":42,"result":'),
     valid.replace('"sourceRefs":', '"sourceRefs":["K99"],"sourceRefs":'),
     valid.replace("Проверяемый", "private\\udc00"),
@@ -152,7 +153,7 @@ for (const kind of ["valid", "invalid", "insufficient", "no_retrieval", "stale_s
       const value = report();
       if (kind === "invalid") value.calculations[0]!.result = 99;
       if (kind === "insufficient") value.status = "insufficient";
-      const output = kind === "ambiguous" ? JSON.stringify(value).replace("{", '{"status":"insufficient",') : JSON.stringify(value);
+      const output = kind === "ambiguous" ? duplicateReportMember(JSON.stringify(value), '"status":"insufficient"') : JSON.stringify(value);
       const result = store.completeLease(node, lease.leaseId, output, [{ name: "forged.txt", content: "should never persist on failure" }]);
       const valid = kind === "valid";
       assert.equal(result.runCompleted, valid);
@@ -190,7 +191,7 @@ test("approval cannot advance an ambiguous legacy result into a plain JSON artif
     store.completeLease(node, lease.leaseId, value);
     const [pending] = store.getOverview().approvals as Array<{stageId: string}>;
     assert.ok(pending);
-    const legacy = value.replace("{", '{"status":"insufficient",');
+    const legacy = duplicateReportMember(value, '"status":"insufficient"');
     store.db.prepare("UPDATE stages SET output = ? WHERE id = ?").run(legacy, lease.stage.id);
     store.db.prepare("UPDATE stages SET stage_input = ? WHERE id = ?").run(legacy, pending.stageId);
     store.decideApproval(pending.stageId, true);

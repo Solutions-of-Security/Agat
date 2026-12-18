@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -1454,7 +1455,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(first.listRunArtifacts(runId), []);
         // Simulate an in-flight request accepted by the earlier parser.
         first.db.prepare("UPDATE runs SET input = ? WHERE id = ?")
-          .run(pack.sample.input.replace("{", '{"question":"different",'), runId);
+          .run(duplicateReportMember(pack.sample.input, '"question":"different"'), runId);
         if (lease) second.completeLease(worker.id, lease.leaseId, "discard", [{name: "unused.txt", content: "discard"}]);
         else assert.equal(second.leaseNext(worker.id), null);
         const stopped = first.getRun(runId, project)!;

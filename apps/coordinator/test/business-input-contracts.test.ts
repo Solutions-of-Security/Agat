@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
@@ -40,8 +41,8 @@ test("input schema requires explicit fields, bounds UTF-8 bytes and exposes reda
 
 test("ambiguous input is rejected before schema selection without exposing either value", () => {
   for (const raw of [
-    input().replace("{", '{"question":"private",'),
-    input().replace("{", '{"qu\\u0065stion":"private",'),
+    duplicateReportMember(input(), '"question":"private"'),
+    duplicateReportMember(input(), '"qu\\u0065stion":"private"'),
     JSON.stringify({...JSON.parse(input()), question: "private\ud800"}),
     input().replace("question", "question\ud800"),
   ]) {
@@ -107,7 +108,7 @@ test("invalid inputs and partial starts leave no runs, instances or success even
   const { store, processId } = setup();
   try {
     const before = store.listEvents(0, 1_000).length;
-    for (const value of ["not JSON", "{}", input().replace("{", '{"question":"Другая задача",'),
+    for (const value of ["not JSON", "{}", duplicateReportMember(input(), '"question":"Другая задача"'),
       JSON.stringify({ ...JSON.parse(input()), question: false })]) {
       assert.throws(() => store.startProcess(processId, { input: value }), /Контракт входных данных/);
     }
@@ -156,7 +157,7 @@ for (const boundary of ["queued", "leased", "approval"] as const) {
       const lease = boundary === "leased" ? store.leaseNext(node)! : null;
       // An old coordinator accepted a duplicate key and left the process in flight.
       store.db.prepare("UPDATE runs SET input = ? WHERE id = ?")
-        .run(input().replace("{", '{"question":"private",'), runId);
+        .run(duplicateReportMember(input(), '"question":"private"'), runId);
       if (boundary === "approval") {
         const [pending] = store.getOverview().approvals as Array<{stageId: string}>;
         store.decideApproval(pending!.stageId, true);
