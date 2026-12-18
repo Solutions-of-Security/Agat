@@ -75,7 +75,7 @@ import { BUSINESS_REPORT_EVAL_PROFILE, BusinessReportEvalError, normalizeReportE
 import { BUSINESS_REPORT_EVAL_IMPORT_PROFILE, normalizeReportEvalImport, reportEvalDatasetId, type BusinessReportEvalImportReceipt } from "./business-report-eval-import.js";
 import { rankKnowledgeCandidates } from "./knowledge-ranking.js";
 import { renderProcessTemplate } from "./process-expressions.js";
-import { processFormOutput, validateProcessFormData } from "./process-forms.js";
+import { ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { createToken, hashToken, tokensEqual } from "./security.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
@@ -12104,7 +12104,7 @@ export class AgatStore {
     },
   ): Record<string, unknown> | null {
       if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
-      const processInput = input.input.trim();
+      let processInput = input.input.trim();
       if (!processInput) throw new Error("Входные данные процесса обязательны");
       if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
       checkStoredText(processInput, "Входные данные процесса");
@@ -12167,7 +12167,12 @@ export class AgatStore {
           throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
         }
       }
-      const inputContract = graph.nodes.find((node) => node.type === "start")?.config.inputContract;
+      const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
+      const inputContract = startConfig?.inputContract;
+      if (startConfig?.inputForm !== undefined) {
+        if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без вложений");
+        processInput = processStartFormInput(startConfig.inputForm, processInput);
+      }
       const inputReceipt = inputContract === undefined ? null : (() => {
         const contract = normalizeBusinessInputContract(inputContract);
         if (input.startNodeId) throw new BusinessInputValidationError("partial_start_not_allowed");
@@ -12275,13 +12280,16 @@ export class AgatStore {
           });
         }
         const tokenId = randomUUID();
+        // A submitted form is the start node's output. Ordinary free-text
+        // starts keep the old null output and the existing trace format.
+        const initialOutput = requestedStartNodeId || startConfig?.inputForm ? processInput : null;
         this.db.prepare(`
           INSERT INTO process_tokens(
             id, instance_id, parent_token_id, fork_node_id, branch_edge_id,
             current_node_id, last_output, status, created_at, updated_at
           ) VALUES (?, ?, NULL, NULL, NULL, ?, ?, 'active', ?, ?)
-        `).run(tokenId, instanceId, start.id, requestedStartNodeId ? processInput : null, timestamp, timestamp);
-        this.advanceProcessToken(instanceId, tokenId, start.id, requestedStartNodeId ? processInput : null);
+        `).run(tokenId, instanceId, start.id, initialOutput, timestamp, timestamp);
+        this.advanceProcessToken(instanceId, tokenId, start.id, initialOutput);
       }
       return this.getProcessInstance(instanceId, project)!;
     } catch (error) {
@@ -12508,7 +12516,7 @@ export class AgatStore {
       kind: "passthrough",
       runId: null,
       status: "completed",
-      output: testInput,
+      output: node.type === "start" && node.config.inputForm ? processStartFormInput(node.config.inputForm, testInput) : testInput,
       branch: node.type === "start" ? "default" : null,
     };
   }
@@ -18022,7 +18030,13 @@ export class AgatStore {
   // Old coordinators also accepted duplicate keys in structured answers. Only
   // completed contract steps are JSON here. Ordinary drafts must stay text.
   private storedContractFailure(runId: string, graph: ProcessGraph, input: string): string | null {
-    const contract = graph.nodes.find(node => node.type === "start")?.config.inputContract;
+    const start = graph.nodes.find(node => node.type === "start")?.config;
+    if (start?.inputForm !== undefined) {
+      try {
+        if (processStartFormInput(start.inputForm, input) !== input) return "Данные формы запуска изменились. Создайте новый запуск.";
+      } catch { return "Не удалось проверить форму запуска. Создайте новый запуск."; }
+    }
+    const contract = start?.inputContract;
     if (contract !== undefined) {
       try { validateBusinessReportInput(input, contract); }
       catch (error) {
@@ -18904,7 +18918,16 @@ export class AgatStore {
     const position = this.nextStagePosition(runId);
     const timestamp = nowIso();
     const stageId = randomUUID();
-    const childInput = renderProcessTemplate(node.config.subprocessInputTemplate ?? "{{ lastOutput }}", context);
+    // A JSON escape in valid parent output can become a non-storable
+    // character here. Keep the completed parent stage even if input fails.
+    let childInput: string;
+    try {
+      childInput = renderProcessTemplate(node.config.subprocessInputTemplate ?? "{{ lastOutput }}", context);
+      checkStoredText(childInput, "Вход дочернего процесса");
+    } catch {
+      this.triggerProcessFailure(instanceId, runId, `Шаг «${node.name}»: некорректный вход дочернего процесса`, "failed");
+      return;
+    }
     if (!childInput.trim() || childInput.trim().length > 100_000) {
       this.triggerProcessFailure(
         instanceId,
@@ -18941,7 +18964,7 @@ export class AgatStore {
         },
       );
     } catch (error) {
-      if (!(error instanceof BusinessInputValidationError || error instanceof IncompatibleServerModel)) throw error;
+      if (!(error instanceof BusinessInputValidationError || error instanceof ProcessStartFormError || error instanceof IncompatibleServerModel)) throw error;
       this.triggerProcessFailure(instanceId, runId, error.message, "failed");
       return;
     }

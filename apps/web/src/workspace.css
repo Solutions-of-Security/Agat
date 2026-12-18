@@ -11,6 +11,15 @@
 .process-form-builder__preview > summary { cursor: pointer; font-size: 13px; }
 .process-form-builder__preview .process-human-form { margin-top: 16px; }
 .process-form-builder code { overflow-wrap: anywhere; font-size: 11px; }
+.process-dialog .dialog-head > div { min-width: 0; overflow-wrap: anywhere; }
+.process-dialog .dialog-head > button { flex-shrink: 0; }
+.run-dialog.process-start-preview { max-height: calc(100dvh - 32px); padding: 20px; }
+.process-start-preview .dialog-head { margin-bottom: 16px; gap: 12px; }
+.process-start-preview .process-start-example { margin-bottom: 16px; }
+.process-start-form { min-width: 0; margin-bottom: 16px; }
+.process-start-example { margin-top: 12px; border-left: 3px solid var(--accent); padding: 0 12px; }
+.process-start-example summary { cursor: pointer; color: var(--text); font-size: 14px; font-weight: 600; padding: 10px 0; }
+.process-start-example p { margin: 0; padding: 4px 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .process-human-form { min-width: 0; width: 100%; margin: 0 0 16px; padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .process-human-form legend { padding: 0 6px; color: var(--text); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .process-human-form > p { margin: 0 0 16px; color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }

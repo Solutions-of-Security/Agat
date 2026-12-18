@@ -1,8 +1,9 @@
 import { useId } from "react";
 import type { ProcessApprovalForm, ProcessFormData } from "../types";
 
-export function ProcessFormFields({ form, values, errors = {}, disabled = false, onChange }: {
+export function ProcessFormFields({ form, values, errors = {}, disabled = false, onChange, defaultTitle = "Данные для продолжения" }: {
   form: ProcessApprovalForm;
+  defaultTitle?: string;
   values: ProcessFormData;
   errors?: Record<string, string>;
   disabled?: boolean;
@@ -11,7 +12,7 @@ export function ProcessFormFields({ form, values, errors = {}, disabled = false,
   const prefix = useId();
   return (
     <fieldset className="process-human-form" disabled={disabled}>
-      <legend>{form.title || "Данные для продолжения"}</legend>
+      <legend>{form.title || defaultTitle}</legend>
       {form.description ? <p>{form.description}</p> : null}
       {form.fields.map((field, index) => {
         const id = `${prefix}-${index}`;

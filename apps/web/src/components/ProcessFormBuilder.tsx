@@ -1,15 +1,20 @@
-import { useState } from "react";
-import { formDefinitionIssues, formFieldLabels } from "../processForms";
-import type { ProcessApprovalForm, ProcessFormData, ProcessFormField, ProcessFormFieldType } from "../types";
+import { useId, useRef, useState } from "react";
+import { Icon } from "./Icon";
+import { formDefinitionIssues, formFieldLabels, prepareStartForm } from "../processForms";
+import type { ProcessStartForm, ProcessFormData, ProcessFormField, ProcessFormFieldType } from "../types";
 import { ProcessFormFields } from "./ProcessFormFields";
 
-export function ProcessFormBuilder({ form, onChange }: { form: ProcessApprovalForm | undefined; onChange: (form: ProcessApprovalForm | undefined) => void }) {
+export function ProcessFormBuilder({ form, onChange, start = false }: {
+  form: ProcessStartForm | undefined;
+  onChange: (form: ProcessStartForm | undefined) => void;
+  start?: boolean;
+}) {
   const [previewValues, setPreviewValues] = useState<ProcessFormData>({});
   function addField() {
     const fields = form?.fields ?? [];
     let number = fields.length + 1;
     while (fields.some((field) => field.id === `field${number}`)) number++;
-    onChange({ title: form?.title ?? "", description: form?.description ?? "", fields: [...fields, { id: `field${number}`, label: "Новое поле", type: "text", required: false }] });
+    onChange({ ...form, title: form?.title ?? "", description: form?.description ?? "", fields: [...fields, { id: `field${number}`, label: "Новое поле", type: "text", required: false }] });
   }
   function update(index: number, patch: Partial<ProcessFormField>) {
     if (form) onChange({ ...form, fields: form.fields.map((field, itemIndex) => itemIndex === index ? { ...field, ...patch } : field) });
@@ -22,11 +27,19 @@ export function ProcessFormBuilder({ form, onChange }: { form: ProcessApprovalFo
   }
   return (
     <section className="process-form-builder" aria-label="Конструктор формы">
-      <h3>Форма для человека</h3>
-      <p className="process-field-help">Соберите поля, которые оператор заполнит перед продолжением процесса.</p>
+      <h3>{start ? "Форма запуска" : "Форма для человека"}</h3>
+      <p className="process-field-help">{start
+        ? "Соберите поля для запуска. Первый шаг получит ответы в виде JSON. Форма заменяет свободный ввод и вложения."
+        : "Соберите поля, которые оператор заполнит перед продолжением процесса."}</p>
       {form ? <>
         <label className="field"><span>Заголовок формы</span><input maxLength={160} value={form.title} onChange={(event) => onChange({ ...form, title: event.target.value })} /></label>
         <label className="field"><span>Описание формы</span><textarea rows={2} maxLength={2_000} value={form.description} onChange={(event) => onChange({ ...form, description: event.target.value })} /></label>
+        {start && <label className="field"><span>Пример результата</span>
+          <textarea rows={3} maxLength={2_000} value={form.resultExample ?? ""}
+            placeholder="Например, проверено 7 строк заявки А"
+            onChange={event => onChange({...form, resultExample: event.target.value})} />
+          <small>Используйте вымышленные данные. Пример виден читателям проекта.</small>
+        </label>}
         {form.fields.map((field, index) => (
           <fieldset className="process-form-builder__field" key={index}>
             <legend>Поле {index + 1}</legend>
@@ -45,16 +58,54 @@ export function ProcessFormBuilder({ form, onChange }: { form: ProcessApprovalFo
               <button type="button" disabled={index === form.fields.length - 1} onClick={() => move(index, 1)} aria-label={`Переместить поле ${index + 1} вниз`}>↓</button>
               <button type="button" onClick={() => onChange({ ...form, fields: form.fields.filter((_, itemIndex) => itemIndex !== index) })}>Удалить поле {index + 1}</button>
             </div>
-            <small className="process-field-help">Ответ: <code>{`{{ json.form.${field.id} }}`}</code></small>
+            <small className="process-field-help">{start ? "В первом шаге" : "Ответ"} <code>{start ? `{{ json.${field.id} }}` : `{{ json.form.${field.id} }}`}</code></small>
           </fieldset>
         ))}
         {formDefinitionIssues(form).map((issue, index) => <p className="process-human-form__error" key={index}>{issue}</p>)}
       </> : null}
       <div className="process-form-builder__actions">
-        <button className="process-inline-action" type="button" disabled={(form?.fields.length ?? 0) >= 20} onClick={addField}>Добавить поле</button>
+        <button className="process-inline-action" type="button" disabled={(form?.fields.length ?? 0) >= 20} onClick={addField}>{start && !form ? "Добавить форму запуска" : "Добавить поле"}</button>
         {form ? <button className="process-inline-action" type="button" onClick={() => onChange(undefined)}>Убрать форму</button> : null}
       </div>
-      {form?.fields.length ? <details className="process-form-builder__preview"><summary>Предпросмотр формы</summary><ProcessFormFields form={form} values={previewValues} onChange={setPreviewValues} /></details> : null}
+      {form?.fields.length ? start
+        ? <StartFormPreview form={form} />
+        : <details className="process-form-builder__preview">
+            <summary>Предпросмотр формы</summary>
+            <ProcessFormFields form={form} values={previewValues} onChange={setPreviewValues} />
+          </details>
+      : null}
     </section>
   );
+}
+
+function StartFormPreview({form}: {form: ProcessStartForm}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const [values, setValues] = useState<ProcessFormData>({});
+  const prepared = prepareStartForm(form, values);
+  return <>
+    <button type="button" className="button button--secondary" disabled={formDefinitionIssues(form).length > 0}
+      onClick={() => { dialog.current?.showModal(); dialog.current?.scrollTo(0, 0); }}>
+      Предпросмотр формы
+    </button>
+    <dialog ref={dialog} className="run-dialog process-dialog process-start-preview" aria-labelledby={title}
+      onClose={() => setValues({})}>
+      <div className="dialog-head">
+        <div>
+          <h2 id={title}>Предпросмотр формы</h2>
+          <p>Ответы не сохраняются. Процесс не запустится.</p>
+        </div>
+        <button type="button" className="icon-button" aria-label="Закрыть предпросмотр" onClick={() => dialog.current?.close()}>
+          <Icon name="close" />
+        </button>
+      </div>
+      <ProcessFormFields form={form} defaultTitle="Входные данные" values={values} errors={prepared.visibleErrors} onChange={setValues} />
+      {prepared.tooLong && <p className="form-error" role="alert">Сократите ответы. Форма вместе с разметкой превышает 100 000 символов.</p>}
+      {form.resultExample && <div className="process-start-example">
+        <strong>Пример результата</strong>
+        <p>{form.resultExample}</p>
+      </div>}
+      <button type="button" className="button button--secondary" onClick={() => dialog.current?.close()}>Вернуться к настройке</button>
+    </dialog>
+  </>;
 }

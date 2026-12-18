@@ -1,4 +1,4 @@
-import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType } from "./types";
+import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType, ProcessVersionDocument } from "./types";
 
 export const formFieldLabels: Record<ProcessFormFieldType, string> = {
   text: "Текст", textarea: "Многострочный текст", number: "Число", date: "Дата", select: "Список выбора", checkbox: "Флажок",
@@ -14,6 +14,9 @@ export function formDefinitionIssues(form: ProcessApprovalForm): string[] {
     }
     keys.add(field.id);
     if (!field.label.trim()) issues.push(`задайте название поля «${field.id}».`);
+    if (field.type === "select" && field.options?.some(option => option.trim().length > 200)) {
+      issues.push(`сократите каждый вариант поля «${field.label}» до 200 символов.`);
+    }
     if (field.type === "select" && (!field.options?.length || field.options.length > 50 || field.options.some((option) => !option.trim())
       || new Set(field.options.map((option) => option.trim())).size !== field.options.length)) {
       issues.push(`укажите от 1 до 50 непустых, разных вариантов поля «${field.label}».`);
@@ -49,4 +52,51 @@ export function prepareProcessFormData(form: ProcessApprovalForm, values: Proces
     } else data[field.id] = value;
   }
   return { data, errors };
+}
+
+export function prepareStartForm(form: ProcessApprovalForm, values: ProcessFormData) {
+  const {data, errors} = prepareProcessFormData(form, values);
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      errors[key] = "Введите целое число от −9007199254740991 до 9007199254740991";
+    }
+    if (typeof value === "string" && /[\u0000\uD800-\uDFFF]/u.test(value)) {
+      errors[key] = "Уберите недопустимый символ";
+    }
+  }
+  const encoded = JSON.stringify(data);
+  const tooLong = encoded.length > 100_000;
+  const ready = !tooLong && !Object.keys(errors).length;
+  // Do not announce untouched required fields as errors on opening.
+  const visibleErrors = Object.fromEntries(Object.entries(errors).filter(([key]) => Object.hasOwn(values, key)));
+  return {input: ready ? encoded : "", visibleErrors, tooLong};
+}
+
+// A broken version response must never silently enable free text or files.
+export function readStartFields(document: ProcessVersionDocument, id: string, version: number | "draft") {
+  const graph = document.graph;
+  const ids = graph?.requiredKnowledgeCollectionIds;
+  if (document.processId !== id || document.version !== version || typeof document.name !== "string"
+    || !document.name.trim() || !Array.isArray(graph?.nodes)
+    || (ids !== undefined && (!Array.isArray(ids) || ids.some(key => typeof key !== "string" || !key.trim())))) {
+    throw new Error("Проверьте версию процесса");
+  }
+  const starts = graph.nodes.filter(node => node.type === "start");
+  const config = starts[0]?.config;
+  if (starts.length !== 1 || !config || typeof config !== "object" || Array.isArray(config)
+    || (config.inputTemplate !== undefined && typeof config.inputTemplate !== "string")) {
+    throw new Error("Проверьте настройки стартового шага");
+  }
+  const template = config.inputTemplate ?? "";
+  const schema = config.inputForm;
+  if (schema !== undefined && (!schema || template || config.inputContract !== undefined || graph.dataPolicy
+    || typeof schema.title !== "string" || typeof schema.description !== "string"
+    || (schema.resultExample !== undefined && typeof schema.resultExample !== "string")
+    || !Array.isArray(schema.fields)
+    || schema.fields.some(field => !field || typeof field.id !== "string" || typeof field.label !== "string"
+      || typeof field.type !== "string" || !Object.hasOwn(formFieldLabels, field.type)
+      || typeof field.required !== "boolean" || (field.placeholder !== undefined && typeof field.placeholder !== "string")
+      || (field.options !== undefined && (!Array.isArray(field.options) || field.options.some(option => typeof option !== "string"))))
+    || formDefinitionIssues(schema).length)) throw new Error("Проверьте схему формы");
+  return {schema, template};
 }
