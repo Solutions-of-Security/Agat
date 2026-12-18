@@ -928,7 +928,7 @@ export function createCoordinatorServer(
           result = store.invokeProcessWebhook(publicProcessWebhookId, token, body, idempotencyKey, context);
         } catch (error) {
           const code = error instanceof Error && "code" in error ? error.code : undefined;
-          if (["55P03", "57014", "40001", "40P01", "AGAT_COMMIT_UNKNOWN"].includes(String(code))
+          if (["55P03", "57014", "40001", "40P01", "AGAT_COMMIT_UNKNOWN", "AGAT_COMMIT_ROLLED_BACK"].includes(String(code))
               || (error instanceof Error && error.message === "Query read timeout")) {
             throw new HttpError(503, idempotencyKey?.trim()
               ? "Не удалось подтвердить приём вебхука. Повторите с тем же Idempotency-Key."
@@ -3617,7 +3617,7 @@ export function createCoordinatorServer(
         ? error.status
         : error instanceof A2ATransportError
           ? error.httpStatus
-        : error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN"
+        : error instanceof Error && "code" in error && (error.code === "AGAT_COMMIT_UNKNOWN" || error.code === "AGAT_COMMIT_ROLLED_BACK")
           ? 503
         : 400;
       json(response, status, {

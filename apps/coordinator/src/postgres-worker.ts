@@ -3,6 +3,7 @@ import { parentPort } from "node:worker_threads";
 
 import pg, { type Pool, type PoolClient, type QueryResult } from "pg";
 import { POSTGRES_RESPONSE_HEADER_BYTES as RESPONSE_HEADER_BYTES } from "./postgres-response-buffer.js";
+import { commitPostgres } from "./postgres-commit.js";
 import { KnowledgeCandidateRanker, type KnowledgeRankingOptions } from "./knowledge-ranking.js";
 
 interface AccessScope {
@@ -389,13 +390,10 @@ async function executeScoped(
     transactionScope = null;
     let failed = false;
     try {
+      if (transactionControl === "COMMIT") return await commitPostgres(client);
       return await client.query(transactionControl);
     } catch (error) {
       failed = true;
-      if (transactionControl === "COMMIT") {
-        throw Object.assign(new Error("Исход PostgreSQL COMMIT неизвестен; проверьте сохранённый результат перед повтором"),
-          { code: "AGAT_COMMIT_UNKNOWN" });
-      }
       throw error;
     } finally {
       client.release(failed || transactionControl === "ROLLBACK");
@@ -408,23 +406,29 @@ async function executeScoped(
   }
   if (scope.kind === "system" && scope.deadline === undefined) return systemPool.query(normalized, params);
   const client = await (scope.kind === "system" ? systemPool : tenantPool).connect();
+  let committing = false;
+  let destroy = false;
   try {
     await client.query("BEGIN READ WRITE");
     await setRemainingTimeout(client, scope);
     await setTenantScope(client, scope);
     const result = await client.query(normalized, params);
     await setRemainingTimeout(client, scope);
-    await client.query("COMMIT");
+    committing = true;
+    await commitPostgres(client);
     return result;
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch {
-      // Preserve the original query error.
+    if (committing) destroy = true;
+    else {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        destroy = true;
+      }
     }
     throw error;
   } finally {
-    client.release();
+    client.release(destroy);
   }
 }
 

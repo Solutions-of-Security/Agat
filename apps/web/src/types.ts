@@ -347,6 +347,7 @@ export interface Run {
     processId: string;
     name: string;
     version: number;
+    result?: {source: "instance"; text?: string};
   } | null;
   stages: Stage[];
 }

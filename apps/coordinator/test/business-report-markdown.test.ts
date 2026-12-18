@@ -71,14 +71,14 @@ test("artifact report format is versioned through BPMN and refuses conflicting m
   assert.throws(() => normalizeProcessGraph(media, new Set(["collector"])), /text\/markdown/);
 });
 
-function setup(directory: string) {
+function setup(directory: string, definition = graph()) {
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: directory });
   store.updateModelRouterPolicy({ enabled: false });
   const collection = store.createKnowledgeCollection({ name: "Report facts", embeddingModel: "embeddinggemma" });
   store.ingestKnowledgeDocument(String(collection.id), { name: "Counts", content: "100 requests then 120 requests." });
   const node = store.registerNode({ name: "report-worker", enrollmentToken: "test", platform: "test", models: ["test-model"], embeddingModels: ["embeddinggemma"] }).id;
   for (let job = store.leaseKnowledgeEmbedding(node); job; job = store.leaseKnowledgeEmbedding(node)) store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map((chunk) => ({ chunkId: chunk.id, embedding: [1, 0] })));
-  const process = store.createProcess({ name: "Verified Markdown", graph: { ...graph(), requiredKnowledgeCollectionIds: [String(collection.id)] } });
+  const process = store.createProcess({ name: "Verified Markdown", graph: { ...definition, requiredKnowledgeCollectionIds: [String(collection.id)] } });
   store.publishProcess(String(process.id));
   const instance = store.startProcess(String(process.id), { input: "Compare counts" })!;
   const lease = store.leaseNext(node)!;
@@ -86,6 +86,60 @@ function setup(directory: string) {
   store.completeLease(node, lease.leaseId, JSON.stringify(report()));
   const approval = (store.getRun(String(instance.runId))!.stages as Array<{ id: string; status: string }>).find((stage) => stage.status === "waiting_approval")!;
   return { store, instance, approval };
+}
+
+for (const placement of ["branch", "final", "before"] as const) {
+  test(`an approved report in the ${placement} position preserves the intended result after a join`, () => {
+    const definition = graph();
+    definition.nodes.push(
+      {id: "fork", name: "Fork", type: "parallel_fork", position: {x: 100, y: 0}, config: {}},
+      {id: "left", name: "Left", type: "transform", position: {x: 200, y: 200}, config: {template: "left"}},
+      {id: "join", name: "Join", type: "parallel_join", position: {x: 700, y: 0}, config: {forkId: "fork"}},
+    );
+    const edges = [["start", "fork"], ["fork", "left"], ["left", "join"], ["agent", "approval"], ["approval", "artifact"]];
+    if (placement === "branch") {
+      edges.push(["fork", "agent"], ["artifact", "join"], ["join", "end"]);
+    } else if (placement === "before") {
+      // A loop that exits immediately does not create a stage. The root
+      // report remains the last stage but is no longer the terminal value.
+      definition.nodes = definition.nodes.filter(node => node.id !== "left");
+      definition.nodes.push(
+        {id: "loop", name: "Loop", type: "loop", position: {x: 800, y: 200}, config: {
+          condition: {source: "last_output", operator: "contains", value: "never-happens", caseSensitive: false},
+          maxIterations: 1,
+        }},
+        {id: "redo", name: "Redo", type: "transform", position: {x: 900, y: 200}, config: {template: "redo"}},
+      );
+      edges.splice(0, 3, ["start", "agent"], ["artifact", "fork"], ["fork", "join"], ["fork", "loop"],
+        ["loop", "join", "exit"], ["loop", "redo", "repeat"], ["redo", "loop"], ["join", "end"]);
+    } else {
+      definition.nodes.push({id: "right", name: "Right", type: "transform", position: {x: 200, y: 300}, config: {template: "right"}});
+      edges.push(["fork", "right"], ["right", "join"], ["join", "agent"], ["artifact", "end"]);
+    }
+    definition.edges = edges.map(([source, target, branch]) => ({
+      id: source + "-" + target, source: source!, target: target!, branch: branch === "exit" || branch === "repeat" ? branch : "default",
+    }));
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-report-join-"));
+    const {store, instance, approval} = setup(directory, definition);
+    try {
+      store.decideApproval(approval.id, true);
+      const run = store.getRun(String(instance.runId))!;
+      assert.equal(run.status, "completed");
+      const stage = (run.stages as {output: string}[]).at(-1)!;
+      assert.match(stage.output, /^# Внутренний отчёт/);
+      const {result} = run.process as {result?: {text: string}};
+      if (placement === "final") assert.equal(result, undefined);
+      else if (placement === "before") {
+        const expected = ["fork-join", "fork-loop"].map(branch => ({branch, output: JSON.stringify(report())}));
+        assert.deepEqual(JSON.parse(result!.text), expected);
+        const summary = (store.getOverview().runs as {process: {result?: unknown}}[])[0]!;
+        assert.deepEqual(summary.process.result, {source: "instance"});
+        assert.deepEqual(store.getRunTrace(String(instance.runId))!.run.process, run.process);
+      } else assert.deepEqual(JSON.parse(result!.text), [
+        {branch: "fork-left", output: "left"}, {branch: "fork-agent", output: JSON.stringify(report())},
+      ]);
+    } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
 }
 
 for (const mode of ["approve", "reject", "source_changed", "ambiguous_source"] as const) {

@@ -10,6 +10,7 @@ import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import fs from "node:fs";
+import { discardArtifactFile, publishArtifactFile, type ArtifactFile } from "./artifact-file.js";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AuthenticationError } from "./auth.js";
@@ -1487,6 +1488,9 @@ export class AgatStore {
     runAudit(runId: string): Record<string, unknown> | undefined;
   };
   private readonly transactionProcessSpans = new Set<string>();
+  private readonly transactionFiles = new Set<ArtifactFile>();
+  private artifactFailure: Error | null = null;
+  private legacySqliteGuard = false;
 
   constructor(dbPath: string, options: StoreOptions = {}) {
     this.knowledgeSearchMaxCandidates = normalizeKnowledgeSearchMaxCandidates(options.knowledgeSearchMaxCandidates);
@@ -15140,7 +15144,7 @@ export class AgatStore {
       `)
       .all(project) as Row[];
     const inspect = this.queueInspector(project, workerRows, schedulerMode);
-    const runs = runRows.map((run) => this.runDto(run, inspect));
+    const runs = runRows.map((run) => this.runDto(run, inspect, false));
     const events = this.overviewRows(`
       SELECT e.* FROM events e
       LEFT JOIN runs r ON r.id = e.run_id
@@ -17517,10 +17521,13 @@ export class AgatStore {
     };
   }
 
-  private runDto(run: Row, inspect = this.queueInspector(String(run.project_id))): Record<string, unknown> {
+  private runDto(run: Row, inspect = this.queueInspector(String(run.project_id)), includeResult = true): Record<string, unknown> {
     const processInstance = this.db
       .prepare(`
-        SELECT pi.id, pi.process_id, pi.process_version, pi.graph_json, p.name AS process_name
+        SELECT pi.id, pi.process_id, pi.process_version, pi.graph_json, p.name AS process_name,
+          CASE WHEN pi.status = 'completed' AND pi.last_output IS NOT NULL
+            AND EXISTS (SELECT 1 FROM process_join_arrivals j WHERE j.instance_id = pi.id)
+            THEN ${includeResult ? "pi.last_output" : "'available'"} END AS process_output
         FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id
         WHERE pi.run_id = ?
@@ -17529,10 +17536,12 @@ export class AgatStore {
     // Instance graphs stay pinned across draft changes, new publications and retries.
     // Only node labels belong in a run. Never send the graph or node configurations.
     const labels = new Map<string, string>();
+    const reportNodes = new Set<string>();
     if (processInstance) {
       const nodes = parseJson<ProcessGraph | null>(processInstance.graph_json, null)?.nodes;
       if (Array.isArray(nodes)) for (const node of nodes) {
         if (typeof node?.id === "string" && typeof node.name === "string" && node.name.trim()) labels.set(node.id, node.name);
+        if (node?.type === "artifact" && node.config?.reportFormat) reportNodes.add(node.id);
       }
     }
     const snapshots = new Map<string, AgentExecutionSnapshot>();
@@ -17600,6 +17609,20 @@ export class AgatStore {
       });
 
     const dataPolicy = this.dataPolicies.summary(String(run.id));
+    // A join merges token outputs without creating a stage. Use the same
+    // terminal value as result.md and the parent process, including on replay.
+    // A report rendered on the root token after the join is the final
+    // document only if its validated input is still the terminal value.
+    // Control-only branches can join after a report without creating a stage.
+    const lastStage = stages.at(-1);
+    const processResult = !dataPolicy && run.status === "completed" && typeof processInstance?.process_output === "string"
+      && !(lastStage?.kind === "artifact" && reportNodes.has(String(lastStage.processNodeId))
+        && this.db.prepare(`
+          SELECT 1 FROM stages s JOIN process_tokens pt ON pt.id = s.process_token_id
+          JOIN process_instances i ON i.id = pt.instance_id
+          WHERE s.id = ? AND pt.instance_id = ? AND pt.parent_token_id IS NULL
+            AND s.stage_input = i.last_output
+        `).get(String(lastStage.id), String(processInstance.id)));
     const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(parseJson<unknown>(run.knowledge_collection_ids_json, []));
     const waiting = stages.filter(stage => stage.status === "queued");
     const current = waiting[0];
@@ -17638,6 +17661,7 @@ export class AgatStore {
         processId: processInstance.process_id,
         name: processInstance.process_name,
         version: processInstance.process_version,
+        ...(processResult ? {result: {source: "instance", ...(includeResult ? {text: processInstance.process_output} : {})}} : {}),
       } : null,
       stages,
     };
@@ -18419,7 +18443,16 @@ export class AgatStore {
         if (normalizeResultDestination(run.result_destination) === "artifacts") {
           const finalStage = this.db.prepare(`SELECT s.*, r.artifact_path FROM stages s JOIN runs r ON r.id = s.run_id
             WHERE s.run_id = ? AND s.status = 'completed' ORDER BY s.position DESC LIMIT 1`).get(runId) as Row | undefined;
-          if (finalStage) this.persistFinalResultArtifact(finalStage, lastOutput ?? "");
+          if (finalStage) {
+            this.persistFinalResultArtifact(finalStage, lastOutput ?? "");
+          } else if (lastOutput !== null && this.db.prepare(
+            "SELECT 1 FROM process_join_arrivals WHERE instance_id = ? LIMIT 1",
+          ).get(instanceId)) {
+            // Control-only branches can produce a join result without a
+            // stage. Attach it to the run, never synthesize a stage or
+            // export untouched start-form input on an empty path.
+            this.persistFinalResultArtifact({id: null, run_id: runId, artifact_path: run.artifact_path ?? ""}, lastOutput);
+          }
         }
         this.addEvent(runId, null, null, "info", "process.instance.completed", "Процесс завершён", {
           processInstanceId: instanceId,
@@ -19422,7 +19455,7 @@ export class AgatStore {
     let objectKey: string | null = null;
     let objectVersionId: string | null = null;
     let retentionUntil: string | null = null;
-    let filePath: string | null = null;
+    let local: {file: string; temporary: string} | undefined;
 
     if (this.artifactStoreDriver === "s3") {
       if (!this.artifactObjectStore) throw new Error("S3 Artifact Store недоступен");
@@ -19463,21 +19496,16 @@ export class AgatStore {
           fs.mkdirSync(directory, { mode: 0o700 });
         }
       }
-      filePath = path.join(directory, filename);
+      const filePath = path.join(directory, filename);
       const rootPrefix = `${path.resolve(this.artifactsDir)}${path.sep}`;
       if (!path.resolve(filePath).startsWith(rootPrefix)) throw new Error("Путь артефакта вышел за пределы хранилища");
-      const temporaryPath = path.join(directory, `.${filename}.${artifactId}.tmp`);
-      try {
-        fs.writeFileSync(temporaryPath, buffer, { flag: "wx", mode: 0o600 });
-        fs.linkSync(temporaryPath, filePath);
-      } finally {
-        if (fs.existsSync(temporaryPath)) fs.rmSync(temporaryPath, { force: true });
-      }
+      local = {file: filePath, temporary: path.join(directory, `.${filename}.${artifactId}.tmp`)};
     }
 
-    try {
-      this.transaction(() => {
-        this.db.prepare(`
+    this.transaction(() => {
+      try {
+        if (local) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
+        const inserted = this.db.prepare(`
             INSERT INTO artifacts(
               id, run_id, stage_id, name, kind, media_type, relative_path,
               size_bytes, sha256, content_blob, storage_backend, storage_state,
@@ -19506,6 +19534,7 @@ export class AgatStore {
             sourceArtifactId,
             exportKey,
           );
+        if (Number(inserted.changes) !== 1) throw new Error("Метаданные артефакта не записаны");
         this.addEvent(
           String(stage.run_id),
           stage.id === null || stage.id === undefined ? null : String(stage.id),
@@ -19526,14 +19555,13 @@ export class AgatStore {
             retentionUntil,
           },
         );
-      });
-    } catch (error) {
-      if (filePath && fs.existsSync(filePath)) {
-        const status = fs.lstatSync(filePath);
-        if (status.isFile() && !status.isSymbolicLink()) fs.rmSync(filePath);
+      } catch (error) {
+        // SQLite FAIL can leave an inserted row even after a statement
+        // error. A caught inner exception must still abort the outer unit.
+        this.artifactFailure ??= error instanceof Error ? error : new Error("Не удалось сохранить артефакт");
+        throw error;
       }
-      throw error;
-    }
+    });
     return this.artifactDto({ id: artifactId, run_id: String(stage.run_id), stage_id: stage.id ?? null, name, kind, media_type: mediaType, relative_path: relativePath,
       size_bytes: buffer.byteLength, sha256, storage_backend: this.artifactStoreDriver, storage_state: "ready", retention_until: retentionUntil,
       created_at: createdAt, rendering_json: renderingMetadata ? JSON.stringify(renderingMetadata) : null, source_artifact_id: sourceArtifactId });
@@ -19831,34 +19859,79 @@ export class AgatStore {
     }
   }
 
+  private ensureTransactionActive(): void {
+    if (this.db instanceof DatabaseSync && (this.db.isTransaction === false
+      || (this.legacySqliteGuard && !this.db.prepare("SELECT 1 FROM agat_transaction_guard").get()))) {
+      throw new Error("Транзакция SQLite уже завершена");
+    }
+  }
+
   private transaction<T>(callback: () => T, isolation: "default" | "read_committed" = "default"): T {
     const freshReads = isolation === "read_committed" && this.stateStoreDriver === "postgresql";
     if (this.transactionDepth > 0) {
+      if (this.artifactFailure) throw this.artifactFailure;
+      this.ensureTransactionActive();
       if (freshReads && this.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation !== "read committed") {
         throw new Error("Для повторной проверки записи требуется транзакция READ COMMITTED");
       }
       return callback();
     }
+    // Early node:sqlite versions have no isTransaction. A connection-local
+    // marker disappears on automatic rollback, before a nested write can run.
+    const legacy = this.db instanceof DatabaseSync && typeof this.db.isTransaction !== "boolean";
+    if (legacy) this.db.exec("CREATE TEMP TABLE IF NOT EXISTS agat_transaction_guard(active INTEGER); DELETE FROM agat_transaction_guard;");
     this.db.exec(freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
     this.transactionDepth = 1;
     this.transactionProcessSpans.clear();
+    let committing = false;
     try {
+      if (legacy) {
+        this.db.exec("INSERT INTO agat_transaction_guard VALUES(1)");
+        this.legacySqliteGuard = true;
+      }
       const result = callback();
+      if (this.artifactFailure) throw this.artifactFailure;
+      this.ensureTransactionActive();
+      if (legacy) this.db.exec("DELETE FROM agat_transaction_guard");
+      committing = true;
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
       for (const runId of this.transactionProcessSpans) {
         this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
       }
-      try { this.db.exec("ROLLBACK"); }
-      catch (rollbackError) {
-        // A failed COMMIT may already have released a broken connection. Its
-        // unknown outcome must survive the now-impossible rollback attempt.
-        if (!(error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN")) throw rollbackError;
+      const unknown = error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN";
+      // SQLITE_FULL and RAISE(ROLLBACK) may have already rolled back the
+      // entire transaction before we attempted COMMIT.
+      const sqlite = this.db instanceof DatabaseSync && !committing;
+      const endedEarly = sqlite && this.db.isTransaction === false;
+      const acknowledged = committing && this.db.dialect === "postgresql" && error instanceof Error
+        && "code" in error && error.code === "AGAT_COMMIT_ROLLED_BACK";
+      if (!endedEarly && !acknowledged) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch (rollbackError) {
+          // Older node:sqlite versions lack isTransaction.
+          const autoRollback = sqlite && rollbackError instanceof Error && /no transaction is active/.test(rollbackError.message);
+          if (!autoRollback && !unknown) throw rollbackError;
+        }
+      }
+      if (!unknown) for (const publication of this.transactionFiles) {
+        if (this.db instanceof DatabaseSync) {
+          // A callback can commit directly and open a second transaction.
+          // Only remove files when the matching publication is absent.
+          try {
+            if (this.db.prepare("SELECT 1 FROM artifacts WHERE id = ?").get(publication.artifactId)) continue;
+          } catch { continue; }
+        }
+        discardArtifactFile(publication);
       }
       throw error;
     } finally {
       this.transactionProcessSpans.clear();
+      this.artifactFailure = null;
+      this.legacySqliteGuard = false;
+      this.transactionFiles.clear();
       this.transactionDepth = 0;
     }
   }

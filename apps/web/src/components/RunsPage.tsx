@@ -7,6 +7,7 @@ import type { PublishedFormTarget, RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { PublishedFormPicker } from "./PublishedFormPicker";
 import { RunDetail } from "./RunDetail";
+import { runDetailsKey } from "../runProgress";
 import { RunQueue } from "./RunQueue";
 import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
 
@@ -69,7 +70,18 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
         const run = await api.getRun(runId, controller.signal);
         if (controller.signal.aborted) return;
         if (run.id !== runId) throw new Error("Unexpected run");
-        setLoaded({ id: runId, projectId, run });
+        setLoaded(previous => {
+          const known = previous?.id === runId && previous.projectId === projectId ? previous.run : undefined;
+          if (known?.status === "completed" && known.process?.result?.source === "instance") {
+            if (run.status !== "completed" || !run.process || runDetailsKey(projectId, run) !== runDetailsKey(projectId, known)) {
+              return { id: runId, projectId, error: "Данные запуска не соответствуют открытой версии процесса." };
+            }
+            // Crossing the recent-runs boundary can switch to an older replica.
+            if (!run.process.result) return { id: runId, projectId,
+              run: { ...run, process: { ...run.process, result: { source: "instance" } } } };
+          }
+          return { id: runId, projectId, run };
+        });
         if (["completed", "failed", "cancelled"].includes(run.status)) return;
       } catch (error) {
         if (controller.signal.aborted) return;

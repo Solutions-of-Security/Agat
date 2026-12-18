@@ -20,6 +20,7 @@ import { OverviewPage } from "./components/OverviewPage";
 import { ApprovalsPage } from "./components/ApprovalsPage";
 import { ProjectDialog } from "./components/ProjectDialog";
 import { NewProcessDialog, StartProcessDialog } from "./components/ProcessDialogs";
+import { retainResultMarkers } from "./runProgress";
 import { RunsPage } from "./components/RunsPage";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
@@ -155,7 +156,7 @@ export default function App() {
         });
       }
       setRuntimeChange(observeRuntime(projectId, next));
-      setOverview(next);
+      setOverview(previous => retainResultMarkers(previous, next));
       setCheckingLink(false);
       setError(null);
       const route = routeFromLocation();

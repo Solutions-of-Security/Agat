@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyControlJoin } from "./control-join-fixture.js";
 import { verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { execFileSync } from "node:child_process";
@@ -104,6 +105,17 @@ function registerWorker(store: AgatStore): string {
 }
 
 describe("process builder 1.2", () => {
+  it("stores one run-owned result for a join with no stages and its replay", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-control-join-"));
+    const store = new AgatStore(":memory:", {seedDemo: false, artifactsDir: dir});
+    try {
+      verifyControlJoin(store, store);
+    } finally {
+      store.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("forks deterministic tokens, joins every branch once and preserves branch order", () => {
     const store = createStore();
     const process = store.createProcess({ name: "Parallel", graph: parallelGraph() });
@@ -117,8 +129,36 @@ describe("process builder 1.2", () => {
       { branch: "fork-left", output: "left:payload" },
       { branch: "fork-right", output: "right:payload" },
     ]);
-    const arrivals = store.db.prepare("SELECT COUNT(*) AS count FROM process_join_arrivals").get() as { count: number };
+    const details = store.getRun(String(instance.runId))!;
+    const trace = store.getRunTrace(String(instance.runId))!;
+    const snapshot = (store.getOverview().runs as Record<string, unknown>[])[0]!;
+    const result = (run: unknown) => (run as {process: {result?: unknown}}).process.result;
+    assert.deepEqual(result(details), {source: "instance", text: persisted.last_output});
+    assert.deepEqual(result(trace.run), result(details));
+    assert.deepEqual(result(snapshot), {source: "instance"});
+    assert.equal(JSON.stringify(snapshot).includes(JSON.stringify(persisted.last_output)), false);
+    assert.equal(store.getRun(String(instance.runId), "another"), null);
+    const replay = store.replayProcessInstance(String(instance.id), {mode: "safe"})!;
+    assert.deepEqual(result(store.getRun(String(replay.runId))), result(details));
+    const arrivals = store.db.prepare("SELECT COUNT(*) AS count FROM process_join_arrivals WHERE instance_id = ?").get(String(instance.id)) as { count: number };
     assert.equal(arrivals.count, 2);
+  });
+
+  it("uses the final transformation after a join and omits the result while a later approval is pending", () => {
+    const store = createStore();
+    const graph = parallelGraph();
+    graph.edges.at(-1)!.target = "confirm";
+    graph.nodes.push(node("confirm", "approval"), node("summary", "transform", {template: "Итог проверен"}));
+    graph.edges.push({id: "confirm-summary", source: "confirm", target: "summary", branch: "default"},
+      {id: "summary-end", source: "summary", target: "end", branch: "default"});
+    const process = store.createProcess({name: "Approval", graph});
+    store.publishProcess(String(process.id));
+    const instance = store.startProcess(String(process.id), {input: "payload"})!;
+    const result = () => (store.getRun(String(instance.runId))!.process as {result?: unknown}).result;
+    assert.equal(result(), undefined);
+    const [{stageId}] = store.getOverview().approvals as [{stageId: string}];
+    store.decideApproval(stageId, true);
+    assert.deepEqual(result(), {source: "instance", text: "Итог проверен"});
   });
 
   it("rejects a fork branch that can reach end without its paired join", () => {
