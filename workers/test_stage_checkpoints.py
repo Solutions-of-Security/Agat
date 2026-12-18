@@ -37,11 +37,11 @@ def job(*operations, team=False, revision=None, rounds=2):
     return item
 
 
-def run(item, replies, configure=lambda _: None):
+def run(item, replies, configure=lambda _: None, url="http://127.0.0.1:1"):
     client = Mock()
     client.mcp_call.return_value = {"callId": READ["callId"], "status": "completed", "result": READ["result"]}
     configure(client)
-    model = LocalModelClient("http://127.0.0.1:1", "test", coordinator_client=client)
+    model = LocalModelClient(url, "test", coordinator_client=client)
     model._chat = Mock(side_effect=replies)
     execute_lease(client, model, item, "local", False)
     return client, model._chat
@@ -59,7 +59,7 @@ def run_assigned(item, *, edit=lambda x: x, usage=None, enabled=True, window=16_
                  url="http://127.0.0.1:1/v1", expire=False):
     """Use the real graph, client receipt decoder and model usage parser."""
     client = CoordinatorClient("http://127.0.0.1:1", node_token="local")
-    client.checkpoint_capability = {"teamAssignments": 1} if enabled else {}
+    client.checkpoint_capability = {"teamAssignments": 1, "processIntent": 1} if enabled else {}
     for name in ("event", "complete", "fail", "renew", "mcp_call"):
         setattr(client, name, Mock())
     client.complete.return_value = {}
@@ -126,6 +126,7 @@ class Protocol(unittest.TestCase):
                 client.heartbeat(config)
                 client.lease()
                 self.assertEqual("teamAssignments" in client.request.call_args.args[2]["stageCheckpoints"], allowed)
+                self.assertEqual("processIntent" in client.request.call_args.args[2]["stageCheckpoints"], allowed)
             runtimes.return_value = ["single"]
             config.dry_run = False
             client.heartbeat(config)

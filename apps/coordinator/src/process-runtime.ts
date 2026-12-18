@@ -92,7 +92,7 @@ export interface ProcessScheduleSnapshot extends ScheduleEvidence {
 
 export interface ProcessRuntime {
   startProcess(input: DurableProcessStart): Promise<void>;
-  notifyProcess(instanceId: string, reason: string): Promise<void>;
+  notifyProcess(instanceId: string, reason: string, updateId?: string): Promise<void>;
   getProcessSchedule(processId: string, projectId: string): Promise<ProcessScheduleSnapshot | null>;
   upsertProcessSchedule(input: ProcessScheduleInput, expectedEditVersion?: string | null, beforeWrite?: () => number): Promise<ProcessScheduleSnapshot>;
   deleteProcessSchedule(processId: string, projectId: string, beforeWrite?: () => number): Promise<boolean>;
@@ -159,11 +159,11 @@ class TemporalProcessRuntime implements ProcessRuntime {
     }
   }
 
-  async notifyProcess(instanceId: string, reason: string): Promise<void> {
+  async notifyProcess(instanceId: string, reason: string, updateId?: string): Promise<void> {
     const normalizedReason = reason.trim().slice(0, 120) || "state-changed";
     const handle = this.client.workflow.getHandle(workflowId(instanceId));
     try {
-      await handle.executeUpdate("processChangedV1", { args: [normalizedReason] });
+      await handle.executeUpdate("processChangedV1", { args: [normalizedReason], ...(updateId ? { updateId } : {}) });
     } catch {
       // Workflows pinned to a pre-1.0 worker do not expose the acknowledged Update handler.
       await handle.signal("processChanged", normalizedReason);

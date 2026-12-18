@@ -140,7 +140,7 @@ jobs:
         if: startsWith(matrix.suite, 'temporal-')
         env:
           AGAT_TEST_TEMPORAL_FIXTURE_ONLY: "true"
-          AGAT_CI_MIN_PASSED_TESTS: ${{ matrix.suite == 'temporal-rag' && 36 || 16 }}
+          AGAT_CI_MIN_PASSED_TESTS: ${{ matrix.suite == 'temporal-rag' && 37 || 16 }}
           AGAT_CI_TEMPORAL_SUITE: ${{ matrix.suite }}
         run: |
           npm run "fleet:test-${AGAT_CI_TEMPORAL_SUITE}" -- \

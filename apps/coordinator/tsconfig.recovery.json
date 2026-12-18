@@ -16,6 +16,7 @@
     "test/process-intent-journal.test.ts",
     "test/process-intent-inspector.test.ts",
     "test/process-intent-lease.test.ts",
+    "test/process-intent-http.test.ts",
     "test/process-intent-replica.mjs",
     "test/delegation.test.ts",
     "test/a2a-agent.test.ts",

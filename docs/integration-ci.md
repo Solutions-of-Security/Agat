@@ -14,7 +14,7 @@ GitHub Actions. Задание `required` завершается успешно 
 | Задание | Что должно пройти |
 | --- | --- |
 | Keycloak CLI, MCP and API roles | 19 тестов без пропусков, включая пять ролей × три канала и изоляцию двух проектов |
-| integration (temporal-rag) | Не менее 36 тестов без пропусков. Настоящий Temporal, SQLite, Python workers и тестовые ответы LLM/embeddings |
+| integration (temporal-rag) | Не менее 37 тестов без пропусков. Настоящий Temporal, SQLite, Python workers и тестовые ответы LLM/embeddings |
 | integration (temporal-postgres-rag) | Не менее 16 тестов без пропусков. Настоящие Temporal и PostgreSQL, restricted runtime roles и оба embedding транспорта |
 | MLX integration (Metal) | Все три проверки на GPU с `decider-2b`. Отдельный workflow защищённой ветки `main` |
 
@@ -45,7 +45,7 @@ CI выбирает тесты с тестовым inference-сервером. �
 моделями на совместимом macOS. Репортёр CI завершает процесс с ошибкой, если число
 прошедших тестов упало ниже минимума или есть сбои, отмены и пропуски.
 
-В профиле SQLite [семь случаев восстановления этапа](./stage-recovery.md#проверка-потери-подтверждения)
+В профиле SQLite [восемь случаев восстановления этапа](./stage-recovery.md#проверка-потери-подтверждения)
 дополнительно используют настоящий LangGraph и замену процесса. Для
 этих тестов установите зависимости в отдельное окружение Python.
 
@@ -54,7 +54,7 @@ CI выбирает тесты с тестовым inference-сервером. �
 
 ```bash
 python3 -m pip install --requirement workers/requirements.txt
-AGAT_TEST_TEMPORAL_FIXTURE_ONLY=true AGAT_CI_MIN_PASSED_TESTS=36 \
+AGAT_TEST_TEMPORAL_FIXTURE_ONLY=true AGAT_CI_MIN_PASSED_TESTS=37 \
   npm run fleet:test-temporal-rag -- \
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter=./scripts/ci/require-test-results.mjs --test-reporter-destination=stderr
