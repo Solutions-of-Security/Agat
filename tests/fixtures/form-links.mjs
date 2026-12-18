@@ -1,0 +1,25 @@
+// Run the same link contract through the coordinator and the browser validator.
+export const acceptedLink = "HTTPS://пример.рф/Каталог/a%20b?ref=A+b@c#План";
+export const rejectedLinks = [
+  "http://example.org",
+  "https:/example.org",
+  "//example.org/",
+  "a/b",
+  "file:///note",
+  "mailto:work@example.org",
+  "https://",
+  "https:///example.org",
+  "https://user:private-value@example.org/",
+  "https://@example.org",
+  "https://example.org/a b",
+  "https://example.org:80000",
+  "https://example.org/a\\b",
+  "https://example.org/%zz",
+  "https://example.org/\u200D",
+  "https://exam\nple.org",
+  "https://example.org/\u0085",
+  "https://example.org/x\t",
+  "https://example.org/q=%",
+  "https://example.org/<>",
+  " https://example.org/",
+];

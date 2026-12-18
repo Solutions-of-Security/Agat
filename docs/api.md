@@ -88,6 +88,7 @@ SQLite добавляет индекс при открытии.
 
 - SQLite lite: индивидуальный `Authorization: Bearer <personal/API credential>` либо защищённая UI cookie session; roles/projects/scopes проверяются по актуальному principal. Bootstrap, CSRF, rotation/revoke и auth API описаны в [локальных идентичностях](./local-identities.md).
 - Kubernetes dashboard: `Authorization: Bearer <Keycloak access token>`; поддерживается только проверенный RS256 JWT для issuer/client АГАТ.
+- При входе по OIDC поле `oidcAccess` ответа `GET /overview` содержит `subject`, `roles`, `projectIds` и `globalProjectAccess` для текущего запроса. Учитывайте изменения прав после обновления токена. При локальном входе эти данные и `scopes` приходят в `localAccess`. Сервер заново проверяет права при запуске.
 - Активный проект: `X-Agat-Project-Id`; backend проверяет роль и OIDC claim `agat_projects` либо local membership/credential scope.
 - Legacy local mode без OIDC: чувствительные/mutating запросы используют `X-Agat-Admin-Token`.
 - Обычная worker registration: `enrollmentToken` в JSON body.

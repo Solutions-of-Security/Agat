@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {acceptedLink, rejectedLinks} from "../../../tests/fixtures/form-links.mjs";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import React, { createElement } from "react";
@@ -84,4 +85,18 @@ test("the form builder enforces the coordinator's trimmed option limit", () => {
     fields: [{...form.fields[1]!, options: [" " + "Я".repeat(length) + " "]}]});
   assert.deepEqual(withLength(200), []);
   assert.match(withLength(201)[0]!, /до 200/);
+});
+
+test("HTTPS links validate the same way in the start and human forms, without fetching the link", () => {
+  const schema: ProcessApprovalForm = {title: "Источник", description: "", fields: [
+    {id: "source", type: "url", label: "Документ", required: true},
+  ]};
+  const valid = acceptedLink;
+  for (const source of rejectedLinks) {
+    assert.match(prepareProcessFormData(schema, {source}).errors.source!, /HTTPS/);
+    assert.equal(prepareStartForm(schema, {source}).input, "");
+  }
+  assert.equal(prepareStartForm(schema, {}).input, "");
+  assert.deepEqual(prepareProcessFormData(schema, {source: valid}), {data: {source: valid}, errors: {}});
+  assert.equal(prepareStartForm(schema, {source: valid}).input, JSON.stringify({source: valid}));
 });

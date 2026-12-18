@@ -632,6 +632,36 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("shows a published form to another replica independently of the active draft", async () => {
+    const id = randomUUID(), project = "picker-" + id.slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-form-"));
+    const author = store("author-" + id, dir), operator = store("operator-" + id, dir);
+    try {
+      author.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const graph: ProcessGraph = {
+        nodes: [
+          { id: "start", name: "Start", type: "start", position: { x: 0, y: 0 }, config: {
+            inputForm: { title: "Сводка", fields: [{id: "day", label: "День", type: "date", required: true}] },
+          } },
+          { id: "end", name: "End", type: "end", position: { x: 240, y: 0 }, config: {} },
+        ],
+        edges: [{ id: "edge", source: "start", target: "end", branch: "default" }],
+      };
+      const key = String(author.createProcess({name: "Отчёт", graph}, project).id);
+      author.publishProcess(key, project);
+      graph.nodes[0]!.config = {inputTemplate: "Дата"};
+      author.updateProcess(key, {name: "Изменения", graph}, project);
+      const current = () => operator.listProcesses(project).find(row => row.id === key)!;
+      assert.deepEqual(current().publishedForm, {name: "Отчёт", title: "Сводка"});
+      author.publishProcess(key, project);
+      assert.equal(current().publishedForm, undefined);
+      const run = operator.startProcess(key, {version: 1, input: '{"day":"2026-12-18"}'}, project)!;
+      assert.equal(run.processVersion, 1);
+    } finally {
+      await releaseResources(() => author.close(), () => operator.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
   it("serializes process draft saves and publications from two editors without overwriting the winning revision", async () => {
     const suffix = randomUUID().slice(0, 8), project = "draft-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-draft-"));

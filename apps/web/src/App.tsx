@@ -23,7 +23,7 @@ import { RunsPage } from "./components/RunsPage";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { api, ApiError, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
-import { activeProjectId, expireLocalSession, logout, setActiveProjectId } from "./lib/auth";
+import { activeProjectId, expireLocalSession, localSessionAuthenticated, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
 import type {
@@ -71,6 +71,8 @@ export default function App() {
   const [observeRuntime] = useState(createRuntimeObserver);
   const [runtimeChange, setRuntimeChange] = useState<ReturnType<typeof observeRuntime>>(null);
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
+  const [checkingForm, setCheckingForm] = useState(false);
+  const [formTarget, setFormTarget] = useState(() => routeFromLocation().formTarget);
   const [outboundTaskId, setOutboundTaskId] = useState(() => routeFromLocation().outboundTaskId);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => routeFromLocation().runId);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(() => routeFromLocation().approvalId);
@@ -84,7 +86,10 @@ export default function App() {
   const [processDialogOpen, setProcessDialogOpen] = useState(() => new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report");
   const processBeforeLeaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const [createdProcessId, setCreatedProcessId] = useState<string | null>(null);
-  const [startingProcess, setStartingProcess] = useState<ProcessDefinition | null>(null);
+  const processVisit = useRef(0);
+  const [startingProcess, setStartingProcess] = useState<{
+    id: string; publishedVersion: number; projectId: string; openResult: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [runFormError, setRunFormError] = useState<string | null>(null);
@@ -104,7 +109,16 @@ export default function App() {
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
   const refreshSequence = useRef(0);
   const localSubject = useRef<string | null>(null);
+  const oidcSubject = useRef<string | null>(null);
+  const pendingForm = useRef<((next: Overview) => void) | null>(null);
   const discardedDrafts = useRef(new Set<string>());
+
+  useEffect(() => () => {
+    processVisit.current++;
+    refreshSequence.current++;
+    pendingForm.current = null;
+    if (localSubject.current && !localSessionAuthenticated()) window.history.replaceState(null, "", "#overview");
+  }, []);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const sequence = ++refreshSequence.current;
@@ -113,9 +127,16 @@ export default function App() {
     try {
       const next = await api.overview(signal);
       if (stale()) return;
-      const access = next.localAccess;
+      const access = next.localAccess ?? next.oidcAccess;
       if (access) {
-        if (access.subject !== localSubject.current) {
+        if (next.oidcAccess && access.subject !== oidcSubject.current) {
+          closeStartProcessDialog();
+          setUser(null);
+          setOverview(null);
+          setError("Пользователь изменился. Загрузите рабочую область заново.");
+          return;
+        }
+        if (next.localAccess && access.subject !== localSubject.current) {
           // A second tab may have signed in as a different user.
           leaveLocalProject();
           return;
@@ -124,13 +145,14 @@ export default function App() {
           if (!previous || previous.subject !== access.subject) return previous;
           // Keep the SSE subscription when the effective permissions have not changed.
           const same = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every((v, i) => v === b[i]);
-          if (same(previous.roles, access.roles) && same(previous.scopes, access.scopes)
+          if (same(previous.roles, access.roles) && same(previous.scopes, next.localAccess?.scopes)
             && same(previous.projectIds, access.projectIds) && previous.globalProjectAccess === access.globalProjectAccess) return previous;
           return { ...previous, ...access };
         });
       }
       setRuntimeChange(observeRuntime(projectId, next));
       setOverview(next);
+      setCheckingForm(false);
       setError(null);
       const route = routeFromLocation();
       setSelectedRunId((current) => {
@@ -139,8 +161,21 @@ export default function App() {
         if (current && next.runs.some((run) => run.id === current)) return current;
         return next.runs.find((run) => run.status === "running")?.id ?? next.runs[0]?.id ?? null;
       });
+      // SSE and the polling timer may have overtaken a link verification.
+      // Consume a pending click once, on the first non-stale response.
+      const verified = pendingForm.current;
+      pendingForm.current = null;
+      verified?.(next);
     } catch (requestError) {
       if (stale() || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
+      pendingForm.current = null;
+      if (oidcSubject.current && requestError instanceof ApiError && [401, 403].includes(requestError.status)) {
+        closeStartProcessDialog();
+        setUser(null);
+        setOverview(null);
+        setError("Нет доступа к проекту. Проверьте права и повторите вход.");
+        return;
+      }
       if (localSubject.current && requestError instanceof ApiError && requestError.status === 403) {
         // No overview for this project: do not retain its old content or controls.
         leaveLocalProject();
@@ -163,6 +198,7 @@ export default function App() {
         const nextUser = await api.me();
         if (controller.signal.aborted) return;
         localSubject.current = nextUser.authenticationMode === "local" ? nextUser.subject : null;
+        oidcSubject.current = nextUser.authenticationMode === "oidc" ? nextUser.subject : null;
         setUser(nextUser);
         await refresh(controller.signal);
       } catch (requestError) {
@@ -197,6 +233,7 @@ export default function App() {
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setActiveProjectId(projectId);
+    closeStartProcessDialog();
     setCurrentProjectId(projectId);
     setOutboundTaskId(undefined);
     setA2ACreateRequest(0);
@@ -207,7 +244,9 @@ export default function App() {
     setApprovalHistory(false);
     setRunDetailOpen(false);
     const sourceTarget = new URLSearchParams(window.location.hash.split("?")[1]);
-    if (!(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
+    const keepForm = activeView === "runs" && formTarget?.projectId === projectId;
+    if (!keepForm) setFormTarget(undefined);
+    if (!keepForm && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
       window.history.replaceState(null, "", formatAppRoute(activeView));
     }
     setOverview(null);
@@ -255,6 +294,12 @@ export default function App() {
         window.history.replaceState(null, "", "#processes");
         return;
       }
+      closeStartProcessDialog();
+      setFormTarget(route.formTarget);
+      // A same-document visit must not reuse a publication or grant from
+      // before this navigation. Boot or a newer refresh may supersede this one.
+      setCheckingForm(!!route.formTarget);
+      if (route.formTarget && refreshSequence.current) void refresh();
       setActiveView(route.view);
       setOutboundTaskId(route.outboundTaskId);
       setApprovalHistory(route.approvalHistory === true);
@@ -269,7 +314,7 @@ export default function App() {
       window.removeEventListener("hashchange", onHistoryChange);
       window.removeEventListener("popstate", onHistoryChange);
     };
-  }, []);
+  }, [refresh]);
 
   useEffect(() => {
     if (!user || canAccessView(activeView, user.roles)) return;
@@ -295,6 +340,8 @@ export default function App() {
     }
     setRunDetailOpen(false);
     setApprovalHistory(false);
+    pendingForm.current = null;
+    setFormTarget(undefined);
     setActiveView(view);
     setOutboundTaskId(undefined);
     window.history.pushState(null, "", formatAppRoute(view));
@@ -308,6 +355,8 @@ export default function App() {
     setSelectedApprovalId(approvalId);
     setRunDetailOpen(true);
     setApprovalHistory(false);
+    pendingForm.current = null;
+    setFormTarget(undefined);
     setActiveView(view);
     window.history.pushState(null, "", formatAppRoute(view, runId, approvalId));
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -364,9 +413,36 @@ export default function App() {
     setProcessDialogOpen(true);
   }
 
-  function openStartProcessDialog(process: ProcessDefinition) {
+  function closeStartProcessDialog() {
+    pendingForm.current = null;
+    processVisit.current++;
+    setStartingProcess(null);
     setProcessError(null);
-    setStartingProcess(process);
+  }
+
+  function openStartProcessDialog(process: ProcessDefinition, openResult = false) {
+    if (currentProjectId !== activeProjectId()) return;
+    processVisit.current++;
+    setProcessError(null);
+    setStartingProcess({id: process.id, publishedVersion: process.publishedVersion, projectId: currentProjectId, openResult});
+  }
+
+  function openLinkedForm() {
+    if (!formTarget || !user || checkingForm || formTarget.projectId !== currentProjectId) return;
+    const hash = window.location.hash;
+    const visit = ++processVisit.current;
+    setCheckingForm(true);
+    pendingForm.current = next => {
+      if (processVisit.current !== visit || window.location.hash !== hash || next.project?.id !== currentProjectId) return;
+      if (user.authenticationMode === "local" && (!localSessionAuthenticated() || !next.localAccess ||
+        !workspaceCapabilities({...user, ...next.localAccess}).canCreateRuns)) return;
+      if (user.authenticationMode === "oidc" && (!next.oidcAccess ||
+        !workspaceCapabilities({...user, ...next.oidcAccess}).canCreateRuns)) return;
+      const match = next.processes.find(item => item.id === formTarget.processId && item.publishedForm
+        && item.publishedVersion === formTarget.version);
+      if (match) openStartProcessDialog(match, true);
+    };
+    void refresh();
   }
 
   async function createRun(payload: CreateRunRequest) {
@@ -504,16 +580,28 @@ export default function App() {
   }
 
   async function startProcess(payload: StartProcessRequest) {
-    if (!startingProcess) return;
+    if (!startingProcess || !canCreateRuns || startingProcess.projectId !== activeProjectId()
+      || currentProjectId !== startingProcess.projectId || payload.version !== startingProcess.publishedVersion) return;
+    const route = window.location.hash;
+    const visit = processVisit.current;
+    const left = () => visit !== processVisit.current || currentProjectId !== activeProjectId()
+      || (localSubject.current && !localSessionAuthenticated());
     setBusy(true);
     setProcessError(null);
     try {
       const instance = await api.startProcess(startingProcess.id, payload);
+      if (left()) return;
       setStartingProcess(null);
+      if (startingProcess.openResult) {
+        // The details can fetch a run by id even when the overview is slow.
+        if (window.location.hash === route) await openRun(instance.runId);
+        if (!left()) void refresh();
+        return;
+      }
       await refresh();
-      if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
+      if (!left() && window.location.hash === route && !routeFromLocation().runId) setSelectedRunId(instance.runId);
     } catch (requestError) {
-      setProcessError(requestError instanceof Error ? requestError.message : "Не удалось запустить процесс");
+      if (!left()) setProcessError(requestError instanceof Error ? requestError.message : "Не удалось запустить процесс");
     } finally {
       setBusy(false);
     }
@@ -618,7 +706,7 @@ export default function App() {
   const access = workspaceCapabilities(user);
   const { canCreateRuns, canDesign, canManageGlobal, canManageProject } = access;
   const canManageAccess = user.authenticationMode === "local" && user.globalProjectAccess && user.scopes?.includes("admin");
-  const accessibleProjects = user.authenticationMode === "local" && !user.globalProjectAccess
+  const accessibleProjects = (user.authenticationMode === "local" || user.authenticationMode === "oidc") && !user.globalProjectAccess
     ? projects.filter(project => user.projectIds.includes(project.id)) : projects;
   const canViewNodes = canAccessView("nodes", roles);
   // Do not mount a forbidden page or start its requests while the route is being replaced.
@@ -708,6 +796,10 @@ export default function App() {
             <RunsPage
               key={currentProjectId}
               onReportRun={openReportRun}
+              formTarget={checkingForm && formTarget ? null : formTarget}
+              checkingForm={checkingForm && !error}
+              onOpenLinkedForm={user.authenticationMode !== "oidc" || overview.oidcAccess ? openLinkedForm : undefined}
+              onStartProcess={process => openStartProcessDialog(process, true)}
               access={access}
               canSaveReportFacts={access.canDecideApprovals && (!user.local || user.principalKind === "user")}
               mode="runs"
@@ -947,12 +1039,17 @@ export default function App() {
       <StartProcessDialog
         roles={user?.roles ?? []}
         key={startingProcess?.id ?? "closed"}
-        open={startingProcess !== null && (canCreateRuns || startingProcess.publishedVersion === 0)}
+        open={startingProcess?.projectId === currentProjectId && (canCreateRuns || startingProcess.publishedVersion === 0)}
         process={startingProcess}
+        showProcessId={startingProcess?.openResult}
+        shareProjectId={startingProcess?.openResult && overview.project?.id === currentProjectId &&
+          overview.processes.some(process => process.id === startingProcess.id && process.publishedForm
+            && process.publishedVersion === startingProcess.publishedVersion)
+          ? currentProjectId : undefined}
         collections={overview.knowledge.collections}
         busy={busy}
         error={processError}
-        onClose={() => { setStartingProcess(null); setProcessError(null); }}
+        onClose={closeStartProcessDialog}
         onSubmit={(payload) => void startProcess(payload)}
       />
       {error ? <button className="connection-toast" type="button" onClick={() => { setError(null); void refresh(); }}>{error}</button> : null}

@@ -36,6 +36,11 @@ test("author builds and previews an input form, publishes it and runs it without
   await inspector.getByLabel("Тип поля 2").selectOption("select");
   await inspector.getByLabel("Варианты поля 2, по одному в строке").fill("План\nФакт");
   await inspector.getByLabel("Обязательное поле 2").check();
+  await inspector.getByRole("button", {name: "Добавить поле", exact: true}).click();
+  await inspector.getByLabel("Название поля 3").fill("Источник данных");
+  await inspector.getByLabel("Ключ поля 3").fill("source");
+  await inspector.getByLabel("Тип поля 3").selectOption("url");
+  await inspector.getByLabel("Обязательное поле 3").check();
   const show = inspector.getByRole("button", {name: "Предпросмотр формы"});
   await show.click();
   const modal = page.getByRole("dialog", {name: "Предпросмотр формы"});
@@ -45,6 +50,10 @@ test("author builds and previews an input form, publishes it and runs it without
   await preview.getByLabel("Заявка").fill("Только в предпросмотре");
   await expect(preview.getByRole("alert")).toHaveCount(0);
   await preview.getByLabel("Вид данных").selectOption("Факт");
+  await preview.getByLabel("Источник данных").fill("example.org");
+  await expect(preview.getByRole("alert")).toContainText("HTTPS");
+  await preview.getByLabel("Источник данных").fill("https://example.org");
+  await expect(preview.getByRole("alert")).toHaveCount(0);
   await expect(inspector.locator(".process-start-example")).toContainText("А · Факт");
   expect(await inspector.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   expect(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
@@ -61,7 +70,8 @@ test("author builds and previews an input form, publishes it and runs it without
   await expect.poll(() => store.getProcess(id).publishedVersion).toBe(1);
   const saved = store.getProcessVersion(id, 1).graph.nodes.find(node => node.id === "start").config;
   expect(saved.inputForm).toMatchObject({title: "Проверка данных", description: "Укажите номер и вид заявки.", resultExample: "А · Факт",
-    fields: [{id: "request", type: "text", required: true}, {id: "kind", type: "select", options: ["План", "Факт"], required: true}]});
+    fields: [{id: "request", type: "text", required: true}, {id: "kind", type: "select", options: ["План", "Факт"], required: true},
+      {id: "source", type: "url", required: true}]});
   expect(saved.inputTemplate).toBeUndefined();
   expect(JSON.stringify(saved)).not.toContain("Только в предпросмотре");
   await page.goto(base + "/#processes?processId=" + id);
@@ -71,9 +81,30 @@ test("author builds and previews an input form, publishes it and runs it without
   await expect(dialog.getByLabel("Заявка")).toHaveValue("");
   await dialog.getByLabel("Заявка").fill("А");
   await dialog.getByLabel("Вид данных").selectOption("Факт");
+  const link = dialog.getByLabel("Источник данных");
+  await expect(link).toHaveValue("");
+  const maximum = "https://example.org/".padEnd(10_000, "x");
+  const send = dialog.getByRole("button", {name: "Выполнить сейчас"});
+  await link.focus();
+  await page.keyboard.insertText(maximum);
+  await expect(send).toBeEnabled();
+  await page.keyboard.insertText("y");
+  await expect(link).toHaveValue(maximum + "y");
+  await expect(dialog.getByText("Максимум 10000 символов", {exact: true})).toBeVisible();
+  await expect(send).toBeDisabled();
+  await link.fill("");
+  await page.keyboard.insertText("https://example.org/a\nb");
+  await expect(link).toHaveValue("https://example.org/a\nb");
+  await expect(send).toBeDisabled();
+  await link.fill("http://example.org");
+  await expect(dialog.getByRole("button", {name: "Выполнить сейчас"})).toBeDisabled();
+  await expect(link).toHaveAttribute("aria-invalid", "true");
+  const source = "HTTPS://пример.рф/Каталог/a%20b?ref=A+b@c#План";
+  await link.fill(source);
   await dialog.getByRole("button", {name: "Выполнить сейчас"}).click();
   await expect(dialog).toBeHidden();
   const [run] = store.listProcessInstances();
+  expect(JSON.parse(store.getRun(run.runId).input).source).toBe(source);
   expect(store.getRun(run.runId).stages[0].output).toBe("А · Факт");
   expect(errors).toEqual([]);
 });

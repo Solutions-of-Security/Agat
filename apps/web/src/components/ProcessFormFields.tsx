@@ -18,13 +18,22 @@ export function ProcessFormFields({ form, values, errors = {}, disabled = false,
         const id = `${prefix}-${index}`;
         const error = Object.prototype.hasOwnProperty.call(errors, field.id) ? errors[field.id] : undefined;
         const value = Object.prototype.hasOwnProperty.call(values, field.id) ? values[field.id] : undefined;
-        const attributes = { id, required: field.required, "aria-invalid": error ? true as const : undefined, "aria-describedby": error ? `${id}-error` : undefined };
+        const help = field.type === "url" ? `${id}-link` : "";
+        const describedBy = [help, error && `${id}-error`].filter(Boolean).join(" ");
+        const attributes = { id, required: field.required, "aria-invalid": error ? true as const : undefined, "aria-describedby": describedBy || undefined };
         const update = (value: string | boolean) => onChange({ ...values, [field.id]: value });
         return (
           <div className={`process-human-form__field${field.type === "checkbox" ? " process-human-form__field--checkbox" : ""}`} key={index}>
             {field.type === "checkbox" ? <input {...attributes} type="checkbox" checked={value === true} onChange={(event) => update(event.target.checked)} /> : null}
             <label htmlFor={id}>{field.label || "Без названия"}{field.required ? <span title="Обязательное поле"> *</span> : null}</label>
-            {field.type === "textarea" ? (
+            {field.type === "url" ? (
+              <>
+                <textarea {...attributes} rows={2} inputMode="url" autoCapitalize="none" autoComplete="off" spellCheck={false}
+                  placeholder={field.placeholder || "https://"} value={String(value ?? "")}
+                  onChange={event => update(event.target.value)} />
+                <small id={help}>Только HTTPS. Форма передаст адрес как текст. Не вставляйте секретные ссылки.</small>
+              </>
+            ) : field.type === "textarea" ? (
               <textarea {...attributes} rows={4} maxLength={10_000} placeholder={field.placeholder} value={String(value ?? "")} onChange={(event) => update(event.target.value)} />
             ) : field.type === "select" ? (
               <select {...attributes} value={String(value ?? "")} onChange={(event) => update(event.target.value)}>

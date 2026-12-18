@@ -77,7 +77,7 @@ export interface ProcessCondition {
   caseSensitive: boolean;
 }
 
-export type ProcessFormFieldType = "text" | "textarea" | "number" | "date" | "select" | "checkbox";
+export type ProcessFormFieldType = "text" | "textarea" | "number" | "date" | "select" | "checkbox" | "url";
 export type ProcessFormData = Record<string, string | number | boolean>;
 
 export interface ProcessFormField {
@@ -822,6 +822,7 @@ export interface ProcessDefinition {
   draftGraph: ProcessGraph;
   draftRevision: string;
   publishedVersion: number;
+  publishedForm?: {name: string; title: string};
   hasUnpublishedChanges: boolean;
   versions: Array<{ version: number; publishedAt: string }>;
   totalInstances: number;
@@ -1686,6 +1687,7 @@ export interface ModelRegistry {
   }>;
 }
 export interface Overview {
+  oidcAccess?: Pick<AuthUser, "subject" | "roles" | "projectIds" | "globalProjectAccess">;
   localAccess?: Pick<AuthUser, "subject" | "roles" | "scopes" | "projectIds" | "globalProjectAccess">;
   reportPack?: import("./processPacks").ProcessPackInstallation | null;
   reportExampleAllowed?: boolean;

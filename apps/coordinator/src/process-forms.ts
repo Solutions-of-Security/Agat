@@ -2,7 +2,7 @@ import { parseStrictJsonText } from "./strict-json.js";
 import { checkStoredText } from "./stored-text.js";
 import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType } from "./types.js";
 
-const FIELD_TYPES = new Set<ProcessFormFieldType>(["text", "textarea", "number", "date", "select", "checkbox"]);
+const FIELD_TYPES = new Set<ProcessFormFieldType>(["text", "textarea", "number", "date", "select", "checkbox", "url"]);
 const RESERVED_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
 function record(value: unknown, field: string): Record<string, unknown> {
@@ -66,6 +66,19 @@ export function parseProcessFormData(raw: unknown): ProcessFormData {
   return data as ProcessFormData;
 }
 
+// The answer stays a string. Never fetch, resolve or rewrite a submitted URL.
+function isFormLink(value: string): boolean {
+  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@") || /[\s\\<>"\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+    || /%(?![a-f\d]{2})/i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 export function validateProcessFormData(form: ProcessApprovalForm | undefined, raw: unknown): ProcessFormData {
   const data = parseProcessFormData(raw ?? {});
   const fields = form?.fields ?? [];
@@ -86,6 +99,7 @@ export function validateProcessFormData(form: ProcessApprovalForm | undefined, r
       if (field.required && !value) throw new Error(`Подтвердите поле «${field.label}»`);
     } else {
       if (typeof value !== "string") throw new Error(`Поле «${field.label}»: нужна строка`);
+      if (field.type === "url" && !isFormLink(value)) throw new Error(`Поле «${field.label}»: нужна HTTPS-ссылка без логина, пароля и пробелов`);
       if (field.type === "select" && !field.options?.includes(value)) throw new Error(`Поле «${field.label}»: выберите вариант из списка`);
       if (field.type === "date" && (!/^\d{4}-\d{2}-\d{2}$/.test(value)
         || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) {

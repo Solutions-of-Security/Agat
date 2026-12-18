@@ -17775,12 +17775,19 @@ export class AgatStore {
   private processDto(row: Row): Record<string, unknown> {
     const versions = this.db
       .prepare(`
-        SELECT version, published_at
+        SELECT version, published_at, name,
+          CASE WHEN version = ? AND graph_json LIKE '%"inputForm"%' THEN graph_json END AS form_graph
         FROM process_versions
         WHERE process_id = ?
         ORDER BY version DESC
       `)
-      .all(String(row.id)) as Row[];
+      .all(Number(row.published_version), String(row.id)) as Row[];
+    // Only inspect the published version. The text prefilter avoids loading
+    // historical graphs and ordinary graphs. Check the actual start node
+    // before exposing a form, even if an unrelated value said "inputForm".
+    const published = versions.find(item => item.form_graph);
+    const graph = published && parseJson<ProcessGraph>(published.form_graph, {nodes: [], edges: []});
+    const form = graph?.nodes.find(node => node.type === "start")?.config.inputForm;
     return {
       id: row.id,
       name: row.name,
@@ -17790,6 +17797,7 @@ export class AgatStore {
       draftGraph: parseJson<ProcessGraph>(row.draft_graph_json, { nodes: [], edges: [] }),
       draftRevision: processDraftRevision(row),
       publishedVersion: Number(row.published_version),
+      ...(published && form ? {publishedForm: {name: published.name, title: form.title}} : {}),
       hasUnpublishedChanges: Number(row.has_unpublished_changes) === 1,
       versions: versions.map((version) => ({
         version: Number(version.version),

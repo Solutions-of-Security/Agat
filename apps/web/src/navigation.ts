@@ -31,6 +31,28 @@ export interface RoleCapabilities {
   canReplayRuns: boolean;
 }
 
+export interface PublishedFormTarget {
+  projectId: string;
+  processId: string;
+  version: number;
+}
+
+export function publishedFormRoute(target: PublishedFormTarget): string {
+  return "#runs?" + new URLSearchParams({
+    formId: target.processId, projectId: target.projectId, version: String(target.version),
+  }).toString();
+}
+
+function parseFormTarget(params: URLSearchParams): PublishedFormTarget | null {
+  const processId = params.get("formId") ?? "";
+  const projectId = params.get("projectId") ?? "";
+  const version = params.get("version") ?? "";
+  if (params.size !== 3 || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId)
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(processId)
+    || !/^[1-9][0-9]*$/.test(version) || !Number.isSafeInteger(Number(version))) return null;
+  return {projectId, processId, version: Number(version)};
+}
+
 export interface AppRoute {
   view: ViewId;
   runId: string | null;
@@ -38,6 +60,7 @@ export interface AppRoute {
   approvalHistory?: true;
   // Undefined opens the registry. Null keeps an invalid link separate from it.
   outboundTaskId?: string | null;
+  formTarget?: PublishedFormTarget | null;
 }
 
 export const approvalHistoryRoute = "#approvals?history=1";
@@ -96,6 +119,12 @@ export function parseAppRoute(hash: string): AppRoute {
   const [rawView = "", rawRunId, rawApprovalId, ...rest] = hash.split("?", 1)[0]!.replace(/^#\/?/, "").split("/");
   const view = rawView as ViewId;
   const knownView = Object.prototype.hasOwnProperty.call(viewMeta, view) ? view : "overview";
+  if (knownView === "runs" && hash.includes("?")) {
+    const params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+    if (params.has("formId")) {
+      return {view: "runs", runId: null, approvalId: null, formTarget: rawRunId === undefined ? parseFormTarget(params) : null};
+    }
+  }
   if (knownView === "a2a" && hash.includes("?")) {
     const ids = new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).getAll("outbound");
     if (ids.length) {
