@@ -1,20 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { zipSync, strToU8 } from "fflate";
+import { xlsxFixture, xlsxMain as main } from "./knowledge-file-fixtures.js";
 import { AgatStore } from "../src/database.js";
 import { parseKnowledgeFile, normalizeKnowledgeUpload } from "../src/knowledge-files.js";
 import { chunkTabularKnowledgeText, KNOWLEDGE_XLSX_MEDIA_TYPE as XLSX, KNOWLEDGE_CSV_MEDIA_TYPE as CSV } from "../src/knowledge-tables.js";
-
-const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-export function xlsxFixture(cells = '<c r="A1" t="s"><v>0</v></c><c r="B1"><v>120.50</v></c><c r="C1" t="b"><v>1</v></c>', extra: Record<string, string> = {}) {
-  return Buffer.from(zipSync(Object.fromEntries(Object.entries({
-    "xl/workbook.xml": `<workbook xmlns="${main}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Данные" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-    "xl/_rels/workbook.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
-    "xl/sharedStrings.xml": `<sst xmlns="${main}"><si><r><t>Заявки &amp; </t></r><r><t>часы</t></r></si></sst>`,
-    "xl/worksheets/sheet1.xml": `<worksheet xmlns="${main}"><sheetData><row r="1">${cells}</row></sheetData></worksheet>`,
-    ...extra,
-  }).map(([key, value]) => [key, strToU8(value)]))));
-}
 
 test("CSV keeps logical cell addresses, Unicode, BOM, quoted delimiters/newlines and empty rows", async () => {
   const csv = '\ufeffname,value\r\n"two, words","line one\nline two"\r\n\r\n"quote ""yes""",00120\r\n';
@@ -71,6 +60,7 @@ test("XLSX reads every declared sheet in workbook order and identifies hidden sh
     "xl/_rels/workbook.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="x/worksheet" Target="/xl/worksheets/second.xml"/><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
     "xl/worksheets/second.xml": `<worksheet xmlns="${main}"><sheetData><row r="3"><c r="D3" t="inlineStr"><is><t>Hidden evidence</t></is></c></row></sheetData></worksheet>`,
   }), XLSX);
+  assert.ok(parsed.content.includes('"First"!A1 [s] = "Заявки & часы"'));
   assert.ok(parsed.content.indexOf('"First"!A1') < parsed.content.indexOf('"Hidden"!D3'));
   assert.match(parsed.content, /состояние: hidden/);
   assert.ok(parsed.content.includes('"Hidden"!D3 [inlineStr] = "Hidden evidence"'));

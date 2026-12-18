@@ -9,6 +9,7 @@ const MAX_ROWS = 10_000;
 const MAX_COLUMNS = 256;
 const MAX_CELLS = 100_000;
 const MAX_CELL_TEXT = 32_000;
+const MAX_CSV_RECORD_TEXT = 64_000;
 const MAX_TEXT = 2_000_000;
 const MAX_XML = 8 * 1024 * 1024;
 const MAIN_NAMESPACES = new Set(["http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://purl.oclc.org/ooxml/spreadsheetml/main"]);
@@ -83,18 +84,29 @@ export function chunkTabularKnowledgeText(content: string, chunkSize: number, ov
 function csvDelimiter(text: string): string {
   const separators = [",", ";", "\t"];
   let counts = [0, 0, 0]; let quoted = false; let nonempty = false;
-  for (let index = 0; index < Math.min(text.length, 64_000); index++) {
+  // Doubled quotes can move the separator beyond 64k source characters.
+  // The input file is already bounded before decoding.
+  for (let index = 0; index < text.length; index++) {
     const character = text[index]!;
     if (character === '"') {
       nonempty = true;
-      if (quoted && text[index + 1] === '"') index++;
-      else quoted = !quoted;
+      if (quoted && text[index + 1] === '"') { index++; continue; }
+      // In strict CSV, punctuation immediately outside a quoted field
+      // identifies the boundary even when another value contains more commas.
+      const adjacent = text[index + (quoted ? 1 : -1)];
+      if (adjacent && separators.includes(adjacent)) return adjacent;
+      quoted = !quoted;
     } else if (!quoted && (character === "\n" || character === "\r")) {
       if (nonempty) break;
       counts = [0, 0, 0];
     } else {
       if (character.trim()) nonempty = true;
-      if (!quoted) { const separator = separators.indexOf(character); if (separator >= 0) counts[separator]!++; }
+      // Retain the original sample for ambiguous, unquoted input. Counting
+      // the suffix too could move cells when a stored file is reindexed.
+      if (!quoted && index < 64_000) {
+        const separator = separators.indexOf(character);
+        if (separator >= 0) counts[separator]!++;
+      }
     }
   }
   const max = Math.max(...counts);
@@ -109,11 +121,22 @@ export function extractCsv(bytes: Uint8Array) {
   out.append("CSV: адреса обозначают логические строки, включая заголовок и пустые строки. Все значения — текст; формулы не исполняются.\n");
   let row = 0; let width: number | undefined;
   try {
-    parse(text, { bom: true, delimiter: csvDelimiter(text), cast: false, relax_column_count: true,
-      skip_empty_lines: false, max_record_size: 64_000,
+    let recordLength = 0;
+    // TextDecoder has already removed the optional leading UTF-8 BOM.
+    parse(text, { delimiter: csvDelimiter(text), relax_column_count: true,
+      // csv-parse counts the current field in bytes, earlier fields in JS
+      // string units. Keep a coarse byte guard and enforce the exact logical
+      // limit on decoded strings. The identity cast preserves leading zeros.
+      skip_empty_lines: false, max_record_size: MAX_CSV_RECORD_TEXT * 3,
+      cast(value, { index }) {
+        if (index >= MAX_COLUMNS) throw new Error("CSV содержит больше 256 столбцов");
+        if (index === 0) recordLength = 0;
+        recordLength += value.length;
+        if (recordLength > MAX_CSV_RECORD_TEXT) throw new Error("CSV содержит строку длиннее 64 000 символов");
+        return value;
+      },
       on_record(record: string[]) {
         if (++row > MAX_ROWS) throw new Error("CSV содержит больше 10 000 строк");
-        if (record.length > MAX_COLUMNS) throw new Error("CSV содержит больше 256 столбцов");
         const blank = record.length === 1 && record[0] === "";
         if (!blank) {
           width ??= record.length;
@@ -147,11 +170,14 @@ function xml(bytes: Uint8Array | undefined, handlers: { open?: (tag: SaxesTagNS)
 export function extractXlsx(bytes: Uint8Array) {
   if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error("Некорректная сигнатура XLSX");
   let expanded = 0; let entries = 0;
+  const selectedParts = new Set<string>();
   const files = unzipSync(bytes, { filter(file) {
     if (++entries > 2_000) throw new Error("XLSX содержит больше 2000 ZIP-частей");
     if (/vbaproject|macrosheets\/|dialogsheets\//i.test(file.name)) throw new Error("Книги с макросами не поддерживаются. Загрузите XLSX только со значениями");
     if (!["xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/sharedStrings.xml"].includes(file.name)
       && !/^xl\/worksheets\/[A-Za-z0-9_-]+\.xml$/.test(file.name)) return false;
+    if (selectedParts.has(file.name)) throw new Error("Повторная XML-часть XLSX. Сохраните книгу заново");
+    selectedParts.add(file.name);
     expanded += file.originalSize;
     if (file.originalSize > MAX_XML || expanded > 32 * 1024 * 1024) throw new Error("XML-части XLSX превышают допустимый размер");
     return true;
@@ -174,10 +200,14 @@ export function extractXlsx(bytes: Uint8Array) {
   } });
   if (!workbookFound || !sheets.length) throw new Error("В XLSX отсутствуют листы");
   const relations = new Map<string, string>();
+  const relationshipIds = new Set<string>();
   xml(files["xl/_rels/workbook.xml.rels"], { open(tag) {
     if (tag.local !== "Relationship") return;
     const id = attribute(tag, "Id");
-    if (relations.has(id)) throw new Error("Повторный relationship в XLSX");
+    // An ID must identify one target even if an earlier relationship was
+    // external or did not point to a supported worksheet.
+    if (relationshipIds.has(id)) throw new Error("Повторный relationship в XLSX. Сохраните книгу заново");
+    relationshipIds.add(id);
     if (attribute(tag, "TargetMode") === "External") return;
     if (!attribute(tag, "Type").endsWith("/worksheet")) return;
     const target = attribute(tag, "Target");
@@ -185,12 +215,13 @@ export function extractXlsx(bytes: Uint8Array) {
     if (!/^xl\/worksheets\/[A-Za-z0-9_-]+\.xml$/.test(resolved)) throw new Error("Неподдерживаемый путь листа XLSX");
     relations.set(id, resolved);
   } });
+  const unsupportedPhonetics = "Фонетические аннотации XLSX не поддерживаются. Загрузите копию только со значениями";
   const strings: string[] = [];
   if (files["xl/sharedStrings.xml"]) {
     let item: string | null = null; let inText = false; let total = 0;
     xml(files["xl/sharedStrings.xml"], {
       open(tag) { if (MAIN_NAMESPACES.has(tag.uri)) {
-        if (tag.local === "rPh") throw new Error("Фонетические аннотации XLSX не поддерживаются. Загрузите копию только со значениями");
+        if (tag.local === "rPh") throw new Error(unsupportedPhonetics);
         if (tag.local === "si") item = ""; if (tag.local === "t") inText = true;
       } },
       text(value) { if (item !== null && inText) { item += value; total += value.length;
@@ -201,9 +232,12 @@ export function extractXlsx(bytes: Uint8Array) {
   }
   const out = outputBuilder();
   out.append("XLSX: исходные хранимые значения с адресами ячеек. Форматирование и числовые даты не интерпретируются; style — индекс исходного формата.\n");
+  const sheetTargets = new Set<string>();
   for (const sheet of sheets) {
     const target = relations.get(sheet.id);
     if (!target) throw new Error("Лист XLSX отсутствует, внешний или имеет неподдерживаемый тип");
+    if (sheetTargets.has(target)) throw new Error("Разные листы XLSX ссылаются на одни данные. Сохраните книгу заново");
+    sheetTargets.add(target);
     out.append(`Лист ${JSON.stringify(sheet.name)}; состояние: ${sheet.state}.\n`);
     const seen = new Set<string>();
     let cell: { address: string; type: string; style: string; value: string; inline: string } | null = null;
@@ -212,6 +246,7 @@ export function extractXlsx(bytes: Uint8Array) {
       open(tag) {
         if (!MAIN_NAMESPACES.has(tag.uri)) return;
         if (tag.local === "worksheet") worksheetFound = true;
+        if (tag.local === "rPh") throw new Error(unsupportedPhonetics);
         if (tag.local === "f") throw new Error("XLSX содержит формулы; их кэш может быть устаревшим. Загрузите копию только со значениями");
         if (tag.local === "c") {
           const address = attribute(tag, "r");
