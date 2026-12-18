@@ -6,6 +6,7 @@ import type { RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { RunDetail } from "./RunDetail";
 import { RunQueue } from "./RunQueue";
+import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
 
 const ReportSetupDialog = lazy(() => import("./ReportSetupDialog").then(module => ({ default: module.ReportSetupDialog })));
 const ReportLaunchDialog = lazy(() => import("./ReportLaunchDialog").then(module => ({ default: module.ReportLaunchDialog })));
@@ -124,6 +125,7 @@ export function RunsPage({
   if (setup && (!canSetup || setup !== projectId)) setSetup(null);
   const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
+  const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const chatEnabled = canCreateRuns && mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
 
@@ -137,6 +139,8 @@ export function RunsPage({
         <div className="runs-page__tools">
           {pack || canSetup ? <button type="button" className="button button--secondary report-launch__open"
             onClick={() => pack ? setReport({ projectId, pack }) : setSetup(projectId)}>Отчёты</button> : null}
+          {mode === "runs" && overview.counts.publishedProcesses > 0 && <button className="button button--secondary"
+            type="button" onClick={() => setLookup(true)}>Найти событие</button>}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
           {canCreateRuns && mode === "runs" ? (
             <button className="button button--primary page-title__action" type="button" onClick={onCreate}>
@@ -153,6 +157,7 @@ export function RunsPage({
         <ReportLaunchDialog key={projectId} projectId={projectId} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
           onClose={() => setReport(null)} onRun={canStart || undefined} usageEnabled={overview.reportUsageEnabled} />
       </Suspense>}
+      {lookup && mode === "runs" && <WebhookReceiptDialog onSelect={onSelect} onClose={() => setLookup(false)}/>}
       {chatEnabled && chatOpen && <Suspense fallback={<span role="status">Загрузка…</span>}>
         <ChatDialog key={projectId} agents={overview.agents} onClose={() => setChatOpen(false)} onRun={onSelect} />
       </Suspense>}

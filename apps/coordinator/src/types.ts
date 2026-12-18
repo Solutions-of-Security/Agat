@@ -249,6 +249,15 @@ export interface CreateProcessWebhookInput {
   defaultInput?: string;
 }
 
+export type ProcessWebhookReceipt = {
+  kind: "start" | "signal";
+  acceptedAt: string;
+} & (
+  | { outcome: "unmatched" | "unavailable" }
+  | { outcome: "matched"; runId: string; version: number; status: RunStatus;
+      runtime: "database" | "temporal" | "embedded"; temporalObserved: boolean }
+);
+
 export interface DeliverProcessWebhookInput {
   input?: unknown;
   payload?: unknown;
