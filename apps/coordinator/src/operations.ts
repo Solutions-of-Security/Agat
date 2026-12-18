@@ -111,7 +111,18 @@ export const OPERATIONS: readonly Operation[] = [
   operation("knowledge.get", "Read knowledge collections, documents and memory", "GET", "/knowledge", READ_ROLES),
   operation("knowledge.document", "Read a knowledge document", "GET", "/knowledge/documents/:id", READ_ROLES),
   operation("knowledge.export", "Export project knowledge, including full source text", "GET", "/knowledge/export", EXPORT_ROLES),
-  operation("knowledge.save-memory", "Explicitly save project memory", "POST", "/knowledge/memory", EXECUTE_ROLES, {}),
+  operation("knowledge.save-memory", "Explicitly save project memory", "POST", "/knowledge/memory", EXECUTE_ROLES, {
+    oneOf: ["working", "episodic"].map(kind => ({
+      type: "object", additionalProperties: false, required: ["kind", "content"],
+      properties: {
+        kind: {const: kind},
+        content: {type: "string", minLength: 1, maxLength: 20_000,
+          description: "Server requires 1 to 20000 UTF-16 code units after trimming. Supplementary characters count as two units."},
+        agentId: {type: ["string", "null"], maxLength: 100},
+        ...(kind === "working" ? {ttlSeconds: {type: ["integer", "null"], minimum: 60, maximum: 2_592_000, default: 86_400}} : {}),
+      },
+    })),
+  }),
   operation("fleet.get", "Read fleet status and project policy", "GET", "/fleet", READ_ROLES),
   operation("scheduler.update", "Update the global scheduler", "PATCH", "/settings/scheduler", ADMIN_ROLES, {}),
 ];

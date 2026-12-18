@@ -34,6 +34,8 @@ try {
     store.createMcpServer({ name: "Local fixture", namespace: "drill", endpoint: "https://drill.invalid/mcp",
       credentialId: credential.id, enabled: false, defaultPolicy: "approval" });
     const { runId } = completedOfficeReport(store);
+    store.saveMemory({kind: "working", agentId: "collector", ttlSeconds: 86400, content: "Lifetime fixture"});
+    store.saveMemory({kind: "episodic", content: "Original reference"}, secondary);
     store.db.prepare(`UPDATE audit_export_outbox SET attempts = 2, last_failure_code = 'test.retry'
       WHERE event_id = (SELECT min(id) FROM events WHERE run_id = ?)`).run(runId);
   }
@@ -67,8 +69,8 @@ try {
     checkpoint = sha(JSON.stringify(entries[0]));
   }
   let intent = null;
-  if (schema === "44") {
-    if (action === "upgraded") {
+  {
+    if (action === "seed") {
       assert.equal(store.db.prepare("SELECT 1 FROM process_intent_commands").get(), undefined);
       const completed = store.db.prepare(`
         SELECT pi.id AS instance, pi.run_id, s.id AS stage FROM process_instances pi JOIN stages s ON pi.run_id = s.run_id
@@ -83,11 +85,48 @@ try {
     assert.equal(commands.length, 1);
     assert.equal(commands[0].reason, "terminal");
     intent = sha(JSON.stringify(commands[0]));
+  }
+  const note = store.db.prepare(`SELECT id, project_id, agent_id, kind, content_sha256, expires_at
+    FROM memory_entries WHERE project_id='default' AND content='Lifetime fixture'`).get();
+  assert.equal(note.kind, "working");
+  assert.equal(note.agent_id, "collector");
+  assert.ok(note.expires_at);
+  const reference = () => store.db.prepare("SELECT * FROM memory_entries WHERE project_id=?").all(secondary);
+  let history = null;
+  if (schema === "44") {
+    assert.equal(store.db.prepare("SELECT to_regclass('public.memory_entry_history') AS name").get().name, null);
+    assert.deepEqual(reference().map(row => row.content), ["Original reference"]);
   } else {
-    assert.equal(store.db.prepare("SELECT to_regclass('public.process_intent_commands') AS name").get().name, null);
+    const previous = reference()[0];
+    if (action === "upgraded") {
+      assert.equal(previous.content, "Original reference");
+      assert.equal(previous.writer_ref, "legacy");
+      assert.equal(previous.entry_version, 1);
+      assert.equal(previous.lineage_id, null);
+      assert.equal(store.db.prepare("SELECT 1 FROM memory_entry_history").get(), undefined);
+      const next = randomUUID(), now = new Date().toISOString();
+      // Exercise the storage contract on a stopped synthetic project.
+      store.db.prepare(`INSERT INTO memory_entry_history(project_id,id,kind,writer_ref,created_at,status,closed_at,closed_by,successor_id)
+        VALUES (?,?,'episodic','legacy',?,'superseded',?,'internal',?)`).run(secondary, previous.id, previous.created_at, now, next);
+      store.db.prepare(`UPDATE memory_entries SET id=?,lineage_id=?,entry_version=2,writer_ref='internal',
+        content='Revised reference',content_sha256=?,updated_at=? WHERE id=? AND project_id=?`)
+        .run(next, previous.id, sha("Revised reference"), now, previous.id, secondary);
+    }
+    const rows = reference();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].entry_version, 2);
+    assert.equal(rows[0].content, "Revised reference");
+    const closed = store.db.prepare("SELECT * FROM memory_entry_history").all();
+    assert.equal(closed.length, 1);
+    assert.equal(closed[0].status, "superseded");
+    assert.equal(closed[0].project_id, secondary);
+    assert.equal(closed[0].id, rows[0].lineage_id);
+    assert.equal(closed[0].successor_id, rows[0].id);
+    assert.ok(!JSON.stringify(closed).includes("Original reference"));
+    history = sha(JSON.stringify({closed, rows}));
   }
   const afterUpdate = store.listCredentials(secondary);
-  assert.deepEqual(afterUpdate.map(c => c.name), schema === "44" ? ["After update"] : []);
+  assert.deepEqual(afterUpdate.map(c => c.name), schema === "45" ? ["After update"] : []);
   const content = store.credentialData(credential.id, "default")?.data.apiKey;
   assert.ok(content && content.length === 36, "Не сохранился учебный ключ");
   const rows = store.db.prepare("SELECT id, run_id, sha256, relative_path, storage_backend FROM artifacts WHERE kind = 'process_artifact'").all();
@@ -114,10 +153,10 @@ try {
   assert.match(payload.toString("utf8"), /обращений/);
   assert.ok(existsSync("/data/artifacts/" + artifact.relative_path));
   assert.equal((await api(path, secondary)).status, 404);
-  const digest = sha(JSON.stringify({ projects, events, artifact, credential: credential.id, binding: binding.id, key: sha(content) }));
+  const digest = sha(JSON.stringify({ projects, events, artifact, note, credential: credential.id, binding: binding.id, key: sha(content) }));
   if (action !== "seed") assert.equal(digest, expected);
   console.log(JSON.stringify({ action, schema: Number(schema), digest, events: events.length, bytes: payload.length,
-    checkpoint, intent, marker: afterUpdate[0]?.id ?? null }));
+    checkpoint, intent, history, marker: afterUpdate[0]?.id ?? null }));
 } finally {
   store.close();
 }

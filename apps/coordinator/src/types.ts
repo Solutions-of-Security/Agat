@@ -1265,12 +1265,10 @@ export interface KnowledgePageLocation {
 export type KnowledgeDocumentStatus = "pending" | "indexing" | "ready" | "failed" | "review_required";
 export type MemoryKind = "working" | "episodic";
 
-export interface SaveMemoryInput {
-  kind: MemoryKind;
+export type SaveMemoryInput = {
   content: string;
   agentId?: string | null;
-  ttlSeconds?: number;
-}
+} & ({kind: "working"; ttlSeconds?: number} | {kind: "episodic"; ttlSeconds?: never});
 
 export interface KnowledgeEmbeddingLease {
   dataPolicy?: { version: 1; endpoint: string; model: string };

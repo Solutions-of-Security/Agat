@@ -17,6 +17,8 @@
     "test/process-intent-inspector.test.ts",
     "test/process-intent-lease.test.ts",
     "test/process-intent-http.test.ts",
+    "test/memory-lifecycle.test.ts",
+    "test/memory-schema.test.ts",
     "test/process-intent-replica.mjs",
     "test/delegation.test.ts",
     "test/a2a-agent.test.ts",

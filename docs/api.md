@@ -67,7 +67,7 @@
 Неверные параметры дают 400, конфликт начала даёт 409. Если окно превышает
 лимит снимка, API возвращает 413. Недоступные для проверки данные дают 503.
 Перед запуском на PostgreSQL требуется
-[миграция до схемы 44](./postgresql-migration-job-runtime-role.md#обновление-с-версии-43).
+[миграция до схемы 45](./postgresql-migration-job-runtime-role.md#обновление-с-версии-44).
 
 ## Новые операции в схеме 39
 
@@ -167,7 +167,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/knowledge/documents/:id/review-extraction` | Решение об использовании только текущего извлечённого текста; exact hashes/revision и причина (`admin/designer`), [контракт](./document-extraction-review.md) |
 | `GET` | `/runs/:id/knowledge` | Сохранённые цитаты/provenance результата, project-scoped `{ sources: [...] }` |
 | `DELETE` | `/knowledge/documents/:id` | Удалить document/chunks (`admin/designer`) |
-| `POST` | `/knowledge/memory` | Явно сохранить working/episodic memory (`admin/designer/operator`) |
+| `POST` | `/knowledge/memory` | [Ручное сохранение памяти](./memory-lifecycle.md) (`admin/designer/operator`). `ttlSeconds` допускается только для `working`. В `episodic` даже явный `null` и лишние поля возвращают 400. |
 | `DELETE` | `/knowledge/memory/:id` | Удалить memory (`admin/designer`) |
 | `GET` | `/knowledge/export` | Скачать project JSON (`admin/designer/auditor`) |
 | `GET` | `/processes` | Список процессов с черновиками и опубликованными версиями |
@@ -497,7 +497,7 @@ DOCX отклоняются до создания запуска. Оценка O
 Файловый вход несовместим с `startNodeId` для такой цепочки.
 OCR — до 20 страниц за запуск и до 20 страниц в PDF, требующем OCR.
 Подготовка ограничена 120 секундами, очищенный набор — 25 МиБ, один PDF — 20 МиБ.
-Для PostgreSQL выполните [миграцию схемы v44](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
+Для PostgreSQL выполните [миграцию схемы v45](./postgresql-migration-job-runtime-role.md). SQLite обновляется при открытии.
 
 ```json
 {

@@ -2343,7 +2343,7 @@ export function createCoordinatorServer(
 
       if (request.method === "POST" && pathname === "/api/v1/knowledge/memory") {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
-        const body = await readJson<SaveMemoryInput>(request);
+        const body = await readJson<SaveMemoryInput>(request, JSON_LIMIT_BYTES, true);
         json(response, 201, store.saveMemory(body, auth.projectId));
         return;
       }

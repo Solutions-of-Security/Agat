@@ -2,9 +2,35 @@
 
 ## Решение и граница
 
-DDL-free boundary введена schema v21 и сохраняется в текущей schema v44. PostgreSQL schema применяется только отдельной migration Job. Coordinator runtime больше не выполняет `CREATE`, `ALTER`, policy/trigger installation или grants при startup: он подключается DDL-free system role, проверяет immutable catalog manifest, privilege boundary и успешный connection admission marker, затем выполняет только application DML.
+DDL-free boundary введена schema v21 и сохраняется в текущей schema v45. PostgreSQL schema применяется только отдельной migration Job. Coordinator runtime больше не выполняет `CREATE`, `ALTER`, policy/trigger installation или grants при startup: он подключается DDL-free system role, проверяет immutable catalog manifest, privilege boundary и успешный connection admission marker, затем выполняет только application DML.
 
 Этот этап сам по себе не объявляет локальный PostgreSQL multi-AZ. Следующий этап добавил отдельный [managed PostgreSQL resilience contract](./managed-postgresql-resilience.md), не меняя migration/runtime role boundary.
+
+## Обновление с версии 44
+
+Схема 45 (`agat-memory-history-v45`) сохраняет область, сроки и текст существующей
+[памяти](./memory-lifecycle.md). В `memory_entries` добавлены три поля.
+У старых записей `entry_version = 1`, `lineage_id IS NULL` и
+`writer_ref = 'legacy'`. Началом цепочки служит собственный идентификатор
+первой записи. Новый индекс допускает одну действующую запись на цепочку
+в проекте. В `memory_entry_history` сохраняются метаданные закрытых версий
+без текста или его хеша. Доступ ограничен проектом через RLS.
+
+1. Остановите выдачу работ. Дождитесь завершения активных операций,
+   сверьте внешние действия и остановите все реплики. Сохраните холодную
+   копию, ключ шифрования и образ координатора со схемой 44.
+2. Выполните штатную задачу миграции PostgreSQL и дождитесь `passed`
+   для 45. Предусмотрите время на добавление ограничений и построение
+   индекса по активным записям. SQLite обновляется при открытии. Перед
+   переносом между СУБД [подготовьте копию](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
+3. До начала работы проверьте прежнюю область и срок нескольких записей,
+   число записей и отсутствие новых предпочтений. На чистой миграции
+   история закрытых версий пуста. В копии без новых записей все авторы
+   имеют отметку `legacy`.
+4. Для возврата [восстановите базу 44 и соответствующее приложение](./compose-ha-recovery.md).
+   До выдачи работ сверьте исправления, отзывы и удаления после снимка.
+   Старый снимок может содержать уже отозванный текст. Не открывайте к
+   нему доступ без применения этих изменений.
 
 ## Обновление с версии 43
 
@@ -22,7 +48,7 @@ RLS требует совпадения проекта, экземпляра п�
 1. Завершите приём новых заданий, дождитесь завершения активных действий,
    сверьте внешние эффекты и остановите все реплики. Сохраните холодную
    копию базы, ключ шифрования и сборку приложения. Для PostgreSQL выполните
-   штатную задачу миграции. Дождитесь `passed` для 44. SQLite обновляется
+   штатную задачу миграции. При обновлении до текущей версии дождитесь `passed` для 45. SQLite обновляется
    при открытии. Для переноса между СУБД [подготовьте копию](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
 2. Проверьте историю запусков и прежние контрольные точки. На чистом
    обновлении `SELECT count(*) FROM process_intent_commands` под ролью
@@ -44,7 +70,7 @@ RLS требует совпадения проекта, экземпляра п�
    Сверьте незавершённые внешние вызовы. Остановите реплики, сохраните
    холодную копию БД и соответствующую версию приложения.
 2. Выполните штатное задание миграции и дождитесь допуска `passed`
-   для версии 44. Для SQLite [подготовьте копию](./sqlite-postgresql-migration.md#подготовка-sqlite-schema)
+   для версии 45. Для SQLite [подготовьте копию](./sqlite-postgresql-migration.md#подготовка-sqlite-schema)
    с параметром `schemaOnly: true` и проверьте `PRAGMA user_version`.
    Этапы из схемы 42 сохраняют исходную историю и начинают без контрольной точки.
 3. Восстановление [проверяется на двух копиях](./compose-ha-recovery.md).
@@ -92,7 +118,7 @@ SQLite создаёт индекс при открытии базы, если в
    базы, артефактов и используемой конфигурации. Не обслуживайте один контур
    координаторами разных версий. Для Docker Desktop используйте
    [штатное обновление с перерывом](./kubernetes-docker-desktop.md).
-3. Выполните отдельную миграцию PostgreSQL и дождитесь `passed` для схемы 44.
+3. Выполните отдельную миграцию PostgreSQL и дождитесь `passed` для схемы 45.
    Для SQLite откройте [копию в режиме подготовки схемы](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
    После обновления запустите только совместимые реплики и дождитесь
    [проверки каталогов](./mcp-gateway.md#проверка-каталога).
@@ -113,7 +139,7 @@ SQLite создаёт индекс при открытии базы, если в
 1. Сохраните согласованную копию и остановите записывающие процессы.
    В PostgreSQL остановите реплики и запустите штатную migration Job.
    Она снимает ограничения `processes_name_key` и `credentials_name_key`
-   под блокировкой. При переходе сразу на текущую версию дождитесь статуса допуска `passed` для версии 44.
+   под блокировкой. При переходе сразу на текущую версию дождитесь статуса допуска `passed` для версии 45.
 2. При работе с SQLite [откройте копию в режиме `schemaOnly: true`](./sqlite-postgresql-migration.md#подготовка-sqlite-schema).
    Если есть старые ограничения, Агат в одной транзакции заменит родительские
    таблицы и проверит внешние ключи. Выделите место для копии таблиц,
@@ -174,7 +200,7 @@ Owner rights в PostgreSQL нельзя отнять обычным `REVOKE`, п
 
 | Источник | Версия / дата проверки | Claim scope |
 |---|---|---|
-| `apps/coordinator/src/postgres-schema-migrator.ts` | текущая schema v44 | exclusive migration, runtime validation, admission finalize |
+| `apps/coordinator/src/postgres-schema-migrator.ts` | текущая schema v45 | exclusive migration, runtime validation, admission finalize |
 | `apps/coordinator/src/postgres-admission.ts` | report schema v1 | connection budget и bounded read-only load probe |
 | `apps/coordinator/src/postgres-worker.ts` | pg 8.23 bridge | фактическая role/ownership validation до первого query |
 | `deploy/k8s/docker-desktop/coordinator-postgres-migration.yaml` | Job v25 | admin bootstrap и schema/admission Jobs |
@@ -198,7 +224,7 @@ Owner rights в PostgreSQL нельзя отнять обычным `REVOKE`, п
 1. Role-bootstrap Job выполняет role changes, ownership transfer, database/schema revokes и grants в одной transaction.
 2. Schema Job берёт отдельный session advisory gate на весь workflow и проверяет отсутствие `ready` coordinator с heartbeat моложе трёх минут.
 3. `agat_migrator` берёт `pg_advisory_xact_lock(867530901)` и применяет весь DDL/backfill/grant contract в одной transaction.
-4. В `agat_schema_migrations` записываются версия `44`, контракт `agat-process-intent-v44` и SHA-256 манифеста. Статус допуска меняется на `pending`.
+4. В `agat_schema_migrations` записываются версия `45`, контракт `agat-memory-history-v45` и SHA-256 манифеста. Статус допуска меняется на `pending`.
 5. Новый runtime connection доказывает отсутствие `CREATE`/ownership/elevated membership, exact DML boundary, validated constraints и совпадение catalog manifest.
 6. Admission probe проверяет capacity и выполняет read-only load; только успешный report hash переводит marker в `passed`.
 7. Финальная runtime validation перечитывает marker. Coordinator startup и Kubernetes init container fail-closed до `passed`.
@@ -260,7 +286,7 @@ npm run fleet:migrate-schema
 1. `agat-artifact-store-bootstrap-v25` создаёт local bucket и включает versioning;
 2. `agat-postgres-role-bootstrap-v25` с admin Secret;
 3. `agat-postgres-schema-v25` только с migration/runtime/tenant URLs;
-4. init-контейнер координатора проверяет последнюю по номеру запись `agat_schema_migrations`. Для schema v44 нужны контракт `agat-process-intent-v44` и `admission_status=passed`. Суффикс v25 относится к имени задания Kubernetes. Более новая схема или чужой контракт с тем же номером блокируют и запуск, и миграцию. Повторное выполнение задания с текущим контрактом допустимо.
+4. init-контейнер координатора проверяет последнюю по номеру запись `agat_schema_migrations`. Для schema v45 нужны контракт `agat-memory-history-v45` и `admission_status=passed`. Суффикс v25 относится к имени задания Kubernetes. Более новая схема или чужой контракт с тем же номером блокируют и запуск, и миграцию. Повторное выполнение задания с текущим контрактом допустимо.
 5. затем обычный rollout coordinator replicas.
 
 Migration/admin credentials не попадают в coordinator Deployment. PostgreSQL NetworkPolicy разрешает database traffic только coordinator и database-migration pods. Полный admission JSON находится в `/tmp/postgres-admission.json` Job pod и должен быть экспортирован в change evidence до следующего rerun; marker и Job log сохраняют его SHA-256.
@@ -294,7 +320,7 @@ bash scripts/compose-ha-up.sh
 | catalog/grant validation | runtime не стартует | сравнить catalog с release, исправлять только migration role |
 | connection budget | load не начинается, marker `pending` | уменьшить replicas/pools или увеличить подтверждённую capacity; rerun |
 | load errors/p99/min operations | marker `pending` | сохранить report, диагностировать endpoint/pool/latency, rerun |
-| process lost после DDL commit до marker pass | текущая schema v44, admission `pending` | безопасно rerun всей Job; coordinator остаётся заблокирован |
+| process lost после DDL commit до marker pass | текущая schema v45, admission `pending` | безопасно rerun всей Job; coordinator остаётся заблокирован |
 | out-of-band DDL после pass | manifest mismatch | incident, diff catalog, утверждённая migration; не обновлять hash вручную |
 
 ## Операции и NFR

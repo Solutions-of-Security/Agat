@@ -1106,6 +1106,63 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps closed memory revisions project-local and enforces a single live revision", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "memory-" + suffix, other = project + "-other";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-memory-pg-"));
+    const owner = store("memory-author-" + suffix, dir);
+    const client = new pg.Client({connectionString: tenantUrl, ssl: false});
+    const scope = async (projectId: string) => {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('agat.current_project_id', $1, true)", [projectId]);
+    };
+    const now = new Date().toISOString();
+    const key = randomUUID();
+    const successor = randomUUID();
+    const insert = (id: string) => client.query(`INSERT INTO memory_entry_history(project_id,id,kind,writer_ref,created_at,
+      status,closed_at,closed_by,successor_id) VALUES ($1,$2,'episodic','legacy',$3,'superseded',$3,'internal',$4)`,
+      [project, id, now, successor]);
+    try {
+      for (const id of [project, other]) owner.createProject({id, name: id, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      await client.connect();
+      await scope(project);
+      await insert(key);
+      const live = (id: string, version: number) => client.query(`INSERT INTO memory_entries(id,project_id,kind,content,
+        content_sha256,created_at,updated_at,lineage_id,entry_version,writer_ref)
+        VALUES ($1,$2,'episodic','current',$3,$4,$4,$5,$6,'internal')`, [id,project,"a".repeat(64),now,key,version]);
+      await live(successor, 2);
+      assert.deepEqual((await client.query("SELECT id,entry_version,status FROM memory_entry_history WHERE id=$1", [key])).rows,
+        [{id: key, entry_version: 1, status: "superseded"}]);
+      await client.query("COMMIT");
+      await scope(project);
+      await assert.rejects(live(randomUUID(), 3), {code: "23505"});
+      await client.query("ROLLBACK");
+      await scope(project);
+      await assert.rejects(live(randomUUID(), 1), {code: "23514"});
+      await client.query("ROLLBACK");
+      await scope(project);
+      await assert.rejects(live("rf-manual", 2), {code: "23514"});
+      await client.query("ROLLBACK");
+      await scope(project);
+      await assert.rejects(client.query("UPDATE memory_entries SET kind='working' WHERE id=$1", [successor]), {code: "23514"});
+      await client.query("ROLLBACK");
+      await scope(project);
+      await assert.rejects(client.query("UPDATE memory_entries SET expires_at='forever' WHERE id=$1", [successor]), {code: "23514"});
+      await client.query("ROLLBACK");
+      await scope(other);
+      for (const sql of ["SELECT id FROM", "DELETE FROM", "UPDATE"]) {
+        const change = sql === "UPDATE" ? " SET closed_at = 'changed'" : "";
+        assert.equal((await client.query(sql + " memory_entry_history" + change + " WHERE id=$1", [key])).rowCount, 0);
+      }
+      await assert.rejects(insert(randomUUID()), {code: "42501"});
+      await client.query("ROLLBACK");
+      assert.equal(owner.db.prepare("SELECT closed_at FROM memory_entry_history WHERE project_id=? AND id=?").get(project, key)?.closed_at, now);
+    } finally {
+      await client.end();
+      await releaseResources(() => owner.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
   it("isolates process intent commands by both instance and stage and removes them with the run", async () => {
     const suffix = randomUUID().slice(0, 8), project = "intent-" + suffix, other = project + "-other";
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-intent-pg-"));

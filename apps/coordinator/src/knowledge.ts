@@ -112,19 +112,30 @@ export function normalizeKnowledgeDocumentInput(
   };
 }
 
+export function normalizeMemoryContent(value: unknown): string {
+  return requiredText(value, "Содержимое памяти", 20_000);
+}
+
 export function normalizeMemoryInput(input: SaveMemoryInput): NormalizedMemoryInput {
+  if (!input || typeof input !== "object" || Array.isArray(input)
+    || Object.keys(input).some(key => !["kind", "content", "agentId", "ttlSeconds"].includes(key))) {
+    throw new Error("Проверьте состав записи памяти");
+  }
   if (input.kind !== "working" && input.kind !== "episodic") {
     throw new Error("Память должна иметь тип working или episodic");
   }
   const agentId = input.agentId === undefined || input.agentId === null || input.agentId === ""
     ? null
     : requiredText(input.agentId, "Идентификатор агента", 100);
+  if (input.kind === "episodic" && input.ttlSeconds !== undefined) {
+    throw new Error("Для записи со сроком хранения выберите working");
+  }
   const ttlSeconds = input.kind === "working"
     ? boundedInteger(input.ttlSeconds, 60, 2_592_000, 86_400, "TTL working memory")
     : null;
   return {
     kind: input.kind,
-    content: requiredText(input.content, "Содержимое памяти", 20_000),
+    content: normalizeMemoryContent(input.content),
     agentId,
     ttlSeconds,
   };
