@@ -91,7 +91,7 @@ const loopbackPolicy: A2AOutboundPolicy = {
 };
 
 describe("A2A 1.4 interoperability", () => {
-  it("delivers one complete paid draft between Agat stores without echoing large history", async () => {
+  async function draftBetweenStores(maxResponseBytes = loopbackPolicy.maxResponseBytes) {
     const peer = createStore();
     const { endpoint, accessToken } = peer.createA2AEndpoint({
       agentId: "collector", inputModes: ["text/plain"], outputModes: ["text/plain"],
@@ -117,7 +117,7 @@ describe("A2A 1.4 interoperability", () => {
       "/agent-card.json", undefined, loopbackPolicy);
     const caller = createStore([card.interfaceUrl]);
     const remote = caller.createA2ARemote({
-      agentCardUrl: card.agentCardUrl, auth: {mode:"bearer", bearerToken: accessToken},
+      agentCardUrl: card.agentCardUrl, auth: {mode:"bearer", bearerToken: accessToken}, maxResponseBytes,
     }, card);
     caller.modelConnections.limits("default", { budgetMicros: 5000, runMicros: 100 }, "owner");
     const connection = caller.modelConnections.create("default", {
@@ -128,6 +128,52 @@ describe("A2A 1.4 interoperability", () => {
     const run = caller.createRun({name:"Draft", input:"я".repeat(99_000), approvalRequired:false,
       agentIds:[String(writer.id)], publicModelContext:[connection.reference + ":1"]});
     const worker = peer.registerNode({enrollmentToken:"", name:"Peer", platform:"test", models:["test-model"]});
+    return {peer, caller, run, worker, polls};
+  }
+
+  it("confirms draft cancellation between Agat stores without returning the input history", async () => {
+    const {caller, peer, run} = await draftBetweenStores(65_536);
+    const shutdown = new AbortController();
+    const pending = runServerModel(caller, shutdown.signal);
+    try {
+      let task = caller.listRecentA2AOutboundTasks()[0];
+      for (let i = 0; !task?.remoteTaskId && i < 200; i++) {
+        await delay(10);
+        task = caller.listRecentA2AOutboundTasks()[0];
+      }
+      assert.ok(task?.remoteTaskId, "draft has no task ID");
+      const dashboard = createCoordinatorServer({
+        ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "",
+        authMode: "legacy", deploymentProfile: "single-user", oidcEnabled: false, mcpEnabled: false,
+        a2aEnabled: true, a2aOutboundEnabled: true, a2aAllowLoopbackOutbound: true, temporalEnabled: false,
+      }, caller);
+      servers.push(dashboard);
+      const url = "http://127.0.0.1:" + await listen(dashboard) + "/api/v1/a2a/remotes/" + task.remoteId +
+        "/outbound-tasks/" + task.id;
+      const cancellation = await fetch(url + ":cancel", {method: "POST"});
+      const body = await cancellation.text();
+      assert.equal(cancellation.status, 200, body.slice(0, 160));
+      assert.equal(JSON.parse(body).outboundTask.state, "TASK_STATE_CANCELED");
+      assert.doesNotMatch(body, /"history"|яяяя/);
+      assert.equal((await pending)?.reason, "lease.failed");
+      const duplicate = await fetch(url + ":cancel", {method: "POST"});
+      assert.equal(duplicate.status, 200);
+      assert.doesNotMatch(await duplicate.text(), /"history"|яяяя/);
+      const confirmed = await fetch(url);
+      assert.equal(confirmed.status, 200);
+      assert.equal((await confirmed.json() as {response: {status: {state: string}}}).response.status.state, "TASK_STATE_CANCELED");
+      assert.equal(peer.db.prepare("SELECT count(*) AS n FROM runs WHERE status = 'cancelled'").get()?.n, 1);
+      assert.equal(caller.getRun(run.id)?.status, "failed");
+      assert.equal(caller.modelConnections.summary("default").spentMicros, 50);
+      assert.equal(caller.listRecentA2AOutboundTasks().length, 1);
+    } finally {
+      shutdown.abort();
+      await pending;
+    }
+  });
+
+  it("delivers one complete paid draft between Agat stores without echoing large history", async () => {
+    const {caller, peer, worker, run, polls} = await draftBetweenStores();
     const shutdown = new AbortController();
     const pending = runServerModel(caller, shutdown.signal);
     try {

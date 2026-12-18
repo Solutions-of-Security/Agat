@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { A2A_PROTOCOL_VERSION, validateA2AOutboundResponse } from "./a2a.js";
 import { discoverA2ARemote, invokeA2ARemote, type A2AOutboundPolicy } from "./a2a-transport.js";
+import { acceptDelegation, delegationDigest, issueDelegation, textDraft } from "./delegation.js";
 import type { AgatStore } from "./database.js";
 import type { PreparedMessage } from "./data-policy.js";
 import { ModelContextError } from "./model-context.js";
@@ -16,7 +17,7 @@ interface DraftBinding {
   skillId?: string;
   tenant?: string | null;
 }
-type DraftLease = { run: { id: string }; stage: { id: string } };
+type DraftLease = { leaseId: string; run: { id: string }; stage: { id: string; attempt: number } };
 type Fields = Record<string, unknown>;
 
 export function supportsDraft(remote: A2ARemoteConnection): boolean {
@@ -98,6 +99,26 @@ function draftText(response: Fields): string {
   return text;
 }
 
+export function checkedDraftResponse(response: Fields, remote: A2ARemoteConnection, taskId: string | null,
+  contextId: string, bearerToken?: string) {
+  validateA2AOutboundResponse(response, { ...remote, inputModes: ["text/plain"], outputModes: ["text/plain"], allowFileArtifacts: false });
+  if (bearerToken && JSON.stringify(response).includes(bearerToken)) throw new Error("Провайдер A2A вернул ключ");
+  const task = response.task as Fields | undefined;
+  if (Object.hasOwn(response, "error") || (task && Object.hasOwn(task,"error"))) invalidDraft();
+  const receivedId = task ? String(task.id) : null;
+  const message = (task ? (task.status as Fields).message : response.message) as Fields | undefined;
+  if ((receivedId && !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,199}$/.test(receivedId)) ||
+      (taskId && taskId !== receivedId) || (task && task.contextId !== contextId) ||
+      (message && (message.contextId !== contextId || message.taskId !== undefined && message.taskId !== receivedId))) {
+    throw new Error("Провайдер A2A вернул чужую задачу или контекст");
+  }
+  if (task?.history !== undefined && (!Array.isArray(task.history) || task.history.length)) invalidDraft();
+  const state = task ? String((task.status as Fields).state) : "TASK_STATE_COMPLETED";
+  const answer = state === "TASK_STATE_COMPLETED" ? draftText(response) : null;
+  if (bearerToken && answer?.includes(bearerToken)) throw new Error("Провайдер A2A вернул ключ");
+  return {receivedId, state, answer};
+}
+
 /** One paid send per stage. The server executor owns the lease, budget and data approval. */
 export async function dispatchA2A(
   store: AgatStore, project: string, c: DraftBinding, lease: DraftLease, draft: PreparedDraft,
@@ -106,6 +127,16 @@ export async function dispatchA2A(
 ): Promise<Answer> {
   const remote = requireA2AAgent(store, project, c);
   if (draft.skillId !== remote.skillId) throw new Error("Подключение A2A изменило навык");
+  const now = Date.now();
+  const assignment = issueDelegation({
+    profile: "agat.text-draft.v1", projectId: project, runId: lease.run.id, stageId: lease.stage.id,
+    binding: delegationDigest(JSON.stringify([remote.id, remote.updatedAt, c.upstream, remote.skillId, remote.tenant])),
+    deadlineMs: now + 90_000, maxHandoffs: 1, maxCostMicros: c.priceMicros, maxTokens: null,
+    memberIds: [remote.id], sourceRefs: [], artifactRefs: [],
+  }, [], {
+    memberId: remote.id, goal: draft.text, attempt: lease.stage.attempt, inputSha256: delegationDigest(draft.text),
+    reservedMicros: c.priceMicros, reservedTokens: null,
+  }, now);
   const auth = store.getA2ARemoteAuth(remote.id, project);
   if (!auth || auth.mode !== remote.authMode || auth.mode === "oauth2_token_exchange") {
     throw new Error("Подключение A2A не допускает делегирование токена пользователя");
@@ -117,6 +148,8 @@ export async function dispatchA2A(
         live.authMode !== auth.mode || store.getA2ARemoteAuth(remote.id, project)?.bearerToken !== auth.bearerToken) {
       throw new Error("Подключение A2A изменилось");
     }
+    signal.throwIfAborted();
+    if (Date.now() >= assignment.deadlineMs) invalidDraft();
   };
   const card = await discoverA2ARemote(remote.agentCardUrl, remote.skillId, policy, { beforeSend: current, signal });
   if (card.cardSha256 !== c.upstream || card.skillId !== remote.skillId || card.interfaceUrl !== c.endpoint ||
@@ -132,39 +165,38 @@ export async function dispatchA2A(
   let localId = "";
   // Reserve immediately before the POST, after DNS validation. A crash after
   // this commit leaves an explicit unknown outcome, never a resubmission.
+  const check = () => { beforeSend(); current(); };
   const reserve = () => {
-    current();
-    beforeSend();
+    check();
     localId = reserveDraft(() => String(store.recordA2AOutboundTask(remote, request, {},
       { subject: "agat:server-models", display: "Agat A2A draft" }, false,
-      { runId: lease.run.id, stageId: lease.stage.id }).id));
+      { runId: lease.run.id, stageId: lease.stage.id, assignment }).id));
+    // The reservation can wait behind another transaction. Check live
+    // authority and the wall clock again just before handing off to HTTP.
+    check();
   };
-  const check = () => { current(); beforeSend(); };
   let response = await invokeA2ARemote(remote, auth, null, "message:send", request, policy, { beforeSend: reserve, signal });
   let taskId: string | null = null;
   let previous = "AGAT_OUTCOME_UNKNOWN";
   for (let attempt = 0; ; attempt++) {
     check();
-    validateA2AOutboundResponse(response, { ...remote, inputModes: ["text/plain"], outputModes: ["text/plain"], allowFileArtifacts: false });
-    if (auth.bearerToken && JSON.stringify(response).includes(auth.bearerToken)) throw new Error("Провайдер A2A вернул ключ");
-    const task = response.task as Fields | undefined;
-    if (Object.hasOwn(response, "error") || (task && Object.hasOwn(task,"error"))) invalidDraft();
-    const receivedId = task ? String(task.id) : null;
-    const message = (task ? (task.status as Fields).message : response.message) as Fields | undefined;
-    if ((receivedId && !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,199}$/.test(receivedId)) ||
-        (taskId && taskId !== receivedId) || (task && task.contextId !== contextId) ||
-        (message && (message.contextId !== contextId || message.taskId !== undefined && message.taskId !== receivedId))) {
-      throw new Error("Провайдер A2A вернул чужую задачу или контекст");
-    }
+    const {receivedId, state, answer} = checkedDraftResponse(response, remote, taskId, contextId, auth.bearerToken);
     taskId = receivedId;
-    const state = task ? String((task.status as Fields).state) : "TASK_STATE_COMPLETED";
-    const answer = state === "TASK_STATE_COMPLETED" ? draftText(response) : null;
-    if (auth.bearerToken && answer?.includes(auth.bearerToken)) throw new Error("Провайдер A2A вернул ключ");
-    store.saveA2ADraftResult(remote, localId, taskId, contextId, state, response, previous);
+    // Normalize only the validated deliverable. A peer's metadata cannot
+    // upgrade the result to a verified claim, authorize tools or set a fee.
+    const pending = state === "TASK_STATE_SUBMITTED" || state === "TASK_STATE_WORKING";
+    const disposition = state === "TASK_STATE_FAILED" ? "failed" : state === "TASK_STATE_CANCELED" ? "cancelled"
+      : state === "TASK_STATE_REJECTED" ? "rejected" : "incomplete";
+    const receipt = pending ? undefined : acceptDelegation(assignment, answer !== null
+      ? textDraft(assignment, answer, c.priceMicros)
+      : {...textDraft(assignment, "", null), status: disposition, text: null, limitations: [state]},
+    Date.now()).receipt;
+    store.saveA2ADraftResult(remote, localId, taskId, contextId, state, response, previous,
+      {leaseId: lease.leaseId, assignment, receipt, check});
     if (answer !== null) {
       return { text: answer, model: remote.skillId, provider: "a2a", requestId: localId, costMicros: c.priceMicros };
     }
-    if (!taskId || !["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"].includes(state)) {
+    if (!taskId || !pending) {
       throw new Error("Провайдер A2A не завершил черновик");
     }
     if (attempt >= 30) throw new Error("Таймаут A2A, проверьте исходящую задачу без повторной отправки");

@@ -3007,6 +3007,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     let cardReads = 0;
     const pending: Array<Record<string,unknown> | undefined> = [];
     const sends: Array<{skill:string;tenant:string;price:number}> = [];
+    let contextId = "";
+    let observed: unknown;
+    const completedDraft = (text = "Ready for review") => ({id: "editorial-draft", contextId,
+      status: {state: "TASK_STATE_COMPLETED"}, artifacts: [{artifactId: "draft", parts: [{text}]}]});
     const peer = http.createServer(async (req,res)=>{
       res.setHeader("content-type","application/json");
       if (req.url === "/card") {
@@ -3023,8 +3027,19 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         pending.push(observer.db.prepare(`SELECT m.status,m.details_json,t.id AS outbound_id,t.state
           FROM model_calls m JOIN a2a_outbound_tasks t ON m.project_id=t.project_id
           WHERE m.status='reserved' AND m.project_id=? AND t.state='AGAT_OUTCOME_UNKNOWN'`).get(project));
-        const part = sends.length===1 ? {text:"Ready for review"} : {text:"Partial output",metadata:{bytes:1}};
+        if (sends.length === 1) {
+          contextId = msg.message.contextId;
+          return res.end(JSON.stringify({task: {id: "editorial-draft", contextId, status: {state: "TASK_STATE_WORKING"}}}));
+        }
+        const part = {text:"Partial output",metadata:{bytes:1}};
         res.end(JSON.stringify({message:{messageId:"answer",role:"ROLE_AGENT",contextId:msg.message.contextId,parts:[part]}}));
+      } else if (req.method === "GET" && req.url === "/a2a/editor/tasks/editorial-draft?historyLength=0") {
+        try {
+          const id = String(pending[0]?.outbound_id);
+          const task = b.getA2AOutboundTask(id, project)!;
+          observed = b.updateA2AOutboundTask(String(task.remoteId), "editorial-draft", completedDraft(), project, id)?.state;
+        } catch (error) { observed = error; }
+        res.end(JSON.stringify(completedDraft()));
       } else res.writeHead(404).end();
     });
     peer.listen(0,"127.0.0.1");
@@ -3072,6 +3087,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(summary.calls.length,1);
       assert.equal(summary.spentMicros,100);
       assert.equal(summary.calls[0]?.details.actualModel,"article");
+      const delegated = b.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='a2a.draft.result'").all(run.id);
+      assert.equal(delegated.length, 1);
+      const receipt = JSON.parse(String(delegated[0]!.data_json));
+      assert.equal(receipt.version, 1);
+      assert.equal(receipt.outboundTaskId, summary.calls[0]!.details.requestId);
+      assert.equal(receipt.status, "completed");
+      assert.deepEqual(receipt.usage, {tokens: null, costMicros: 100});
+      assert.equal(observed, "TASK_STATE_WORKING");
+      const current = b.getA2AOutboundTask(receipt.outboundTaskId, project)!;
+      const confirm = (text?: string) => b.updateA2AOutboundTask(String(current.remoteId), "editorial-draft",
+        completedDraft(text), project, receipt.outboundTaskId);
+      assert.equal(confirm()?.state, "TASK_STATE_COMPLETED");
+      assert.throws(() => confirm("different"), /конечное состояние/);
+      assert.deepEqual(a.getA2AOutboundTask(receipt.outboundTaskId, project), current);
       assert.equal(a.db.prepare("SELECT status FROM runs WHERE id=?").get(run.id)?.status,"completed");
       const interrupted = submit("Try a different draft");
       assert.equal((await runServerModel(b))?.reason,"lease.failed");

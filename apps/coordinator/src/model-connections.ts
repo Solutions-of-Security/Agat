@@ -130,7 +130,7 @@ export class ModelConnections {
       spentMicros: connections.reduce((n,c)=>n+c.spentMicros,0),
       audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project),
       calls: this.db.prepare("SELECT id,connection_id,revision,run_id,status,charged_micros,details_json,created_at FROM model_calls WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project)
-        .map(({details_json,...row})=>({...row,details:JSON.parse(String(details_json))})) };
+        .map(({details_json, ...row}) => Object.assign(row, {details: JSON.parse(String(details_json))})) };
   }
   limits(project: string, body: Fields, actor: string) {
     const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);

@@ -24,6 +24,7 @@ import { DataPolicyStore, DOCUMENTS_WITH_PUBLICATION, PUBLICATION_COLUMNS } from
 import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, runWithPostgresSystemScope, type PostgresDatabaseOptions } from "./postgres-database.js";
+import type { DelegationReceipt, DelegationTask } from "./delegation.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, type CheckpointCapability } from "./stage-checkpoints.js";
 import type { SyncDatabase } from "./sync-database.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
@@ -122,9 +123,11 @@ import {
 import {
   A2A_ADAPTER_VERSION,
   A2A_PROTOCOL_VERSION,
+  A2AProtocolError,
   normalizeA2AEndpointInput,
   runStatusToA2AState,
 } from "./a2a.js";
+import { checkedDraftResponse, supportsDraft } from "./a2a-agent.js";
 import type {
   A2AEndpointConnection,
   A2AMessage,
@@ -7313,14 +7316,14 @@ export class AgatStore {
   cancelA2ATask(endpointId: string, taskId: string): { kind: "not_found" | "not_cancelable" | "cancelled"; task?: Record<string, unknown> } {
     const row = this.a2aTaskRow(endpointId, taskId);
     if (!row) return { kind: "not_found" };
-    if (row.run_status === "cancelled") return { kind: "cancelled", task: this.a2aTaskDto(row, 1, true) };
+    if (row.run_status === "cancelled") return { kind: "cancelled", task: this.a2aTaskDto(row, 0, true) };
     if (!["queued", "running", "waiting_approval"].includes(String(row.run_status))) return { kind: "not_cancelable" };
     this.cancelRun(String(row.run_id), String(row.project_id));
     const timestamp = nowIso();
     this.db.prepare("UPDATE a2a_tasks SET canceled_at = ?, updated_at = ? WHERE id = ?")
       .run(timestamp, timestamp, taskId);
     const updated = this.a2aTaskRow(endpointId, taskId)!;
-    return { kind: "cancelled", task: this.a2aTaskDto(updated, 1, true) };
+    return { kind: "cancelled", task: this.a2aTaskDto(updated, 0, true) };
   }
 
   listRecentA2ATasks(projectId = "default", limit = 100): Array<Record<string, unknown>> {
@@ -7838,7 +7841,7 @@ export class AgatStore {
     response: Record<string, unknown>,
     actor: { subject: string; display: string },
     delegated: boolean,
-    reservation?: { runId: string; stageId: string },
+    reservation?: { runId: string; stageId: string; assignment: DelegationTask },
   ): Record<string, unknown> {
     const message = request.message && typeof request.message === "object" && !Array.isArray(request.message)
       ? request.message as Record<string, unknown>
@@ -7899,6 +7902,11 @@ export class AgatStore {
       projectId: remote.projectId,
       remoteId: remote.id,
       outboundTaskId: id,
+      ...(reservation ? { delegation: {
+        version: reservation.assignment.version, taskId: reservation.assignment.taskId,
+        taskSha256: reservation.assignment.taskSha256, attempt: reservation.assignment.attempt,
+        deadlineMs: reservation.assignment.deadlineMs, reservedMicros: reservation.assignment.reservedMicros,
+      }} : {}),
       remoteTaskId,
       state,
       delegated,
@@ -7911,14 +7919,35 @@ export class AgatStore {
   saveA2ADraftResult(
     remote: A2ARemoteConnection, localId: string, remoteTaskId: string | null, contextId: string,
     state: string, result: Record<string, unknown>, expectedState: string,
+    owner: {leaseId: string; assignment: DelegationTask; receipt?: DelegationReceipt; check(): void},
   ): void {
-    const updated = this.db.prepare(`
-      UPDATE a2a_outbound_tasks SET state = ?, remote_task_id = ?, context_id = ?, response_blob = ?, updated_at = ?
-      WHERE id = ? AND project_id = ? AND remote_id = ? AND state = ?
-        AND (remote_task_id IS NULL OR remote_task_id = ?)
-    `).run(state, remoteTaskId, contextId, encryptJson(result, this.credentialsKey), nowIso(),
-      localId, remote.projectId, remote.id, expectedState, remoteTaskId);
-    if (Number(updated.changes) !== 1) throw new Error("Подключение A2A удалено или задача уже изменилась");
+    const {assignment, receipt} = owner;
+    // Keep a single, unambiguous Task wrapper even when the peer sends
+    // extension fields on the outer SendMessageResponse.
+    const sealed = encryptJson(remoteTaskId === null ? result : {task: result.task}, this.credentialsKey);
+    this.transaction(() => {
+      const active = () => {
+        const stage = this.db.prepare(`SELECT s.lease_expires_at FROM stages s JOIN runs r ON r.id = s.run_id
+          WHERE s.id = ? AND r.id = ? AND r.project_id = ? AND s.attempt = ? AND s.lease_id = ? AND s.status = 'running'
+          ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF s" : ""}`)
+          .get(assignment.stageId, assignment.runId, remote.projectId, assignment.attempt, owner.leaseId) as Row | undefined;
+        owner.check();
+        if (assignment.projectId !== remote.projectId || assignment.memberId !== remote.id ||
+            Date.now() >= assignment.deadlineMs || unexpiredLeaseDeadline(stage) === null) {
+          throw new Error("Истёк срок поручения A2A");
+        }
+      };
+      active();
+      const updated = this.db.prepare(`
+        UPDATE a2a_outbound_tasks SET state = ?, remote_task_id = ?, response_blob = ?, updated_at = ?
+        WHERE id = ? AND project_id = ? AND remote_id = ? AND state = ? AND context_id = ?
+          AND (remote_task_id IS NULL OR remote_task_id = ?)
+      `).run(state, remoteTaskId, sealed, nowIso(), localId, remote.projectId, remote.id, expectedState, contextId, remoteTaskId);
+      if (Number(updated.changes) !== 1) throw new Error("Подключение A2A удалено или задача уже изменилась");
+      if (receipt) this.addEvent(assignment.runId, assignment.stageId, null, "info", "a2a.draft.result",
+        "Проверен ответ по поручению A2A", {outboundTaskId: localId, ...receipt});
+      active();
+    }, "read_committed");
   }
 
   updateA2AOutboundTask(
@@ -7927,31 +7956,65 @@ export class AgatStore {
     response: Record<string, unknown>,
     projectId: string,
     outboundId: string,
+    options?: {updatedAt: string; cancelling: boolean},
   ): Record<string, unknown> | null {
     const project = normalizeProjectId(projectId);
-    const row = this.db.prepare(`
-      SELECT * FROM a2a_outbound_tasks WHERE remote_id = ? AND remote_task_id = ? AND project_id = ? AND id = ?
-    `).get(remoteId, remoteTaskId, project, outboundId) as Row | undefined;
-    if (!row) return null;
-    if (response.id !== remoteTaskId || (String(row.client_message_id).startsWith("agat-draft-") &&
-        response.contextId !== row.context_id)) {
-      throw new Error("Неверный ответ A2A для выбранной задачи");
-    }
-    const status = response.status && typeof response.status === "object" && !Array.isArray(response.status)
-      ? response.status as Record<string, unknown>
-      : {};
-    const state = typeof status.state === "string" ? status.state : String(row.state);
-    const timestamp = nowIso();
-    if (String(row.client_message_id).startsWith("agat-draft-") &&
-        ["TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED"].includes(String(row.state))) {
-      if (state !== row.state) throw new Error("Нельзя заменить конечное состояние A2A");
-      return this.a2aOutboundTaskDto(row);
-    }
-    const changes = this.db.prepare("UPDATE a2a_outbound_tasks SET state = ?, response_blob = ?, updated_at = ? WHERE id = ? AND state = ?")
-      .run(state, encryptJson(response, this.credentialsKey), timestamp, String(row.id), String(row.state));
-    if (Number(changes.changes) !== 1) throw new Error("Исходящая задача A2A уже изменилась");
-    const updated = this.db.prepare("SELECT * FROM a2a_outbound_tasks WHERE id = ?").get(String(row.id)) as Row;
-    return this.a2aOutboundTaskDto(updated);
+    const pg = this.stateStoreDriver === "postgresql";
+    return this.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT * FROM a2a_outbound_tasks WHERE remote_id = ? AND remote_task_id = ? AND project_id = ? AND id = ?
+        ${pg ? "FOR UPDATE" : ""}
+      `).get(remoteId, remoteTaskId, project, outboundId) as Row | undefined;
+      if (!row) return null;
+      const draft = String(row.client_message_id).startsWith("agat-draft-");
+      if (response.id !== remoteTaskId || (draft && response.contextId !== row.context_id)) {
+        throw new Error("Неверный ответ A2A для выбранной задачи");
+      }
+      const status = response.status && typeof response.status === "object" && !Array.isArray(response.status)
+        ? response.status as Record<string, unknown> : {};
+      const state = typeof status.state === "string" ? status.state : String(row.state);
+      if (draft) {
+        const remote = this.getA2ARemoteConnection(remoteId, project, true);
+        const auth = this.getA2ARemoteAuth(remoteId, project);
+        if (!remote || !auth || !supportsDraft(remote) || remote.authMode !== auth.mode ||
+            (options && remote.updatedAt !== options.updatedAt)) throw new Error("Подключение A2A изменилось");
+        checkedDraftResponse({task: response}, remote, remoteTaskId, String(row.context_id), auth.bearerToken);
+        if (options?.cancelling && state !== "TASK_STATE_CANCELED") {
+          throw new A2AProtocolError(409, "FAILED_PRECONDITION", "CANCELLATION_UNCONFIRMED", "Получатель A2A не подтвердил отмену");
+        }
+        if (["TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED"].includes(String(row.state))) {
+          // The executor stores SendMessageResponse. Older manual polls stored Task directly.
+          const saved = decryptJson(row.response_blob, this.credentialsKey) as Row | null;
+          // Old cancellations include input history; it is not part of the
+          // deliverable. Compare the complete Task apart from that history.
+          const rootTask = saved?.id === row.remote_task_id && saved?.contextId === row.context_id &&
+            saved?.status && typeof saved.status === "object";
+          const task = rootTask ? saved : saved?.task;
+          const comparable = (value: unknown) => {
+            if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+            const {history, ...body} = value as Record<string, unknown>;
+            return body;
+          };
+          if (state !== row.state || !isDeepStrictEqual(comparable(task), comparable(response))) {
+            throw new A2AProtocolError(409, "ABORTED", "DRAFT_CONFLICT", "Нельзя заменить конечное состояние или результат A2A");
+          }
+          return this.a2aOutboundTaskDto(row);
+        }
+        // A dashboard poll must not win the state transition that commits the
+        // executor's receipt. Explicit upstream cancellation remains effective.
+        if (!options?.cancelling) {
+          const request = pg ? "(CAST(m.details_json AS json) ->> 'requestId')" : "json_extract(m.details_json, '$.requestId')";
+          const active = this.db.prepare(`SELECT 1 FROM stages s JOIN model_calls m
+            ON m.stage_id = s.id AND m.id = s.lease_id WHERE m.project_id = ? AND m.status = 'reserved'
+            AND s.status = 'running' AND s.lease_expires_at > ? AND ${request} = ? LIMIT 1`).get(project, nowIso(), outboundId);
+          if (active) return this.a2aOutboundTaskDto(row);
+        }
+      }
+      const changes = this.db.prepare("UPDATE a2a_outbound_tasks SET state = ?, response_blob = ?, updated_at = ? WHERE id = ? AND state = ?")
+        .run(state, encryptJson(draft ? {task: response} : response, this.credentialsKey), nowIso(), String(row.id), String(row.state));
+      if (Number(changes.changes) !== 1) throw new Error("Исходящая задача A2A уже изменилась");
+      return this.a2aOutboundTaskDto(this.db.prepare("SELECT * FROM a2a_outbound_tasks WHERE id = ?").get(String(row.id)) as Row);
+    }, "read_committed");
   }
 
   private a2aOutboundTaskDto(row: Row): Record<string, unknown> {

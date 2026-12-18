@@ -84,6 +84,7 @@ import {
   EdgeAttestationError,
   type EdgeAttestationVerifier,
 } from "./edge-attestation.js";
+import { supportsDraft } from "./a2a-agent.js";
 import {
   A2A_MEDIA_TYPE,
   A2A_PROTOCOL_VERSION,
@@ -1568,7 +1569,7 @@ export function createCoordinatorServer(
 
       const outboundTaskMatch = /^\/api\/v1\/a2a\/remotes\/([^/]+)\/outbound-tasks\/([^/:]+)(:cancel)?$/.exec(pathname);
       if (outboundTaskMatch?.[1] && outboundTaskMatch[2]
-        && (request.method === "GET" || (request.method === "POST" && outboundTaskMatch[3] === ":cancel"))) {
+        && (request.method === "GET" && !outboundTaskMatch[3] || request.method === "POST" && outboundTaskMatch[3] === ":cancel")) {
         if (!config.a2aOutboundEnabled) throw new HttpError(503, "Outbound A2A выключен централизованной конфигурацией");
         const cancelling = outboundTaskMatch[3] === ":cancel";
         const auth = await authorize(
@@ -1588,6 +1589,10 @@ export function createCoordinatorServer(
         }
         const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
         const remoteTaskId = encodeURIComponent(outboundTask.remoteTaskId);
+        const draft = String(outboundTask.clientMessageId).startsWith("agat-draft-");
+        if (draft && (!supportsDraft(remote) || remote.authMode !== remoteAuth.mode)) {
+          throw new HttpError(409, "Подключение A2A изменилось");
+        }
         const upstream = await invokeA2ARemote(
           remote,
           remoteAuth,
@@ -1595,9 +1600,21 @@ export function createCoordinatorServer(
           cancelling ? `tasks/${remoteTaskId}:cancel` : `tasks/${remoteTaskId}`,
           cancelling ? {} : null,
           a2aOutboundPolicy,
+          draft ? {omitTaskHistory: true, beforeSend: () => {
+            const current = store.getA2ARemoteConnection(remoteId, auth.projectId, true);
+            if (current?.updatedAt !== remote.updatedAt || !supportsDraft(current)
+                || store.getA2ARemoteAuth(remoteId, auth.projectId)?.bearerToken !== remoteAuth.bearerToken) {
+              throw new HttpError(409, "Подключение A2A изменилось");
+            }
+          }} : undefined,
         );
+        // Task cancellation has no historyLength. Peers including Agat can
+        // return the input message here. Never mirror it to a draft reader.
+        if (draft && cancelling) delete upstream.history;
         validateA2AOutboundResponse({ task: upstream }, remote);
-        const updated = store.updateA2AOutboundTask(remote.id, outboundTask.remoteTaskId, upstream, auth.projectId, outboundTaskId);
+        const updated = store.updateA2AOutboundTask(remote.id, outboundTask.remoteTaskId, upstream, auth.projectId, outboundTaskId,
+          {updatedAt: remote.updatedAt, cancelling});
+        if (!updated) throw new HttpError(404, "Outbound A2A task не найден");
         json(response, 200, { outboundTask: updated, response: upstream });
         return;
       }
