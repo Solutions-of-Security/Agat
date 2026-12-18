@@ -1,8 +1,9 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { RunMcpActions } from "./RunMcpActions";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
-import { api } from "../lib/api";
+import { api, subscribeToAdminTokenRequests } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
 import { sourcesForAttempts } from "../../../coordinator/src/knowledge-attempts";
 import { knowledgeReport } from "../knowledge";
@@ -604,6 +605,15 @@ export function RunDetail({
   const runUpdatedAt = run?.updatedAt ?? null;
   const eventRevision = events.filter(event => event.runId === runId).at(-1)?.id ?? 0;
   const officeEligible = run?.status === "completed";
+  const [accessRevision, setAccessRevision] = useState(0);
+  useEffect(() => subscribeToAdminTokenRequests((_, supplied) => {
+    if (supplied) setAccessRevision(value => value + 1);
+  }), []);
+  // A background fetch may require legacy credentials. Consume the user's request
+  // to open a prompt only once, on the intended resource in the current run.
+  const detailsKey = JSON.stringify([projectId, runId]);
+  const requestedFiles = useRef<string | null>(null);
+  const requestedTrace = useRef<string | null>(null);
   useLayoutEffect(() => {
     setDownloadingId(null);
     setDownloadError(null);
@@ -615,13 +625,15 @@ export function RunDetail({
   useEffect(() => {
     if (!runId || !officeEligible) return;
     const controller = new AbortController();
-    void api.runArtifacts(runId, controller.signal).then(value => {
+    const promptForToken = requestedFiles.current === detailsKey;
+    requestedFiles.current = null;
+    void api.runArtifacts(runId, controller.signal, promptForToken).then(value => {
       if (!controller.signal.aborted) setOfficeFiles({ runId, artifacts: value.artifacts, error: null });
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) setOfficeFiles({ runId, artifacts: [], error: error instanceof Error ? error.message : "Не удалось загрузить файлы отчёта" });
     });
     return () => controller.abort();
-  }, [runId, runUpdatedAt, officeEligible, officeRetry]);
+  }, [runId, runUpdatedAt, officeEligible, officeRetry, detailsKey, accessRevision]);
   // A linked run can outlive every sanitization event in the recent overview.
   const requiresFileArtifact = run?.stages.some(stage => stage.kind === "data_sanitization")
     || Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
@@ -662,21 +674,23 @@ export function RunDetail({
     }
     const controller = new AbortController();
     setTraceLoading(true);
-    api.runTrace(runId, controller.signal)
+    const promptForToken = requestedTrace.current === detailsKey;
+    requestedTrace.current = null;
+    api.runTrace(runId, controller.signal, promptForToken)
       .then((next) => {
         if (controller.signal.aborted || next.run.id !== runId) return;
         setTrace(next);
         setTraceError(null);
       })
       .catch((requestError: unknown) => {
-        if (requestError instanceof DOMException && requestError.name === "AbortError") return;
+        if (controller.signal.aborted || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
         setTraceError(requestError instanceof Error ? requestError.message : "Не удалось загрузить полный журнал");
       })
       .finally(() => {
         if (!controller.signal.aborted) setTraceLoading(false);
       });
     return () => controller.abort();
-  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure]);
+  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure, detailsKey, accessRevision]);
 
   if (!run) {
     return <section className="run-detail empty-state" id="active-run">Выберите запуск, чтобы увидеть цепочку агентов.</section>;
@@ -959,6 +973,10 @@ export function RunDetail({
         {actionError ? <p className="run-action-error" role="alert">{actionError}</p> : null}
       </section>
 
+      {terminal && visible && !detailedRun.dataPolicy ? (
+        <RunMcpActions key={detailsKey} projectId={projectId} run={detailedRun} accessRevision={accessRevision} canReconcile={canDecideApproval} />
+      ) : null}
+
       {relevantApproval ? (
         <div className="run-primary-approval">
           <ApprovalPanel
@@ -1000,10 +1018,10 @@ export function RunDetail({
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
-        {requiresFileArtifact && traceError && !trace && <p role="alert">Не удалось проверить выходные файлы. <button type="button" onClick={() => setOfficeRetry(n => n + 1)}>Повторить проверку</button></p>}
+        {requiresFileArtifact && traceError && !trace && <p role="alert">Не удалось проверить выходные файлы. <button type="button" onClick={() => { requestedTrace.current = detailsKey; setOfficeRetry(n => n + 1); }}>Повторить проверку</button></p>}
         {sanitationNotices.length ? <div className="run-result__notice" role="note">{sanitationNotices.map(notice => <p key={notice}>{notice}</p>)}</div> : null}
         {visible && reportAvailable ? <ReportExports key={JSON.stringify([projectId, reportArtifact.id, reportArtifact.sha256])}
-          source={reportArtifact} projectId={projectId} onExport={() => setOfficeRetry(value => value + 1)} save={triggerDownload} /> : officeEligible && officeFiles?.runId === run.id && officeFiles.error ? <p role="alert">Не удалось загрузить форматы отчёта. <button className="button button--secondary" type="button" onClick={() => setOfficeRetry(value => value + 1)}>Повторить загрузку файлов</button></p> : null}
+          source={reportArtifact} projectId={projectId} onExport={() => setOfficeRetry(value => value + 1)} save={triggerDownload} /> : officeEligible && officeFiles?.runId === run.id && officeFiles.error ? <p role="alert">Не удалось загрузить форматы отчёта. <button className="button button--secondary" type="button" onClick={() => { requestedFiles.current = detailsKey; setOfficeRetry(value => value + 1); }}>Повторить загрузку файлов</button></p> : null}
         {reportArtifact && !reportAvailable ? <p role="status">Файл отчёта недоступен. Скачивание и экспорт отключены.</p> : null}
         {reportArtifact ? <ReportDecisionBoundary key={`${projectId}:${reportArtifact.id}:${reportArtifact.sha256}`}><Suspense fallback={<p role="status">Загружаем действия с отчётом…</p>}>
           <ReportDecisionPanel visible={visible} onSourceState={setUnavailableId} canSaveReportFacts={canSaveReportFacts} onReportRun={onReportRun} artifact={reportArtifact} projectId={projectId} canPrepareEval={canPrepareEval} canReview={canDecideApproval} onDownloadSource={async signal => {
@@ -1033,7 +1051,10 @@ export function RunDetail({
       <details
         className="run-technical"
         open={technicalOpen}
-        onToggle={(event) => setTechnicalOpen(event.currentTarget.open)}
+        onToggle={(event) => {
+          requestedTrace.current = event.currentTarget.open ? detailsKey : null;
+          setTechnicalOpen(event.currentTarget.open);
+        }}
       >
         <summary>
           <span className="run-technical__icon"><Icon name="terminal" size={18} /></span>

@@ -64,6 +64,9 @@ import type {
   PromptRegistryEntry,
   Run,
   RunTrace,
+  RunMcpPage,
+  McpReceipt,
+  McpReconciliation,
   SaveMemoryRequest,
   SaveA2AEndpointRequest,
   SaveA2ARemoteRequest,
@@ -90,7 +93,7 @@ import type { CreateLocalPrincipal, IssueLocalCredential, LocalPrincipal, LocalC
 
 const API_ROOT = "/api/v1";
 const TOKEN_KEY = "agat.admin-token.v1";
-type AdminTokenListener = (required: boolean) => void;
+type AdminTokenListener = (required: boolean, supplied?: boolean) => void;
 const adminTokenListeners = new Set<AdminTokenListener>();
 let pendingAdminToken: Promise<string | null> | null = null;
 let resolvePendingAdminToken: ((token: string | null) => void) | null = null;
@@ -115,8 +118,8 @@ async function parseResponse<T>(response: Response): Promise<T> {
   throw new ApiError(response.status, body.error ?? "Ошибка запроса", body.preflight ?? null, typeof body.code === "string" ? body.code : null);
 }
 
-function notifyAdminTokenListeners(required: boolean) {
-  for (const listener of adminTokenListeners) listener(required);
+function notifyAdminTokenListeners(required: boolean, supplied = false) {
+  for (const listener of adminTokenListeners) listener(required, supplied);
 }
 
 function requestAdminToken(): Promise<string | null> {
@@ -141,7 +144,7 @@ export function provideAdminToken(token: string | null): void {
   const resolve = resolvePendingAdminToken;
   resolvePendingAdminToken = null;
   pendingAdminToken = null;
-  notifyAdminTokenListeners(false);
+  notifyAdminTokenListeners(false, Boolean(normalized));
   resolve?.(normalized || null);
 }
 
@@ -167,7 +170,7 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
   }
   const response = await fetch(`${API_ROOT}${path}`, { ...options, credentials: "same-origin", headers });
   if (response.status === 401 && localAuthEnabled()) expireLocalSession();
-  if (response.status === 401 && retryAuth && !oidcEnabled() && !localAuthEnabled()) {
+  if (response.status === 401 && retryAuth && !init?.signal?.aborted && !oidcEnabled() && !localAuthEnabled()) {
     window.localStorage.removeItem(TOKEN_KEY);
     const entered = await requestAdminToken();
     if (entered) return authorizedFetch(path, init, false, projectId);
@@ -217,6 +220,19 @@ async function requestProcessDraft(id: string, method: "GET" | "PATCH" | "POST",
     { method, body: JSON.stringify(body) });
   if (!readableDraft(process, id)) unsupportedDraft();
   return process;
+}
+
+function checkedMcpReceipt(value: unknown, expected?: McpReconciliation): McpReceipt {
+  const receipt = value as Partial<McpReceipt> | null;
+  if (!receipt || (receipt.outcome !== "applied" && receipt.outcome !== "not_applied")
+      || (receipt.evidence !== "target_log" && receipt.evidence !== "system_owner")
+      || (expected && (receipt.outcome !== expected.outcome || receipt.evidence !== expected.evidence))
+      || typeof receipt.actor !== "string" || !receipt.actor.trim()
+      || typeof receipt.recordedAt !== "string" || !Number.isFinite(Date.parse(receipt.recordedAt))
+      || new Date(receipt.recordedAt).toISOString() !== receipt.recordedAt) {
+    throw new Error("Не удалось проверить квитанцию сверки");
+  }
+  return {outcome: receipt.outcome, evidence: receipt.evidence, actor: receipt.actor, recordedAt: receipt.recordedAt};
 }
 
 export const api = {
@@ -396,8 +412,29 @@ export const api = {
     }),
   getRun: (runId: string, signal?: AbortSignal) =>
     request<Run>(`/runs/${encodeURIComponent(runId)}`, { signal }),
-  runTrace: (runId: string, signal?: AbortSignal) =>
-    request<RunTrace>(`/runs/${encodeURIComponent(runId)}/trace`, { signal }),
+  reconcileMcpCall: (runId: string, callId: string, observation: McpReconciliation, signal: AbortSignal) =>
+    request<unknown>(`/mcp/tool-calls/${encodeURIComponent(callId)}/reconcile`, {
+      method: "POST", body: JSON.stringify({...observation, runId}), signal, attemptTimeoutMs: 15_000,
+    }).then(value => checkedMcpReceipt(value, observation)),
+  runMcpActions: (runId: string, before: string | null, signal: AbortSignal, promptForToken: boolean) =>
+    request<RunMcpPage>(`/runs/${encodeURIComponent(runId)}/mcp-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
+      .then(page => {
+        const invalid = new Error("Не удалось проверить список внешних действий");
+        if (!Array.isArray(page?.actions) || page.actions.length > 20) throw invalid;
+        const seen = new Set<string>();
+        for (const item of page.actions) {
+          if (!item || typeof item.callId !== "string" || !item.callId || seen.has(item.callId)
+              || typeof item.stageId !== "string" || !item.stageId || typeof item.publicName !== "string"
+              || !item.publicName || typeof item.startedAt !== "string" || !Number.isFinite(Date.parse(item.startedAt))
+              || !["executing", "unknown", "response_received"].includes(item.outcome)) throw invalid;
+          seen.add(item.callId);
+          if (item.receipt != null) checkedMcpReceipt(item.receipt);
+        }
+        if (page.nextBefore !== null && (!page.nextBefore || page.nextBefore !== page.actions.at(-1)?.callId)) throw invalid;
+        return page;
+      }),
+  runTrace: (runId: string, signal?: AbortSignal, promptForToken = true) =>
+    request<RunTrace>(`/runs/${encodeURIComponent(runId)}/trace`, { signal }, promptForToken),
   replayRun: (runId: string, payload: ReplayRunRequest) =>
     request<ReplayRunResponse>(`/runs/${encodeURIComponent(runId)}/replay`, {
       method: "POST",
@@ -407,7 +444,7 @@ export const api = {
     request<void>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
   downloadArtifact: (artifactId: string, signal?: AbortSignal) =>
     requestBlob(`/artifacts/${encodeURIComponent(artifactId)}/download`, signal),
-  runArtifacts: (runId: string, signal?: AbortSignal) => request<{ artifacts: import("../types").Artifact[] }>(`/runs/${encodeURIComponent(runId)}/artifacts`, { signal }),
+  runArtifacts: (runId: string, signal?: AbortSignal, promptForToken = true) => request<{ artifacts: import("../types").Artifact[] }>(`/runs/${encodeURIComponent(runId)}/artifacts`, { signal }, promptForToken),
   reportDecisions: (artifactId: string, beforeRevision: number | null = null, signal?: AbortSignal) =>
     request<ReportDecisionHistory>(`/artifacts/${encodeURIComponent(artifactId)}/decisions${beforeRevision === null ? "" : `?beforeRevision=${beforeRevision}`}`, { signal }),
   recordReportDecision: (artifactId: string, payload: RecordReportDecisionRequest) =>

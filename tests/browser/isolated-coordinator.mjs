@@ -38,3 +38,8 @@ export const test = baseTest.extend({
     }
   },
 });
+
+// A service worker taking control during page.route registration can let
+// requests reach the server instead of a simulated failure or delayed reply.
+// Use this fixture only for tests that intercept the network.
+export const routedTest = test.extend({serviceWorkers: "block"});

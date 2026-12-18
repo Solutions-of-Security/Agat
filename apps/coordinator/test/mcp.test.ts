@@ -978,6 +978,81 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.outcome_unknown'").get()?.n, 1);
   });
 
+  it("shows possible MCP writes per run without exposing arguments, results or other projects", async () => {
+    const {store, upstream, gateway} = setup();
+    upstream.tools = [readTool("read"), {name: "send", description: "Write", inputSchema: {type: "object", properties: {}}}];
+    await gateway.createServer({name: "Send", namespace: "crm", endpoint: "https://mcp.example/mcp",
+      defaultPolicy: "auto", trustAnnotations: true}, "default");
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const runId = lease.run.id;
+    const start = (id: string, tool = "send") => store.beginMcpToolCall({nodeId, leaseId: lease.leaseId, publicName: "crm__" + tool,
+      clientCallId: id, arguments: {note: "sensitive-argument"}, approvalTtlSeconds: 180, executionTtlSeconds: 90})!.call.callId;
+    const list = () => store.listRunMcpActions(runId, "default")!;
+    const record = (key: string) => store.reconcileMcpCall(key, "default", {subject: "op", display: "OP"},
+      {runId, outcome: "not_applied", evidence: "system_owner"});
+    const waiting = start("waiting");
+    const denied = start("denied");
+    store.rejectMcpToolCall(denied, "default", "operator");
+    const read = start("read", "read");
+    store.completeMcpToolCall(read, {text: "sensitive-read"});
+    assert.deepEqual(list(), {actions: [], nextBefore: null});
+    const launch = (id: string) => {
+      const key = start(id);
+      assert.ok(store.approveMcpToolCall(key, "default", "operator", 90)?.execution);
+      return key;
+    };
+    const sent = launch("sent");
+    assert.equal(list().actions[0]!.outcome, "executing");
+    store.completeMcpToolCall(sent, {text: "sensitive-result"});
+    const lost = launch("lost");
+    store.failMcpToolCall(lost, "sensitive-error");
+    const expired = launch("expired");
+    const blocked = launch("blocked");
+    store.db.prepare("UPDATE mcp_tool_calls SET status = 'expired' WHERE id IN (?, ?)").run(waiting, expired);
+    store.db.prepare("UPDATE mcp_tool_calls SET status = 'rejected' WHERE id = ?").run(blocked);
+    assert.throws(() => record(sent), /после окончания/);
+    const result = list();
+    assert.deepEqual(Object.fromEntries(result.actions.map(entry => [entry.callId, entry.outcome])),
+      {[sent]: "response_received", [lost]: "unknown", [expired]: "unknown"});
+    assert.equal(result.actions[0]!.stageId, lease.stage.id);
+    assert.equal(result.actions[0]!.publicName, "crm__send");
+    assert.ok(result.actions.every(item => item.startedAt));
+    assert.doesNotMatch(JSON.stringify(result), /sensitive|mcp.example|argument|operator|result|error/);
+    store.createProject({id: "team-b", name: "Team B"});
+    assert.equal(store.listRunMcpActions(runId, "team-b"), null);
+    const other = store.createRun({name: "Separate", input: "Test", agentIds: ["collector"], approvalRequired: false});
+    assert.deepEqual(store.listRunMcpActions(other.id, "default"), {actions: [], nextBefore: null});
+    assert.equal(store.listRunMcpActions(other.id, "default", lost), null);
+    const ids = [sent, lost, expired];
+    for (let i=0; i<21; i++) {
+      const id = launch("more" + i);
+      store.failMcpToolCall(id, "Timeout");
+      ids.push(id);
+    }
+    const late = start("delayed");
+    store.db.prepare("UPDATE mcp_tool_calls SET created_at = ? WHERE id = ?").run("2025-01-01T00:00:00.000Z", late);
+    store.db.prepare("UPDATE mcp_tool_calls SET started_at = ? WHERE run_id = ? AND started_at IS NOT NULL")
+      .run("2026-01-02T00:00:00.000Z", runId);
+    assert.ok(store.approveMcpToolCall(late, "default", "operator", 90)?.execution);
+    store.db.prepare("UPDATE mcp_tool_calls SET started_at = ? WHERE id = ?").run("2026-01-02T00:00:01.000Z", late);
+    const plan = store.db.prepare(`EXPLAIN QUERY PLAN SELECT id, stage_id, public_name, status, started_at
+      FROM mcp_tool_calls WHERE project_id = ? AND run_id = ? AND risk <> 'read' AND started_at IS NOT NULL
+      AND status IN ('executing', 'completed', 'failed', 'expired') AND (started_at, id) < (?, ?)
+      ORDER BY started_at DESC, id DESC LIMIT 21`).all("default", runId, "2027-01-01", sent);
+    assert.match(JSON.stringify(plan), /idx_mcp_actions_run/);
+    assert.doesNotMatch(JSON.stringify(plan), /TEMP B-TREE/);
+    const page = list();
+    assert.equal(page.actions.length, 20);
+    assert.equal(page.nextBefore, page.actions.at(-1)!.callId);
+    const rest = store.listRunMcpActions(runId, "default", page.nextBefore!)!;
+    assert.equal(rest.nextBefore, null);
+    assert.deepEqual([...page.actions, ...rest.actions].map(item => item.callId), [late, ...ids.sort().reverse()]);
+    store.cancelRun(runId);
+    for (const key of [late, waiting, denied, blocked, read]) assert.throws(() => record(key), /после окончания/);
+    for (const key of [sent, lost, expired]) assert.equal(record(key)?.outcome, "not_applied");
+    assert.equal(store.listEvents().filter(e => e.type === "mcp.call.reconciled").length, 3);
+  });
+
   it("never reissues a write to an agent replay after a timeout, including a comparison and replay of the replay", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool("status"), {name: "send", description: "Write", inputSchema: {type: "object", properties: {}}}];
@@ -996,6 +1071,40 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(attempted.status, "waiting_approval");
     assert.equal((await gateway.decideCall(attempted.callId, "approve", "default", "operator")).status, "failed");
     assert.equal(store.failLease(nodeId, lease.leaseId, "Timeout after sending").retrying, false);
+    const history = store.listRunMcpActions(lease.run.id, "default")!;
+    assert.deepEqual(history.actions.map(item => [item.callId, item.outcome]), [[attempted.callId, "unknown"]]);
+    const observation = {runId: lease.run.id, outcome: "applied", evidence: "target_log"};
+    const actor = {subject: "operator-17", display: "Д".repeat(199) + "🎨"};
+    const confirm = (input: unknown, current = actor, project = "default") =>
+      store.reconcileMcpCall(attempted.callId, project, current, input);
+    assert.equal(confirm(observation, actor, "other-team"), null);
+    for (const invalid of [null, [], {}, {...observation, runId: "x"}, {...observation, reason: "private"},
+      {...observation, evidence: "missing"}, {...observation, outcome: "guess"}]) {
+      assert.throws(() => confirm(invalid), /сверки|Укажите запуск/);
+    }
+    for (const bad of ["", "\u0000", "\ud801", "\n"]) {
+      assert.throws(() => confirm(observation, {...actor, subject: bad}), /учётную запись/);
+      assert.throws(() => confirm(observation, {...actor, display: bad}), /учётную запись/);
+    }
+    const verified = confirm(observation, {...actor, display: " ".repeat(200) + actor.display + " extra"})!;
+    assert.equal(verified.actor, actor.display);
+    assert.equal(verified.evidence, "target_log");
+    assert.equal(verified.outcome, "applied");
+    assert.deepEqual(confirm(observation, {...actor, display: "Новое имя"}), verified);
+    assert.throws(() => confirm({...observation, outcome: "not_applied"}), /уже сохранён/);
+    assert.throws(() => confirm({...observation, evidence: "system_owner"}), /уже сохранён/);
+    assert.throws(() => confirm(observation, {...actor, subject: "someone-else"}), /уже сохранён/);
+    const action = store.listRunMcpActions(lease.run.id, "default")!.actions[0]!;
+    assert.equal(action.outcome, "unknown");
+    assert.deepEqual(action.receipt, verified);
+    const evidence = store.listEvents().filter(event => event.type === "mcp.call.reconciled");
+    assert.equal(evidence.length, 1);
+    assert.equal(evidence[0]?.runId, lease.run.id);
+    assert.equal(evidence[0]?.stageId, lease.stage.id);
+    assert.equal(evidence[0]?.data?.actorSubject, actor.subject);
+    assert.equal(evidence[0]?.data?.callId, attempted.callId);
+    assert.doesNotMatch(JSON.stringify(evidence), /timed out|mcp.example|arguments/);
+    assert.equal(store.getRun(lease.run.id)?.status, "failed");
     const batch = store.replayRun(lease.run.id, {variants: [{name: "A"}, {name: "B"}]})!;
     const checkReplay = async () => {
       const retry = store.leaseNext(nodeId, "test", true)!;

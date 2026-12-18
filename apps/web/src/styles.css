@@ -8406,6 +8406,8 @@ p {
 .knowledge-ingest > footer { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 .knowledge-ingest > footer small { flex: 1; color: var(--muted); font-size: 8px; line-height: 1.45; }
 
+/* A second focus move must not interrupt a still-animating validation scroll. */
+html:has(.knowledge-create:focus-within) { scroll-behavior: auto; }
 .knowledge-create > header > div { min-width: 0; overflow-wrap: anywhere; }
 .knowledge-create > header b { color: var(--text); }
 .knowledge-create__error { margin: 0; padding: 8px 0; font-size: 14px; color: var(--danger); overflow-wrap: anywhere; }

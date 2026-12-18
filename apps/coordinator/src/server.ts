@@ -1,3 +1,4 @@
+import { parseStrictJson } from "./strict-json.js";
 import { isWorkerContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
 import fs from "node:fs";
@@ -231,7 +232,7 @@ function attachmentDisposition(filename: string): string {
 }
 
 const requestAuthorizationGuards = new WeakMap<IncomingMessage, () => void>();
-async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES): Promise<T> {
+async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict = false): Promise<T> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -243,7 +244,8 @@ async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYT
   requestAuthorizationGuards.get(request)?.();
   if (chunks.length === 0) return {} as T;
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as T;
+    const body = Buffer.concat(chunks);
+    return (strict ? parseStrictJson(body) : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))) as T;
   } catch {
     throw new HttpError(400, "Некорректный JSON");
   }
@@ -1895,6 +1897,16 @@ export function createCoordinatorServer(
         return;
       }
 
+      const reconcileCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/reconcile$/);
+      if (request.method === "POST" && reconcileCallId) {
+        const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
+        const input = await readJson<unknown>(request, 2048, true);
+        const receipt = store.reconcileMcpCall(reconcileCallId, auth.projectId, {subject: auth.subject, display: auth.username}, input);
+        if (!receipt) throw new HttpError(404, "Вызов не найден");
+        json(response, 200, receipt);
+        return;
+      }
+
       const mcpDecisionCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/decision$/);
       if (request.method === "POST" && mcpDecisionCallId) {
         const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
@@ -2846,6 +2858,19 @@ export function createCoordinatorServer(
           clearInterval(interval);
           clearInterval(heartbeat);
         });
+        return;
+      }
+
+      const runActionsId = routeParam(pathname, /^\/api\/v1\/runs\/([^/]+)\/mcp-actions$/);
+      if (request.method === "GET" && runActionsId) {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
+        const before = url.searchParams.getAll("before");
+        if (before.length > 1 || (before.length && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(before[0]!))) {
+          throw new HttpError(400, "Укажите идентификатор вызова из предыдущей страницы");
+        }
+        const actions = store.listRunMcpActions(runActionsId, auth.projectId, before[0]);
+        if (!actions) throw new HttpError(404, "Запуск или вызов не найден");
+        json(response, 200, actions);
         return;
       }
 

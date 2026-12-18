@@ -1265,6 +1265,22 @@ export interface RunDecisionObservation {
   };
 }
 
+export type { McpReceipt, McpReconciliation } from "../../coordinator/src/mcp-reconciliation";
+
+export interface RunMcpAction {
+  receipt: import("../../coordinator/src/mcp-reconciliation").McpReceipt | null;
+  callId: string;
+  stageId: string;
+  publicName: string;
+  startedAt: string;
+  outcome: "executing" | "response_received" | "unknown";
+}
+
+export interface RunMcpPage {
+  actions: RunMcpAction[];
+  nextBefore: string | null;
+}
+
 export interface RunTrace {
   run: Run;
   events: AgatEvent[];
