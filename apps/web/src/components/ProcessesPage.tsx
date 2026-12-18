@@ -504,7 +504,7 @@ interface ProcessesPageProps {
   onPublish: (processId: string, expectedDraftRevision: string) => Promise<ProcessDefinition>;
   onStart: (process: ProcessDefinition) => void;
   onCancel: (instanceId: string) => void;
-  onReplay: (instanceId: string, mode: "safe" | "live") => void;
+  onReplay: (instanceId: string, mode: "safe" | "live") => Promise<void>;
   onOpenRun: (runId: string) => void;
   onManageCredentials?: () => void;
   onChanged: () => void | Promise<void>;

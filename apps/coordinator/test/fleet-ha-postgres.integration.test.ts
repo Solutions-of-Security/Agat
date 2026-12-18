@@ -1795,6 +1795,74 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps writes out of an agent replay and a safe process replay across PostgreSQL replicas", () => {
+    const project = "again-" + randomUUID().slice(0, 8), key = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-agent-replay-"));
+    const first = new AgatStore(":postgresql:", { ...storeOptions(project + "-a", dir), credentialsKey: key });
+    const second = new AgatStore(":postgresql:", { ...storeOptions(project + "-b", dir), credentialsKey: key });
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const server = first.createMcpServer({ name: project, namespace: "again", endpoint: "https://mcp.example/mcp",
+        trustAnnotations: true, defaultPolicy: "auto" }, project);
+      first.saveMcpCatalog(String(server.id), normalizeCatalogTools("again", [
+        {name: "check", inputSchema: {type: "object"}, annotations: {readOnlyHint: true}},
+        {name: "write", inputSchema: {type: "object"}, annotations: {idempotentHint: true}},
+      ]), 600_000, "private");
+      const agent = first.createAgent({name: project, role: "Test", systemPrompt: "Fixture", model: project}, project);
+      workerId = first.registerNode({enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      const source = first.createRun({name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false}, project);
+      const original = first.leaseNext(workerId)!;
+      assert.equal(original.run.id, source.id);
+      assert.ok(second.resolveMcpLeaseTool(workerId, original.leaseId, "again__write"));
+      first.completeLease(workerId, original.leaseId, "Recorded");
+      const retry = runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        return first.replayRun(source.id, {variants: [{name: "Comparison"}]}, project)!.runs[0]!;
+      });
+      const lease = second.leaseNext(workerId)!;
+      assert.equal(lease.run.id, retry.id);
+      assert.deepEqual(lease.mcpTools.map(tool => tool.publicName), ["again__check"]);
+      assert.ok(first.resolveMcpLeaseTool(workerId, lease.leaseId, "again__check"));
+      assert.equal(first.beginMcpToolCall({nodeId: workerId, leaseId: lease.leaseId, publicName: "again__write",
+        clientCallId: "repeat", arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60}), null);
+      second.completeLease(workerId, lease.leaseId, "Read only");
+      assert.equal(first.getRun(retry.id, project)?.replayOfRunId, source.id);
+      assert.deepEqual(second.db.prepare("SELECT id FROM mcp_tool_calls WHERE run_id = ?").all(retry.id), []);
+
+      const process = first.createProcess({name: project, graph: {
+        nodes: [{id: "start", type: "start", name: "Start", position: {x: 0, y: 0}, config: {}},
+          {id: "work", type: "agent", name: "Agent", position: {x: 150, y: 0}, config: {agentId: String(agent.id)}},
+          {id: "end", type: "end", name: "End", position: {x: 300, y: 0}, config: {}}],
+        edges: [{id: "a", source: "start", target: "work", branch: "default"},
+          {id: "b", source: "work", target: "end", branch: "default"}],
+        requiredTools: ["again__check"],
+      }}, project);
+      first.publishProcess(String(process.id), project);
+      const instance = first.startProcess(String(process.id), {input: "Process"}, project)!;
+      const live = first.leaseNext(workerId)!;
+      assert.equal(live.run.id, instance.runId);
+      assert.ok(second.resolveMcpLeaseTool(workerId, live.leaseId, "again__write"));
+      first.completeLease(workerId, live.leaseId, "Done");
+      const safe = runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        return second.replayProcessInstance(String(instance.id), {mode: "safe"}, project)!;
+      });
+      const job = first.leaseNext(workerId)!;
+      assert.equal(job.run.id, safe.runId);
+      assert.deepEqual(job.mcpTools.map(tool => tool.publicName), ["again__check"]);
+      assert.equal(second.resolveMcpLeaseTool(workerId, job.leaseId, "again__write"), null);
+      assert.ok(second.resolveMcpLeaseTool(workerId, job.leaseId, "again__check"));
+      second.completeLease(workerId, job.leaseId, "Read only");
+      assert.equal(first.getRun(String(safe.runId), project)?.status, "completed");
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      first.close(); second.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("deduplicates MCP starts under contention without mixing arguments between two coordinator replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "repeat-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-repeat-"));

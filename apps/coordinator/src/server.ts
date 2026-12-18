@@ -3342,7 +3342,7 @@ export function createCoordinatorServer(
         const node = requireWorker(request, store);
         const body = await readJson<{ workerVersion?: string }>(request);
         const workerVersion = typeof body.workerVersion === "string" ? body.workerVersion : "unknown";
-        const lease = store.leaseNext(String(node.id), workerVersion, config.mcpEnabled);
+        const lease = store.leaseNext(String(node.id), workerVersion, config.mcpEnabled, mcpGateway.sandboxSnapshot());
         if (!lease) {
           noContent(response);
           return;

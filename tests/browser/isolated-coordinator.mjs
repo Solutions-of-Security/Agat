@@ -9,14 +9,15 @@ import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { loadConfig } from "../../apps/coordinator/dist/config.js";
 
 export const test = baseTest.extend({
-  recovery: async ({ page }, use) => {
+  mcpEnabled: [false, { option: true }],
+  recovery: async ({ page, mcpEnabled }, use) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "agat-recovery-"));
     const adminToken = randomUUID();
     const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: root });
     const shutdown = new AbortController();
     const server = createCoordinatorServer({
       ...loadConfig(), host: "127.0.0.1", port: 0, authMode: "legacy", adminToken, enrollmentToken: randomUUID(),
-      oidcEnabled: false, temporalEnabled: false, mcpEnabled: false, a2aEnabled: false, sandboxEnabled: false,
+      oidcEnabled: false, temporalEnabled: false, mcpEnabled, a2aEnabled: false, sandboxEnabled: false,
       localWorkerLauncherEnabled: false, serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)),
     }, store, undefined, undefined, undefined, undefined, undefined, shutdown.signal);
     try {

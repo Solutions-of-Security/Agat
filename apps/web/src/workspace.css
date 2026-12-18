@@ -330,6 +330,69 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-instances__table th { height: 44px; }
 .process-instances__table td { height: 56px; }
 .process-instances__table td:first-child button { font-size: 12px; }
+.process-executions-page .process-instances > header { display: none; }
+.process-instances { container: instances / inline-size; }
+.process-instances__table .run-status { font-size: 12px; }
+.process-instances__table th:nth-child(1) { width: 21%; }
+.process-instances__table th:nth-child(3) { width: 86px; }
+.process-instances__table th:nth-child(5) { width: auto; }
+.process-instances__table th:nth-child(7) { width: 108px; }
+.process-instances__table th:nth-child(8) { width: 112px; }
+.process-instances .row-open { width: 44px; height: 44px; gap: 6px; color: var(--accent); }
+.process-instances .row-open:disabled { color: var(--muted); opacity: .6; cursor: default; }
+.process-instances .row-open span { display: none; }
+.process-instances__table .process-replay-error td { height: auto; padding: 0; white-space: normal; }
+.process-replay-error [role=alert] {
+  min-width: 0;
+  padding: 12px;
+  overflow-wrap: anywhere;
+  color: var(--danger);
+  background: #fbeeed;
+  font-size: 14px;
+  line-height: 1.4;
+}
+@container instances (max-width: 920px) {
+  .process-instances .process-instances__table, .process-instances__table tbody { display: block; min-width: 0; }
+  .process-instances__table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .process-instances__table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    padding: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .process-instances__table tbody:last-child tr:last-child { border-bottom: 0; }
+  .process-instances__table tbody tr.process-replay-error { padding: 0; }
+  .process-instances__table tbody tr td {
+    display: block;
+    height: auto;
+    width: auto;
+    padding: 0;
+    white-space: normal;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .process-instances__table td:is(:first-child, :nth-child(4), :nth-child(5), :last-child) { grid-column: 1 / -1; }
+  .process-instances__table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-family: Inter, "SF Pro Text", "Segoe UI", Arial, sans-serif;
+    font-size: 12px;
+    margin-bottom: 2px;
+  }
+  .process-instances__table td:first-child button {
+    display: block;
+    min-height: 44px;
+    text-align: left;
+    font-size: 14px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .process-instances .process-instance-actions { display: flex; gap: 8px; }
+  .process-instances .row-open { width: 100%; border: 1px solid var(--line); border-radius: 6px; }
+  .process-instances .row-open span { display: inline; color: inherit; }
+}
 .process-instances__empty { min-height: 160px; padding: 24px; }
 .process-instances__empty strong { font-size: 15px; }
 .process-instances__empty small { font-size: 13px; }

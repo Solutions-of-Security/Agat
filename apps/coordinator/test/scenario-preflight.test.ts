@@ -300,6 +300,61 @@ test("a disabled namesake does not hide the only active MCP server", () => {
   assert.equal(store.resolveMcpLeaseTool(node, job.leaseId, "a__b__c")!.server.id, two);
 });
 
+test("safe replay of a process offers only reads and does not inherit a writing grant from live mode", () => {
+  const store = fixture(), node = worker(store);
+  const id = published(store, {...graph(), requiredTools: ["crm__status"], mcpToolAllowlist: ["crm__status", "crm__send"]});
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", trustAnnotations: true, defaultPolicy: "auto"});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "status", inputSchema: {type: "object"}, annotations: {readOnlyHint: true}},
+    {name: "other", inputSchema: {type: "object"}, annotations: {readOnlyHint: true}},
+    {name: "send", inputSchema: {type: "object"}, annotations: {idempotentHint: true}},
+  ]), 60_000, "private");
+  const source = store.startProcess(id, {input: "Test"})!;
+  function finish(run: Record<string, unknown>, safe: boolean) {
+    const job = store.leaseNext(node)!;
+    assert.ok(job);
+    assert.equal(job.run.id, run.runId);
+    assert.deepEqual(job.mcpTools.map(t => t.publicName).sort(), safe ? ["crm__status"] : ["crm__send", "crm__status"]);
+    assert.ok(store.resolveMcpLeaseTool(node, job.leaseId, "crm__status"));
+    assert.equal(!!store.resolveMcpLeaseTool(node, job.leaseId, "crm__send"), !safe);
+    if (safe) assert.equal(store.beginMcpToolCall({nodeId: node, leaseId: job.leaseId, publicName: "crm__send",
+      clientCallId: "retry", arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60}), null);
+    store.completeLease(node, job.leaseId, "Result");
+  }
+  finish(source, false);
+  const safe = store.replayProcessInstance(String(source.id), {}, "default", context)!;
+  finish(safe, true);
+  finish(store.replayProcessInstance(String(safe.id), {mode: "safe"}, "default", context)!, true);
+  finish(store.replayProcessInstance(String(source.id), {mode: "live"}, "default", context)!, false);
+});
+
+test("a safe replay cannot queue an unavailable required read or a required MCP write", () => {
+  const store = fixture(), node = worker(store);
+  const id = published(store, {...graph(), requiredTools: ["crm__write"]});
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", trustAnnotations: true, defaultPolicy: "auto"});
+  const catalog = (readOnlyHint: boolean) => store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "write", inputSchema: {type: "object"}, annotations: {readOnlyHint}},
+  ]), 60_000, "private");
+  catalog(false);
+  const source = store.startProcess(id, {input: "Test"})!;
+  const completed = store.leaseNext(node)!;
+  store.completeLease(node, completed.leaseId, "Done");
+  const replay = (enabled = true) => store.replayProcessInstance(String(source.id), {mode: "safe"}, "default", {...context, mcpEnabled: enabled});
+  assert.throws(() => replay(), /Безопасный повтор.*crm__write/);
+  assert.equal(store.leaseNext(node), null);
+  catalog(true);
+  assert.throws(() => replay(false), /Безопасный повтор.*crm__write/);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 1);
+  const queued = replay()!;
+  catalog(false);
+  assert.equal(store.leaseNext(node), null);
+  assert.equal(store.getRun(String(queued.runId))?.status, "queued");
+  catalog(true);
+  const recovered = store.leaseNext(node)!;
+  assert.equal(recovered.run.id, queued.runId);
+  assert.deepEqual(recovered.mcpTools.map(t => t.publicName), ["crm__write"]);
+});
+
 test("the exact grant offered to the agent must still contain each required tool", () => {
   const store = fixture(), id = published(store, { ...graph(), requiredTools: ["crm__read"] }), node = worker(store);
   const server = store.createMcpServer({ name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval" });
@@ -333,10 +388,41 @@ test("availability is rechecked on start; busy workers remain queueable", () => 
   assert.equal(check(store, id).queueable, true);
 });
 
+for (const expiry of ["catalog", "scope"]) test(`safe replay checks required read ${expiry} expiry before queueing`, () => {
+  const now = Date.now();
+  mock.timers.enable({apis: ["Date"], now});
+  const store = fixture(), node = worker(store);
+  const id = published(store, {...graph(), requiredTools: ["crm__read"]});
+  const credential = store.createCredential({name: "Expiring", type: "api_key", data: {apiKey: "fixture-only-value"},
+    scope: {kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["read"], risks: ["read"], allowCatalog: true,
+      expiresAt: new Date(now + (expiry === "scope" ? 1000 : 120000)).toISOString()}});
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid/mcp", enabled: true,
+    trustAnnotations: true, defaultPolicy: "auto", credentialId: String(credential.id)});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "read", inputSchema: {type: "object"}, annotations: {readOnlyHint: true}},
+  ]), 60_000, "private");
+  const source = store.startProcess(id, {input: "Test"})!;
+  store.completeLease(node, store.leaseNext(node)!.leaseId, "Recorded");
+  mock.timers.tick(expiry === "scope" ? 1001 : 60001);
+  assert.throws(() => store.replayProcessInstance(String(source.id), {}, "default", context), /Безопасный повтор.*crm__read/);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 1);
+
+  const optional = String(store.createProcess({name: "Optional", graph: graph()}).id);
+  store.publishProcess(optional);
+  const actor = worker(store);
+  const initial = store.startProcess(optional, {input: "Optional"})!;
+  store.cancelProcessInstance(String(initial.id));
+  const safe = store.replayProcessInstance(String(initial.id), {mode: "safe"}, "default", context)!;
+  const job = store.leaseNext(actor)!;
+  assert.equal(job.run.id, safe.runId);
+  assert.deepEqual(job.mcpTools, []);
+  assert.equal(store.resolveMcpLeaseTool(actor, job.leaseId, "crm__read"), null);
+});
+
 test("required isolated tools wait for sandbox availability and container network enforcement", () => {
   for (const transport of ["wasi", "container"] as const) {
     const store = fixture();
-    worker(store);
+    const node = worker(store);
     const namespace = transport;
     const tool = { name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } };
     const server = store.createMcpServer({ name: transport, namespace, transport, enabled: true, trustAnnotations: true, defaultPolicy: "auto",
@@ -350,6 +436,17 @@ test("required isolated tools wait for sandbox availability and container networ
     const withoutEnforcement = store.preflightProcess(id, { version: 1 }, "default", { ...context, sandbox: { available: true, networkPolicyEnforced: false } })!;
     assert.equal(withoutEnforcement.runnableNow, transport === "wasi");
     assert.equal(store.preflightProcess(id, { version: 1 }, "default", { ...context, sandbox: { available: true, networkPolicyEnforced: true } })!.runnableNow, true);
+    const available = {available: true, networkPolicyEnforced: true};
+    const source = store.startProcess(id, {input: "Test"}, "default", {...context, sandbox: available})!;
+    store.cancelProcessInstance(String(source.id));
+    const replay = (sandbox: ScenarioPreflightContext["sandbox"]) =>
+      store.replayProcessInstance(String(source.id), {}, "default", {...context, sandbox})!;
+    assert.throws(() => replay(null), /Безопасный повтор.*__read/);
+    if (transport === "container") assert.throws(() => replay({...available, networkPolicyEnforced: false}), /Безопасный повтор.*__read/);
+    const queued = replay(available);
+    assert.equal(store.leaseNext(node, "test", true, null), null);
+    if (transport === "container") assert.equal(store.leaseNext(node, "test", true, {...available, networkPolicyEnforced: false}), null);
+    assert.equal(store.leaseNext(node, "test", true, available)?.run.id, queued.runId);
   }
 });
 
@@ -776,4 +873,24 @@ test("missing or unreadable historical step metadata only invalidates that proof
     update.run(row.v, second.leaseId);
     assert.equal(check(store, id).verification?.instanceId, second.id);
   }
+});
+
+test("safe replay reads one server once and checks the scope of every optional tool", () => {
+  const store = fixture(), node = worker(store), id = published(store);
+  const credential = store.createCredential({name: "Limited", type: "api_key", data: {apiKey: "fixture-only-value"},
+    scope: {kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["lookup", "read"], risks: ["read"], allowCatalog: true, expiresAt: null}});
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid/mcp",
+    trustAnnotations: true, defaultPolicy: "auto", credentialId: String(credential.id)});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", ["lookup", "private", "read"].map(name =>
+    ({name, inputSchema: {type: "object"}, annotations: {readOnlyHint: true}}))), 60_000, "private");
+  const source = store.startProcess(id, {input: "Test"})!;
+  store.completeLease(node, store.leaseNext(node)!.leaseId, "Recorded");
+  store.replayProcessInstance(String(source.id), {}, "default", context);
+  const original = store.getMcpServerConnection.bind(store);
+  let reads = 0;
+  store.getMcpServerConnection = (key, project) => { reads++; return original(key, project); };
+  const job = store.leaseNext(node)!;
+  assert.deepEqual(job.mcpTools.map(tool => tool.publicName).sort(), ["crm__lookup", "crm__read"]);
+  assert.equal(reads, 1);
+  assert.equal(store.resolveMcpLeaseTool(node, job.leaseId, "crm__private"), null);
 });

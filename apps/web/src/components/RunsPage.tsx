@@ -182,6 +182,7 @@ export function RunsPage({
           projectId={projectId}
           collections={overview.project?.id === projectId ? overview.knowledge.collections : []}
           canManageSources={access.canDesign}
+          mcpEnabled={overview.mcp?.enabled === true}
           usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
