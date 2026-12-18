@@ -43,7 +43,8 @@ test("retry feedback and exhausted leases never suggest retrying an uncertain ex
   const lost = { ...failure, level: "warn", message: "Аренда истекла, попытки этапа исчерпаны", data: { retrying: false } };
   assert.match(explainFailure(stage, failureEvent(run, stage, [lost]))!, /проверить связь/);
   const blocked = explainFailure(stage, { ...failure, data: { sideEffectGuard: true } })!;
-  assert.match(blocked, /внешнего действия неизвестен/);
+  assert.match(blocked, /оператора сверить результат внешнего действия/);
+  assert.doesNotMatch(blocked, /неизвестен/);
   assert.doesNotMatch(blocked, /попытка|503/);
 });
 

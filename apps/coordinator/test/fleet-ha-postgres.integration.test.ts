@@ -1816,6 +1816,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const original = first.leaseNext(workerId)!;
       assert.equal(original.run.id, source.id);
       assert.ok(second.resolveMcpLeaseTool(workerId, original.leaseId, "again__write"));
+      const started = first.beginMcpToolCall({nodeId: workerId, leaseId: original.leaseId, publicName: "again__write",
+        clientCallId: "first", arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60})!.call;
+      assert.equal(started.status, "waiting_approval");
+      assert.deepEqual(second.listRunMcpActions(source.id, project)?.actions, []);
+      assert.ok(second.approveMcpToolCall(started.callId, project, "operator", 90)?.execution);
+      assert.equal(first.listRunMcpActions(source.id, project)?.actions[0]?.outcome, "executing");
+      first.completeMcpToolCall(started.callId, {content: "test"});
+      assert.equal(second.listRunMcpActions(source.id, project)?.actions[0]?.outcome, "response_received");
+      assert.deepEqual(second.listRunMcpActions(source.id, project, started.callId), {actions: [], nextBefore: null});
+      assert.equal(first.listRunMcpActions(source.id, "default"), null);
+      assert.ok(first.db.prepare("SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_mcp_actions_run'").get());
       first.completeLease(workerId, original.leaseId, "Recorded");
       const retry = runWithPostgresSystemScope(() => {
         enterPostgresTenantScope(project);
@@ -2169,6 +2180,50 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(changed.call.approvalCount, 0);
       assert.equal(changed.execution, null);
       first.failLease(worker.id, lease.leaseId, "End synthetic voting test");
+
+      for (const [round, target] of [concurrent, critical].entries()) {
+        if (round === 1) {
+          const repeatable = new URL(tenantUrl);
+          repeatable.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
+          const probe = new pg.Client({connectionString: repeatable.href});
+          await probe.connect();
+          try {
+            assert.equal((await probe.query("SHOW transaction_isolation")).rows[0].transaction_isolation, "repeatable read");
+          } finally { await probe.end(); }
+          for (const index of [0, 1]) {
+            children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`votes-${suffix}-rr-${index}`, artifacts, {
+              AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_POSTGRES_TENANT_URL: repeatable.href,
+            })));
+          }
+        }
+        const invokeReconciliation = (index: number, path: string, body?: unknown, tenant = project) =>
+          api(round * 2 + index, path, body, tenant);
+        const reconcile = `/mcp/tool-calls/${target.callId}/reconcile`;
+        const observations = ["applied", "not_applied"].map(outcome => ({runId: lease.run.id, outcome, evidence: "target_log"}));
+        assert.equal((await invokeReconciliation(0, reconcile, observations[0], "default")).status, 404);
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM mcp_tool_calls WHERE id = $1 FOR UPDATE", [target.callId]);
+        const answers = observations.map((body, i) => invokeReconciliation(i, reconcile, body));
+        await waitForHandlers(2);
+        await locker.query("COMMIT");
+        const replies = await Promise.all(answers);
+        assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+        const winner = replies.findIndex(r => r.status === 200);
+        const receipt = await replies[winner]!.json();
+        assert.equal(receipt.outcome, observations[winner]!.outcome);
+        const other = 1 - winner;
+        const retry = await invokeReconciliation(other, reconcile, observations[winner]);
+        assert.equal(retry.status, 200);
+        assert.deepEqual(await retry.json(), receipt);
+        const history = await invokeReconciliation(other, `/runs/${lease.run.id}/mcp-actions`);
+        assert.equal(history.status, 200);
+        const item = (await history.json()).actions.find((row: {callId: string}) => row.callId === target.callId);
+        assert.deepEqual(item.receipt, receipt);
+        assert.equal(item.outcome, "response_received");
+        const recorded = first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'mcp.call.reconciled'").all(lease.run.id);
+        assert.equal(recorded.length, round + 1);
+        assert.equal(first.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(target.callId)?.status, "completed");
+      }
     } finally {
       await locker.end();
       await Promise.all(children.map(child => child.stop()));

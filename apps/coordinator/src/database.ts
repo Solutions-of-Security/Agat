@@ -3,6 +3,7 @@ import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
+import { mcpReconciliation, type McpReceipt } from "./mcp-reconciliation.js";
 import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
@@ -2745,6 +2746,13 @@ export class AgatStore {
       this.db.exec("ALTER TABLE mcp_servers ADD COLUMN sandbox_summary_json TEXT;");
     }
     const mcpCallColumns = this.db.prepare("PRAGMA table_info(mcp_tool_calls)").all() as Row[];
+    // Older call archives can lack the run association. This is a query accelerator, not a read prerequisite.
+    if (["run_id", "started_at"].every(name => mcpCallColumns.some(column => column.name === name))) {
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_mcp_actions_run ON mcp_tool_calls(project_id, run_id, started_at DESC, id DESC)
+        WHERE risk <> 'read' AND started_at IS NOT NULL AND status IN ('executing', 'completed', 'failed', 'expired');
+      `);
+    }
     if (!mcpCallColumns.some((column) => column.name === "risk_tier")) {
       this.db.exec("ALTER TABLE mcp_tool_calls ADD COLUMN risk_tier TEXT NOT NULL DEFAULT 'high';");
       this.db.exec("UPDATE mcp_tool_calls SET risk_tier = CASE risk WHEN 'read' THEN 'low' WHEN 'write' THEN 'elevated' WHEN 'destructive' THEN 'critical' ELSE 'high' END;");
@@ -15231,6 +15239,97 @@ export class AgatStore {
     return run ? this.runDto(run) : null;
   }
 
+  private mcpReconciliations(runId: string, project: string, callIds: string[]) {
+    const records = new Map<string, {subject: string; receipt: McpReceipt}>();
+    if (!callIds.length) return records;
+    const field = this.stateStoreDriver === "postgresql"
+      ? "(CAST(data_json AS json) ->> 'callId')"
+      : "json_extract(data_json, '$.callId')";
+    const rows = this.db.prepare(`
+      SELECT data_json, created_at FROM events
+      WHERE run_id = ? AND project_id = ? AND type = 'mcp.call.reconciled'
+        AND ${field} IN (${callIds.map(() => "?").join(", ")})
+    `).all(runId, project, ...callIds) as Row[];
+    for (const row of rows) {
+      const data = JSON.parse(String(row.data_json));
+      records.set(data.callId, {
+        subject: data.actorSubject,
+        receipt: { outcome: data.outcome, evidence: data.evidence, actor: data.actor, recordedAt: String(row.created_at) },
+      });
+    }
+    return records;
+  }
+
+  reconcileMcpCall(callId: string, projectId: string, actor: McpDecisionActor, input: unknown): McpReceipt | null {
+    const project = normalizeProjectId(projectId);
+    const {runId, outcome, evidence} = mcpReconciliation(input);
+    if ([actor.subject, actor.display].some(value => !value?.trim() || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value))) {
+      throw new Error("Не удалось подтвердить учётную запись оператора");
+    }
+    return this.transaction(() => {
+      // SQLite holds BEGIN IMMEDIATE. In PostgreSQL take the same call lock on every replica,
+      // then read the committed receipt in a separate statement after acquiring it.
+      const row = this.db.prepare(`
+        SELECT c.stage_id, c.status, c.started_at, c.risk, r.status AS run_status
+        FROM mcp_tool_calls c JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
+        WHERE c.id = ? AND c.run_id = ? AND c.project_id = ?
+          AND NOT EXISTS (SELECT 1 FROM request_data_runs p WHERE p.run_id = r.id)
+        ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF c" : ""}
+      `).get(callId, runId, project) as Row | undefined;
+      if (!row) return null;
+      if (!["failed", "cancelled", "completed"].includes(String(row.run_status))
+          || row.risk === "read" || !row.started_at || !["failed", "expired", "completed"].includes(String(row.status))) {
+        throw new ApprovalConflict("Сверка доступна только после окончания запуска и попытки внешней записи");
+      }
+      const previous = this.mcpReconciliations(runId, project, [callId]).get(callId);
+      if (previous) {
+        if (previous.subject === actor.subject && previous.receipt.outcome === outcome && previous.receipt.evidence === evidence) {
+          return previous.receipt;
+        }
+        throw new ApprovalConflict("Результат сверки уже сохранён. Обновите статусы");
+      }
+      const display = Array.from(actor.display.trim()).slice(0, 200).join("").trimEnd();
+      const event = this.addEvent(runId, String(row.stage_id), null, "info", "mcp.call.reconciled",
+        outcome === "applied" ? "Оператор подтвердил внешнюю запись" : "Оператор подтвердил отсутствие внешней записи",
+        {callId, outcome, evidence, actorSubject: actor.subject, actor: display, callStatus: row.status});
+      return {outcome, evidence, actor: display, recordedAt: event.createdAt};
+    }, "read_committed");
+  }
+
+  listRunMcpActions(runId: string, projectId: string, before?: string) {
+    const project = normalizeProjectId(projectId);
+    const run = this.db.prepare(`
+      SELECT 1 FROM runs r WHERE r.id = ? AND r.project_id = ?
+        AND NOT EXISTS (SELECT 1 FROM request_data_runs p WHERE p.run_id = r.id)
+    `).get(runId, project);
+    if (!run) return null;
+    // Read the durable call records independently of both the overview and the truncated trace.
+    // A rejected preflight can have a started_at even though the gateway never sent the request.
+    const attempted = `project_id = ? AND run_id = ? AND risk <> 'read' AND started_at IS NOT NULL
+      AND status IN ('executing', 'completed', 'failed', 'expired')`;
+    const cursor = before === undefined ? null : this.db.prepare(`
+      SELECT started_at FROM mcp_tool_calls WHERE ${attempted} AND id = ?
+    `).get(project, runId, before);
+    if (before !== undefined && !cursor) return null;
+    const rows = this.db.prepare(`
+      SELECT id, stage_id, public_name, status, started_at FROM mcp_tool_calls
+      WHERE ${attempted} ${cursor ? "AND (started_at, id) < (?, ?)" : ""}
+      ORDER BY started_at DESC, id DESC LIMIT 21
+    `).all(project, runId, ...(cursor ? [String(cursor.started_at), before!] : [])) as Row[];
+    const page = rows.slice(0, 20);
+    const receipts = this.mcpReconciliations(runId, project, page.map(row => String(row.id)));
+    const actions = page.map(row => ({
+      callId: String(row.id),
+      receipt: receipts.get(String(row.id))?.receipt ?? null,
+      stageId: String(row.stage_id),
+      publicName: String(row.public_name),
+      startedAt: String(row.started_at),
+      outcome: row.status === "completed" ? "response_received" as const
+        : row.status === "executing" ? "executing" as const : "unknown" as const,
+    }));
+    return { actions, nextBefore: rows.length > actions.length ? actions.at(-1)!.callId : null };
+  }
+
   getRunTrace(runId: string, projectId = "default"): Record<string, unknown> | null {
     const project = normalizeProjectId(projectId);
     const run = this.db.prepare(`${RUN_SELECT} FROM runs WHERE id = ? AND project_id = ?`).get(runId, project) as Row | undefined;
@@ -19488,9 +19587,15 @@ export class AgatStore {
     }
   }
 
-  private transaction<T>(callback: () => T): T {
-    if (this.transactionDepth > 0) return callback();
-    this.db.exec("BEGIN IMMEDIATE");
+  private transaction<T>(callback: () => T, isolation: "default" | "read_committed" = "default"): T {
+    const freshReads = isolation === "read_committed" && this.stateStoreDriver === "postgresql";
+    if (this.transactionDepth > 0) {
+      if (freshReads && this.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation !== "read committed") {
+        throw new Error("Для повторной проверки записи требуется транзакция READ COMMITTED");
+      }
+      return callback();
+    }
+    this.db.exec(freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
     this.transactionDepth = 1;
     this.transactionProcessSpans.clear();
     try {

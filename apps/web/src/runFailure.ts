@@ -32,7 +32,7 @@ export function failureEvent(run: Pick<Run, "id" | "status">, stage: OutcomeStag
 export function explainFailure(stage: OutcomeStage | undefined, event: AgatEvent | undefined) {
   if (!stage || !event) return null;
   if (event.data?.sideEffectGuard === true) {
-    return "Результат внешнего действия неизвестен. Перед повтором попросите администратора сверить его в целевой системе.";
+    return "Автоматический повтор остановлен. Перед новой отправкой попросите оператора сверить результат внешнего действия в целевой системе.";
   }
   if (event.type === "stage.failed" && isContextLimit(event.data?.contextLimit)) {
     return contextLimitHints[event.data.contextLimit];

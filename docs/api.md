@@ -198,6 +198,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/process-instances/:id/replay` | Safe/live replay terminal instance |
 | `POST` | `/process-instances/:id/cancel` | Отменить активный экземпляр и его run |
 | `GET` | `/runs/:id` | Один запуск и его этапы |
+| `GET` | `/runs/:id/mcp-actions` | [Состояние внешних действий](./mcp-gateway.md#статус-внешней-записи) в проекте. Параметр `before` продолжает список по `nextBefore` |
 | `GET` | `/runs/:id/trace` | Trace, outputs, artifacts, execution manifest и eval comparison |
 | `GET` | `/runs/:id/artifacts` | Project-scoped metadata файлов без содержимого и технической трассировки |
 | `POST` | `/runs/:id/replay` | Создать один replay либо два A/B-кандидата (`admin/designer/operator`) |
@@ -1197,6 +1198,38 @@ Content-Type: application/json
 ```
 
 Допустимы `allow`, `approval`, `deny`. Override имеет приоритет над server default policy, но служит только legacy-границей: policy-as-code может сделать решение строже, legacy `deny` нельзя ослабить, а critical/destructive всегда требует deny либо two-person approval.
+
+### Сохранение сверки MCP
+
+Получите `callId` из `GET /api/v1/runs/:id/mcp-actions`. Для окончания
+сверки оператор или администратор текущего проекта передаёт три поля.
+
+```http
+POST /api/v1/mcp/tool-calls/:callId/reconcile
+Content-Type: application/json
+
+{
+  "runId": "63d17f42-f87e-45f6-b3f8-aca900fca3d6",
+  "outcome": "applied",
+  "evidence": "target_log"
+}
+```
+
+Допустимы `applied` и `not_applied`, основание `target_log` или
+`system_owner`. [Сверка](./mcp-gateway.md#сверка-результата-оператором)
+доступна для завершённого запуска и возможной внешней записи после
+начала выполнения со статусом `completed`, `expired` или `failed`.
+Тело ограничено 2048 байтами. Неверный JSON, повтор ключа, лишнее поле
+и недопустимые значения дают HTTP 400. В режиме `local` доступен только субъект `user` с правом `approve`.
+В режиме OIDC доступ определяется ролями и проектом в токене.
+
+HTTP 200 возвращает квитанцию с полями `outcome`, `evidence`, `actor`
+и `recordedAt`. Квитанция доступна как `receipt` в истории возможных
+записей. Повтор того же решения тем же субъектом с тем же основанием
+возвращает первую квитанцию. Изменение решения, другой субъект или
+недопустимое состояние дают HTTP 409. Вызов, недоступный в данном
+запуске, даёт HTTP 404. При потере связи перечитайте историю. Операция
+не вызывает шлюз и не меняет исходный статус вызова или запуска.
 
 ### Решение оператора
 

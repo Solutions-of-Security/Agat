@@ -358,7 +358,7 @@ async function executeScoped(
   }
   const transactionControl = /^(BEGIN|COMMIT|ROLLBACK)\b/i.exec(normalized.trim())?.[1]?.toUpperCase();
   if (transactionControl === "BEGIN") {
-    if (!/^BEGIN(?:\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\s+READ\s+ONLY)?\s*;?$/i.test(normalized.trim())) {
+    if (!/^BEGIN(?:\s+ISOLATION\s+LEVEL\s+(?:REPEATABLE\s+READ\s+READ\s+ONLY|READ\s+COMMITTED))?\s*;?$/i.test(normalized.trim())) {
       throw new Error("Unsupported PostgreSQL transaction mode");
     }
     if (transactionClient) throw new Error("Nested PostgreSQL transaction запрещена");
