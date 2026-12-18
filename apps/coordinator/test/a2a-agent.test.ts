@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createCoordinatorServer } from "../src/server.js";
+import { loadConfig } from "../src/config.js";
+import { listen, close } from "./helpers/temporal.js";
 import { createHash } from "node:crypto";
+import { encryptCredential } from "../src/credentials.js";
 import { ModelContextError } from "../src/model-context.js";
 import { test, type TestContext } from "node:test";
 import { dispatchA2A, prepareA2ADraft, requireA2AAgent } from "../src/a2a-agent.js";
@@ -10,9 +17,11 @@ import { runServerModel } from "../src/model-executor.js";
 
 const policy = { allowLoopback: true, timeoutMs: 2000, maxResponseBytes: 200000 };
 const token = "only-for-the-controlled-test-peer";
-async function fixture(t: TestContext, maxResponseBytes = policy.maxResponseBytes) {
+async function fixture(t: TestContext, maxResponseBytes = policy.maxResponseBytes, persistent = false) {
   const outbound = { ...policy, maxResponseBytes };
-  const state = { cardVersion: "1", cardReads: 0, card: null as Buffer | null,
+  const state = { cardVersion: "1", cancellations: 0, cardReads: 0, card: null as Buffer | null,
+    cancelReply: undefined as ((context: string) => string) | undefined,
+    pollReply: undefined as ((context: string) => string | Promise<string>) | undefined,
     status: 200, contentRange: false, reply: undefined as ((contextId:string)=>string|Buffer) | undefined, sends: 0, polls: 0, context: "", mode: "async", auth: "", payload: "" };
   let base = "";
   const server = http.createServer(async (req, res) => {
@@ -46,9 +55,15 @@ async function fixture(t: TestContext, maxResponseBytes = policy.maxResponseByte
     }
     if (req.method === "GET" && req.url === "/a2a/tasks/work-1?historyLength=0") {
       state.polls++;
+      if (state.pollReply) return res.end(await state.pollReply(state.context));
       res.end(JSON.stringify({ id: state.mode === "foreign" ? "another" : "work-1", contextId: state.context,
         status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "draft", parts: [{ text: "Result" }] }] }));
       return;
+    }
+    if (req.method === "POST" && req.url === "/a2a/tasks/work-1:cancel") {
+      state.cancellations++;
+      if (state.cancelReply) return res.end(state.cancelReply(state.context));
+      return res.end(JSON.stringify({id: "work-1", contextId: state.context, status: {state: "TASK_STATE_CANCELED"}}));
     }
     res.writeHead(404).end();
   });
@@ -58,23 +73,34 @@ async function fixture(t: TestContext, maxResponseBytes = policy.maxResponseByte
   assert.ok(address && typeof address === "object");
   base = `http://127.0.0.1:${address.port}`;
   const card = await discoverA2ARemote(base + "/card", "draft", policy);
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "a2a-test-key-for-the-local-fixture",
+  const folder = persistent ? mkdtempSync(join(tmpdir(), "agat-draft-")) : null;
+  const open = () => new AgatStore(folder ? join(folder, "state.sqlite") : ":memory:", {
+    seedDemo: false, credentialsKey: "a2a-test-key-for-the-local-fixture",
     modelEndpoints: [card.interfaceUrl], modelA2APolicy: outbound });
-  t.after(() => store.close());
+  let store = open();
+  const restart = () => { assert.ok(folder); store.close(); store = open(); return store; };
+  t.after(() => {
+    store.close();
+    if (folder) rmSync(folder, {recursive: true, force: true});
+  });
   const remote = store.createA2ARemote({ agentCardUrl: card.agentCardUrl, maxResponseBytes, auth: { mode: "bearer", bearerToken: token } }, card);
   const connection = { model: String(remote.id), endpoint: card.interfaceUrl, upstream: String(remote.cardSha256), priceMicros: 50 };
   const node = store.registerNode({ name: "node", platform: "test", models: ["test-model"], enrollmentToken: "" });
   store.createRun({ name: "draft", input: "text", approvalRequired: false, agentIds: ["collector"] });
   const lease = store.leaseNext(node.id)!;
   assert.ok(lease);
-  const invoke = (guard = () => {}, signal = AbortSignal.timeout(5000)) => dispatchA2A(store, "default", connection,
+  const invoke = (guard = () => {}, signal = AbortSignal.timeout(5000), afterReserve?: () => void) => dispatchA2A(store, "default", connection,
     lease, prepareA2ADraft(card.skillId,[{ role: "user", content: "example-public-text" }]), guard, signal, outbound,
-    register => store.atomic(register));
-  return { invoke, state, store, connection, lease, card };
+    register => {
+      const id = store.atomic(register);
+      afterReserve?.();
+      return id;
+    });
+  return { invoke, state, store, connection, lease, card, restart };
 }
 
 test("A2A draft reserves one send, binds task to stage and accepts one completed text artifact", async (t) => {
-  const { invoke, state, store, connection } = await fixture(t);
+  const { invoke, state, store, connection, lease } = await fixture(t);
   let checks = 0;
   const answer = await invoke(() => { checks++; });
   assert.equal(answer.text, "Result");
@@ -91,6 +117,20 @@ test("A2A draft reserves one send, binds task to stage and accepts one completed
   const task = store.getA2AOutboundTask(answer.requestId!, "default");
   assert.equal(task?.state, "TASK_STATE_COMPLETED");
   assert.equal(task?.remoteTaskId, "work-1");
+  const entries = store.db.prepare("SELECT type, data_json FROM events WHERE stage_id = ? AND type LIKE 'a2a.draft.%'")
+    .all(lease.stage.id);
+  assert.equal(entries.length, 2);
+  const read = (kind: string) => JSON.parse(String(entries.find(e => e.type === "a2a.draft." + kind)?.data_json));
+  const reserved = read("reserved"), result = read("result");
+  assert.equal(result.version, 1);
+  assert.match(result.taskSha256, /^[0-9a-f]{64}$/);
+  assert.equal(result.taskSha256, reserved.delegation.taskSha256);
+  assert.equal(result.taskId, reserved.delegation.taskId);
+  assert.equal(result.attempt, lease.stage.attempt);
+  assert.equal(result.outboundTaskId, answer.requestId);
+  assert.deepEqual(result.usage, {tokens: null, costMicros: 50});
+  assert.doesNotMatch(JSON.stringify(entries), /example-public-text|Result|only-for-the-controlled-test-peer/);
+  assert.equal("taskSha256" in sent.metadata, false);
   assert.throws(() => store.updateA2AOutboundTask(connection.model, "work-1", { id: "work-1", contextId: task?.contextId,
     status: { state: "TASK_STATE_WORKING" } }, "default", answer.requestId!), /конечное состояние/);
   assert.throws(() => store.deleteA2ARemote(connection.model), /История/);
@@ -501,4 +541,202 @@ test("source-bound reports cannot spend an A2A budget even with recipient consen
   assert.equal(models.summary("default").spentMicros, 0);
   assert.equal(models.summary("default").calls.length, 0);
   assert.equal(store.listRecentA2AOutboundTasks().length, 0);
+});
+
+for (const reason of ["cancel", "revoke", "expiry", "receipt rollback"]) {
+  test("a paid draft cannot commit after " + reason, async t => {
+    const {store, connection, invoke, lease, state} = await fixture(t);
+    state.reply = contextId => {
+      if (reason === "cancel") store.cancelRun(lease.run.id);
+      if (reason === "revoke") store.updateA2ARemote(connection.model, {enabled: false});
+      if (reason === "expiry") store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE id = ?")
+        .run(new Date(0).toISOString(), lease.stage.id);
+      if (reason === "receipt rollback") store.db.exec(`CREATE TRIGGER reject_receipt BEFORE INSERT ON events
+        WHEN NEW.type='a2a.draft.result' BEGIN SELECT RAISE(ABORT,'receipt write failed'); END`);
+      return JSON.stringify({message: {messageId: "m", contextId, role: "ROLE_AGENT", parts: [{text: "Do not accept"}]}});
+    };
+    await assert.rejects(invoke());
+    assert.equal(store.listRecentA2AOutboundTasks()[0]?.state, "AGAT_OUTCOME_UNKNOWN");
+    assert.equal(store.db.prepare("SELECT 1 FROM events WHERE type = 'a2a.draft.result'").get(), undefined);
+    assert.equal(state.sends, 1);
+  });
+}
+
+test("a peer requiring more input records an incomplete draft without a deliverable", async t => {
+  const {store, invoke, state} = await fixture(t);
+  state.reply = contextId => JSON.stringify({task: {id: "ask", contextId, status: {state: "TASK_STATE_INPUT_REQUIRED"}}});
+  await assert.rejects(invoke());
+  const row = store.db.prepare("SELECT data_json FROM events WHERE type = 'a2a.draft.result'").get();
+  const receipt = JSON.parse(String(row?.data_json));
+  assert.equal(receipt.status, "incomplete");
+  assert.deepEqual(receipt.usage, {tokens: null, costMicros: null});
+  assert.equal(receipt.reservedMicros, 50);
+  assert.equal(state.sends, 1);
+});
+
+for (const change of ["deadline", "last read", "access", "cancel"]) {
+  test("a change during the reservation blocks the paid send: " + change, async t => {
+    const {invoke, store, state} = await fixture(t);
+    let permitted = true;
+    const controller = new AbortController();
+    const before = () => { if (!permitted) throw new Error("revoked"); };
+    const reserved = () => {
+      if (change === "access") permitted = false;
+      if (change === "cancel") controller.abort();
+      const expire = () => {
+        const after = Date.now() + 90_001;
+        t.mock.method(Date, "now", () => after);
+      };
+      if (change === "deadline") expire();
+      if (change === "last read") {
+        const read = store.getA2ARemoteAuth.bind(store);
+        t.mock.method(store, "getA2ARemoteAuth", (...args: Parameters<typeof read>) => {
+          const result = read(...args);
+          expire();
+          return result;
+        }, {times: 1});
+      }
+    };
+    await assert.rejects(invoke(before, controller.signal, reserved));
+    assert.equal(store.listRecentA2AOutboundTasks()[0]?.state, "AGAT_OUTCOME_UNKNOWN");
+    assert.equal(state.sends, 0);
+    assert.equal(state.polls, 0);
+  });
+}
+
+async function dashboard(store: AgatStore, check: (url: string) => Promise<void>) {
+  const server = createCoordinatorServer({...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "",
+    a2aEnabled: true, a2aOutboundEnabled: true, a2aAllowLoopbackOutbound: true, a2aOutboundTimeoutSeconds: 2}, store);
+  try {
+    const task = store.listRecentA2AOutboundTasks()[0]!;
+    const url = await listen(server) + "/api/v1/a2a/remotes/" + task.remoteId + "/outbound-tasks/" + task.id;
+    await check(url);
+  } finally { await close(server); }
+}
+
+function completed(contextId: string, text = "Result") {
+  return {id: "work-1", contextId, status: {state: "TASK_STATE_COMPLETED"}, artifacts: [
+    {artifactId: "draft", parts: [{text}]},
+  ]};
+}
+
+test("after restarting, a repeated peer result must match the entire confirmed task", async t => {
+  const f = await fixture(t, policy.maxResponseBytes, true);
+  const answer = await f.invoke();
+  const snapshot = f.store.getA2AOutboundTask(answer.requestId!)!;
+  const store = f.restart();
+  await dashboard(store, async url => {
+    const duplicate = await fetch(url);
+    assert.equal(duplicate.status, 200);
+    assert.deepEqual((await duplicate.json() as {response: unknown}).response, completed(f.state.context));
+    f.state.pollReply = id => JSON.stringify(completed(id, "contradictory-private-text"));
+    const conflict = await fetch(url);
+    assert.equal(conflict.status, 409);
+    assert.doesNotMatch(await conflict.text(), /contradictory-private-text/);
+    assert.deepEqual(store.getA2AOutboundTask(answer.requestId!), snapshot);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM events WHERE type='a2a.draft.result'").get()?.n, 1);
+    assert.equal(f.state.sends, 1);
+  });
+});
+
+test("manual polling cannot upgrade partial output or bypass cancellation by changing the method", async t => {
+  const {state, invoke, store} = await fixture(t);
+  state.mode = "foreign";
+  await assert.rejects(invoke(), /чужую задачу/);
+  const first = store.listRecentA2AOutboundTasks()[0]!;
+  assert.equal(first.state, "TASK_STATE_WORKING");
+  await dashboard(store, async url => {
+    for (const patch of [{artifacts: []}, {metadata: {partial: true}}, {history: [{role: "ROLE_AGENT",
+        messageId: "old", parts: [{text: "not part of this task"}]}]}, {contextId: "another"}]) {
+      state.pollReply = id => JSON.stringify({...completed(id), ...patch});
+      const invalid = await fetch(url);
+      assert.ok(invalid.status >= 400);
+      assert.deepEqual(store.listRecentA2AOutboundTasks()[0], first);
+    }
+    assert.ok((await fetch(url + ":cancel")).status >= 400);
+    assert.equal(state.cancellations, 0);
+    const cancel = await fetch(url + ":cancel", {method: "POST"});
+    assert.equal(cancel.status, 200);
+    assert.equal(state.cancellations, 1);
+    state.pollReply = id => JSON.stringify(completed(id));
+    assert.equal((await fetch(url)).status, 409);
+    assert.equal(store.listRecentA2AOutboundTasks()[0]?.state, "TASK_STATE_CANCELED");
+    assert.equal(store.db.prepare("SELECT 1 FROM events WHERE type='a2a.draft.result'").get(), undefined);
+    assert.equal(state.sends, 1);
+  });
+});
+
+test("manual observations survive restart without creating a receipt or reviving a failed run", async t => {
+  const f = await fixture(t, policy.maxResponseBytes, true);
+  f.state.mode = "foreign";
+  await assert.rejects(f.invoke(), /чужую задачу/);
+  f.store.cancelRun(f.lease.run.id);
+  const row = f.store.listRecentA2AOutboundTasks()[0]!;
+  const observe = (store: AgatStore, text: string) => store.updateA2AOutboundTask(f.connection.model, "work-1",
+    completed(f.state.context, text), "default", String(row.id));
+  const settled = observe(f.store, "Late");
+  const store = f.restart();
+  assert.deepEqual(observe(store, "Late"), settled);
+  assert.throws(() => observe(store, "Other"), /конечное состояние/);
+  assert.equal(store.getRun(f.lease.run.id)?.status, "cancelled");
+  assert.equal(store.db.prepare("SELECT 1 FROM events WHERE type='a2a.draft.result'").get(), undefined);
+  assert.equal(f.state.sends, 1);
+});
+
+test("a concurrent manual observation cannot consume the executor's result transition", async t => {
+  const {store, state, submit, registry} = await paidDraft(t);
+  const run = submit("Public");
+  let observation: unknown;
+  state.pollReply = id => {
+    const active = store.listRecentA2AOutboundTasks()[0]!;
+    observation = store.updateA2AOutboundTask(String(active.remoteId), "work-1", completed(id), "default", String(active.id));
+    return JSON.stringify(completed(id));
+  };
+  assert.equal((await runServerModel(store))?.reason, "lease.completed");
+  assert.equal((observation as {state: string}).state, "TASK_STATE_WORKING");
+  assert.equal(store.getRun(run.id)?.status, "completed");
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM events WHERE type='a2a.draft.result'").get()?.n, 1);
+  assert.equal(store.listRecentA2AOutboundTasks()[0]!.state, "TASK_STATE_COMPLETED");
+  assert.equal(registry.summary("default").spentMicros, 50);
+  assert.equal(state.sends, 1);
+});
+
+for (const status of ["TASK_STATE_COMPLETED", "TASK_STATE_SUBMITTED"]) {
+  test("an unconfirmed cancel cannot consume the live draft transition: " + status, async t => {
+    const {store, state, submit, registry} = await paidDraft(t);
+    const run = submit("Public");
+    let observation: unknown;
+    state.cancelReply = id => JSON.stringify(status === "TASK_STATE_COMPLETED" ? completed(id) :
+      {id: "work-1", contextId: id, status: {state: status}});
+    state.pollReply = async id => {
+      try {
+        await dashboard(store, async url => {
+          const response = await fetch(url + ":cancel", {method: "POST"});
+          observation = [response.status, store.listRecentA2AOutboundTasks()[0]?.state];
+        });
+      } catch (error) { observation = error; }
+      return JSON.stringify(completed(id));
+    };
+    assert.equal((await runServerModel(store))?.reason, "lease.completed");
+    assert.deepEqual(observation, [409, "TASK_STATE_WORKING"]);
+    assert.equal(state.sends, 1);
+    assert.equal(state.cancellations, 1);
+    assert.equal(store.getRun(run.id)?.status, "completed");
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM events WHERE type='a2a.draft.result'").get()?.n, 1);
+    assert.equal(registry.summary("default").calls[0]!.status, "settled");
+  });
+}
+
+test("a nested extension cannot replace the result of a legacy manual Task containing history", async t => {
+  const {state, invoke, store, connection} = await fixture(t);
+  const id = (await invoke()).requestId!;
+  const extra = completed(state.context, "Nested");
+  const primary = {...completed(state.context, "Primary"), task: extra};
+  const old = {...primary, history: [{role: "ROLE_USER", messageId: "old", parts: [{text: "original input"}]}]};
+  store.db.prepare("UPDATE a2a_outbound_tasks SET response_blob=? WHERE id=?")
+    .run(encryptCredential({payload: JSON.stringify(old)}, "a2a-test-key-for-the-local-fixture"), id);
+  const observe = (value: object) => store.updateA2AOutboundTask(connection.model, "work-1", {...value}, "default", id);
+  assert.equal(observe(primary)?.state, "TASK_STATE_COMPLETED");
+  assert.throws(() => observe(extra), /конечное состояние/);
+  assert.throws(() => observe(completed(state.context, "Primary")), /конечное состояние/);
 });
