@@ -18,11 +18,13 @@ export function collectionRevision(c: KnowledgeCollection): string {
 
 export function CollectionDocuments({collection, recent, busy, children}: {
   collection: KnowledgeCollection;
-  recent: KnowledgeDocument[];
+  recent?: KnowledgeDocument[];
   busy: boolean;
   children: (document: KnowledgeDocument, refreshing: boolean) => ReactNode;
 }) {
-  const [selection, select] = useState<Selection | null>(null);
+  // The launch dialog has no project-wide snapshot. Start directly on
+  // the first page of the requested collection when the user opens it.
+  const [selection, select] = useState<Selection | null>(recent ? null : {view: "all", cursors: []});
   const [response, setResponse] = useState<Result>();
   const id = collection.id;
   const revision = collectionRevision(collection);
@@ -44,12 +46,13 @@ export function CollectionDocuments({collection, recent, busy, children}: {
   const page = current?.page;
   const refreshing = Boolean(page && current?.revision !== revision);
   const documents = selection ? page?.documents : recent;
-  const hidden = collection.documentCount > recent.length;
+  const hidden = recent && collection.documentCount > recent.length;
   const attention = collection.attentionDocuments ?? collection.failedDocuments ?? 0;
   const position = selection?.cursors.length ?? 0;
+  const controls = hidden || attention > 0 || (selection && (recent || selection.view === "attention" || position || page?.nextCursor));
 
   return <div className="knowledge-documents">
-    {hidden || attention > 0 || selection ? <div className="knowledge-pages" role="group" aria-label={`Документы коллекции ${collection.name}`}>
+    {controls ? <div className="knowledge-pages" role="group" aria-label={`Документы коллекции ${collection.name}`}>
       {!selection && hidden ? <span>В обзоре показано {recent.length} из {collection.documentCount} документов.</span> : null}
       {hidden || selection ? <button type="button" className="button button--secondary" disabled={busy}
         aria-pressed={selection?.view === "all"} onClick={() => select({view: "all", cursors: []})}>Все документы</button> : null}
@@ -57,7 +60,7 @@ export function CollectionDocuments({collection, recent, busy, children}: {
         aria-pressed={selection?.view === "attention"} onClick={() => select({view: "attention", cursors: []})}>
         Ошибки и проверка · {attention}</button> : null}
       {selection ? <>
-        <button type="button" className="button button--secondary" disabled={busy} onClick={() => select(null)}>К обзору</button>
+        {recent ? <button type="button" className="button button--secondary" disabled={busy} onClick={() => select(null)}>К обзору</button> : null}
         {position || page?.nextCursor ? <>
           <button type="button" className="button button--secondary" disabled={busy || !position}
             onClick={() => select({...selection, cursors: selection.cursors.slice(0, -1)})}>Назад</button>

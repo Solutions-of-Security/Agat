@@ -1,4 +1,4 @@
-import type { KnowledgeSource, UploadKnowledgeDocumentRequest } from "./types";
+import type { KnowledgeDocument, KnowledgeSource, UploadKnowledgeDocumentRequest } from "./types";
 
 export const MAX_KNOWLEDGE_FILE_BYTES = 5 * 1024 * 1024;
 const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -35,8 +35,22 @@ export async function readKnowledgeFile(file: File): Promise<UploadKnowledgeDocu
   return { name: file.name, mediaType: file.type.startsWith("text/") ? file.type : "text/plain", content };
 }
 
-export function knowledgeDocumentHref(projectId: string, documentId: string): string {
-  return `#knowledge?${new URLSearchParams({ projectId, documentId })}`;
+const documentStatusCopy: Record<KnowledgeDocument["status"], string> = {
+  pending: "В очереди",
+  indexing: "Индексируется",
+  ready: "Готов",
+  failed: "Ошибка",
+  review_required: "Проверьте текст",
+};
+
+export function documentIndexLabel(document: KnowledgeDocument, workers: number): string {
+  return document.status === "indexing" && workers === 0 ? "Не завершено" : documentStatusCopy[document.status];
+}
+
+export function knowledgeDocumentHref(projectId: string, documentId: string, sha256?: string): string {
+  const query = new URLSearchParams({ projectId, documentId });
+  if (sha256) query.set("sha256", sha256);
+  return `#knowledge?${query}`;
 }
 
 export function knowledgeSourceHref(source: KnowledgeSource): string {

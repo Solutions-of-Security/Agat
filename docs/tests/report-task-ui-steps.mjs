@@ -89,7 +89,7 @@ async function memoryAsReviewer({ browser, webDistPath, store: legacy, projectId
     await shot(page.locator(".runs-page__tools"), "actions");
     await button(page, "Отчёты").click();
     const reports = page.getByRole("dialog", { name: "Отчёты по документам", exact: true });
-    await reports.getByText(new RegExp("Источники .*My report sources " + projectId)).waitFor();
+    await reports.getByRole("region", { name: "Источники отчёта" }).getByText("My report sources " + projectId, { exact: true }).waitFor();
     assert.equal(await reports.getByText("Показатели пилота", { exact: true }).count(), 0);
     assert.equal(await reports.getByText("От начала до принятия", { exact: true }).count(), 0);
     assert.equal(await button(reports, "Установить пакет").count(), 0);

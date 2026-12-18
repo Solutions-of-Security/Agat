@@ -154,7 +154,7 @@ export function RunsPage({
           onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />
       </Suspense>}
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>
-        <ReportLaunchDialog key={projectId} projectId={projectId} installation={report.pack} collections={overview.knowledge.collections} canViewMetrics={canViewMetrics}
+        <ReportLaunchDialog key={projectId} projectId={projectId} installation={report.pack} current={pack} collections={overview.project?.id === projectId ? overview.knowledge.collections : []} canViewMetrics={canViewMetrics}
           onClose={() => setReport(null)} onRun={canStart || undefined} usageEnabled={overview.reportUsageEnabled} />
       </Suspense>}
       {lookup && mode === "runs" && <WebhookReceiptDialog onSelect={onSelect} onClose={() => setLookup(false)}/>}

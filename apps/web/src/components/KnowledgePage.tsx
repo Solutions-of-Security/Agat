@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
-import { knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
+import { documentIndexLabel, knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import type { workspaceCapabilities } from "../navigation";
 import { CollectionDocuments, collectionRevision } from "./CollectionDocuments";
+import { KnowledgeCollectionForm } from "./KnowledgeCollectionForm";
 import { KnowledgeDocumentPreview } from "./KnowledgeDocumentPreview";
 import { DataSanitizationPanel } from "./DataSanitizationPanel";
 import { api } from "../lib/api";
@@ -27,13 +28,7 @@ interface KnowledgePageProps {
   onChanged: () => Promise<void>;
 }
 
-const documentStatusCopy: Record<KnowledgeDocument["status"], string> = {
-  pending: "В очереди",
-  indexing: "Индексируется",
-  ready: "Готов",
-  failed: "Ошибка",
-  review_required: "Проверьте текст",
-};
+type KnowledgeWrite = "collection" | "document" | "memory" | "other";
 
 function formatDate(value: string | null): string {
   if (!value) return "без срока";
@@ -63,9 +58,11 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const [snapshot, setSnapshot] = useState<KnowledgeSnapshot | null>(null);
   const [snapshotProjectId, setSnapshotProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [writing, setWriting] = useState(false);
+  const [writing, setWriting] = useState<KnowledgeWrite | null>(null);
   const [awaitingSnapshot, setAwaitingSnapshot] = useState(false);
-  const busy = writing || awaitingSnapshot;
+  const [snapshotStale, setSnapshotStale] = useState(false);
+  const retryWithOverview = useRef(false);
+  const busy = writing !== null || awaitingSnapshot || snapshotStale;
   const [publicationPending, setPublicationPending] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{ projectId: string; message: string } | null>(null);
@@ -92,6 +89,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const { canDesign: canManage, canCreateRuns: canSaveMemory, canExportKnowledge: canExport } = access;
   const activeRequest = useRef<AbortController | null>(null);
   const refreshDetailed = useCallback(async () => {
+    retryWithOverview.current = false;
     activeRequest.current?.abort();
     const controller = new AbortController();
     activeRequest.current = controller;
@@ -101,11 +99,15 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       const next = await api.knowledge(signal);
       if (signal.aborted) return;
       setSnapshot(next);
+      setSnapshotStale(false);
       setAwaitingSnapshot(false);
       setSnapshotProjectId(projectId);
       setError(null);
     } catch (requestError) {
-      if (!signal.aborted) setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить базу знаний");
+      if (signal.aborted) return;
+      retryWithOverview.current = true;
+      setSnapshotStale(true);
+      setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить базу знаний");
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -116,35 +118,36 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     return () => activeRequest.current?.abort();
   }, [refreshDetailed, revision]);
 
-  async function mutate(action: () => Promise<unknown>, after?: () => void) {
-    setWriting(true);
+  // A failed read can be the final document change. Retry on the next
+  // overview, even if its revision is unchanged. A committed write keeps
+  // its explicit recovery action until we can safely re-enable mutations.
+  useEffect(() => {
+    if (retryWithOverview.current && !awaitingSnapshot) void refreshDetailed();
+  }, [overview, refreshDetailed, awaitingSnapshot]);
+
+  async function mutate(kind: KnowledgeWrite, action: () => Promise<unknown>, after?: () => void, onRejected?: (message: string) => void) {
+    let saved = false;
+    setWriting(kind);
     setError(null);
     setUploadNotice(null);
     try {
       await action();
+      saved = true;
       // A newer overview can abort our refresh and start another one.
       // Only a successful post-write snapshot makes old actions safe again.
       setAwaitingSnapshot(true);
       after?.();
       await Promise.all([refreshDetailed(), onChanged()]);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Операция knowledge base завершилась ошибкой");
+      const message = requestError instanceof Error && requestError.message.trim()
+        ? requestError.message : "Не удалось выполнить операцию в базе знаний";
+      // Refresh failures after a successful write belong to the page. The
+      // form has closed and the user should not repeat a committed write.
+      if (!saved && onRejected) onRejected(message);
+      else setError(message);
     } finally {
-      setWriting(false);
+      setWriting(null);
     }
-  }
-
-  function createCollection(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    void mutate(() => api.createKnowledgeCollection({
-      name: String(data.get("name") ?? ""),
-      description: String(data.get("description") ?? ""),
-      embeddingModel: String(data.get("embeddingModel") ?? ""),
-      ...(data.get("chunkSize") ? { chunkSize: Number(data.get("chunkSize")) } : {}),
-      chunkOverlap: Number(data.get("chunkOverlap") ?? 160),
-      topK: Number(data.get("topK") ?? 6),
-    }), () => setCreateOpen(false));
   }
 
   function resetDocumentForm() {
@@ -167,7 +170,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     if (!ingestCollectionId || busy || fileReading || fileError !== null) return;
     const data = new FormData(event.currentTarget);
     const metadata = { name: documentName, sourceUri: String(data.get("sourceUri") ?? ""), mediaType: documentMediaType };
-    void mutate(async () => {
+    void mutate("document", async () => {
       const document = documentBase64 !== null
         ? await api.uploadKnowledgeDocument(ingestCollectionId, { ...metadata, contentBase64: documentBase64 })
         : await api.ingestKnowledgeDocument(ingestCollectionId, { ...metadata, content: documentContent });
@@ -214,9 +217,10 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
 
   function saveMemory(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     const data = new FormData(event.currentTarget);
     const kind = data.get("kind") === "episodic" ? "episodic" : "working";
-    void mutate(() => api.saveMemory({
+    void mutate("memory", () => api.saveMemory({
       kind,
       content: String(data.get("content") ?? ""),
       agentId: String(data.get("agentId") ?? "") || null,
@@ -238,7 +242,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       });
       if (!decision.confirmed) return;
     }
-    await mutate(() => api.protectKnowledgeCollection(id));
+    await mutate("other", () => api.protectKnowledgeCollection(id));
   }
 
   async function removeCollection(id: string, name: string) {
@@ -253,7 +257,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       tone: "danger",
     });
     if (!decision.confirmed) return;
-    void mutate(() => api.deleteKnowledgeCollection(id));
+    void mutate("other", () => api.deleteKnowledgeCollection(id));
   }
 
   async function removeDocument(document: KnowledgeDocument) {
@@ -268,7 +272,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       tone: "danger",
     });
     if (!decision.confirmed) return;
-    void mutate(() => api.deleteKnowledgeDocument(document.id));
+    void mutate("other", () => api.deleteKnowledgeDocument(document.id));
   }
 
   async function removeMemory(entry: MemoryEntry) {
@@ -284,11 +288,11 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       tone: "danger",
     });
     if (!decision.confirmed) return;
-    void mutate(() => api.deleteMemory(entry.id));
+    void mutate("other", () => api.deleteMemory(entry.id));
   }
 
   async function exportKnowledge() {
-    setWriting(true);
+    setWriting("other");
     setError(null);
     try {
       const blob = await api.exportKnowledge();
@@ -296,7 +300,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Не удалось экспортировать knowledge base");
     } finally {
-      setWriting(false);
+      setWriting(null);
     }
   }
 
@@ -304,13 +308,17 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     ? snapshot
     : { ...overview, documents: [], memory: [] };
   const previewId = recovery.get("documentId");
+  const creatingCollection = createOpen && canManage;
+  // Worker heartbeats change independently of the document revision. Use the
+  // project overview without invalidating the open archive page or draft.
+  const workerCounts = new Map(overview.collections.map(item => [item.id, item.embeddingWorkers]));
 
   return (
     <main className="main-column section-page knowledge-page" id="knowledge">
       <div className="page-title page-title--section knowledge-page__title">
         <div>
           <h1>Локальные знания</h1>
-          <p>Project-scoped RAG, управляемая память и provenance каждого найденного фрагмента</p>
+          <p>Соберите документы проекта в коллекции, чтобы находить ответы со ссылками на источник.</p>
         </div>
         <div className="knowledge-page__actions">
           {canSaveMemory ? <button className="button button--secondary" type="button" aria-expanded={sanitizationOpen} onClick={() => setSanitizationOpen(value => !value)}>
@@ -332,21 +340,22 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         onChanged={async () => { await Promise.all([refreshDetailed(), onChanged()]); }} onClose={() => setSanitizationOpen(false)} /> : null}
 
       <div className="live-source knowledge-locality">
-        <span><i />LOCAL ONLY</span>
-        <p>Worker вычисляет embeddings на своём model endpoint; coordinator хранит chunks и vectors, но не обращается к модели.</p>
-        <strong>{embeddingModels.length} embedding models</strong>
+        <span><i />Локальный поиск</span>
+        <p>Узел строит индекс своей моделью. Координатор хранит фрагменты и векторы.</p>
+        <strong>Известных моделей · {embeddingModels.length}</strong>
       </div>
 
       <section className="knowledge-summary" aria-label="Состояние локальной базы знаний">
         <div><strong>{data.counts.collections}</strong><span>коллекций</span></div>
         <div><strong>{data.counts.documents}</strong><span>документов</span></div>
-        <div><strong>{data.counts.embeddedChunks}/{data.counts.chunks}</strong><span>chunks готовы</span></div>
-        <div><strong>{data.counts.activeMemory}</strong><span>memory entries</span></div>
+        <div><strong>{data.counts.embeddedChunks}/{data.counts.chunks}</strong><span>фрагментов в индексе</span></div>
+        <div><strong>{data.counts.activeMemory}</strong><span>записей памяти</span></div>
       </section>
 
       {error ? <button className="connection-toast knowledge-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
-      {awaitingSnapshot && !loading ? <div className="knowledge-pages" role="status">
-        Изменения сохранены. Чтобы продолжить, обновите список документов.
+      {(awaitingSnapshot || snapshotStale) && !loading ? <div className="knowledge-pages" role="status">
+        {awaitingSnapshot ? "Изменения сохранены. Чтобы продолжить, обновите список документов."
+          : "Сведения о документах могут быть устаревшими. Обновите список, чтобы проверить индексацию."}
         <button className="button button--secondary" type="button" onClick={() => void refreshDetailed()}>Повторить обновление списка</button>
       </div> : null}
       {uploadNotice?.projectId === projectId ? <p role="status">{uploadNotice.message}</p> : null}
@@ -359,21 +368,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         onReviewed={async () => { await Promise.all([refreshDetailed(), onChanged()]); }}
         onClose={() => { window.location.hash = "#knowledge"; }} /> : null}
 
-      {createOpen ? (
-        <form className="knowledge-form" onSubmit={createCollection}>
-          <header><div><strong>Новая коллекция</strong><small>Embedding-модель закрепляется и не меняется после индексации</small></div><button className="icon-button" type="button" onClick={() => setCreateOpen(false)} aria-label="Закрыть"><Icon name="close" /></button></header>
-          <div className="knowledge-form__grid">
-            <label className="field"><span>Название</span><input name="name" required maxLength={120} autoFocus placeholder="Product handbook" /></label>
-            <label className="field"><span>Embedding-модель</span><input name="embeddingModel" required maxLength={200} defaultValue={embeddingModels[0] ?? "embeddinggemma"} list="embedding-model-options" /></label>
-            <label className="field"><span>Размер фрагмента</span><input name="chunkSize" type="number" min={400} max={4_000} defaultValue={1_200} placeholder="1 200" aria-describedby="chunk-size-hint" /></label>
-            <label className="field"><span>Перекрытие</span><input name="chunkOverlap" type="number" min={0} max={1_000} defaultValue={160} aria-describedby="chunk-size-hint" /></label>
-            <label className="field"><span>Top K</span><input name="topK" type="number" min={1} max={20} defaultValue={6} /></label>
-          </div>
-          <small id="chunk-size-hint">Размер и перекрытие указаны в единицах UTF-16. Для EmbeddingGemma каждый фрагмент дополнительно ограничен 2 040 байтами UTF-8.</small>
-          <label className="field"><span>Описание</span><textarea name="description" rows={2} maxLength={1_000} placeholder="Какие знания входят и для каких задач" /></label>
-          <footer><button className="button button--primary" type="submit" disabled={busy}>{busy ? "Создаём…" : "Создать коллекцию"}</button></footer>
-          <datalist id="embedding-model-options">{embeddingModels.map((model) => <option value={model} key={model} />)}</datalist>
-        </form>
+      {creatingCollection ? (
+        <KnowledgeCollectionForm models={embeddingModels} busy={busy} creating={writing === "collection"} onClose={() => setCreateOpen(false)}
+          onCreate={(input, onRejected) => void mutate("collection", () => api.createKnowledgeCollection(input), () => setCreateOpen(false), onRejected)} />
       ) : null}
 
       {memoryOpen ? (
@@ -385,22 +382,24 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
             <label className="field"><span>TTL working memory, сек.</span><input name="ttlSeconds" type="number" min={60} max={2_592_000} defaultValue={86_400} /></label>
           </div>
           <label className="field"><span>Содержимое</span><textarea name="content" rows={4} required maxLength={20_000} placeholder="Проверенный факт, решение оператора или контекст для следующих запусков" /></label>
-          <footer><button className="button button--primary" type="submit" disabled={busy}>{busy ? "Сохраняем…" : "Сохранить явно"}</button></footer>
+          <footer><button className="button button--primary" type="submit" disabled={busy}>{writing === "memory" ? "Сохраняем…" : "Сохранить явно"}</button></footer>
         </form>
       ) : null}
 
-      {data.collections.length === 0 ? (
+      {data.collections.length === 0 && !creatingCollection && (
         <section className="large-empty-state">
           <Icon name="knowledge" size={34} />
           <h2>Коллекций пока нет</h2>
-          <p>Создайте коллекцию, выберите локальную embedding-модель и добавьте PDF, DOCX, CSV, XLSX или текстовый документ. После индексации коллекцию можно подключить к запуску или процессу.</p>
-          {canManage ? <button className="button button--primary" type="button" onClick={() => setCreateOpen(true)}><Icon name="plus" size={16} />Создать первую коллекцию</button> : null}
+          <p>Создайте коллекцию и добавьте PDF, DOCX, CSV, XLSX или текстовый документ. После индексации коллекцию можно подключить к запуску или процессу.</p>
+          {canManage ? <button className="button button--primary" type="button" disabled={busy} onClick={() => setCreateOpen(true)}><Icon name="plus" size={16} />Создать первую коллекцию</button> : null}
         </section>
-      ) : (
+      )}
+      {data.collections.length > 0 && (
         <section className="knowledge-collection-list" aria-label="Knowledge collections">
           {data.collections.map((collection) => {
             const documents = data.documents.filter((document) => document.collectionId === collection.id);
-            const progress = collection.chunkCount === 0 ? 0 : Math.round(collection.embeddedChunks / collection.chunkCount * 100);
+            const workers = workerCounts.get(collection.id) ?? collection.embeddingWorkers;
+            const progress = collection.chunkCount === 0 ? 0 : Math.floor(100 * collection.embeddedChunks / collection.chunkCount);
             return (
               <article className="knowledge-collection" id={`knowledge-${collection.id}`} tabIndex={-1} key={collection.id}>
                 <header>
@@ -409,7 +408,9 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                     <h2>{collection.name}</h2>
                     <p>{collection.description || "Описание не задано"}</p>
                   </div>
-                  <span className={`knowledge-worker-state${collection.embeddingWorkers > 0 ? " is-online" : ""}`}><i />{collection.embeddingWorkers > 0 ? `${collection.embeddingWorkers} worker` : "нет embedding worker"}</span>
+                  <span className={`knowledge-worker-state${workers > 0 ? " is-online" : ""}`} role="status">
+                    <i />{workers > 0 ? `Узлов с моделью · ${workers}` : "Нет узла с моделью"}
+                  </span>
                   <div className="knowledge-collection__actions">
                     <button className="button button--secondary" type="button" disabled={!canManage || busy} onClick={() => { resetDocumentForm(); setIngestCollectionId(collection.id); }}><Icon name="plus" size={14} />Документ</button>
                     <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeCollection(collection.id, collection.name)} aria-label={`Удалить коллекцию ${collection.name}`}><Icon name="trash" size={16} /></button>
@@ -422,12 +423,18 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                   </>}
                 </div>
                 <div className="knowledge-collection__meta">
-                  <span><small>MODEL</small><code>{collection.embeddingModel}</code></span>
-                  <span><small>CHUNK</small><strong>{collection.chunkSize} / {collection.chunkOverlap}</strong></span>
+                  <span><small>Модель</small><code title={collection.embeddingModel}>{collection.embeddingModel}</code></span>
+                  <span><small>Размер / перекрытие</small><strong>{collection.chunkSize} / {collection.chunkOverlap}</strong></span>
                   <span><small>TOP K</small><strong>{collection.topK}</strong></span>
-                  <span><small>DOCS</small><strong>{collection.readyDocuments}/{collection.documentCount}</strong></span>
+                  <span><small>Готово документов</small><strong>{collection.readyDocuments}/{collection.documentCount}</strong></span>
                 </div>
-                <div className="knowledge-progress"><span><i style={{ width: `${progress}%` }} /></span><small>{collection.embeddedChunks} из {collection.chunkCount} chunks · {progress}%</small></div>
+                <div className="knowledge-progress"><span><i style={{ width: `${progress}%` }} /></span><small>В индексе {collection.embeddedChunks} из {collection.chunkCount} · {progress}%</small></div>
+                {!snapshotStale && !loading && workers === 0 && collection.pendingJobs > 0 && (
+                  <p className="knowledge-index-wait">
+                    Для индексации нужен подключённый узел с моделью <b>{collection.embeddingModel}</b>.
+                    Задания сохранены. Загружать документы повторно не нужно.
+                  </p>
+                )}
 
                 {ingestCollectionId === collection.id ? (
                   <form className="knowledge-ingest" onSubmit={ingestDocument}>
@@ -449,25 +456,25 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                       </div>
                     )}
                     {documentBase64 !== null ? <p>Файл выбран. После загрузки откроется предпросмотр извлечённого текста.</p> : <label className="field"><span>Текст</span><textarea required readOnly={fileReading} rows={7} maxLength={2_000_000} value={documentContent} onChange={(event) => setDocumentContent(event.target.value)} placeholder="Вставьте текст или выберите файл" /></label>}
-                    <footer><small>Разбор выполняется локально. PDF/DOCX требуют проверки извлечённого текста перед индексацией. Для CSV нужен UTF-8, для XLSX — копия без формул и макросов. Даты и форматирование ячеек не интерпретируются. PDF-сканы требуют OCR.</small><button className="button button--primary" type="submit" disabled={busy || fileReading || fileError !== null}>{fileReading ? "Читаем файл…" : busy ? "Разбираем документ…" : "Загрузить и разобрать"}</button></footer>
+                    <footer><small>Разбор выполняется локально. PDF/DOCX требуют проверки извлечённого текста перед индексацией. Для CSV нужен UTF-8, для XLSX — копия без формул и макросов. Даты и форматирование ячеек не интерпретируются. PDF-сканы требуют OCR.</small><button className="button button--primary" type="submit" disabled={busy || fileReading || fileError !== null}>{fileReading ? "Читаем файл…" : writing === "document" ? "Разбираем документ…" : "Загрузить и разобрать"}</button></footer>
                   </form>
                 ) : null}
 
                 <CollectionDocuments key={projectId} collection={collection} recent={documents} busy={busy}>
                   {(document, refreshing) => (
                     <div className="knowledge-document" key={document.id}>
-                      <span className={`knowledge-document__status is-${document.status}`}><i />{documentStatusCopy[document.status]}</span>
+                      <span className={`knowledge-document__status is-${document.status}`}><i />{documentIndexLabel(document, workers)}</span>
                       <div><a href={knowledgeDocumentHref(projectId, document.id)}>{document.name}</a><small>{document.sourceUri ?? document.mediaType} · SHA {document.contentSha256.slice(0, 10)}</small>{document.error ? <em role="alert">{document.error}</em> : null}
                         <label className="data-policy-publication"><input type="checkbox" checked={publicationPending[document.id] ?? document.publication?.isPublic === true} disabled={!canManage || busy || refreshing || (!document.publication?.isPublic && !document.publication?.revisionSha256)} onChange={event => {
                           const isPublic = event.target.checked;
                           setPublicationPending(current => ({ ...current, [document.id]: isPublic }));
-                          void mutate(() => api.setDocumentPublication(document.id, isPublic, document.publication?.revisionSha256)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
+                          void mutate("other", () => api.setDocumentPublication(document.id, isPublic, document.publication?.revisionSha256)).finally(() => setPublicationPending(current => { const next = { ...current }; delete next[document.id]; return next; }));
                         }} />Подтверждаю публичность этой версии документа</label>
                         {document.publication?.updatedBy ? <small>Отметил: {document.publication.updatedBy} · {formatDate(document.publication.updatedAt!)}</small> : null}
                       </div>
-                      <span>{document.embeddedCount}/{document.chunkCount} chunks</span>
+                      <span>В индексе {document.embeddedCount}/{document.chunkCount}</span>
                       <time>{formatDate(document.updatedAt)}</time>
-                      <button className="button button--secondary" type="button" disabled={!canManage || busy || refreshing} onClick={() => void mutate(() => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>
+                      <button className="button button--secondary" type="button" disabled={!canManage || busy || refreshing} onClick={() => void mutate("other", () => api.reindexKnowledgeDocument(document.id))} aria-label={`Переиндексировать ${document.name}`}>Переиндексировать</button>
                       <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy || refreshing} onClick={() => void removeDocument(document)} aria-label={`Удалить документ ${document.name}`}><Icon name="trash" size={15} /></button>
                     </div>
                   )}

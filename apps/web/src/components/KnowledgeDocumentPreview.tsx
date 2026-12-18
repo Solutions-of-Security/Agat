@@ -67,7 +67,9 @@ export function KnowledgePreviewContent({ document, chunkId, expectedSha256, pag
   const highlight = !changed && target && target.charStart >= start && target.charEnd <= end ? target : null;
   return <>
     {document.parseError ? <p role="alert">{document.parseError}</p> : null}
-    {changed ? <p role="alert">Текст документа изменился после запуска. Для проверки отчёта используйте сохранённую цитату и SHA-256 в результате.</p> : null}
+    {changed ? <p role="alert">{chunkId
+      ? "Текст документа изменился после запуска. Для проверки отчёта используйте сохранённую цитату и SHA-256 в результате."
+      : "Текст документа изменился с момента открытия списка источников. Сверьте текущую версию перед запуском отчёта."}</p> : null}
     {chunkId && !target ? <p role="alert">Фрагмент из отчёта отсутствует в текущем индексе. Сохранённая цитата доступна в результате запуска.</p> : null}
     {!document.parseError && document.chunks.length > 0 ? <>
       <label className="field"><span>{document.pages.length ? "Страница PDF" : "Фрагмент документа"}</span>
