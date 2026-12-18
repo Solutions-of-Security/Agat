@@ -1501,6 +1501,8 @@ export class AgatStore {
     runAudit(runId: string): Record<string, unknown> | undefined;
   };
   private readonly transactionProcessSpans = new Set<string>();
+  private readonly transactionLeaseFailures = new Set<string>();
+  private readonly leaseFailureListeners = new Set<(instanceId: string) => void>();
   private readonly transactionFiles = new Set<ArtifactFile>();
   private artifactFailure: Error | null = null;
   private legacySqliteGuard = false;
@@ -6087,7 +6089,7 @@ export class AgatStore {
 
   private activeMcpStage(nodeId: string, leaseId: string, lock = false): Row | null {
     const stage = this.db.prepare(`
-      SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, s.lease_expires_at, s.mcp_lease_json, s.worker_snapshot_json,
+      SELECT s.id AS stage_id, s.run_id, s.lease_traceparent, s.lease_expires_at, s.mcp_lease_json, s.worker_snapshot_json, s.agent_snapshot_json,
         r.project_id, r.replay_of_run_id, pi.replay_mode AS process_replay_mode, pi.graph_json AS process_graph_json
       FROM stages s JOIN runs r ON r.id = s.run_id
       LEFT JOIN process_instances pi ON pi.run_id = r.id
@@ -6167,6 +6169,17 @@ export class AgatStore {
       const candidate = this.currentMcpLeaseTool(input.nodeId, input.leaseId, input.publicName, stage);
       if (!candidate?.pinned || !(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
       if (existing) return { call: { ...this.currentMcpLeaseCall(existing), isNew: false }, execution: null };
+      // Completed reads also reserve the model's client ID when ownership
+      // moves. A later lease must not repurpose it for a different action.
+      const config = checkpointRuntime(stage.agent_snapshot_json, stage.worker_snapshot_json);
+      if (config?.profile === "tool_loop_v1") {
+        const prior = this.checkpoints.priorRead(String(stage.stage_id), config, input.clientCallId);
+        if (prior) {
+          if (prior.name !== input.publicName || !sameMcpArguments(prior.arguments, input.arguments)) throw new McpCallConflict();
+          if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
+          return {call: {callId: prior.callId, status: "completed", result: prior.result, isNew: false}, execution: null};
+        }
+      }
       const { resolved } = candidate;
       const status = resolved.decision.effect === "deny" ? "rejected"
         : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
@@ -14181,6 +14194,7 @@ export class AgatStore {
         const problem = this.storedContractFailure(String(candidate.run_id), processGraph, String(candidate.run_input));
         if (problem) {
           this.failProcessInstance(String(candidate.lease_instance_id), String(candidate.run_id), problem);
+          this.transactionLeaseFailures.add(String(candidate.lease_instance_id));
           return null;
         }
       }
@@ -14297,8 +14311,11 @@ export class AgatStore {
           this.db.prepare("UPDATE stages SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'")
             .run(time, time, stage);
           this.checkpoints.forget(stage);
-          if (candidate.lease_instance_id) this.failProcessInstance(String(candidate.lease_instance_id), run, error.message);
-          else this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?").run(time, time, run);
+          if (candidate.lease_instance_id) {
+            const instanceId = String(candidate.lease_instance_id);
+            this.failProcessInstance(instanceId, run, error.message);
+            this.transactionLeaseFailures.add(instanceId);
+          } else this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?").run(time, time, run);
           this.addEvent(run, stage, null, "error", "stage.failed", error.message, {reason: "checkpoint_conflict"});
           return null;
         }
@@ -17402,6 +17419,13 @@ export class AgatStore {
     };
   }
 
+  // A terminal expiry or rejected recovery has no reporting worker. Give the runtime the
+  // same wake-up as failLease, including when a child starts compensation.
+  onProcessLeaseFailure(listener: (instanceId: string) => void): () => void {
+    this.leaseFailureListeners.add(listener);
+    return () => { this.leaseFailureListeners.delete(listener); };
+  }
+
   private cleanupExpiredLeases(): void {
     // Claim only currently expired, unlocked rows. Keep state transitions and
     // their events atomic, including maintenance outside a dispatch transaction.
@@ -17439,7 +17463,10 @@ export class AgatStore {
           WHERE id = ? AND status = 'running' AND lease_id = ?
         `).run(retrying ? "queued" : "failed", retrying ? null : timestamp, timestamp, String(stage.id), String(stage.lease_id));
         if (changed.changes !== 1) continue;
-        if (!retrying) this.checkpoints.forget(String(stage.id));
+        if (!retrying) {
+          this.checkpoints.forget(String(stage.id));
+          if (processInstance) this.transactionLeaseFailures.add(String(processInstance.id));
+        }
         if (typeof stage.lease_id === "string") {
           this.telemetry.endStage(stage.lease_id, { status: "failed", errorType: "LeaseExpired" });
         }
@@ -20053,6 +20080,7 @@ export class AgatStore {
     this.transactionDepth = 1;
     this.transactionProcessSpans.clear();
     let committing = false;
+    let committed = false;
     try {
       if (legacy) {
         this.db.exec("INSERT INTO agat_transaction_guard VALUES(1)");
@@ -20064,6 +20092,7 @@ export class AgatStore {
       if (legacy) this.db.exec("DELETE FROM agat_transaction_guard");
       committing = true;
       this.db.exec("COMMIT");
+      committed = true;
       return result;
     } catch (error) {
       for (const runId of this.transactionProcessSpans) {
@@ -20102,6 +20131,17 @@ export class AgatStore {
       this.legacySqliteGuard = false;
       this.transactionFiles.clear();
       this.transactionDepth = 0;
+      // cleanupExpiredLeases may have run inside a dispatch transaction.
+      // Discard hints even on unknown commit. A periodic tick still reconciles.
+      if (this.transactionLeaseFailures.size) {
+        const failures = [...this.transactionLeaseFailures];
+        this.transactionLeaseFailures.clear();
+        if (committed) for (const id of failures) {
+          for (const notify of [...this.leaseFailureListeners]) {
+            try { notify(id); } catch { console.warn("Не удалось уведомить процесс о сбое этапа"); }
+          }
+        }
+      }
     }
   }
 }

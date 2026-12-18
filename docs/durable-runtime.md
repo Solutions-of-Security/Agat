@@ -47,7 +47,7 @@ sequenceDiagram
 
 Workflow-код не читает сеть, filesystem, environment или текущее время через Node API. Все внешние действия вынесены в Activity; Activity импортируются в Workflow только как TypeScript-типы. Production worker использует заранее собранный `workflow-bundle.js`.
 
-LangGraph не входит в bundle Temporal worker и не меняет последовательность Workflow commands. `tool_loop_v1` и `specialist_team_v1` компилируются model worker без checkpointer на время одного lease attempt. Supervisor/handoffs не создают Workflow commands, не удерживают durable wait/approval и при потере worker повторяются целиком из immutable stage snapshot. Поэтому добавление профиля 1.3 не требует patch marker или новой Temporal task queue для уже запущенных executions; правила versioning ниже потребуются, только если изменится сам Workflow-код. Подробная граница: [runtime агентов](./agent-runtimes.md) и [specialist teams](./langgraph-specialist-teams.md).
+LangGraph исполняется вне Temporal Workflow. Модельный исполнитель заново строит граф на каждую аренду. В [версии 1 протокола восстановления](./stage-recovery.md) координатор передаёт подтверждённый прогресс этапа через базу аренд. Вызовы специалистов, сохранение прогресса и повторная выдача не создают команд Workflow. Последовательность команд и правила воспроизведения сохраняются. См. [профили исполнения](./agent-runtimes.md) и [команды специалистов](./langgraph-specialist-teams.md).
 
 Перед несовместимым изменением Workflow следует:
 

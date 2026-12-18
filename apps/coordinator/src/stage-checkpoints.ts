@@ -80,6 +80,7 @@ function validate(operations: Operation[], config: AgentRuntimeConfig) {
   for (const [index, item] of operations.entries()) {
     if (item.kind === "finish") {
       check(index === operations.length - 1);
+      if (config.profile === "specialist_team_v1") check([...item.output].length <= 200_000);
     } else if (item.kind === "read") {
       check(config.profile === "tool_loop_v1" && index < config.maxIterations && !seen.has(item.callId));
       seen.add(item.callId);
@@ -179,6 +180,19 @@ export class StageCheckpoints {
       return verified.operation;
     });
     return {version: 1, binding, revision: log.length, operations};
+  }
+
+  priorRead(stage: string, config: AgentRuntimeConfig, key: string) {
+    const current = this.get(stage);
+    check(current);
+    const {log, receipts} = this.decode(current, config);
+    check(log.at(-1)?.kind !== "finish");
+    for (const [index, item] of log.entries()) {
+      if (item.kind !== "read") continue;
+      const verified = this.read(stage, item);
+      check(verified.receipt === receipts[index]);
+      if (verified.operation.clientCallId === key) return verified.operation;
+    }
   }
 
   save(stage: string, attempt: number, lease: string, config: AgentRuntimeConfig, write: Write) {

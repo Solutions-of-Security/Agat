@@ -211,7 +211,7 @@ Workflow конкретного instance открывается по ссылк�
 
 A2A task является обычным run, поэтому потеря worker обрабатывается тем же lease TTL. Внешний клиент продолжает polling/subscription той же task ID; повторный `message:send` с тем же `messageId` и payload не создаёт второй run. Push outbox остаётся durable и может повторить delivery после рестарта, поэтому receiver обязан дедуплицировать по task/state.
 
-Для LangGraph повторяется весь внутренний graph attempt: per-node checkpoints намеренно не сохраняются отдельно от stage. Для team это означает повтор supervisor и всех завершённых handoffs. Web-tools read-only; MCP side effects проходят существующие policy/approval/idempotency checks, а неизвестный исход блокирует автоматический retry stage.
+При поддержке [контрольных точек](./stage-recovery.md) проверьте в истории `stage.checkpoint` и передачу редакции в `stage.resumed`. При наличии готового ответа исполнитель передаст его без повторной генерации. В старом режиме LangGraph повторяет весь этап с начала. Если могла начаться внешняя запись MCP, автоматический повтор блокируется до разбора исхода.
 
 Embedding job использует такой же pull lease и максимум три попытки. После потери worker просроченная job возвращается в `pending`; уже принятый batch не пересчитывается. Если документ перешёл в `failed`, удалите его и загрузите заново после исправления модели/endpoint. Изменение размерности одной embedding-модели внутри существующей collection отклоняется — создайте новую collection и переиндексируйте документы.
 
