@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
+import { issueParallelRequests, verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -1651,6 +1651,96 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally {
       await locker.end();
       await Promise.all(children.map(child => child.stop()));
+      if (worker) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker);
+      first.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("blocks concurrent expiry of a parallel POST while the other replica is ending its process", async () => {
+    const project = "expiry-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-http-expiry-"));
+    const first = store(project + "-a", dir);
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    const previous = first.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(first.getSetting("global_max_concurrency"));
+    let worker: string | undefined;
+    let finished: Promise<unknown> | undefined;
+    try {
+      await locker.connect();
+      const unrelated = project + "-independent";
+      first.updateScheduler("parallel", 8);
+      for (const id of [project, unrelated]) {
+        first.createProject({id, name: id, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      }
+      worker = first.registerNode({enrollmentToken: "test", name: project, platform: "test", models: [], maxConcurrency: 8,
+        region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      const {run, left, right} = issueParallelRequests(first, first, project, worker, "Overlapping expiry");
+      const issue = (projectId: string) => {
+        const {runId} = first.testProcessNode({input: "probe", node: {
+          id: "probe", name: "Probe", position: {x: 0, y: 0}, type: "http",
+          config: {method: "POST", url: "https://example.test/probe", body: "{}", headers: {}},
+        }}, projectId);
+        const lease = first.leaseNext(worker!)!;
+        assert.equal(lease.run.id, runId);
+        return lease;
+      };
+      const deferred = issue(project);
+      const independent = issue(unrelated);
+      const past = "2000-01-01T00:00:00.000Z";
+      // A second process in the same project already has a queued retry.
+      // Skipping expiry for its last attempt must not release that retry.
+      const queued = issueParallelRequests(first, first, project, worker, "Already queued");
+      first.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(past, queued.right.leaseId);
+      first.maintenanceTick();
+      const state = (id: string) => first.db.prepare("SELECT status, attempt FROM stages WHERE id = ?").get(id)!;
+      assert.deepEqual(state(queued.right.stage.id), {status: "queued", attempt: 1});
+      first.db.prepare("UPDATE stages SET max_attempts = 1, lease_expires_at = ? WHERE lease_id = ?").run(past, left.leaseId);
+      // Hold the process at the point where its first expired branch has
+      // exhausted retries, before cancellation reaches the second branch.
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM process_tokens WHERE instance_id = $1 FOR UPDATE", [run.id]);
+      const other = new Worker(new URL("./http-expiry-replica.mjs", import.meta.url), {
+        execArgv: [], workerData: storeOptions(project + "-b", dir),
+      });
+      finished = Promise.all([once(other, "message"), once(other, "exit")]);
+      await eventually(async () => {
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        const waiting = await locker.query(`
+          SELECT 1 FROM pg_stat_activity
+          WHERE application_name = $1 AND wait_event_type = 'Lock' AND query LIKE '%UPDATE process_tokens%'
+        `, [project + "-b-system"]);
+        return waiting.rows.length === 1;
+      }, "Second coordinator must reach terminal token cleanup");
+      first.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id IN (?, ?, ?)")
+        .run(past, right.leaseId, deferred.leaseId, independent.leaseId);
+      first.db.prepare("UPDATE stages SET max_attempts = 1, lease_expires_at = ? WHERE lease_id = ?").run(past, queued.left.leaseId);
+      const progress = first.leaseNext(worker);
+      const blocked = first.leaseNext(worker);
+      await locker.query("COMMIT");
+      assert.deepEqual(await finished, [["done"], [0]]);
+      assert.equal(progress?.stage.id, independent.stage.id);
+      assert.equal(progress?.stage.attempt, 2);
+      assert.equal(blocked, null);
+      first.completeLease(worker, progress!.leaseId, "unrelated");
+      assert.equal(first.getProcessInstance(String(run.id), project)?.status, "failed");
+      const row = first.db.prepare("SELECT status, attempt FROM stages WHERE id = ?").get(right.stage.id)!;
+      assert.equal(row.status, "cancelled");
+      assert.equal(row.attempt, 1);
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE stage_id = ? AND type = 'lease.expired'").all(right.stage.id).length, 0);
+      // Work in the affected project can be picked up again after commit.
+      const resumed = first.leaseNext(worker)!;
+      assert.equal(first.getProcessInstance(String(queued.run.id), project)?.status, "failed");
+      assert.deepEqual(state(queued.right.stage.id), {status: "cancelled", attempt: 1});
+      assert.equal(resumed.stage.id, deferred.stage.id);
+      assert.equal(resumed.stage.attempt, 2);
+      first.completeLease(worker, resumed.leaseId, "resumed");
+      assert.equal(first.leaseNext(worker), null);
+    } finally {
+      await locker.query("ROLLBACK").catch(() => {});
+      await locker.end();
+      if (finished) await finished.catch(() => {});
+      first.updateScheduler(previous, max);
       if (worker) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker);
       first.close();
       fs.rmSync(dir, {recursive: true, force: true});

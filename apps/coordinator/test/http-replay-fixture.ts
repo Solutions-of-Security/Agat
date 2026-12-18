@@ -48,7 +48,7 @@ export function verifyReversedSignals(first: AgatStore, second: AgatStore, proje
   assert.equal(second.leaseNext(worker), null);
 }
 
-export function verifyInterruptedLeases(first: AgatStore, second: AgatStore, project: string, worker: string, max: number) {
+export function issueParallelRequests(first: AgatStore, second: AgatStore, project: string, worker: string, name: string) {
   const request = {method: "POST" as const, url: "https://example.test/items", headers: {}, body: "{}"};
   const graph: ProcessGraph = {
     nodes: [
@@ -59,13 +59,18 @@ export function verifyInterruptedLeases(first: AgatStore, second: AgatStore, pro
       ["start", "fork"], ["fork", "left"], ["fork", "right"], ["left", "join"], ["right", "join"], ["join", "end"],
     ].map(([source, target], i) => ({id: "e" + i, source: source!, target: target!, branch: "default"})),
   };
-  const processId = String(first.createProcess({name: "Expired siblings " + max, graph}, project).id);
+  const processId = String(first.createProcess({name, graph}, project).id);
   first.publishProcess(processId, project);
   const run = first.startProcess(processId, {input: "Test"}, project)!;
   const left = first.leaseNext(worker)!;
   const right = second.leaseNext(worker)!;
   assert.equal(left.stage.processNodeId, "left");
   assert.equal(right.stage.processNodeId, "right");
+  return {run, left, right};
+}
+
+export function verifyInterruptedLeases(first: AgatStore, second: AgatStore, project: string, worker: string, max: number) {
+  const {run, left, right} = issueParallelRequests(first, second, project, worker, "Expired siblings " + max);
   first.db.prepare("UPDATE stages SET max_attempts = CASE WHEN lease_id = ? THEN 1 ELSE ? END, lease_expires_at = ? WHERE run_id = ?")
     .run(left.leaseId, max, "2000-01-01T00:00:00.000Z", run.runId);
   assert.equal(second.leaseNext(worker), null);
