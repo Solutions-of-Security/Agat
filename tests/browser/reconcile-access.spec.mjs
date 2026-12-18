@@ -1,5 +1,5 @@
 import {expect} from "@playwright/test";
-import {test} from "./isolated-coordinator.mjs";
+import {routedTest as test} from "./isolated-coordinator.mjs";
 import {possibleWrites} from "./mcp-attempts.mjs";
 
 test("reauthentication during a reconciliation preserves the pending form until confirmation", async ({page, recovery}) => {
@@ -62,7 +62,10 @@ test("a save cannot lose its pending receipt to another row, refresh or paginati
   });
   try {
     await submit(rows.first());
+    await expect.poll(() => writes).toBe(1);
+    await expect(rows.first()).toContainText("Статус изменился");
     await expect(retry).toBeEnabled();
+    expect(store.listEvents().filter(event => event.type === "mcp.call.reconciled")).toHaveLength(0);
     await submit(rows.nth(1));
     await expect.poll(() => writes).toBe(2);
     await expect(refresh).toBeDisabled({timeout: 1500});

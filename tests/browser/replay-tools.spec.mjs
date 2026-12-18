@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { test } from "./isolated-coordinator.mjs";
+import { routedTest, test } from "./isolated-coordinator.mjs";
 import { possibleWrites } from "./mcp-attempts.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -133,7 +133,7 @@ test("an instance in compensation only opens, while an active instance can still
   expect(store.getProcessInstance(first.id).status).toBe("compensating");
 });
 
-test("an operator can inspect uncertain and answered writes after a lost response and across pages", async ({page, recovery}, info) => {
+routedTest("an operator can inspect uncertain and answered writes after a lost response and across pages", async ({page, recovery}, info) => {
   const {store, base} = recovery;
   const {source, ids, tool} = possibleWrites(store, 22);
   const endpoint = "**/runs/" + source.id + "/mcp-actions";
@@ -180,7 +180,7 @@ test("an operator can inspect uncertain and answered writes after a lost respons
 
 test.describe("MCP history remains available after the gateway is turned off", () => {
   test.use({mcpEnabled: false});
-  test("requires project read access and discards an old response after navigation", async ({page, recovery}) => {
+  routedTest("requires project read access and discards an old response after navigation", async ({page, recovery}) => {
     const {store, base, adminToken} = recovery;
     const {source, ids} = possibleWrites(store);
     const other = store.createRun({name: "Другая задача", input: "Письмо", agentIds: ["collector"], approvalRequired: false});
@@ -217,7 +217,7 @@ test.describe("MCP history remains available after the gateway is turned off", (
   });
 });
 
-test("manual reconciliation survives a lost reply and a conflicting decision without replaying the call", async ({page, recovery}, info) => {
+routedTest("manual reconciliation survives a lost reply and a conflicting decision without replaying the call", async ({page, recovery}, info) => {
   const {store, base, adminToken} = recovery;
   const {source, ids: [lost, answered]} = possibleWrites(store);
   const headers = {"x-agat-admin-token": adminToken, "content-type": "application/json"};
@@ -303,6 +303,8 @@ test("a confirmed receipt takes focus after one submission", async ({page, recov
   const {store, base} = recovery;
   const {source, ids: [callId]} = possibleWrites(store, 1);
   await page.goto(base + "/#runs/" + source.id);
+  // Exercise the real API once the app's worker controls the page.
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
   const list = page.getByRole("region", {name: "Внешние действия MCP"});
   await list.getByRole("button", {name: /Сверить результат/}).click();
   const outcome = list.getByLabel("Результат в целевой системе");
@@ -312,7 +314,10 @@ test("a confirmed receipt takes focus after one submission", async ({page, recov
   await list.getByRole("button", {name: "Сохранить сверку"}).press("Enter");
   await expect(list.locator(".run-mcp__receipt")).toBeFocused();
   await expect(list.locator(".run-mcp__receipt")).toContainText("Подтверждено отсутствие записи");
-  expect(store.listRunMcpActions(source.id, "default").actions[0].callId).toBe(callId);
+  expect(store.listRunMcpActions(source.id, "default").actions[0]).toMatchObject({
+    callId, receipt: {outcome: "not_applied", evidence: "system_owner"},
+  });
+  expect(store.listEvents().filter(event => event.type === "mcp.call.reconciled")).toHaveLength(1);
 });
 
 test("reconciliation uses a personal approval grant and persists independently of the current gateway", async ({page}) => {
