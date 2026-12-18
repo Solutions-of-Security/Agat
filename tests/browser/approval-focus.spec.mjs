@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { test } from "./isolated-coordinator.mjs";
+import { routedTest as test } from "./isolated-coordinator.mjs";
 
 for (const path of ["approve", "reject", "moved"]) {
   test("the actual decision controls focus after a delayed overview: " + path, async ({page, recovery}) => {
@@ -29,6 +29,7 @@ for (const path of ["approve", "reject", "moved"]) {
     await submit.press("Enter");
     expect((await saved).ok()).toBeTruthy();
     await expect(main.getByText("Решение сохранено.", {exact: false})).toBeVisible();
+    await expect(button("Скопировать ссылку на запрос")).toHaveCount(0);
     await expect(submit).toHaveCount(0);
     await page.keyboard.press("Enter");
     const back = main.locator(".approval-detail__back");
@@ -77,17 +78,20 @@ test("the wide queue keeps its implicit selection when the event arrives before 
   await expect(button).toBeEnabled();
 });
 
-for (const status of ["completed", "waiting_approval", "rejected"]) test("MCP focus follows the server response: " + status, async ({page, recovery}) => {
+for (const status of ["completed", "waiting_approval", "rejected", "expired"]) test("MCP focus follows the server response: " + status, async ({page, recovery}) => {
   const partial = status === "waiting_approval";
+  const callId = "ef9114a9-bb26-47d2-8b64-a3bd458987ea";
   const {store, base, adminToken} = recovery;
   const run = store.createRun({name: "Запись", input: "Сумма", agentIds: ["collector"], approvalRequired: false});
   const baseView = await (await page.request.get(base + "/api/v1/overview", {headers: {"x-agat-admin-token": adminToken}})).json();
+  const now = Date.now();
+  if (status === "expired") await page.clock.install({time: new Date(now)});
   const action = {
-    kind: "mcp_tool", callId: "example", stageId: baseView.runs.find(item => item.id === run.id).stages[0].id, runId: run.id, runName: "MCP · finance",
+    kind: "mcp_tool", callId, stageId: baseView.runs.find(item => item.id === run.id).stages[0].id, runId: run.id, runName: "MCP · finance",
     agentName: "finance.update", summary: "Обновить сумму", toolName: "finance.update",
     risk: "write", riskTier: "high", policy: "approval", requiredApprovals: partial ? 1 : 2,
     approvalCount: 0, approvers: [], policyVersion: 1, policySha256: "abc", policyReason: "Запись",
-    arguments: {}, previewDiff: [], createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    arguments: {}, previewDiff: [], createdAt: new Date().toISOString(), expiresAt: new Date(now + (status === "expired" ? 10_000 : 60_000)).toISOString(),
   };
   let voted = false;
   let completed = false;
@@ -96,11 +100,11 @@ for (const status of ["completed", "waiting_approval", "rejected"]) test("MCP fo
       approvers: completed ? ["first", "second"] : ["first"]};
     const event = {id: 9001, type: "approval.decision.recorded", runId: run.id, stageId: action.stageId,
       level: "info", message: "Согласовано", createdAt: new Date().toISOString(),
-      data: {approvalId: "mcp:example", callId: "example", decision: "approve", actor: completed ? "second" : "first", snapshot}};
+      data: {approvalId: "mcp:" + callId, callId, decision: "approve", actor: completed ? "second" : "first", snapshot}};
     return route.fulfill({json: {...baseView, approvals: completed ? [] : [voted ? snapshot : action],
       events: voted ? [...baseView.events, event] : baseView.events}});
   });
-  await page.route("**/api/v1/mcp/tool-calls/example/decision", route => {
+  await page.route("**/api/v1/mcp/tool-calls/" + callId + "/decision", route => {
     voted = status !== "rejected";
     completed = status === "completed";
     return route.fulfill({status: partial ? 202 : 200, json: {status}});
@@ -108,6 +112,20 @@ for (const status of ["completed", "waiting_approval", "rejected"]) test("MCP fo
   await page.goto(base + "/#approvals");
   const main = page.locator("main#approvals");
   await main.locator(".approval-queue__item").click();
+  if (status === "expired") {
+    const share = main.getByRole("button", {name: "Скопировать ссылку на запрос"});
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {configurable: true,
+      value: {writeText: async value => { window.saved = value; }}}));
+    await share.click();
+    const link = await page.evaluate(() => window.saved);
+    expect(link).toBe(base + "/#approvals?requestId=mcp%3A" + callId + "&runId=" + run.id + "&projectId=default");
+    await page.clock.fastForward(10_100);
+    await expect(share).toHaveCount(0);
+    await page.goto(link);
+    await expect(page.getByRole("region", {name: "Проверка запроса"})).toContainText("Запрос недоступен");
+    expect(voted).toBe(false);
+    return;
+  }
   const submit = main.locator(".approval-decision").getByRole("button", {name: "Разрешить вызов", exact: true});
   await submit.press("Enter");
   if (status === "rejected") {
@@ -118,6 +136,7 @@ for (const status of ["completed", "waiting_approval", "rejected"]) test("MCP fo
   }
   if (partial) {
     await expect(main.getByText(/Ваш голос учтён/)).toBeVisible();
+    await expect(main.getByRole("button", {name: "Скопировать ссылку на запрос"})).toBeVisible();
     await expect(submit).toHaveCount(0);
     completed = true;
     store.recordPlatformEvent("test.overview", "Обновление", {projectId: "default"});

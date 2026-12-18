@@ -170,7 +170,8 @@ test("keeps the actual failed branch ahead of an interrupted HTTP request, inclu
     .run("2099-01-01T00:00:00.000Z", parallel.runId);
   expect(store.leaseNext(worker).stage.processNodeId).toBe("edit");
   await page.goto(base + "/#runs/" + parallel.runId);
-  await expect(summary).toContainText(/Исполнитель.*попытка 2 из 3/);
+  await expect(summary).toContainText(/Этап «order». Исполнитель.*попытка 2 из 3/);
+  await expect(summary.locator("dd").first()).toContainText("edit · Редактор заказов");
   store.cancelProcessInstance(parallel.id);
   const legacy = store.testProcessNode({input: "test", node: nodes[2]});
   store.db.prepare("UPDATE stages SET idempotency_key = NULL, attempt = 1 WHERE run_id = ?").run(legacy.runId);

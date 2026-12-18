@@ -1,6 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { formatApprovalDeadline, formatApprovalWait, previousAgentAnswers, type ApprovalInboxItem } from "../approvalInbox";
+import { approvalRequestRoute } from "../navigation";
+import { CopyProjectLink } from "./CopyProjectLink";
 import { ReportDraft } from "./ReportDraft";
 import type { AgatEvent, ApprovalDecisionInput, ApprovalDecisionResult, KnowledgeSource, ProcessFormData, Run } from "../types";
 import { prepareProcessFormData } from "../processForms";
@@ -9,6 +11,7 @@ import { ProcessFormFields } from "./ProcessFormFields";
 
 interface ApprovalPanelProps {
   item: ApprovalInboxItem | null;
+  projectId: string;
   missingTarget?: boolean;
   run?: Run;
   sources?: KnowledgeSource[];
@@ -36,7 +39,7 @@ const statusCopy = {
   rejected: "Отклонено",
 } as const;
 
-export function ApprovalPanel({ item, missingTarget, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
+export function ApprovalPanel({ item, projectId, missingTarget, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
   const resolutionRef = useRef<HTMLDivElement>(null);
@@ -100,6 +103,7 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
 
   const { approval } = item;
   const resolved = item.status !== "pending";
+  const shareable = !resolved && (submittedDecision?.id !== item.id || submittedDecision.status === "waiting_approval");
   const answers = resolved ? [] : previousAgentAnswers(approval, run);
 
   async function submit(decision: "approve" | "reject") {
@@ -153,6 +157,9 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
         <p>{item.kindLabel} · запуск «{item.runName}»</p>
       </header>
 
+      {shareable && (
+        <CopyProjectLink kind="approval" expiresAt={item.expiresAt} path={approvalRequestRoute({projectId, runId: approval.runId, requestId: item.id})} />
+      )}
       {variant === "full" ? (
         <dl className="approval-context" aria-label="Контекст согласования">
           <div><dt>Запросил</dt><dd>{item.requester}</dd></div>

@@ -15149,17 +15149,20 @@ export class AgatStore {
     `, [project])
       .reverse()
       .map((row) => this.eventDto(row));
-    const approvals = this.db
-      .prepare(`
+    // The inbox may include runs outside the overview window. Read just the
+    // saved agent name so large prompts stay out of the approval query.
+    const savedAgentName = this.stateStoreDriver === "postgresql"
+      ? "(CASE WHEN s.agent_snapshot_json IS JSON OBJECT THEN CAST(s.agent_snapshot_json AS json) ->> 'name' END)"
+      : "(CASE WHEN json_valid(s.agent_snapshot_json) THEN json_extract(s.agent_snapshot_json, '$.name') END)";
+    const approvals = this.overviewRows(`
         SELECT s.id AS stage_id, s.run_id, s.stage_kind, s.activity_json, s.stage_input,
-          r.name AS run_name, a.name AS agent_name, r.input
+          r.name AS run_name, a.name AS agent_name, ${savedAgentName} AS saved_name, r.input
         FROM stages s
         JOIN runs r ON r.id = s.run_id
         JOIN agents a ON a.id = s.agent_id
         WHERE s.status = 'waiting_approval' AND r.project_id = ?
-        ORDER BY r.updated_at ASC
-      `)
-      .all(project) as Row[];
+        ORDER BY r.updated_at ASC, s.position ASC, s.id ASC
+      `, [project]);
     const mcpApprovals = this.db.prepare(`
       SELECT id, run_id, stage_id, server_name, public_name, risk, risk_tier,
         policy, required_approvals, policy_version, policy_sha256, policy_rule_id,
@@ -15285,7 +15288,8 @@ export class AgatStore {
             stageId: row.stage_id,
             runId: row.run_id,
             runName: row.run_name,
-            agentName: row.stage_kind === "approval" ? "Ручное подтверждение" : row.agent_name,
+            agentName: row.stage_kind === "approval" ? "Ручное подтверждение"
+              : typeof row.saved_name === "string" && row.saved_name.trim() ? row.saved_name : row.agent_name,
             // A configured instruction can contain conditions for the decision.
             // Only the fallback preview of arbitrary run input is abbreviated.
             summary: row.stage_kind === "approval" && activity.message
@@ -17514,6 +17518,23 @@ export class AgatStore {
   }
 
   private runDto(run: Row, inspect = this.queueInspector(String(run.project_id))): Record<string, unknown> {
+    const processInstance = this.db
+      .prepare(`
+        SELECT pi.id, pi.process_id, pi.process_version, pi.graph_json, p.name AS process_name
+        FROM process_instances pi
+        JOIN processes p ON p.id = pi.process_id
+        WHERE pi.run_id = ?
+      `)
+      .get(String(run.id)) as Row | undefined;
+    // Instance graphs stay pinned across draft changes, new publications and retries.
+    // Only node labels belong in a run. Never send the graph or node configurations.
+    const labels = new Map<string, string>();
+    if (processInstance) {
+      const nodes = parseJson<ProcessGraph | null>(processInstance.graph_json, null)?.nodes;
+      if (Array.isArray(nodes)) for (const node of nodes) {
+        if (typeof node?.id === "string" && typeof node.name === "string" && node.name.trim()) labels.set(node.id, node.name);
+      }
+    }
     const snapshots = new Map<string, AgentExecutionSnapshot>();
     const stages = (this.db
       .prepare(`
@@ -17557,6 +17578,8 @@ export class AgatStore {
           completedAt: stage.completed_at,
           output: stage.output,
           processNodeId: stage.process_node_id,
+          ...(typeof stage.process_node_id === "string" && labels.has(stage.process_node_id)
+            ? {processNodeName: labels.get(stage.process_node_id)} : {}),
           kind: stage.stage_kind,
           input: stage.stage_input,
           traceparent: typeof stage.lease_traceparent === "string" ? stage.lease_traceparent : null,
@@ -17575,15 +17598,6 @@ export class AgatStore {
           },
         };
       });
-
-    const processInstance = this.db
-      .prepare(`
-        SELECT pi.id, pi.process_id, pi.process_version, p.name AS process_name
-        FROM process_instances pi
-        JOIN processes p ON p.id = pi.process_id
-        WHERE pi.run_id = ?
-      `)
-      .get(String(run.id)) as Row | undefined;
 
     const dataPolicy = this.dataPolicies.summary(String(run.id));
     const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(parseJson<unknown>(run.knowledge_collection_ids_json, []));

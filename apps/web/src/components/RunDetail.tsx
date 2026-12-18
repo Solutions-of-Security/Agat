@@ -28,6 +28,7 @@ import type {
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { reportRejection, unsavedReport } from "../reportPreview";
+import { activeRunStage, approvalGuidance, pendingRunApproval, stageTitleWithAgent, lastCompletedStage } from "../runProgress";
 import { explainFailure, explainQueue, failureEvent } from "../runFailure";
 import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
@@ -608,6 +609,7 @@ export function RunDetail({
   const [outputView, setOutputView] = useState<"source" | "formatted">("source");
   const [opened, setOpened] = useState<{ project: string; run: string; stage: string; attempt: number } | null>(null);
   const [officeFiles, setOfficeFiles] = useState<{ runId: string; artifacts: Artifact[]; error: string | null } | null>(null);
+  const approvalRegion = useRef<HTMLDivElement>(null);
   const downloadRequest = useRef<AbortController | null>(null);
   const [unavailableId, setUnavailableId] = useState<string | null>(null);
   const [officeRetry, setOfficeRetry] = useState(0);
@@ -727,9 +729,9 @@ export function RunDetail({
     { id: "artifacts", label: <><Icon name="box" size={15} />Артефакты <span>{trace?.artifacts.length ?? 0}</span></> },
     { id: "evaluation", label: <><Icon name="repeat" size={15} />Replay / Eval <span>{trace?.comparison?.runs.length ?? 0}</span></> },
   ];
-  const current = detailedRun.stages.find((stage) => ["running", "waiting_approval", "waiting_external", "queued"].includes(stage.status))
-    ?? detailedRun.stages.find((stage) => !["completed", "cancelled"].includes(stage.status));
-  const relevantApproval = approval?.runId === run.id ? approval : null;
+  const relevantApproval = detailedRun.process ? pendingRunApproval(detailedRun, approval)
+    : approval?.runId === run.id ? approval : null;
+  const current = activeRunStage(detailedRun, relevantApproval);
   const relevantApprovalItem = relevantApproval
     ? buildApprovalInboxItems({
       approvals: [relevantApproval],
@@ -790,10 +792,12 @@ export function RunDetail({
     ? issueStage ?? detailedRun.stages.find((stage) => stage.status === "failed")
     : detailedRun.status === "cancelled"
       ? detailedRun.stages.find((stage) => stage.status === "cancelled")
-      : [...detailedRun.stages].reverse().find((stage) => stage.status === "completed");
+      : lastCompletedStage(detailedRun.stages);
   const replayBlock = replayBlockReason(detailedRun, canReplayRuns);
   const issue = failureEvent(detailedRun, issueStage, traceEvents) ?? failureEvent(detailedRun, issueStage, fallbackEvents);
-  const guidance = explainFailure(issueStage, issue);
+  const issueDescription = explainFailure(issueStage, issue);
+  const guidance = issueDescription && detailedRun.process && issueStage && !terminal && current?.id !== issueStage.id
+    ? `Этап «${stageTitleWithAgent(issueStage)}». ${issueDescription}` : issueDescription;
   const undoStage = failedCompensation(detailedRun);
   const undoGuidance = explainFailure(undoStage, failureEvent(detailedRun, undoStage, traceEvents)
     ?? failureEvent(detailedRun, undoStage, fallbackEvents));
@@ -837,6 +841,13 @@ export function RunDetail({
               : detailedRun.status === "failed"
                 ? guidance ?? "Проверьте ошибку и технические детали перед повтором."
                 : undoGuidance ?? "Выполнение остановлено; завершённые данные сохранены.";
+  const stageTitle = detailedRun.status === "failed" ? "Сбой на этапе" : terminal ? "Последний этап" : "Текущий этап";
+  const displayedStage = terminal ? terminalStage : current;
+  const stageName = displayedStage ? stageTitleWithAgent(displayedStage) : terminal ? "—" : "Планировщик";
+  const request = detailedRun.process && relevantApprovalItem && !staleMessage ? relevantApproval : null;
+  const requestStage = request && detailedRun.stages.find(stage => stage.id === request.stageId);
+  const requestBranch = requestStage && requestStage.id !== current?.id ? `Этап «${stageTitleWithAgent(requestStage)}». ` : "";
+  const requestText = request ? requestBranch + approvalGuidance(request, canDecideApproval) : null;
   const statusIcon = detailedRun.status === "completed"
     ? "check"
     : detailedRun.status === "failed" || detailedRun.status === "waiting_approval"
@@ -916,6 +927,7 @@ export function RunDetail({
       <div className="run-detail__header">
         <div>
           <h2 id="active-run-title">{detailedRun.name}</h2>
+          {detailedRun.process && <p>Версия процесса {detailedRun.process.version}</p>}
           <p><span className="mono">{detailedRun.id}</span> · {detailedRun.completedAt ? "Завершён" : "Создан"} {formatRunDate(detailedRun.completedAt ?? detailedRun.createdAt)}</p>
         </div>
       </div>
@@ -926,26 +938,34 @@ export function RunDetail({
       <section className={`run-summary run-summary--${detailedRun.status}`} aria-label="Текущее состояние запуска">
         <div className="run-summary__state">
           <span className="run-summary__icon"><Icon name={statusIcon} size={25} /></span>
-          <span>
+          <span role={visible && detailedRun.process && !staleMessage ? "status" : undefined} aria-atomic="true">
             <strong>{runStatusCopy[detailedRun.status]}</strong>
-            <small>{stateDescription}</small>
+            {detailedRun.process && <span className="sr-only">
+              {stageTitle} — {stageName}. Завершено {completedStages} из {detailedRun.stages.length} созданных этапов.
+            </span>}
+            {(!requestText || detailedRun.status !== "waiting_approval") && <small>{stateDescription}</small>}
+            {requestText && <small>{requestText}</small>}
           </span>
         </div>
         <dl className="run-summary__metrics">
           <div>
-            <dt>{detailedRun.status === "failed" ? "Сбой на этапе" : terminal ? "Последний этап" : "Текущий этап"}</dt>
-            <dd>{terminal ? (terminalStage?.agent.name ?? "—") : (current?.agent.name ?? "Планировщик")}</dd>
+            <dt>{stageTitle}</dt>
+            <dd>{stageName}</dd>
           </div>
           <div>
             <dt>Длительность</dt>
             <dd>{formatRunDuration(detailedRun)}</dd>
           </div>
           <div>
-            <dt>Прогресс</dt>
+            <dt>{detailedRun.process ? "Завершено из созданных" : "Прогресс"}</dt>
             <dd>{completedStages} из {detailedRun.stages.length}</dd>
           </div>
         </dl>
         <div className="run-summary__actions">
+          {request && <button type="button" className="button button--primary" onClick={() => {
+            approvalRegion.current?.focus({preventScroll: true});
+            approvalRegion.current?.scrollIntoView({block: "start"});
+          }}>К запросу</button>}
           {result && detailedRun.status === "completed" ? (
             <button className="button button--primary" type="button" onClick={openResult}>
               <Icon name="save" size={17} />Открыть результат
@@ -1005,8 +1025,8 @@ export function RunDetail({
       ) : null}
 
       {relevantApproval ? (
-        <div className="run-primary-approval">
-          <ApprovalPanel
+        <div className="run-primary-approval" ref={approvalRegion} role="region" tabIndex={-1} aria-label="Запрос на решение">
+          <ApprovalPanel projectId={projectId}
             item={relevantApprovalItem}
             run={detailedRun}
             sources={sources}
@@ -1026,7 +1046,7 @@ export function RunDetail({
               {stage.status === "completed" ? <Icon name="check" size={17} /> : <span />}
             </span>
             <div className="stage__copy">
-              <strong>{stage.agent.name}</strong>
+              <strong>{stageTitleWithAgent(stage)}</strong>
               <span>{stageLabel(stage.status, terminal)}</span>
             </div>
           </li>

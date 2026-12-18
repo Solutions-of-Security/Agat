@@ -53,6 +53,29 @@ function parseFormTarget(params: URLSearchParams): PublishedFormTarget | null {
   return {projectId, processId, version: Number(version)};
 }
 
+export interface ApprovalTarget {
+  projectId: string;
+  runId: string;
+  requestId: string;
+}
+
+export function approvalRequestRoute(target: ApprovalTarget): string {
+  return "#approvals?" + new URLSearchParams({
+    requestId: target.requestId, runId: target.runId, projectId: target.projectId,
+  }).toString();
+}
+
+function parseApprovalTarget(params: URLSearchParams): ApprovalTarget | null {
+  const projectId = params.get("projectId") ?? "";
+  const runId = params.get("runId") ?? "";
+  const requestId = params.get("requestId") ?? "";
+  const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const [kind, id, ...rest] = requestId.split(":");
+  if (params.size !== 3 || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(projectId) || !idPattern.test(runId)
+    || (kind !== "stage" && kind !== "mcp") || !idPattern.test(id ?? "") || rest.length) return null;
+  return {projectId, runId, requestId};
+}
+
 export interface AppRoute {
   view: ViewId;
   runId: string | null;
@@ -61,6 +84,7 @@ export interface AppRoute {
   // Undefined opens the registry. Null keeps an invalid link separate from it.
   outboundTaskId?: string | null;
   formTarget?: PublishedFormTarget | null;
+  approvalTarget?: ApprovalTarget | null;
 }
 
 export const approvalHistoryRoute = "#approvals?history=1";
@@ -125,6 +149,14 @@ export function parseAppRoute(hash: string): AppRoute {
       return {view: "runs", runId: null, approvalId: null, formTarget: rawRunId === undefined ? parseFormTarget(params) : null};
     }
   }
+  if (knownView === "approvals" && hash.includes("?")) {
+    const params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+    const history = params.size === 1 && params.get("history") === "1";
+    if (history && !rawRunId) return {view: "approvals", runId: null, approvalId: null, approvalHistory: true};
+    // A truncated or case-folded link must not select the first inbox item.
+    if (!history) return {view: "approvals", runId: null, approvalId: null,
+      approvalTarget: rawRunId === undefined ? parseApprovalTarget(params) : null};
+  }
   if (knownView === "a2a" && hash.includes("?")) {
     const ids = new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).getAll("outbound");
     if (ids.length) {
@@ -133,9 +165,6 @@ export function parseAppRoute(hash: string): AppRoute {
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
       return { view: "a2a", runId: null, approvalId: null, outboundTaskId: valid ? id : null };
     }
-  }
-  if (knownView === "approvals" && !rawRunId && new URLSearchParams(hash.split("?")[1]).get("history") === "1") {
-    return { view: "approvals", runId: null, approvalId: null, approvalHistory: true };
   }
   if ((knownView !== "runs" && knownView !== "approvals") || !rawRunId) {
     return { view: knownView, runId: null, approvalId: null };

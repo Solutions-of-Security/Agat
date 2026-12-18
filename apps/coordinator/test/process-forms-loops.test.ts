@@ -75,11 +75,22 @@ test("answers resume a pinned form after a restart, preserve input, reach templa
   const { process, instance } = start(store);
   const approval = pending(store);
   assert.equal(approval.mode, "input");
-  const changed = graph(); changed.nodes[1]!.config.approvalForm!.fields[0]!.options = ["Другой ответ"];
+  const changed = graph();
+  changed.nodes[1]!.name = "Изменённая проверка";
+  changed.nodes[1]!.config.approvalForm!.fields[0]!.options = ["Другой ответ"];
   store.updateProcess(String(process.id), { name: "Новая форма", graph: changed });
   store.publishProcess(String(process.id));
   stores.pop()!.close(); store = createStore(file);
   assert.deepEqual(pending(store).form.fields[0]!.options, ["Доработать", "Готово"]);
+  for (const snapshot of [store.getRun(String(instance.runId)), (store.getOverview().runs as unknown[])[0],
+    store.getRunTrace(String(instance.runId))!.run]) {
+    const [stage] = (snapshot as {stages: Array<Record<string, unknown>>}).stages;
+    assert.equal(stage?.processNodeName, "review");
+    assert.equal(stage?.processNodeId, "review");
+    assert.equal(Object.hasOwn(stage!, "config"), false);
+    assert.equal(Object.hasOwn(snapshot as object, "graph"), false);
+    assert.doesNotMatch(JSON.stringify(snapshot), /Изменённая проверка|Другой ответ/);
+  }
   assert.throws(() => store.decideApproval(approval.stageId, true), /Заполните/);
   assert.equal(store.getProcessInstance(String(instance.id))?.status, "waiting_approval");
   store.decideApproval(approval.stageId, true, "default", { decision: "Готово", details: "Проверено" });
@@ -117,10 +128,15 @@ test("loop limit exits even when the answer keeps requesting rework, rejection n
 
 test("an agent approval passes validated answers to its worker input", () => {
   const store = createStore();
-  const definition = graph(); definition.nodes[1] = node("review", "agent", { agentId: "editor", approvalRequired: true, approvalForm: form });
+  const config = {name: "Редактор отдела", role: "Проверка", model: "local", systemPrompt: "Проверь"};
+  const editor = store.createAgent(config);
+  const definition = graph();
+  definition.nodes[1] = node("review", "agent", { agentId: String(editor.id), approvalRequired: true, approvalForm: form });
   const { instance } = start(store, definition);
+  store.updateAgent(String(editor.id), {...config, name: "Другое имя"});
+  assert.equal((store.getOverview().approvals as Array<{agentName: string}>)[0]?.agentName, config.name);
   store.decideApproval(pending(store).stageId, true, "default", { decision: "Готово" });
-  const worker = store.registerNode({ enrollmentToken: "unused", name: "test", platform: "test", models: [] }).id;
+  const worker = store.registerNode({ enrollmentToken: "unused", name: "test", platform: "test", models: ["local"] }).id;
   const lease = store.leaseNext(worker)!;
   assert.equal(JSON.parse(lease.run.input).form.decision, "Готово");
   store.completeLease(worker, lease.leaseId, '{"form":{"decision":"Готово"}}');

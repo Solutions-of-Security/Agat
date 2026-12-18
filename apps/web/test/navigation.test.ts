@@ -11,10 +11,12 @@ import {
   getRoleCapabilities,
   workspaceCapabilities,
   parseAppRoute,
+  approvalRequestRoute,
   publishedFormRoute,
   outboundTaskRoute,
 } from "../src/navigation.ts";
-import type { AgatRole, AuthUser, ViewId } from "../src/types.ts";
+import {linkedApproval} from "../src/components/LinkedApproval.tsx";
+import type { AgatRole, AuthUser, Overview, ViewId } from "../src/types.ts";
 
 test("local project and global credentials expose only the applicable operations", () => {
   const principal: AuthUser = { roles: ["admin"], subject: "local", username: "reader", email: null, local: true,
@@ -192,4 +194,40 @@ test("a published form link pins one project, UUID and positive version without 
     hash + "&formId=" + target.processId, hash + "&input=data", hash.split("&version")[0]!,
   ]) assert.deepEqual(parseAppRoute(invalid), {...route, formTarget: null}, invalid);
   assert.deepEqual(parseAppRoute("#runs"), route);
+});
+
+test("approval links cannot degrade into another request, history or an unscoped queue", () => {
+  const target = {projectId: "team-1", runId: "89652016-a3d0-446a-937d-3f280a970dfa", requestId: "stage:4883bb94-37dd-42e4-aa0d-f2a3f2273af2"};
+  const route = {view: "approvals", runId: null, approvalId: null};
+  const link = approvalRequestRoute(target);
+  assert.deepEqual(parseAppRoute(link), {...route, approvalTarget: target});
+  const tool = {...target, requestId: target.requestId.replace("stage:", "mcp:")};
+  assert.deepEqual(parseAppRoute(approvalRequestRoute(tool)), {...route, approvalTarget: tool});
+  for (const invalid of [
+    link.toLowerCase(), "#approvals?request", "#approvals?", "#approvals?history=1&request",
+    link.replace("stage", "invalid"), link.replace("team-1", ".."), link.replace(target.runId, "%00"),
+    link + "&history=1", link + "&requestId=x", link + "&decision=approve", link + "&projectId=default",
+    link.replace("#approvals?", "#approvals/another?"), link.split("&projectId")[0]!, "#approvals?runId=x&projectId=y",
+  ]) assert.deepEqual(parseAppRoute(invalid), {...route, approvalTarget: null});
+  assert.deepEqual(parseAppRoute("#approvals?history=1"), {...route, approvalHistory: true});
+});
+
+test("a request link needs a live grant and the exact pending operation", () => {
+  const target = {projectId: "default", runId: "one", requestId: "mcp:call"};
+  const user = {subject: "reader", authenticationMode: "local", principalKind: "user", roles: ["operator"], scopes: ["read", "approve"],
+    projectIds: ["default"]} as AuthUser;
+  const approval = {kind: "mcp_tool", callId: "call", runId: "one", expiresAt: new Date(Date.now() + 60_000).toISOString()};
+  const snapshot = {localAccess: user, project: {id: "default"}, approvals: [approval]} as unknown as Overview;
+  const resolve = (part: Partial<Overview>) => linkedApproval(target, "default", {...snapshot, ...part}, user);
+  assert.equal(resolve({}), approval);
+  assert.equal(resolve({approvals: []}), null);
+  for (const localAccess of [{...user, subject: "other"}, {...user, projectIds: []}, {...user, scopes: ["read"]},
+    {...user, scopes: ["approve"]}, {...user, roles: ["viewer"] as AgatRole[]}]) assert.equal(resolve({localAccess}), null);
+  assert.equal(linkedApproval(target, "default", snapshot, {...user, principalKind: "service"}), null);
+  assert.equal(linkedApproval({...target, runId: "two"}, "default", snapshot, user), null);
+  assert.equal(linkedApproval({...target, requestId: "stage:call"}, "default", snapshot, user), null);
+  for (const expiresAt of ["unknown", "2000-01-01T00:00:00Z"]) {
+    approval.expiresAt = expiresAt;
+    assert.equal(resolve({}), null);
+  }
 });

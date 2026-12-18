@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from "./agentMarketplace";
+import { LinkedApproval, linkedApproval } from "./components/LinkedApproval";
 import { approvalIdentity } from "./approvalInbox";
 import { ReportRecoveryAccess } from "./reportRecovery";
 import { useActionDialog } from "./components/ActionDialog";
@@ -71,8 +72,9 @@ export default function App() {
   const [observeRuntime] = useState(createRuntimeObserver);
   const [runtimeChange, setRuntimeChange] = useState<ReturnType<typeof observeRuntime>>(null);
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
-  const [checkingForm, setCheckingForm] = useState(false);
+  const [checkingLink, setCheckingLink] = useState(false);
   const [formTarget, setFormTarget] = useState(() => routeFromLocation().formTarget);
+  const [approvalTarget, setApprovalTarget] = useState(() => routeFromLocation().approvalTarget);
   const [outboundTaskId, setOutboundTaskId] = useState(() => routeFromLocation().outboundTaskId);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => routeFromLocation().runId);
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(() => routeFromLocation().approvalId);
@@ -112,13 +114,13 @@ export default function App() {
   const refreshSequence = useRef(0);
   const localSubject = useRef<string | null>(null);
   const oidcSubject = useRef<string | null>(null);
-  const pendingForm = useRef<((next: Overview) => void) | null>(null);
+  const pendingLink = useRef<((next: Overview) => void) | null>(null);
   const discardedDrafts = useRef(new Set<string>());
 
   useEffect(() => () => {
     processVisit.current++;
     refreshSequence.current++;
-    pendingForm.current = null;
+    pendingLink.current = null;
     if (localSubject.current && !localSessionAuthenticated()) window.history.replaceState(null, "", "#overview");
   }, []);
 
@@ -154,7 +156,7 @@ export default function App() {
       }
       setRuntimeChange(observeRuntime(projectId, next));
       setOverview(next);
-      setCheckingForm(false);
+      setCheckingLink(false);
       setError(null);
       const route = routeFromLocation();
       setSelectedRunId((current) => {
@@ -165,12 +167,12 @@ export default function App() {
       });
       // SSE and the polling timer may have overtaken a link verification.
       // Consume a pending click once, on the first non-stale response.
-      const verified = pendingForm.current;
-      pendingForm.current = null;
+      const verified = pendingLink.current;
+      pendingLink.current = null;
       verified?.(next);
     } catch (requestError) {
       if (stale() || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
-      pendingForm.current = null;
+      pendingLink.current = null;
       if (oidcSubject.current && requestError instanceof ApiError && [401, 403].includes(requestError.status)) {
         closeStartProcessDialog();
         setUser(null);
@@ -248,7 +250,9 @@ export default function App() {
     const sourceTarget = new URLSearchParams(window.location.hash.split("?")[1]);
     const keepForm = activeView === "runs" && formTarget?.projectId === projectId;
     if (!keepForm) setFormTarget(undefined);
-    if (!keepForm && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
+    const keepRequest = activeView === "approvals" && approvalTarget !== undefined;
+    if (!keepRequest) setApprovalTarget(undefined);
+    if (!keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
       window.history.replaceState(null, "", formatAppRoute(activeView));
     }
     setOverview(null);
@@ -298,10 +302,12 @@ export default function App() {
       }
       closeStartProcessDialog();
       setFormTarget(route.formTarget);
+      setApprovalTarget(route.approvalTarget);
       // A same-document visit must not reuse a publication or grant from
       // before this navigation. Boot or a newer refresh may supersede this one.
-      setCheckingForm(!!route.formTarget);
-      if (route.formTarget && refreshSequence.current) void refresh();
+      const verify = !!(route.formTarget || route.approvalTarget);
+      setCheckingLink(verify);
+      if (verify && refreshSequence.current) void refresh();
       setActiveView(route.view);
       setOutboundTaskId(route.outboundTaskId);
       setApprovalHistory(route.approvalHistory === true);
@@ -342,8 +348,9 @@ export default function App() {
     }
     setRunDetailOpen(false);
     setApprovalHistory(false);
-    pendingForm.current = null;
+    pendingLink.current = null;
     setFormTarget(undefined);
+    setApprovalTarget(undefined);
     setActiveView(view);
     setOutboundTaskId(undefined);
     window.history.pushState(null, "", formatAppRoute(view));
@@ -357,8 +364,9 @@ export default function App() {
     setSelectedApprovalId(approvalId);
     setRunDetailOpen(true);
     setApprovalHistory(false);
-    pendingForm.current = null;
+    pendingLink.current = null;
     setFormTarget(undefined);
+    setApprovalTarget(undefined);
     setActiveView(view);
     window.history.pushState(null, "", formatAppRoute(view, runId, approvalId));
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -416,7 +424,7 @@ export default function App() {
   }
 
   function closeStartProcessDialog() {
-    pendingForm.current = null;
+    pendingLink.current = null;
     processVisit.current++;
     setStartingProcess(null);
     clearStartInputError();
@@ -432,11 +440,11 @@ export default function App() {
   }
 
   function openLinkedForm() {
-    if (!formTarget || !user || checkingForm || formTarget.projectId !== currentProjectId) return;
+    if (!formTarget || !user || checkingLink || formTarget.projectId !== currentProjectId) return;
     const hash = window.location.hash;
     const visit = ++processVisit.current;
-    setCheckingForm(true);
-    pendingForm.current = next => {
+    setCheckingLink(true);
+    pendingLink.current = next => {
       if (processVisit.current !== visit || window.location.hash !== hash || next.project?.id !== currentProjectId) return;
       if (user.authenticationMode === "local" && (!localSessionAuthenticated() || !next.localAccess ||
         !workspaceCapabilities({...user, ...next.localAccess}).canCreateRuns)) return;
@@ -445,6 +453,27 @@ export default function App() {
       const match = next.processes.find(item => item.id === formTarget.processId && item.publishedForm
         && item.publishedVersion === formTarget.version);
       if (match) openStartProcessDialog(match, true);
+    };
+    void refresh();
+  }
+
+  function retryOverview() {
+    if (approvalTarget || formTarget) setCheckingLink(true);
+    setError(null);
+    void refresh();
+  }
+
+  function openLinkedApproval() {
+    if (!approvalTarget || !user || checkingLink || approvalTarget.projectId !== currentProjectId) return;
+    const hash = window.location.hash;
+    const visit = ++processVisit.current;
+    setCheckingLink(true);
+    pendingLink.current = next => {
+      if (processVisit.current !== visit || window.location.hash !== hash || currentProjectId !== activeProjectId()) return;
+      if (user.authenticationMode === "local" && !localSessionAuthenticated()) return;
+      if (linkedApproval(approvalTarget, currentProjectId, next, user)) {
+        void openRun(approvalTarget.runId, approvalTarget.requestId);
+      }
     };
     void refresh();
   }
@@ -812,8 +841,8 @@ export default function App() {
             <RunsPage
               key={currentProjectId}
               onReportRun={openReportRun}
-              formTarget={checkingForm && formTarget ? null : formTarget}
-              checkingForm={checkingForm && !error}
+              formTarget={checkingLink && formTarget ? null : formTarget}
+              checkingForm={checkingLink && !error}
               onOpenLinkedForm={user.authenticationMode !== "oidc" || overview.oidcAccess ? openLinkedForm : undefined}
               onStartProcess={process => openStartProcessDialog(process, true)}
               access={access}
@@ -836,7 +865,17 @@ export default function App() {
               onReplay={(runId, payload) => replayRun(runId, payload)}
             />
           ) : null}
-          {activeView === "approvals" ? (
+          {activeView === "approvals" && approvalTarget !== undefined ? (
+            <LinkedApproval
+              approval={checkingLink || error ? null : linkedApproval(approvalTarget, currentProjectId, overview, user)}
+              checking={checkingLink && !error}
+              failed={Boolean(error)}
+              busy={busy}
+              onOpen={openLinkedApproval}
+              onRetry={retryOverview}
+              onBack={() => void navigate("approvals")}
+            />
+          ) : activeView === "approvals" ? (
             <ApprovalsPage
               key={currentProjectId}
               projectId={currentProjectId}
@@ -1069,7 +1108,7 @@ export default function App() {
         onClose={closeStartProcessDialog}
         onSubmit={(payload) => void startProcess(payload)}
       />
-      {error ? <button className="connection-toast" type="button" onClick={() => { setError(null); void refresh(); }}>{error}</button> : null}
+      {error ? <button className="connection-toast" type="button" onClick={retryOverview}>{error}</button> : null}
     </div>
     </ReportRecoveryAccess.Provider>
   );

@@ -32,6 +32,9 @@
 .process-form-file .process-inline-action { min-height: 44px; margin: 0; padding: 0 8px; font-size: 14px; font-weight: 500; }
 .process-form-filename { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
 .process-form-filename:empty { display: none; }
+.run-summary__state small { overflow-wrap: anywhere; }
+.run-primary-approval[tabindex] { scroll-margin-block-start: 90px; }
+.run-primary-approval[tabindex]:focus-visible { outline: 2px solid var(--lime); outline-offset: 3px; }
 .process-human-form__field :is(input, select, textarea):focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
 .process-human-form__field [aria-invalid="true"] { border-color: #aa3838; }
 .process-human-form__field--checkbox { grid-template-columns: 20px 1fr; align-items: center; }
