@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
 import { knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import type { workspaceCapabilities } from "../navigation";
@@ -77,7 +77,10 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const [documentName, setDocumentName] = useState("");
   const [documentBase64, setDocumentBase64] = useState<string | null>(null);
   const [fileReading, setFileReading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const fileErrorId = useId();
   const fileReadId = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [documentMediaType, setDocumentMediaType] = useState("text/plain");
   useRecoveryFocus(recovery.get("collectionId") ? `knowledge-${recovery.get("collectionId")}` : null, snapshot);
 
@@ -146,7 +149,13 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
 
   function resetDocumentForm() {
     fileReadId.current += 1;
+    if (fileInput.current) fileInput.current.value = "";
+    setFileError(null);
     setFileReading(false);
+    clearDocumentFields();
+  }
+
+  function clearDocumentFields() {
     setDocumentContent("");
     setDocumentName("");
     setDocumentMediaType("text/plain");
@@ -155,7 +164,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
 
   function ingestDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!ingestCollectionId || fileReading) return;
+    if (!ingestCollectionId || busy || fileReading || fileError !== null) return;
     const data = new FormData(event.currentTarget);
     const metadata = { name: documentName, sourceUri: String(data.get("sourceUri") ?? ""), mediaType: documentMediaType };
     void mutate(async () => {
@@ -173,10 +182,17 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   }
 
   async function readDocumentFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    resetDocumentForm();
-    if (!file) return;
-    const readId = fileReadId.current;
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    const readId = ++fileReadId.current;
+    // Keep editable text until its replacement is readable. A previous binary
+    // attachment must never outlive its selection in the native file input.
+    if (documentBase64 !== null) clearDocumentFields();
+    if (!file) {
+      setFileReading(false);
+      return;
+    }
+    setFileError(null);
     setFileReading(true);
     setError(null);
     try {
@@ -184,10 +200,13 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       if (readId !== fileReadId.current) return;
       setDocumentName(selection.name);
       setDocumentMediaType(selection.mediaType);
-      if ("contentBase64" in selection) setDocumentBase64(selection.contentBase64);
-      else setDocumentContent(selection.content);
+      setDocumentBase64("contentBase64" in selection ? selection.contentBase64 : null);
+      setDocumentContent("content" in selection ? selection.content : "");
     } catch (reason) {
-      if (readId === fileReadId.current) setError(reason instanceof Error ? reason.message : "Не удалось прочитать файл");
+      if (readId !== fileReadId.current) return;
+      input.value = "";
+      setFileError(reason instanceof Error && !(reason instanceof DOMException) && reason.message.trim()
+        ? reason.message : "Не удалось прочитать файл. Выберите его снова.");
     } finally {
       if (readId === fileReadId.current) setFileReading(false);
     }
@@ -414,13 +433,23 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
                   <form className="knowledge-ingest" onSubmit={ingestDocument}>
                     <header><strong>Добавить документ</strong><button className="icon-button" type="button" onClick={() => { resetDocumentForm(); setIngestCollectionId(null); }} aria-label="Закрыть"><Icon name="close" size={17} /></button></header>
                     <div className="knowledge-form__grid">
-                      <label className="field"><span>Название</span><input required maxLength={180} value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="Privacy policy.md" /></label>
+                      <label className="field"><span>Название</span><input required readOnly={fileReading} maxLength={180} value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="Privacy policy.md" /></label>
                       <label className="field"><span>Source URI</span><input name="sourceUri" maxLength={2_048} placeholder="agat://handbook/privacy" /></label>
-                      <label className="field"><span>Media type</span><input required readOnly={documentBase64 !== null} maxLength={120} value={documentMediaType} onChange={(event) => setDocumentMediaType(event.target.value)} /></label>
-                      <label className="field knowledge-file"><span>PDF, DOCX, CSV, XLSX до 5 МиБ · текст до 2 МБ</span><input disabled={busy} type="file" accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/*,.pdf,.docx,.xlsx,.md,.txt,.csv,.json" onChange={(event) => void readDocumentFile(event)} /></label>
+                      <label className="field"><span>Media type</span><input required readOnly={fileReading || documentBase64 !== null} maxLength={120} value={documentMediaType} onChange={(event) => setDocumentMediaType(event.target.value)} /></label>
+                      <label className="field knowledge-file"><span>PDF, DOCX, CSV, XLSX до 5 МиБ · текст UTF-8 до 2 МБ</span>
+                        <input ref={fileInput} disabled={busy} type="file" aria-invalid={fileError !== null}
+                          aria-describedby={fileError !== null ? fileErrorId : undefined} accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/*,.pdf,.docx,.xlsx,.md,.txt,.csv,.json" onChange={(event) => void readDocumentFile(event)} /></label>
                     </div>
-                    {documentBase64 !== null ? <p>Файл выбран. После загрузки откроется предпросмотр извлечённого текста.</p> : <label className="field"><span>Текст</span><textarea required rows={7} maxLength={2_000_000} value={documentContent} onChange={(event) => setDocumentContent(event.target.value)} placeholder="Вставьте текст или выберите файл" /></label>}
-                    <footer><small>Разбор выполняется локально. PDF/DOCX требуют проверки извлечённого текста перед индексацией. Для CSV нужен UTF-8, для XLSX — копия без формул и макросов. Даты и форматирование ячеек не интерпретируются. PDF-сканы требуют OCR.</small><button className="button button--primary" type="submit" disabled={busy || fileReading}>{fileReading ? "Читаем файл…" : busy ? "Разбираем документ…" : "Загрузить и разобрать"}</button></footer>
+                    {fileError !== null && (
+                      <div className="knowledge-file-error">
+                        <span role="alert" id={fileErrorId}>{fileError}</span>
+                        <button className="button button--secondary" type="button" onClick={() => setFileError(null)}>
+                          {documentContent || documentName ? "Вернуться к черновику" : "Ввести текст"}
+                        </button>
+                      </div>
+                    )}
+                    {documentBase64 !== null ? <p>Файл выбран. После загрузки откроется предпросмотр извлечённого текста.</p> : <label className="field"><span>Текст</span><textarea required readOnly={fileReading} rows={7} maxLength={2_000_000} value={documentContent} onChange={(event) => setDocumentContent(event.target.value)} placeholder="Вставьте текст или выберите файл" /></label>}
+                    <footer><small>Разбор выполняется локально. PDF/DOCX требуют проверки извлечённого текста перед индексацией. Для CSV нужен UTF-8, для XLSX — копия без формул и макросов. Даты и форматирование ячеек не интерпретируются. PDF-сканы требуют OCR.</small><button className="button button--primary" type="submit" disabled={busy || fileReading || fileError !== null}>{fileReading ? "Читаем файл…" : busy ? "Разбираем документ…" : "Загрузить и разобрать"}</button></footer>
                   </form>
                 ) : null}
 

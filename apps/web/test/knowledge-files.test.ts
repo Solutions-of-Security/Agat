@@ -36,6 +36,32 @@ test("file selection sends PDF/DOCX bytes losslessly and keeps plain text suppor
   await assert.rejects(readKnowledgeFile(new File([bytes], "app.exe")), /PDF, DOCX/);
 });
 
+test("plain files must decode as UTF-8 without silent replacement or NULs", async () => {
+  for (const [name, bytes] of [
+    ["legacy.txt", [207, 240, 232, 226, 229, 242]], // «Привет» in Windows-1251
+    ["truncated.md", [65, 0xe2, 0x82]],
+    ["utf16.json", [0xff, 0xfe, 123, 0, 125, 0]],
+    ["nul.txt", [65, 0, 66]],
+  ] as const) {
+    await assert.rejects(readKnowledgeFile(new File([Uint8Array.from(bytes)], name)), /UTF-8/);
+  }
+  await assert.rejects(readKnowledgeFile(new File(["\ufeff \t\r\n"], "empty.txt")), /пуст/);
+  const content = "  Привет 🧭\r\nреальный знак \ufffd\n";
+  assert.deepEqual(await readKnowledgeFile(new File(["\ufeff", content], "notes.md", { type: "text/markdown" })),
+    { name: "notes.md", mediaType: "text/markdown", content });
+});
+
+test("text size is capped in bytes before loading the contents", async () => {
+  const text = "Я".repeat(1_000_000);
+  const file = new File([text], "limit.txt");
+  assert.equal(file.size, 2_000_000);
+  const selected = await readKnowledgeFile(file);
+  assert.ok("content" in selected && selected.content === text);
+  const over = new File([file, "x"], "large.txt");
+  over.arrayBuffer = async () => assert.fail("oversize file was read");
+  await assert.rejects(readKnowledgeFile(over), /2 МБ/);
+});
+
 test("CSV and XLSX use the bounded server parser and preserve file bytes", async () => {
   for (const [name, type] of [["Values.csv", "text/csv"], ["Values.XLSX", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]]) {
     const bytes = new Uint8Array([239, 187, 191, 65, 44, 66, 10]);
