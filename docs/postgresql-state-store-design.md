@@ -14,6 +14,20 @@ PostgreSQL adapter активирован в релизе 1.7. Post-1.7 producti
 - Каждая replica имеет bounded pools, connect/idle/statement timeouts и transaction client pinning.
 - SQLite placeholders/небольшой dialect subset нормализуются в bridge; [текущая схема PostgreSQL](./postgresql-migration-job-runtime-role.md) устанавливает fleet objects, RLS, audit/storage triggers, catalog manifest, admission/cell markers, tenant-inaccessible DR/activation ledger, attestation challenges и SIEM DLQ/retention state.
 - Stage, embedding и audit claims используют `FOR UPDATE SKIP LOCKED`.
+- При обработке просроченных этапов процесса координатор дополнительно
+  вызывает `pg_try_advisory_xact_lock(867530902, hashtext(project_id))`.
+  Пока одна транзакция завершает ветку или дочерний процесс, другая
+  пропускает обработку истечения аренд процессов в этом проекте. Это
+  исключает возврат запроса в очередь конкурирующим обработчиком до
+  отмены соседнего этапа. Если при отборе заданий координатор ещё видит
+  просроченный выполняющийся этап процесса, он откладывает и выдачу
+  уже стоящих в очереди этапов процессов всего проекта. Проверка идёт
+  до ограничения числа кандидатов. Другие проекты продвигаются независимо.
+  Совпадение хешей может отложить проверку
+  второго проекта до следующего опроса. Идентификаторы и права проекта
+  по-прежнему проверяются независимо от блокировки. Она освобождается
+  при завершении транзакции, в том числе при откате. Обычные задания
+  без узла процесса эту блокировку не используют.
 - Project row lock сериализует quota check и run creation; optimistic revisions защищают policy/rollout updates.
 - Artifact metadata/retention/delete intent находятся в PostgreSQL; новые bytes — в versioned S3-compatible store, local filesystem является только проверяемым download cache. Legacy BYTEA поддержан только для bounded backfill.
 - SQLite остаётся поддерживаемым one-replica developer backend. Dual-write отсутствует.

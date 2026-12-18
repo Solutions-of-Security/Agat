@@ -13908,6 +13908,12 @@ export class AgatStore {
       const agentRuntimeProfiles = new Set(
         normalizeAgentRuntimeProfiles(parseJson<unknown>(node.agent_runtime_profiles_json, ["tool_loop_v1"])),
       );
+      // Expiration can skip a project while another transaction is
+      // processing it. Don't dispatch an already queued sibling (including
+      // a POST retry) until all due process leases in that project settle.
+      // Filter before LIMIT so unrelated projects can still progress.
+      const pollTime = nowIso();
+      const postgres = this.stateStoreDriver === "postgresql";
       const candidates = this.db
         .prepare(`
           SELECT
@@ -13968,6 +13974,11 @@ export class AgatStore {
             AND p.home_region = ?
             AND p.residency_domain = ?
             AND ${PROJECT_HAS_CAPACITY}
+            ${postgres ? `AND (s.process_node_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM stages expired JOIN runs parent_run ON parent_run.id = expired.run_id
+              WHERE parent_run.project_id = p.id AND expired.process_node_id IS NOT NULL
+                AND expired.status = 'running' AND expired.lease_expires_at <= ?
+            ))` : ""}
             AND (s.process_node_id IS NOT NULL OR NOT EXISTS (
               SELECT 1 FROM stages previous
               WHERE previous.run_id = s.run_id
@@ -13976,9 +13987,9 @@ export class AgatStore {
             ))
           ORDER BY r.priority DESC, r.created_at ASC, s.position ASC
           LIMIT 100
-          ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF p, s SKIP LOCKED" : ""}
+          ${postgres ? "FOR UPDATE OF p, s SKIP LOCKED" : ""}
         `)
-        .all(nowIso(), this.region, this.residencyDomain) as Row[];
+        .all(pollTime, this.region, this.residencyDomain, ...(postgres ? [pollTime] : [])) as Row[];
 
       // READ COMMITTED takes a snapshot before LockRows. A competing lease
       // may commit after that snapshot but before we lock its project. Query
@@ -17207,13 +17218,20 @@ export class AgatStore {
     // Claim only currently expired, unlocked rows. Keep state transitions and
     // their events atomic, including maintenance outside a dispatch transaction.
     this.transaction(() => {
-      const expired = this.db
-        .prepare(`
-          SELECT id, run_id, node_id, lease_id, attempt, max_attempts, stage_kind
-          FROM stages WHERE status = 'running' AND lease_expires_at <= ?
-          ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE SKIP LOCKED" : ""}
-        `)
-        .all(nowIso()) as Row[];
+      // SKIP LOCKED alone can split a process across maintainers. One
+      // coordinator could requeue a POST while another stops a sibling or
+      // a parent. Keep expiration of related processes on one transaction.
+      // Project is shared even by nested runs. A hash collision can only
+      // defer expiration to a later tick, never transfer access or a lease.
+      const postgres = this.stateStoreDriver === "postgresql";
+      const expired = this.db.prepare(`
+        SELECT s.id, s.run_id, s.node_id, s.lease_id, s.attempt, s.max_attempts, s.stage_kind
+        FROM stages s ${postgres ? "JOIN runs r ON r.id = s.run_id" : ""}
+        WHERE s.status = 'running' AND s.lease_expires_at <= ?
+        ${postgres ? `AND CASE WHEN s.process_node_id IS NULL THEN TRUE
+          ELSE pg_try_advisory_xact_lock(867530902, hashtext(r.project_id)) END
+          FOR UPDATE OF s SKIP LOCKED` : ""}
+      `).all(nowIso()) as Row[];
       if (expired.length === 0) return;
 
       const timestamp = nowIso();
