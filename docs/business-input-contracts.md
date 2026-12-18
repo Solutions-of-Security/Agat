@@ -17,8 +17,20 @@ All four fields are mandatory. Question and requirements have bounded nonblank
 strings; period is explicit, with a maximum of 160 characters. At most 20 unique
 requirements are allowed. The whole input has a 100,000 UTF-8 byte bound. Unknown
 fields, coercion, raw text and malformed JSON fail before creating a run or child
-instance. Input data cannot grant authority: selected collections, tools and
-permissions remain in the existing process/project control plane.
+instance. All three versions reject duplicate keys, including equivalent escaped
+names, and unpaired surrogates. The contract parser returns `invalid_json`
+without echoing field names or values. Storage text checks can reject a raw
+unpaired surrogate earlier. For runs started before this check, the coordinator
+checks the original request against the pinned graph before issuing or completing
+an ordinary lease, resuming a token, or building the evidence for a structured
+result. An invalid stored request stops the process and asks for a new run.
+If an older coordinator already issued an HTTP operation and its lease
+completes successfully, the configured compensation is registered before
+stopping. Compensation can finish without publishing additional files.
+A failure cannot undo an effect with no configured compensation. It also
+does not remove files published before the upgrade.
+Selected collections, tools and permissions remain under the existing
+process and project controls.
 
 ## Scoped inputs for the single-agent report
 

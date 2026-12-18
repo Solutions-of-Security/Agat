@@ -1,7 +1,13 @@
 // Parse bounded upstream responses without accepting last-key-wins ambiguity.
 // JSON.parse validates the syntax before we inspect the original string tokens.
 export function parseStrictJson(body: Uint8Array): unknown {
-  const source = new TextDecoder("utf-8", { fatal: true }).decode(body);
+  return parseStrictJsonText(new TextDecoder("utf-8", { fatal: true }).decode(body));
+}
+
+// Already-decoded contract strings may contain lone UTF-16 surrogates.
+// Do not re-encode them, which would silently substitute the replacement character.
+export function parseStrictJsonText(source: string): unknown {
+  if (/[\uD800-\uDFFF]/u.test(source)) throw new SyntaxError("Unpaired surrogate in JSON");
   const value: unknown = JSON.parse(source);
   const objects: Set<string>[] = [];
   for (let i = 0; i < source.length; i++) {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { AgatStore } from "../src/database.js";
@@ -36,6 +37,20 @@ test("input schema requires explicit fields, bounds UTF-8 bytes and exposes reda
     assert.throws(() => validateBusinessReportInput(value), /Контракт входных данных: (invalid_json|schema_invalid)/);
   }
   assert.throws(() => validateBusinessReportInput(JSON.stringify({ ...JSON.parse(input()), question: "я".repeat(60_000) })), /input_too_large/);
+});
+
+test("ambiguous input is rejected before schema selection without exposing either value", () => {
+  for (const raw of [
+    duplicateReportMember(input(), '"question":"private"'),
+    duplicateReportMember(input(), '"qu\\u0065stion":"private"'),
+    JSON.stringify({...JSON.parse(input()), question: "private\ud800"}),
+    input().replace("question", "question\ud800"),
+  ]) {
+    assert.throws(() => validateBusinessReportInput(raw), error =>
+      error instanceof Error && error.message.includes("invalid_json") && !error.message.includes("private"));
+  }
+  const question = 'Строка { "question": "проверка" } 📝';
+  assert.equal(validateBusinessReportInput(JSON.stringify({...JSON.parse(input()), question})).status, "validated");
 });
 
 test("v2 input keeps v1 strict and accepts only nonblank bounded source labels", () => {
@@ -93,7 +108,8 @@ test("invalid inputs and partial starts leave no runs, instances or success even
   const { store, processId } = setup();
   try {
     const before = store.listEvents(0, 1_000).length;
-    for (const value of ["not JSON", "{}", JSON.stringify({ ...JSON.parse(input()), question: false })]) {
+    for (const value of ["not JSON", "{}", duplicateReportMember(input(), '"question":"Другая задача"'),
+      JSON.stringify({ ...JSON.parse(input()), question: false })]) {
       assert.throws(() => store.startProcess(processId, { input: value }), /Контракт входных данных/);
     }
     assert.throws(() => store.startProcess(processId, { input: input(), startNodeId: "agent" }), /partial_start_not_allowed/);
@@ -123,6 +139,43 @@ test("effective schema instructions and descriptor are pinned in the lease and m
     assert.equal(lease.run.input, input());
   } finally { store.close(); }
 });
+
+for (const boundary of ["queued", "leased", "approval"] as const) {
+  test(`reject a legacy ambiguous request before resuming the ${boundary} step without its own output contract`, () => {
+    const { store, node } = setup();
+    try {
+      const chain = graph();
+      chain.nodes.push({id: "first", name: "First", position: {x: 100, y: 0},
+        ...(boundary === "approval" ? {type: "approval" as const, config: {approvalMessage: "Продолжить?"}}
+          : {type: "agent" as const, config: {agentId: "collector"}})});
+      chain.edges[0]!.target = "first";
+      chain.edges.push({id: "next", source: "first", target: "agent", branch: "default"});
+      const process = store.createProcess({name: "Legacy input", graph: chain});
+      store.publishProcess(String(process.id));
+      const instance = store.startProcess(String(process.id), {input: input(), resultDestination: "artifacts"})!;
+      const runId = String(instance.runId);
+      const lease = boundary === "leased" ? store.leaseNext(node)! : null;
+      // An old coordinator accepted a duplicate key and left the process in flight.
+      store.db.prepare("UPDATE runs SET input = ? WHERE id = ?")
+        .run(duplicateReportMember(input(), '"question":"private"'), runId);
+      if (boundary === "approval") {
+        const [pending] = store.getOverview().approvals as Array<{stageId: string}>;
+        store.decideApproval(pending!.stageId, true);
+      } else if (lease) {
+        store.completeLease(node, lease.leaseId, "result", [{name: "wrong.txt", content: "not an artifact"}]);
+      } else {
+        assert.equal(store.leaseNext(node), null);
+      }
+      const stopped = store.getProcessInstance(String(instance.id))!;
+      assert.equal(stopped.status, "failed");
+      assert.match(String(stopped.error), /invalid_json/);
+      assert.doesNotMatch(String(stopped.error), /private/);
+      assert.equal(store.listRunArtifacts(runId).length, 0);
+      assert.equal((store.getRun(runId)!.stages as unknown[]).length, 1);
+      assert.equal(store.leaseNext(node), null);
+    } finally { store.close(); }
+  });
+}
 
 test("schema revision drift fails closed and node tests enforce their output contract", () => {
   const { store, processId, node } = setup();

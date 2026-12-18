@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,24 @@ test("fixed schema validates without coercion or mutation, exposes the boundary 
   ]) assert.equal(check(invalid).status, "invalid");
   assert.equal(validateBusinessReportOutput("```json\n{}\n```", context).codes[0], "invalid_json");
   assert.equal(check({ ...value, summary: "я".repeat(100_001) }).codes[0], "output_too_large");
+});
+
+test("a structured result cannot hide a conflicting status, calculation, reference or malformed text", () => {
+  const valid = JSON.stringify(report());
+  for (const raw of [
+    duplicateReportMember(valid, '"status":"insufficient"'),
+    valid.replace('"result":', '"re\\u0073ult":42,"result":'),
+    valid.replace('"sourceRefs":', '"sourceRefs":["K99"],"sourceRefs":'),
+    valid.replace("Проверяемый", "private\\udc00"),
+    valid.replace("Проверяемый", "private\ud800"),
+  ]) {
+    const receipt = validateBusinessReportOutput(raw, context);
+    assert.equal(receipt.status, "invalid");
+    assert.deepEqual(receipt.codes, ["invalid_json"]);
+    assert.doesNotMatch(JSON.stringify(receipt), /private|K99/);
+  }
+  const escaped = valid.replace("Проверяемый", "\\ud83d\\udcdd");
+  assert.equal(validateBusinessReportOutput(escaped, context).status, "validated");
 });
 
 test("schema diagnostics expose only a bundled path and rule, never the raw field name or value", () => {
@@ -100,7 +119,7 @@ test("contract survives publication and BPMN; unknown or misplaced contracts are
   assert.throws(() => normalizeProcessGraph(wrong, new Set(["collector"])), /только на агентном/);
 });
 
-function setup(store: AgatStore) {
+function setup(store: AgatStore, definition = graph()) {
   store.updateModelRouterPolicy({ enabled: false });
   const node = store.registerNode({ name: "contract-worker", enrollmentToken: "test", platform: "test", models: ["test-model"], embeddingModels: ["embeddinggemma"] }).id;
   const collection = store.createKnowledgeCollection({ name: "Report sources", embeddingModel: "embeddinggemma" }) as { id: string };
@@ -108,19 +127,20 @@ function setup(store: AgatStore) {
   for (let job = store.leaseKnowledgeEmbedding(node); job; job = store.leaseKnowledgeEmbedding(node)) {
     store.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map((chunk) => ({ chunkId: chunk.id, embedding: [1, 0] })));
   }
-  const process = store.createProcess({ name: "Structured report", graph: { ...graph(), requiredKnowledgeCollectionIds: [collection.id] } });
+  const process = store.createProcess({ name: "Structured report", graph: { ...definition, requiredKnowledgeCollectionIds: [collection.id] } });
   store.publishProcess(String(process.id));
   return { node, collection, process };
 }
 
-for (const kind of ["valid", "invalid", "insufficient", "no_retrieval", "stale_source"] as const) {
+for (const kind of ["valid", "invalid", "insufficient", "no_retrieval", "stale_source", "ambiguous"] as const) {
   test(`real lease completion enforces ${kind} before artifact writes or downstream execution`, () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-business-"));
     const file = path.join(directory, "state.sqlite");
     const store = new AgatStore(file, { seedDemo: false, artifactsDir: directory });
     try {
       const { node, collection, process } = setup(store);
-      const instance = store.startProcess(String(process.id), { input: "Compare request counts" })!;
+      const instance = store.startProcess(String(process.id), { input: "Compare request counts",
+        resultDestination: kind === "ambiguous" ? "artifacts" : "history" })!;
       const lease = store.leaseNext(node)!;
       if (kind !== "no_retrieval") store.searchKnowledge(node, lease.leaseId, { queries: [{ embeddingModel: "embeddinggemma", collectionIds: [collection.id], topK: 3, vector: [1, 0] }] });
       if (kind === "stale_source") {
@@ -133,7 +153,8 @@ for (const kind of ["valid", "invalid", "insufficient", "no_retrieval", "stale_s
       const value = report();
       if (kind === "invalid") value.calculations[0]!.result = 99;
       if (kind === "insufficient") value.status = "insufficient";
-      const result = store.completeLease(node, lease.leaseId, JSON.stringify(value), [{ name: "forged.txt", content: "should never persist on failure" }]);
+      const output = kind === "ambiguous" ? duplicateReportMember(JSON.stringify(value), '"status":"insufficient"') : JSON.stringify(value);
+      const result = store.completeLease(node, lease.leaseId, output, [{ name: "forged.txt", content: "should never persist on failure" }]);
       const valid = kind === "valid";
       assert.equal(result.runCompleted, valid);
       assert.equal(store.getProcessInstance(String(instance.id))!.status, valid ? "completed" : "failed");
@@ -149,6 +170,37 @@ for (const kind of ["valid", "invalid", "insufficient", "no_retrieval", "stale_s
     } finally { store.close(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 }
+
+test("approval cannot advance an ambiguous legacy result into a plain JSON artifact", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-legacy-approval-"));
+  const store = new AgatStore(":memory:", {seedDemo: false, artifactsDir: directory});
+  try {
+    const definition = graph();
+    definition.nodes.push({id: "approve", name: "Проверка", type: "approval", position: {x: 280, y: 0},
+      config: {approvalMessage: "Продолжить?"}});
+    definition.edges[1]!.target = "approve";
+    definition.edges.push({id: "accepted", source: "approve", target: "artifact", branch: "default"});
+    const {node, process, collection} = setup(store, definition);
+    const instance = store.startProcess(String(process.id), {input: "Compare request counts"})!;
+    const runId = String(instance.runId);
+    const lease = store.leaseNext(node)!;
+    store.searchKnowledge(node, lease.leaseId, {
+      queries: [{embeddingModel: "embeddinggemma", collectionIds: [collection.id], topK: 3, vector: [1, 0]}],
+    });
+    const value = JSON.stringify(report());
+    store.completeLease(node, lease.leaseId, value);
+    const [pending] = store.getOverview().approvals as Array<{stageId: string}>;
+    assert.ok(pending);
+    const legacy = duplicateReportMember(value, '"status":"insufficient"');
+    store.db.prepare("UPDATE stages SET output = ? WHERE id = ?").run(legacy, lease.stage.id);
+    store.db.prepare("UPDATE stages SET stage_input = ? WHERE id = ?").run(legacy, pending.stageId);
+    store.decideApproval(pending.stageId, true);
+    const stopped = store.getProcessInstance(String(instance.id))!;
+    assert.equal(stopped.status, "failed");
+    assert.match(String(stopped.error), /invalid_json/);
+    assert.deepEqual(store.listRunArtifacts(runId), []);
+  } finally { store.close(); fs.rmSync(directory, {recursive: true, force: true}); }
+});
 
 test("a restarted instance keeps its contract even after the draft removes validation", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-business-restart-"));

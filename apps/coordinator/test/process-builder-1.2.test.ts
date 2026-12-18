@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { duplicateReportMember } from "./duplicate-report-member.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
 import { AgatStore } from "../src/database.js";
@@ -538,6 +542,60 @@ describe("process builder 1.2", () => {
     const terminal = store.getProcessInstance(String(instance.id))!;
     assert.equal(terminal.status, "failed");
     assert.deepEqual(terminal.compensations, [{ processNodeId: "create", sequence: 0, status: "completed", error: null }]);
+  });
+
+  it("preserves the undo of a dispatched HTTP step if an old report request fails strict validation", () => {
+    const store = createStore();
+    const workerId = registerWorker(store);
+    const graph = httpGraph(true);
+    graph.nodes[0]!.config.inputContract = "report-request.v1";
+    graph.nodes[1]!.config.body = "{{ input }}";
+    const process = store.createProcess({name: "Legacy HTTP", graph});
+    store.publishProcess(String(process.id));
+    const input = JSON.stringify({schemaVersion: "report-request.v1", question: "Totals", period: "July", requirements: ["Cite"]});
+    const instance = store.startProcess(String(process.id), {input, resultDestination: "artifacts"})!;
+    const runId = String(instance.runId);
+    const sent = store.leaseNext(workerId)!;
+    const key = sent.activity!.request.headers["Idempotency-Key"];
+    assert.ok(key);
+    store.db.prepare("UPDATE runs SET input = ? WHERE id = ?").run(duplicateReportMember(input, '"question":"Old"'), runId);
+    const files = [{name: "unused.txt", content: "not for export"}];
+    store.completeLease(workerId, sent.leaseId, '{"order":"7"}', files);
+    assert.equal(store.getProcessInstance(String(instance.id))?.status, "compensating");
+    const undo = store.leaseNext(workerId)!;
+    assert.equal(undo.activity?.request.headers["Idempotency-Key"], key + "-compensate");
+    assert.equal(undo.activity?.request.body, '{"source":{"order":"7"}}');
+    store.completeLease(workerId, undo.leaseId, "undone", files);
+    const terminal = store.getProcessInstance(String(instance.id))!;
+    assert.equal(terminal.status, "failed");
+    assert.match(String(terminal.error), /invalid_json/);
+    assert.deepEqual(terminal.compensations, [{processNodeId: "create", sequence: 0, status: "completed", error: null}]);
+    assert.deepEqual(store.listRunArtifacts(runId), []);
+    assert.equal(store.leaseNext(workerId), null);
+  });
+
+  it("keeps existing artifacts but adds none when compensating a rejected contract step", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-undo-artifacts-"));
+    const store = new AgatStore(":memory:", {seedDemo: false, artifactsDir: directory});
+    try {
+      const workerId = registerWorker(store);
+      const graph = httpGraph(true);
+      graph.nodes[2] = node("follow-up", "agent", {agentId: "collector", outputContract: "business-report.v1"});
+      const process = store.createProcess({name: "Rejected contract", graph});
+      store.publishProcess(String(process.id));
+      const instance = store.startProcess(String(process.id), {input: "Report", resultDestination: "artifacts"})!;
+      const runId = String(instance.runId);
+      store.completeLease(workerId, store.leaseNext(workerId)!.leaseId, '{"order":"7"}');
+      const before = store.listRunArtifacts(runId);
+      assert.equal(before.length, 1);
+      store.completeLease(workerId, store.leaseNext(workerId)!.leaseId, '{"status":"insufficient","status":"ready"}');
+      assert.equal(store.getProcessInstance(String(instance.id))?.status, "compensating");
+      const undo = store.leaseNext(workerId)!;
+      assert.equal(undo.activity?.request.body, '{"source":{"order":"7"}}');
+      store.completeLease(workerId, undo.leaseId, "undone", [{name: "undo.txt", content: "internal"}]);
+      assert.equal(store.getProcessInstance(String(instance.id))?.status, "failed");
+      assert.deepEqual(store.listRunArtifacts(runId), before);
+    } finally { store.close(); fs.rmSync(directory, {recursive: true, force: true}); }
   });
 
   it("does not compensate an HTTP side effect that never completed", () => {
