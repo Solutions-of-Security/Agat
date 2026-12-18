@@ -200,6 +200,7 @@ export interface Stage {
   completedAt: string | null;
   output: string | null;
   processNodeId: string | null;
+  processNodeName?: string;
   kind: "agent" | "http" | "data_sanitization" | "transform" | "wait" | "approval" | "artifact" | "signal" | "subprocess" | "compensation";
   input: string | null;
   traceparent: string | null;

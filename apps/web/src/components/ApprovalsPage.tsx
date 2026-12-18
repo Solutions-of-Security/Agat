@@ -263,7 +263,7 @@ export function ApprovalsPage({
               </button>
             ))}
           </section>
-        ) : <ApprovalPanel
+        ) : <ApprovalPanel projectId={projectId}
           key={selected?.id}
           item={selected}
           missingTarget={(detailOpen || !!decisionTarget) && !selected}

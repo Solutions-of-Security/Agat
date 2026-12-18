@@ -633,6 +633,37 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps approval and stage labels pinned across replicas when an agent changes", async () => {
+    const id = randomUUID(), project = "labels-" + id.slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-labels-"));
+    const author = store("author-" + id, dir), reviewer = store("reviewer-" + id, dir);
+    try {
+      author.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const config = {name: "Автор", role: "Test", systemPrompt: "Fixture", model: project};
+      const agent = author.createAgent(config, project);
+      const graph: ProcessGraph = {
+        nodes: [
+          {id: "start", type: "start", name: "Начало", position: {x: 0, y: 0}, config: {}},
+          {id: "edit", type: "agent", name: "Подготовка", position: {x: 200, y: 0},
+            config: {agentId: String(agent.id), approvalRequired: true}},
+          {id: "end", type: "end", name: "Конец", position: {x: 400, y: 0}, config: {}},
+        ],
+        edges: [{id: "a", source: "start", target: "edit", branch: "default"},
+          {id: "b", source: "edit", target: "end", branch: "default"}],
+      };
+      const key = String(author.createProcess({name: project, graph}, project).id);
+      author.publishProcess(key, project);
+      const run = author.startProcess(key, {version: 1, input: "sample"}, project)!;
+      author.updateAgent(String(agent.id), {...config, name: "Переименован"}, project);
+      const snapshot = reviewer.getOverview(project);
+      assert.equal((snapshot.approvals as Array<{agentName: string}>)[0]?.agentName, config.name);
+      assert.equal((reviewer.getRun(String(run.runId), project)!.stages as Array<{processNodeName: string}>)[0]?.processNodeName, "Подготовка");
+      author.cancelProcessInstance(String(run.id), project);
+    } finally {
+      await releaseResources(() => author.close(), () => reviewer.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
   it("shows a published form to another replica independently of the active draft", async () => {
     const id = randomUUID(), project = "picker-" + id.slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-form-"));
@@ -661,6 +692,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       graph.nodes[0]!.config = {inputForm: {title: "Таблица", description: "", fields: [
         {id: "source", label: "Таблица", type: "file", format: "csv", required: true},
       ]}};
+      graph.nodes.splice(1, 0, {id: "check", type: "transform", name: "Список", position: {x: 120, y: 0},
+        config: {template: "{{ json.source }}"}});
+      graph.edges[0]!.target = "check";
+      graph.edges.push({id: "after", source: "check", target: "end", branch: "default"});
       author.updateProcess(key, {name: "Файлы", graph}, project);
       author.publishProcess(key, project);
       const source = 'name;count\r\n"Строка";2';
@@ -669,9 +704,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       ]}, graph.nodes[0]!.config.inputForm!);
       assert.throws(() => operator.startProcess(key, {input: JSON.stringify({source}), version: 3}, project), /отдельно/);
       const submitted = operator.startProcess(key, {...parsed.body, version: 3}, project, undefined, undefined, parsed.files)!;
+      graph.nodes[1]!.name = "Проверка в версии 4";
+      author.updateProcess(key, {name: "Изменённые файлы", graph}, project);
+      author.publishProcess(key, project);
       const copy = author.replayProcessInstance(String(submitted.id), {mode: "safe"}, project)!;
       assert.equal(copy.processVersion, 3);
       assert.deepEqual(JSON.parse(operator.getRun(String(copy.runId), project)!.input), {source});
+      for (const runId of [submitted.runId, copy.runId]) {
+        const stages = operator.getRun(String(runId), project)!.stages as {processNodeName?: string}[];
+        assert.equal(stages[0]?.processNodeName, "Список");
+      }
     } finally {
       await releaseResources(() => author.close(), () => operator.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
     }

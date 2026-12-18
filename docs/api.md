@@ -198,7 +198,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `GET` | `/process-instances/:id` | Один экземпляр и история переходов |
 | `POST` | `/process-instances/:id/replay` | Safe/live replay terminal instance |
 | `POST` | `/process-instances/:id/cancel` | Отменить активный экземпляр и его run |
-| `GET` | `/runs/:id` | Один запуск и его этапы |
+| `GET` | `/runs/:id` | Один запуск и его этапы. В процессе `process.version` и `stages[].processNodeName` соответствуют версии на момент старта. Название шага доступно при наличии узла в сохранённой схеме |
 | `POST` | `/http-actions/:stageId/reconcile` | [Зафиксировать результат проверки HTTP у получателя](./process-builder-1.2.md#запись-сверки-http) один раз для выданного этапа |
 | `GET` | `/runs/:id/http-actions` | [Попытки запросов и обратных операций](./processes.md#сверка-http-запросов) текущего проекта. Параметр `before` продолжает список по `nextBefore` |
 | `GET` | `/runs/:id/mcp-actions` | [Состояние внешних действий](./mcp-gateway.md#статус-внешней-записи) в проекте. Параметр `before` продолжает список по `nextBefore` |
