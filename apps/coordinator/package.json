@@ -11,7 +11,7 @@
     "start": "node dist/server.js",
     "test": "node --import tsx --test test/*.test.ts",
     "test:keycloak": "npm run build && node --import tsx --test --test-reporter=tap test/integration/programmatic-keycloak.test.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.recovery.json"
   },
   "devDependencies": {
     "@types/fontkit": "2.0.9",

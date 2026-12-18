@@ -18,8 +18,10 @@ const address = process.env.AGAT_TEST_TEMPORAL_ADDRESS;
 const model = "checkpoint-fixture", name = "audit__lookup";
 const evidence = "only the first worker saw this receipt";
 const outcome = "answer confirmed";
-const boundaries = ["read", "handoff", "finish", "before-write", "after-write"] as const;
+const boundaries = ["read", "handoff", "assign", "result", "finish", "before-write", "after-write"] as const;
 type Boundary = typeof boundaries[number];
+const assignments = (boundary: Boundary) => boundary === "assign" || boundary === "result";
+const team = (boundary: Boundary) => boundary === "handoff" || assignments(boundary);
 const writing = (boundary: Boundary) => boundary === "before-write" || boundary === "after-write";
 
 async function body(req: IncomingMessage) {
@@ -94,10 +96,10 @@ function fixture(boundary: Boundary, firstMember: string) {
         calls.push("send");
         reply = {content: "", tool_calls: [{id: "send-2", type: "function",
           function: {name: "audit__send", arguments: JSON.stringify({id: "42"})}}]};
-      } else if (boundary === "handoff" && !calls.length) {
+      } else if (team(boundary) && !calls.length) {
         calls.push("supervisor");
         reply = {content: JSON.stringify({action: "delegate", specialistId: firstMember, task: "Report facts"})};
-      } else if (boundary === "handoff" && calls.length === 1) {
+      } else if (team(boundary) && calls.length === 1) {
         calls.push("member");
         assert.ok(prompt.includes("Report facts"));
         reply = {content: evidence};
@@ -127,7 +129,9 @@ function fixture(boundary: Boundary, firstMember: string) {
 function interrupt(base: string, boundary: Boundary) {
   const leases: LeasePayload[] = [];
   const approvals: string[] = [];
-  const receipts: Array<{revision: number; operationId: string}> = [];
+  const receipts: Array<{revision: number; operationId: string; assignment?: {
+    taskId: string; taskSha256: string; attempt: number; slot: number; deadlineMs: number; reservedTokens: number;
+  }}> = [];
   let held = false, released = false;
   const errors: string[] = [];
   // Only addresses registered by the harness or returned by our local
@@ -247,7 +251,7 @@ for (const boundary of boundaries) {
           await post("mcp/servers", {name: "Receipt", namespace: "audit", endpoint: mcp + "/mcp",
             enabled: true, allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "auto"}, 201);
         }
-        const agentId = boundary === "handoff" ? String(store.createAgent({...definition, name: "Supervisor",
+        const agentId = team(boundary) ? String(store.createAgent({...definition, name: "Supervisor",
           runtimeConfig: {profile: "specialist_team_v1", maxIterations: 1, maxHandoffs: 1, stateSchema: "specialist_team_state_v1",
             specialistAgentIds: [firstMember, String(store.createAgent({...definition, name: "Second"}).id)]}}).id) : firstMember;
         const tools = writes ? [name, "audit__send"] : boundary === "read" ? [name] : [];
@@ -268,7 +272,8 @@ for (const boundary of boundaries) {
             "--name", id, "--models", model, "--model-url", inference + "/v1", "--model-api-key", "",
             "--model-discovery", "off", "--model-profiles-json", JSON.stringify({[model]: {contextWindow: 16_384,
               maxOutputTokens: 2048, supportsTools: true}}), "--no-web", "--poll-interval", "0.2",
-            "--concurrency", "1"], {...env, AGAT_EMBEDDING_IDLE_TIMEOUT: "0"});
+            "--concurrency", "1"], {...env, AGAT_EMBEDDING_IDLE_TIMEOUT: "0",
+              AGAT_TEAM_ASSIGNMENTS: String(assignments(boundary))});
           children.push(child);
           return child;
         };
@@ -310,8 +315,25 @@ for (const boundary of boundaries) {
           assert.equal(vote.response.status, "failed");
         }
         await eventually(forwarding.released, "Transport helper survived its worker", 4000);
-        assert.deepEqual(forwarding.receipts, [{version: 1, revision: 1, operationId: stage + "/1"}]);
-        assert.equal(store.db.prepare("SELECT revision FROM stage_checkpoints WHERE stage_id = ?").get(stage)?.revision, 1);
+        const saved = boundary === "result" ? 2 : 1;
+        const assignment = forwarding.receipts[0]?.assignment;
+        if (assignments(boundary)) {
+          assert.ok(assignment && before.checkpoint?.team);
+          assert.equal(assignment.reservedTokens, before.checkpoint.team.tokenWindow);
+          assert.equal(assignment.deadlineMs, before.checkpoint.team.deadlineMs);
+          assert.equal(assignment.slot, 1);
+          assert.equal(assignment.attempt, 1);
+          assert.match(assignment.taskId, /^[a-f0-9]{64}$/);
+          assert.match(assignment.taskSha256, /^[a-f0-9]{64}$/);
+        } else {
+          assert.equal(assignment, undefined);
+          assert.equal(before.checkpoint?.team, undefined);
+        }
+        assert.deepEqual(forwarding.receipts, [
+          {version: 1, revision: 1, operationId: stage + "/1", ...(assignment && {assignment})},
+          ...(saved === 2 ? [{version: 1, revision: 2, operationId: stage + "/2"}] : []),
+        ]);
+        assert.equal(store.db.prepare("SELECT revision FROM stage_checkpoints WHERE stage_id = ?").get(stage)?.revision, saved);
         if (boundary === "finish") {
           await close(server);
           store.close();
@@ -335,7 +357,7 @@ for (const boundary of boundaries) {
           assert.equal((await decision(current!)).status, "completed");
         }
         const result = await within(handle.result(), "Process did not terminate", 45_000);
-        const blocked = boundary === "after-write";
+        const blocked = boundary === "after-write" || boundary === "assign";
         assert.equal((result as {status: string}).status, blocked ? "failed" : "completed");
         assert.equal((await handle.describe()).runId, execution);
         assert.equal(second.child.exitCode, null);
@@ -349,8 +371,9 @@ for (const boundary of boundaries) {
           assert.notEqual(next.leaseId, before.leaseId);
           assert.equal(next.stage.id, stage);
           assert.equal(next.stage.attempt, 2);
-          assert.equal(next.checkpoint?.operations[0]?.kind, writes ? "read" : boundary);
-          assert.equal(next.checkpoint?.revision, 1);
+          assert.equal(next.checkpoint?.operations[0]?.kind, writes ? "read" : team(boundary) ? "handoff" : boundary);
+          assert.equal(next.checkpoint?.revision, saved);
+          assert.deepEqual(next.checkpoint?.team, before.checkpoint?.team);
           assert.equal(next.checkpoint?.binding, before.checkpoint?.binding);
           assert.equal(terminal.output, outcome);
           const replacement = JSON.parse(String(terminal.worker_snapshot_json));
@@ -362,7 +385,21 @@ for (const boundary of boundaries) {
           .all(stage);
         assert.equal(failures.length, 1);
         assert.equal(failures[0]!.type, blocked ? "stage.failed" : "lease.expired");
-        assert.equal(JSON.parse(String(failures[0]!.data_json)).sideEffectGuard, blocked);
+        const failure = JSON.parse(String(failures[0]!.data_json));
+        assert.equal(failure.sideEffectGuard, boundary === "after-write");
+        assert.equal(failure.interruptedAssignment, boundary === "assign" ? true : undefined);
+        if (assignments(boundary)) {
+          const receipts = store.db.prepare("SELECT data_json FROM events WHERE type = 'stage.checkpoint' AND stage_id = ?")
+            .all(stage).map(row => JSON.parse(String(row.data_json)));
+          assert.doesNotMatch(JSON.stringify(receipts), /Report facts/);
+          const result = receipts.find(r => r.kind === "result")?.result;
+          if (boundary === "assign") assert.equal(result, undefined);
+          else {
+            assert.equal(result.taskId, assignment!.taskId);
+            assert.equal(result.taskSha256, assignment!.taskSha256);
+            assert.deepEqual(result.usage, {tokens: 150, costMicros: null});
+          }
+        }
         assert.equal(store.db.prepare("SELECT 1 FROM stage_checkpoints WHERE stage_id = ?").get(stage), undefined);
         assert.equal(store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'stage.resumed' AND stage_id = ?")
           .get(stage)?.n, blocked ? 0 : 1);
@@ -382,12 +419,13 @@ for (const boundary of boundaries) {
           }
         }
         const expected = {
+          assign: ["supervisor"], result: ["supervisor", "member", "final"],
           handoff: ["supervisor", "member", "final"], read: ["choose", "final"], finish: ["final"],
           "before-write": ["choose", "send", "send", "final"], "after-write": ["choose", "send"],
         };
         assert.deepEqual(probe.calls, expected[boundary]);
         assert.equal(probe.methods.filter(method => method === "tools/call").length, writes ? 2 : boundary === "read" ? 1 : 0);
-        const revisions = boundary === "finish" || blocked ? [1] : [1, 2];
+        const revisions = boundary === "finish" || blocked ? [1] : boundary === "result" ? [1, 2, 3] : [1, 2];
         assert.deepEqual(forwarding.receipts.map(r => r.operationId), revisions.map(n => stage + "/" + n));
         const history = await handle.fetchHistory();
         const codePath = path.join(root, "apps/temporal-worker/dist/workflow-bundle.js");

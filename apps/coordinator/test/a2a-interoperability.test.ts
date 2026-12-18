@@ -189,12 +189,15 @@ describe("A2A 1.4 interoperability", () => {
       assert.equal((await pending)?.reason, "lease.completed");
       assert.ok(polls.length && polls.every(url => url.endsWith("?historyLength=0")));
       assert.ok(caller.db.prepare("SELECT output FROM stages WHERE run_id = ?").get(run.id)?.output === text);
-      const [task] = caller.listRecentA2AOutboundTasks();
-      assert.equal(caller.listRecentA2AOutboundTasks().length, 1);
+      const tasks = caller.listRecentA2AOutboundTasks();
+      assert.equal(tasks.length, 1);
+      const [task] = tasks;
       const calls = caller.modelConnections.summary("default").calls;
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].details.requestId, task.id);
-      assert.equal(calls[0].status, "settled");
+      const [call] = calls;
+      assert.ok(task && call);
+      assert.equal(call.details.requestId, task.id);
+      assert.equal(call.status, "settled");
     } finally {
       shutdown.abort();
       await pending;

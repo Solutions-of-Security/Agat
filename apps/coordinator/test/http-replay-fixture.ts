@@ -38,6 +38,7 @@ export function verifyReversedSignals(first: AgatStore, second: AgatStore, proje
   const replay = second.replayProcessInstance(String(source.id), {mode: "safe"}, project)!;
   signal(String(replay.id), "right", "order B");
   if (answered) signal(String(replay.id), "left", "order A");
+  assert.ok(typeof replay.runId === "string" && replay.runId.length > 0);
   const rows = first.db.prepare("SELECT stage_input, output FROM stages WHERE run_id = ? AND stage_kind = 'http' ORDER BY position").all(replay.runId);
   assert.deepEqual(rows.map(r => [r.stage_input, r.output]), answered
     ? [["order B", "beta"], ["order A", "alpha"]]
@@ -71,6 +72,7 @@ export function issueParallelRequests(first: AgatStore, second: AgatStore, proje
 
 export function verifyInterruptedLeases(first: AgatStore, second: AgatStore, project: string, worker: string, max: number) {
   const {run, left, right} = issueParallelRequests(first, second, project, worker, "Expired siblings " + max);
+  assert.ok(typeof run.runId === "string" && run.runId.length > 0);
   first.db.prepare("UPDATE stages SET max_attempts = CASE WHEN lease_id = ? THEN 1 ELSE ? END, lease_expires_at = ? WHERE run_id = ?")
     .run(left.leaseId, max, "2000-01-01T00:00:00.000Z", run.runId);
   assert.equal(second.leaseNext(worker), null);
