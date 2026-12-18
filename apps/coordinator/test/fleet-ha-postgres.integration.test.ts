@@ -15,6 +15,9 @@ import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 
 import pg from "pg";
+import { ProcessIntentJournal, type IntentReceipt } from "../src/process-intent-journal.js";
+import type { LeasePayload } from "../src/types.js";
+import { recovery, setupIntent } from "./helpers/intent.js";
 import { unzipSync, zipSync } from "fflate";
 import { KNOWLEDGE_DOCX_MEDIA_TYPE, KNOWLEDGE_MAX_FILE_BYTES } from "../src/knowledge-files.js";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
@@ -886,6 +889,221 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(f.first.db.prepare("SELECT id FROM events WHERE stage_id = ? AND type = 'stage.checkpoint'").get(stage.id), undefined);
       } finally { await f.close(); }
     });
+  });
+
+  it("rechecks a concurrent pause after a candidate snapshot with repeatable read as the role default", async () => {
+    const id = "intent-snapshot-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-intent-pg-"));
+    const first = store(id + "-a", dir);
+    let worker: Worker | undefined;
+    const locker = new pg.Client({connectionString: systemUrl, ssl: false});
+    let nodeId: string | undefined, runId: string | undefined;
+    try {
+      await locker.connect();
+      const f = setupIntent(first, "plain", id);
+      nodeId = f.node.id;
+      runId = f.runId;
+      const lease = f.claim();
+      assert.equal(lease.run.id, runId);
+      assert.equal(first.failLease(nodeId, lease.leaseId, "lost").retrying, true);
+      const options = storeOptions(id + "-b", dir);
+      const repeatable = new URL(systemUrl);
+      repeatable.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
+      await locker.query("BEGIN");
+      await locker.query("SELECT pg_advisory_xact_lock(hashtext('agat-test-intent-snapshot'))");
+      worker = new Worker(new URL("./process-intent-replica.mjs", import.meta.url), {
+        execArgv: [], workerData: {nodeId, barrier: true, capability: {...recovery, processIntent: 1},
+          options: {...options, postgres: {...options.postgres, systemUrl: repeatable.href}}},
+      });
+      const result = Promise.all([once(worker, "message"), once(worker, "exit")]);
+      let failure: unknown;
+      void result.catch(error => { failure = error; });
+      await eventually(async () => {
+        if (failure) throw failure;
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        return (await locker.query(`
+          SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE l.locktype = 'advisory' AND NOT l.granted AND a.application_name = $1
+            AND pg_backend_pid() = ANY(pg_blocking_pids(l.pid)) LIMIT 1`, [id + "-b-system"])).rowCount;
+      }, "claim did not reach the snapshot barrier");
+      const held = first.commandProcessIntent(f.instanceId, "operator", {version: 1, kind: "pause", commandId: "hold",
+        expectedRevision: 0, stageId: lease.stage.id});
+      assert.equal(held?.receipt.status, "applied");
+      await locker.query("COMMIT");
+      const [[selected], [code]] = await result;
+      assert.equal(code, 0);
+      assert.equal(selected?.stage?.id ?? null, null, "claimed a paused stage");
+      assert.equal(f.view().mode, "paused");
+      assert.equal(f.view().attempt, 1);
+    } finally {
+      await releaseResources(() => locker.end(), () => worker?.terminate(),
+        () => runId && first.db.prepare("DELETE FROM runs WHERE id = ?").run(runId),
+        () => nodeId && first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(nodeId),
+        () => first.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
+  it("serializes competing intent edits and duplicate submissions on two PostgreSQL replicas", async () => {
+    await runWithPostgresSystemScope(async () => {
+      const id = "intent-race-" + randomUUID().slice(0, 8);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-intent-race-"));
+      const first = new AgatStore(":postgresql:", {...storeOptions(id + "-owner", dir), temporalProcesses: true});
+      const lock = new pg.Client({connectionString: systemUrl, ssl: false});
+      const workers: Worker[] = [];
+      const capability = {...recovery, processIntent: 1} as const;
+      let nodeId: string | undefined, runId: string | undefined;
+      try {
+        await lock.connect();
+        const f = setupIntent(first, "plain", id);
+        nodeId = f.node.id;
+        runId = f.runId;
+        const lease = f.claim();
+        assert.equal(lease.run.id, runId);
+        const stageId = lease.stage.id;
+        type Result = {receipt: IntentReceipt; duplicate: boolean};
+        let failure: unknown;
+        function start<T>(name: string, args: object): Promise<T> {
+          const worker = new Worker(new URL("./process-intent-replica.mjs", import.meta.url), {
+            execArgv: [], workerData: {nodeId, capability, instanceId: f.instanceId, ...args,
+              options: {...storeOptions(id + "-" + name, dir), temporalProcesses: true}},
+          });
+          workers.push(worker);
+          const pending = Promise.all([once(worker, "message"), once(worker, "exit")]).then(([[value], [code]]) => {
+            assert.equal(code, 0);
+            return value as T;
+          });
+          void pending.catch(error => { failure = error; });
+          return pending;
+        }
+        const waitFor = async (name: string, pattern: RegExp) => eventually(async () => {
+          if (failure) throw failure;
+          await lock.query("SELECT pg_stat_clear_snapshot()");
+          const result = await lock.query(`SELECT query FROM pg_stat_activity
+            WHERE application_name = $1 AND wait_event_type = 'Lock'`, [id + "-" + name + "-system"]);
+          return result.rows.some(row => pattern.test(row.query));
+        }, "replica did not reach " + name);
+        const command = (kind: string, expectedRevision: number, commandId: string, extra = {}) =>
+          ({version: 1, stageId, kind, expectedRevision, commandId, ...extra});
+        const edit = (name: string, actor: string, request: object) => start<Result>(name, {actor, command: request});
+        const hold = async () => {
+          await lock.query("BEGIN");
+          await lock.query("SELECT id FROM stages WHERE id = $1 FOR UPDATE", [stageId]);
+        };
+        // Both editors have seen revision 0. Queue them on an actual row
+        // lock and release only when both backends are waiting.
+        await hold();
+        const a = edit("editor-a", "alice", command("steer", 0, "one", {goal: "first"}));
+        const b = edit("editor-b", "bob", command("steer", 0, "two", {goal: "second"}));
+        await Promise.all(["editor-a", "editor-b"].map(name => waitFor(name, /FOR UPDATE OF s/)));
+        await lock.query("COMMIT");
+        const edits = await Promise.all([a, b]);
+        assert.deepEqual(edits.map(r => r.receipt.status).sort(), ["applied", "stale"]);
+        const winner = edits.find(r => r.receipt.status === "applied")!.receipt;
+        assert.equal(f.view().revision, 1);
+        assert.equal(f.view().guidance.goal, winner.commandId === "one" ? "first" : "second");
+        assert.equal(first.renewLease(f.node.id, lease.leaseId), false);
+
+        await hold();
+        const pause = command("pause", 1, "same");
+        const copies = ["copy-a", "copy-b"].map(name => edit(name, "alice", pause));
+        await Promise.all(["copy-a", "copy-b"].map(name => waitFor(name, /FOR UPDATE OF s/)));
+        await lock.query("COMMIT");
+        const replies = await Promise.all(copies);
+        assert.deepEqual(replies.map(r => r.duplicate).sort(), [false, true]);
+        assert.deepEqual(replies[0]!.receipt, replies[1]!.receipt);
+        assert.equal(f.view().revision, 2);
+        assert.equal(f.claim(capability), null);
+        const resume = first.commandProcessIntent(f.instanceId, "alice", command("resume", 2, "resume"));
+        assert.equal(resume?.receipt.status, "accepted");
+
+        // Hold the run only after a real claim has locked the stage.
+        // The concurrent pause must observe the committed delivery before
+        // it retires the new lease, without losing the applied receipt.
+        await lock.query("BEGIN");
+        await lock.query("SELECT id FROM runs WHERE id = $1 FOR NO KEY UPDATE", [runId]);
+        const claim = start<LeasePayload>("claim", {});
+        await waitFor("claim", /UPDATE runs/);
+        const again = edit("again", "bob", command("pause", 3, "again"));
+        await waitFor("again", /FOR UPDATE OF s/);
+        await lock.query("COMMIT");
+        const delivered = await claim;
+        assert.equal(delivered.intent?.revision, 3);
+        assert.equal((await again).receipt.status, "applied");
+        assert.equal(first.getProcessIntentReceipt(f.instanceId, "resume")?.status, "applied");
+        assert.equal(first.renewLease(f.node.id, delivered.leaseId), false);
+        assert.equal(f.view().mode, "paused");
+        assert.equal(f.view().attempt, 2);
+
+        // Cancellation in the Temporal activity and an operator must
+        // queue on the stage before either takes the instance lock.
+        await hold();
+        const stop = start<{status: string}>("cancel", {cancel: true});
+        await waitFor("cancel", /FOR UPDATE OF s/);
+        const late = edit("late", "bob", command("resume", 4, "late"));
+        await waitFor("late", /FOR UPDATE OF s/);
+        // Prove neither waiter took the instance first. Only checking
+        // which transaction wins after COMMIT would miss that inversion.
+        const available = await lock.query("SELECT id FROM process_instances WHERE id = $1 FOR UPDATE NOWAIT", [f.instanceId]);
+        assert.equal(available.rowCount, 1);
+        await lock.query("COMMIT");
+        assert.equal((await stop).status, "cancelled");
+        assert.equal((await late).receipt.reason, "terminal");
+        assert.equal(f.view().obstacle, "terminal");
+        const count = first.db.prepare(`SELECT COUNT(*) AS count FROM events
+          WHERE run_id = ? AND type = 'process.instance.cancelled'`).get(runId);
+        assert.equal(Number(count?.count), 1);
+      } finally {
+        await releaseResources(() => lock.end(), ...workers.map(worker => () => worker.terminate()),
+          () => runId && first.db.prepare("DELETE FROM runs WHERE id = ?").run(runId),
+          () => nodeId && first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(nodeId),
+          () => first.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+      }
+    });
+  });
+
+  it("reads a sealed intent receipt on another replica and atomically rolls back delivery", async () => {
+    const suffix = randomUUID().slice(0, 8), key = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-journal-pg-"));
+    const author = store("journal-author-" + suffix, dir);
+    let second: AgatStore | undefined;
+    const transaction = <T>(db: AgatStore["db"], work: (journal: ProcessIntentJournal) => T) => {
+      db.exec("BEGIN ISOLATION LEVEL READ COMMITTED");
+      try {
+        const result = work(new ProcessIntentJournal(db, key));
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    };
+    try {
+      second = store("journal-replica-" + suffix, dir);
+      const id = String(author.createProcess({name: "Journal " + suffix, graph: approvalGraph}).id);
+      author.publishProcess(id);
+      const instance = author.startProcess(id, {input: "fixture"})!;
+      const runId = String(instance.runId);
+      const scope = {projectId: "default", instanceId: String(instance.id), runId};
+      const stageId = String(author.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(runId)!.id);
+      const pause = {version: 1, kind: "pause", expectedRevision: 0, commandId: "hold", stageId} as const;
+      const resume = {...pause, kind: "resume", expectedRevision: 1, commandId: "continue"} as const;
+      const inspect = () => ({stageId, sealed: false, checkpointRevision: 3});
+      transaction(author.db, journal => journal.record(scope, "operator", pause, inspect));
+      const pending = transaction(second.db, journal => journal.record(scope, "operator", resume, inspect));
+      assert.equal(pending.receipt.status, "accepted");
+      assert.throws(() => transaction(author.db, journal => {
+        journal.deliver(scope, stageId, 2);
+        throw new Error("aborted claim");
+      }), /aborted claim/);
+      const repeated = transaction(second.db, journal => journal.record(scope, "operator", resume, inspect));
+      assert.deepEqual(repeated, {...pending, duplicate: true});
+      const result = transaction(author.db, journal => journal.deliver(scope, stageId, 2));
+      assert.equal(result.status, "applied");
+      assert.deepEqual(new ProcessIntentJournal(second.db, key).current(scope)?.receipt, result);
+      author.db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
+    } finally {
+      await releaseResources(() => second?.close(), () => author.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
   });
 
   it("isolates process intent commands by both instance and stage and removes them with the run", async () => {
