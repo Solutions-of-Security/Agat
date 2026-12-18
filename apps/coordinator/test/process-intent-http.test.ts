@@ -219,3 +219,29 @@ test("a failed owner lookup or async wake after commit preserves the receipt and
   assert.equal(log.mock.callCount(), 2);
   assert.ok(!JSON.stringify(log.mock.calls.map(c => c.arguments)).includes(secretGoal));
 });
+
+test("a linked execution is an optional project-scoped read and leaves the overview list intact", async t => {
+  const f = await programmaticFixture();
+  t.after(() => f.cleanup());
+  const {instanceId, runId} = setupIntent(f.store);
+  const viewer = f.token("viewer", {agat_projects: ["default", "beta"]});
+  const get = (query: string, project = "default") => f.api(viewer, "/overview" + query, "GET", undefined, project);
+  const ordinary = await (await get("")).json();
+  assert.equal("linkedInstance" in ordinary, false);
+  const query = "?instanceId=" + instanceId;
+  assert.equal((await f.api(null, "/overview" + query, "GET", undefined, "default")).status, 401);
+  assert.equal((await get(query, "alpha")).status, 403);
+  const other = await get(query, "beta");
+  assert.equal(other.status, 200);
+  assert.equal((await other.json()).linkedInstance, null);
+  for (const bad of ["?instanceId=", "?instanceId=%2F", query + "&instanceId=" + instanceId, "?instanceId=" + "a".repeat(81)]) {
+    assert.equal((await get(bad)).status, 400);
+  }
+  const response = await get(query);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const snapshot = await response.json();
+  assert.equal(snapshot.linkedInstance.id, instanceId);
+  assert.equal(snapshot.linkedInstance.runId, runId);
+  assert.deepEqual(snapshot.processInstances, ordinary.processInstances);
+});

@@ -1739,6 +1739,7 @@ export interface Overview {
   credentials: CredentialSummary[];
   processes: ProcessDefinition[];
   processInstances: ProcessInstance[];
+  linkedInstance?: ProcessInstance | null;
   runs: Run[];
   nodes: ComputeNode[];
   models: string[];

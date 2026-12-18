@@ -3,7 +3,7 @@ import { useMobileLayout } from "../hooks/useMobileLayout";
 import { api, ApiError } from "../lib/api";
 import type { ProcessPackInstallation } from "../processPacks";
 import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ProcessDefinition, ReplayRunRequest, Run, SchedulerMode } from "../types";
-import type { PublishedFormTarget, RoleCapabilities } from "../navigation";
+import { canAccessView, type PublishedFormTarget, type RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { PublishedFormPicker } from "./PublishedFormPicker";
 import { RunDetail } from "./RunDetail";
@@ -222,6 +222,7 @@ export function RunsPage({
           projectId={projectId}
           collections={overview.project?.id === projectId ? overview.knowledge.collections : []}
           canManageSources={access.canDesign}
+          canOpenProcesses={canAccessView("processes", roles)}
           mcpEnabled={overview.mcp?.enabled === true}
           usageEnabled={overview.reportOpeningEnabled}
           onReportRun={canStart || undefined}

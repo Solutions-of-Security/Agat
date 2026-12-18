@@ -115,6 +115,16 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   overflow-y: auto;
 }
 .app-shell--processes :is(.topbar, .deployment-status) { flex: none; }
+.app-shell--processes .workspace > .connection-toast {
+  position: static;
+  flex: none;
+  max-width: none;
+  min-height: 44px;
+  margin: 8px 16px;
+  box-shadow: none;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
 .app-shell--processes .workspace__body { display: flex; flex-direction: column; min-height: 440px; flex: 1; }
 .app-shell--processes .process-page { display: flex; height: auto; min-height: 0; flex: 1; flex-direction: column; background: #fff; overflow: hidden; }
 .process-commandbar { display: flex; min-height: 82px; flex-shrink: 0; padding: 14px 24px; gap: 12px; border-bottom: 0; background: #fff; }
@@ -337,7 +347,8 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-executions-page { padding: 28px; }
 .process-executions-page > header { display: flex; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
 .process-executions-page h2 { font-size: 24px; }
-.process-executions-page p { color: var(--muted); margin-top: 8px; }
+.process-executions-page p { color: var(--muted); margin-top: 8px; overflow-wrap: anywhere; }
+.process-executions-page header a { display: inline-block; color: var(--accent); margin-top: 8px; }
 .process-executions-page > header > span { align-self: center; color: var(--muted); white-space: nowrap; font-size: 12px; }
 .process-executions-page .process-instances { height: auto; min-height: 200px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; }
 .process-executions-page .process-instances__table-wrap { max-height: none; }
@@ -357,6 +368,11 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-instances .row-open { width: 44px; height: 44px; gap: 6px; color: var(--accent); }
 .process-instances .row-open:disabled { color: var(--muted); opacity: .6; cursor: default; }
 .process-instances .row-open span { display: none; }
+.run-summary__reason code { overflow-wrap: anywhere; }
+.process-instances__table .process-replay-receipt td { height: auto; white-space: normal; }
+.process-replay-receipt [role=status] { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.process-replay-receipt [role=status] span { flex: 1 1 360px; font-size: 14px; overflow-wrap: anywhere; }
+.process-replay-receipt [role=status] button { min-height: 44px; max-width: 100%; scroll-margin-block: 100px; }
 .process-instances__table .process-replay-error td { height: auto; padding: 0; white-space: normal; }
 .process-replay-error [role=note] { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .process-replay-error [role=note] > span { flex: 1 1 360px; font-size: 14px; }

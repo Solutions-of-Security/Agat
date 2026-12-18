@@ -1,3 +1,4 @@
+import { linkedInstanceId } from "./processExecutionLink";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from "./agentMarketplace";
@@ -63,6 +64,11 @@ function leaveLocalProject() {
   expireLocalSession();
 }
 
+function executionFromLocation() {
+  const [view, query] = window.location.hash.split("?", 2);
+  return view === "#processes" ? linkedInstanceId(new URLSearchParams(query)) ?? undefined : undefined;
+}
+
 function routeFromLocation() {
   return parseAppRoute(window.location.hash);
 }
@@ -70,6 +76,8 @@ function routeFromLocation() {
 export default function App() {
   const requestAction = useActionDialog();
   const [overview, setOverview] = useState<Overview | null>(null);
+  const [checkedInstance, setCheckedInstance] = useState<{id: string; stale: boolean}>();
+  const [processRoute, setProcessRoute] = useState(() => window.location.hash);
   const [observeRuntime] = useState(createRuntimeObserver);
   const [runtimeChange, setRuntimeChange] = useState<ReturnType<typeof observeRuntime>>(null);
   const [activeView, setActiveView] = useState<ViewId>(() => routeFromLocation().view);
@@ -130,7 +138,8 @@ export default function App() {
     const projectId = activeProjectId();
     const stale = () => signal?.aborted || sequence !== refreshSequence.current || projectId !== activeProjectId();
     try {
-      const next = await api.overview(signal);
+      const requestedInstance = executionFromLocation();
+      const next = await api.overview(signal, requestedInstance);
       if (stale()) return;
       const access = next.localAccess ?? next.oidcAccess;
       if (access) {
@@ -156,6 +165,7 @@ export default function App() {
         });
       }
       setRuntimeChange(observeRuntime(projectId, next));
+      setCheckedInstance(requestedInstance ? {id: requestedInstance, stale: false} : undefined);
       setOverview(previous => retainResultMarkers(previous, next));
       setCheckingLink(false);
       setError(null);
@@ -186,6 +196,8 @@ export default function App() {
         leaveLocalProject();
         return;
       }
+      const transient = requestError instanceof TypeError || (requestError instanceof ApiError && requestError.status >= 500);
+      setCheckedInstance(previous => transient && previous ? {...previous, stale: true} : undefined);
       setError(requestError instanceof Error ? requestError.message : "Координатор недоступен");
     }
   }, [observeRuntime]);
@@ -255,6 +267,7 @@ export default function App() {
     if (!keepRequest) setApprovalTarget(undefined);
     if (!keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
       window.history.replaceState(null, "", formatAppRoute(activeView));
+      setProcessRoute(window.location.hash);
     }
     setOverview(null);
     await refresh();
@@ -280,6 +293,7 @@ export default function App() {
 
   // A click during lazy loading belongs to this visit to the registry.
   useEffect(() => {
+    if (activeView !== "processes") setCreatedProcessId(null);
     if (activeView !== "a2a" || outboundTaskId !== undefined) setA2ACreateRequest(0);
   }, [activeView, outboundTaskId]);
 
@@ -299,16 +313,21 @@ export default function App() {
       if (window.location.hash !== hash) return;
       if (!allowed) {
         window.history.replaceState(null, "", "#processes");
+        setProcessRoute("#processes");
         return;
       }
       closeStartProcessDialog();
+      // A navigation, including one within the editor, supersedes the
+      // request to open a just-created process.
+      setCreatedProcessId(null);
       setFormTarget(route.formTarget);
       setApprovalTarget(route.approvalTarget);
       // A same-document visit must not reuse a publication or grant from
       // before this navigation. Boot or a newer refresh may supersede this one.
       const verify = !!(route.formTarget || route.approvalTarget);
       setCheckingLink(verify);
-      if (verify && refreshSequence.current) void refresh();
+      if ((verify || executionFromLocation()) && refreshSequence.current) void refresh();
+      setProcessRoute(hash);
       setActiveView(route.view);
       setOutboundTaskId(route.outboundTaskId);
       setApprovalHistory(route.approvalHistory === true);
@@ -355,6 +374,7 @@ export default function App() {
     setActiveView(view);
     setOutboundTaskId(undefined);
     window.history.pushState(null, "", formatAppRoute(view));
+    setProcessRoute(window.location.hash);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [overview?.approvals, overview?.runs, selectedApprovalId]);
 
@@ -409,6 +429,7 @@ export default function App() {
   }
 
   function closeProcessDialog() {
+    processVisit.current++;
     setProcessDialogOpen(false);
     setProcessError(null);
     const [path, query] = window.location.hash.split("?", 2);
@@ -565,16 +586,22 @@ export default function App() {
   }
 
   async function createProcess(payload: CreateProcessRequest) {
+    const visit = ++processVisit.current;
+    const route = window.location.hash;
+    const left = () => visit !== processVisit.current || route !== window.location.hash
+      || currentProjectId !== activeProjectId() || (localSubject.current && !localSessionAuthenticated());
     setBusy(true);
     setProcessError(null);
     try {
       const created = await api.createProcess(payload);
-      closeProcessDialog();
+      if (left()) return;
       await refresh();
+      if (left()) return;
+      closeProcessDialog();
       setCreatedProcessId(created.id);
-      navigate("processes");
+      void navigate("processes");
     } catch (requestError) {
-      setProcessError(requestError instanceof Error ? requestError.message : "Не удалось создать процесс");
+      if (!left()) setProcessError(requestError instanceof Error ? requestError.message : "Не удалось создать процесс");
     } finally {
       setBusy(false);
     }
@@ -827,6 +854,9 @@ export default function App() {
         />
         {activeView !== "processes" ? <Breadcrumbs activeView={activeView} onNavigate={navigate} /> : null}
         <DeploymentStatus deployment={overview?.deployment} />
+        {activeView === "processes" && error && (
+          <button className="connection-toast" type="button" onClick={retryOverview}>{error} · Обновить</button>
+        )}
         <div className={`workspace__body${showNodeRail ? "" : " workspace__body--full"}`} id="main-content" tabIndex={-1}>
           {activeView === "overview" ? (
             <OverviewPage
@@ -914,6 +944,10 @@ export default function App() {
                 discardedDrafts={discardedDrafts.current}
                 roles={user?.roles ?? []}
                 requestedProcessId={createdProcessId}
+                processRoute={processRoute}
+                linkedInstance={checkedInstance && checkedInstance.id === executionFromLocation()
+                  ? overview.linkedInstance ?? null : error ? null : undefined}
+                linkStale={!!checkedInstance?.stale}
                 processes={overview.processes}
                 instances={overview.processInstances}
                 agents={overview.agents}
@@ -1109,7 +1143,7 @@ export default function App() {
         onClose={closeStartProcessDialog}
         onSubmit={(payload) => void startProcess(payload)}
       />
-      {error ? <button className="connection-toast" type="button" onClick={retryOverview}>{error}</button> : null}
+      {activeView !== "processes" && error ? <button className="connection-toast" type="button" onClick={retryOverview}>{error}</button> : null}
     </div>
     </ReportRecoveryAccess.Provider>
   );

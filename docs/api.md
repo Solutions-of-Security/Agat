@@ -127,7 +127,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `POST` | `/fleet/releases/:id/revoke` | Немедленно отозвать worker release с причиной (`admin`) |
 | `PUT` | `/fleet/rollouts` | Изменить staged rollout по region/ring (`admin`) |
 | `PATCH` | `/fleet/nodes/:id/ring` | Назначить worker rollout ring (`admin`) |
-| `GET` | `/overview` | Runs, stages, nodes, approvals, события и счётчики |
+| `GET` | `/overview` | Runs, stages, nodes, approvals, события и счётчики. Для [перехода к выполнению](./process-intent.md) можно добавить один `?instanceId=…` (1–80 латинских букв, цифр, `_`, `-`). Дополнительное поле `linkedInstance` содержит экземпляр в текущем проекте или `null`. Обычный список `processInstances` и счётчики сохраняются. |
 | `GET` | `/agents` | Каталог агентов |
 | `POST` | `/data/sanitize` | Обезличенные копии текста и файлов, ZIP и отчёт без исходных значений (`admin/designer/operator`); [формат и ограничения](./data-sanitization.md#http-api) |
 | `GET` | `/credentials` | Metadata credentials без secret values (`admin/designer`) |
