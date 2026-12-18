@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
 import { ApiError, api } from "../lib/api";
 import type {
@@ -80,6 +80,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   const [scheduleDraft, setScheduleDraft] = useState<SaveProcessScheduleRequest>(defaultSchedule);
   const [calendarText, setCalendarText] = useState(JSON.stringify(defaultSchedule.calendar, null, 2));
   const [webhooks, setWebhooks] = useState<ProcessWebhook[]>([]);
+  const webhookForm = useRef<HTMLFormElement>(null);
   const [webhookKind, setWebhookKind] = useState("start");
   const [secret, setSecret] = useState<ProcessWebhookSecret | null>(null);
   const [diff, setDiff] = useState<ProcessVersionDiff | null>(null);
@@ -200,6 +201,26 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
       } : {}),
     });
     if (!ruleModified) setCalendarText(JSON.stringify(latest.calendar, null, 2));
+  }
+
+  async function openResult(event: MouseEvent<HTMLAnchorElement>) {
+    if (!process || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (busy) { event.preventDefault(); return; }
+    const form = webhookForm.current && new FormData(webhookForm.current);
+    if (!modified && !stale && !secret && !form?.get("name") && !form?.get("defaultInput") && webhookKind === "start") return;
+    event.preventDefault();
+    const link = event.currentTarget;
+    const target = link.hash;
+    const decision = await requestAction({
+      title: "Перейти к результату?",
+      description: "Раздел триггеров закроется.",
+      subject: process.name, subjectLabel: "Процесс",
+      impact: "Несохранённые правки будут потеряны." + (secret ? " Показанный токен больше не будет доступен." : ""),
+      recovery: "Останьтесь на странице, чтобы сохранить изменения." + (secret ? " Сохраните токен в защищённом месте." : ""),
+      confirmLabel: "Перейти к результату", cancelLabel: "Остаться", tone: "warning",
+    });
+    // An overview refresh may remove or replace the link while the dialog is open.
+    if (decision.confirmed && link.isConnected && link.hash === target) window.location.hash = target;
   }
 
   async function discardEdits() {
@@ -447,6 +468,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                 <p className="process-release-note">Если предыдущее выполнение ещё идёт, очередное срабатывание будет пропущено.</p>
                 </fieldset>
                 <ProcessScheduleStatus schedule={schedule} unavailable={scheduleUnavailable} modified={modified && !stale}
+                  publishedVersion={process.publishedVersion} onOpenResult={openResult}
                   busy={busy} submitted={submitted} onRefresh={() => void refreshSchedule()} />
                 {stale && !scheduleUnavailable ? <ScheduleConflict current={schedule} busy={busy}
                   onTransfer={transferEdits} onDiscard={() => void discardEdits()} /> : null}
@@ -464,7 +486,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                 </> : null}
                 {secret ? <div className="process-webhook-secret"><strong>Сохраните токен доступа — он показан один раз</strong><code>{secret.token}</code><small>POST /api/v1/process-webhooks/{secret.id}</small></div> : null}
                 <fieldset className="process-access" disabled={!canDesign || webhookState !== "ready"}>
-                <form className="process-webhook-form" onSubmit={(event) => void createWebhook(event)}>
+                <form ref={webhookForm} className="process-webhook-form" onSubmit={(event) => void createWebhook(event)}>
                   <label className="field"><span>Название</span><input name="name" required maxLength={100} /></label>
                   <div className="process-field-grid"><label className="field"><span>Действие</span><select name="kind" value={webhookKind} onChange={(event) => setWebhookKind(event.target.value)}><option value="start">Запустить процесс</option><option value="signal" disabled={!signalNames.length}>Продолжить по событию</option></select></label>{webhookKind === "signal" ? <label className="field"><span>Ожидаемое событие</span><select name="signalName" defaultValue={signalNames[0] ?? ""}><option value="">Для продолжения процесса</option>{signalNames.map((name) => <option value={name} key={name}>{name}</option>)}</select></label> : null}</div>
                   <label className="field"><span>Входные данные по умолчанию</span><textarea name="defaultInput" rows={3} maxLength={100_000} /></label>

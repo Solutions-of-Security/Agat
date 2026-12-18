@@ -302,6 +302,14 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-schedule-status strong { font-size: 13px; font-weight: 600; }
 .process-schedule-status time { display: block; margin-top: 4px; font-size: 15px; font-variant-numeric: tabular-nums; }
 .process-release-card .process-schedule-status p { color: var(--muted-strong); margin: 4px 0 0; }
+.process-schedule-history {
+  display: grid; flex: 1 1 100%; min-width: 0; gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 195px), 1fr));
+  padding-top: 12px; border-top: 1px solid var(--line);
+}
+.process-schedule-history > p { grid-column: 1 / -1; }
+.process-schedule-history a { display: inline-block; margin-top: 6px; font-size: 13px; }
+.process-schedule-status .process-schedule-history time { display: inline; font-size: inherit; }
 .trigger-state.is-active { color: var(--accent); background: var(--accent-soft); }
 .process-trigger-help { margin-top: 20px; border-top: 1px solid var(--line-soft); padding-top: 16px; }
 .process-trigger-help summary { cursor: pointer; font-size: 13px; color: var(--accent); }

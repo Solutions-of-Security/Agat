@@ -272,3 +272,107 @@ test("a lost write response blocks another submission until the operator checks 
   await expect(form.getByRole("region", {name: "Сверка расписания"})).toContainText("Новый вопрос");
   expect(attempts).toBe(1);
 });
+
+test("last verified result opens the right run despite a newer interrupted delivery", async ({page, recovery}) => {
+  const {store} = recovery;
+  const model = "schedule-local";
+  const worker = store.registerNode({name: "fixture", platform: "test", models: [model]});
+  const agent = store.createAgent({name: "Отчёт", model, role: "Ответы", systemPrompt: "Answer."});
+  const run = store.createRun({name: "Сводка", input: "Отчёт", agentIds: [agent.id], approvalRequired: false});
+  store.completeLease(worker.id, store.leaseNext(worker.id).leaseId, "Операции за январь");
+  const {form, status} = await prepare(page, recovery, {
+    delivery: {started: 3, skippedOverlap: 2, missedWindow: 1, latest: {
+      scheduledAt: "2029-01-25T23:15:00Z", startedAt: "2029-01-25T23:15:09Z", status: "terminated",
+    }},
+    lastVerified: {runId: run.id, version: 1, completedAt: "2029-01-24T23:18:02Z"},
+  });
+  const history = status.getByRole("region", {name: "История расписания"});
+  await expect(history).toContainText("Прервана");
+  await expect(history).toContainText("26.01.2029");
+  await expect(history).toContainText("02:15:09");
+  await expect(history).toContainText("25.01.2029");
+  await expect(history).toContainText("02:18:02");
+  await expect(history).toContainText("Запусков · 3");
+  await expect(history).toContainText("пересечения · 2");
+  await expect(history).toContainText("срок запуска · 1");
+  await expect(history).toContainText("ручные запуски");
+  await expect(history).not.toContainText(run.id);
+  await form.getByLabel("Сохранить на паузе").check();
+  await expect(history).toContainText("02:18:02");
+  expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await expect(history).toContainText("Источник отдельной доставки неизвестен");
+  const link = history.getByRole("link", {name: "Открыть результат"});
+  await link.click();
+  await page.getByRole("button", {name: "Остаться"}).click();
+  await expect(form.getByLabel("Сохранить на паузе")).toBeChecked();
+  await form.getByLabel("Сохранить на паузе").uncheck();
+  await link.click();
+  await expect(page).toHaveURL(recovery.base + "/#runs/" + run.id);
+  await expect(page.locator("#active-run #run-result")).toContainText("Операции за январь");
+});
+
+test("a completed delivery without proof, missing evidence and unavailable schedule stay distinct", async ({page, recovery}) => {
+  const {form, state, status} = await prepare(page, recovery, {
+    paused: true, timezone: "Private/Unknown", lastVerified: null,
+    delivery: {started: 1, skippedOverlap: 0, missedWindow: 0, latest: {
+      scheduledAt: "2029-01-25T23:15:00Z", startedAt: "2029-01-25T23:15:09Z", status: "completed",
+    }},
+  });
+  const history = status.getByRole("region", {name: "История расписания"});
+  const refresh = form.getByRole("button", {name: "Обновить статус"});
+  await expect(history).toContainText("Завершена");
+  await expect(history).toContainText("23:15:09");
+  await expect(history).toContainText("(UTC)");
+  await expect(history).toContainText("нет подтверждения");
+  await expect(history.getByRole("link")).toHaveCount(0);
+  delete state.schedule.lastVerified;
+  state.schedule.delivery.latest.status = "DO_NOT_DISPLAY";
+  await refresh.click();
+  await expect(history).toContainText("Не удалось проверить результат");
+  await expect(history).toContainText("Статус неизвестен");
+  await expect(history).not.toContainText("DO_NOT_DISPLAY");
+  state.schedule.delivery.latest = null;
+  await refresh.click();
+  await expect(history).toContainText("нет доставок");
+  state.failure = true;
+  await refresh.click();
+  await expect(history).toHaveCount(0);
+  expect(state.starts + state.writes).toBe(0);
+});
+
+test("a new publication hides stale proof without resetting a conflicting schedule draft", async ({page, recovery}) => {
+  await page.clock.install();
+  const {form, state, status} = await prepare(page, recovery, {
+    delivery: {started: 1, skippedOverlap: 0, missedWindow: 0, latest: null},
+    lastVerified: {version: 1, runId: "first", completedAt: "2029-01-24T23:18:02Z"},
+  });
+  const input = form.getByLabel("Вход процесса");
+  const refresh = form.getByRole("button", {name: "Обновить статус"});
+  const link = status.getByRole("link", {name: "Открыть результат"});
+  await input.fill("Своя редакция");
+  state.schedule.editVersion = "b".repeat(64);
+  await refresh.click();
+  await expect(form.getByRole("region", {name: "Сверка расписания"})).toBeVisible();
+  await link.click();
+  await page.getByRole("button", {name: "Остаться"}).click();
+  await expect(input).toHaveValue("Своя редакция");
+  await link.click();
+  const confirm = page.getByRole("button", {name: "Перейти к результату"});
+  await expect(confirm).toBeVisible();
+  const id = state.schedule.processId;
+  recovery.store.updateProcess(id, {name: "Проверка времени v2", graph: recovery.store.getProcess(id).draftGraph});
+  expect(recovery.store.publishProcess(id).publishedVersion).toBe(2);
+  await page.clock.fastForward(16_000);
+  await expect(form).toContainText("Версия процесса изменилась");
+  await confirm.click();
+  await expect(input).toHaveValue("Своя редакция");
+  await expect(link).toHaveCount(0);
+  state.schedule.lastVerified = {version: 2, runId: "second", completedAt: "2029-01-25T23:18:02Z"};
+  await refresh.click();
+  await expect(link).toHaveAttribute("href", "#runs/second");
+  await expect(input).toHaveValue("Своя редакция");
+  await link.click();
+  await page.getByRole("button", {name: "Перейти к результату"}).click();
+  await expect(page).toHaveURL(recovery.base + "/#runs/second");
+  expect(state.starts + state.writes).toBe(0);
+});

@@ -183,7 +183,7 @@ identity, scope и проекта, что и прямой HTTP-запрос.
 | `GET` | `/processes/:id/schedule` | Получить interval/cron/calendar Schedule и следующие запуски |
 | `PUT` | `/processes/:id/schedule` | Создать/заменить Temporal Schedule (`admin/designer`) |
 | `DELETE` | `/processes/:id/schedule` | Удалить schedule (`admin/designer`) |
-| `POST` | `/processes/:id/schedule/trigger` | Немедленно инициировать scheduled run (`admin/designer/operator`) |
+| `POST` | `/processes/:id/schedule/trigger` | Запросить ручной запуск с `SKIP`, ответ `202` подтверждает приём запроса (`admin/designer/operator`) |
 | `GET` | `/processes/:id/webhooks` | Список start/signal webhooks без tokens |
 | `POST` | `/processes/:id/webhooks` | Создать webhook и один раз получить token (`admin/designer`) |
 | `POST` | `/processes/:id/signals/:name` | Доставить внешний signal (`admin/designer/operator`) |
