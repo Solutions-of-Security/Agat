@@ -1,5 +1,5 @@
 import {expect} from "@playwright/test";
-import {test} from "./isolated-coordinator.mjs";
+import {routedTest, test} from "./isolated-coordinator.mjs";
 
 function submittedOrder(store, size = 1) {
   const nodes = [["start", "start", {}], ...Array.from({length: size}, (_, i) => [
@@ -62,7 +62,7 @@ test("HTTP attempts are scoped, paged and copyable without sending another reque
   expect(store.leaseNext(worker)).toBeNull();
 });
 
-test("an invalid HTTP history does not offer keys or show untrusted text, and can be refreshed", async ({page, recovery}) => {
+routedTest("an invalid HTTP history does not offer keys or show untrusted text, and can be refreshed", async ({page, recovery}) => {
   const {store, base} = recovery;
   const {runId, attempts, worker} = submittedOrder(store);
   await page.goto(base + "/#runs/" + runId);
@@ -85,7 +85,7 @@ test("an invalid HTTP history does not offer keys or show untrusted text, and ca
   expect(store.leaseNext(worker)).toBeNull();
 });
 
-test("a lost observation response is recovered by reading and never reissues HTTP", async ({page, recovery}, info) => {
+routedTest("a lost observation response is recovered by reading and never reissues HTTP", async ({page, recovery}, info) => {
   const {store, base, adminToken} = recovery;
   const {runId, attempts, worker} = submittedOrder(store, 2);
   const path = "/http-actions/" + attempts[1].id + "/reconcile";
@@ -136,7 +136,7 @@ test("a lost observation response is recovered by reading and never reissues HTT
   expect(store.leaseNext(worker)).toBeNull();
 });
 
-test("a mismatched HTTP reconciliation receipt never changes the display to confirmed", async ({page, recovery}) => {
+routedTest("a mismatched HTTP reconciliation receipt never changes the display to confirmed", async ({page, recovery}) => {
   const {store, base} = recovery;
   const {runId, attempts} = submittedOrder(store);
   const stageId = attempts[0].id;
@@ -144,11 +144,16 @@ test("a mismatched HTTP reconciliation receipt never changes the display to conf
   await page.goto(base + "/#runs/" + runId);
   const list = page.getByRole("region", {name: "HTTP-запросы"});
   for (const mismatch of [{stageId: runId}, {runId: stageId}, {receipt: {...receipt, outcome: "not_applied"}}, {receipt: null}]) {
-    await page.route("**/http-actions/*/reconcile", route => route.fulfill({json: {runId, stageId, receipt, ...mismatch}}), {times: 1});
+    let intercepted = false;
+    await page.route("**/http-actions/*/reconcile", async route => {
+      await route.fulfill({json: {runId, stageId, receipt, ...mismatch}});
+      intercepted = true;
+    }, {times: 1});
     await list.getByRole("button", {name: /Сверить результат/}).click();
     await list.getByLabel("Результат в целевой системе").selectOption("applied");
     await list.getByLabel("Основание").selectOption("target_log");
     await list.getByRole("button", {name: "Сохранить сверку"}).click();
+    await expect.poll(() => intercepted, {message: "The simulated receipt must reach the browser"}).toBe(true);
     await expect(list.getByRole("alert")).toContainText("Сохранение не подтверждено");
     await expect(list.locator(".run-mcp__receipt")).toHaveCount(0);
     await list.getByRole("button", {name: "Проверить запись"}).click();
@@ -157,7 +162,7 @@ test("a mismatched HTTP reconciliation receipt never changes the display to conf
   expect(store.listEvents().filter(e => e.type === "http.action.reconciled")).toHaveLength(0);
 });
 
-test("partial or pending replies cannot confirm an HTTP observation or its status", async ({page, recovery}) => {
+routedTest("partial or pending replies cannot confirm an HTTP observation or its status", async ({page, recovery}) => {
   const {store, base} = recovery;
   const {runId, attempts} = submittedOrder(store);
   const stageId = attempts[0].id;
@@ -184,4 +189,25 @@ test("partial or pending replies cannot confirm an HTTP observation or its statu
   }
   await expect(list.getByRole("button", {name: /Сверить результат/})).toHaveCount(1);
   expect(store.listEvents().filter(e => e.type === "http.action.reconciled")).toHaveLength(0);
+});
+
+test("HTTP reconciliation persists once with an active service worker and no intercepted requests", async ({page, recovery}) => {
+  const {store, base} = recovery;
+  const {runId, worker} = submittedOrder(store);
+  const before = store.getRun(runId);
+  await page.goto(base + "/#runs/" + runId);
+  await page.waitForFunction(() => navigator.serviceWorker?.controller?.state === "activated");
+  const list = page.getByRole("region", {name: "HTTP-запросы"});
+  await list.getByRole("button", {name: /Сверить результат/}).click();
+  await list.getByLabel("Результат в целевой системе").selectOption("applied");
+  await list.getByLabel("Основание").selectOption("target_log");
+  await list.getByRole("button", {name: "Сохранить сверку"}).click();
+  const receipt = list.locator(".run-mcp__receipt");
+  await expect(receipt).toContainText("Оператор подтвердил выполнение операции");
+  await page.reload();
+  await expect(receipt).toContainText("Оператор подтвердил выполнение операции");
+  await expect(list.getByRole("button", {name: /Сверить результат/})).toHaveCount(0);
+  expect(store.listEvents().filter(e => e.type === "http.action.reconciled")).toHaveLength(1);
+  expect(store.getRun(runId)).toEqual(before);
+  expect(store.leaseNext(worker)).toBeNull();
 });
