@@ -317,8 +317,10 @@ def execute_http_activity(request_data: dict[str, Any]) -> tuple[str, dict[str, 
             content_type = response.headers.get_content_type().lower()
             charset = response.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as error:
-        detail = error.read(2_000).decode("utf-8", errors="replace")
-        raise WebToolError(f"HTTP-шаг получил {error.code}: {_normalize_inline(detail)[:500]}") from error
+        # Error bodies and reason phrases belong to the destination. A failure
+        # can be logged and retried, so never read or append either one here.
+        error.close()
+        raise WebToolError(f"HTTP-шаг получил {error.code}") from None
     try:
         decoded = raw.decode(charset, errors="replace")
     except LookupError:

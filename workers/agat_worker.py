@@ -46,6 +46,7 @@ from telemetry import (
 )
 from web_tools import (
     WebToolConfig,
+    WebToolError,
     WebToolResult,
     WebToolbox,
     execute_http_activity,
@@ -3121,6 +3122,24 @@ def execute_lease(
         return
 
 
+class HttpActivityFailure(RuntimeError):
+    """A bounded, public summary for the coordinator and worker telemetry."""
+
+
+def _http_activity_failure(error: Exception) -> str:
+    if isinstance(error, WebToolError):
+        if re.fullmatch(r"HTTP-шаг получил [345][0-9]{2}", str(error)):
+            return str(error)
+        return "Проверьте настройки HTTP-шага"
+    if isinstance(error, TimeoutError) or (
+        isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
+    ):
+        return "HTTP-шаг не дождался ответа"
+    if isinstance(error, (ConnectionError, urllib.error.URLError)):
+        return "Ошибка соединения HTTP-шага"
+    return "Результат HTTP-шага не подтверждён"
+
+
 def _execute_lease_body(
     client: CoordinatorClient,
     model_client: LocalModelClient,
@@ -3197,7 +3216,10 @@ def _execute_lease_body(
                 with telemetry.tool_span("http_request", {"host": (
                     urllib.parse.urlsplit(str(request_data.get("url", ""))).hostname or ""
                 )[:253]}):
-                    output, audit = execute_http_activity(request_data)
+                    try:
+                        output, audit = execute_http_activity(request_data)
+                    except Exception as error:
+                        raise HttpActivityFailure(_http_activity_failure(error)) from None
             client.event(
                 lease_id,
                 "Управляемый HTTP-запрос завершён",
@@ -3328,7 +3350,14 @@ def _execute_lease_body(
         client.complete(lease_id, output, metrics=metrics.payload())
         print(f"[{lease_id[:8]}] completed", flush=True)
     except Exception as error:  # noqa: BLE001 - task failures must be reported upstream.
-        message = "Protected execution failed" if lease.get("dataPolicy") else f"{type(error).__name__}: {error}"
+        activity = lease.get("activity")
+        http = isinstance(activity, dict) and activity.get("kind") == "http"
+        if lease.get("dataPolicy"):
+            message = "Protected execution failed"
+        elif http:
+            message = str(error) if isinstance(error, HttpActivityFailure) else "Результат HTTP-шага не подтверждён"
+        else:
+            message = f"{type(error).__name__}: {error}"
         print(f"[{lease_id[:8]}] failed: {message}", file=sys.stderr, flush=True)
         if model_started:
             try:
@@ -3354,7 +3383,10 @@ def _execute_lease_body(
             else:
                 client.fail(lease_id, message)
         except ApiError as report_error:
-            print(f"Could not report failure: {report_error}", file=sys.stderr, flush=True)
+            detail = f"HTTP {report_error.status}" if http else str(report_error)
+            print(f"Could not report failure: {detail}", file=sys.stderr, flush=True)
+        if http:
+            raise HttpActivityFailure(message) from None
         raise
     finally:
         renew_stop.set()

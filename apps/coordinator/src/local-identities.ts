@@ -293,7 +293,7 @@ export class LocalIdentityProvider {
     if (request.method === "GET" && (path === "/api/v1/capabilities" || path === "/api/v1/openapi.json")) return;
     const write = !["GET", "HEAD"].includes(request.method ?? "");
     const review = /^\/api\/v1\/(?:evals\/items\/[^/]+\/reviews|knowledge\/documents\/[^/]+\/review-extraction)$/.test(path);
-    const humanDecision = write && (review || /^\/api\/v1\/(?:approvals\/[^/]+|mcp\/tool-calls\/[^/]+\/(?:decision|reconcile)|artifacts\/[^/]+\/decisions)$/.test(path));
+    const humanDecision = write && (review || /^\/api\/v1\/(?:approvals\/[^/]+|mcp\/tool-calls\/[^/]+\/(?:decision|reconcile)|http-actions\/[^/]+\/reconcile|artifacts\/[^/]+\/decisions)$/.test(path));
     if (humanDecision && context.principalKind !== "user") throw new AuthenticationError(403, "Service principal не участвует в human decisions");
     const globalOperation = /^\/api\/v1\/(?:local-workers|fleet\/(?:releases|siem)|auth\/(?:principals|credentials|audit))/.test(path)
       || write && (

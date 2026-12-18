@@ -1265,10 +1265,26 @@ export interface RunDecisionObservation {
   };
 }
 
-export type { McpReceipt, McpReconciliation } from "../../coordinator/src/mcp-reconciliation";
+export type { ActionReceipt, ActionReconciliation } from "../../coordinator/src/action-reconciliation";
+
+export interface RunHttpAction {
+  receipt: import("../../coordinator/src/action-reconciliation").ActionReceipt | null;
+  stageId: string;
+  kind: "http" | "compensation";
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE" | null;
+  key: string | null;
+  attempts: number;
+  startedAt: string | null;
+  outcome: "executing" | "retry_pending" | "response_received" | "unknown";
+}
+
+export interface RunHttpPage {
+  actions: RunHttpAction[];
+  nextBefore: string | null;
+}
 
 export interface RunMcpAction {
-  receipt: import("../../coordinator/src/mcp-reconciliation").McpReceipt | null;
+  receipt: import("../../coordinator/src/action-reconciliation").ActionReceipt | null;
   callId: string;
   stageId: string;
   publicName: string;

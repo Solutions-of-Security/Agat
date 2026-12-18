@@ -125,3 +125,20 @@ test("malformed or mismatched receipts never confirm a positive or negative outc
   expect(index).toBe(bad.length);
   expect(store.listEvents().some(event => event.type === "mcp.call.reconciled")).toBe(false);
 });
+
+test("extra HTTP fields cannot hide a valid MCP call or its reconciliation", async ({page, recovery}) => {
+  const {store, base} = recovery;
+  const {source, ids: [id]} = possibleWrites(store, 1);
+  await page.route("**/runs/*/mcp-actions", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    Object.assign(json.actions[0], {method: "injected-method", key: "injected-key"});
+    await route.fulfill({response, json});
+  });
+  await page.goto(base + "/#runs/" + source.id);
+  const list = page.getByRole("region", {name: "Внешние действия MCP"});
+  await expect(list).toContainText(id);
+  await expect(list).not.toContainText("injected-");
+  await expect(list.getByRole("button", {name: /Сверить результат/})).toBeVisible();
+  await expect(list.getByRole("button", {name: /Копировать ключ/})).toHaveCount(0);
+});

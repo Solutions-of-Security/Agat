@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyReversedSignals } from "./http-replay-fixture.js";
+import { verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -734,7 +734,46 @@ print(json.dumps({"attempts": attempts, "writes": len(records)}))
     verifyReversedSignals(store, store, "default", registerWorker(store), answered);
   });
 
-  it("cancels a pending sibling instead of blaming it for the missing safe replay result", () => {
+  it("does not requeue a parallel write when a child's last undo ends in the same expiry batch", () => {
+    const store = createStore();
+    store.updateScheduler("parallel", 2);
+    const worker = registerWorker(store);
+    const child = store.createProcess({name: "Child", graph: httpGraph(true)});
+    store.publishProcess(String(child.id));
+    const graph = parallelGraph();
+    graph.nodes[2] = node("left", "subprocess", {subprocessProcessId: String(child.id), subprocessInputTemplate: "{{ input }}"});
+    graph.nodes[3] = node("right", "signal", {signalName: "ready", signalTimeoutSeconds: 300});
+    graph.nodes.push(node("post", "http", {method: "POST", url: "https://example.test/post", headers: {}, body: "{}"}));
+    graph.edges.find(edge => edge.source === "right")!.target = "post";
+    graph.edges.push({id: "post-join", source: "post", target: "join", branch: "default"});
+    const parent = store.createProcess({name: "Parent", graph});
+    store.publishProcess(String(parent.id));
+    const run = store.startProcess(String(parent.id), {input: "Test"})!;
+    store.completeLease(worker, store.leaseNext(worker)!.leaseId, '{"order":"7"}');
+    const confirm = store.leaseNext(worker)!;
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(confirm.leaseId);
+    store.failLease(worker, confirm.leaseId, "Timeout");
+    const undo = store.leaseNext(worker)!;
+    assert.equal(undo.activity!.request.url, "https://example.test/orders/undo");
+    store.deliverProcessSignal(String(parent.id), "ready", {instanceId: String(run.id), payload: "ready"});
+    const post = store.leaseNext(worker)!;
+    assert.equal(post.stage.processNodeId, "post");
+    store.db.prepare("UPDATE stages SET max_attempts = CASE WHEN lease_id = ? THEN 1 ELSE 3 END, lease_expires_at = ? WHERE status = 'running'")
+      .run(undo.leaseId, "2000-01-01T00:00:00.000Z");
+    assert.equal(store.leaseNext(worker)?.stage.processNodeId, undefined);
+    assert.equal(store.getProcessInstance(String(run.id))?.status, "failed");
+    assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(post.stage.id)?.status, "cancelled");
+    assert.throws(() => store.completeLease(worker, post.leaseId, "stale"), /аренд/);
+  });
+
+  for (const max of [1, 3]) it("does not revive an interrupted HTTP lease from the same expiry batch (max=" + max + ")", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    store.updateScheduler("parallel", 2);
+    verifyInterruptedLeases(store, store, "default", worker, max);
+  });
+
+  for (const expired of [true, false]) it("cancels a pending sibling on HTTP failure and replay (expired=" + expired + ")", () => {
     const store = createStore();
     const worker = store.registerNode({name: "worker", platform: "test", models: ["another"]}).id;
     const agent = store.createAgent({name: "Writer", role: "Check", model: "other", systemPrompt: "Check"});
@@ -747,7 +786,14 @@ print(json.dumps({"attempts": attempts, "writes": len(records)}))
     const lease = store.leaseNext(worker)!;
     assert.equal(lease.stage.processNodeId, "right");
     store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(lease.leaseId);
-    store.failLease(worker, lease.leaseId, "Timeout");
+    if (expired) {
+      store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run("2000-01-01T00:00:00.000Z", lease.leaseId);
+      assert.equal(store.leaseNext(worker), null);
+    } else {
+      store.failLease(worker, lease.leaseId, "Timeout");
+    }
+    const before = store.db.prepare("SELECT process_node_id, status, attempt FROM stages WHERE run_id = ? ORDER BY position").all(source.runId);
+    assert.deepEqual(before.map(s => [s.process_node_id, s.status, s.attempt]), [["left", "cancelled", 0], ["right", "failed", 1]]);
     const replay = store.replayProcessInstance(String(source.id), {mode: "safe"})!;
     const stages = store.db.prepare("SELECT process_node_id, status, attempt FROM stages WHERE run_id = ? ORDER BY position").all(replay.runId);
     assert.deepEqual(stages.map(s => [s.process_node_id, s.status, s.attempt]), [["left", "cancelled", 0], ["right", "failed", 0]]);
@@ -777,6 +823,167 @@ print(json.dumps({"attempts": attempts, "writes": len(records)}))
     assert.match(String(replay.error), /однозначно сопоставить/);
     assert.equal(store.listEvents().filter(e => e.runId === replay.runId && e.type === "process.replay.side_effect_reused").length, 0);
     assert.equal(store.leaseNext(worker), null);
+  });
+
+  it("keeps worker HTTP diagnostics out of the run, events and compensation even for old workers", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const process = store.createProcess({name: "Unavailable endpoint", graph: httpGraph(true)});
+    store.publishProcess(String(process.id));
+    const instance = store.startProcess(String(process.id), {input: "shipment"})!;
+    store.completeLease(worker, store.leaseNext(worker)!.leaseId, '{"order":"7"}');
+    const fail = (message: string) => {
+      const lease = store.leaseNext(worker)!;
+      return store.failLease(worker, lease.leaseId, message).retrying;
+    };
+    assert.equal(fail("WebToolError: HTTP-шаг получил 503: private-reason"), true);
+    assert.equal(fail("URLError: <urlopen error private-host>"), true);
+    assert.equal(fail("TimeoutError: timed out; private-url"), false);
+    const undo = store.leaseNext(worker)!;
+    assert.equal(undo.activity!.request.url, "https://example.test/orders/undo");
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(undo.leaseId);
+    assert.equal(store.failLease(worker, undo.leaseId, "WebToolError: HTTP-шаг получил 502: private-undo").retrying, false);
+
+    const final = store.getProcessInstance(String(instance.id))!;
+    const events = store.listEvents().filter(e => e.runId === instance.runId);
+    const trace = store.getRunTrace(String(instance.runId))!;
+    assert.doesNotMatch(JSON.stringify([final, events, trace]), /private-/);
+    assert.equal(final.status, "failed");
+    assert.match(String(final.error), /не дождался ответа/);
+    assert.match(String(final.compensationError), /502/);
+    assert.deepEqual(events.filter(e => e.type === "stage.retrying").map(e => e.message), [
+      "HTTP-шаг получил 503", "Ошибка соединения HTTP-шага",
+    ]);
+  });
+
+  it("records a single HTTP observation per issued stage without changing the original or its undo", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const process = store.createProcess({name: "Record", graph: httpGraph(true)});
+    store.publishProcess(String(process.id));
+    const run = store.startProcess(String(process.id), {input: "private-order"})!;
+    const runId = String(run.runId);
+    const actor = {subject: "person-a", display: "Контролёр"};
+    const observed = {runId, outcome: "applied", evidence: "system_owner"};
+    const submit = (stage: string, input: unknown = observed, user = actor, project = "default") =>
+      store.reconcileHttpAction(stage, project, user, input);
+    const post = store.leaseNext(worker)!;
+    assert.throws(() => submit(post.stage.id), /окончания запуска/);
+    store.completeLease(worker, post.leaseId, '{"order":7}');
+    assert.throws(() => submit(post.stage.id), /окончания запуска/);
+    const skipped = store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND status = 'queued'").get(runId)!;
+    store.cancelProcessInstance(String(run.id));
+    const undo = store.leaseNext(worker)!;
+    assert.throws(() => submit(post.stage.id), /окончания запуска/);
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(undo.leaseId);
+    store.failLease(worker, undo.leaseId, "Timeout");
+    const before = store.getRun(runId);
+    assert.equal(submit(post.stage.id, observed, actor, "other"), null);
+    assert.equal(submit(post.stage.id, {...observed, runId: run.id}), null);
+    assert.equal(submit(String(skipped.id)), null);
+    assert.equal(store.reconcileMcpCall(post.stage.id, "default", actor, observed), null);
+    for (const input of [{...observed, evidence: "none"}, {...observed, outcome: "waiting"}, {...observed, secret: "private"}, {}]) {
+      assert.throws(() => submit(post.stage.id, input), /запуск/);
+    }
+    assert.throws(() => submit(post.stage.id, observed, {...actor, subject: " "}), /учётную запись/);
+    const recorded = submit(post.stage.id)!;
+    assert.equal(recorded.actor, actor.display);
+    assert.deepEqual(submit(post.stage.id, observed, {...actor, display: "Новое имя"}), recorded);
+    assert.throws(() => submit(post.stage.id, observed, {...actor, subject: "person-b"}), /уже сохранён/);
+    assert.throws(() => submit(post.stage.id, {...observed, evidence: "target_log"}), /уже сохранён/);
+    assert.throws(() => submit(post.stage.id, {...observed, outcome: "not_applied"}), /уже сохранён/);
+    const rejected = submit(undo.stage.id, {...observed, outcome: "not_applied", evidence: "target_log"});
+    const history = store.listRunHttpActions(runId, "default")!;
+    assert.deepEqual(history.actions.map(item => [item.outcome, item.receipt]), [["unknown", rejected], ["response_received", recorded]]);
+    assert.deepEqual(store.getRun(runId), before);
+    assert.equal(store.leaseNext(worker), null);
+    const events = store.listEvents().filter(event => event.type === "http.action.reconciled");
+    assert.deepEqual(events.map(event => [event.runId, event.stageId, event.data?.actorSubject]),
+      [post, undo].map(lease => [runId, lease.stage.id, actor.subject]));
+    assert.doesNotMatch(JSON.stringify(events), /private|example\.test|agat-|Idempotency-Key/);
+    const replay = store.replayProcessInstance(String(run.id), {mode: "safe"})!;
+    const internal = store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND stage_kind = 'http'").get(replay.runId)!;
+    assert.equal(submit(String(internal.id), {...observed, runId: replay.runId}), null);
+    const read = store.testProcessNode({input: "get", node: node("get", "http", {method: "GET", url: "https://example.test/item", headers: {}})});
+    const get = store.leaseNext(worker)!;
+    store.completeLease(worker, get.leaseId, "ok");
+    assert.equal(submit(get.stage.id, {...observed, runId: read.runId}), null);
+  });
+
+  it("lists only attempted HTTP actions with the stored key and no request or response data", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const process = store.createProcess({name: "Undo", graph: httpGraph(true)});
+    store.publishProcess(String(process.id));
+    const run = store.startProcess(String(process.id), {input: "private-order"})!;
+    const list = (before?: string) => store.listRunHttpActions(String(run.runId), "default", before)!;
+    assert.equal(store.listRunHttpActions(String(run.runId), "other"), null);
+    assert.deepEqual(list(), {actions: [], nextBefore: null});
+    const posted = store.leaseNext(worker)!;
+    const key = posted.activity!.request.headers["Idempotency-Key"];
+    assert.equal(list().actions[0]!.outcome, "executing");
+    const deadline = store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?");
+    deadline.run("2000-01-01T00:00:00Z", posted.leaseId);
+    assert.equal(list().actions[0]!.outcome, "unknown");
+    deadline.run("2099-01-01T00:00:00Z", posted.leaseId);
+    store.failLease(worker, posted.leaseId, "Timeout");
+    assert.equal(list().actions[0]!.outcome, "retry_pending");
+    const retry = store.leaseNext(worker)!;
+    assert.equal(list().actions[0]!.outcome, "executing");
+    store.completeLease(worker, retry.leaseId, '{"order":"private-duplicate"}');
+    store.cancelProcessInstance(String(run.id));
+    const undo = store.leaseNext(worker)!;
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(undo.leaseId);
+    store.failLease(worker, undo.leaseId, "Timeout");
+    const page = list();
+    assert.equal(page.nextBefore, null);
+    assert.deepEqual(page.actions.map(a => [a.stageId, a.kind, a.method, a.key, a.attempts, a.outcome]), [
+      [undo.stage.id, "compensation", "POST", key + "-compensate", 1, "unknown"],
+      [posted.stage.id, "http", "POST", key, 2, "response_received"],
+    ]);
+    assert.doesNotMatch(JSON.stringify(page), /private-|example|orders|Idempotency|Content-Type/);
+    assert.deepEqual(list(undo.stage.id).actions, [page.actions[1]]);
+    assert.equal(list(String(run.id)), null);
+    store.db.prepare("UPDATE stages SET idempotency_key = 'private-order' WHERE id = ?").run(posted.stage.id);
+    assert.equal(list().actions[1]!.key, null);
+    store.db.prepare("UPDATE stages SET activity_json = '{}' WHERE id = ?").run(undo.stage.id);
+    assert.equal(list().actions[0]!.key, null);
+    const replay = store.replayProcessInstance(String(run.id), {mode: "safe"})!;
+    assert.deepEqual(store.listRunHttpActions(String(replay.runId), "default")!.actions, []);
+  });
+
+  it("pages HTTP actions by visit, skipping GET and unissued standalone tests", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const nodes = [node("start", "start"), ...Array.from({length: 23}, (_, i) => node("step" + i, "http", {
+      method: i === 11 ? "GET" : "PATCH", url: "https://example.test/one", body: "{}", headers: {}, idempotencyHeader: "X-Visit",
+    })), node("end", "end")];
+    const edges = nodes.slice(1).map((n, i) => ({id: "e" + i, source: nodes[i]!.id, target: n.id, branch: "default" as const}));
+    const process = store.createProcess({name: "Many requests", graph: {nodes, edges}});
+    store.publishProcess(String(process.id));
+    const runId = String(store.startProcess(String(process.id), {input: "batch"})!.runId);
+    const ids: string[] = [];
+    for (let i = 0; i < 23; i++) {
+      const call = store.leaseNext(worker)!;
+      ids.push(call.stage.id);
+      store.completeLease(worker, call.leaseId, "ok");
+    }
+    const get = ids.splice(11, 1)[0]!;
+    const first = store.listRunHttpActions(runId, "default")!;
+    assert.equal(first.actions.length, 20);
+    assert.equal(first.nextBefore, ids[2]);
+    const last = store.listRunHttpActions(runId, "default", first.nextBefore!)!;
+    assert.equal(last.nextBefore, null);
+    assert.deepEqual([...first.actions, ...last.actions].map(item => item.stageId), ids.reverse());
+    assert.equal(store.listRunHttpActions(runId, "default", get), null);
+    const testId = store.testProcessNode({input: "one", node: nodes[1]!}).runId!;
+    assert.equal(store.listRunHttpActions(testId, "default", first.nextBefore!), null);
+    assert.deepEqual(store.listRunHttpActions(testId, "default")!.actions, []);
+    const test = store.leaseNext(worker)!;
+    store.cancelRun(testId);
+    const old = store.listRunHttpActions(testId, "default")!.actions[0]!;
+    assert.equal(old.key, test.activity!.request.headers["X-Visit"]);
+    assert.equal(old.outcome, "unknown");
   });
 
   it("runs compensations in reverse order and keeps their calls idempotent", () => {

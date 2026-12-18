@@ -65,8 +65,9 @@ import type {
   Run,
   RunTrace,
   RunMcpPage,
-  McpReceipt,
-  McpReconciliation,
+  RunHttpPage,
+  ActionReceipt,
+  ActionReconciliation,
   SaveMemoryRequest,
   SaveA2AEndpointRequest,
   SaveA2ARemoteRequest,
@@ -183,6 +184,16 @@ async function request<T>(path: string, init?: RequestOptions, retryAuth = true)
   return parseResponse<T>(response);
 }
 
+// Only a complete response for the requested action may attest the outcome.
+// Keep status and authentication failures on the regular error path.
+async function requestAction<T>(path: string, init: RequestOptions, retryAuth = true): Promise<T> {
+  const response = await authorizedFetch(path, {...init, redirect: "error", cache: "no-store"}, retryAuth);
+  if (response.ok && (response.status !== 200 || response.headers.has("content-range") || response.redirected)) {
+    throw new ApiError(response.status, "Не удалось получить полный результат сверки");
+  }
+  return parseResponse<T>(response);
+}
+
 async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
   const response = await authorizedFetch(path, { signal });
   if (!response.ok) return parseResponse<never>(response);
@@ -222,12 +233,13 @@ async function requestProcessDraft(id: string, method: "GET" | "PATCH" | "POST",
   return process;
 }
 
-function checkedMcpReceipt(value: unknown, expected?: McpReconciliation): McpReceipt {
-  const receipt = value as Partial<McpReceipt> | null;
+function checkedActionReceipt(value: unknown, expected?: ActionReconciliation): ActionReceipt {
+  const receipt = value as Partial<ActionReceipt> | null;
   if (!receipt || (receipt.outcome !== "applied" && receipt.outcome !== "not_applied")
       || (receipt.evidence !== "target_log" && receipt.evidence !== "system_owner")
       || (expected && (receipt.outcome !== expected.outcome || receipt.evidence !== expected.evidence))
-      || typeof receipt.actor !== "string" || !receipt.actor.trim()
+      || typeof receipt.actor !== "string" || !receipt.actor.trim() || Array.from(receipt.actor).length > 200
+      || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(receipt.actor)
       || typeof receipt.recordedAt !== "string" || !Number.isFinite(Date.parse(receipt.recordedAt))
       || new Date(receipt.recordedAt).toISOString() !== receipt.recordedAt) {
     throw new Error("Не удалось проверить квитанцию сверки");
@@ -412,12 +424,42 @@ export const api = {
     }),
   getRun: (runId: string, signal?: AbortSignal) =>
     request<Run>(`/runs/${encodeURIComponent(runId)}`, { signal }),
-  reconcileMcpCall: (runId: string, callId: string, observation: McpReconciliation, signal: AbortSignal) =>
-    request<unknown>(`/mcp/tool-calls/${encodeURIComponent(callId)}/reconcile`, {
+  reconcileHttpAction: (runId: string, stageId: string, observation: ActionReconciliation, signal: AbortSignal) =>
+    requestAction<{runId: string; stageId: string; receipt: unknown}>(`/http-actions/${encodeURIComponent(stageId)}/reconcile`, {
       method: "POST", body: JSON.stringify({...observation, runId}), signal, attemptTimeoutMs: 15_000,
-    }).then(value => checkedMcpReceipt(value, observation)),
+    }).then(value => {
+      if (value?.runId !== runId || value.stageId !== stageId) throw new Error("Не удалось проверить этап сверки");
+      return checkedActionReceipt(value.receipt, observation);
+    }),
+  reconcileMcpCall: (runId: string, callId: string, observation: ActionReconciliation, signal: AbortSignal) =>
+    requestAction<unknown>(`/mcp/tool-calls/${encodeURIComponent(callId)}/reconcile`, {
+      method: "POST", body: JSON.stringify({...observation, runId}), signal, attemptTimeoutMs: 15_000,
+    }).then(value => checkedActionReceipt(value, observation)),
+  runHttpActions: (runId: string, before: string | null, signal: AbortSignal, promptForToken: boolean) =>
+    requestAction<RunHttpPage>(`/runs/${encodeURIComponent(runId)}/http-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
+      .then(page => {
+        const invalid = new Error("Не удалось проверить список HTTP-запросов");
+        if (!Array.isArray(page?.actions) || page.actions.length > 20) throw invalid;
+        const seen = new Set<string>();
+        for (const item of page.actions) {
+          if (!item || typeof item.stageId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(item.stageId)
+              || seen.has(item.stageId) || item.stageId === before || !["http", "compensation"].includes(item.kind)
+              || !Number.isSafeInteger(item.attempts) || item.attempts <= 0
+              || (item.startedAt !== null && (typeof item.startedAt !== "string" || !Number.isFinite(Date.parse(item.startedAt))
+                || new Date(item.startedAt).toISOString() !== item.startedAt))
+              || !["executing", "retry_pending", "unknown", "response_received"].includes(item.outcome)) throw invalid;
+          const undo = item.kind === "compensation";
+          const validKey = undo ? /^agat-[a-f0-9]{64}-compensate$/ : /^agat-[a-f0-9]{64}$/;
+          if ((item.method !== null && !(undo && item.method === "GET") && !["POST", "PUT", "PATCH", "DELETE"].includes(item.method))
+              || (item.key !== null && (!item.method || typeof item.key !== "string" || !validKey.test(item.key)))) throw invalid;
+          if (item.receipt !== null) item.receipt = checkedActionReceipt(item.receipt);
+          seen.add(item.stageId);
+        }
+        if (page.nextBefore !== null && (page.actions.length !== 20 || page.nextBefore !== page.actions.at(-1)?.stageId)) throw invalid;
+        return page;
+      }),
   runMcpActions: (runId: string, before: string | null, signal: AbortSignal, promptForToken: boolean) =>
-    request<RunMcpPage>(`/runs/${encodeURIComponent(runId)}/mcp-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
+    requestAction<RunMcpPage>(`/runs/${encodeURIComponent(runId)}/mcp-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
       .then(page => {
         const invalid = new Error("Не удалось проверить список внешних действий");
         if (!Array.isArray(page?.actions) || page.actions.length > 20) throw invalid;
@@ -428,7 +470,7 @@ export const api = {
               || !item.publicName || typeof item.startedAt !== "string" || !Number.isFinite(Date.parse(item.startedAt))
               || !["executing", "unknown", "response_received"].includes(item.outcome)) throw invalid;
           seen.add(item.callId);
-          if (item.receipt != null) checkedMcpReceipt(item.receipt);
+          if (item.receipt != null) checkedActionReceipt(item.receipt);
         }
         if (page.nextBefore !== null && (!page.nextBefore || page.nextBefore !== page.actions.at(-1)?.callId)) throw invalid;
         return page;

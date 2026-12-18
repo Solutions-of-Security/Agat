@@ -1,4 +1,5 @@
 import { contextLimitHints, isContextLimit } from "../../coordinator/src/context-limits";
+import { httpActivityFailureMessage, httpTestMissingKey } from "../../coordinator/src/http-activity-failure";
 import type { AgatEvent, QueueHint, Run, Stage } from "./types";
 
 const waits: Record<QueueHint["reason"], string> = {
@@ -18,19 +19,28 @@ export function explainQueue(run: Pick<Run, "status" | "queueHint">, stage?: Pic
   return waits[hint.reason];
 }
 
-type OutcomeStage = Pick<Stage, "id" | "attempt" | "maxAttempts" | "status">;
+type OutcomeStage = Pick<Stage, "id" | "attempt" | "maxAttempts" | "status"> & Partial<Pick<Stage, "kind">>;
 
 export function failureEvent(run: Pick<Run, "id" | "status">, stage: OutcomeStage | undefined, events: AgatEvent[]) {
-  if (!stage || stage.status !== run.status || (run.status !== "failed" && run.status !== "queued")) return;
+  if (!stage || (stage.status !== "queued" && stage.status !== "failed")) return;
+  const undo = stage.kind === "compensation"
+    && (run.status === "compensating" || (run.status === "cancelled" && stage.status === "failed"));
+  const parallelHttp = run.status === "running" && stage.status === "queued" && stage.kind === "http";
+  if (!undo && !parallelHttp && stage.status !== run.status) return;
   return [...events].reverse().find(event => event.runId === run.id && event.stageId === stage.id
-    && (run.status === "failed" ? event.type === "stage.failed" : event.type === "lease.expired" || event.type === "stage.retrying")
-    && (event.data?.attempt === stage.attempt || (run.status === "failed" && event.data?.attempt == null)));
+    && (stage.status === "failed" ? event.type === "stage.failed" : event.type === "lease.expired" || event.type === "stage.retrying")
+    && (event.data?.attempt === stage.attempt || (stage.status === "failed" && event.data?.attempt == null)));
 }
 
 // Older workers could append an arbitrary provider response to the HTTP status.
 // Never interpolate that text into a diagnostic.
 export function explainFailure(stage: OutcomeStage | undefined, event: AgatEvent | undefined) {
-  if (!stage || !event) return null;
+  if (!stage) return null;
+  const http = (stage.kind === "http" || stage.kind === "compensation") && stage.attempt > 0;
+  const undo = stage.kind === "compensation" ? "Обратная операция. " : "";
+  const reconcile = "Сверьте результат в целевой системе перед новой отправкой.";
+  if (!event) return http && stage.status === "failed" ? undo + "Результат HTTP-шага не подтверждён. " + reconcile : null;
+  if (stage.kind === "http" && event.type === "stage.failed" && event.message === httpTestMissingKey) return httpTestMissingKey;
   if (event.data?.sideEffectGuard === true) {
     return "Автоматический повтор остановлен. Перед новой отправкой попросите оператора сверить результат внешнего действия в целевой системе.";
   }
@@ -45,8 +55,9 @@ export function explainFailure(stage: OutcomeStage | undefined, event: AgatEvent
     : null;
   if (event.type === "lease.expired" || (event.type === "stage.failed" && event.data?.retrying === false
     && message.startsWith("Аренда истекла"))) {
-    return "Исполнитель не продлил срок работы. " + (check ?? "Попросите администратора проверить связь с исполнителем.");
+    return undo + "Исполнитель не продлил срок работы. " + (check ?? (http ? reconcile : "Попросите администратора проверить связь с исполнителем."));
   }
+  if (http) return undo + httpActivityFailureMessage(event.message) + ". " + (check ?? reconcile);
   const embedding = /^(Embedding (endpoint|request|transport|response|vector|model)|Unexpected embedding)\b/.test(message);
   const generation = /^(Model (endpoint|request|transport|returned)|Unexpected model)\b/.test(message);
   if (!embedding && !generation) return check;

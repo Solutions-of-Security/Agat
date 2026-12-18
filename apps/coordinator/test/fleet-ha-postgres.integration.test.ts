@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyReversedSignals } from "./http-replay-fixture.js";
+import { verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -1555,6 +1555,126 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally {
       if (workerId) db.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
       db.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("serializes HTTP observations by the same operator across replicas and different operators reporting the same result", async () => {
+    const project = "order-" + randomUUID().slice(0, 8), token = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-order-observation-"));
+    const first = new AgatStore(":postgresql:", {...storeOptions(project, dir), credentialsKey: token});
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    const locker = new pg.Client({connectionString: systemUrl, statement_timeout: 10_000});
+    let worker: string | undefined;
+    try {
+      await locker.connect();
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      worker = first.registerNode({enrollmentToken: "test", platform: "test", name: project, models: [],
+        region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      const repeatable = new URL(tenantUrl);
+      repeatable.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
+      for (const index of [0, 1]) {
+        children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(project + "-" + index, dir, {
+          AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_POSTGRES_TENANT_URL: repeatable.href,
+        })));
+      }
+      const create = () => first.testProcessNode({input: "test", node: {
+        id: "order", type: "http", name: "Order", position: {x: 1, y: 1},
+        config: {method: "POST", url: "https://example.test/order", body: "{}", headers: {}},
+      }}, project);
+      const {runId} = create();
+      const lease = first.leaseNext(worker)!;
+      assert.equal(lease.run.id, runId);
+      first.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(lease.leaseId);
+      first.failLease(worker, lease.leaseId, "Timeout");
+      const invoke = (index: number, body: unknown, tenant = project) =>
+        fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/http-actions/${lease.stage.id}/reconcile`, {
+          method: "POST", signal: AbortSignal.timeout(15_000),
+          headers: {"content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant},
+          body: JSON.stringify(body),
+        });
+      const observations = ["applied", "not_applied"].map(outcome => ({runId, outcome, evidence: "target_log"}));
+      assert.equal((await invoke(0, observations[0], "default")).status, 404);
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM stages WHERE id = $1 FOR UPDATE", [lease.stage.id]);
+      const pending = observations.map((body, i) => invoke(i, body));
+      const waitForBoth = (pattern: string) => eventually(async () => {
+        await locker.query("SELECT pg_stat_clear_snapshot()");
+        const waiting = await locker.query(`
+          SELECT DISTINCT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+          WHERE NOT l.granted AND a.application_name LIKE $1
+        `, [pattern]);
+        return waiting.rows.length === 2;
+      }, "HTTP observations did not wait on the same stage").finally(() => locker.query("COMMIT"));
+      await waitForBoth("agat-" + project + "-%-tenant");
+      const answers = await Promise.all(pending);
+      assert.deepEqual(answers.map(r => r.status).sort(), [200, 409]);
+      const winner = answers.findIndex(r => r.status === 200);
+      const confirmed = await answers[winner]!.json();
+      assert.equal(confirmed.stageId, lease.stage.id);
+      assert.equal(confirmed.runId, runId);
+      assert.equal(confirmed.receipt.outcome, observations[winner]!.outcome);
+      const retry = await invoke(1 - winner, observations[winner]);
+      assert.equal(retry.status, 200);
+      assert.deepEqual(await retry.json(), confirmed);
+      const item = first.listRunHttpActions(runId!, project)!.actions[0]!;
+      assert.deepEqual(item.receipt, confirmed.receipt);
+      assert.equal(item.outcome, "unknown");
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'http.action.reconciled'").all(runId!).length, 1);
+
+      const other = create();
+      const sent = first.leaseNext(worker)!;
+      assert.equal(sent.run.id, other.runId);
+      first.completeLease(worker, sent.leaseId, "ok");
+      const observation = {runId: other.runId, outcome: "applied", evidence: "system_owner"};
+      await locker.query("BEGIN");
+      await locker.query("SELECT id FROM stages WHERE id = $1 FOR UPDATE", [sent.stage.id]);
+      const actors = ["one", "two"].map(subject => ({subject, display: "Operator"}));
+      const competing = actors.map(actor => new Worker(new URL("./http-observation-replica.mjs", import.meta.url), {
+        execArgv: [], workerData: {
+          options: {...storeOptions(project + "-check-" + actor.subject, dir), credentialsKey: token},
+          project, stageId: sent.stage.id, actor, observation,
+        },
+      }));
+      const results = Promise.all(competing.map(async replica => {
+        const [[result], [code]] = await Promise.all([once(replica, "message"), once(replica, "exit")]);
+        assert.equal(code, 0);
+        return result;
+      }));
+      const [claims] = await Promise.all([results, waitForBoth(project + "-check-%-system")]);
+      assert.equal(claims.filter(r => r.conflict).length, 1);
+      const saved = claims.findIndex(r => r.receipt);
+      assert.notEqual(saved, -1);
+      assert.deepEqual(first.reconcileHttpAction(sent.stage.id, project, actors[saved]!, observation), claims[saved].receipt);
+      assert.throws(() => first.reconcileHttpAction(sent.stage.id, project, actors[1 - saved]!, observation), /уже сохранён/);
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'http.action.reconciled'").all(other.runId!).length, 1);
+      assert.equal(first.leaseNext(worker), null);
+    } finally {
+      await locker.end();
+      await Promise.all(children.map(child => child.stop()));
+      if (worker) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker);
+      first.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("does not requeue an interrupted HTTP lease on another replica during expiry", () => {
+    const project = "expired-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-http-expired-"));
+    const first = store(project + "-a", dir), second = store(project + "-b", dir);
+    const previous = first.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(first.getSetting("global_max_concurrency"));
+    let worker: string | undefined;
+    try {
+      first.updateScheduler("parallel", 2);
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      worker = first.registerNode({enrollmentToken: "test", platform: "test", name: project, models: [], maxConcurrency: 2,
+        region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      for (const attempts of [1, 3]) verifyInterruptedLeases(first, second, project, worker, attempts);
+    } finally {
+      first.updateScheduler(previous, max);
+      if (worker) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker);
+      first.close(); second.close();
+      fs.rmSync(dir, {recursive: true, force: true});
     }
   });
 
