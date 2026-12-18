@@ -54,7 +54,7 @@ export function processReadiness(graph: ProcessGraph, agents: Pick<Agent, "id">[
       if (node.type !== "start" || node.config.inputTemplate || node.config.inputContract || graph.dataPolicy) {
         add("start-mode", "проверьте совместимость формы и настроек стартового шага.");
       }
-      formDefinitionIssues(node.config.inputForm).forEach((issue, index) => add(`start-form-${index}`, issue));
+      formDefinitionIssues(node.config.inputForm, true).forEach((issue, index) => add(`start-form-${index}`, issue));
       if ((node.config.inputForm.resultExample?.length ?? 0) > 2_000) {
         add("example", "сократите пример результата до 2 000 символов.");
       }

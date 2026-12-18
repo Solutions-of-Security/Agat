@@ -95,6 +95,8 @@ export default function App() {
   const [runFormError, setRunFormError] = useState<string | null>(null);
   const [agentFormError, setAgentFormError] = useState<string | null>(null);
   const [processError, setProcessError] = useState<string | null>(null);
+  const [startInputError, setStartInputError] = useState<string | null>(null);
+  const clearStartInputError = useCallback(() => setStartInputError(null), []);
   const [adminTokenDialogOpen, setAdminTokenDialogOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -417,6 +419,7 @@ export default function App() {
     pendingForm.current = null;
     processVisit.current++;
     setStartingProcess(null);
+    clearStartInputError();
     setProcessError(null);
   }
 
@@ -424,6 +427,7 @@ export default function App() {
     if (currentProjectId !== activeProjectId()) return;
     processVisit.current++;
     setProcessError(null);
+    clearStartInputError();
     setStartingProcess({id: process.id, publishedVersion: process.publishedVersion, projectId: currentProjectId, openResult});
   }
 
@@ -588,6 +592,7 @@ export default function App() {
       || (localSubject.current && !localSessionAuthenticated());
     setBusy(true);
     setProcessError(null);
+    clearStartInputError();
     try {
       const instance = await api.startProcess(startingProcess.id, payload);
       if (left()) return;
@@ -601,7 +606,18 @@ export default function App() {
       await refresh();
       if (!left() && window.location.hash === route && !routeFromLocation().runId) setSelectedRunId(instance.runId);
     } catch (requestError) {
-      if (!left()) setProcessError(requestError instanceof Error ? requestError.message : "Не удалось запустить процесс");
+      if (left()) return;
+      // Editing can fix invalid input. A lost response may still correspond to an accepted run.
+      const status = requestError instanceof ApiError ? requestError.status : null;
+      const message = requestError instanceof Error ? requestError.message.trim() : "";
+      if (status && [400, 413, 422].includes(status)) {
+        setStartInputError(message || (status === 413 ? "Слишком большой запрос (HTTP 413). Уменьшите размер вложений."
+          : `Проверьте данные формы (HTTP ${status}).`));
+      } else {
+        const reason = message || (status ? `Ошибка HTTP ${status}.` : "Ответ сервера не получен.");
+        setProcessError(!status || status >= 500 || status === 408
+          ? `${reason} Перед повторной отправкой проверьте очередь запусков.` : reason);
+      }
     } finally {
       setBusy(false);
     }
@@ -1048,7 +1064,8 @@ export default function App() {
           ? currentProjectId : undefined}
         collections={overview.knowledge.collections}
         busy={busy}
-        error={processError}
+        error={startInputError ?? processError}
+        onInputChange={clearStartInputError}
         onClose={closeStartProcessDialog}
         onSubmit={(payload) => void startProcess(payload)}
       />

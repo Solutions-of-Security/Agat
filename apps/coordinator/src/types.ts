@@ -73,13 +73,15 @@ export interface ProcessCondition {
   caseSensitive: boolean;
 }
 
-export type ProcessFormFieldType = "text" | "textarea" | "number" | "date" | "select" | "checkbox" | "url";
+export type ProcessFormFieldType = "text" | "textarea" | "number" | "date" | "select" | "checkbox" | "url" | "file";
+export type ProcessFormFileFormat = "txt" | "md" | "csv" | "tsv" | "json" | "pdf" | "docx";
 export type ProcessFormData = Record<string, string | number | boolean>;
 
 export interface ProcessFormField {
   id: string;
   label: string;
   type: ProcessFormFieldType;
+  format?: ProcessFormFileFormat;
   required: boolean;
   placeholder?: string;
   options?: string[];

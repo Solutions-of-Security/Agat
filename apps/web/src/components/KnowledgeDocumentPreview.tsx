@@ -4,6 +4,7 @@ import { api, ApiError } from "../lib/api";
 import type { KnowledgeCollection, KnowledgeDocumentPreview as Preview } from "../types";
 
 const featureNames: Record<string, string> = { embedded_content: "встроенные изображения или объекты", tracked_changes: "исправления с отслеживанием",
+  alternate_content: "альтернативные версии одного фрагмента могут дублировать текст и числа", font_symbols: "пропущены символы из специальных шрифтов",
   fields: "поля с вычисляемыми или сохранёнными значениями", math: "математические объекты", table_layout_not_preserved: "таблицы без сохранения геометрии ячеек" };
 
 export function KnowledgeExtractionCoverage({ document, canReview = false, stale = false, onReviewed }: {

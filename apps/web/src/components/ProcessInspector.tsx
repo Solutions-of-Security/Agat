@@ -634,6 +634,7 @@ export function ProcessInspector({
   }, [defaultInput, testInput]);
 
   if (!node) return null;
+  const needsFile = node.type === "start" && node.config.inputForm?.fields.some(field => field.type === "file" && field.required);
   const usesStartForm = processNodes.some(item => item.type === "start" && item.config.inputForm);
 
   const inspectorTabs: readonly TabDefinition<InspectorTab>[] = [
@@ -690,10 +691,12 @@ export function ProcessInspector({
           <div className="process-inspector__io">
             <label className="field">
               <span>Входные данные для проверки</span>
+              {needsFile && <small>Нужен файл. Запустите процесс целиком и заполните форму.</small>}
               <textarea
                 rows={8}
                 maxLength={100_000}
                 value={testInput}
+                disabled={needsFile}
                 placeholder="Введите данные для этого шага"
                 onChange={(event) => setTestInput(event.target.value)}
               />
@@ -738,7 +741,9 @@ export function ProcessInspector({
           <Icon name="trash" size={16} />
         </button>
         <div>
-          <button className="button button--secondary" type="button" disabled={!canRun || testBusy} onClick={() => { if (!testInput.trim()) setTab("input"); else { onTest(node, testInput); setTab("output"); } }}>
+          <button className="button button--secondary" type="button" disabled={!canRun || testBusy || needsFile}
+            title={needsFile ? "Запустите процесс целиком и приложите обязательный файл" : undefined}
+            onClick={() => { if (!testInput.trim()) setTab("input"); else { onTest(node, testInput); setTab("output"); } }}>
             <Icon name="play" size={15} />{testBusy ? "Тестируем…" : "Тестировать шаг"}
           </button>
           <button

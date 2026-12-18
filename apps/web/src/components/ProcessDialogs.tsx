@@ -200,13 +200,14 @@ function SharePublishedForm({path}: {path: string}) {
 
 interface StartProcessDialogProps extends DialogStateProps {
   shareProjectId?: string;
+  onInputChange: () => void;
   showProcessId?: boolean;
   process: Pick<ProcessDefinition, "id" | "publishedVersion"> | null;
   collections: KnowledgeCollection[];
   onSubmit: (payload: StartProcessRequest) => void;
 }
 
-export function StartProcessDialog({ process, showProcessId, shareProjectId, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
+export function StartProcessDialog({ process, showProcessId, shareProjectId, onInputChange, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [priority, setPriority] = useState(50);
@@ -229,7 +230,8 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, col
     setInputFiles(files);
     setConsent("");
     setPublicConfirmed(false);
-  }, []);
+    onInputChange();
+  }, [onInputChange]);
   const draftOnly = !process?.publishedVersion;
   const check = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && versionReady && !draftOnly);
   const preflight = check.result && (check.result.version !== pinnedVersion || check.result.processId !== process?.id)
@@ -296,7 +298,7 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, col
           <SharePublishedForm path={publishedFormRoute({projectId: shareProjectId, processId: process.id, version: pinnedVersion})} />}
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion ?? "draft"} onVersionLoaded={versionLoaded}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
-          onTextChange={() => { setPublicConfirmed(false); setConsent(""); }} />
+          onTextChange={() => { setPublicConfirmed(false); setConsent(""); onInputChange(); }} />
         {!protectedStart && external.length>0 && <label className="approval-toggle">
           <input type="checkbox" required name="publicModelContext" checked={consent === consentKey} disabled={busy || !inputReady}
             onChange={event => setConsent(event.target.checked ? consentKey : "")}/>

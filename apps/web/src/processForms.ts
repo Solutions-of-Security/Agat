@@ -1,10 +1,11 @@
+import { formFileFormats } from "./processInputFiles";
 import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType, ProcessVersionDocument } from "./types";
 
 export const formFieldLabels: Record<ProcessFormFieldType, string> = {
-  text: "Текст", textarea: "Многострочный текст", number: "Число", date: "Дата", select: "Список выбора", checkbox: "Флажок", url: "HTTPS-ссылка",
+  text: "Текст", textarea: "Многострочный текст", number: "Число", date: "Дата", select: "Список выбора", checkbox: "Флажок", url: "HTTPS-ссылка", file: "Файл",
 };
 
-export function formDefinitionIssues(form: ProcessApprovalForm): string[] {
+export function formDefinitionIssues(form: ProcessApprovalForm, start = false): string[] {
   const issues: string[] = [];
   const keys = new Set<string>();
   if (!form.fields.length || form.fields.length > 20) issues.push("добавьте от 1 до 20 полей формы.");
@@ -13,6 +14,10 @@ export function formDefinitionIssues(form: ProcessApprovalForm): string[] {
       issues.push(`задайте уникальный ключ для поля «${field.label || field.id}» (латиница, цифры, _).`);
     }
     keys.add(field.id);
+    if (field.type === "file") {
+      if (!start) issues.push("файлы можно добавлять только в форму запуска.");
+      else if (!field.format || !formFileFormats.includes(field.format)) issues.push(`выберите формат файла для поля «${field.label}».`);
+    }
     if (!field.label.trim()) issues.push(`задайте название поля «${field.id}».`);
     if (field.type === "select" && field.options?.some(option => option.trim().length > 200)) {
       issues.push(`сократите каждый вариант поля «${field.label}» до 200 символов.`);
@@ -70,7 +75,8 @@ export function prepareProcessFormData(form: ProcessApprovalForm, values: Proces
 }
 
 export function prepareStartForm(form: ProcessApprovalForm, values: ProcessFormData) {
-  const {data, errors} = prepareProcessFormData(form, values);
+  // Raw files travel separately. A typed answer must never masquerade as a file.
+  const {data, errors} = prepareProcessFormData({...form, fields: form.fields.filter(field => field.type !== "file")}, values);
   for (const [key, value] of Object.entries(data)) {
     if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
       errors[key] = "Введите целое число от −9007199254740991 до 9007199254740991";
@@ -112,6 +118,6 @@ export function readStartFields(document: ProcessVersionDocument, id: string, ve
       || typeof field.type !== "string" || !Object.hasOwn(formFieldLabels, field.type)
       || typeof field.required !== "boolean" || (field.placeholder !== undefined && typeof field.placeholder !== "string")
       || (field.options !== undefined && (!Array.isArray(field.options) || field.options.some(option => typeof option !== "string"))))
-    || formDefinitionIssues(schema).length)) throw new Error("Проверьте схему формы");
+    || formDefinitionIssues(schema, true).length)) throw new Error("Проверьте схему формы");
   return {schema, template};
 }

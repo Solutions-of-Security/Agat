@@ -436,3 +436,24 @@ test("a shared form opens and displays one result under service worker control",
     await expect(detail).toContainText(store.listProcessInstances()[0].runId);
   });
 });
+
+test("an operator adds only the document declared by a shared form and receives the extracted answer", async ({page}) => {
+  await withForms(page, async ({login, run, id, store, origin}) => {
+    const graph = store.getProcessVersion(id, 1).graph;
+    graph.nodes.find(node => node.type === "start").config.inputForm = {
+      title: "Заявка из файла", fields: [{id: "request", label: "Код", type: "file", format: "txt", required: true}]};
+    const created = store.createProcess({name: "Сверка", graph});
+    store.publishProcess(created.id);
+    await page.goto(origin);
+    await login(run);
+    await page.goto(origin + "/#runs?formId=" + created.id + "&projectId=default&version=1");
+    await page.getByRole("button", {name: "Заполнить форму"}).click();
+    const dialog = page.getByRole("dialog", {name: "Запустить процесс"});
+    await dialog.locator('input[type="file"]').setInputFiles({name: "input.txt", mimeType: "text/plain", buffer: Buffer.from("А-5")});
+    await dialog.getByRole("button", {name: "Выполнить сейчас"}).click();
+    await expect(dialog).toBeHidden();
+    const [instance] = store.listProcessInstances();
+    await expect(page).toHaveURL(new RegExp(instance.runId));
+    expect(store.getRun(instance.runId).stages[0].output).toBe("Принята заявка А-5");
+  });
+});

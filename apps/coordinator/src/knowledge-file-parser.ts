@@ -96,19 +96,29 @@ export async function extractKnowledgeFile(bytes: Uint8Array, mediaType: string)
   };
   parser.on("doctype", () => { throw new Error("DTD в DOCX не поддерживается"); });
   parser.on("opentag", (tag) => {
+    // Choice and Fallback represent the same content. Concatenating them may change a number.
+    if (tag.uri === "http://schemas.openxmlformats.org/markup-compatibility/2006" && tag.local === "AlternateContent") {
+      features.add("alternate_content");
+      complete = false;
+    }
     if (tag.uri === "http://schemas.openxmlformats.org/officeDocument/2006/math" || tag.uri === "http://purl.oclc.org/ooxml/officeDocument/math") features.add("math");
     if (!wordNamespaces.has(tag.uri)) return;
     if (["drawing", "pict", "object", "altChunk"].includes(tag.local)) features.add("embedded_content");
     if (["ins", "del", "moveFrom", "moveTo"].includes(tag.local)) features.add("tracked_changes");
     if (["fldSimple", "fldChar", "instrText"].includes(tag.local)) features.add("fields");
+    if (tag.local === "sym") features.add("font_symbols");
     if (tag.local === "tbl") features.add("table_layout_not_preserved");
     if (tag.local === "document") documentFound = true;
-    if (["drawing", "object", "pict", "altChunk", "instrText", "delText"].includes(tag.local)) complete = false;
+    if (["drawing", "object", "pict", "altChunk", "instrText", "delText", "sym"].includes(tag.local)) complete = false;
     if (tag.local === "t") inText = true;
     if (tag.local === "tab") append("\t");
+    if (tag.local === "noBreakHyphen") append("\u2011");
+    if (tag.local === "softHyphen") append("\u00ad");
     if (tag.local === "br" || tag.local === "cr") append("\n");
   });
-  parser.on("text", (text) => { if (inText) append(text); });
+  const appendText = (text: string) => { if (inText) append(text); };
+  parser.on("text", appendText);
+  parser.on("cdata", appendText);
   parser.on("closetag", (tag) => {
     if (!wordNamespaces.has(tag.uri)) return;
     if (tag.local === "t") inText = false;

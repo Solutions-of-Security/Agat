@@ -1,7 +1,8 @@
 import { KNOWLEDGE_DOCX_MEDIA_TYPE, parseKnowledgeFile } from "./knowledge-files.js";
-import type { StartProcessInput } from "./types.js";
+import type { ProcessFormFileFormat, ProcessStartForm, StartProcessInput } from "./types.js";
+import type { PreparedFormFiles } from "./process-forms.js";
 
-export interface ProcessInputFile { name: string; contentBase64: string }
+export interface ProcessInputFile { name: string; contentBase64: string; fieldId?: string }
 export interface StartProcessFileInput extends Omit<StartProcessInput, "input"> {
   input?: string;
   files?: ProcessInputFile[];
@@ -55,8 +56,45 @@ export function combineProcessInput(input: string, documents: string[]) {
 /** Files become the ordinary process input; originals and filenames are not saved as attachments. */
 export async function prepareProcessStartInput(value: StartProcessFileInput, options: { preserveDocx?: boolean } = {}): Promise<StartProcessInput> {
   const { settings, input, sources } = validateProcessStartInput(value);
+  const documents = await extractDocuments(sources, input.length, options);
+  // A single file stays unchanged, including JSON/CSV structure. Batch labels never expose original filenames.
+  return { ...settings, input: combineProcessInput(input, documents) };
+}
+
+export async function prepareProcessFormFiles(value: StartProcessFileInput, form: ProcessStartForm): Promise<{
+  body: StartProcessInput; files: PreparedFormFiles;
+}> {
+  if (value.startNodeId) throw new Error("Файлы формы требуют полного запуска процесса");
+  const fields = form.fields.filter(field => field.type === "file");
+  if (!fields.length) throw new Error("Эта форма запуска не принимает вложения");
+  const { settings, input, sources } = validateProcessStartInput(value);
+  const remaining = new Map(fields.map(field => [field.id, field]));
+  // Validate all field associations and formats before invoking the first parser.
+  const targets = sources.map((source, index) => {
+    const upload = value.files![index]!;
+    const field = typeof upload.fieldId === "string" && remaining.get(upload.fieldId);
+    if (!field) throw new Error(`${source.label}: укажите уникальное файловое поле формы`);
+    remaining.delete(field.id);
+    if (field.format !== source.extension || !upload.name.includes("."))
+      throw new Error(`${source.label}: выберите файл формата ${field.format?.toUpperCase()} для поля «${field.label}»`);
+    return {id: field.id, format: field.format};
+  });
+  for (const field of remaining.values()) {
+    if (field.required) throw new Error(`Выберите файл для поля «${field.label}»`);
+  }
+  const documents = await extractDocuments(sources, input.length, {form: true});
+  const files = new Map<string, {format: ProcessFormFileFormat; text: string}>();
+  targets.forEach(({id, format}, index) => files.set(id, {format, text: documents[index]!}));
+  return {body: {...settings, input: input.trim() || "{}"}, files};
+}
+
+async function extractDocuments(
+  sources: ReturnType<typeof validateProcessStartInput>["sources"],
+  initialCharacters: number,
+  options: {preserveDocx?: boolean; form?: boolean},
+) {
   const documents: string[] = [];
-  let characters = input.length;
+  let characters = initialCharacters;
   const deadline = performance.now() + 30_000;
   for (const source of sources) {
     if (performance.now() > deadline) throw new Error("Разбор файлов превысил лимит времени. Уменьшите набор файлов");
@@ -69,6 +107,9 @@ export async function prepareProcessStartInput(value: StartProcessFileInput, opt
         throw new Error(`${source.label}: не удалось извлечь текст. Проверьте формат, пароль и наличие текстового слоя; при занятости разбора повторите запрос`);
       }
       if (!extracted.complete && !(source.extension === "docx" && options.preserveDocx)) throw new Error(`${source.label}: содержимое извлечено не полностью. Для изображений и дополнительных элементов нужна полная текстовая версия документа`);
+      if (options.form && source.extension === "docx" && extracted.extraction.features.some(
+        feature => ["math", "tracked_changes", "fields"].includes(feature),
+      )) throw new Error(`${source.label}: для формы нужен DOCX без формул, полей и отслеживаемых исправлений`);
       content = extracted.content;
     } else {
       try { content = new TextDecoder("utf-8", { fatal: true }).decode(source.bytes); }
@@ -80,6 +121,5 @@ export async function prepareProcessStartInput(value: StartProcessFileInput, opt
     if (characters > MAX_CHARACTERS) throw new Error("Текст и содержимое файлов вместе: максимум 100000 символов. Разделите данные на несколько запусков");
     documents.push(content);
   }
-  // A single file stays unchanged, including JSON/CSV structure. Batch labels never expose original filenames.
-  return { ...settings, input: combineProcessInput(input, documents) };
+  return documents;
 }
