@@ -4620,7 +4620,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           return status.knowledgeSearch.queued === 1;
         }, "The second retrieval was not queued before main's lock wait");
         const renewal = post(`/leases/${f.lease.leaseId}/renew`, {});
-        await f.waitForLock(/SELECT id, lease_expires_at FROM stages[\s\S]*FOR UPDATE/, `agat-${instance}-system`);
+        // Match the locked relation and lease owner, independently of the projected policy columns.
+        await f.waitForLock(/FROM stages\s+WHERE node_id = \$1 AND lease_id = \$2 AND status = 'running'\s+FOR UPDATE/, `agat-${instance}-system`);
         const health = fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) }).then(async response => ({ status: response.status, body: await response.json() }));
         pending.push(health);
         // Parent is independent of main's blocked event loop. Keep the run lock

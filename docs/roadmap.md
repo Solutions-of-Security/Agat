@@ -48,7 +48,7 @@
 | Внешний чат и диалог | API runs/start, webhook и A2A уже есть; chat adapter и conversational history не подтверждены, A2A contextId не задаёт историю реплик | FB-003–FB-005: session/inbox/outbox и один текстовый личный канал; FB-002 до внешних пользователей |
 | Developer tools | HTTP MCP и isolated WASI/OCI существуют; STDIO/workspace/Git пути агента нет в проверенном scope | FB-006–FB-008: изолированные команды, patch/test evidence и managed STDIO; полный Software Delivery pack SP-201 остаётся P2 |
 | Лёгкий режим и права | OIDC и SQLite local users/service principals проходят общий RBAC; legacy admin-token остаётся одним local-admin. FB-001/FB-002 технически приняты | FB-009 проверяет поставляемую установку/восстановление; service binding внешних входов и critical assurance квалифицируются отдельно |
-| Память и долгие задачи | Working/episodic memory и durable process есть; graph внутри lease не имеет durable checkpointer | RUN-102/MEM-101/RUN-105 по потребности, без второго authority plane |
+| Память и долгие задачи | Координатор хранит прогресс этапа и проверяет владельца при продлении аренды. На PostgreSQL отдельно проверяется срок поиска при блокировке этого продления | RUN-102/MEM-101/RUN-105 по потребности, без второго authority plane |
 | Production Fleet / DR | Механизмы и старые протоколы не доказывают qualification выбранного контура | OPS-101–OPS-105 перед соответствующим production cutover |
 
 **Частично** — реализована указанная основа, остаток открыт; **запланировано** — новое поведение не заявляется готовым. Исторические release-разделы сохраняют собственную дату. Источники и пределы AS-IS — в исследовании.
