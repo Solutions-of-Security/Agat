@@ -42,6 +42,7 @@ interface ProcessInstancesProps {
   instances: ProcessInstance[];
   busy: boolean;
   selectedInstanceId?: string | null;
+  receipt?: {source: string; id: string; runId: string; warning?: string} | null;
   onSelect?: (instance: ProcessInstance) => void;
   onOpenRun: (runId: string) => void;
   onCancel: (instanceId: string) => void;
@@ -52,6 +53,7 @@ export function ProcessInstances({
   instances,
   busy,
   selectedInstanceId = null,
+  receipt,
   onSelect,
   onOpenRun,
   onCancel,
@@ -163,6 +165,18 @@ export function ProcessInstances({
                       </span>
                     </td>
                   </tr>
+                  {receipt?.source === instance.id && (
+                    <tr className="process-replay-receipt">
+                      <td colSpan={8}>
+                        <div role="status">
+                          <span>Создан повтор <code>{receipt.id}</code>. {receipt.warning}</span>
+                          <button type="button" className="button button--secondary" onClick={() => onOpenRun(receipt.runId)}>
+                            Открыть повтор
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                   {stopped && (
                     <tr className="process-replay-error">
                       <td colSpan={8}>

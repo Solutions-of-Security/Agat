@@ -330,7 +330,8 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ ring }),
     }),
-  overview: (signal?: AbortSignal) => request<Overview>("/overview", { signal }, false),
+  overview: (signal?: AbortSignal, instanceId?: string) =>
+    request<Overview>(instanceId ? "/overview?instanceId=" + encodeURIComponent(instanceId) : "/overview", { signal }, false),
   a2a: (signal?: AbortSignal) => request<A2ASnapshot>("/a2a", { signal }),
   localOutboundTask: async (id: string, signal: AbortSignal): Promise<A2AOutboundTaskSummary> => {
     const response = await authorizedFetch("/a2a/outbound-tasks/" + encodeURIComponent(id),

@@ -1,0 +1,104 @@
+.intent-panel {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0 22px 22px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted-strong);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.intent-panel header,
+.intent-actions,
+.intent-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.intent-panel header {
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.intent-panel :is(h3, p, dl, dd) { margin: 0; }
+.intent-panel :is(h3, strong, b, dt) { color: var(--text); }
+.intent-panel h3 { font-size: 18px; line-height: 1.3; }
+.intent-panel header > span { color: var(--lime-dark); font-weight: 600; }
+.intent-panel :is(a, summary) { color: var(--lime-dark); cursor: pointer; }
+.intent-panel :is(p, dt, dd)[dir] { white-space: pre-wrap; }
+.intent-panel dl > div { margin-top: 8px; }
+.intent-panel dt { font-weight: 600; }
+.intent-goal { display: grid; gap: 4px; }
+.intent-progress {
+  gap: 4px 18px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.intent-question, .intent-edit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+.intent-question {
+  border-left: 3px solid var(--lime);
+  background: var(--surface-soft);
+}
+
+.intent-edit label {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.intent-edit small { color: var(--muted-strong); text-align: right; font-weight: normal; }
+.intent-edit :is(textarea, input) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--muted);
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  font-weight: 400;
+}
+
+.intent-edit textarea { resize: vertical; }
+.intent-edit input { max-width: 160px; }
+.intent-actions .button, .intent-problem .button { min-height: 42px; white-space: normal; }
+.intent-actions .button--danger { margin-left: auto; }
+.intent-panel :focus-visible { outline: 2px solid var(--lime-dark); outline-offset: 3px; }
+.intent-panel [role="alert"] { color: var(--danger); }
+.intent-notice { color: var(--lime-dark); }
+.intent-warning { color: var(--amber); }
+.intent-problem .button { justify-self: start; }
+
+@media (max-width: 700px) {
+  .intent-panel { margin: 0 14px 18px; padding: 16px; }
+  .intent-actions .button { flex: 1 1 140px; min-height: 44px; }
+  .intent-edit :is(textarea, input) { font-size: 16px; }
+}
+
+@media (max-width: 700px) {
+  .runs-master-detail .intent-panel :is(button, input, textarea, summary) {
+    scroll-margin-block: 100px calc(100px + env(safe-area-inset-bottom));
+  }
+  .runs-master-detail .intent-panel .button { min-height: 44px; }
+}

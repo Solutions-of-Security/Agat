@@ -1,3 +1,4 @@
+import { linkedInstanceId, processExecutionLink } from "../processExecutionLink";
 import {
   useCallback,
   useEffect,
@@ -54,7 +55,8 @@ import { Icon } from "./Icon";
 import { ProcessOutline } from "./ProcessOutline";
 import { ProcessChecks } from "./ProcessChecks";
 import { ProcessScenarioReadiness } from "./ProcessScenarioReadiness";
-import { useRecoveryFocus, useRecoveryTarget } from "../hooks/useRecoveryTarget";
+import { useRecoveryFocus } from "../hooks/useRecoveryTarget";
+import { recoveryTarget } from "../scenarioPreflight";
 import {
   processEdgeTypes,
   type ProcessEdgeData,
@@ -65,6 +67,7 @@ import {
   type ProcessNodeExecutionDetails,
 } from "./ProcessInspector";
 import { ProcessInstances } from "./ProcessInstances";
+import { missingReplayResult } from "../../../coordinator/src/replay-result";
 import { ProcessReleasePanel } from "./ProcessReleasePanel";
 import {
   ProcessNodePicker,
@@ -488,6 +491,9 @@ interface ProcessesPageProps {
   discardedDrafts: Set<string>;
   beforeLeaveRef: { current: (() => Promise<boolean>) | null };
   requestedProcessId?: string | null;
+  linkedInstance?: ProcessInstance | null;
+  processRoute: string;
+  linkStale: boolean;
   processes: ProcessDefinition[];
   instances: ProcessInstance[];
   agents: Agent[];
@@ -514,6 +520,9 @@ export function ProcessesPage({
   discardedDrafts,
   beforeLeaveRef,
   requestedProcessId,
+  linkedInstance,
+  processRoute,
+  linkStale,
   processes,
   instances,
   agents,
@@ -535,7 +544,10 @@ export function ProcessesPage({
   onManageCredentials,
   onChanged,
 }: ProcessesPageProps) {
-  const recovery = useRecoveryTarget();
+  const recovery = recoveryTarget(processRoute);
+  const linkId = linkedInstanceId(recovery);
+  const missingProcess = linkId !== undefined && !processes.some(process =>
+    process.id === recovery.get("processId") && process.publishedVersion > 0);
   const mobile = useMobileLayout();
   const pendingSaveRef = useRef<Promise<boolean> | null>(null);
   const pendingLeaveRef = useRef<Promise<boolean> | null>(null);
@@ -544,8 +556,8 @@ export function ProcessesPage({
   const agentsById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agentSignature]);
   const [selectedProcessId, setSelectedProcessId] = useState<string | null>(recovery.get("processId") ?? processes[0]?.id ?? null);
   const selectedProcess = useMemo(
-    () => processes.find((process) => process.id === selectedProcessId) ?? null,
-    [processes, selectedProcessId],
+    () => missingProcess ? null : processes.find((process) => process.id === selectedProcessId) ?? null,
+    [missingProcess, processes, selectedProcessId],
   );
   const [nodes, setNodes] = useState<ProcessFlowNode[]>([]);
   const [edges, setEdges] = useState<ProcessFlowEdge[]>([]);
@@ -669,9 +681,10 @@ export function ProcessesPage({
   }, [mobile, selectedNodeId, setGraphState]);
 
   useEffect(() => {
-    if (selectedProcessId && processes.some((process) => process.id === selectedProcessId)) return;
+    // Opening an execution must never auto-arrange and save an unrelated draft.
+    if (missingProcess || (selectedProcessId && processes.some(process => process.id === selectedProcessId))) return;
     setSelectedProcessId(processes[0]?.id ?? null);
-  }, [processes, selectedProcessId]);
+  }, [missingProcess, processes, selectedProcessId]);
 
   const loadDraft = useCallback((process: ProcessDefinition, arrange = true) => {
     manualView.current = false;
@@ -724,12 +737,12 @@ export function ProcessesPage({
       return;
     }
     const reopen = designAccess && discardedDrafts.has(selectedProcess.id);
-    loadDraft(selectedProcess, !reopen);
+    loadDraft(selectedProcess, !reopen && linkId === undefined);
     if (reopen) {
       setBlocked("reopen");
       void reloadDraft(true);
     }
-  }, [designAccess, discardedDrafts, loadDraft, selectedProcess]);
+  }, [designAccess, discardedDrafts, loadDraft, selectedProcess, linkId]);
 
   useEffect(() => {
     setNodes((current) => current.map((node) => {
@@ -746,10 +759,47 @@ export function ProcessesPage({
     [nodes, selectedNodeId],
   );
   const selectedGraphNode = selectedFlowNode ? flowNodeToGraph(selectedFlowNode, mobile) : null;
-  const selectedInstances = useMemo(
-    () => selectedProcess ? instances.filter((instance) => instance.processId === selectedProcess.id).slice(0, 20) : [],
-    [instances, selectedProcess?.id],
-  );
+  const target = recovery.get("processId") === selectedProcess?.id ? linkId : undefined;
+  const pinned = target && linkedInstance?.id === target && linkedInstance.processId === selectedProcess?.id
+    ? linkedInstance : null;
+  const [receipt, setReceipt] = useState<{source: string; id: string; runId: string; warning?: string} | null>(null);
+  const replayRequest = useRef<symbol | null>(null);
+  const receiptScope = pinned && canRun ? JSON.stringify([processRoute, pinned.processId, pinned.id, roles, designAccess]) : null;
+  useLayoutEffect(() => {
+    replayRequest.current = null;
+    setReceipt(null);
+  }, [receiptScope]);
+
+  async function replayFromList(id: string, mode: "safe" | "live") {
+    if (!pinned || id !== pinned.id) return onReplay(id, mode);
+    const token = Symbol();
+    replayRequest.current = token;
+    setReceipt(null);
+    const replay = await onReplay(id, mode);
+    if (replayRequest.current !== token) return replay;
+    // A large queue may keep the reply outside both recent lists.
+    if (replay.replayOfInstanceId !== id || replay.processId !== pinned.processId || replay.replayMode !== "safe"
+      || !replay.id || replay.id === id || !replay.runId || replay.runId === pinned.runId) {
+      throw new Error("Не удалось подтвердить результат повтора. Перед новой попыткой проверьте историю запусков.");
+    }
+    const warning = replay.status === "failed" ? Object.values(missingReplayResult).find(message => message === replay.error)
+      ?? "Повтор завершился ошибкой." : undefined;
+    setReceipt({source: id, id: replay.id, runId: replay.runId, warning});
+    return replay;
+  }
+
+  const executionsAvailable = target === undefined || !!pinned;
+  const selectedInstances = useMemo(() => {
+    if (!selectedProcess || !executionsAvailable) return [];
+    const recent = instances.filter(instance => instance.processId === selectedProcess.id && instance.id !== pinned?.id);
+    return pinned ? [pinned, ...recent.slice(0, 19)] : recent.slice(0, 20);
+  }, [instances, selectedProcess?.id, pinned, executionsAvailable]);
+  const executionProps = {
+    instances: selectedInstances,
+    busy: busy || !canRun || linkStale,
+    receipt: receiptScope ? receipt : null,
+    onOpenRun, onCancel, onReplay: replayFromList,
+  };
   const selectedInstance = useMemo(
     () => selectedInstances.find((instance) => instance.id === selectedInstanceId) ?? null,
     [selectedInstanceId, selectedInstances],
@@ -892,9 +942,11 @@ export function ProcessesPage({
     setLeftPanel(null);
   }
 
+  // The create response can arrive before the next accepted overview.
+  const createdId = processes.some(process => process.id === requestedProcessId) ? requestedProcessId : null;
   useEffect(() => {
-    if (requestedProcessId) void chooseProcess(requestedProcessId);
-  }, [requestedProcessId]);
+    if (createdId) void chooseProcess(createdId);
+  }, [createdId]);
 
   const recoveryKey = recovery.toString();
   const handledRecovery = useRef<string | null>(null);
@@ -1296,6 +1348,19 @@ export function ProcessesPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
+  if (missingProcess) {
+    return (
+      <main className="process-empty-page">
+        <div>
+          <h1>Выполнение процесса</h1>
+          {linkId && linkedInstance === undefined ? <p role="status">Проверяем экземпляр…</p>
+            : <p role="alert">Процесс из ссылки недоступен в этом проекте. Проверьте ссылку и выбранный проект.</p>}
+          <a className="button button--secondary" href="#processes">К списку процессов</a>
+        </div>
+      </main>
+    );
+  }
+
   if (processes.length === 0) {
     return (
       <main className="process-empty-page">
@@ -1637,6 +1702,7 @@ export function ProcessesPage({
           <button
             className={`process-executions-toggle${executionsOpen ? " is-active" : ""}`}
             type="button"
+            disabled={!executionsAvailable}
             onClick={() => setExecutionsOpen((value) => {
               const next = !value;
               if (next && !selectedInstanceId && selectedInstances[0]) setSelectedInstanceId(selectedInstances[0].id);
@@ -1649,17 +1715,10 @@ export function ProcessesPage({
             {activeInstanceCount ? <i>{activeInstanceCount} активн.</i> : null}
             <Icon name={executionsOpen ? "down" : "up"} size={14} />
           </button>
-          {executionsOpen ? (
+          {executionsOpen && executionsAvailable ? (
             <div className="process-executions-drawer">
-              <ProcessInstances
-                instances={selectedInstances}
-                busy={busy || !canRun}
-                selectedInstanceId={selectedInstanceId}
-                onSelect={(instance) => setSelectedInstanceId(instance.id)}
-                onOpenRun={onOpenRun}
-                onCancel={onCancel}
-                onReplay={onReplay}
-              />
+              <ProcessInstances {...executionProps} key={pinned?.id ?? "recent"}
+                selectedInstanceId={selectedInstanceId} onSelect={(instance) => setSelectedInstanceId(instance.id)} />
             </div>
           ) : null}
         </section>
@@ -1667,7 +1726,28 @@ export function ProcessesPage({
       </TabPanel>
 
       <TabPanel active={workspaceTab === "executions"} idPrefix="process-workspace" tabId="executions">
-        <section className="process-executions-page"><header><div><h2>Выполнения процесса</h2><p>Выберите выполнение, чтобы увидеть пройденные шаги, вход и результат на схеме.</p></div><span>{selectedInstances.length} всего · {activeInstanceCount} активных</span></header><ProcessInstances instances={selectedInstances} busy={busy || !canRun} selectedInstanceId={selectedInstanceId} onSelect={(instance) => { setSelectedInstanceId(instance.id); setWorkspaceTab("schema"); }} onOpenRun={onOpenRun} onCancel={onCancel} onReplay={onReplay} /></section>
+        <section className="process-executions-page">
+          <header>
+            <div>
+              <h2>Выполнения процесса</h2>
+              {target !== undefined && !pinned ? <>
+                {target && linkedInstance === undefined
+                  ? <p role="status">Проверяем экземпляр…</p>
+                  : <p role="alert">Не удалось открыть этот экземпляр. Проверьте ссылку и выбранный проект.</p>}
+                <a href={processExecutionLink(selectedProcessId!)}>К последним выполнениям процесса</a>
+              </> : pinned
+                ? <p>В первой строке показан экземпляр <code>{pinned.id}</code>. Перед повтором сверьте номер.</p>
+                : <p>Выберите выполнение, чтобы увидеть пройденные шаги, вход и результат на схеме.</p>}
+            </div>
+            {linkStale && <p role="alert">Список не обновлён. Остановка и повтор временно недоступны.</p>}
+            {executionsAvailable && <span>Показано {selectedInstances.length} · {activeInstanceCount} активных</span>}
+          </header>
+          {executionsAvailable && (
+            <ProcessInstances {...executionProps} key={pinned?.id ?? "recent"}
+              selectedInstanceId={pinned?.id ?? selectedInstanceId}
+              onSelect={(instance) => { setSelectedInstanceId(instance.id); setWorkspaceTab("schema"); }} />
+          )}
+        </section>
       </TabPanel>
       <TabPanel active={workspaceTab === "triggers"} idPrefix="process-workspace" tabId="triggers">
         <ProcessReleasePanel key={selectedProcess?.id} canDesign={canDesign} canRun={canRun} embedded initialTab="triggers" open={workspaceTab === "triggers"} process={selectedProcess} onClose={() => setWorkspaceTab("schema")} onChanged={onChanged} />

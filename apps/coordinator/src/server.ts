@@ -1413,11 +1413,20 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         // liveRuntime refreshes local permissions after the asynchronous probe.
         const runtime = await liveRuntime(request);
+        const ids = url.searchParams.getAll("instanceId");
+        const requested = ids[0];
+        if (ids.length > 1 || (requested !== undefined && !/^[a-zA-Z0-9_-]{1,80}$/.test(requested))) {
+          throw new HttpError(400, "Нужен один номер экземпляра");
+        }
         const overview = store.getOverview(auth.projectId);
+        // A link can refer to a completed run beyond the overview window.
+        // Keep the regular list and its counts unchanged.
+        const linkedInstance = requested ? store.getProcessInstance(requested, auth.projectId) : undefined;
         const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
         json(response, 200, {
           ...overview,
+          linkedInstance,
           ...(authenticationMode(config) === "oidc" ? { oidcAccess: {
             subject: auth.subject, roles: [...auth.roles],
             globalProjectAccess: hasGlobalProjectAccess(auth), projectIds: [...auth.projectIds],

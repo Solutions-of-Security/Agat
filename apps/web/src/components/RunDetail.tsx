@@ -1,3 +1,4 @@
+import { processExecutionLink } from "../processExecutionLink";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useProcessResult } from "./useProcessResult";
@@ -5,6 +6,9 @@ import { RunExternalActions } from "./RunExternalActions";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api, subscribeToAdminTokenRequests } from "../lib/api";
+import { useProcessIntent } from "../useProcessIntent";
+import { intentStatus } from "../intentCopy";
+import { ProcessIntentPanel } from "./ProcessIntentPanel";
 import { activeProjectId } from "../lib/auth";
 import { sourcesForAttempts } from "../../../coordinator/src/knowledge-attempts";
 import { knowledgeReport } from "../knowledge";
@@ -533,6 +537,7 @@ interface RunDetailProps {
   visible: boolean;
   collections: KnowledgeCollection[];
   canManageSources: boolean;
+  canOpenProcesses: boolean;
   mcpEnabled: boolean;
   projectId?: string;
   staleMessage?: string | undefined;
@@ -574,6 +579,7 @@ export function RunDetail({
   visible,
   collections,
   canManageSources,
+  canOpenProcesses,
   mcpEnabled,
   projectId = "default",
   staleMessage,
@@ -619,6 +625,9 @@ export function RunDetail({
   const eventRevision = events.filter(event => event.runId === runId).at(-1)?.id ?? 0;
   const officeEligible = run?.status === "completed";
   const [accessRevision, setAccessRevision] = useState(0);
+  const control = useProcessIntent(run, projectId, visible && canCancelRuns, accessRevision, events);
+  const useIntentCancel = Boolean(control.view?.progress && !control.problem);
+  const interactive = control.problem || staleMessage ? null : intentStatus(control.view);
   useEffect(() => subscribeToAdminTokenRequests((_, supplied) => {
     if (supplied) setAccessRevision(value => value + 1);
   }), []);
@@ -955,11 +964,11 @@ export function RunDetail({
         <div className="run-summary__state">
           <span className="run-summary__icon"><Icon name={statusIcon} size={25} /></span>
           <span role={visible && detailedRun.process && !staleMessage ? "status" : undefined} aria-atomic="true">
-            <strong>{runStatusCopy[detailedRun.status]}</strong>
+            <strong>{interactive?.title ?? runStatusCopy[detailedRun.status]}</strong>
             {detailedRun.process && <span className="sr-only">
               {stageTitle} — {stageName}. Завершено {completedStages} из {detailedRun.stages.length} созданных этапов.
             </span>}
-            {(!requestText || detailedRun.status !== "waiting_approval") && <small>{stateDescription}</small>}
+            {(!requestText || detailedRun.status !== "waiting_approval") && <small>{interactive?.description ?? stateDescription}</small>}
             {requestText && <small>{requestText}</small>}
           </span>
         </div>
@@ -991,12 +1000,18 @@ export function RunDetail({
             <button className={`button ${result && detailedRun.status === "completed" ? "button--secondary" : "button--primary"}`} type="button" disabled={busy} aria-describedby={mcpEnabled ? "run-replay-policy" : undefined} onClick={() => void repeatRun()}>
               <Icon name="repeat" size={17} />{busy ? "Создаём…" : "Повторить"}
             </button>
+          ) : terminal && detailedRun.process ? (
+            canOpenProcesses && canReplayRuns && (
+              <a className="button button--secondary" href={processExecutionLink(detailedRun.process.processId, detailedRun.process.instanceId)}>
+                Открыть выполнение для повтора
+              </a>
+            )
           ) : terminal ? (
             <button className="button button--secondary" type="button" disabled aria-describedby="run-replay-reason">
               <Icon name="repeat" size={17} />Повторить
             </button>
           ) : null}
-          {cancellable && canCancelRuns ? (
+          {cancellable && canCancelRuns && !useIntentCancel ? (
             <button className="button button--danger" type="button" disabled={busy} onClick={() => setConfirmCancel(true)}>
               <Icon name="close" size={17} />Остановить
             </button>
@@ -1014,12 +1029,16 @@ export function RunDetail({
         ) : null}
         {terminal && replayBlock ? (
           <p className="run-summary__reason" id="run-replay-reason">
-            {replayBlock}
+            {detailedRun.process ? <>
+              Экземпляр <code>{detailedRun.process.instanceId}</code>. {canOpenProcesses && canReplayRuns
+                ? "Перед безопасным повтором сверьте выполненные действия с получателем."
+                : "Для проверки и безопасного повтора передайте номер проектировщику или администратору с правом запуска."}
+            </> : replayBlock}
           </p>
         ) : null}
-        {confirmCancel && canCancelRuns && cancellable ? (
+        {confirmCancel && canCancelRuns && cancellable && !useIntentCancel ? (
           <div className="run-cancel-confirm" role="group" aria-label="Подтверждение остановки запуска">
-            <p><strong>Остановить запуск?</strong><span>Активный этап будет отменён, уже сохранённые данные останутся доступны.</span></p>
+            <p><strong>Остановить запуск?</strong><span>Уже сохранённые данные останутся доступны. Внешний сервис может завершить принятые действия.</span></p>
             <div>
               <button className="button button--secondary" type="button" disabled={busy} onClick={() => setConfirmCancel(false)}>Продолжить выполнение</button>
               <button className="button button--danger" type="button" disabled={busy} onClick={() => void cancelSelectedRun()}>{busy ? "Останавливаем…" : "Остановить"}</button>
@@ -1028,6 +1047,11 @@ export function RunDetail({
         ) : null}
         {actionError ? <p className="run-action-error" role="alert">{actionError}</p> : null}
       </section>
+
+      {control.key && (control.view || control.problem) && !terminal ? (
+        <ProcessIntentPanel key={control.key} processId={run.process?.processId} view={control.view} problem={control.problem} canOpenProcesses={canOpenProcesses}
+          input={control.stage?.input ?? detailedRun.input} busy={busy} refresh={control.refresh} onChange={onRefresh} />
+      ) : null}
 
       {terminal && visible && !detailedRun.dataPolicy ? (
         <>

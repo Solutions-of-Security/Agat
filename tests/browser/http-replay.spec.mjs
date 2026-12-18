@@ -1,8 +1,7 @@
 import {expect} from "@playwright/test";
 import {test} from "./isolated-coordinator.mjs";
 
-test("an unanswered HTTP step stops safe replay and links back to the original without dispatch", async ({page, recovery}, info) => {
-  const {store, base} = recovery;
+function unanswered(store) {
   const nodes = [
     ["start", "start", {}],
     ["order", "http", {method: "POST", url: "https://example.test/orders", headers: {}, body: "{}", timeoutSeconds: 10}],
@@ -16,6 +15,12 @@ test("an unanswered HTTP step stops safe replay and links back to the original w
   const first = store.leaseNext(worker.id);
   store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(first.leaseId);
   store.failLease(worker.id, first.leaseId, "Timeout: fixture-private-body");
+  return {worker, process, source};
+}
+
+test("an unanswered HTTP step stops safe replay and links back to the original without dispatch", async ({page, recovery}, info) => {
+  const {store, base} = recovery;
+  const {worker, process, source} = unanswered(store);
   const url = base + "/#processes?processId=" + process.id + "&tab=executions";
   await page.goto(url);
   const table = page.locator(".process-instances__table");
@@ -179,4 +184,27 @@ test("keeps the actual failed branch ahead of an interrupted HTTP request, inclu
   await page.goto(base + "/#runs/" + legacy.runId);
   await expect(summary).toContainText("Нет сохранённого ключа повтора");
   await expect(page.locator("#run-result")).toContainText("Нет сохранённого ключа повтора");
+});
+
+test("an immediately stopped replay stays visible beyond the project window", async ({page, recovery}, info) => {
+  const {store, base} = recovery;
+  const {source, process} = unanswered(store);
+  for (let i = 0; i < 101; i++) store.startProcess(process.id, {input: "Очередь " + i});
+  await page.goto(base + "/#runs/" + source.runId);
+  await page.getByRole("link", {name: "Открыть выполнение для повтора"}).click();
+  const view = page.locator(".process-executions-page");
+  const response = page.waitForResponse(r => r.url().endsWith("/" + source.id + "/replay"));
+  await view.getByRole("button", {name: "Безопасно повторить экземпляр"}).click();
+  const replay = await (await response).json();
+  expect(replay).toMatchObject({replayMode: "safe", status: "failed", replayOfInstanceId: source.id});
+  expect(store.listProcessInstances().some(item => item.id === replay.id)).toBe(false);
+  const receipt = view.getByRole("status");
+  await expect(receipt).toContainText(replay.id);
+  await expect(receipt).toContainText("Повторный запрос не отправлен");
+  await expect(receipt).not.toContainText("fixture-private-body");
+  await receipt.evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+  await page.screenshot({path: info.outputPath("stopped-window.png"), scale: "css"});
+  await receipt.getByRole("button", {name: "Открыть повтор"}).click();
+  await expect(page).toHaveURL(base + "/#runs/" + replay.runId);
+  await expect(page.locator("#active-run")).toContainText("Повторный запрос не отправлен");
 });
