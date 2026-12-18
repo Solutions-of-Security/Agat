@@ -94,7 +94,12 @@ class PostgresStatement implements SyncStatement {
     return this.database.request("rankKnowledge", this.sql, params, options) as RankedKnowledgeCandidate[];
   }
 
-  *iterate(...params: DatabaseValue[]): IterableIterator<Record<string, unknown>> {
+  iterate(...params: DatabaseValue[]): IterableIterator<Record<string, unknown>> {
+    return this.iterateBatched(CURSOR_BATCH_ROWS, ...params);
+  }
+
+  *iterateBatched(batchRows: number, ...params: DatabaseValue[]): IterableIterator<Record<string, unknown>> {
+    if (!Number.isSafeInteger(batchRows) || batchRows < 1) throw new RangeError("Invalid PostgreSQL cursor batch size");
     const cursor = `agat_cursor_${randomUUID().replaceAll("-", "")}`;
     // One server cursor retains the SELECT snapshot across FETCH calls. LIMIT /
     // OFFSET queries would each see a new snapshot at READ COMMITTED.
@@ -102,9 +107,9 @@ class PostgresStatement implements SyncStatement {
     let failed = false;
     try {
       while (true) {
-        const rows = this.database.request("all", `FETCH FORWARD ${CURSOR_BATCH_ROWS} FROM ${cursor}`, []) as Record<string, unknown>[];
+        const rows = this.database.request("all", `FETCH FORWARD ${batchRows} FROM ${cursor}`, []) as Record<string, unknown>[];
         yield* rows;
-        if (rows.length < CURSOR_BATCH_ROWS) return;
+        if (rows.length < batchRows) return;
       }
     } catch (error) {
       failed = true;

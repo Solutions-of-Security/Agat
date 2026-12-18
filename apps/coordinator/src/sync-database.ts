@@ -6,6 +6,8 @@ export interface SyncStatement {
   all(...params: DatabaseValue[]): Record<string, unknown>[];
   // Consume inside an explicit transaction; early loop exit closes the cursor.
   iterate(...params: DatabaseValue[]): IterableIterator<Record<string, unknown>>;
+  // PostgreSQL can reduce each FETCH to keep large rows within the bridge limit.
+  iterateBatched?(batchRows: number, ...params: DatabaseValue[]): IterableIterator<Record<string, unknown>>;
   // Optional accelerator: identical exact scoring next to the DB cursor.
   rankKnowledgeCandidates?(options: KnowledgeRankingOptions, ...params: DatabaseValue[]): RankedKnowledgeCandidate[];
   get(...params: DatabaseValue[]): Record<string, unknown> | undefined;

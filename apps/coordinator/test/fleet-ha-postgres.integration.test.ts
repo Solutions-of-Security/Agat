@@ -13,6 +13,8 @@ import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 
 import pg from "pg";
+import { unzipSync, zipSync } from "fflate";
+import { KNOWLEDGE_DOCX_MEDIA_TYPE, KNOWLEDGE_MAX_FILE_BYTES } from "../src/knowledge-files.js";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
 
 import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
@@ -33,7 +35,7 @@ import { startReportTask } from "../src/business-report-pilot.js";
 import type { AuthContext } from "../src/auth.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { reportUsageStart } from "../src/product-usage-store.js";
-import { pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
+import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
@@ -1322,6 +1324,186 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally {
       if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
       second.close(); first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a 5 MiB upload readable, downloadable and reindexable over a 1 MiB PostgreSQL bridge", async () => {
+    const project = "document-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-document-size-"));
+    const options = storeOptions(project, dir);
+    const db = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    try {
+      db.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const collection = String(db.createKnowledgeCollection({name: "Sources", embeddingModel: project}, project).id);
+      const parts = unzipSync(docxFile());
+      const empty = zipSync(parts, {level: 0});
+      // Whitespace after the root XML element is legal and adds no extracted text.
+      const padding = Buffer.alloc(KNOWLEDGE_MAX_FILE_BYTES - empty.length, 32);
+      const bytes = Buffer.from(zipSync({...parts, "word/document.xml":
+        Buffer.concat([parts["word/document.xml"]!, padding])}, {level: 0}));
+      assert.equal(bytes.length, KNOWLEDGE_MAX_FILE_BYTES);
+      const input = {name: "size.docx", mediaType: KNOWLEDGE_DOCX_MEDIA_TYPE, contentBase64: bytes.toString("base64")};
+      const uploaded = await db.uploadKnowledgeDocument(collection, input, project);
+      assert.ok("id" in uploaded);
+      const id = String(uploaded.id);
+      assert.equal(uploaded.originalSha256, createHash("sha256").update(bytes).digest("hex"));
+      assert.deepEqual(uploaded.upload, {disposition: "created", requestedName: input.name});
+      assert.deepEqual((await db.uploadKnowledgeDocument(collection, input, project)).upload,
+        {disposition: "existing", requestedName: input.name});
+      const current = db.getKnowledgeDocument(id, project)!;
+      assert.match(String(current.content), /Проверенный факт/);
+      const writer = store(project + "-other", dir);
+      const prepare = db.db.prepare.bind(db.db);
+      let lockChecked = false;
+      try {
+        const tryWrite = () => writer.db.prepare("SELECT id FROM knowledge_documents WHERE id = ? FOR UPDATE NOWAIT").get(id);
+        db.db.prepare = sql => {
+          if (sql.includes("substr(original_base64")) {
+            assert.throws(tryWrite, (error: unknown) => (error as {code?: string}).code === "55P03");
+            lockChecked = true;
+          }
+          return prepare(sql);
+        };
+        assert.deepEqual(db.getKnowledgeDocumentFile(id, project)?.bytes, bytes);
+        assert.ok(lockChecked);
+        assert.equal(tryWrite()?.id, id, "read lock must end before background parsing or response delivery");
+      } finally {
+        db.db.prepare = prepare;
+        writer.close();
+      }
+      assert.equal(db.getKnowledgeDocument(id, "default"), null);
+      assert.equal(db.getKnowledgeDocumentFile(id, "default"), null);
+      const reindexed = await db.reindexKnowledgeDocument(id, project);
+      assert.equal(reindexed?.id, id);
+      assert.equal(reindexed?.contentSha256, current.contentSha256);
+      assert.deepEqual(db.getKnowledgeDocumentFile(id, project)?.bytes, bytes);
+      await assert.rejects(db.uploadKnowledgeDocument(collection,
+        {...input, contentBase64: Buffer.concat([bytes, Buffer.from(" ")]).toString("base64")}, project), /5 МиБ/);
+      const count = db.db.prepare("SELECT COUNT(*) AS total FROM knowledge_documents WHERE collection_id = ?").get(collection);
+      assert.equal(Number(count?.total), 1);
+    } finally {
+      db.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("pages the full Unicode text and its chunks at the two-million-character limit on PostgreSQL", async () => {
+    const project = "page-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-document-text-"));
+    const options = storeOptions(project, dir);
+    const db = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    try {
+      db.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const collection = String(db.createKnowledgeCollection({name: "Text", embeddingModel: project,
+        chunkSize: 4000, chunkOverlap: 0}, project).id);
+      const content = Array.from({length: 500}, (_, index) =>
+        String(index).padStart(4, "0") + '🧭Я"'.repeat(999)).join("");
+      assert.equal(content.length, 2_000_000);
+      const saved = db.ingestKnowledgeDocument(collection, {name: "Full", content}, project);
+      const id = String(saved.id);
+      const digest = createHash("sha256").update(content).digest("hex");
+      const check = () => {
+        const loaded = db.getKnowledgeDocument(id, project)!;
+        assert.equal(loaded.contentSha256, digest);
+        assert.ok(loaded.content === content);
+        const chunks = loaded.chunks as Array<{ordinal: number; charStart: number; charEnd: number; content: string}>;
+        assert.ok(chunks.length > 32);
+        assert.ok(chunks.map(chunk => chunk.content).join("") === content);
+        assert.ok(chunks.every((c, index) => c.ordinal === index && c.content === content.slice(c.charStart, c.charEnd)));
+        assert.equal(db.getKnowledgeDocumentFile(id, project), null);
+      };
+      check();
+      assert.equal((await db.reindexKnowledgeDocument(id, project))?.contentSha256, digest);
+      check();
+      assert.throws(() => db.ingestKnowledgeDocument(collection, {name: "Over", content: content + "x"}, project), /2000000|2 000 000/);
+    } finally {
+      db.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("exports one project snapshot across bounded pages while another replica writes", async () => {
+    const project = "export-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-export-"));
+    const options = storeOptions(project, dir);
+    const db = new AgatStore(":postgresql:", {...options, postgres: {...options.postgres!, responseBytes: 1_048_576}});
+    const writer = store(project + "-writer", dir);
+    const prepare = db.db.prepare.bind(db.db);
+    let workerId: string | undefined;
+    try {
+      db.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const collection = String(db.createKnowledgeCollection({name: "Sources", embeddingModel: project,
+        chunkSize: 4000, chunkOverlap: 0}, project).id);
+      const content = "Этап🧭".repeat(120_000);
+      const saved = db.ingestKnowledgeDocument(collection, {name: "Original", content}, project);
+      const file = docxFile().toString("base64");
+      await db.uploadKnowledgeDocument(collection, {name: "Source.docx", mediaType: KNOWLEDGE_DOCX_MEDIA_TYPE, contentBase64: file}, project);
+      const text = "Память".repeat(3200);
+      for (let i = 0; i < 30; i++) db.saveMemory({kind: "episodic", content: text + i}, project);
+      const agent = db.createAgent({name: "Export", role: "Reader", systemPrompt: "Read", model: project}, project);
+      const worker = db.registerNode({name: project, platform: "test", models: [project], enrollmentToken: "test",
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const run = db.createRun({name: project, input: "Read", agentIds: [String(agent.id)], approvalRequired: false}, project);
+      const stage = db.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run.id)!;
+      // Only the history IDs are needed. Leave no runnable work for other replicas.
+      assert.ok(db.cancelRun(run.id, project));
+      // Tied timestamps exercise deterministic paging and the 1,000-record cap.
+      const hits = Array.from({length: 20}, (_, n) => ({marker: "K" + (n + 1), content: "Я".repeat(3600)}));
+      db.db.prepare(`INSERT INTO knowledge_retrievals(id, project_id, run_id, stage_id, node_id, query_sha256,
+        queries_json, hits_json, created_at)
+        SELECT ? || lpad(n::text, 4, '0'), ?, ?, ?, ?, ?, '[{"stageAttempt":1}]',
+          CASE WHEN n > 990 THEN ? ELSE '[]' END, ? FROM generate_series(1, 1002) n`).run(
+        project, project, run.id, String(stage.id), worker.id, "a".repeat(64), JSON.stringify(hits), new Date().toISOString());
+      let changed = false;
+      db.db.prepare = sql => {
+        if (!changed && sql.includes("FROM knowledge_chunks")) {
+          changed = true;
+          assert.equal(writer.db.prepare(`UPDATE knowledge_chunks SET embedding_model = ?, embedding_json = '[1,0]',
+            embedding_dimensions = 2, embedded_at = ? WHERE document_id = ? AND ordinal = 0`)
+            .run(project, new Date().toISOString(), String(saved.id)).changes, 1);
+          writer.ingestKnowledgeDocument(collection, {name: "Later", content: "Another revision"}, project);
+          writer.saveMemory({kind: "episodic", content: "After the snapshot"}, project);
+        }
+        return prepare(sql);
+      };
+      const read = () => db.exportKnowledge(project) as {
+        schemaVersion: number;
+        collections: Array<{documents: Array<{id: string; content: string; originalBase64: string | null;
+          chunks: Array<{content: string; embeddingModel: string | null; embeddedAt: string | null}>}>}>;
+        memory: Array<{content: string}>;
+        retrievals: Array<{id: string; hits: Array<{marker: string; content: string}>; queries: unknown[]}>;
+      };
+      const first = read();
+      db.db.prepare = prepare;
+      assert.ok(changed);
+      assert.equal(first.schemaVersion, 1);
+      assert.equal(first.collections.length, 1);
+      const docs = first.collections[0]!.documents;
+      assert.equal(docs.length, 2);
+      const original = docs.find(row => row.id === saved.id)!;
+      assert.equal(original.chunks[0]?.embeddingModel, null);
+      assert.equal(original.chunks[0]?.embeddedAt, null);
+      assert.ok(original.content === content);
+      assert.ok(original.chunks.map(c => c.content).join("") === content);
+      assert.ok(docs.some(row => row.originalBase64 === file));
+      assert.equal(first.memory.length, 30);
+      assert.ok(first.memory.every(row => row.content.startsWith(text)));
+      assert.equal(first.retrievals.length, 1000);
+      assert.ok(first.retrievals.every((row, index) => row.id === project + String(1002 - index).padStart(4, "0")));
+      assert.equal(first.retrievals.filter(row => row.hits.length === 20).length, 12);
+      assert.deepEqual(first.retrievals[0]?.queries, [{stageAttempt: 1}]);
+      assert.ok(JSON.stringify(first.retrievals[0]?.hits) === JSON.stringify(hits));
+      const next = read();
+      assert.equal(next.collections[0]?.documents.length, 3);
+      const updated = next.collections[0]?.documents.find(row => row.id === saved.id)?.chunks[0];
+      assert.equal(updated?.embeddingModel, project);
+      assert.ok(updated?.embeddedAt);
+      assert.equal(next.memory.length, 31);
+      assert.ok(next.memory.some(row => row.content === "After the snapshot"));
+      assert.ok(!JSON.stringify(db.exportKnowledge("default")).includes(project));
+    } finally {
+      db.db.prepare = prepare;
+      if (workerId) db.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      writer.close(); db.close(); fs.rmSync(dir, {recursive: true, force: true});
     }
   });
 

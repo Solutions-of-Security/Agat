@@ -9495,7 +9495,11 @@ export class AgatStore {
   }
 
   async reindexKnowledgeDocument(documentId: string, projectId = "default") {
-    const row = this.knowledgeDocumentRow(documentId, projectId);
+    const row = this.readKnowledgeDocument<Row>(documentId, projectId, metadata => {
+      const original = this.knowledgeText(documentId, "original_base64");
+      return {...metadata, original_base64: original,
+        content: original === null ? this.knowledgeText(documentId, "content") : ""};
+    });
     if (!row) return null;
     if (this.knowledgeCollectionUsedByActiveRun(projectId, String(row.collection_id))) {
       throw new Error("Нельзя переиндексировать документ, пока коллекцию использует активный запуск");
@@ -9525,34 +9529,81 @@ export class AgatStore {
     }, projectId, { id: documentId, updatedAt: String(row.updated_at), extractionRevision: typeof row.extraction_revision === "string" ? row.extraction_revision : null });
   }
 
-  private knowledgeDocumentRow(documentId: string, projectId: string): Row | undefined {
-    return this.db.prepare(`SELECT d.*, c.name AS collection_name, c.embedding_model, ${PUBLICATION_COLUMNS}
-      ${DOCUMENTS_WITH_PUBLICATION}
-      WHERE d.id = ? AND c.project_id = ?`).get(documentId, projectId) as Row | undefined;
+  private knowledgeDocumentMetadataRow(documentId: string, projectId: string, lock?: "share" | "update"): Row | undefined {
+    const clause = this.stateStoreDriver !== "postgresql" || !lock
+      ? "" : lock === "share" ? " FOR SHARE OF d" : " FOR UPDATE OF d";
+    return this.db.prepare(`${KNOWLEDGE_DOCUMENT_METADATA}
+      WHERE d.id = ? AND c.project_id = ?${clause}`).get(documentId, projectId) as Row | undefined;
   }
 
-  private knowledgeDocumentMetadataRow(documentId: string, projectId: string, lock = false): Row | undefined {
-    return this.db.prepare(`${KNOWLEDGE_DOCUMENT_METADATA}
-      WHERE d.id = ? AND c.project_id = ?${lock && this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF d" : ""}`).get(documentId, projectId) as Row | undefined;
+  // The project check and all pages must refer to one revision. Release the
+  // read lock before parsing or doing any reindex writes.
+  private readKnowledgeDocument<T>(documentId: string, projectId: string, read: (row: Row) => T): T | null {
+    const load = () => {
+      const row = this.knowledgeDocumentMetadataRow(documentId, projectId, "share");
+      return row ? read(row) : null;
+    };
+    return this.stateStoreDriver === "postgresql" ? this.transaction(load) : load();
+  }
+
+  private knowledgeText(id: string, field: "content" | "original_base64" | "queries_json" | "hits_json"): string | null {
+    const table = field === "hits_json" || field === "queries_json" ? "knowledge_retrievals" : "knowledge_documents";
+    if (this.stateStoreDriver !== "postgresql") {
+      const row = this.db.prepare(`SELECT ${field} AS value FROM ${table} WHERE id = ?`).get(id);
+      return typeof row?.value === "string" ? row.value : null;
+    }
+    // The smallest bridge accepts 1 MiB including JSON. Base64 is ASCII.
+    // General text may require six bytes per character after JSON escaping.
+    const size = field === "original_base64" ? 786_432 : 131_072;
+    const page = this.db.prepare(`SELECT substr(${field}, ?, ?) AS value FROM ${table} WHERE id = ?`);
+    const parts: string[] = [];
+    for (let start = 1; ; start += size) {
+      const row = page.get(start, size, id);
+      if (!row) throw new Error("Документ недоступен при чтении");
+      if (typeof row.value !== "string") return null;
+      parts.push(row.value);
+      // SQL counts code points. A final part with astral characters may
+      // require one additional empty fetch, never a shorter offset.
+      if (row.value.length < size) return parts.join("");
+    }
+  }
+
+  private knowledgeDocumentChunks(documentId: string): Row[] {
+    const fields = "id, ordinal, content, char_start, char_end, page_number, content_sha256, embedding_model, embedding_dimensions, embedded_at";
+    if (this.stateStoreDriver !== "postgresql") {
+      return this.db.prepare(`SELECT ${fields} FROM knowledge_chunks WHERE document_id = ? ORDER BY ordinal`).all(documentId) as Row[];
+    }
+    // Each chunk is bounded by 4,000 characters, including overlap.
+    const query = this.db.prepare(`SELECT ${fields} FROM knowledge_chunks
+      WHERE document_id = ? AND ordinal > ? ORDER BY ordinal LIMIT 32`);
+    const chunks: Row[] = [];
+    let after = -1;
+    for (;;) {
+      const page = query.all(documentId, after) as Row[];
+      chunks.push(...page);
+      if (page.length < 32) return chunks;
+      after = Number(page[page.length - 1]!.ordinal);
+    }
   }
 
   getKnowledgeDocument(documentId: string, projectId = "default"): Record<string, unknown> | null {
-    const row = this.knowledgeDocumentRow(documentId, projectId);
-    if (!row) return null;
-    const chunks = (this.db.prepare(`SELECT id, ordinal, content, char_start, char_end, page_number, content_sha256
-      FROM knowledge_chunks WHERE document_id = ? ORDER BY ordinal`).all(documentId) as Row[]).map((chunk) => ({
-      id: String(chunk.id), ordinal: Number(chunk.ordinal), content: String(chunk.content),
-      charStart: Number(chunk.char_start), charEnd: Number(chunk.char_end),
-      pageNumber: chunk.page_number === null ? null : Number(chunk.page_number), contentSha256: String(chunk.content_sha256),
-    }));
-    return { ...this.knowledgeDocumentDto(row), content: String(row.content),
-      pages: parseJson<KnowledgePageLocation[]>(row.pages_json, []), chunks };
+    return this.readKnowledgeDocument(documentId, projectId, row => {
+      const chunks = this.knowledgeDocumentChunks(documentId).map((chunk) => ({
+        id: String(chunk.id), ordinal: Number(chunk.ordinal), content: String(chunk.content),
+        charStart: Number(chunk.char_start), charEnd: Number(chunk.char_end),
+        pageNumber: chunk.page_number === null ? null : Number(chunk.page_number), contentSha256: String(chunk.content_sha256),
+      }));
+      return { ...this.knowledgeDocumentDto(row), content: this.knowledgeText(documentId, "content"),
+        pages: parseJson<KnowledgePageLocation[]>(row.pages_json, []), chunks };
+    });
   }
 
   getKnowledgeDocumentFile(documentId: string, projectId = "default") {
-    const row = this.knowledgeDocumentRow(documentId, projectId);
-    if (!row || typeof row.original_base64 !== "string") return null;
-    return { name: String(row.name), mediaType: String(row.media_type), bytes: Buffer.from(row.original_base64, "base64") };
+    return this.readKnowledgeDocument(documentId, projectId, row => {
+      const original = this.knowledgeText(documentId, "original_base64");
+      if (original === null) return null;
+      return { name: String(row.name), mediaType: String(row.media_type), bytes: Buffer.from(original, "base64") };
+    });
   }
 
   private persistKnowledgeDocument(collectionId: string, document: {
@@ -9593,7 +9644,7 @@ export class AgatStore {
           if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM knowledge_embedding_jobs WHERE document_id = ? FOR UPDATE").all(documentId);
           // Review and reindex share this lock before touching jobs/chunks. A
           // concurrent acknowledgement must not queue work for the new revision.
-          const current = this.knowledgeDocumentMetadataRow(documentId, project, true);
+          const current = this.knowledgeDocumentMetadataRow(documentId, project, "update");
           if (!current || current.updated_at !== previous.updatedAt || (current.extraction_revision ?? null) !== previous.extractionRevision) throw new Error("Документ изменился. Обновите страницу и повторите индексацию");
           if (this.knowledgeCollectionUsedByActiveRun(project, collectionId)) {
             throw new Error("Нельзя переиндексировать документ, пока коллекцию использует активный запуск");
@@ -9651,7 +9702,7 @@ export class AgatStore {
       document.parseError ? `Ошибка разбора «${document.name}»` : requiresReview ? `Проверьте извлечённый текст «${document.name}»` : `Документ «${document.name}» поставлен на локальную индексацию`,
       { projectId: project, collectionId, documentId, reindex: Boolean(previous), error: document.parseError,
         extractionRevision, extractionReportSha256: document.extraction ? extractionReportSha256(document.extraction) : null });
-    return this.knowledgeDocumentDto(this.knowledgeDocumentRow(documentId, project)!);
+    return this.knowledgeDocumentDto(this.knowledgeDocumentMetadataRow(documentId, project)!);
   }
 
   reviewKnowledgeExtraction(documentId: string, raw: KnowledgeExtractionReviewInput, projectId = "default", actor = "system") {
@@ -9665,7 +9716,7 @@ export class AgatStore {
           WHERE d.id = ? AND c.project_id = ? FOR NO KEY UPDATE OF c`).get(documentId, project);
         if (!collection) return null;
       }
-      const row = this.knowledgeDocumentMetadataRow(documentId, project, true);
+      const row = this.knowledgeDocumentMetadataRow(documentId, project, "update");
       if (!row) return null;
       const report = parseJson<KnowledgeExtractionReport | null>(row.extraction_report_json, null);
       if (!report || !report.reviewRequired || row.parse_error || !report.textCharacters || !Number(row.chunk_count)) {
@@ -9811,14 +9862,61 @@ export class AgatStore {
   }
 
   exportKnowledge(projectId = "default"): Record<string, unknown> {
+    return this.readSnapshot("Knowledge export", () => this.knowledgeExportSnapshot(projectId));
+  }
+
+  // A single forward cursor avoids re-scanning the entire prefix of memory
+  // entries on every small FETCH. Consume it fully inside the read snapshot.
+  private knowledgeExportRows(sql: string, params: SqlScalar[], batchRows: number): Row[] {
+    const statement = this.db.prepare(sql);
+    return (statement.iterateBatched
+      ? Array.from(statement.iterateBatched(batchRows, ...params)) : statement.all(...params)) as Row[];
+  }
+
+  private knowledgeExportDocument(documentId: string, project: string) {
+    const document = this.knowledgeDocumentMetadataRow(documentId, project);
+    if (!document) throw new Error("Документ недоступен для выгрузки");
+    return {
+      id: String(document.id),
+      name: String(document.name),
+      sourceUri: String(document.source_uri) || null,
+      mediaType: String(document.media_type),
+      contentSha256: String(document.content_sha256),
+      content: this.knowledgeText(documentId, "content"),
+      originalBase64: this.knowledgeText(documentId, "original_base64"),
+      originalSha256: typeof document.original_sha256 === "string" ? document.original_sha256 : null,
+      pages: parseJson<KnowledgePageLocation[]>(document.pages_json, []),
+      parseError: typeof document.parse_error === "string" ? document.parse_error : null,
+      extraction: this.knowledgeExtractionDto(document),
+      status: String(document.status),
+      chunks: this.knowledgeDocumentChunks(documentId).map(chunk => ({
+        id: String(chunk.id),
+        ordinal: Number(chunk.ordinal),
+        content: String(chunk.content),
+        contentSha256: String(chunk.content_sha256),
+        charStart: Number(chunk.char_start),
+        charEnd: Number(chunk.char_end),
+        pageNumber: chunk.page_number === null ? null : Number(chunk.page_number),
+        embeddingModel: typeof chunk.embedding_model === "string" ? chunk.embedding_model : null,
+        embeddingDimensions: chunk.embedding_dimensions === null ? null : Number(chunk.embedding_dimensions),
+        embeddedAt: typeof chunk.embedded_at === "string" ? chunk.embedded_at : null,
+      })),
+    };
+  }
+
+  private knowledgeExportSnapshot(projectId: string): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    const exportedAt = nowIso();
     const projectRow = this.db.prepare("SELECT id, name FROM projects WHERE id = ?").get(project) as Row;
-    const collections = this.db.prepare(`
-      SELECT * FROM knowledge_collections WHERE project_id = ? ORDER BY created_at
-    `).all(project) as Row[];
+    const collections = this.knowledgeExportRows(
+      "SELECT * FROM knowledge_collections WHERE project_id = ? ORDER BY created_at, id", [project], 64);
+    // Keep ordinary retrievals in their page. Larger JSON values use the
+    // same fixed-size text reader as documents. Never truncate the result.
+    const retrievalField = (field: "queries_json" | "hits_json") => this.db.dialect !== "postgresql"
+      ? field : `CASE WHEN length(${field}) <= 8000 THEN ${field} END AS ${field}`;
     return {
       schemaVersion: 1,
-      exportedAt: nowIso(),
+      exportedAt,
       project: { id: String(projectRow.id), name: String(projectRow.name) },
       collections: collections.map((collection) => ({
         id: String(collection.id),
@@ -9828,55 +9926,28 @@ export class AgatStore {
         chunkSize: Number(collection.chunk_size),
         chunkOverlap: Number(collection.chunk_overlap),
         topK: Number(collection.top_k),
-        documents: (this.db.prepare(`
-          SELECT * FROM knowledge_documents WHERE collection_id = ? ORDER BY created_at
-        `).all(String(collection.id)) as Row[]).map((document) => ({
-          id: String(document.id),
-          name: String(document.name),
-          sourceUri: String(document.source_uri) || null,
-          mediaType: String(document.media_type),
-          contentSha256: String(document.content_sha256),
-          content: String(document.content),
-          originalBase64: typeof document.original_base64 === "string" ? document.original_base64 : null,
-          originalSha256: typeof document.original_sha256 === "string" ? document.original_sha256 : null,
-          pages: parseJson<KnowledgePageLocation[]>(document.pages_json, []),
-          parseError: typeof document.parse_error === "string" ? document.parse_error : null,
-          extraction: this.knowledgeExtractionDto(document),
-          status: String(document.status),
-          chunks: (this.db.prepare(`
-            SELECT id, ordinal, content, content_sha256, char_start, char_end, page_number,
-              embedding_model, embedding_dimensions, embedded_at
-            FROM knowledge_chunks WHERE document_id = ? ORDER BY ordinal
-          `).all(String(document.id)) as Row[]).map((chunk) => ({
-            id: String(chunk.id),
-            ordinal: Number(chunk.ordinal),
-            content: String(chunk.content),
-            contentSha256: String(chunk.content_sha256),
-            charStart: Number(chunk.char_start),
-            charEnd: Number(chunk.char_end),
-            pageNumber: chunk.page_number === null ? null : Number(chunk.page_number),
-            embeddingModel: typeof chunk.embedding_model === "string" ? chunk.embedding_model : null,
-            embeddingDimensions: chunk.embedding_dimensions === null ? null : Number(chunk.embedding_dimensions),
-            embeddedAt: typeof chunk.embedded_at === "string" ? chunk.embedded_at : null,
-          })),
-        })),
+        documents: this.knowledgeExportRows(
+          "SELECT id FROM knowledge_documents WHERE collection_id = ? ORDER BY created_at, id",
+          [String(collection.id)], 512).map(row => this.knowledgeExportDocument(String(row.id), project)),
       })),
-      memory: (this.db.prepare(`
+      memory: this.knowledgeExportRows(`
         SELECT m.*, a.name AS agent_name, ${REPORT_MEMORY_INFO} FROM memory_entries m
         LEFT JOIN agents a ON a.id = m.agent_id
-        WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID} ORDER BY m.created_at
-      `).all(project, nowIso()) as Row[]).map((row) => this.memoryDto(row)),
-      retrievals: (this.db.prepare(`
-        SELECT id, run_id, stage_id, node_id, query_sha256, queries_json, hits_json, created_at
-        FROM knowledge_retrievals WHERE project_id = ? ORDER BY created_at DESC LIMIT 1000
-      `).all(project) as Row[]).map((row) => ({
+        WHERE m.project_id = ? AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${REPORT_MEMORY_VALID}
+        ORDER BY m.created_at, m.id
+      `, [project, exportedAt], 6).map(row => this.memoryDto(row)),
+      retrievals: this.knowledgeExportRows(`
+        SELECT id, run_id, stage_id, node_id, query_sha256,
+          ${retrievalField("queries_json")}, ${retrievalField("hits_json")}, created_at
+        FROM knowledge_retrievals WHERE project_id = ? ORDER BY created_at DESC, id DESC LIMIT 1000
+      `, [project], 8).map(row => ({
         id: String(row.id),
         runId: String(row.run_id),
         stageId: String(row.stage_id),
         nodeId: String(row.node_id),
         querySha256: String(row.query_sha256),
-        queries: parseJson<unknown[]>(row.queries_json, []),
-        hits: parseJson<unknown[]>(row.hits_json, []),
+        queries: parseJson<unknown[]>(row.queries_json ?? this.knowledgeText(String(row.id), "queries_json"), []),
+        hits: parseJson<unknown[]>(row.hits_json ?? this.knowledgeText(String(row.id), "hits_json"), []),
         createdAt: String(row.created_at),
       })),
     };
@@ -12356,15 +12427,11 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const observedAt = nowIso();
     const scope = cohortScope(rawScope, observedAt);
-    // Do not inherit an enclosing write transaction or change its isolation.
-    if (this.transactionDepth > 0) throw new Error("Decision cohort requires a separate read snapshot");
-    this.db.exec(this.db.dialect === "postgresql" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
-    this.transactionDepth = 1;
-    try {
+    return this.readSnapshot("Decision cohort", () => {
       const version = this.db.prepare(`SELECT pv.version FROM process_versions pv
         JOIN processes p ON p.id = pv.process_id
         WHERE p.id = ? AND p.project_id = ? AND pv.version = ?`).get(processId, project, scope.processVersion);
-      if (!version) { this.db.exec("COMMIT"); return null; }
+      if (!version) return null;
       const params = [processId, project, scope.processVersion, scope.startAt, scope.endAt];
       const instances = this.db.prepare(`SELECT pi.id, pi.run_id, pi.process_version, pi.status, pi.created_at,
           pi.replay_of_instance_id, pi.replay_mode, r.project_id AS run_project_id
@@ -12378,15 +12445,8 @@ export class AgatStore {
         WHERE pi.process_id = ? AND p.project_id = ? AND pi.process_version = ? AND pi.created_at >= ? AND pi.created_at < ?
         ORDER BY pi.created_at, pi.id, s.position, s.id LIMIT ?`).all(...params, COHORT_LIMITS.stages + 1) as Row[];
       if (stages.length > COHORT_LIMITS.stages) throw new Error("Decision cohort stage limit exceeded; no partial export");
-      const result = cohortEnvelope(project, processId, scope, observedAt, this.db.dialect, instances, stages);
-      this.db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* Preserve the snapshot/COMMIT failure; never emit its result. */ }
-      throw error;
-    } finally {
-      this.transactionDepth = 0;
-    }
+      return cohortEnvelope(project, processId, scope, observedAt, this.db.dialect, instances, stages);
+    });
   }
 
   getProcessInstance(instanceId: string, projectId = "default"): Record<string, unknown> | null {
@@ -19212,6 +19272,24 @@ export class AgatStore {
   }
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
+
+  // On PostgreSQL the server keeps a stable snapshot without locking all
+  // document rows while the coordinator is assembling a multi-query response.
+  private readSnapshot<T>(label: string, read: () => T): T {
+    if (this.transactionDepth > 0) throw new Error(label + " requires a separate read snapshot");
+    this.db.exec(this.db.dialect === "postgresql" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+    this.transactionDepth = 1;
+    try {
+      const result = read();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* Preserve the snapshot/COMMIT failure; never emit its result. */ }
+      throw error;
+    } finally {
+      this.transactionDepth = 0;
+    }
+  }
 
   private transaction<T>(callback: () => T): T {
     if (this.transactionDepth > 0) return callback();
