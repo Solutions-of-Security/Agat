@@ -23,7 +23,7 @@ export function ActiveReportTask({ projectId, decision, installation, disabled, 
   // Capture the displayed sources when each check starts. Changes during
   // the request should mark its result stale, without restarting the check.
   const readSourceRevision = useEffectEvent(() => sourceRevision);
-  const [preview, setPreview] = useState<(ProcessPackPreview & { checkedSources?: string }) | null>(null);
+  const [preview, setPreview] = useState<(ProcessPackPreview & { checkedSources?: string; rejected?: boolean }) | null>(null);
   const [checking, setChecking] = useState(true);
   const observation = useRef<{ key: string; value: ReportObservation } | null>(null);
   const [usage, setUsage] = useState<ReportObservation>();
@@ -67,10 +67,10 @@ export function ActiveReportTask({ projectId, decision, installation, disabled, 
   const staleSources = Boolean(sources && preview && !checking && !error && sourceRevision !== preview.checkedSources);
   return <>
       {open && sources && !sourcesMissing && !error && preview ? <ReportSources projectId={projectId} busy={submitting} sources={sources} onOpen={recover} /> : null}
-      {open ? <ScenarioPreflightPanel report staleSources={staleSources} refreshDisabled={submitting} sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={refresh} /> : null}
+      {open ? <ScenarioPreflightPanel report staleSources={staleSources} rejected={preview?.rejected} refreshDisabled={submitting} sourcesMissing={sourcesMissing} onRecover={recover} result={checking || error ? null : preview?.preflight ?? null} error={error} onRefresh={refresh} /> : null}
       {preview?.installation ? <ReportTaskForm key={JSON.stringify([projectId, preview.installation.processId, preview.installation.manifestSha256, decision?.id])}
         onSubmitting={setSubmitting} onPackChanged={refresh} onDraftChange={setHasDraft} installation={preview.installation} example={preview.example} onExamplePreview={value => setPreview({ ...value, checkedSources: sourceRevision })} preflight={preview.preflight} disabled={disabled || sourcesMissing || !open || checking || Boolean(error)}
-        onRejected={result => setPreview(current => current && current === preview ? { ...current, preflight: result, checkedSources: sourceRevision } : current)}
+        onRejected={result => setPreview(current => current && current === preview ? { ...current, preflight: result, checkedSources: sourceRevision, rejected: true } : current)}
         previous={decision} onRun={onRun} observation={usage} /> : null}
   </>;
 }

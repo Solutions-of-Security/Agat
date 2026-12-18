@@ -98,6 +98,16 @@ test("failed indexing explains the existing wait, stops new queues and allows re
   const installation = store.installProcessPack(pack.id, options).installation;
   const run = store.startProcess(installation.processId, {version: installation.processVersion, input: pack.sample.input,
     knowledgeCollectionIds: [collection.id], startMode: "queue"});
+  // Even a request already in flight when indexing fails must not deliver
+  // its updated collection before the form receives the refusal.
+  const refresh = Promise.withResolvers();
+  async function holdFailure(route) {
+    const response = await route.fetch();
+    const overview = await response.json();
+    if (overview.knowledge.collections.some(c => c.id === collection.id && c.failedDocuments)) await refresh.promise;
+    await route.fulfill({response});
+  }
+  await page.route("**/overview", holdFailure);
   const stale = await openReport();
   const question = stale.getByLabel("Вопрос для отчёта");
   await question.fill("Мой вопрос");
@@ -107,22 +117,51 @@ test("failed indexing explains the existing wait, stops new queues and allows re
   await stale.getByLabel("Режим запуска отчёта").selectOption("queue");
   const queue = stale.getByRole("button", {name: "Поставить отчёт в очередь"});
   await expect(queue).toBeEnabled();
-  const job = store.leaseKnowledgeEmbedding(worker.id);
-  expect(store.failKnowledgeEmbedding(worker.id, job.leaseId, "private-reason", "embedding_input")).toEqual({retrying: false});
-  expect(store.leaseNext(worker.id)).toBeNull();
-  const refusal = page.waitForResponse(response => response.url().endsWith("/report-tasks") && response.status() === 409);
-  await queue.click();
-  await refusal;
   const updated = stale.getByRole("region", {name: "Готовность сценария"});
-  await expect(updated.getByText(/индексация завершилась ошибкой.*активные запуски/)).toBeVisible();
+  const explain = updated.getByText("Передать вопрос администратору", {exact: true});
+  const lastRefusal = updated.getByLabel("Описание для администратора");
+  try {
+    const job = store.leaseKnowledgeEmbedding(worker.id);
+    expect(store.failKnowledgeEmbedding(worker.id, job.leaseId, "private-reason", "embedding_input")).toEqual({retrying: false});
+    expect(store.leaseNext(worker.id)).toBeNull();
+    const refusal = page.waitForResponse(response => response.url().endsWith("/report-tasks") && response.status() === 409);
+    await queue.click();
+    await refusal;
+    await expect(updated.getByText(/индексация завершилась ошибкой.*активные запуски/)).toBeVisible();
+    await expect(queue).toBeDisabled();
+    await expect(question).toHaveValue("Мой вопрос");
+    if (!info.project.use.isMobile) {
+      await explain.click();
+      await expect(lastRefusal).toHaveValue(/очередь недоступна/);
+    }
+  } finally { refresh.resolve(); }
+  await expect(updated.getByRole("status").filter({hasText: /Сведения об источниках изменились/})).toBeVisible({timeout: 22_000});
+  await page.unroute("**/overview", holdFailure);
+  await expect(updated.getByLabel("Состояния сценария")).toHaveCount(0);
+  if (info.project.use.isMobile) await explain.click();
+  await expect(lastRefusal).toBeVisible();
+  await expect(lastRefusal).toHaveValue(/При последней попытке.*очередь была недоступна/is);
+  await expect(lastRefusal).not.toHaveValue(/Index fixture|private-reason|Можно поставить/);
+  await expect(updated).toContainText(/индексация завершилась ошибкой.*активные запуски/);
   await expect(queue).toBeDisabled();
   await expect(question).toHaveValue("Мой вопрос");
-  await updated.getByText("Передать вопрос администратору", {exact: true}).click();
-  await expect(updated.getByLabel("Описание для администратора")).toHaveValue(/очередь недоступна/);
+  await lastRefusal.scrollIntoViewIfNeeded();
+  await page.screenshot({path: info.outputPath("last-refusal.png"), scale: "css"});
+  expect(await stale.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1)).toBe(true);
   await expect(stale.getByText(/Готовность изменилась/)).toBeVisible();
-  await updated.getByRole("button", {name: "Проверить снова"}).click();
+  const refreshButton = updated.getByRole("button", {name: "Проверить снова"});
+  await page.route("**/process-packs/internal-report/preflight", route => route.fulfill({status: 503, json: {}}), {times: 1});
+  await refreshButton.click();
+  await expect(updated.getByRole("alert")).toContainText("Повторите проверку");
+  await expect(stale.getByText(/Готовность изменилась/)).toHaveCount(0);
+  await expect(question).toBeDisabled();
+  await expect(question).toHaveValue("Мой вопрос");
+  await refreshButton.click();
   await expect(updated.getByText(/индексация завершилась ошибкой/)).toBeVisible();
   await expect(stale.getByText(/Готовность изменилась/)).toHaveCount(0);
+  await expect(updated.getByRole("status").filter({hasText: /Сведения об источниках изменились/})).toHaveCount(0);
+  await expect(updated.getByLabel("Состояния сценария")).toBeVisible();
+  await expect(lastRefusal).not.toHaveValue(/При последней попытке/);
   await expect(question).toHaveValue("Мой вопрос");
   await stale.getByRole("button", {name: "Закрыть", exact: true}).click();
 

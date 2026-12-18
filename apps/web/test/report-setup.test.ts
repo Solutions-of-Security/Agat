@@ -56,6 +56,10 @@ test("readiness handoff enumerates only known categories with no values copied f
   const note = reportReadinessNote(result, false)!;
   assert.equal(note, reportReadinessNote({...result, blockers: [...result.blockers].reverse()}, false));
   assert.equal(note.split("\n").length, 14);
+  const previous = reportReadinessNote(result, false, false, true)!;
+  assert.match(previous, /При последней попытке не удалось сразу запустить/);
+  assert.match(previous, /Сведения об источниках изменились/);
+  assert.doesNotMatch(previous, /Можно поставить|PRIVATE|private|__proto__|constructor|toString/);
   assert.doesNotMatch(note, /PRIVATE|private|__proto__|constructor|toString/);
   assert.match(note, /готовность сценария/);
   assert.match(note, /проектировщика/);

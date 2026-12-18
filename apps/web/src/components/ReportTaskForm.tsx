@@ -306,7 +306,7 @@ export function ReportTaskForm({ installation, example, onExamplePreview, onReje
     {!tracked && !needsActive && !runId ? <p>Выбрана неактивная версия. Запуск будет сохранён в истории, но не попадёт в показатели пилота.</p> : null}
     {previous ? <p>{rework ? "Новая попытка по той же задаче." : "В пилоте появится новая задача."} Впишите задание. Предыдущий отчёт и комментарий останутся в истории.</p> : null}
     {checking ? <p role="status">Проверяем отправку…</p> : null}
-    {preflight && blockedAttempt === preflight ? <p className="form-error" role="alert">Готовность изменилась. Проверьте причины выше. Поля останутся заполненными до закрытия формы.</p> : null}
+    {!disabled && preflight && blockedAttempt === preflight ? <p className="form-error" role="alert">Готовность изменилась. Проверьте причины выше. Поля останутся заполненными до закрытия формы.</p> : null}
     {error ? <p className="form-error" role="alert">{error}</p> : null}
     {runId ? <div><p role="status">{earlierReceipt
       ? "Сервер подтвердил более раннюю отправку. Проверьте исходное задание в запуске."

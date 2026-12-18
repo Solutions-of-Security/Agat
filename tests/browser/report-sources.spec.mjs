@@ -166,6 +166,7 @@ test("a change of active pack hides the old sources but keeps the task and its l
 test("rejecting an outdated queue submission shows the actual blockers from the server", async ({ page, recovery }) => {
   const { store, base } = recovery;
   const collection = store.createKnowledgeCollection({ name: "Документы", embeddingModel: "test" });
+  const replacement = store.createKnowledgeCollection({ name: "Архив", embeddingModel: "test" });
   install(store, [collection]);
   const dialog = await open(page, base);
   const form = dialog.getByRole("region", { name: "Задание для отчёта" });
@@ -191,4 +192,13 @@ test("rejecting an outdated queue submission shows the actual blockers from the 
   await expect(readiness).toContainText(result.preflight.blockers.find(b => b.blocks === "queue").message);
   await expect(queue).toBeDisabled();
   await expect(form.getByLabel("Вопрос для отчёта")).toHaveValue("Как изменились заявки?");
+  await expect(form.getByText(/Готовность изменилась/)).toBeVisible();
+  const v4 = getInternalReportPack(4), v3 = getInternalReportPack(3);
+  store.installProcessPack(v3.id, { version: 3, manifestSha256: v3.manifestSha256, model: v3.defaults.model, knowledgeCollectionIds: [replacement.id] });
+  store.activateProcessPack(v3.id, { version: 3, manifestSha256: v3.manifestSha256, expectedActiveManifestSha256: v4.manifestSha256 });
+  await expect(dialog.getByText(/Активный пакет изменился/)).toBeVisible({ timeout: 22_000 });
+  await expect(readiness).toHaveCount(0);
+  await expect(form.getByText(/Готовность изменилась/)).toHaveCount(0);
+  await expect(form.getByLabel("Вопрос для отчёта")).toHaveValue("Как изменились заявки?");
+  await expect(queue).toBeDisabled();
 });
