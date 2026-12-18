@@ -3,6 +3,7 @@ import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
+import { missingReplayResult } from "./replay-result.js";
 import { mcpReconciliation, type McpReceipt } from "./mcp-reconciliation.js";
 import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
@@ -347,6 +348,45 @@ function nowIso(): string {
 
 function futureIso(seconds: number): string {
   return new Date(Date.now() + seconds * 1_000).toISOString();
+}
+
+// HTTP field names are case-insensitive. Keep just one spelling on the wire,
+// even for previously queued activities and credentials rotated between attempts.
+function withHttpHeader(headers: Record<string, string>, name: string, value: string): Record<string, string> {
+  const lower = name.toLowerCase();
+  return Object.fromEntries([...Object.entries(headers).filter(([key]) => key.toLowerCase() !== lower), [name, value]]);
+}
+
+function processHttpActivity(
+  node: ProcessGraphNode,
+  context: { input: string; lastOutput: string | null; loopCounts: Record<string, number> },
+  instanceOrRunId: string,
+  visit: number,
+) {
+  const idempotencyKey = `agat-${createHash("sha256").update(`${instanceOrRunId}:${node.id}:${visit}`).digest("hex")}`;
+  let headers = Object.fromEntries(Object.entries(node.config.headers ?? {}).map(([name, value]) => [
+    name,
+    renderProcessTemplate(value, context),
+  ]));
+  if ((node.config.method ?? "GET") !== "GET") {
+    headers = withHttpHeader(headers, node.config.idempotencyHeader ?? "Idempotency-Key", idempotencyKey);
+  }
+  const activity = {
+    credentialId: node.config.credentialId ?? "",
+    idempotencyHeader: (node.config.method ?? "GET") === "GET"
+      ? ""
+      : node.config.idempotencyHeader ?? "Idempotency-Key",
+    request: {
+      method: node.config.method ?? "GET",
+      url: renderProcessTemplate(node.config.url ?? "", context),
+      headers,
+      body: ["GET", "DELETE"].includes(node.config.method ?? "GET")
+        ? null
+        : renderProcessTemplate(node.config.body ?? "", context),
+      timeoutSeconds: node.config.timeoutSeconds ?? 30,
+    },
+  };
+  return {idempotencyKey, activity};
 }
 
 function unexpiredLeaseDeadline(row: Row | undefined): number | null {
@@ -12314,7 +12354,9 @@ export class AgatStore {
         reportReplayed(this, project, String(source.run_id), String(replay.runId));
         this.addEvent(String(replay.runId), null, null, "info", "process.instance.replayed", `Replay экземпляра ${instanceId}`, {
           sourceInstanceId: instanceId,
+          sourceRunId: source.run_id,
           replayInstanceId: replay.id,
+          replayRunId: replay.runId,
           processVersion: source.process_version,
           mode,
         });
@@ -12376,44 +12418,33 @@ export class AgatStore {
     }
 
     if (node.type === "http") {
-      if (node.config.credentialId && !this.httpCredentialData(node.config.credentialId, project)) {
-        throw new Error("Credentials HTTP-шага не найдены");
-      }
-      const context = { input: testInput, lastOutput: testInput, loopCounts: {} };
-      const created = this.createRun({
-        name: `Тест шага · ${node.name || "HTTP"}`,
-        input: testInput,
-        executionMode: "sequential",
-        priority: 50,
-        approvalRequired: false,
-        agentIds: ["__agat_system__"],
-        resultDestination: "history",
-      }, project);
-      const activity = {
-        credentialId: node.config.credentialId ?? "",
-        request: {
-          method: node.config.method ?? "GET",
-          url: renderProcessTemplate(node.config.url ?? "", context),
-          headers: Object.fromEntries(Object.entries(node.config.headers ?? {}).map(([name, value]) => [
-            name,
-            renderProcessTemplate(value, context),
-          ])),
-          body: ["GET", "DELETE"].includes(node.config.method ?? "GET")
-            ? null
-            : renderProcessTemplate(node.config.body ?? "", context),
-          timeoutSeconds: node.config.timeoutSeconds ?? 30,
-        },
-      };
-      const stage = this.db.prepare("SELECT id FROM stages WHERE run_id = ? ORDER BY position LIMIT 1").get(created.id) as Row;
-      this.db.prepare(`
-        UPDATE stages SET process_node_id = ?, stage_kind = 'http', stage_input = ?, activity_json = ? WHERE id = ?
-      `).run(node.id, testInput, JSON.stringify(activity), String(stage.id));
-      this.addEvent(created.id, String(stage.id), null, "info", "process.node.test.created", `Создан тест HTTP-шага «${node.name}»`, {
-        processNodeId: node.id,
-        method: activity.request.method,
-        urlHost: this.safeUrlHost(activity.request.url),
+      // The worker may be polling a different replica while this test is being created.
+      return this.transaction(() => {
+        if (node.config.credentialId && !this.httpCredentialData(node.config.credentialId, project)) {
+          throw new Error("Credentials HTTP-шага не найдены");
+        }
+        const context = { input: testInput, lastOutput: testInput, loopCounts: {} };
+        const created = this.createRun({
+          name: `Тест шага · ${node.name || "HTTP"}`,
+          input: testInput,
+          executionMode: "sequential",
+          priority: 50,
+          approvalRequired: false,
+          agentIds: ["__agat_system__"],
+          resultDestination: "history",
+        }, project);
+        const {idempotencyKey, activity} = processHttpActivity(node, context, created.id, 1);
+        const stage = this.db.prepare("SELECT id FROM stages WHERE run_id = ? ORDER BY position LIMIT 1").get(created.id) as Row;
+        this.db.prepare(`
+          UPDATE stages SET process_node_id = ?, stage_kind = 'http', stage_input = ?, activity_json = ?, idempotency_key = ? WHERE id = ?
+        `).run(node.id, testInput, JSON.stringify(activity), idempotencyKey, String(stage.id));
+        this.addEvent(created.id, String(stage.id), null, "info", "process.node.test.created", `Создан тест HTTP-шага «${node.name}»`, {
+          processNodeId: node.id,
+          method: activity.request.method,
+          urlHost: this.safeUrlHost(activity.request.url),
+        });
+        return { kind: "queued", runId: created.id, status: created.status, output: "", branch: null };
       });
-      return { kind: "queued", runId: created.id, status: created.status, output: "", branch: null };
     }
 
     if (node.type === "transform") {
@@ -13888,6 +13919,7 @@ export class AgatStore {
             s.stage_kind,
             s.stage_input,
             s.activity_json,
+            s.idempotency_key,
             s.agent_snapshot_json,
             s.routing_json,
             a.id AS agent_id,
@@ -14077,7 +14109,31 @@ export class AgatStore {
       if (sanitization) candidate.run_input = sanitization.sanitizedInput;
       const routingDecision = selectedRouting as ModelRoutingDecision | null;
       const protectedState = candidate.protected_run_id ? this.dataPolicies.get(String(candidate.run_id)) : null;
-      const dataPhase = parseJson<Record<string, unknown>>(candidate.activity_json, {}).dataPhase === "classify" ? "classify" : "answer";
+      const rawActivity = parseJson<Record<string, unknown>>(candidate.activity_json, {});
+      const idempotencyHeader = typeof rawActivity.idempotencyHeader === "string"
+        && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/.test(rawActivity.idempotencyHeader)
+        ? rawActivity.idempotencyHeader
+        : "";
+      // Older standalone tests had no retry key. We cannot know which value,
+      // if any, an earlier worker sent, so never invent one for these attempts.
+      if (candidate.stage_kind === "http" && !candidate.lease_instance_id
+          && (rawActivity.request as {method?: string} | undefined)?.method !== "GET"
+          && (!idempotencyHeader || !candidate.idempotency_key)) {
+        const stoppedAt = nowIso();
+        const claimed = this.db.prepare(`
+          UPDATE stages SET status = 'failed', completed_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'queued'
+        `).run(stoppedAt, stoppedAt, String(candidate.stage_id));
+        if (claimed.changes === 1) {
+          this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?")
+            .run(stoppedAt, stoppedAt, String(candidate.run_id));
+          this.addEvent(String(candidate.run_id), String(candidate.stage_id), null, "error", "stage.failed",
+            "Тест HTTP-шага остановлен. Нет сохранённого ключа повтора. До нового запуска проверьте запись в целевой системе.",
+            {attempt: candidate.attempt, maxAttempts: candidate.max_attempts});
+        }
+        return null;
+      }
+      const dataPhase = rawActivity.dataPhase === "classify" ? "classify" : "answer";
       if (protectedState) this.dataPolicies.block(String(candidate.run_id), null);
       const candidateSnapshot = parseAgentSnapshot(candidate.agent_snapshot_json)
         ?? agentSnapshot({
@@ -14191,7 +14247,6 @@ export class AgatStore {
         knowledge.inputFromLastTransform = true;
         if (!serverModel && !selectedMcpTools.length) this.reportQuestion(candidate, candidateSnapshot, knowledge, context, contextSnapshot);
       }
-      const rawActivity = parseJson<Record<string, unknown>>(candidate.activity_json, {});
       let decisionShadow: DecisionShadowLease | undefined;
       if (candidate.stage_kind === "agent" && rawActivity.decisionShadowConfig && !rawActivity.decisionShadowObservation) {
         const labels = parseJson<Record<string, string>>(node.labels_json, {});
@@ -14234,26 +14289,22 @@ export class AgatStore {
         const request = rawActivity.request && typeof rawActivity.request === "object"
           ? rawActivity.request as Record<string, unknown>
           : {};
-        const headers = request.headers && typeof request.headers === "object" && !Array.isArray(request.headers)
+        let headers = request.headers && typeof request.headers === "object" && !Array.isArray(request.headers)
           ? Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key, String(value)]))
           : {};
         const credentialId = typeof rawActivity.credentialId === "string" ? rawActivity.credentialId : "";
-        const idempotencyHeader = typeof rawActivity.idempotencyHeader === "string"
-          && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/.test(rawActivity.idempotencyHeader)
-          ? rawActivity.idempotencyHeader
-          : "";
         if (credentialId) {
           const credential = this.httpCredentialData(credentialId, String(candidate.project_id));
           if (!credential) throw new Error("Credentials HTTP-шага не найдены");
           if (credential.type === "http_header") {
-            headers[credential.data.headerName!] = credential.data.headerValue!;
+            headers = withHttpHeader(headers, credential.data.headerName!, credential.data.headerValue!);
           } else if (credential.type === "api_key") {
-            headers.Authorization = `Bearer ${credential.data.apiKey!}`;
+            headers = withHttpHeader(headers, "Authorization", `Bearer ${credential.data.apiKey!}`);
           }
         }
         if (idempotencyHeader && typeof candidate.idempotency_key === "string") {
           // Credentials may be rotated after publication; they must never erase the persisted retry key.
-          headers[idempotencyHeader] = candidate.idempotency_key;
+          headers = withHttpHeader(headers, idempotencyHeader, candidate.idempotency_key);
         }
         activity = {
           kind: "http",
@@ -17733,27 +17784,89 @@ export class AgatStore {
     };
   }
 
+  private cancelReplaySiblings(runId: string): void {
+    // The unavailable visit already has its own failed stage. Pending parallel
+    // work was interrupted, not the cause of this failure.
+    const active = this.db.prepare(`
+      SELECT lease_id FROM stages WHERE run_id = ? AND status = 'running' AND lease_id IS NOT NULL
+    `).all(runId);
+    const timestamp = nowIso();
+    this.db.prepare(`
+      UPDATE stages SET status = 'cancelled', node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
+        completed_at = COALESCE(completed_at, ?), updated_at = ?
+      WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval', 'waiting_external')
+    `).run(timestamp, timestamp, runId);
+    for (const stage of active) {
+      this.expireWaitingMcpCallsForLease(String(stage.lease_id), "Безопасный повтор остановлен");
+      this.telemetry.endStage(String(stage.lease_id), {status: "cancelled"});
+    }
+  }
+
+  private recordedReplayToken(token: Row, sourceInstanceId: string): string | null {
+    // A shared node can receive signals in a different order on replay. Match
+    // every fork and edge from the root down, never the order of arrival.
+    const path: Row[] = [];
+    const seen = new Set<string>();
+    let cursor = token;
+    while (cursor.parent_token_id != null) {
+      if (!cursor.fork_node_id || !cursor.branch_edge_id || seen.has(String(cursor.id))) return null;
+      seen.add(String(cursor.id));
+      path.push(cursor);
+      const parent = this.db.prepare(`
+        SELECT id, parent_token_id, fork_node_id, branch_edge_id
+        FROM process_tokens WHERE id = ? AND instance_id = ?
+      `).get(String(cursor.parent_token_id), String(token.instance_id)) as Row | undefined;
+      if (!parent) return null;
+      cursor = parent;
+    }
+    const roots = this.db.prepare(`
+      SELECT id FROM process_tokens WHERE instance_id = ? AND parent_token_id IS NULL LIMIT 2
+    `).all(sourceInstanceId);
+    if (roots.length !== 1) return null;
+    let recorded = String(roots[0]!.id);
+    for (const child of path.reverse()) {
+      // A repeated fork under the same parent does not have a stable sequence
+      // number. Refuse ambiguous paths in either execution.
+      const pair = this.db.prepare(`
+        SELECT id, instance_id FROM process_tokens
+        WHERE fork_node_id = ? AND branch_edge_id = ?
+          AND ((instance_id = ? AND parent_token_id = ?) OR (instance_id = ? AND parent_token_id = ?))
+        LIMIT 3
+      `).all(String(child.fork_node_id), String(child.branch_edge_id), String(token.instance_id),
+        String(child.parent_token_id), sourceInstanceId, recorded);
+      const match = pair.find(row => row.instance_id === sourceInstanceId);
+      if (!match || pair.length !== 2 || !pair.some(row => row.id === child.id)) return null;
+      recorded = String(match.id);
+    }
+    return recorded;
+  }
+
   private safeReplayNodeOutput(
     instance: Row,
     currentRunId: string,
+    token: Row,
     processNodeId: string,
-  ): { output: string; sourceStageId: string } | null {
-    if (instance.replay_mode !== "safe" || typeof instance.replay_of_instance_id !== "string") return null;
-    const source = this.db.prepare(`SELECT run_id FROM process_instances WHERE id = ?`)
-      .get(instance.replay_of_instance_id) as Row | undefined;
-    if (!source) throw new Error("Исходный экземпляр safe replay не найден");
-    const visit = Number((this.db.prepare(`
-      SELECT COUNT(*) AS count FROM stages WHERE run_id = ? AND process_node_id = ?
-    `).get(currentRunId, processNodeId) as Row).count);
-    const stage = this.db.prepare(`
-      SELECT id, output FROM stages
-      WHERE run_id = ? AND process_node_id = ? AND status = 'completed'
+    kind: "http" | "subprocess",
+  ) {
+    const source = typeof instance.replay_of_instance_id === "string"
+      ? this.db.prepare("SELECT run_id FROM process_instances WHERE id = ?").get(instance.replay_of_instance_id)
+      : undefined;
+    const recorded = source ? this.recordedReplayToken(token, String(instance.replay_of_instance_id)) : null;
+    const offset = Number(this.db.prepare(`
+      SELECT COUNT(*) AS count FROM stages WHERE run_id = ? AND process_node_id = ? AND stage_kind = ? AND process_token_id = ?
+    `).get(currentRunId, processNodeId, kind, String(token.id))!.count);
+    // Count every visit in order, then check its outcome. A compensation
+    // references the same node, but can never supply its recorded response.
+    const stage = source && recorded ? this.db.prepare(`
+      SELECT id, CASE WHEN status = 'completed' THEN output END AS output FROM stages
+      WHERE run_id = ? AND process_node_id = ? AND stage_kind = ? AND process_token_id = ?
       ORDER BY position ASC LIMIT 1 OFFSET ?
-    `).get(String(source.run_id), processNodeId, visit) as Row | undefined;
-    if (!stage || typeof stage.output !== "string") {
-      throw new Error(`Safe replay не нашёл записанный результат side effect ${processNodeId}, visit ${visit + 1}`);
-    }
-    return { output: stage.output, sourceStageId: String(stage.id) };
+    `).get(String(source.run_id), processNodeId, kind, recorded, offset) : undefined;
+    return {
+      visit: offset + 1,
+      sourceStageId: stage ? String(stage.id) : null,
+      output: typeof stage?.output === "string" ? stage.output : null,
+    };
   }
 
   private advanceProcessInstance(instanceId: string, initialNodeId: string, lastOutput: string | null): boolean {
@@ -17930,20 +18043,33 @@ export class AgatStore {
           return false;
         }
       }
-      if (node.type === "http") {
-        const replay = this.safeReplayNodeOutput(instance, runId, node.id);
-        if (replay) {
-          this.recordInternalStage(runId, tokenId, node, "http", lastOutput, replay.output);
-          lastOutput = replay.output;
-          this.addEvent(runId, null, null, "info", "process.replay.side_effect_reused", `Replay переиспользовал результат «${node.name}»`, {
-            processInstanceId: instanceId,
-            processNodeId: node.id,
-            sourceStageId: replay.sourceStageId,
-          });
-        } else {
-          this.queueProcessHttp(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount, expressionContext());
+      if (node.type === "http" || node.type === "subprocess") {
+        if (instance.replay_mode !== "safe") {
+          if (node.type === "http") {
+            this.queueProcessHttp(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount, expressionContext());
+          } else {
+            this.queueProcessSubprocess(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount, expressionContext());
+          }
           return false;
         }
+        const {output, visit, sourceStageId} = this.safeReplayNodeOutput(instance, runId, token, node.id, node.type);
+        if (output === null) {
+          // Finish normally inside the current transaction so that a previous
+          // worker completion, signal or timer is not rolled back and retried.
+          const message = missingReplayResult[node.type];
+          this.recordInternalStage(runId, tokenId, node, node.type, lastOutput, "", {
+            message, replayMissingResult: node.type, visit, sourceStageId,
+          });
+          this.cancelReplaySiblings(runId);
+          this.failProcessInstance(instanceId, runId, message);
+          return false;
+        }
+        const reused = this.recordInternalStage(runId, tokenId, node, node.type, lastOutput, output);
+        lastOutput = output;
+        this.addEvent(runId, String(reused.id), null, "info", "process.replay.side_effect_reused",
+          `Использован сохранённый результат шага «${node.name}»`, {
+            processInstanceId: instanceId, processNodeId: node.id, visit, sourceStageId,
+          });
       }
       if (node.type === "wait") {
         this.queueProcessWait(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount);
@@ -17956,21 +18082,6 @@ export class AgatStore {
       if (node.type === "signal") {
         this.queueProcessSignal(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount, expressionContext());
         return false;
-      }
-      if (node.type === "subprocess") {
-        const replay = this.safeReplayNodeOutput(instance, runId, node.id);
-        if (replay) {
-          this.recordInternalStage(runId, tokenId, node, "subprocess", lastOutput, replay.output);
-          lastOutput = replay.output;
-          this.addEvent(runId, null, null, "info", "process.replay.side_effect_reused", `Replay переиспользовал subprocess «${node.name}»`, {
-            processInstanceId: instanceId,
-            processNodeId: node.id,
-            sourceStageId: replay.sourceStageId,
-          });
-        } else {
-          this.queueProcessSubprocess(instanceId, tokenId, runId, node, lastOutput, loopCounts, transitionCount, expressionContext());
-          return false;
-        }
       }
       if (node.type === "transform") {
         const output = renderProcessTemplate(node.config.template ?? "", expressionContext());
@@ -18343,9 +18454,11 @@ export class AgatStore {
     kind: "transform" | "artifact" | "http" | "subprocess" | "data_sanitization",
     input: string | null,
     output: string,
-    failure?: string,
+    failure?: string | {message: string; replayMissingResult: "http" | "subprocess"; visit: number; sourceStageId: string | null},
     activity?: Record<string, unknown>,
   ): Row {
+    const replay = typeof failure === "object" ? failure : null;
+    const reason = typeof failure === "string" ? failure : replay?.message;
     const position = this.nextStagePosition(runId);
     const timestamp = nowIso();
     const stageId = randomUUID();
@@ -18355,13 +18468,15 @@ export class AgatStore {
         process_node_id, process_token_id, stage_kind, stage_input, created_at, updated_at, started_at, completed_at, activity_json
       ) VALUES (?, ?, '__agat_system__', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(stageId, runId, position, failure ? "failed" : "completed", output, node.id, tokenId, kind, input,
-      timestamp, timestamp, timestamp, timestamp, failure ? JSON.stringify({ error: failure }) : activity ? JSON.stringify(activity) : null);
-    this.addEvent(runId, stageId, null, failure ? "error" : "info", failure ? "stage.failed" : "stage.completed", `Шаг «${node.name}»: ${failure ? "ошибка" : "завершён"}`, {
+      timestamp, timestamp, timestamp, timestamp, failure ? JSON.stringify({ error: reason }) : activity ? JSON.stringify(activity) : null);
+    this.addEvent(runId, stageId, null, failure ? "error" : "info", failure ? "stage.failed" : "stage.completed",
+      replay?.message ?? `Шаг «${node.name}»: ${failure ? "ошибка" : "завершён"}`, {
       kind: "output",
       processNodeId: node.id,
       stageKind: kind,
       outputCharacters: output.length,
-      ...(failure ? { error: failure } : {}),
+      ...(failure ? { error: reason } : {}),
+      ...(replay ? {replayMissingResult: replay.replayMissingResult, visit: replay.visit, sourceStageId: replay.sourceStageId} : {}),
       ...(activity?.sanitization ? { sanitization: activity.sanitization } : {}),
     });
     return {
@@ -18409,29 +18524,7 @@ export class AgatStore {
     const visit = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM stages WHERE run_id = ? AND process_node_id = ?
     `).get(runId, node.id) as Row).count) + 1;
-    const idempotencyKey = `agat-${createHash("sha256").update(`${instanceId}:${node.id}:${visit}`).digest("hex")}`;
-    const headers = Object.fromEntries(Object.entries(node.config.headers ?? {}).map(([name, value]) => [
-      name,
-      renderProcessTemplate(value, context),
-    ]));
-    if ((node.config.method ?? "GET") !== "GET") {
-      headers[node.config.idempotencyHeader ?? "Idempotency-Key"] = idempotencyKey;
-    }
-    const activity = {
-      credentialId: node.config.credentialId ?? "",
-      idempotencyHeader: (node.config.method ?? "GET") === "GET"
-        ? ""
-        : node.config.idempotencyHeader ?? "Idempotency-Key",
-      request: {
-        method: node.config.method ?? "GET",
-        url: renderProcessTemplate(node.config.url ?? "", context),
-        headers,
-        body: ["GET", "DELETE"].includes(node.config.method ?? "GET")
-          ? null
-          : renderProcessTemplate(node.config.body ?? "", context),
-        timeoutSeconds: node.config.timeoutSeconds ?? 30,
-      },
-    };
+    const {idempotencyKey, activity} = processHttpActivity(node, context, instanceId, visit);
     const timestamp = nowIso();
     const stageId = randomUUID();
     this.db.prepare(`
@@ -18467,11 +18560,11 @@ export class AgatStore {
       ? stage.idempotency_key
       : `agat-${createHash("sha256").update(`${String(instance.id)}:${node.id}:${String(stage.id)}`).digest("hex")}`;
     const compensationKey = `${sourceKey}-compensate`;
-    const headers = Object.fromEntries(Object.entries(compensation.headers).map(([name, value]) => [
+    const rendered = Object.fromEntries(Object.entries(compensation.headers).map(([name, value]) => [
       name,
       renderProcessTemplate(value, context),
     ]));
-    headers[node.config.idempotencyHeader ?? "Idempotency-Key"] = compensationKey;
+    const headers = withHttpHeader(rendered, node.config.idempotencyHeader ?? "Idempotency-Key", compensationKey);
     const activity = {
       credentialId: compensation.credentialId ?? "",
       idempotencyHeader: node.config.idempotencyHeader ?? "Idempotency-Key",

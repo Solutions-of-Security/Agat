@@ -548,6 +548,7 @@ export default function App() {
       const instance = await api.replayProcessInstance(instanceId, mode);
       await refresh();
       if (!routeFromLocation().runId && currentProjectId === activeProjectId()) setSelectedRunId(instance.runId);
+      return instance;
     } finally {
       setBusy(false);
     }

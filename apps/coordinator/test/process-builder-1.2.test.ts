@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -434,6 +437,14 @@ describe("process builder 1.2", () => {
         .get(String(childInstance.id)) as { status: string }).status,
       "cancelled",
     );
+
+    const replay = store.replayProcessInstance(String(parentInstance.id), {mode: "safe"})!;
+    assert.equal(replay.status, "failed");
+    assert.match(String(replay.error), /результат дочернего процесса/);
+    assert.deepEqual(replay.embeddedSubprocesses, []);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS count FROM process_subprocess_links").get()!.count, 1);
+    const stopped = store.listEvents().find(event => event.runId === replay.runId && event.type === "stage.failed");
+    assert.equal(stopped?.data?.replayMissingResult, "subprocess");
   });
 
   it("diffs immutable versions and round-trips BPMN 2.0 extensions", () => {
@@ -516,6 +527,256 @@ describe("process builder 1.2", () => {
     assert.equal(replay.status, "completed");
     assert.equal(replay.replayOfInstanceId, source.id);
     assert.equal(store.leaseNext(workerId), null);
+  });
+
+  it("stops a queued or retried pre-upgrade HTTP test with no stored key, while allowing GET", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    for (const [method, attempt] of [["POST", 0], ["POST", 1], ["GET", 1]] as const) {
+      const {runId} = store.testProcessNode({input: "7", node: node("one", "http", {
+        method, url: "https://example.test/items", headers: {}, body: "{{ input }}",
+      })});
+      const legacy = {credentialId: "", request: {method, url: "https://example.test/items", headers: {},
+        body: method === "GET" ? null : "7", timeoutSeconds: 10}};
+      store.db.prepare("UPDATE stages SET activity_json = ?, idempotency_key = NULL, attempt = ? WHERE run_id = ?")
+        .run(JSON.stringify(legacy), attempt, runId!);
+      const lease = store.leaseNext(worker);
+      if (method === "GET") {
+        assert.equal(lease!.activity?.request.method, "GET");
+        store.completeLease(worker, lease!.leaseId, "ok");
+      } else {
+        assert.equal(lease, null);
+        assert.equal(store.getRun(runId!)!.status, "failed");
+        const failure = store.listEvents().filter(event => event.runId === runId && event.type === "stage.failed");
+        assert.equal(failure.length, 1);
+        assert.match(failure[0]!.message, /ключа.*целевой системе/);
+        assert.equal(store.leaseNext(worker), null);
+      }
+    }
+  });
+
+  it("pins the same retry key for a standalone HTTP node test and keeps GET free of added keys", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const test = (method: "GET" | "DELETE" | "POST") => {
+      const result = store.testProcessNode({input: "7", node: node("one", "http", {
+        method, url: "https://example.test/orders/{{ input }}", headers: {}, idempotencyHeader: "X-Operation",
+        body: "{{ input }}",
+      })});
+      const lease = store.leaseNext(worker)!;
+      assert.equal(lease.run.id, result.runId);
+      assert.equal(lease.activity!.request.method, method);
+      assert.equal(lease.activity!.request.body, method === "POST" ? "7" : null);
+      return lease;
+    };
+    const keys = new Set<string>();
+    for (const method of ["POST", "POST", "DELETE", "GET"] as const) {
+      const lease = test(method);
+      const key = lease.activity!.request.headers["X-Operation"];
+      if (method === "GET") assert.equal(key, undefined);
+      else {
+        assert.match(key ?? "", /^agat-[0-9a-f]{64}$/);
+        keys.add(key!);
+      }
+      assert.equal(store.failLease(worker, lease.leaseId, "Timeout").retrying, true);
+      const retry = store.leaseNext(worker)!;
+      assert.deepEqual(retry.activity!.request, lease.activity!.request);
+      store.completeLease(worker, retry.leaseId, "done");
+    }
+    assert.equal(keys.size, 3);
+  });
+
+  it("keeps one HTTP write and one undo across timeouts, rotation, expired leases and mixed-case headers", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const config = (headerName: string, headerValue: string) => ({
+      type: "http_header" as const, name: "Synthetic request marker", data: {headerName, headerValue},
+    });
+    const id = String(store.createCredential(config("X-Marker", "first")).id);
+    const graph = httpGraph(true);
+    const create = graph.nodes[1]!.config;
+    create.credentialId = id;
+    create.idempotencyHeader = "X-Operation";
+    create.compensation!.headers = {"X-Operation": "placeholder", "x-OPERATION": "second placeholder"};
+    const process = store.createProcess({name: "Delivery", graph});
+    store.publishProcess(String(process.id));
+    const instance = store.startProcess(String(process.id), {input: "same payload"})!;
+    const first = store.leaseNext(worker)!;
+    const key = first.activity!.request.headers["X-Operation"]!;
+    assert.match(key, /^agat-[a-f0-9]{64}$/);
+    assert.equal(first.activity!.request.headers["X-Marker"], "first");
+    assert.equal(store.failLease(worker, first.leaseId, "Timeout after delivery").retrying, true);
+    store.updateCredential(id, config("x-OPERATION", "rotated"));
+    const retry = store.leaseNext(worker)!;
+    store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run("2000-01-01T00:00:00.000Z", retry.leaseId);
+    store.updateCredential(id, config("X-operation", "rotated again"));
+    const last = store.leaseNext(worker)!;
+    assert.notEqual(last.leaseId, retry.leaseId);
+    assert.throws(() => store.completeLease(worker, retry.leaseId, "obsolete"), /аренда/);
+    store.completeLease(worker, last.leaseId, '{"order":8}');
+    const next = store.leaseNext(worker)!;
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(next.leaseId);
+    assert.equal(store.failLease(worker, next.leaseId, "Other step failed").retrying, false);
+    const undo = store.leaseNext(worker)!;
+    assert.equal(store.failLease(worker, undo.leaseId, "Timeout after undo").retrying, true);
+    const repeatUndo = store.leaseNext(worker)!;
+    store.completeLease(worker, repeatUndo.leaseId, "undone");
+
+    // Let the actual worker form each urllib Request. A simulated recipient
+    // records its first write per key and loses the response, without network I/O.
+    const requests = [first, retry, last, undo, repeatUndo].map(lease => lease.activity!.request);
+    const received = JSON.parse(execFileSync("python3", ["-c", `
+import json, socket, sys
+from unittest.mock import patch
+import web_tools
+records = {}
+attempts = []
+def receive(req, timeout):
+    key = req.get_header("X-operation")
+    body = (req.get_method(), req.full_url, req.data.decode())
+    assert records.setdefault(key, body) == body
+    attempts.append(key)
+    raise TimeoutError()
+with patch("web_tools.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]), \\
+     patch("web_tools.urllib.request.build_opener") as opener:
+    opener.return_value.open.side_effect = receive
+    for item in json.load(sys.stdin):
+        try:
+            web_tools.execute_http_activity(item)
+        except TimeoutError:
+            pass
+print(json.dumps({"attempts": attempts, "writes": len(records)}))
+`], {cwd: fileURLToPath(new URL("../../../workers/", import.meta.url)), input: JSON.stringify(requests), encoding: "utf8"}));
+    assert.deepEqual(received, {attempts: [key, key, key, key + "-compensate", key + "-compensate"], writes: 2});
+    for (const request of requests) {
+      assert.deepEqual(Object.keys(request.headers).filter(name => name.toLowerCase() === "x-operation"), ["X-Operation"]);
+    }
+    assert.equal(store.getProcessInstance(String(instance.id))!.status, "failed");
+  });
+
+  it("never substitutes a completed compensation for a missing HTTP result on a later safe replay visit", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const graph = httpGraph(true);
+    graph.nodes[2] = node("loop", "loop", {
+      condition: {source: "last_output", operator: "contains", value: "repeat", caseSensitive: false}, maxIterations: 2,
+    });
+    graph.edges = [
+      {id: "first", source: "start", target: "create", branch: "default"},
+      {id: "check", source: "create", target: "loop", branch: "default"},
+      {id: "again", source: "loop", target: "create", branch: "repeat"},
+      {id: "stop", source: "loop", target: "end", branch: "exit"},
+    ];
+    const process = store.createProcess({name: "Revisit", graph});
+    store.publishProcess(String(process.id));
+    const source = store.startProcess(String(process.id), {input: "request"})!;
+    const one = store.leaseNext(worker)!;
+    store.completeLease(worker, one.leaseId, "repeat");
+    const two = store.leaseNext(worker)!;
+    assert.notEqual(two.activity!.request.headers["Idempotency-Key"], one.activity!.request.headers["Idempotency-Key"]);
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(two.leaseId);
+    assert.equal(store.failLease(worker, two.leaseId, "Timeout").retrying, false);
+    const undo = store.leaseNext(worker)!;
+    assert.equal(undo.activity!.request.url, "https://example.test/orders/undo");
+    store.completeLease(worker, undo.leaseId, "undo result");
+    assert.equal(store.getProcessInstance(String(source.id))!.status, "failed");
+
+    const safe = store.replayProcessInstance(String(source.id), {mode: "safe"})!;
+    assert.equal(safe.status, "failed");
+    assert.match(String(safe.error), /Безопасный повтор остановлен/);
+    const stages = store.db.prepare("SELECT stage_kind, status, output FROM stages WHERE run_id = ? ORDER BY position").all(safe.runId);
+    assert.deepEqual(stages.map(s => [s.stage_kind, s.status, s.output]), [
+      ["http", "completed", "repeat"], ["http", "failed", ""],
+    ]);
+    const events = store.listEvents().filter(e => e.runId === safe.runId);
+    assert.equal(events.filter(e => e.type === "process.replay.side_effect_reused").length, 1);
+    const stopped = events.find(e => e.type === "stage.failed")!;
+    assert.equal(stopped.data?.replayMissingResult, "http");
+    assert.equal(stopped.data?.visit, 2);
+    assert.equal(stopped.data?.sourceStageId, two.stage.id);
+    const audit = events.find(e => e.type === "process.instance.replayed")!;
+    assert.equal(audit.data?.sourceRunId, source.runId);
+    assert.equal(audit.data?.sourceInstanceId, source.id);
+    assert.equal(audit.data?.mode, "safe");
+    assert.equal(store.leaseNext(worker), null);
+  });
+
+  it("keeps the prior agent completion when safe replay reaches an unanswered HTTP step", () => {
+    const store = createStore();
+    const worker = store.registerNode({name: "worker", platform: "test", models: ["writer"]});
+    const agent = store.createAgent({name: "Writer", role: "Role", model: "writer", systemPrompt: "Explain."});
+    const graph = httpGraph(false);
+    graph.nodes.push(node("agent", "agent", {agentId: String(agent.id)}));
+    graph.edges[0]!.target = "agent";
+    graph.edges.push({id: "next", source: "agent", target: "create", branch: "default"});
+    const process = store.createProcess({name: "Prepare and deliver", graph});
+    store.publishProcess(String(process.id));
+    const source = store.startProcess(String(process.id), {input: "request"})!;
+    store.completeLease(worker.id, store.leaseNext(worker.id)!.leaseId, "prepared");
+    const missing = store.leaseNext(worker.id)!;
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(missing.leaseId);
+    store.failLease(worker.id, missing.leaseId, "Timeout");
+
+    const replay = store.replayProcessInstance(String(source.id), {mode: "safe"})!;
+    const next = store.leaseNext(worker.id)!;
+    assert.equal(next.run.id, replay.runId);
+    assert.equal(next.stage.processNodeId, "agent");
+    store.completeLease(worker.id, next.leaseId, "prepared again");
+    assert.equal(store.getProcessInstance(String(replay.id))!.status, "failed");
+    const summary = store.db.prepare("SELECT status, attempt, output FROM stages WHERE run_id = ? ORDER BY position").all(replay.runId);
+    assert.deepEqual(summary.map(s => [s.status, s.attempt, s.output]), [["completed", 1, "prepared again"], ["failed", 0, ""]]);
+    assert.equal(store.leaseNext(worker.id), null);
+    assert.equal(store.listEvents().filter(e => e.runId === replay.runId && e.type === "process.http.queued").length, 0);
+  });
+
+  for (const answered of [true, false]) it("matches a shared HTTP step by parallel branch when signals are reversed (answered=" + answered + ")", () => {
+    const store = createStore();
+    verifyReversedSignals(store, store, "default", registerWorker(store), answered);
+  });
+
+  it("cancels a pending sibling instead of blaming it for the missing safe replay result", () => {
+    const store = createStore();
+    const worker = store.registerNode({name: "worker", platform: "test", models: ["another"]}).id;
+    const agent = store.createAgent({name: "Writer", role: "Check", model: "other", systemPrompt: "Check"});
+    const graph = parallelGraph();
+    graph.nodes[2] = node("left", "agent", {agentId: String(agent.id)});
+    graph.nodes[3] = node("right", "http", {method: "POST", url: "https://example.test/items", headers: {}, body: "{}"});
+    const process = store.createProcess({name: "Siblings", graph});
+    store.publishProcess(String(process.id));
+    const source = store.startProcess(String(process.id), {input: "Test"})!;
+    const lease = store.leaseNext(worker)!;
+    assert.equal(lease.stage.processNodeId, "right");
+    store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(lease.leaseId);
+    store.failLease(worker, lease.leaseId, "Timeout");
+    const replay = store.replayProcessInstance(String(source.id), {mode: "safe"})!;
+    const stages = store.db.prepare("SELECT process_node_id, status, attempt FROM stages WHERE run_id = ? ORDER BY position").all(replay.runId);
+    assert.deepEqual(stages.map(s => [s.process_node_id, s.status, s.attempt]), [["left", "cancelled", 0], ["right", "failed", 0]]);
+    assert.equal(store.leaseNext(worker), null);
+  });
+
+  it("stops safe replay when a repeated fork has two candidates for the same branch", () => {
+    const store = createStore();
+    const worker = registerWorker(store);
+    const graph = parallelGraph();
+    graph.nodes[2] = node("left", "http", {method: "POST", url: "https://example.test/items", headers: {}, body: "{}"});
+    graph.nodes.push(node("loop", "loop", {
+      condition: {source: "last_output", operator: "always", value: "", caseSensitive: false}, maxIterations: 1,
+    }));
+    graph.edges.find(edge => edge.source === "join")!.target = "loop";
+    graph.edges.push(
+      {id: "repeat", source: "loop", target: "fork", branch: "repeat"},
+      {id: "exit", source: "loop", target: "end", branch: "exit"},
+    );
+    const process = store.createProcess({name: "Two forks", graph});
+    store.publishProcess(String(process.id));
+    const source = store.startProcess(String(process.id), {input: "request"})!;
+    for (const output of ["alpha", "beta"]) store.completeLease(worker, store.leaseNext(worker)!.leaseId, output);
+    assert.equal(store.getProcessInstance(String(source.id))!.status, "completed");
+    const replay = store.replayProcessInstance(String(source.id), {mode: "safe"})!;
+    assert.equal(replay.status, "failed");
+    assert.match(String(replay.error), /однозначно сопоставить/);
+    assert.equal(store.listEvents().filter(e => e.runId === replay.runId && e.type === "process.replay.side_effect_reused").length, 0);
+    assert.equal(store.leaseNext(worker), null);
   });
 
   it("runs compensations in reverse order and keeps their calls idempotent", () => {

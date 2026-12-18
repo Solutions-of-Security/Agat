@@ -1,4 +1,5 @@
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { missingReplayResult } from "../../../coordinator/src/replay-result";
 import type { ProcessInstance, RunStatus } from "../types";
 import { Icon } from "./Icon";
 
@@ -15,16 +16,11 @@ const statusLabels: Record<RunStatus, string> = {
 
 function shortInstanceId(instance: ProcessInstance): string {
   const date = new Date(instance.createdAt);
-  const timestamp = Number.isNaN(date.getTime())
-    ? instance.id.slice(0, 8)
-    : date.toLocaleString("ru-RU", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).replace(/[.,: ]/g, "");
-  return `${instance.processName.slice(0, 4).toLocaleLowerCase("ru")}-${timestamp}`;
+  if (Number.isNaN(date.getTime())) return instance.id.slice(0, 8);
+  const timestamp = date.toLocaleString("ru-RU", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  });
+  return instance.id.slice(0, 6) + " · " + timestamp;
 }
 
 function duration(instance: ProcessInstance): string {
@@ -49,7 +45,7 @@ interface ProcessInstancesProps {
   onSelect?: (instance: ProcessInstance) => void;
   onOpenRun: (runId: string) => void;
   onCancel: (instanceId: string) => void;
-  onReplay: (instanceId: string, mode: "safe" | "live") => Promise<void>;
+  onReplay: (instanceId: string, mode: "safe" | "live") => Promise<ProcessInstance>;
 }
 
 export function ProcessInstances({
@@ -63,10 +59,25 @@ export function ProcessInstances({
 }: ProcessInstancesProps) {
   const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
   const failureId = useId();
+  const stoppedNote = useRef<HTMLDivElement>(null);
+  const [justStopped, setJustStopped] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!justStopped || !stoppedNote.current) return;
+    if (document.activeElement === document.body) {
+      stoppedNote.current.focus({preventScroll: true});
+      stoppedNote.current.scrollIntoView({behavior: "instant", block: "center"});
+    }
+    setJustStopped(null);
+  }, [justStopped, instances]);
+
   async function repeat(id: string) {
     setFailure(null);
+    setJustStopped(null);
     try {
-      await onReplay(id, "safe");
+      const replay = await onReplay(id, "safe");
+      if (replay.status === "failed" && Object.values(missingReplayResult).some(message => message === replay.error)) {
+        setJustStopped(replay.id);
+      }
     } catch (error) {
       setFailure({id, message: error instanceof Error ? error.message : "Не удалось повторить экземпляр процесса"});
     }
@@ -93,11 +104,16 @@ export function ProcessInstances({
               const cancellable = ["queued", "running", "waiting_approval", "waiting_external"].includes(instance.status);
               const terminal = ["completed", "failed", "cancelled"].includes(instance.status);
               const workflowUrl = temporalWorkflowUrl(instance);
+              const stopped = instance.status === "failed" && instance.replayMode === "safe"
+                ? Object.values(missingReplayResult).find(message => message === instance.error)
+                : undefined;
+              const original = stopped && instances.find(source => source.id === instance.replayOfInstanceId);
+              const stopId = stopped ? failureId + "-" + instance.id : undefined;
               return (
                 <tbody key={instance.id}>
                   <tr className={instance.id === selectedInstanceId ? "is-selected" : ""}>
                     <td>
-                      <button type="button" onClick={() => onSelect ? onSelect(instance) : onOpenRun(instance.runId)}>{shortInstanceId(instance)}</button>
+                      <button type="button" title={instance.id} onClick={() => onSelect ? onSelect(instance) : onOpenRun(instance.runId)}>{shortInstanceId(instance)}</button>
                     </td>
                     <td data-label="Версия" className="mono">v{instance.processVersion}</td>
                     <td data-label="Среда">
@@ -136,17 +152,28 @@ export function ProcessInstances({
                         {terminal && (
                           <button className="row-open" type="button" disabled={busy} onClick={() => void repeat(instance.id)}
                             aria-label="Безопасно повторить экземпляр" title="Безопасно повторить экземпляр"
-                            aria-describedby={failure?.id === instance.id ? failureId : undefined}>
+                            aria-describedby={failure?.id === instance.id ? failureId : stopId}>
                             <Icon name="repeat" size={15} /><span>Повторить</span>
                           </button>
                         )}
                         <button className="row-open" type="button" onClick={() => onOpenRun(instance.runId)}
-                          aria-label="Открыть запуск" title="Открыть запуск">
+                          aria-label="Открыть запуск" title="Открыть запуск" aria-describedby={stopId}>
                           <Icon name="chevron" size={16} /><span>Открыть</span>
                         </button>
                       </span>
                     </td>
                   </tr>
+                  {stopped && (
+                    <tr className="process-replay-error">
+                      <td colSpan={8}>
+                        <div role="note" tabIndex={-1} ref={justStopped === instance.id ? stoppedNote : undefined}>
+                          <span id={stopId}>{stopped}</span>
+                          {original && <button className="button button--secondary" type="button"
+                            onClick={() => onOpenRun(original.runId)}>Открыть исходный запуск</button>}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                   {failure?.id === instance.id && (
                     <tr className="process-replay-error">
                       <td colSpan={8}><div id={failureId} role="alert">{failure.message}</div></td>
