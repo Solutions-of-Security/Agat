@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
 import { documentIndexLabel, knowledgeDocumentHref, readKnowledgeFile } from "../knowledge";
 import type { workspaceCapabilities } from "../navigation";
@@ -6,14 +6,16 @@ import { CollectionDocuments, collectionRevision } from "./CollectionDocuments";
 import { KnowledgeCollectionForm } from "./KnowledgeCollectionForm";
 import { KnowledgeDocumentPreview } from "./KnowledgeDocumentPreview";
 import { DataSanitizationPanel } from "./DataSanitizationPanel";
-import { api } from "../lib/api";
+import { MemoryPanel } from "./MemoryPanel";
+import { api, ApiError } from "../lib/api";
+import type { MemoryTarget } from "../memory";
+import { activeProjectId } from "../lib/auth";
 import type {
   Agent,
   ComputeNode,
   KnowledgeDocument,
   KnowledgeOverview,
   KnowledgeSnapshot,
-  MemoryEntry,
 } from "../types";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
@@ -24,11 +26,11 @@ interface KnowledgePageProps {
   projectId: string;
   agents: Agent[];
   nodes: ComputeNode[];
-  access: Pick<ReturnType<typeof workspaceCapabilities>, "canDesign" | "canCreateRuns" | "canReviewExtraction" | "canExportKnowledge">;
+  access: Pick<ReturnType<typeof workspaceCapabilities>, "canDesign" | "canCreateRuns" | "canReviewExtraction" | "canExportKnowledge" | "canChangeMemory" | "canReadMemoryHistory">;
   onChanged: () => Promise<void>;
 }
 
-type KnowledgeWrite = "collection" | "document" | "memory" | "other";
+type KnowledgeWrite = "collection" | "document" | "memory" | "memory-entry" | "other";
 
 function formatDate(value: string | null): string {
   if (!value) return "без срока";
@@ -69,6 +71,8 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const [createOpen, setCreateOpen] = useState(false);
   const [ingestCollectionId, setIngestCollectionId] = useState<string | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryKind, setMemoryKind] = useState<"working" | "episodic">("working");
+  const [memorySeconds, setMemorySeconds] = useState("86400");
   const [sanitizationOpen, setSanitizationOpen] = useState(false);
   const [documentContent, setDocumentContent] = useState("");
   const [documentName, setDocumentName] = useState("");
@@ -81,14 +85,31 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const [documentMediaType, setDocumentMediaType] = useState("text/plain");
   useRecoveryFocus(recovery.get("collectionId") ? `knowledge-${recovery.get("collectionId")}` : null, snapshot);
 
-  const revision = `${overview.counts.collections}:${overview.counts.documents}:${overview.counts.embeddedChunks}:${overview.counts.pendingJobs}:${overview.counts.activeMemory}:${overview.collections.map(collectionRevision).join(",")}`;
+  const memoryRevision = `${overview.counts.activeMemory}:${overview.memoryRevision ?? ""}`;
+  const loadedMemoryRevision = snapshot && `${snapshot.counts.activeMemory}:${snapshot.memoryRevision ?? ""}`;
+  const expectedRevision = useRef(memoryRevision);
+  useLayoutEffect(() => { expectedRevision.current = memoryRevision; }, [memoryRevision]);
+  const revision = `${overview.counts.collections}:${overview.counts.documents}:${overview.counts.embeddedChunks}:${overview.counts.pendingJobs}:${memoryRevision}:${overview.collections.map(collectionRevision).join(",")}`;
   const embeddingModels = useMemo(
     () => [...new Set(nodes.flatMap((node) => node.embeddingModels))].sort(),
     [nodes],
   );
   const { canDesign: canManage, canCreateRuns: canSaveMemory, canExportKnowledge: canExport } = access;
   const activeRequest = useRef<AbortController | null>(null);
+  const [memoryReadBlocked, setMemoryReadBlocked] = useState(false);
+  const closedMemory = useRef(new Set<string>());
+  const uncertainMemory = useRef(new Map<string, MemoryTarget>());
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      activeRequest.current?.abort();
+    };
+  }, []);
+  const current = useCallback(() => mounted.current && activeProjectId() === projectId, [projectId]);
   const refreshDetailed = useCallback(async () => {
+    if (!current()) return;
     retryWithOverview.current = false;
     activeRequest.current?.abort();
     const controller = new AbortController();
@@ -97,21 +118,45 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     setLoading(true);
     try {
       const next = await api.knowledge(signal);
-      if (signal.aborted) return;
-      setSnapshot(next);
+      if (signal.aborted || !current()) return;
+      let unverified = false;
+      for (const entry of next.memory) {
+        const target = uncertainMemory.current.get(entry.id);
+        if (target) {
+          // A successful read can still be an earlier snapshot. Verify
+          // the immutable version separately after a lost acknowledgement.
+          try {
+            const page = await api.memoryHistory(target, signal);
+            if (signal.aborted || !current()) return;
+            if (page.history.some(row => row.version >= target.version)) closedMemory.current.add(entry.id);
+            uncertainMemory.current.delete(entry.id);
+          } catch {
+            if (signal.aborted || !current()) return;
+            unverified = true;
+            break;
+          }
+        }
+        if (closedMemory.current.has(entry.id)) {
+          unverified = true;
+          break;
+        }
+      }
+      setMemoryReadBlocked(unverified);
+      setSnapshot(unverified ? {...next, memory: []} : next);
+      retryWithOverview.current = unverified || `${next.counts.activeMemory}:${next.memoryRevision ?? ""}` !== expectedRevision.current;
       setSnapshotStale(false);
       setAwaitingSnapshot(false);
       setSnapshotProjectId(projectId);
       setError(null);
     } catch (requestError) {
-      if (signal.aborted) return;
+      if (signal.aborted || !current()) return;
       retryWithOverview.current = true;
       setSnapshotStale(true);
       setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить базу знаний");
     } finally {
       if (!signal.aborted) setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, current]);
 
   useEffect(() => {
     void refreshDetailed();
@@ -125,13 +170,15 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     if (retryWithOverview.current && !awaitingSnapshot) void refreshDetailed();
   }, [overview, refreshDetailed, awaitingSnapshot]);
 
-  async function mutate(kind: KnowledgeWrite, action: () => Promise<unknown>, after?: () => void, onRejected?: (message: string) => void) {
+  async function mutate(kind: KnowledgeWrite, action: () => Promise<unknown>, after?: () => void, onRejected?: (message: string, cause: unknown) => void) {
+    if (!current()) return;
     let saved = false;
     setWriting(kind);
     setError(null);
     setUploadNotice(null);
     try {
       await action();
+      if (!current()) return;
       saved = true;
       // A newer overview can abort our refresh and start another one.
       // Only a successful post-write snapshot makes old actions safe again.
@@ -139,11 +186,12 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
       after?.();
       await Promise.all([refreshDetailed(), onChanged()]);
     } catch (requestError) {
+      if (!current()) return;
       const message = requestError instanceof Error && requestError.message.trim()
         ? requestError.message : "Не удалось выполнить операцию в базе знаний";
       // Refresh failures after a successful write belong to the page. The
       // form has closed and the user should not repeat a committed write.
-      if (!saved && onRejected) onRejected(message);
+      if (!saved && onRejected) onRejected(message, requestError);
       else setError(message);
     } finally {
       setWriting(null);
@@ -274,20 +322,22 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
     void mutate("other", () => api.deleteKnowledgeDocument(document.id));
   }
 
-  async function removeMemory(entry: MemoryEntry) {
-    const memoryKind = entry.kind === "episodic" ? "эпизодическую" : "рабочую";
-    const decision = await requestAction({
-      title: `Удалить ${memoryKind} память?`,
-      description: "Эта запись больше не будет доступна агентам в текущем проекте.",
-      subject: entry.content.slice(0, 120),
-      subjectLabel: "Запись памяти",
-      impact: "Запись и её индекс будут удалены из активной памяти.",
-      recovery: "Содержимое можно сохранить повторно только вручную, если исходный текст остался у оператора.",
-      confirmLabel: "Удалить память",
-      tone: "danger",
+  function mutateMemory(target: MemoryTarget, apply: () => Promise<void>) {
+    if (busy) return;
+    const {id} = target;
+    const hidePrevious = () => setSnapshot(previous => previous && {
+      ...previous,
+      memory: previous.memory.filter(item => item.id !== id),
     });
-    if (!decision.confirmed) return;
-    void mutate("other", () => api.deleteMemory(entry.id));
+    void mutate("memory-entry", apply, () => {
+      closedMemory.current.add(id);
+      hidePrevious();
+    }, (_message, cause) => {
+      if (!(cause instanceof ApiError && [400, 401, 403].includes(cause.status))) uncertainMemory.current.set(id, target);
+      hidePrevious();
+      setMemoryReadBlocked(true);
+      void refreshDetailed();
+    });
   }
 
   async function exportKnowledge() {
@@ -306,6 +356,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
   const data = snapshot && snapshotProjectId === projectId
     ? snapshot
     : { ...overview, documents: [], memory: [] };
+  const memoryUnavailable = memoryReadBlocked || snapshotStale || snapshotProjectId !== projectId || loadedMemoryRevision !== memoryRevision;
   const previewId = recovery.get("documentId");
   const creatingCollection = createOpen && canManage;
   // Worker heartbeats change independently of the document revision. Use the
@@ -326,7 +377,7 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
           <button className="button button--secondary" type="button" disabled={busy || !canExport} onClick={() => void exportKnowledge()}>
             <Icon name="save" size={16} />Экспорт
           </button>
-          <button className="button button--secondary" type="button" disabled={busy || !canSaveMemory} onClick={() => setMemoryOpen((value) => !value)}>
+          <button className="button button--secondary" type="button" disabled={busy || !canSaveMemory} onClick={() => { setMemoryKind("working"); setMemorySeconds("86400"); setMemoryOpen(value => !value); }}>
             <Icon name="plus" size={16} />Память
           </button>
           <button className="button button--primary" type="button" disabled={busy || !canManage} onClick={() => setCreateOpen((value) => !value)}>
@@ -372,16 +423,17 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
           onCreate={(input, onRejected) => void mutate("collection", () => api.createKnowledgeCollection(input), () => setCreateOpen(false), onRejected)} />
       ) : null}
 
-      {memoryOpen ? (
+      {memoryOpen && canSaveMemory ? (
         <form className="knowledge-form" onSubmit={saveMemory}>
-          <header><div><strong>Сохранить память явно</strong><small>Working memory имеет TTL; episodic не истекает и удаляется только вручную</small></div><button className="icon-button" type="button" onClick={() => setMemoryOpen(false)} aria-label="Закрыть"><Icon name="close" /></button></header>
+          <header><div><strong>Новая запись памяти</strong><small>Текст смогут получать агенты в будущих заданиях проекта.</small></div><button className="icon-button" type="button" onClick={() => setMemoryOpen(false)} aria-label="Закрыть"><Icon name="close" /></button></header>
           <div className="knowledge-form__grid">
-            <label className="field"><span>Тип</span><select name="kind" defaultValue="working"><option value="working">Working · с TTL</option><option value="episodic">Episodic · постоянная</option></select></label>
+            <label className="field"><span>Тип</span><select name="kind" value={memoryKind} onChange={event => setMemoryKind(event.target.value === "episodic" ? "episodic" : "working")}><option value="working">Временная запись</option><option value="episodic">Заметка без срока</option></select></label>
             <label className="field"><span>Агент</span><select name="agentId" defaultValue=""><option value="">Все агенты проекта</option>{agents.map((agent) => <option value={agent.id} key={agent.id}>{agent.name}</option>)}</select></label>
-            <label className="field"><span>TTL working memory, сек.</span><input name="ttlSeconds" type="number" min={60} max={2_592_000} defaultValue={86_400} /></label>
+            {memoryKind === "working" ? <label className="field"><span>Срок в секундах</span><input name="ttlSeconds" type="number" required min={60} max={2_592_000} value={memorySeconds} onChange={event => setMemorySeconds(event.target.value)} /></label>
+              : <small>Заметка сохранится до отзыва или удаления.</small>}
           </div>
           <label className="field"><span>Содержимое</span><textarea name="content" rows={4} required maxLength={20_000} placeholder="Проверенный факт, решение оператора или контекст для следующих запусков" /></label>
-          <footer><button className="button button--primary" type="submit" disabled={busy}>{writing === "memory" ? "Сохраняем…" : "Сохранить явно"}</button></footer>
+          <footer><button className="button button--primary" type="submit" disabled={busy}>{writing === "memory" ? "Сохраняем…" : "Сохранить запись"}</button></footer>
         </form>
       ) : null}
 
@@ -484,22 +536,13 @@ export function KnowledgePage({ overview, projectId, agents, nodes, access, onCh
         </section>
       )}
 
-      <section className="knowledge-memory">
-        <header><div><span>MEMORY</span><h2>Управляемая память</h2></div><small>Автоматической вечной памяти нет: episodic записи появляются только после явного сохранения.</small></header>
-        {data.memory.length === 0 ? <p className="knowledge-memory__empty">Активных memory entries нет.</p> : (
-          <div>{data.memory.map((entry) => (
-            <article key={entry.id}>
-              <span className={`memory-kind memory-kind--${entry.kind}`}>{entry.kind}</span>
-              <p>{entry.provenance?.profile === "report-claim.v1" && (
-                <><a href={`#runs/${encodeURIComponent(entry.provenance.runId)}`}
-                  title={`Утверждение ${entry.provenance.claimId} · решение №${entry.provenance.revision} · ${entry.provenance.citations.map(c => c.marker).join(", ")}`}>Из отчёта</a> · </>
-              )}{entry.content}</p>
-              <small>{entry.agentName ?? "Все агенты"} · {entry.expiresAt ? `истекает ${formatDate(entry.expiresAt)}` : "без срока"} · SHA {entry.contentSha256.slice(0, 10)}</small>
-              <button className="icon-button icon-button--danger" type="button" disabled={!canManage || busy} onClick={() => void removeMemory(entry)} aria-label="Удалить memory entry"><Icon name="trash" size={15} /></button>
-            </article>
-          ))}</div>
-        )}
-      </section>
+      <MemoryPanel entries={data.memory} total={data.counts.activeMemory} projectId={projectId}
+        unavailable={memoryUnavailable} refreshing={loading || writing !== null}
+        canDelete={canManage} canChange={access.canChangeMemory} canReadHistory={access.canReadMemoryHistory}
+        busy={busy} onMutate={mutateMemory} onRefresh={() => {
+          void refreshDetailed();
+          void onChanged().catch(() => setError("Не удалось обновить обзор проекта"));
+        }} />
 
       {loading ? <p className="knowledge-loading">Обновляем состояние индексации…</p> : null}
     </main>

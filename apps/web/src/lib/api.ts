@@ -1,3 +1,4 @@
+import {memoryCommand, readHistoryPage, readMemoryReceipt, type MemoryTarget, type MemoryEdit} from "../memory";
 import {readCommandReceipt, readIntentView, type IntentCommand, type IntentTarget} from "../processIntent";
 import type { ApprovalHistoryPage } from "../../../coordinator/src/approval-history-contract";
 import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../reportFacts";
@@ -179,6 +180,26 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
     if (entered) return authorizedFetch(path, init, false, projectId);
   }
   return response;
+}
+
+async function memoryRequest(target: MemoryTarget, suffix: string, init: RequestOptions, status: 200 | 204 = 200) {
+  const checkContext = () => {
+    if (target.projectId !== activeProjectId() || init.signal?.aborted) {
+      throw new DOMException("Запрос к памяти отменён", "AbortError");
+    }
+  };
+  checkContext();
+  try {
+    const response = await authorizedFetch("/knowledge/memory/" + encodeURIComponent(target.id) + suffix, {
+      ...init, checkContext, redirect: "error", cache: "no-store", attemptTimeoutMs: 15_000,
+    }, true, target.projectId);
+    if (response.ok && (response.status !== status || response.redirected || response.headers.has("content-range"))) {
+      throw new Error("Не удалось подтвердить результат. Обновите список записей.");
+    }
+    return await parseResponse<unknown>(response);
+  } finally {
+    checkContext();
+  }
 }
 
 async function request<T>(path: string, init?: RequestOptions, retryAuth = true): Promise<T> {
@@ -402,7 +423,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ model }),
     }),
-  knowledge: (signal?: AbortSignal) => request<KnowledgeSnapshot>("/knowledge", { signal }),
+  knowledge: (signal?: AbortSignal) => request<KnowledgeSnapshot>("/knowledge", { signal, cache: "no-store" }),
   collectionDocuments: (id: string, view: "all" | "attention", cursor: string | undefined, signal: AbortSignal) => {
     const query = new URLSearchParams({view});
     if (cursor) query.set("cursor", cursor);
@@ -446,8 +467,17 @@ export const api = {
     request<ReportFactReceipt>("/knowledge/memory/report-facts", { method: "POST", body: JSON.stringify(payload) }),
   saveMemory: (payload: SaveMemoryRequest) =>
     request<MemoryEntry>("/knowledge/memory", { method: "POST", body: JSON.stringify(payload) }),
-  deleteMemory: (memoryId: string) =>
-    request<void>(`/knowledge/memory/${encodeURIComponent(memoryId)}`, { method: "DELETE" }),
+  changeMemory: async (target: MemoryTarget, edit: MemoryEdit) => {
+    const body = JSON.stringify(memoryCommand(target, edit));
+    return readMemoryReceipt(await memoryRequest(target, "/changes", {method: "POST", body}), target, edit);
+  },
+  memoryHistory: async (target: MemoryTarget, signal: AbortSignal, before?: number) => {
+    const path = "/history" + (before === undefined ? "" : "?before=" + before);
+    return readHistoryPage(await memoryRequest(target, path, {signal}), target, before);
+  },
+  deleteMemory: async (target: MemoryTarget) => {
+    await memoryRequest(target, "", {method: "DELETE"}, 204);
+  },
   exportKnowledge: () => requestBlob("/knowledge/export"),
   createRun: (payload: CreateRunRequest) =>
     request<{ id: string; status: string }>("/runs", {

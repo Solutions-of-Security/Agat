@@ -26,6 +26,7 @@ export interface ActionDialogInput {
 }
 
 export interface ActionDialogRequest {
+  signal?: AbortSignal;
   title: string;
   description: string;
   confirmLabel: string;
@@ -194,10 +195,21 @@ export function ActionDialogProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const requestAction = useCallback<ActionDialogRequester>((request) => new Promise((resolve) => {
-    resolverRef.current?.({ confirmed: false, value: null });
-    resolverRef.current = resolve;
+    const cancelled = {confirmed: false, value: null};
+    const signal = request.signal;
+    if (signal?.aborted) return resolve(cancelled);
+    resolverRef.current?.(cancelled);
+    const abort = () => {
+      if (resolverRef.current === finish) settle(cancelled);
+    };
+    const finish = (result: ActionDialogResult) => {
+      signal?.removeEventListener("abort", abort);
+      resolve(result);
+    };
+    resolverRef.current = finish;
+    signal?.addEventListener("abort", abort, {once: true});
     setActive({ id: nextIdRef.current++, request });
-  }), []);
+  }), [settle]);
 
   useEffect(() => () => {
     resolverRef.current?.({ confirmed: false, value: null });
