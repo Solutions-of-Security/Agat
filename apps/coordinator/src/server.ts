@@ -916,7 +916,19 @@ export function createCoordinatorServer(
         const body = await readJson<DeliverProcessWebhookInput>(request);
         const idempotencyKey = singleHeader(request.headers["idempotency-key"]) ?? null;
         const context = await scenarioContext(request);
-        const result = store.invokeProcessWebhook(publicProcessWebhookId, token, body, idempotencyKey, context);
+        let result: Record<string, unknown> | null;
+        try {
+          result = store.invokeProcessWebhook(publicProcessWebhookId, token, body, idempotencyKey, context);
+        } catch (error) {
+          const code = error instanceof Error && "code" in error ? error.code : undefined;
+          if (["55P03", "57014", "40001", "40P01", "AGAT_COMMIT_UNKNOWN"].includes(String(code))
+              || (error instanceof Error && error.message === "Query read timeout")) {
+            throw new HttpError(503, idempotencyKey?.trim()
+              ? "Не удалось подтвердить приём вебхука. Повторите с тем же Idempotency-Key."
+              : "Не удалось подтвердить приём вебхука. Перед повтором проверьте состояние процесса.");
+          }
+          throw error;
+        }
         if (!result) {
           response.setHeader("www-authenticate", 'Bearer realm="agat-process-webhook"');
           throw new HttpError(401, "Process webhook не найден или token недействителен");
@@ -924,14 +936,14 @@ export function createCoordinatorServer(
         const instance = result.instance && typeof result.instance === "object"
           ? result.instance as Record<string, unknown>
           : null;
-        if (result.kind === "start" && instance && typeof instance.id === "string") {
+        if (result.kind === "start" && result.runUnavailable !== true && instance && typeof instance.id === "string") {
           if (!context.runtime.connected) throw new HttpError(503, "Повторная доставка ожидает подключения к Temporal");
           try {
             await processRuntime.startProcess({
               instanceId: instance.id,
               processId: String(result.processId),
               projectId: String(result.projectId),
-              priority: typeof body.priority === "number" ? body.priority : 50,
+              priority: typeof result.priority === "number" ? result.priority : 50,
             });
           } catch (error) {
             // The idempotency receipt remains retryable: a repeated request starts the same instance.

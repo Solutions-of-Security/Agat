@@ -10945,9 +10945,17 @@ export class AgatStore {
       throw new Error("correlationKey задан некорректно");
     }
     return this.transaction(() => {
-      const webhook = this.db.prepare(`SELECT * FROM process_webhooks WHERE id = ? AND enabled = 1`)
-        .get(webhookId) as Row | undefined;
-      if (!webhook || !tokensEqual(hashToken(token), String(webhook.token_hash))) return null;
+      const lookup = "SELECT * FROM process_webhooks WHERE id = ? AND enabled = 1";
+      const digest = hashToken(token);
+      let webhook = this.db.prepare(lookup).get(webhookId) as Row | undefined;
+      if (!webhook || !tokensEqual(digest, String(webhook.token_hash))) return null;
+      // Authenticate before waiting. Serialize receipt lookup and creation for
+      // this hook only, then check again in case it was rotated or removed.
+      // SQLite acquired its writer lock at BEGIN IMMEDIATE.
+      if (this.stateStoreDriver === "postgresql") {
+        webhook = this.db.prepare(lookup + " FOR UPDATE").get(webhookId) as Row | undefined;
+        if (!webhook || !tokensEqual(digest, String(webhook.token_hash))) return null;
+      }
       const normalizedKey = idempotencyKey?.trim() ?? "";
       if (normalizedKey.length > 200 || /[\u0000-\u001f\u007f]/u.test(normalizedKey)) {
         throw new Error("Idempotency-Key задан некорректно");
@@ -10957,7 +10965,25 @@ export class AgatStore {
         const receipt = this.db.prepare(`
           SELECT response_json FROM process_webhook_receipts WHERE webhook_id = ? AND idempotency_key = ?
         `).get(webhookId, normalizedKey) as Row | undefined;
-        if (receipt) return { ...parseJson<Record<string, unknown>>(receipt.response_json, {}), duplicate: true };
+        if (receipt) {
+          const saved = parseJson<Record<string, unknown>>(receipt.response_json, {});
+          if (saved.kind === "start") {
+            const instance = saved.instance as {id?: string} | undefined;
+            const run = instance?.id ? this.db.prepare(`SELECT r.priority FROM runs r
+              JOIN process_instances pi ON pi.run_id = r.id
+              WHERE pi.id = ? AND pi.process_id = ? AND r.project_id = ?`)
+              .get(instance.id, String(webhook.process_id), String(webhook.project_id)) : undefined;
+            // A retained receipt must not dispatch a deleted instance. Never
+            // infer an unknown historical priority from the retry or a default.
+            if (!run) return { ...saved, duplicate: true, runUnavailable: true };
+            if (saved.priority === undefined) {
+              saved.priority = Number(run.priority);
+              this.db.prepare(`UPDATE process_webhook_receipts SET response_json = ?
+                WHERE webhook_id = ? AND idempotency_key = ?`).run(JSON.stringify(saved), webhookId, normalizedKey);
+            }
+          }
+          return { ...saved, duplicate: true };
+        }
       }
 
       let result: Record<string, unknown>;
@@ -10971,9 +10997,10 @@ export class AgatStore {
         const preflight = this.preflightProcess(processId, { version, trigger: { kind: "webhook", webhookId } }, projectId, context);
         if (!preflight) throw new Error("Процесс webhook не найден");
         if (!preflight.queueable) throw new ScenarioPreflightError(preflight);
+        const priority = clampInteger(input.priority, 0, 100, 50);
         const instance = this.startProcessLocked(
           String(webhook.process_id),
-          { input: processInput, priority: clampInteger(input.priority, 0, 100, 50) },
+          { input: processInput, priority },
           String(webhook.project_id),
           { knowledgeCollectionIds: [], version },
         );
@@ -10983,6 +11010,7 @@ export class AgatStore {
           kind: "start",
           processId: webhook.process_id,
           projectId: webhook.project_id,
+          priority,
           instance,
           duplicate: false,
         };

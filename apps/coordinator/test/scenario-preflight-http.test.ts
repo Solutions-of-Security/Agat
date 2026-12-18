@@ -64,7 +64,7 @@ test("preflight HTTP is project-scoped and read-only; start returns actionable c
   }
 });
 
-test("synchronous completion before Temporal start is never proof of worker participation", async () => {
+test("synchronous completion before Temporal start is never proof of worker participation", async t => {
   const store = new AgatStore(":memory:", {seedDemo: false, temporalProcesses: true, credentialsKey: "only-tests"});
   const runtime = createDatabaseProcessRuntime();
   const baseSnapshot = runtime.snapshot();
@@ -72,9 +72,11 @@ test("synchronous completion before Temporal start is never proof of worker part
   let connected = true;
   runtime.probe = async () => ({...runtime.snapshot(), connected});
   const starts: string[] = [];
+  const priorities: number[] = [];
   let fail = true;
   runtime.startProcess = async input => {
     starts.push(input.instanceId);
+    priorities.push(input.priority);
     if (fail) throw new Error("test startup failure");
   };
   const server = createCoordinatorServer({...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, adminToken: "admin-test",
@@ -105,13 +107,27 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal((await preflight()).scenarioVerified, false);
     const hook = store.createProcessWebhook(id, {kind: "start", name: "Retry"});
     const trigger = {kind: "webhook", webhookId: String(hook.id)};
-    const deliver = () => post("process-webhooks/" + hook.id, {input: "Test"},
+    const deliver = (priority = 80) => post("process-webhooks/" + hook.id, {input: "Test", priority},
       {authorization: "Bearer " + hook.token, "idempotency-key": "same-delivery"});
+    for (const code of ["55P03", "57014", "40P01", "40001", "AGAT_COMMIT_UNKNOWN", null]) {
+      const lock = t.mock.method(store, "invokeProcessWebhook", () => {
+        throw Object.assign(new Error(code ? "private diagnostic" : "Query read timeout"), {code});
+      });
+      try {
+        const rejected = await deliver();
+        assert.equal(rejected.status, 503);
+        const message = await rejected.text();
+        assert.match(message, /тем же Idempotency-Key/);
+        assert.doesNotMatch(message, /private|same-delivery|Query read timeout/);
+      } finally { lock.mock.restore(); }
+    }
+    assert.equal((await post("process-webhooks/" + hook.id, {input: "test"}, {authorization: "Bearer " + hook.token})).status, 400);
     assert.equal((await deliver()).status, 503);
     assert.equal((await preflight(trigger)).scenarioVerified, false);
     fail = false;
-    assert.equal((await deliver()).status, 200);
+    assert.equal((await deliver(1)).status, 200);
     assert.equal(starts.length, 3);
+    assert.deepEqual(priorities.slice(1), [80, 80], "a retry must use the accepted priority even after an ambiguous failure");
     assert.equal(starts[1], starts[2]);
     assert.equal((await preflight(trigger)).scenarioVerified, false, "acceptance is not a terminal observation");
     const tick = (projectId = "default") => post("internal/processes/" + starts[1] + "/tick", {projectId}, {"x-agat-temporal-token": "tick-test"});
@@ -172,6 +188,14 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal(store.listProcessInstances().length, before);
     assert.equal((await get("overview")).processRuntime.connected, true);
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'process.scenario.temporal_observed'").get()?.n, 1);
+    const dispatched = starts.length;
+    store.db.prepare("DELETE FROM runs WHERE id = (SELECT run_id FROM process_instances WHERE id = ?)").run(starts[1]!);
+    const archived = await deliver(1);
+    assert.equal(archived.status, 200);
+    const receipt = await archived.json() as {runUnavailable: boolean; priority: number};
+    assert.equal(receipt.runUnavailable, true);
+    assert.equal(receipt.priority, 80);
+    assert.equal(starts.length, dispatched, "do not dispatch an instance removed by retention");
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

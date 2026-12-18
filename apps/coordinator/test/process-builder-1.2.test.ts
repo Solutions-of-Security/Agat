@@ -196,17 +196,25 @@ describe("process builder 1.2", () => {
       () => store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "x" }, null),
       /Idempotency-Key/,
     );
-    const first = store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "x" }, "request-1")!;
-    const second = store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "changed" }, "request-1")!;
+    const first = store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "x", priority: 79.5 }, "request-1")!;
+    const second = store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "changed", priority: 12 }, "request-1")!;
+    assert.equal(first.priority, 79);
+    assert.equal(second.priority, first.priority);
     const firstInstance = first.instance as Record<string, unknown>;
     const secondInstance = second.instance as Record<string, unknown>;
     assert.equal(second.duplicate, true);
     assert.equal(secondInstance.id, firstInstance.id);
     assert.equal(store.listProcessInstances().length, 1);
+    // An old coordinator persisted no priority, but the run already has it.
+    const legacy = {...first};
+    delete legacy.priority;
+    store.db.prepare("UPDATE process_webhook_receipts SET response_json = ? WHERE webhook_id = ? AND idempotency_key = ?")
+      .run(JSON.stringify(legacy), String(webhook.id), "request-1");
     const rotated = store.rotateProcessWebhook(String(webhook.id))!;
     assert.equal(store.invokeProcessWebhook(String(webhook.id), String(webhook.token), { input: "x" }, "request-1"), null);
     const afterRotation = store.invokeProcessWebhook(String(webhook.id), String(rotated.token), { input: "x" }, "request-1")!;
     assert.equal(afterRotation.duplicate, true);
+    assert.equal(afterRotation.priority, 79);
     assert.equal((afterRotation.instance as Record<string, unknown>).id, firstInstance.id);
     assert.equal(store.listProcessInstances().length, 1);
     assert.throws(
@@ -219,6 +227,19 @@ describe("process builder 1.2", () => {
       /максимум 100000/,
     );
     assert.equal(store.listProcessInstances().length, 1);
+    store.db.prepare("DELETE FROM runs WHERE id = ?").run(String(firstInstance.runId));
+    const afterCleanup = () => store.invokeProcessWebhook(
+      String(webhook.id), String(rotated.token), {input: "changed", priority: 12}, "request-1")!;
+    const saved = afterCleanup();
+    assert.equal(saved.duplicate, true);
+    assert.equal(saved.runUnavailable, true);
+    assert.equal(saved.priority, 79);
+    store.db.prepare("UPDATE process_webhook_receipts SET response_json = ? WHERE webhook_id = ? AND idempotency_key = ?")
+      .run(JSON.stringify(legacy), String(webhook.id), "request-1");
+    const unknown = afterCleanup();
+    assert.equal(unknown.runUnavailable, true);
+    assert.equal(Object.hasOwn(unknown, "priority"), false);
+    assert.equal(store.listProcessInstances().length, 0);
   });
 
   it("pins subprocess versions and clones reusable templates", () => {
