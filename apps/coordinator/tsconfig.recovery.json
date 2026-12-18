@@ -13,6 +13,10 @@
     "test/stage-checkpoints.test.ts",
     "test/process-intent.test.ts",
     "test/process-intent-schema.test.ts",
+    "test/process-intent-journal.test.ts",
+    "test/process-intent-inspector.test.ts",
+    "test/process-intent-lease.test.ts",
+    "test/process-intent-replica.mjs",
     "test/delegation.test.ts",
     "test/a2a-agent.test.ts",
     "test/a2a-interoperability.test.ts"

@@ -25,6 +25,9 @@ import { sanitizeProcessData } from "./process-sanitization.js";
 import { SanitizationInputError } from "./data-sanitization.js";
 import { PostgresDatabaseSync, runWithPostgresSystemScope, type PostgresDatabaseOptions } from "./postgres-database.js";
 import type { DelegationReceipt, DelegationTask } from "./delegation.js";
+import { IntentJournalConflict, ProcessIntentJournal, type IntentReceipt } from "./process-intent-journal.js";
+import { intentCommand } from "./process-intent.js";
+import { ProcessIntentInspector } from "./process-intent-inspector.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
 import type { TeamTerms } from "./team-delegation.js";
 import type { SyncDatabase } from "./sync-database.js";
@@ -787,6 +790,26 @@ function teamProblem(stage: Record<string, unknown>, binding: unknown) {
   if (!(Date.now() < team.deadlineMs)) return "team_expired";
 }
 
+function teamDeadline(startedAt: string, handoffs: number) {
+  return Date.parse(startedAt) + (2 * handoffs + 1) * 900_000;
+}
+
+function checkpointContextDigest(candidate: Record<string, unknown>, processGraph: ProcessGraph | null,
+  contextSnapshot: {agentName: string; output: string}[], candidateSnapshot: AgentExecutionSnapshot,
+  model: string, maxToolRounds: number, modelRouterPolicy: ModelRouterPolicy, offer: string, policyRevision: string) {
+  return sha256Text(canonicalJson({
+    version: 1, project: candidate.project_id, run: candidate.run_id, stage: candidate.stage_id,
+    instance: candidate.lease_instance_id, process: candidate.instance_process_id,
+    processVersion: candidate.instance_process_version, token: candidate.process_token_id,
+    node: candidate.process_node_id, graph: processGraph, replay: candidate.process_replay_mode,
+    runName: candidate.run_name, input: candidate.stage_input ?? candidate.run_input,
+    context: contextSnapshot, agent: candidateSnapshot, model,
+    maxToolRounds, router: modelRouterPolicy,
+    regions: candidate.allowed_regions_json, region: candidate.home_region, domain: candidate.residency_domain,
+    offer, policyRevision,
+  }));
+}
+
 function checkpointRuntime(agent: unknown, worker: unknown): CheckpointConfig | undefined {
   const previous = parseJson<Record<string, unknown> | null>(worker, null);
   if (!previous || !Object.hasOwn(previous, "checkpointWorker")) return;
@@ -1484,6 +1507,8 @@ export class AgatStore {
   private readonly decisionShadowEnabled: boolean;
   private readonly knowledgeSearchMaxCandidates: number;
   private readonly artifactsDir: string;
+  private readonly intentInspector: ProcessIntentInspector;
+  private readonly intents: ProcessIntentJournal;
   private readonly checkpoints: StageCheckpoints;
   private readonly credentialsKey: string;
   private readonly temporalProcesses: boolean;
@@ -1609,6 +1634,9 @@ export class AgatStore {
     this.artifactsDir = path.resolve(options.artifactsDir ?? "./data/artifacts");
     this.credentialsKey = options.credentialsKey ?? "agat-local-credentials-key";
     this.checkpoints = new StageCheckpoints(this.db, this.credentialsKey);
+    this.intents = new ProcessIntentJournal(this.db, this.credentialsKey);
+    this.intentInspector = new ProcessIntentInspector(this.db, this.checkpoints, this.intents,
+      checkpointRuntime, stage => this.intentBindingCurrent(stage));
     this.modelConnections = new ModelConnections(this, options.modelCredentialsKey ?? this.credentialsKey, options.modelEndpoints ?? [], options.modelA2APolicy);
     this.temporalProcesses = options.temporalProcesses ?? false;
     this.edgeChallengeTtlSeconds = Math.max(30, Math.min(600, options.edgeChallengeTtlSeconds ?? 180));
@@ -12749,6 +12777,77 @@ export class AgatStore {
     });
   }
 
+  getProcessIntentReceipt(instanceId: string, commandId: string, projectId = "default") {
+    return this.readSnapshot("Process command", () => {
+      const scope = this.intentInspector.scope(instanceId, normalizeProjectId(projectId));
+      return scope ? this.intents.find(scope, commandId) : null;
+    });
+  }
+
+  private recordIntentEvent(runId: string, r: IntentReceipt) {
+    this.addEvent(runId, r.stageId, null, "info", "process.intent." + r.status,
+      "Изменение хода процесса", {commandId: r.commandId, kind: r.kind, revision: r.revision,
+        expectedRevision: r.expectedRevision, status: r.status, reason: r.reason, checkpointRevision: r.checkpointRevision});
+  }
+
+  commandProcessIntent(instanceId: string, actorSubject: string, input: unknown, projectId = "default") {
+    const project = this.requireProject(projectId);
+    const command = intentCommand(input);
+    let retired: string | undefined;
+    const result = this.transaction(() => {
+      const scope = this.intentInspector.scope(instanceId, project);
+      if (!scope) return null;
+      const outcome = this.intents.record(scope, actorSubject, command,
+        head => this.intentInspector.inspect(scope, command.stageId, head), Date.now,
+        prior => this.recordIntentEvent(scope.runId, prior));
+      if (outcome.duplicate) return outcome;
+      const r = outcome.receipt;
+      if (r.status === "applied" && r.kind === "cancel") {
+        if (!this.cancelProcessInstance(instanceId, project)) throw new IntentJournalConflict();
+      } else if (r.status === "applied" || r.status === "accepted") {
+        const stage = this.db.prepare("SELECT status, lease_id, mcp_lease_json, worker_snapshot_json FROM stages WHERE id = ?")
+          .get(r.stageId);
+        const worker = parseJson<Record<string, unknown> | null>(stage?.worker_snapshot_json, null);
+        if (!worker?.checkpointWorker || r.revision === null) throw new IntentJournalConflict();
+        // Independently remember that this stage must never fall back to
+        // a lease without the accepted intent, even if a journal row is lost.
+        const snapshot = JSON.stringify({...worker, intentRevision: r.revision});
+        if (stage?.status === "running") {
+          if (!stage.lease_id || r.status === "accepted") throw new IntentJournalConflict();
+          retired = String(stage.lease_id);
+          // Retain the original offer digest for future binding checks.
+          // No grant or old lease ID can be used after this transaction.
+          const grant = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
+          const at = nowIso();
+          const released = this.db.prepare(`
+            UPDATE stages SET status = 'queued', node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
+              lease_traceparent = NULL, mcp_lease_json = ?, worker_snapshot_json = ?, updated_at = ?
+            WHERE id = ? AND run_id = ? AND status = 'running' AND lease_id = ? AND lease_expires_at > ?
+          `).run(grant ? JSON.stringify({offerSha256: grant.offerSha256, contracts: {}}) : null,
+            snapshot, at, r.stageId, scope.runId, retired, at);
+          if (Number(released.changes) !== 1) throw new IntentJournalConflict();
+          this.syncProcessAggregateStatus(instanceId);
+        } else {
+          const updated = this.db.prepare(`UPDATE stages SET worker_snapshot_json = ?, updated_at = ?
+            WHERE id = ? AND run_id = ? AND status = 'queued' AND lease_id IS NULL`)
+            .run(snapshot, nowIso(), r.stageId, scope.runId);
+          if (Number(updated.changes) !== 1) throw new IntentJournalConflict();
+        }
+      }
+      this.recordIntentEvent(scope.runId, r);
+      return outcome;
+    }, "read_committed");
+    if (retired) this.telemetry.endStage(retired, {status: "cancelled"});
+    return result;
+  }
+
+  getProcessIntent(instanceId: string, projectId = "default") {
+    return this.readSnapshot("Process intent", () => {
+      const scope = this.intentInspector.scope(instanceId, normalizeProjectId(projectId));
+      return scope ? this.intentInspector.view(scope) : null;
+    });
+  }
+
   getProcessInstance(instanceId: string, projectId = "default"): Record<string, unknown> | null {
     const project = normalizeProjectId(projectId);
     const row = this.db
@@ -12842,8 +12941,9 @@ export class AgatStore {
   cancelProcessInstance(instanceId: string, projectId = "default", temporalOnly = false): boolean {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
-      // Only the serial report workflow has this lock order. External signal
-      // waits and subprocesses take their own locks before a stage.
+      // Serial report workflows and a single enrolled agent take the
+      // stage lock before the instance and tokens. External waits and
+      // subprocesses can have a different order, so do not lock them here.
       const pg = this.stateStoreDriver === "postgresql";
       const candidate = pg && this.db.prepare(`SELECT pi.run_id FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id WHERE pi.id = ? AND p.project_id = ?
@@ -12853,6 +12953,15 @@ export class AgatStore {
         SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
         ORDER BY id FOR UPDATE
       `).all(String(candidate.run_id));
+      if (candidate && !report) this.db.prepare(`
+        SELECT s.id FROM stages s JOIN stage_checkpoints cp ON cp.stage_id = s.id
+        WHERE s.run_id = ? AND s.status IN ('queued', 'running') AND s.stage_kind = 'agent'
+          AND NOT EXISTS (SELECT 1 FROM stages other WHERE other.run_id = s.run_id AND other.id <> s.id
+            AND other.status IN ('queued', 'running', 'waiting_approval', 'waiting_external'))
+          AND NOT EXISTS (SELECT 1 FROM process_tokens pt WHERE pt.instance_id = ?
+            AND pt.status IN ('forked', 'waiting_join'))
+        FOR UPDATE OF s
+      `).get(String(candidate.run_id), instanceId);
       // The winner may have committed while this request waited for a stage.
       const instance = this.db.prepare(`
         SELECT pi.id, pi.run_id, pi.status FROM process_instances pi
@@ -14106,8 +14215,8 @@ export class AgatStore {
       const dueTeamIds = postgres && dueTeams.length ? "SELECT jsonb_array_elements_text(CAST(? AS jsonb))" : "";
       const dueArgs = dueTeamIds ? [JSON.stringify(dueTeams)] : [];
       const constraint = (field: "maxToolRounds" | "fallbackModel" | "teamVersion") => postgres
-        ? "(s.worker_snapshot_json::jsonb -> 'checkpointWorker' ->> '" + field + "')"
-        : "CAST(json_extract(s.worker_snapshot_json, '$.checkpointWorker." + field + "') AS TEXT)";
+        ? "(CASE WHEN pg_input_is_valid(s.worker_snapshot_json, 'jsonb') THEN s.worker_snapshot_json::jsonb -> 'checkpointWorker' ->> '" + field + "' END)"
+        : "(CASE WHEN json_valid(s.worker_snapshot_json) THEN CAST(json_extract(s.worker_snapshot_json, '$.checkpointWorker." + field + "') AS TEXT) END)";
       const candidates = this.db
         .prepare(`
           SELECT
@@ -14162,6 +14271,9 @@ export class AgatStore {
           LEFT JOIN request_data_runs protected ON protected.run_id = r.id
           LEFT JOIN stage_checkpoints cp ON cp.stage_id = s.id
           WHERE s.status = 'queued'
+            AND NOT EXISTS (SELECT 1 FROM process_intent_commands ic
+              WHERE ic.stage_id = s.id AND ic.head = 1
+                ${checkpointWorker?.processIntent === 1 && !hardwareAttestedEdge ? "AND ic.mode <> 'active'" : ""})
             AND s.stage_kind IN ('agent', 'http', 'compensation')
             AND ${serverModel ? "" : "NOT"} (${this.serverModelPredicate()})
             ${checkpointWorker && !hardwareAttestedEdge
@@ -14273,7 +14385,7 @@ export class AgatStore {
             runtime_config_json: row.runtime_config_json,
           }, "migration_backfill");
         const prior = row.checkpoint_stage
-          ? parseJson<{checkpointWorker?: {model?: string}}>(row.previous_worker, {}).checkpointWorker : undefined;
+          ? parseJson<{checkpointWorker?: {model?: string}} | null>(row.previous_worker, null)?.checkpointWorker : undefined;
         const requestedModel = snapshot.model;
         if (protectedState && requestedModel && !routingNodes.some(item => item.models.includes(requestedModel)
           && this.dataPolicies.allowed(String(item.row.id), requestedModel, protectedState, dataPhase === "classify"))) {
@@ -14319,6 +14431,24 @@ export class AgatStore {
         return true;
       });
       if (!candidate) return null;
+      // The candidate query can see the snapshot from before a concurrent
+      // pause. Re-read the journal under the stage lock before claiming.
+      const intentScope = candidate.lease_instance_id && candidate.stage_kind === "agent"
+        ? {instanceId: String(candidate.lease_instance_id), runId: String(candidate.run_id),
+          projectId: String(candidate.project_id)} : null;
+      let invalidIntent = false;
+      let currentIntent;
+      try {
+        currentIntent = intentScope ? this.intents.current(intentScope) : null;
+      } catch (error) {
+        if (!(error instanceof IntentJournalConflict)) throw error;
+        // End this stage via the normal failure path. A damaged head
+        // must not monopolize the candidate page for unrelated work.
+        invalidIntent = true;
+      }
+      const intervention = currentIntent?.state.stageId === candidate.stage_id ? currentIntent : null;
+      if (intervention && (intervention.state.mode !== "active" || checkpointWorker?.processIntent !== 1
+        || hardwareAttestedEdge)) return null;
       const processGraph = candidate.lease_instance_id
         ? parseJson<ProcessGraph>(candidate.process_graph_json, {nodes: [], edges: []}) : null;
       if (processGraph && candidate.stage_kind !== "compensation") {
@@ -14389,20 +14519,8 @@ export class AgatStore {
           verdict: this.dataPolicies.effectiveVerdict(protectedState)! } : {}),
       } : undefined;
       const leaseId = randomUUID();
-      const context = this.db
-        .prepare(`
-          SELECT a.name AS fallback_agent_name, s.agent_snapshot_json, s.output,
-                 s.stage_kind, s.process_token_id, s.position, s.process_node_id, s.agent_id
-          FROM stages s
-          JOIN agents a ON a.id = s.agent_id
-          WHERE s.run_id = ? AND s.position < ? AND s.status = 'completed'
-          ORDER BY s.position
-        `)
-        .all(String(candidate.run_id), Number(candidate.position)) as Row[];
-      const contextSnapshot = (protectedState || sanitization ? [] : context).map((row) => ({
-        agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
-        output: String(row.output ?? ""),
-      }));
+      const context = this.checkpointContextRows(String(candidate.run_id), Number(candidate.position));
+      const contextSnapshot = this.agentContext(protectedState || sanitization ? [] : context);
       const timestamp = nowIso();
       let checkpoint: LeasePayload["checkpoint"];
       let team: TeamTerms | undefined;
@@ -14415,17 +14533,9 @@ export class AgatStore {
           && !knowledge.groups.length && !knowledge.memory.length && !knowledge.memoryLimited
           && !knowledge.embeddingProtection && !serverModel && !hardwareAttestedEdge;
         if (eligible && checkpointWorker) policyRevision = this.checkpointPolicy(String(candidate.run_id));
-        const contextSha256 = eligible && checkpointWorker ? sha256Text(canonicalJson({
-          version: 1, project: candidate.project_id, run: candidate.run_id, stage: candidate.stage_id,
-          instance: candidate.lease_instance_id, process: candidate.instance_process_id,
-          processVersion: candidate.instance_process_version, token: candidate.process_token_id,
-          node: candidate.process_node_id, graph: processGraph, replay: candidate.process_replay_mode,
-          runName: candidate.run_name, input: candidate.stage_input ?? candidate.run_input,
-          context: contextSnapshot, agent: candidateSnapshot, model: selectedModel ?? checkpointWorker.fallbackModel,
-          maxToolRounds: checkpointWorker.maxToolRounds, router: modelRouterPolicy,
-          regions: candidate.allowed_regions_json, region: candidate.home_region, domain: candidate.residency_domain,
-          offer: mcpOfferSha256(selectedMcpTools), policyRevision,
-        })) : null;
+        const contextSha256 = eligible && checkpointWorker ? checkpointContextDigest(
+          candidate, processGraph, contextSnapshot, candidateSnapshot, selectedModel ?? checkpointWorker.fallbackModel,
+          checkpointWorker.maxToolRounds, modelRouterPolicy, mcpOfferSha256(selectedMcpTools), policyRevision!) : null;
         const teamProfile = candidateSnapshot.runtimeConfig;
         const previousWorker = parseJson<{checkpointWorker?: {teamVersion?: number; team?: TeamTerms}} | null>(
           candidate.previous_worker, null)?.checkpointWorker;
@@ -14445,10 +14555,13 @@ export class AgatStore {
           }
           team = {version: 1, contextSha256, profileSha256: teamProfileDigest(teamProfile), stageId: String(candidate.stage_id), runId: String(candidate.run_id),
             projectId: String(candidate.project_id), tokenWindow,
-            deadlineMs: Date.parse(String(candidate.first_start ?? timestamp)) + (2 * teamProfile.maxHandoffs + 1) * 900_000};
+            deadlineMs: teamDeadline(String(candidate.first_start ?? timestamp), teamProfile.maxHandoffs)};
         }
         const binding = team ? teamBinding(team, teamProfile) : contextSha256;
         try {
+          const marker = parseJson<{intentRevision?: number} | null>(candidate.previous_worker, null)?.intentRevision;
+          if (invalidIntent || marker !== intervention?.state.revision ||
+            (intervention && Number(candidate.attempt) >= Number(candidate.max_attempts))) throw new CheckpointConflict();
           const prior = checkpointRuntime(candidate.agent_snapshot_json, candidate.previous_worker);
           // The prior lease independently records enrollment. Do not
           // downgrade to legacy execution if the checkpoint row is lost.
@@ -14458,6 +14571,13 @@ export class AgatStore {
           if (checkpointWorker) {
             checkpoint = this.checkpoints.claim(String(candidate.stage_id), Number(candidate.attempt) + 1, leaseId,
               binding, prior ?? {...candidateSnapshot.runtimeConfig, team});
+          }
+          if (intervention) {
+            const point = intervention.receipt.checkpointRevision;
+            if (!checkpoint || point === null || checkpoint.revision < point ||
+                (intervention.receipt.status === "accepted" && checkpoint.revision !== point)) {
+              throw new CheckpointConflict();
+            }
           }
         } catch (error) {
           if (!(error instanceof CheckpointConflict)) throw error;
@@ -14516,6 +14636,15 @@ export class AgatStore {
           routing: routingDecision,
         },
       );
+      if (intervention && intentScope && checkpoint) {
+        if (intervention.receipt.status === "accepted") {
+          const applied = this.intents.deliver(intentScope, String(candidate.stage_id), intervention.state.revision);
+          this.recordIntentEvent(intentScope.runId, applied);
+        }
+        this.addEvent(intentScope.runId, String(candidate.stage_id), nodeId, "info", "stage.intent",
+          "Исполнителю передана версия цели", {revision: intervention.state.revision,
+            checkpointRevision: checkpoint.revision, attempt: Number(candidate.attempt) + 1});
+      }
       if (checkpoint?.revision) {
         this.addEvent(String(candidate.run_id), String(candidate.stage_id), nodeId, "info", "stage.resumed",
           "Передан сохранённый прогресс этапа", {revision: checkpoint.revision, attempt: Number(candidate.attempt) + 1});
@@ -14681,6 +14810,15 @@ export class AgatStore {
       const finished = checkpoint?.operations.at(-1)?.kind === "finish";
       const grant = mcpLeaseBinding(leaseId, selectedMcpTools);
       if (finished) grant.contracts = {};
+      else if (intervention && Object.keys(intervention.state.guidance).length > 0) {
+        // Changed instructions can change tool arguments. Pin the stricter
+        // vote count on this lease without altering the original offer.
+        selectedMcpTools = selectedMcpTools.map(tool => {
+          if (tool.risk === "read" || tool.requiredApprovals > 0) return tool;
+          grant.contracts[tool.publicName]!.requiredApprovals = 1;
+          return {...tool, policy: "approval", requiredApprovals: 1};
+        });
+      }
       this.db.prepare(`
         UPDATE stages SET lease_traceparent = ?, mcp_lease_json = ?, worker_snapshot_json = ?, routing_json = ? WHERE id = ?
       `).run(
@@ -14693,6 +14831,8 @@ export class AgatStore {
           nodeId,
           nodeName: String(node.name),
           workerVersion: workerVersion.slice(0, 80),
+          ...(intervention ? {intentRevision: intervention.state.revision} : {}),
+          ...(checkpoint ? {checkpointRevision: checkpoint.revision} : {}),
           ...(checkpoint && checkpointWorker ? {checkpointWorker: {model: selectedModel ?? checkpointWorker.fallbackModel,
             fallbackModel: selectedModel ? null : checkpointWorker.fallbackModel,
             maxToolRounds: checkpointWorker.maxToolRounds, ...(team ? {teamVersion: 1, team} : {}), policyRevision}} : {}),
@@ -14752,8 +14892,10 @@ export class AgatStore {
         ...(activity ? { activity } : {}),
         ...(decisionShadow ? { decisionShadow } : {}),
         ...(checkpoint ? { checkpoint } : {}),
+        ...(intervention ? {intent: {version: 1 as const, revision: intervention.state.revision,
+          guidance: intervention.state.guidance}} : {}),
       };
-      });
+      }, "read_committed");
     } catch (error) {
       if (startedLeaseId) {
         this.telemetry.endStage(startedLeaseId, {
@@ -14864,6 +15006,45 @@ export class AgatStore {
     });
   }
 
+  private checkpointContextRows(runId: string, position: number) {
+    return this.db
+      .prepare(`
+        SELECT a.name AS fallback_agent_name, s.agent_snapshot_json, s.output,
+               s.stage_kind, s.process_token_id, s.position, s.process_node_id, s.agent_id
+        FROM stages s
+        JOIN agents a ON a.id = s.agent_id
+        WHERE s.run_id = ? AND s.position < ? AND s.status = 'completed'
+        ORDER BY s.position
+      `)
+      .all(runId, position) as Row[];
+  }
+
+  private agentContext(context: Row[]) {
+    return context.map((row) => ({
+      agentName: parseAgentSnapshot(row.agent_snapshot_json)?.name ?? String(row.fallback_agent_name),
+      output: String(row.output ?? ""),
+    }));
+  }
+
+  private intentBindingCurrent(stage: Record<string, unknown>) {
+    if (!this.checkpointPolicyCurrent(stage)) return false;
+    const worker = parseJson<{checkpointWorker?: {
+      model: string; maxToolRounds: number; policyRevision: string; team?: TeamTerms;
+    }} | null>(stage.worker_snapshot_json, null)?.checkpointWorker;
+    const agent = parseAgentSnapshot(stage.agent_snapshot_json);
+    if (!worker || !agent || !stage.started_at || parseJson<Record<string, unknown> | null>(stage.activity_json, null)?.decisionShadowConfig
+      || this.processSanitizationState(String(stage.run_id))
+      || this.db.prepare("SELECT 1 FROM request_data_runs WHERE run_id = ?").get(String(stage.run_id))) return false;
+    if (worker.team && (agent.runtimeConfig.profile !== "specialist_team_v1" ||
+      worker.team.deadlineMs !== teamDeadline(String(stage.started_at), agent.runtimeConfig.maxHandoffs))) return false;
+    const grant = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
+    const prior = this.checkpointContextRows(String(stage.run_id), Number(stage.position));
+    const digest = checkpointContextDigest(stage, parseJson<ProcessGraph>(stage.process_graph_json,
+      {nodes: [], edges: []}), this.agentContext(prior), agent, worker.model, worker.maxToolRounds,
+      this.getModelRouterPolicy(), grant?.offerSha256 ?? mcpOfferSha256([]), worker.policyRevision);
+    return digest === (worker.team ? worker.team.contextSha256 : stage.binding_sha256);
+  }
+
   private checkpointPolicy(runId: string): string {
     const scope = this.db.prepare(`SELECT r.project_id, r.replay_of_run_id, pi.graph_json, pi.replay_mode AS process_replay_mode,
       p.allowed_regions_json, p.home_region, p.residency_domain FROM runs r JOIN projects p ON p.id = r.project_id
@@ -14931,9 +15112,17 @@ export class AgatStore {
       }
       const {changed, assignment, result} = this.checkpoints.save(String(stage.id), Number(stage.attempt), leaseId, config, write);
       const receipt = {version: 1, operationId: write.operationId, revision: write.revision, ...(assignment ? {assignment} : {})};
-      if (changed) this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "stage.checkpoint",
-        "Прогресс этапа сохранён", {...receipt, kind: write.operation.kind, attempt: Number(stage.attempt),
-          ...(result ? {result} : {})});
+      if (changed) {
+        const worker = parseJson<Record<string, unknown> | null>(stage.worker_snapshot_json, null);
+        if (!worker?.checkpointWorker) throw new CheckpointConflict();
+        const marked = this.db.prepare(`UPDATE stages SET worker_snapshot_json = ?
+          WHERE id = ? AND status = 'running' AND lease_id = ?`)
+          .run(JSON.stringify({...worker, checkpointRevision: write.revision}), String(stage.id), leaseId);
+        if (Number(marked.changes) !== 1) throw new CheckpointConflict();
+        this.addEvent(String(stage.run_id), String(stage.id), nodeId, "info", "stage.checkpoint",
+          "Прогресс этапа сохранён", {...receipt, kind: write.operation.kind, attempt: Number(stage.attempt),
+            ...(result ? {result} : {})});
+      }
       if (!this.checkpointPolicyCurrent(stage) || !(Date.parse(String(stage.lease_expires_at)) > Date.now()) ||
           (config.team && !(Date.now() < config.team.deadlineMs))) {
         throw new CheckpointConflict();
@@ -19598,6 +19787,16 @@ export class AgatStore {
     if (armed > 0 || terminalStatus === "cancelled" ||
         this.db.prepare("SELECT 1 FROM stages WHERE run_id = ? AND status = 'failed' LIMIT 1").get(runId)) {
       this.cancelInterruptedStages(runId);
+    }
+    try {
+      const stopped = this.intents.endPending(instanceId, runId, timestamp);
+      if (stopped) this.recordIntentEvent(runId, stopped);
+    } catch (error) {
+      if (!(error instanceof IntentJournalConflict)) throw error;
+      // Preserve the unreadable receipt for reconciliation without
+      // preventing administrative cancellation or compensation.
+      this.addEvent(runId, null, null, "error", "process.intent.conflict",
+        "Не удалось проверить квитанцию продолжения. Проверьте журнал процесса", {processInstanceId: instanceId});
     }
     if (armed > 0) {
       this.db.prepare(`

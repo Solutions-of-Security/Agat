@@ -12,6 +12,7 @@ export interface CheckpointCapability {
   fallbackModel: string;
   maxToolRounds: number;
   teamAssignments?: 1;
+  processIntent?: 1;
 }
 
 type Read = { kind: "read"; callId: string };
@@ -53,7 +54,8 @@ export function checkpointCapability(value: unknown): CheckpointCapability | und
   if (!record(value) || value.version !== 1 || !nonempty(value.fallbackModel, 256)
     || !Number.isInteger(value.maxToolRounds) || Number(value.maxToolRounds) < 1 || Number(value.maxToolRounds) > 12) return;
   return {version: 1, fallbackModel: value.fallbackModel, maxToolRounds: Number(value.maxToolRounds),
-    ...(value.teamAssignments === 1 ? {teamAssignments: 1} : {})};
+    ...(value.teamAssignments === 1 ? {teamAssignments: 1} : {}),
+    ...(value.processIntent === 1 ? {processIntent: 1} : {})};
 }
 
 function operation(value: unknown): Operation {
@@ -150,7 +152,17 @@ export class StageCheckpoints {
   constructor(private readonly db: SyncDatabase, private readonly key: string) {}
 
   private get(stage: string) {
-    return this.db.prepare("SELECT * FROM stage_checkpoints WHERE stage_id = ?").get(stage);
+    const row = this.db.prepare(`SELECT cp.*, s.worker_snapshot_json
+      FROM stage_checkpoints cp JOIN stages s ON s.id = cp.stage_id WHERE cp.stage_id = ?`).get(stage);
+    if (row) {
+      // A valid but older encrypted row must not erase work committed
+      // later. Pre-upgrade leases gain this marker on their next write.
+      try {
+        const worker = JSON.parse(String(row.worker_snapshot_json)) as {checkpointRevision?: number};
+        check(worker.checkpointRevision === undefined || worker.checkpointRevision === row.revision);
+      } catch { throw new CheckpointConflict(); }
+    }
+    return row;
   }
 
   private decode(row: Row, config: CheckpointConfig): {log: Operation[]; receipts: string[]} {
@@ -197,6 +209,23 @@ export class StageCheckpoints {
     } catch {
       throw new CheckpointConflict();
     }
+  }
+
+  // Verify the same saved work used on claim without starting another
+  // attempt or exposing any tool arguments, results or specialist output.
+  progress(stage: string, attempt: number, lease: string | null, config: CheckpointConfig) {
+    const current = this.get(stage);
+    check(current && Number(current.source_attempt) <= attempt);
+    if (lease && current.source_attempt === attempt) check(current.source_lease_id === lease);
+    const {log, receipts} = this.decode(current, config);
+    const sealed = log.at(-1)?.kind === "finish";
+    if (!sealed) {
+      let index = 0;
+      for (const item of log) {
+        if (item.kind === "read") check(this.read(stage, item).receipt === receipts[index++]);
+      }
+    }
+    return {revision: log.length, sealed, pendingAssignment: log.at(-1)?.kind === "assign"};
   }
 
   claim(stage: string, attempt: number, lease: string, binding: string | null,
