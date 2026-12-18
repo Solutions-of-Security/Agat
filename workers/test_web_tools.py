@@ -351,6 +351,21 @@ class PublicUrlValidationTests(unittest.TestCase):
             "https://example.com/docs?q=1",
         )
 
+    def test_http_activity_preserves_configured_headers_regardless_of_case(self) -> None:
+        with patch("web_tools.socket.getaddrinfo") as resolve, patch("web_tools.urllib.request.build_opener") as opener:
+            resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+            send = opener.return_value.open
+            send.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                execute_http_activity({
+                    "method": "POST",
+                    "url": "https://example.com/items",
+                    "headers": {"aCCepT": "application/xml", "user-agent": "custom-client"},
+                })
+            request = send.call_args.args[0]
+            self.assertEqual(request.get_header("Accept"), "application/xml")
+            self.assertEqual(request.get_header("User-agent"), "custom-client")
+
     def test_http_activity_reuses_ssrf_guard_and_rejects_transport_headers(self) -> None:
         with patch("web_tools.socket.getaddrinfo") as resolve:
             resolve.return_value = [

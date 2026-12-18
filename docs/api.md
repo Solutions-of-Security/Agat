@@ -731,7 +731,9 @@ Content-Type: application/json
 
 Для ветвления по ответу используйте `condition: { "source": "json", "path": "form.decision", "operator": "equals", "value": "Доработать", "caseSensitive": false }`. В `loop` это условие выбирает `repeat` до лимита `maxIterations` (1–50), затем `exit`. `operator: "always"` задаёт фиксированное число переходов по `repeat`. Публикация отклоняет циклы, которые обходят ограниченный `repeat`, и ветки повторения без пути обратно к своему `loop`.
 
-`POST /process-instances/:id/replay` принимает `{ "mode": "safe" | "live", "priority"?: 0..100 }`. Diff принимает `from`/`to` как номер либо `draft`. BPMN import принимает XML body до 1 MiB; export возвращает attachment `application/xml`. Полный контракт и security invariants: [Process Builder 1.2](./process-builder-1.2.md).
+`POST /process-instances/:id/replay` принимает `{ "mode": "safe" | "live", "priority"?: 0..100 }`. HTTP 201 означает создание экземпляра. Проверьте `status`. Если в режиме `safe` сразу не найден результат HTTP-шага или дочернего процесса, новый экземпляр уже может быть в состоянии `failed`. См. [правила повтора](./processes.md#безопасный-повтор-процесса).
+
+Diff принимает `from`/`to` как номер либо `draft`. BPMN import принимает XML body до 1 MiB; export возвращает attachment `application/xml`. Полный контракт и security invariants: [Process Builder 1.2](./process-builder-1.2.md).
 
 ## Native edge enrollment и control
 

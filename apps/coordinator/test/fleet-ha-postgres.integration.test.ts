@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -1557,6 +1558,111 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("matches safe replay to the correct branch across replicas even when signals are reversed", () => {
+    const project = "branch-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-http-branch-"));
+    const first = store(project + "-a", dir), second = store(project + "-b", dir);
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      workerId = first.registerNode({enrollmentToken: "test", platform: "test", name: project, models: [],
+        region: cellRegion, residencyDomain: cellResidencyDomain}).id;
+      for (const answered of [true, false]) verifyReversedSignals(first, second, project, workerId, answered);
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      first.close(); second.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("preserves the queued HTTP key across credential rotation and a retry on another replica", () => {
+    const project = "retry-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-http-retry-"));
+    const credentialsKey = randomUUID();
+    const first = new AgatStore(":postgresql:", {...storeOptions(project + "-a", dir), credentialsKey});
+    const second = new AgatStore(":postgresql:", {...storeOptions(project + "-b", dir), credentialsKey});
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const worker = first.registerNode({enrollmentToken: "test", platform: "test", name: project, models: [],
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      const marker = (headerName: string) => ({name: "Marker", type: "http_header" as const, data: {headerName, headerValue: "fixture"}});
+      const credentialId = String(first.createCredential(marker("X-Marker"), project).id);
+      const position = {x: 0, y: 0};
+      const nodes = [
+        {id: "start", type: "start" as const, name: "Start", position, config: {}},
+        {id: "write", type: "http" as const, name: "Create", position, config: {
+          method: "POST" as const, url: "https://example.test/orders", headers: {}, body: "{{ input }}", timeoutSeconds: 10, credentialId,
+        }},
+        {id: "end", type: "end" as const, name: "End", position, config: {}},
+      ];
+      const edges = nodes.slice(1).map(({id}, i) => ({id: "e" + i, source: nodes[i]!.id, target: id, branch: "default" as const}));
+      const process = first.createProcess({name: project, graph: {nodes, edges}}, project);
+      first.publishProcess(String(process.id), project);
+      const instance = first.startProcess(String(process.id), {input: "order-8"}, project)!;
+      const initial = first.leaseNext(worker.id)!;
+      assert.equal(initial.run.id, instance.runId);
+      const key = initial.activity!.request.headers["Idempotency-Key"];
+      assert.match(key ?? "", /^agat-[a-f0-9]{64}$/);
+      assert.equal(first.failLease(worker.id, initial.leaseId, "Timeout after delivery").retrying, true);
+      // Earlier coordinators could persist an alias after the canonical header.
+      const row = second.db.prepare("SELECT id, activity_json FROM stages WHERE run_id = ? AND stage_kind = 'http'").get(instance.runId)!;
+      const activity = JSON.parse(String(row.activity_json));
+      activity.request.headers["idempotency-KEY"] = "old alias";
+      second.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?").run(JSON.stringify(activity), row.id);
+      second.updateCredential(credentialId, marker("IDEMPOTENCY-key"), project);
+      const retried = second.leaseNext(worker.id)!;
+      assert.equal(retried.run.id, initial.run.id);
+      assert.deepEqual(retried.activity!.request.headers, {"Idempotency-Key": key});
+      assert.equal(retried.activity!.request.body, "order-8");
+      second.completeLease(worker.id, retried.leaseId, "order accepted");
+      const replay = first.replayProcessInstance(String(instance.id), {mode: "safe"}, project)!;
+      assert.equal(replay.status, "completed");
+      assert.equal(replay.replayOfInstanceId, instance.id);
+      assert.equal(second.leaseNext(worker.id), null);
+
+      const live = first.replayProcessInstance(String(instance.id), {mode: "live"}, project)!;
+      const uncertain = second.leaseNext(worker.id)!;
+      assert.notEqual(uncertain.activity!.request.headers["Idempotency-Key"], key);
+      second.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(uncertain.leaseId);
+      assert.equal(second.failLease(worker.id, uncertain.leaseId, "Timeout after delivery").retrying, false);
+      const stopped = first.replayProcessInstance(String(live.id), {mode: "safe"}, project)!;
+      assert.equal(stopped.status, "failed");
+      assert.equal(second.getProcessInstance(String(stopped.id), project)!.replayOfInstanceId, live.id);
+      const audit = second.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'stage.failed'").get(stopped.runId)!;
+      assert.equal(JSON.parse(String(audit.data_json)).sourceStageId, uncertain.stage.id);
+      assert.equal(second.leaseNext(worker.id), null);
+
+      // A separate node test starts as a system stage. Neither this placeholder
+      // nor a request missing its idempotency key may be visible to replica B.
+      const createRun = first.createRun.bind(first);
+      let inspected = false;
+      first.createRun = (...args) => {
+        const created = createRun(...args);
+        assert.equal(second.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(created.id), undefined);
+        inspected = true;
+        return created;
+      };
+      const test = first.testProcessNode({node: nodes[1]!, input: "test order"}, project);
+      assert.ok(inspected);
+      const testLease = second.leaseNext(worker.id)!;
+      assert.equal(testLease.run.id, test.runId);
+      const testKey = testLease.activity!.request.headers["Idempotency-Key"]!;
+      assert.match(testKey, /^agat-[a-f0-9]{64}$/);
+      assert.notEqual(testKey, key);
+      assert.deepEqual(testLease.activity!.request.headers, {"Idempotency-Key": testKey});
+      assert.ok(second.failLease(worker.id, testLease.leaseId, "Timeout").retrying);
+      const repeated = first.leaseNext(worker.id)!;
+      assert.deepEqual(repeated.activity!.request, testLease.activity!.request);
+      first.completeLease(worker.id, repeated.leaseId, "accepted");
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      first.close(); second.close();
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("finishes compensation without fetching an oversized rejected report over a 1 MiB bridge", () => {
     const project = "undo-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-report-undo-"));
@@ -1913,7 +2019,16 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.ok(address && typeof address !== "string");
       await locker.connect();
       owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
-      for (const ttl of ["60", "900"]) {
+      // Warm a transaction-local activity snapshot before either replica
+      // connects, just like a poll that gets ahead of a fresh pool client.
+      // The stage itself is created later by another connection.
+      const begin = "BEGIN ISOLATION LEVEL READ COMMITTED";
+      await locker.query(begin);
+      await locker.query("SELECT count(*) FROM pg_stat_activity");
+      let primed = true;
+      const replicas = ["60", "900"];
+      const applications = replicas.map(ttl => `agat-${project}-${ttl}-system`);
+      for (const ttl of replicas) {
         children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`${project}-${ttl}`, artifacts, {
           AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_APPROVAL_TTL_SECONDS: ttl,
         })));
@@ -1936,13 +2051,25 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return { status: response.status, data: await response.json() };
       };
       const compete = async (tool: string, key: string, values: unknown[], expire = false) => {
-        await locker.query("BEGIN");
-        await locker.query("SELECT id FROM stages WHERE lease_id = $1 FOR UPDATE", [lease.leaseId]);
+        if (!primed) await locker.query(begin);
+        primed = false;
+        const locked = await locker.query("SELECT id FROM stages WHERE lease_id = $1 FOR UPDATE", [lease.leaseId]);
+        assert.equal(locked.rowCount, 1);
         const requests = values.map((args, index) => invoke(index, tool, key, args));
         try {
           await eventually(async () => {
-            const waiting = await locker.query(`SELECT DISTINCT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-              WHERE NOT l.granted AND a.application_name LIKE $1`, [`agat-${project}-%-system`]);
+            // The second session can wait on the first instead of us. Require
+            // a stage claim from each distinct replica in our blocking chain.
+            await locker.query("SELECT pg_stat_clear_snapshot()");
+            const waiting = await locker.query(`WITH RECURSIVE waiters(pid) AS (
+              SELECT pg_backend_pid()
+              UNION
+              SELECT a.pid FROM pg_stat_activity a JOIN waiters w ON w.pid = ANY(pg_blocking_pids(a.pid))
+              WHERE a.application_name = ANY($1::text[])
+            )
+            SELECT DISTINCT a.application_name FROM pg_stat_activity a JOIN waiters USING (pid)
+            WHERE a.pid <> pg_backend_pid() AND a.query LIKE '%FROM stages s%' AND a.query LIKE '%FOR UPDATE OF s%'`,
+            [applications]);
             return waiting.rows.length === requests.length;
           }, "MCP requests did not compete for the same stage");
           if (expire) await locker.query("UPDATE stages SET lease_expires_at = $1 WHERE lease_id = $2",

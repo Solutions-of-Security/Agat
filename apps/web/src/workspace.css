@@ -329,7 +329,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-instances__table { min-width: 740px; font-size: 12px; }
 .process-instances__table th { height: 44px; }
 .process-instances__table td { height: 56px; }
-.process-instances__table td:first-child button { font-size: 12px; }
+.process-instances__table td:first-child > button { font-size: 12px; }
 .process-executions-page .process-instances > header { display: none; }
 .process-instances { container: instances / inline-size; }
 .process-instances__table .run-status { font-size: 12px; }
@@ -342,7 +342,10 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
 .process-instances .row-open:disabled { color: var(--muted); opacity: .6; cursor: default; }
 .process-instances .row-open span { display: none; }
 .process-instances__table .process-replay-error td { height: auto; padding: 0; white-space: normal; }
-.process-replay-error [role=alert] {
+.process-replay-error [role=note] { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.process-replay-error [role=note] > span { flex: 1 1 360px; font-size: 14px; }
+.process-replay-error [role=note] > button { min-height: 44px; max-width: 100%; white-space: normal; scroll-margin-block: 100px; }
+.process-replay-error [role=alert], .process-replay-error [role=note] {
   min-width: 0;
   padding: 12px;
   overflow-wrap: anywhere;
@@ -381,7 +384,7 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
     font-size: 12px;
     margin-bottom: 2px;
   }
-  .process-instances__table td:first-child button {
+  .process-instances__table td:first-child > button {
     display: block;
     min-height: 44px;
     text-align: left;

@@ -291,8 +291,11 @@ def execute_http_activity(request_data: dict[str, Any]) -> tuple[str, dict[str, 
     }
     if len(headers) != len(raw_headers):
         raise WebToolError("HTTP-шаг содержит запрещённый заголовок")
-    headers.setdefault("Accept", "application/json,text/plain,text/html;q=0.9,*/*;q=0.5")
-    headers.setdefault("User-Agent", "AGAT-HTTP-Activity/0.4")
+    supplied = {name.lower() for name in headers}
+    if "accept" not in supplied:
+        headers["Accept"] = "application/json,text/plain,text/html;q=0.9,*/*;q=0.5"
+    if "user-agent" not in supplied:
+        headers["User-Agent"] = "AGAT-HTTP-Activity/0.4"
 
     raw_body = request_data.get("body")
     body = None

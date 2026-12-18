@@ -5361,7 +5361,7 @@ p {
 .process-instances__table th:nth-child(7) { width: 72px; }
 .process-instances__table th:nth-child(8) { width: 34px; }
 .process-instances__table td { height: 42px; padding: 0 8px; overflow: hidden; border-top: 1px solid var(--line-soft); color: var(--muted-strong); text-overflow: ellipsis; white-space: nowrap; }
-.process-instances__table td:first-child button { max-width: 100%; overflow: hidden; color: var(--text); background: transparent; font-family: var(--mono); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.process-instances__table td:first-child > button { max-width: 100%; overflow: hidden; color: var(--text); background: transparent; font-family: var(--mono); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .process-instances__table .run-status { font-size: 8px; }
 .process-instances__table .run-status__dot { width: 6px; height: 6px; }
 .process-runtime { color: var(--muted); font-family: var(--mono); font-size: 8px; }
