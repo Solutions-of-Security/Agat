@@ -87,10 +87,10 @@ export function createKnowledgeCitationResolver(sources: KnowledgeSource[]) {
   };
 }
 
-export function knowledgeReport(output: string, sources: KnowledgeSource[], baseUrl: string): string {
+export function knowledgeReport(output: string, sources: KnowledgeSource[], baseUrl: string, supplement = false): string {
   if (!sources.length) return output;
   const escape = (value: string) => value.replace(/[\\`*_{}\[\]()<>#!|]/g, "\\$&").replace(/[\r\n]+/g, " ");
-  return `${output}\n\n## Источники Knowledge\n\nФрагменты, переданные модели; их связь с выводами требует проверки.\n\n${sources.map((source) => {
+  return `${output}\n\n## ${supplement ? "Все фрагменты, переданные модели" : "Источники Knowledge"}\n\nФрагменты, переданные модели; их связь с выводами требует проверки.\n\n${sources.map((source) => {
     const p = source.provenance;
     return `- [${escape(source.marker)} · ${escape(p.documentName)} · ${knowledgeSourceLocation(source)}](${new URL(knowledgeSourceHref(source), baseUrl).href})\n`
       + `  Этап: ${escape(source.stageId)}; retrieval: ${escape(source.retrievalId)}; символы ${p.charStart}–${p.charEnd}.\n`

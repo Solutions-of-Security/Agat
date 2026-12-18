@@ -3,6 +3,29 @@ import { readFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
+export async function expectDownloadCancelled(page, url, bytes, button, leave) {
+  const held = Promise.withResolvers();
+  await page.route(url, async route => {
+    await held.promise;
+    await route.fulfill({ status: 200, contentType: "application/octet-stream", body: bytes });
+  }, { times: 1 });
+  const names = [];
+  const record = file => names.push(file.suggestedFilename());
+  page.on("download", record);
+  const aborted = page.waitForEvent("requestfailed", { predicate: request => request.url() === url, timeout: 15000 });
+  try {
+    await Promise.all([page.waitForRequest(url, { timeout: 10000 }), button.click()]);
+    await leave();
+    held.resolve();
+    const failed = await aborted;
+    assert.match(failed.failure().errorText, /ERR_ABORTED/);
+    assert.deepEqual(names, []);
+  } finally {
+    held.resolve();
+    page.off("download", record);
+  }
+}
+
 // A real server commits the first POST; only its response is lost in transit.
 export async function exerciseReportDecision({ page, context, base, headers, store, artifact, projectId, screenshotDir, errors }) {
   const endpoint = `${base}api/v1/artifacts/${artifact.id}/decisions`;
@@ -89,9 +112,47 @@ export async function exerciseReportDecision({ page, context, base, headers, sto
   const downloaded = await downloadEvent;
   assert.equal(downloaded.suggestedFilename(), artifact.name);
   assert.equal(createHash("sha256").update(readFileSync(await downloaded.path())).digest("hex"), artifact.sha256);
-  await page.keyboard.press("Escape"); await task.waitFor({ state: "hidden" });
+  await expectDownloadCancelled(page, `${base}api/v1/artifacts/${artifact.id}/download`, readFileSync(await downloaded.path()),
+    task.getByRole("button", { name: "Скачать исходный отчёт", exact: true }), async () => {
+      await page.keyboard.press("Escape");
+      await task.waitFor({ state: "hidden" });
+    });
   await page.waitForFunction(() => document.activeElement?.textContent === "Открыть задачу");
   assert.equal(await review.getByRole("button", { name: "Открыть задачу", exact: true }).evaluate(element => element === document.activeElement), true);
+
+  const openTask = review.getByRole("button", { name: "Открыть задачу", exact: true });
+  await openTask.click();
+  const retryDownload = task.getByRole("button", { name: "Скачать исходный отчёт", exact: true });
+  await retryDownload.waitFor();
+  assert.equal(await retryDownload.isEnabled(), true);
+  await page.keyboard.press("Escape"); await task.waitFor({ state: "hidden" });
+
+  // Retention can run after the file list has loaded. Recheck without a
+  // page reload first, then load a fresh file list with the tombstone.
+  const exports = page.getByRole("group", { name: "Экспорт сохранённого отчёта" });
+  const unavailableFile = page.getByText("Файл отчёта недоступен. Скачивание и экспорт отключены.", { exact: true });
+  const setRetention = store.db.prepare("UPDATE artifacts SET storage_state = ?, deleted_at = ? WHERE id = ?");
+  setRetention.run("deleted", new Date().toISOString(), artifact.id);
+  try {
+    await review.getByRole("button", { name: "Обновить историю", exact: true }).click();
+    await unavailableFile.waitFor();
+    assert.equal(await exports.count(), 0);
+    await page.reload();
+    await unavailableFile.waitFor();
+    await openTask.waitFor();
+    assert.equal(await exports.count(), 0);
+    assert.equal(await review.getByRole("button", { name: "Принять отчёт", exact: true }).isDisabled(), true);
+    await openTask.click();
+    await retryDownload.waitFor();
+    assert.equal(await retryDownload.isDisabled(), true);
+    assert.equal(await task.locator(".report-task__reason").innerText(), reason);
+    await page.keyboard.press("Escape"); await task.waitFor({ state: "hidden" });
+  } finally {
+    setRetention.run("ready", null, artifact.id);
+  }
+  await page.reload();
+  await exports.waitFor();
+  await openTask.waitFor();
 
   // A second client on the same verified local account changes the revision.
   await review.getByRole("button", { name: "Принять отчёт", exact: true }).click();

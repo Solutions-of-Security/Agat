@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMobileLayout } from "../hooks/useMobileLayout";
 import { api, ApiError } from "../lib/api";
 import type { ProcessPackInstallation } from "../processPacks";
 import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
@@ -123,6 +124,7 @@ export function RunsPage({
   const canSetup = mode === "runs" && overview.reportPack === null && (access.canDesign || Boolean(canStart))
     && overview.project?.id === projectId;
   if (setup && (!canSetup || setup !== projectId)) setSetup(null);
+  const mobile = useMobileLayout();
   const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [lookup, setLookup] = useState(false);
@@ -176,6 +178,7 @@ export function RunsPage({
             <button className="button button--secondary" type="button" onClick={onBack}>Все запуски</button>
           </section>
         ) : <RunDetail
+          visible={!mobile || detailOpen}
           projectId={projectId}
           collections={overview.project?.id === projectId ? overview.knowledge.collections : []}
           canManageSources={access.canDesign}

@@ -1,8 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError } from "../lib/api";
 import { correctionTaskBrief, normalizeReviewReason, reportDecisionRequest, verifiedDecisionHistory, verifiedDecisionReceipt, verifiedReworkTask } from "../reportDecisions";
 import type { Artifact, ReportDecisionHistory, ReportDecisionKind, ReportReworkTask, RecordReportDecisionRequest } from "../types";
+import { isArtifactAvailable } from "../reportDownloads";
 import { ModalLayer } from "./ModalLayer";
 import { ReportDecisionBoundary } from "./ReportDecisionBoundary";
 import { ReportFactPicker } from "./ReportFactPicker";
@@ -17,13 +18,15 @@ const stamp = (value: string) => new Date(value).toLocaleString("ru-RU", { dateS
 const sameIntent = (a: RecordReportDecisionRequest, b: RecordReportDecisionRequest) => a.expectedSha256 === b.expectedSha256
   && a.expectedRevision === b.expectedRevision && a.decision === b.decision && a.reason === b.reason;
 
-export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepareEval, onDownloadSource, onReportRun, canSaveReportFacts }: {
+export function ReportDecisionPanel({ artifact, projectId, visible, onSourceState, canReview, canPrepareEval, onDownloadSource, onReportRun, canSaveReportFacts }: {
   canSaveReportFacts?: boolean;
   onReportRun?: (runId: string) => Promise<void>;
-  artifact: Artifact; projectId: string; canReview: boolean; canPrepareEval: boolean; onDownloadSource: () => Promise<void>;
+  artifact: Artifact; projectId: string; canReview: boolean; canPrepareEval: boolean; onDownloadSource: (signal: AbortSignal) => Promise<void>;
+  visible: boolean; onSourceState: (unavailableId: string | null) => void;
 }) {
   const titleId = useId(), reasonId = useId(), taskTitleId = useId();
   const live = useRef(true), pending = useRef<RecordReportDecisionRequest | null>(null);
+  const sourceRequest = useRef<AbortController | null>(null);
   const pageRequest = useRef<AbortController | null>(null);
   const [history, setHistory] = useState<ReportDecisionHistory | null>(null);
   const [loading, setLoading] = useState(true), [readRetry, setReadRetry] = useState(0), [readError, setReadError] = useState<string | null>(null);
@@ -43,12 +46,15 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
     setLoading(true); setReadError(null);
     void api.reportDecisions(artifact.id, null, controller.signal).then(value => {
       const checked = verifiedDecisionHistory(value, artifact);
-      if (!controller.signal.aborted) setHistory(checked);
+      if (!controller.signal.aborted) {
+        setHistory(checked);
+        onSourceState(checked.sourceReady ? null : artifact.id);
+      }
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) { setHistory(null); setReadError(error instanceof Error ? error.message : "Не удалось прочитать решения"); }
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [artifact.id, artifact.sha256, artifact.runId, readRetry]);
+  }, [artifact.id, artifact.sha256, artifact.runId, readRetry, onSourceState]);
 
   useEffect(() => {
     if (!taskId) return;
@@ -63,9 +69,24 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
     return () => controller.abort();
   }, [taskId, taskRetry, artifact.id, artifact.sha256, artifact.runId]);
 
-  const closeTask = useCallback(() => setTaskId(null), []);
+  const cancelDownload = useCallback(() => {
+    sourceRequest.current?.abort();
+    sourceRequest.current = null;
+    setDownloadBusy(false);
+  }, []);
+  const closeTask = useCallback(() => {
+    cancelDownload();
+    setTaskId(null);
+  }, [cancelDownload]);
+  const sourceReady = Boolean(history?.sourceReady) && isArtifactAvailable(artifact);
+  const canDownload = visible && sourceReady && Boolean(task?.sourceAvailable);
+  useLayoutEffect(() => {
+    if (!visible) closeTask();
+    else if (!canDownload) cancelDownload();
+    return () => sourceRequest.current?.abort();
+  }, [visible, canDownload, closeTask, cancelDownload]);
   const latest = history?.decisions[0];
-  const canChoose = canReview && Boolean(history?.sourceReady) && !loading && !busy && !readError && (history?.revision ?? 1000) < 1000;
+  const canChoose = canReview && sourceReady && !loading && !busy && !readError && (history?.revision ?? 1000) < 1000;
   let validation: string | null = null;
   if (draft) try { reportDecisionRequest(artifact, draft.revision, draft.kind, draft.reason, "00000000-0000-4000-8000-000000000000"); }
   catch (error) { validation = error instanceof Error ? error.message : "Проверьте комментарий"; }
@@ -82,7 +103,7 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!draft || !canReview || busy || validation || unchanged || !history?.sourceReady) return;
+    if (!draft || !canReview || busy || validation || unchanged || !sourceReady) return;
     const body = reportDecisionRequest(artifact, draft.revision, draft.kind, draft.reason, crypto.randomUUID());
     if (pending.current && sameIntent(pending.current, body)) body.requestId = pending.current.requestId;
     pending.current = body; setBusy(true); setWriteError(null);
@@ -122,10 +143,19 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
     catch { if (live.current) { setBriefOpen(true); setCopyNotice("Скопируйте текст задания вручную."); window.setTimeout(() => { briefRef.current?.focus(); briefRef.current?.select(); }, 0); } }
   }
   async function sourceDownload() {
+    if (sourceRequest.current || !canDownload) return;
+    const request = new AbortController();
+    sourceRequest.current = request;
     setDownloadBusy(true); setTaskError(null);
-    try { await onDownloadSource(); }
-    catch (error) { if (live.current) setTaskError(error instanceof Error ? error.message : "Не удалось скачать исходный файл"); }
-    finally { if (live.current) setDownloadBusy(false); }
+    try { await onDownloadSource(request.signal); }
+    catch (error) {
+      if (!request.signal.aborted) setTaskError(error instanceof Error ? error.message : "Не удалось скачать исходный файл");
+    } finally {
+      if (!request.signal.aborted) {
+        sourceRequest.current = null;
+        setDownloadBusy(false);
+      }
+    }
   }
 
   return <section className="report-review" aria-labelledby={titleId}>
@@ -135,7 +165,7 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
     </header>
     {readError ? <p role="alert">Не удалось загрузить решения: {readError} <button className="button button--secondary" type="button" onClick={refresh}>Повторить загрузку решений</button></p> : null}
     {loading && history ? <p role="status">Обновляем историю…</p> : null}
-    {history && !history.sourceReady ? <p>Исходный файл сейчас недоступен. История сохранена; новое решение записать нельзя.</p> : null}
+    {history && !sourceReady ? <p>Исходный файл сейчас недоступен. История сохранена; новое решение записать нельзя.</p> : null}
     {history && history.revision >= 1000 ? <p>Для этого файла достигнут предел истории решений.</p> : null}
     {latest ? <p className="report-review__stamp">Решение №{latest.revision} · <time dateTime={latest.createdAt}>{stamp(latest.createdAt)}</time> · {latest.actor}</p> : null}
     {latest?.reason ? <details className="report-review__comment"><summary>Комментарий к решению</summary><p>{latest.reason}</p></details> : null}
@@ -145,10 +175,10 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
       <button className="button button--secondary" type="button" disabled={!canChoose} onClick={() => choose("rework_requested")}>Нужны исправления</button>
     </div> : <p className="report-review__hint">Решение может записать оператор или администратор.</p>}
     {latest?.decision === "accepted" && canReview && canSaveReportFacts ? <ReportFactPicker key={`facts:${latest.id}`} decision={latest} projectId={projectId}
-      disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} /> : null}
+      disabled={!sourceReady || loading || busy || Boolean(draft || readError)} /> : null}
     {latest && onReportRun ? <ReportFollowup key={`followup:${latest.id}`} projectId={projectId} decision={latest}
-      disabled={!history?.sourceReady || loading || busy || Boolean(draft || readError)} onRun={onReportRun} /> : null}
-    {canPrepareEval ? <p><button className="button button--secondary" type="button" disabled={!latest || !history?.sourceReady || loading || busy || Boolean(draft) || Boolean(readError)}
+      disabled={!sourceReady || loading || busy || Boolean(draft || readError)} onRun={onReportRun} /> : null}
+    {canPrepareEval ? <p><button className="button button--secondary" type="button" disabled={!latest || !sourceReady || loading || busy || Boolean(draft) || Boolean(readError)}
       onClick={() => { if (latest) { setEvalBasis(current => current ?? { revision: latest.revision, decisionId: latest.id }); setEvalOpen(true); } }}>В Golden eval</button>
       {!latest && !loading && !readError ? <span className="report-review__hint"> Сначала сохраните решение о результате.</span> : draft ? <span className="report-review__hint"> Сохраните или отмените решение перед передачей примера.</span> : null}</p> : null}
     {draft ? <form className="report-review__form" aria-label={draft.kind === "accepted" ? "Принять отчёт" : "Запрос исправлений"} onSubmit={event => void submit(event)}>
@@ -160,7 +190,7 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
       <small>{draft.reason.length} / 4000</small>
       {validation && draft.reason ? <p role="alert">{validation}</p> : null}
       {unchanged ? <p>Такое решение уже сохранено. Измените комментарий или выберите другое действие.</p> : null}
-      <div className="report-review__actions"><button className="button" type="submit" disabled={busy || Boolean(validation) || unchanged || !canReview || !history?.sourceReady}>{busy ? "Сохраняем…" : uncertain ? "Повторить сохранение" : "Сохранить решение"}</button>
+      <div className="report-review__actions"><button className="button" type="submit" disabled={busy || Boolean(validation) || unchanged || !canReview || !sourceReady}>{busy ? "Сохраняем…" : uncertain ? "Повторить сохранение" : "Сохранить решение"}</button>
         <button className="button button--secondary" type="button" disabled={busy} onClick={cancelDraft}>Отмена</button></div>
     </form> : null}
     {writeError ? <p role="alert">{writeError}</p> : null}{notice ? <p role="status">{notice}</p> : null}
@@ -182,8 +212,8 @@ export function ReportDecisionPanel({ artifact, projectId, canReview, canPrepare
         {task ? <><p className="report-review__status">{task.state === "open" ? "Требуется ручное исправление" : "Запрос заменён более новым решением"}</p>
           <p className="report-task__reason">{task.reason}</p><p>Исходный файл: <strong>{artifact.name}</strong></p>
           <p>Версия процесса: {task.binding.processVersion}. Исправление ещё не выполнено; новый результат требует проверки.</p>
-          {!task.sourceAvailable ? <p>Исходный файл сейчас недоступен.</p> : null}
-          <div className="report-review__actions"><button className="button button--secondary" type="button" disabled={!task.sourceAvailable || downloadBusy} onClick={() => void sourceDownload()}>{downloadBusy ? "Скачиваем…" : "Скачать исходный отчёт"}</button>
+          {!canDownload ? <p>Исходный файл сейчас недоступен.</p> : null}
+          <div className="report-review__actions"><button className="button button--secondary" type="button" disabled={!canDownload || downloadBusy} onClick={() => void sourceDownload()}>{downloadBusy ? "Скачиваем…" : "Скачать исходный отчёт"}</button>
             <button className="button" type="button" disabled={task.state !== "open"} onClick={() => void copyTask()}>Скопировать задание</button>
             <a className="button button--secondary" href={`#runs/${encodeURIComponent(task.runId)}`} onClick={closeTask}>Исходный запуск</a></div>
           <details open={briefOpen} onToggle={event => setBriefOpen(event.currentTarget.open)}><summary>Текст задания для передачи</summary><textarea ref={briefRef} aria-label="Текст задания" readOnly rows={10} value={correctionTaskBrief(task, artifact.name, window.location.origin)} /></details>

@@ -179,8 +179,8 @@ async function request<T>(path: string, init?: RequestOptions, retryAuth = true)
   return parseResponse<T>(response);
 }
 
-async function requestBlob(path: string): Promise<Blob> {
-  const response = await authorizedFetch(path);
+async function requestBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authorizedFetch(path, { signal });
   if (!response.ok) return parseResponse<never>(response);
   return response.blob();
 }
@@ -404,8 +404,8 @@ export const api = {
     }),
   cancelRun: (runId: string) =>
     request<void>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
-  downloadArtifact: (artifactId: string) =>
-    requestBlob(`/artifacts/${encodeURIComponent(artifactId)}/download`),
+  downloadArtifact: (artifactId: string, signal?: AbortSignal) =>
+    requestBlob(`/artifacts/${encodeURIComponent(artifactId)}/download`, signal),
   runArtifacts: (runId: string, signal?: AbortSignal) => request<{ artifacts: import("../types").Artifact[] }>(`/runs/${encodeURIComponent(runId)}/artifacts`, { signal }),
   reportDecisions: (artifactId: string, beforeRevision: number | null = null, signal?: AbortSignal) =>
     request<ReportDecisionHistory>(`/artifacts/${encodeURIComponent(artifactId)}/decisions${beforeRevision === null ? "" : `?beforeRevision=${beforeRevision}`}`, { signal }),
@@ -416,8 +416,8 @@ export const api = {
     request<ReportEvalCandidate>(`/artifacts/${encodeURIComponent(artifactId)}/eval-candidate`, { method: "POST", body: JSON.stringify({ expectedSha256, expectedRevision }), signal }),
   importReportEvalDataset: (artifactId: string, payload: ReportEvalImportRequest) =>
     request<ReportEvalImportReceipt>(`/artifacts/${encodeURIComponent(artifactId)}/eval-dataset`, { method: "POST", body: JSON.stringify(payload) }),
-  exportArtifact: (artifactId: string, payload: { format: "docx" | "pdf"; expectedSha256: string; origin: string }) =>
-    request<{ artifact: import("../types").Artifact; created: boolean }>(`/artifacts/${encodeURIComponent(artifactId)}/export`, { method: "POST", body: JSON.stringify(payload) }),
+  exportArtifact: (artifactId: string, payload: { format: "docx" | "pdf"; expectedSha256: string; origin: string }, signal?: AbortSignal) =>
+    request<{ artifact: import("../types").Artifact; created: boolean }>(`/artifacts/${encodeURIComponent(artifactId)}/export`, { method: "POST", body: JSON.stringify(payload), signal }),
   localWorkers: (signal?: AbortSignal) =>
     request<LocalWorkerLauncherSnapshot>("/local-workers", { signal }),
   launchLocalWorkers: (payload: LaunchLocalWorkersRequest) =>

@@ -10,7 +10,7 @@ import { loadConfig } from "../../apps/coordinator/src/config.ts";
 import { createCoordinatorServer } from "../../apps/coordinator/src/server.ts";
 import { getInternalReportPack } from "../../apps/coordinator/src/process-packs.ts";
 import { exerciseReportTasks } from "./report-task-ui-steps.mjs";
-import { exerciseReportDecision, exerciseDecisionChunkFailure } from "./report-decision-ui-steps.mjs";
+import { expectDownloadCancelled, exerciseReportDecision, exerciseDecisionChunkFailure } from "./report-decision-ui-steps.mjs";
 import { exerciseReportEvalHandoff, exerciseEvalChunkFailure } from "./report-eval-ui-steps.mjs";
 
 const { chromium } = await import(process.env.AGAT_PLAYWRIGHT_MODULE || "playwright");
@@ -236,6 +236,49 @@ try {
     await result.locator(".report-markdown table").waitFor();
     const office = result.getByRole("group", { name: "Экспорт сохранённого отчёта" });
     await office.getByRole("button", { name: "Скачать DOCX", exact: true }).waitFor();
+    const original = office.getByRole("button", { name: "Скачать Markdown", exact: true });
+    await original.waitFor();
+    assert.ok((await office.innerText()).includes(ownArtifact.sha256));
+    const sourceBytes = await ownDownload.body();
+    const corrupt = Buffer.from(sourceBytes);
+    corrupt[0] ^= 1;
+    const downloadNames = [];
+    const recordName = file => downloadNames.push(file.suggestedFilename());
+    page.on("download", recordName);
+    await page.route(`**/api/v1/artifacts/${ownArtifact.id}/download`, route =>
+      route.fulfill({ status: 200, contentType: "application/octet-stream", body: corrupt }), { times: 1 });
+    await original.click();
+    await office.getByText(/не совпадает с сохранённой версией/).waitFor();
+    assert.deepEqual(downloadNames, []);
+    const [markdown] = await Promise.all([page.waitForEvent("download"), original.click()]);
+    assert.equal(markdown.suggestedFilename(), ownArtifact.name);
+    assert.ok(readFileSync(await markdown.path()).equals(sourceBytes));
+    assert.deepEqual(downloadNames, [ownArtifact.name]);
+    page.off("download", recordName);
+    assert.equal(await office.getByRole("alert").count(), 0);
+    assert.equal(await result.getByRole("button", { name: "Скачать", exact: true }).count(), 0);
+    const technical = page.locator(".run-technical");
+    await technical.locator("summary").first().click();
+    await technical.getByRole("tab", { name: "Вход и результат" }).click();
+    const [copy] = await Promise.all([page.waitForEvent("download"),
+      technical.getByRole("button", { name: "Скачать копию с источниками", exact: true }).click()]);
+    assert.equal(copy.suggestedFilename(), "result.md");
+    const copyBytes = readFileSync(await copy.path());
+    assert.ok(copyBytes.length > sourceBytes.length);
+    assert.ok(copyBytes.subarray(0, sourceBytes.length).equals(sourceBytes));
+    const appended = copyBytes.subarray(sourceBytes.length).toString("utf8");
+    assert.ok(appended.includes("## Все фрагменты, переданные модели"));
+    assert.ok(appended.includes(`${base}#knowledge?projectId=${projectId}&documentId=${ownDocument.id}&`));
+    await technical.locator("summary").first().click();
+    await page.route(`**/api/v1/artifacts/${ownArtifact.id}/export`, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.artifact.rendering.sourceSha256 = "0".repeat(64);
+      await route.fulfill({ response, json });
+    }, { times: 1 });
+    await office.getByRole("button", { name: "Скачать PDF", exact: true }).click();
+    await office.getByText(/Не удалось связать файл/).waitFor();
+
     const modelCompletions = store.listEvents(0, 1000, projectId).filter(event => event.type === "stage.completed").length;
     for (const format of ["docx", "pdf", "pdf"]) {
       const downloaded = page.waitForEvent("download");
@@ -256,14 +299,44 @@ try {
     await page.screenshot({ path: path.join(screenshotDir, `agat-pack-v2-${projectId}-office.png`), fullPage: false });
     await result.locator(".report-markdown").scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(screenshotDir, `agat-pack-v2-${projectId}-report.png`), fullPage: false });
+    // A file-list outage does not turn the reconstructed text into
+    // a canonical download. The operator can retry in place.
+    await page.route(filesUrl, route => route.fulfill({ status: 503, json: { error: "Temporarily unavailable in QA" } }), { times: 1 });
+    await page.reload();
+    const retryFiles = result.getByRole("button", { name: "Повторить загрузку файлов", exact: true });
+    await retryFiles.waitFor();
+    await result.getByRole("button", { name: "Скачать копию с источниками", exact: true }).waitFor();
+    assert.equal(await office.count(), 0);
+    await technical.locator("summary").first().click();
+    await technical.getByRole("tab", { name: "Вход и результат" }).click();
+    await technical.getByText("Копия ответа", { exact: true }).waitFor();
+    await technical.getByRole("button", { name: "Скачать копию с источниками", exact: true }).waitFor();
+    await technical.locator("summary").first().click();
+    const expectedErrors = errors.filter(error => error.url === filesUrl && /status of 503/.test(error.text));
+    assert.ok(expectedErrors.length > 0);
+    for (const item of expectedErrors) errors.splice(errors.indexOf(item), 1);
+    assert.deepEqual(errors, []);
+    await retryFiles.click();
+    await original.waitFor();
     await exerciseReportDecision({ page, context, base, headers, store, artifact: ownArtifact, projectId, screenshotDir, errors });
     await exerciseReportEvalHandoff({ page, context, base, headers, store, artifact: ownArtifact, projectId, screenshotDir, errors });
     if (projectId === "desktop") await exerciseDecisionChunkFailure({ browser, base, token, projectId, runId: ownRunId, screenshotDir });
     if (projectId === "desktop") await exerciseEvalChunkFailure({ browser, base, token, projectId, runId: ownRunId, screenshotDir });
+    const downloadPath = `${apiBase}/api/v1/artifacts/${ownArtifact.id}/download`;
+    if (projectId === "mobile") {
+      await expectDownloadCancelled(page, downloadPath, sourceBytes, original, async () => {
+        await page.getByRole("button", { name: "Все запуски", exact: true }).click();
+        await page.waitForURL(/#runs$/);
+      });
+      await page.goto(`${base}#runs/${ownRunId}`);
+      await original.waitFor();
+    }
     await result.getByRole("button", { name: "Форматированный", exact: true }).click();
-    await result.locator(".report-markdown").getByRole("link", { name: `[${sourceMarker}]`, exact: true }).first().focus();
-    await page.keyboard.press("Enter");
-    await page.waitForURL(new RegExp(`documentId=${ownDocument.id}`));
+    await expectDownloadCancelled(page, downloadPath, sourceBytes, original, async () => {
+      await result.locator(".report-markdown").getByRole("link", { name: `[${sourceMarker}]`, exact: true }).first().focus();
+      await page.keyboard.press("Enter");
+      await page.waitForURL(new RegExp(`documentId=${ownDocument.id}`));
+    });
     const highlight = page.getByRole("region", { name: "Предпросмотр документа" }).locator("mark");
     await highlight.waitFor(); assert.match(await highlight.innerText(), /100/); assert.match(await highlight.innerText(), /120/);
     await page.goto(`${base}#processes?packId=internal-report`); await page.reload();
@@ -277,7 +350,7 @@ try {
     await page.unrouteAll({ behavior: "wait" });
     assert.equal(await page.locator("vite-error-overlay").count(), 0);
     assert.deepEqual(errors, []);
-    console.log(`PASS ${projectId}: ${base} · v1/v2/v3/v4 pilot, verified table cells and wrong-group refusal, receipts, repeat and rework, metrics, install/update/rollback -> CSV -> validated report -> exact DOCX/PDF -> decision/manual task -> reviewed Golden import/stale-context refresh/lost-response retry -> dataset v1 lineage -> exact source; no unexpected console errors`);
+    console.log(`PASS ${projectId}: ${base} · v1/v2/v3/v4 pilot, verified table cells and wrong-group refusal, receipts, repeat and rework, metrics, install/update/rollback -> CSV -> validated report -> exact Markdown/DOCX/PDF -> decision/manual task -> reviewed Golden import/stale-context refresh/lost-response retry -> dataset v1 lineage -> exact source; no unexpected console errors`);
     await context.close();
   }
 } catch (error) {

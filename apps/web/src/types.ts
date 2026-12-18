@@ -1162,6 +1162,8 @@ export interface Artifact {
   rendering?: { format?: string; profile?: string; contentSha256?: string; sourceArtifactId?: string; sourceSha256?: string;
     documentSha256?: string; rendererSha256?: string; origin?: string } | null;
   sourceArtifactId?: string | null;
+  storageState?: string;
+  deletedAt?: string | null;
 }
 
 export type ReportDecisionKind = "accepted" | "rework_requested";
