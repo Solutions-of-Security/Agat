@@ -12,6 +12,7 @@ import type {
   A2ASnapshot,
   Agent,
   ApprovalDecisionInput,
+  McpToolCallStatus,
   AuthUser,
   ComputeNode,
   CreateCredentialRequest,
@@ -482,7 +483,7 @@ export const api = {
       body: JSON.stringify({ policy }),
     }),
   decideMcpToolCall: (callId: string, decision: ApprovalDecisionInput) =>
-    request<unknown>(`/mcp/tool-calls/${encodeURIComponent(callId)}/decision`, {
+    request<{status: McpToolCallStatus}>(`/mcp/tool-calls/${encodeURIComponent(callId)}/decision`, {
       method: "POST",
       body: JSON.stringify(decision),
     }),

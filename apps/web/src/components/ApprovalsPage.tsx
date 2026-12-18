@@ -9,7 +9,7 @@ import {
   type ApprovalInboxItem,
 } from "../approvalInbox";
 import { approvalHistoryRoute } from "../navigation";
-import type { Approval, ApprovalDecisionInput, Overview } from "../types";
+import type { Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview } from "../types";
 import { ApprovalHistory } from "./ApprovalHistory";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { Icon } from "./Icon";
@@ -25,7 +25,7 @@ interface ApprovalsPageProps {
   busy: boolean;
   onSelect: (item: ApprovalInboxItem) => void;
   onBack: () => void;
-  onDecision: (approval: Approval, decision: ApprovalDecisionInput) => Promise<void>;
+  onDecision: (approval: Approval, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
 }
 
 const defaultFilters: ApprovalInboxFilters = {
@@ -84,6 +84,15 @@ export function ApprovalsPage({
   }, [detailOpen, historyOpen, selectedApprovalId, selectedRunId]);
 
   const [filters, setFilters] = useState<ApprovalInboxFilters>(defaultFilters);
+  // The wide layout can submit from the automatically selected card. Keep that
+  // exact item mounted when a server event arrives before the POST response.
+  const [decisionTarget, setDecisionTarget] = useState<string | null>(null);
+  const activeDecision = useRef<string | null>(null);
+  function clearTarget() {
+    activeDecision.current = null;
+    setDecisionTarget(null);
+  }
+  useEffect(clearTarget, [detailOpen, historyOpen, projectId, selectedApprovalId]);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const items = useMemo(() => buildApprovalInboxItems({
     approvals: overview.approvals,
@@ -103,6 +112,7 @@ export function ApprovalsPage({
   const choices = legacyRunId && !targetId ? items.filter(item => item.approval.runId === legacyRunId) : [];
   const selected = detailOpen
     ? items.find(item => item.approval.runId === selectedRunId && item.id === targetId) ?? null
+    : decisionTarget ? items.find(item => item.id === decisionTarget) ?? null
     : filtered.find(item => item.id === selectedApprovalId)
       ?? filtered.find(item => item.approval.runId === selectedRunId)
       ?? filtered[0]
@@ -118,6 +128,7 @@ export function ApprovalsPage({
       openedFrom.current = null;
       onBack();
     }
+    clearTarget();
     setFilters(next);
   }
 
@@ -126,8 +137,16 @@ export function ApprovalsPage({
   }
 
   async function decide(item: ApprovalInboxItem, decision: ApprovalDecisionInput) {
-    await onDecision(item.approval, decision);
-    setFilters((current) => ({ ...current, state: "all" }));
+    activeDecision.current = item.id;
+    if (!detailOpen) setDecisionTarget(item.id);
+    try {
+      const result = await onDecision(item.approval, decision);
+      if (activeDecision.current === item.id) setFilters((current) => ({ ...current, state: "all" }));
+      return result;
+    } catch (error) {
+      if (activeDecision.current === item.id) clearTarget();
+      throw error;
+    }
   }
 
   if (historyOpen) {
@@ -247,12 +266,12 @@ export function ApprovalsPage({
         ) : <ApprovalPanel
           key={selected?.id}
           item={selected}
-          missingTarget={detailOpen && !selected}
+          missingTarget={(detailOpen || !!decisionTarget) && !selected}
           run={overview.runs.find(run => run.id === selected?.approval.runId)}
           events={overview.events}
           busy={busy}
           canDecide={canDecideApprovals}
-          onBack={onBack}
+          onBack={() => { clearTarget(); onBack(); }}
           onDecision={decide}
         />}
       </div>

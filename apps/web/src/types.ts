@@ -903,6 +903,8 @@ export type Approval = StageApproval | McpToolApproval;
 
 export type ApprovalDecision = "approve" | "reject";
 
+export type ApprovalDecisionResult = "waiting_approval" | "recorded" | "blocked";
+
 export interface ApprovalDecisionInput {
   decision: ApprovalDecision;
   comment?: string;

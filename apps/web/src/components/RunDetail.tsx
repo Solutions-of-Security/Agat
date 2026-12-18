@@ -13,6 +13,7 @@ import type {
   KnowledgeCollection,
   Approval,
   ApprovalDecisionInput,
+  ApprovalDecisionResult,
   Artifact,
   EvaluationGate,
   ReplayRunRequest,
@@ -535,7 +536,7 @@ interface RunDetailProps {
   onBack: () => void;
   onCancel: (runId: string) => Promise<void>;
   onSchedulerChange: (mode: SchedulerMode) => void;
-  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<void>;
+  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
   models: string[];
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }

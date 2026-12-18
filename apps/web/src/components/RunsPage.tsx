@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { useMobileLayout } from "../hooks/useMobileLayout";
 import { api, ApiError } from "../lib/api";
 import type { ProcessPackInstallation } from "../processPacks";
-import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
+import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ReplayRunRequest, Run, SchedulerMode } from "../types";
 import type { RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { RunDetail } from "./RunDetail";
@@ -31,7 +31,7 @@ interface RunsPageProps {
   onBack: () => void;
   onCancel: (runId: string) => Promise<void>;
   onSchedulerChange: (mode: SchedulerMode) => void;
-  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<void>;
+  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }
 
@@ -200,7 +200,7 @@ export function RunsPage({
           onBack={onBack}
           onCancel={async id => { await onCancel(id); linked.retry(); }}
           onSchedulerChange={onSchedulerChange}
-          onApproval={async (item, decision) => { await onApproval(item, decision); linked.retry(); }}
+          onApproval={async (item, decision) => { const result = await onApproval(item, decision); linked.retry(); return result; }}
           models={overview.models}
           onReplay={onReplay}
         />}
