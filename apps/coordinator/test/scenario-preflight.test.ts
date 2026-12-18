@@ -3,6 +3,7 @@ import { afterEach, mock, test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { loadConfig } from "../src/config.js";
 import { deploymentSnapshot } from "../src/deployment.js";
+import { EXECUTOR } from "../src/model-connections.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { ScenarioPreflightError, type ScenarioPreflightContext } from "../src/scenario-preflight.js";
 import type { ProcessGraph, WorkerRegistration } from "../src/types.js";
@@ -518,4 +519,261 @@ test("verification is bound to the actual trigger; latest-version triggers rejec
   store.updateProcess(id, { name: "Scenario", graph: graph("editor") });
   store.publishProcess(id);
   assert.ok(check(store, id, { trigger }).blockers.some((item) => item.code === "trigger_version"));
+});
+
+test("verification follows the optional tools actually offered by this graph", () => {
+  const store = fixture(), node = worker(store);
+  const id = published(store, {...graph(), mcpToolAllowlist: ["crm__read"]});
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval"});
+  const refresh = (description = "Read") => store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "read", description, inputSchema: {type: "object"}}, {name: "other", inputSchema: {type: "object"}},
+  ]), 600_000, "private");
+  refresh();
+  store.startProcess(id, {input: "verify", version: 1, resultDestination: "history"});
+  const lease = store.leaseNext(node)!;
+  assert.deepEqual(lease.mcpTools?.map(t => t.publicName), ["crm__read"]);
+  store.completeLease(node, lease.leaseId, "done");
+  const initial = check(store, id);
+  assert.equal(initial.scenarioVerified, true);
+  refresh();
+  store.setMcpToolPolicy(String(server.id), "other", "deny");
+  assert.equal(check(store, id).fingerprint, initial.fingerprint, "refresh and unrelated tools are irrelevant");
+  refresh("Changed contract");
+  assert.equal(check(store, id).scenarioVerified, false, "changed optional contract");
+  refresh();
+  assert.equal(check(store, id).scenarioVerified, true);
+  const disabled = {...context, mcpEnabled: false};
+  assert.equal(store.preflightProcess(id, {version: 1}, "default", disabled)!.scenarioVerified, false);
+  store.setMcpToolPolicy(String(server.id), "read", "deny");
+  assert.equal(check(store, id).scenarioVerified, false, "optional tool no longer offered");
+  assert.equal(check(store, id).runnableNow, true, "unavailable optional tools do not block the queue");
+});
+
+test("verification never credits a process executed with a different tool grant while queued", () => {
+  const store = fixture(), node = worker(store), id = published(store);
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval"});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "read", inputSchema: {type: "object"}},
+  ]), 600_000, "private");
+  const original = check(store, id);
+  store.startProcess(id, {input: "verify", version: 1, resultDestination: "history"});
+  store.setMcpToolPolicy(String(server.id), "read", "deny");
+  const lease = store.leaseNext(node)!;
+  assert.deepEqual(lease.mcpTools, []);
+  store.setMcpToolPolicy(String(server.id), "read", "approval");
+  store.completeLease(node, lease.leaseId, "done");
+  assert.equal(check(store, id).fingerprint, original.fingerprint);
+  assert.equal(check(store, id).scenarioVerified, false, "original grant was not exercised");
+});
+
+test("only the final attempt can verify the tool offer and missing proof fails closed", () => {
+  const store = fixture(), id = published(store), node = worker(store);
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://private.invalid", defaultPolicy: "approval"});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "read", inputSchema: {type: "object"}},
+  ]), 600_000, "private");
+  const instance = store.startProcess(id, {input: "read", version: 1, resultDestination: "history"});
+  assert.ok(instance);
+  const failed = store.leaseNext(node, "test", false)!;
+  assert.deepEqual(failed.mcpTools, []);
+  assert.equal(store.failLease(node, failed.leaseId, "temporary").retrying, true);
+  const retry = store.leaseNext(node)!;
+  assert.notEqual(retry.leaseId, failed.leaseId);
+  assert.deepEqual(retry.mcpTools?.map(tool => tool.publicName), ["crm__read"]);
+  store.completeLease(node, retry.leaseId, "done");
+  const proof = check(store, id);
+  assert.equal(proof.verification?.instanceId, instance.id);
+  assert.doesNotMatch(JSON.stringify([proof, retry, store.getRunTrace(String(instance.runId)), store.listEvents(0, 500)]),
+    /offerSha256|contractSha256/);
+  const bind = store.db.prepare("UPDATE stages SET mcp_lease_json = ? WHERE lease_id = ?");
+  const current = JSON.parse(String(store.db.prepare("SELECT mcp_lease_json FROM stages WHERE lease_id = ?").get(retry.leaseId)?.mcp_lease_json));
+  bind.run(JSON.stringify({...current, leaseId: failed.leaseId}), retry.leaseId);
+  assert.equal(check(store, id).scenarioVerified, false, "foreign attempt");
+  bind.run(null, retry.leaseId);
+  assert.equal(check(store, id).scenarioVerified, false, "old attempt without proof");
+});
+
+test("closed tool lists remain independent from the project catalog and preserve previous evidence", () => {
+  const store = fixture(), node = worker(store);
+  const id = published(store, {...graph(), mcpToolAllowlist: []});
+  const instance = store.startProcess(id, {input: "read", version: 1, resultDestination: "history"});
+  assert.ok(instance);
+  const lease = store.leaseNext(node)!;
+  store.completeLease(node, lease.leaseId, "done");
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://private.invalid", defaultPolicy: "approval"});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [
+    {name: "read", inputSchema: {type: "object"}},
+  ]), 600_000, "private");
+  assert.equal(check(store, id).verification?.instanceId, instance.id);
+  assert.equal(store.db.prepare("SELECT mcp_lease_json FROM stages WHERE lease_id = ?").get(lease.leaseId)?.mcp_lease_json, null);
+});
+
+test("a later execution with an inconsistent offer cannot displace a matching one", () => {
+  const store = fixture(), node = worker(store), id = published(store);
+  const execute = (mutate: boolean) => {
+    const instance = store.startProcess(id, {input: "read", version: 1, resultDestination: "history"});
+    assert.ok(instance);
+    let serverId: string | undefined;
+    if (mutate) {
+      const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://private.invalid", defaultPolicy: "approval"});
+      serverId = String(server.id);
+      store.saveMcpCatalog(serverId, normalizeCatalogTools("crm", [
+        {name: "read", inputSchema: {type: "object"}},
+      ]), 600_000, "private");
+    }
+    const lease = store.leaseNext(node)!;
+    assert.equal(lease.mcpTools?.length, mutate ? 1 : 0);
+    if (serverId) store.setMcpToolPolicy(serverId, "read", "deny");
+    store.completeLease(node, lease.leaseId, "done");
+    return instance;
+  };
+  const first = execute(false);
+  execute(true);
+  assert.equal(check(store, id).verification?.instanceId, first.id);
+});
+
+test("a server-only plan cannot verify a worker step with unexpected tools after a model round trip", () => {
+  const endpoint = "http://127.0.0.1:11434";
+  const store = new AgatStore(":memory:", {seedDemo: false, credentialsKey: "test-only-encryption-master-key-123", modelEndpoints: [endpoint]});
+  stores.push(store);
+  store.updateModelRouterPolicy({enabled: false});
+  const node = worker(store);
+  const local = store.modelConnections.create("default", {provider: "ollama", name: "Local", model: "alpha", endpoint}, "admin");
+  const agentId = String(store.createAgent({name: "Reader", role: "Reader", systemPrompt: "Read", model: local.reference}).id);
+  const promptId = String(store.listPromptRegistry().find(row => row.agentId === agentId)!.id);
+  const datasetId = String(store.createEvalDataset({name: "Regression", examples: [{input: "Question", requiredTerms: ["approved"]}]}).id);
+  const gate = (model: string, server: boolean) => {
+    const experimentId = String(store.createEvalExperiment({name: "Example", agentId, datasetId, promptId, promptVersion: 1, model}).id);
+    const lease = server ? store.leaseServerModel()! : store.leaseNext(node)!;
+    store.completeLease(server ? EXECUTOR : node, lease.leaseId, "approved");
+    return {version: 1, experimentId};
+  };
+  const original = gate(local.reference, true), changed = gate("test-model", false);
+  const candidate = graph(agentId);
+  candidate.nodes.splice(1, 0, {id: "gate", name: "Gate", type: "approval", config: {approvalMessage: "Proceed?"}, position: {x: 100, y: 0}});
+  candidate.edges[0]!.target = "gate";
+  candidate.edges.push({id: "next", source: "gate", target: "work", branch: "default"});
+  const id = published(store, candidate);
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval"});
+  store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{name: "read", inputSchema: {type: "object"}}]), 600_000, "private");
+  const before = check(store, id);
+  for (const switchModel of [true, false]) {
+    const instance = store.startProcess(id, {input: "verify", version: 1, resultDestination: "history"});
+    assert.ok(instance);
+    if (switchModel) store.promotePrompt(promptId, changed);
+    store.decideApproval((store.getOverview().approvals as Array<{stageId: string}>)[0]!.stageId, true);
+    const lease = switchModel ? store.leaseNext(node)! : store.leaseServerModel()!;
+    assert.deepEqual(lease.mcpTools?.map(tool => tool.publicName), switchModel ? ["crm__read"] : []);
+    if (switchModel) store.promotePrompt(promptId, original);
+    store.completeLease(switchModel ? node : EXECUTOR, lease.leaseId, "done");
+    assert.equal(check(store, id).fingerprint, before.fingerprint);
+    assert.equal(check(store, id).verification?.instanceId, switchModel ? undefined : instance.id);
+    if (switchModel) {
+      // A legacy replica stored only the per-tool bindings and no aggregate digest.
+      store.db.prepare("UPDATE stages SET mcp_lease_json = json_remove(mcp_lease_json, '$.offerSha256') WHERE lease_id = ?")
+        .run(lease.leaseId);
+      assert.equal(check(store, id).scenarioVerified, false);
+      store.db.prepare("UPDATE stages SET mcp_lease_json = NULL WHERE lease_id = ?").run(lease.leaseId);
+      assert.equal(check(store, id).scenarioVerified, false);
+    }
+  }
+});
+
+test("a required MCP schema can reorder object fields without losing evidence", () => {
+  const store = fixture(), id = published(store, {...graph(), requiredTools: ["crm__read"]}), node = worker(store);
+  const server = store.createMcpServer({name: "CRM", namespace: "crm", endpoint: "https://crm.invalid", defaultPolicy: "approval"});
+  const save = (inputSchema: {type: "object"; properties: {id: {type: string}}}) =>
+    store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{name: "read", inputSchema}]), 600_000, "private");
+  const properties = {id: {type: "string"}};
+  save({type: "object", properties});
+  const start = store.startProcess(id, {input: "read", version: 1, resultDestination: "history"});
+  assert.ok(start);
+  store.completeLease(node, store.leaseNext(node)!.leaseId, "done");
+  assert.equal(check(store, id).verification?.instanceId, start.id);
+  save({properties, type: "object"});
+  assert.equal(check(store, id).verification?.instanceId, start.id);
+  save({properties: {id: {type: "number"}}, type: "object"});
+  assert.equal(check(store, id).scenarioVerified, false);
+});
+
+test("verification compares the agent assigned to a later step even when its configuration has since been restored", () => {
+  const store = fixture(), node = worker(store, {models: ["original", "different", "test-model"]});
+  const config = {name: "Author", role: "Author", systemPrompt: "Write", model: "original"};
+  const agent = store.createAgent(config);
+  const candidate = graph();
+  candidate.nodes.push({id: "author", name: "Author", type: "agent", position: {x: 300, y: 0}, config: {agentId: String(agent.id)}});
+  candidate.edges[1]!.target = "author";
+  candidate.edges.push({id: "final", source: "author", target: "end", branch: "default"});
+  const id = published(store, candidate);
+  const original = check(store, id).fingerprint;
+  const run = store.startProcess(id, {input: "describe", version: 1, resultDestination: "history"});
+  assert.ok(run);
+  const first = store.leaseNext(node)!;
+  store.updateAgent(String(agent.id), {...config, role: "different"});
+  store.completeLease(node, first.leaseId, "Research");
+  store.updateAgent(String(agent.id), config);
+  const next = store.leaseNext(node)!;
+  assert.equal(next.agent.role, "different");
+  store.completeLease(node, next.leaseId, "Draft");
+  assert.equal(store.getProcessInstance(String(run.id))?.status, "completed");
+  assert.equal(check(store, id).fingerprint, original);
+  assert.equal(check(store, id).scenarioVerified, false);
+});
+
+test("verification compares the pinned team and ignores subsequent edits that did not reach the stage", () => {
+  const store = fixture();
+  const config = {name: "Research", role: "Research", systemPrompt: "Research", model: "research"};
+  const specialist = store.createAgent(config);
+  const reviewer = store.createAgent({name: "Review", role: "Review", systemPrompt: "Review", model: "review"});
+  const team = store.createAgent({name: "Team", role: "Team", systemPrompt: "Supervise", model: "supervisor", runtime: "langgraph",
+    runtimeConfig: {profile: "specialist_team_v1", maxIterations: 3, maxHandoffs: 3, stateSchema: "specialist_team_state_v1",
+      specialistAgentIds: [String(specialist.id), String(reviewer.id)]}});
+  const candidate = graph(String(team.id));
+  candidate.nodes.splice(1, 0, {id: "gate", name: "Gate", type: "approval", config: {}, position: {x: 100, y: 0}});
+  candidate.edges[0]!.target = "gate";
+  candidate.edges.push({id: "next", source: "gate", target: "work", branch: "default"});
+  const id = published(store, candidate);
+  const node = worker(store, {models: ["supervisor", "research", "review"], agentRuntimes: ["langgraph"],
+    agentRuntimeProfiles: ["specialist_team_v1"]});
+  const before = check(store, id).fingerprint;
+  for (const beforeAssignment of [true, false]) {
+    const run = store.startProcess(id, {input: "review", version: 1, resultDestination: "history"});
+    assert.ok(run);
+    const change = () => store.updateAgent(String(specialist.id), {...config, role: "Guest"});
+    if (beforeAssignment) change();
+    store.decideApproval((store.getOverview().approvals as Array<{stageId: string}>)[0]!.stageId, true);
+    if (!beforeAssignment) change();
+    const lease = store.leaseNext(node)!;
+    assert.equal(lease.agent.specialists[0]?.role, beforeAssignment ? "Guest" : "Research");
+    store.updateAgent(String(specialist.id), config);
+    store.completeLease(node, lease.leaseId, "done");
+    assert.equal(check(store, id).fingerprint, before);
+    assert.equal(check(store, id).verification?.instanceId, beforeAssignment ? undefined : run.id);
+  }
+});
+
+test("missing or unreadable historical step metadata only invalidates that proof", () => {
+  const store = fixture(), node = worker(store), id = published(store);
+  const execute = () => {
+    const run = store.startProcess(id, {input: "read", version: 1, resultDestination: "history"});
+    assert.ok(run);
+    const lease = store.leaseNext(node)!;
+    store.completeLease(node, lease.leaseId, "done");
+    return {id: String(run.id), leaseId: lease.leaseId};
+  };
+  const first = execute();
+  store.db.prepare("UPDATE process_instances SET completed_at = ? WHERE id = ?").run("2025-01-01T00:00:00.000Z", first.id);
+  const second = execute();
+  assert.equal(check(store, id).verification?.instanceId, second.id);
+  for (const field of ["agent_snapshot_json", "mcp_lease_json"]) {
+    const row = store.db.prepare("SELECT " + field + " AS v FROM stages WHERE lease_id = ?").get(second.leaseId)!;
+    const update = store.db.prepare("UPDATE stages SET " + field + " = ? WHERE lease_id = ?");
+    for (const stale of ["", "{", "null", "{}"]) {
+      update.run(stale, second.leaseId);
+      assert.equal(check(store, id).verification?.instanceId, first.id);
+    }
+    assert.ok(typeof row.v === "string");
+    update.run(row.v, second.leaseId);
+    assert.equal(check(store, id).verification?.instanceId, second.id);
+  }
 });
