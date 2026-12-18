@@ -7,6 +7,7 @@ import type {
   ProcessGraphNode,
   ProcessNodeType,
 } from "./types.js";
+import { checkStoredText } from "./stored-text.js";
 import { normalizeProcessApprovalForm } from "./process-forms.js";
 import { normalizeBusinessInputContract, normalizeBusinessOutputContract } from "./business-contracts.js";
 import { normalizeBusinessReportFormat } from "./business-report-markdown.js";
@@ -182,6 +183,19 @@ function normalizeNode(raw: unknown, knownAgentIds: Set<string>, strict: boolean
       1,
       50,
     );
+  }
+  if (config.inputForm !== undefined) {
+    if (normalized.type !== "start") throw new Error("Форма запуска доступна только на стартовом шаге");
+    if (config.inputContract !== undefined || config.inputTemplate) {
+      throw new Error("Форма запуска несовместима с шаблоном ввода или контрактом отчёта");
+    }
+    const form = normalizeProcessApprovalForm(config.inputForm, strict);
+    const example = optionalText((config.inputForm as Record<string, unknown>).resultExample, "Пример результата", 2_000);
+    for (const value of [form.title, form.description, example]) checkStoredText(value, "Форма запуска");
+    for (const field of form.fields) {
+      for (const value of [field.label, field.placeholder ?? "", ...field.options ?? []]) checkStoredText(value, "Поле формы запуска");
+    }
+    normalized.config.inputForm = example ? { ...form, resultExample: example } : form;
   }
   if (normalized.type === "start") {
     if (config.inputContract !== undefined) {
@@ -494,6 +508,7 @@ function normalizeGraphShape(raw: unknown, knownAgentIds: Set<string>, strict: b
   if (graph.dataPolicy !== undefined && graph.dataPolicy !== "sensitive-v1") throw new Error("Неизвестная политика данных");
   if (graph.dataPolicy === "sensitive-v1" || nodes.some(node => node.type === "data_classification")) {
     if (graph.dataPolicy !== "sensitive-v1") throw new Error("Классификация требует политики sensitive-v1");
+    if (nodes.some(n => n.config.inputForm)) throw new Error("Форма запуска несовместима с политикой sensitive-v1");
     requirements.dataPolicy = "sensitive-v1";
     if (graph.allowPartialStart !== false || !Array.isArray(graph.mcpToolAllowlist) || graph.mcpToolAllowlist.length) {
       throw new Error("Защищённый процесс запрещает частичный запуск и внешние инструменты");

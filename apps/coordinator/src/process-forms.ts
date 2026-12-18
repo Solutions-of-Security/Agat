@@ -1,3 +1,5 @@
+import { parseStrictJsonText } from "./strict-json.js";
+import { checkStoredText } from "./stored-text.js";
 import type { ProcessApprovalForm, ProcessFormData, ProcessFormFieldType } from "./types.js";
 
 const FIELD_TYPES = new Set<ProcessFormFieldType>(["text", "textarea", "number", "date", "select", "checkbox"]);
@@ -93,6 +95,41 @@ export function validateProcessFormData(form: ProcessApprovalForm | undefined, r
     result[field.id] = value;
   }
   return result;
+}
+
+export class ProcessStartFormError extends Error {}
+
+/** An immutable version accepts only its declared fields. Never reflect
+ * a submitted key or value in errors (including webhook and child errors). */
+export function processStartFormInput(form: ProcessApprovalForm, input: string): string {
+  try { return validatedFormInput(form, input); }
+  catch (error) {
+    throw new ProcessStartFormError(error instanceof Error ? error.message : "Не удалось проверить форму запуска");
+  }
+}
+
+function validatedFormInput(form: ProcessApprovalForm, input: string): string {
+  let value: unknown;
+  try { value = parseStrictJsonText(input); }
+  catch { throw new Error("Форма запуска требует JSON без повторяющихся ключей"); }
+  const answers = record(value, "Форма запуска");
+  const schema = normalizeProcessApprovalForm(form);
+  const keys = new Set(schema.fields.map(field => field.id));
+  if (Object.keys(answers).some(key => !keys.has(key))) throw new Error("В форме запуска есть неизвестное поле");
+  for (const field of schema.fields) {
+    if (!Object.hasOwn(answers, field.id)) continue;
+    const answer = answers[field.id];
+    if (typeof answer === "string") checkStoredText(answer, field.label);
+    if (field.type !== "number" && field.type !== "checkbox" && typeof answer !== "string") {
+      throw new Error(`Поле «${field.label}»: нужна строка`);
+    }
+    if (field.type === "number" && (typeof answer !== "number" || !Number.isFinite(answer)
+      || (Number.isInteger(answer) && !Number.isSafeInteger(answer)))) {
+      throw new Error(`Поле «${field.label}»: нужно число в допустимом диапазоне`);
+    }
+    if (field.type === "checkbox" && typeof answer !== "boolean") throw new Error(`Поле «${field.label}»: нужен флажок`);
+  }
+  return JSON.stringify(validateProcessFormData(schema, answers));
 }
 
 export function processFormOutput(input: string | null, data: ProcessFormData): string {

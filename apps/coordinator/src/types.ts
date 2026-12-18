@@ -91,6 +91,10 @@ export interface ProcessApprovalForm {
   fields: ProcessFormField[];
 }
 
+export interface ProcessStartForm extends ProcessApprovalForm {
+  resultExample?: string;
+}
+
 export interface ProcessCompensationConfig {
   url: string;
   method: HttpMethod;
@@ -128,6 +132,7 @@ export interface ProcessGraphNode {
     condition?: ProcessCondition;
     maxIterations?: number;
     inputTemplate?: string;
+    inputForm?: ProcessStartForm;
     sanitization?: ProcessSanitizationConfig;
     template?: string;
     url?: string;

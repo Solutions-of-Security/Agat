@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import React, { createElement } from "react";
-import { formDefinitionIssues, prepareProcessFormData } from "../src/processForms.ts";
+import { formDefinitionIssues, prepareProcessFormData, prepareStartForm } from "../src/processForms.ts";
 import { ProcessFormFields } from "../src/components/ProcessFormFields.tsx";
 import { processReadiness } from "../src/processReadiness.ts";
 import type { ProcessApprovalForm, ProcessGraph } from "../src/types.ts";
@@ -45,4 +45,43 @@ test("editor readiness points to missing loop connections, invalid limit and inc
   assert.deepEqual(processReadiness(graph, []).map((issue) => issue.id), ["loop:branches", "loop:limit"]);
   graph.nodes[1] = { ...graph.nodes[1]!, type: "approval", config: { approvalMode: "input" } };
   assert.ok(processReadiness(graph, []).some((issue) => issue.id === "loop:form"));
+});
+
+test("start forms encode only checked values, retain zero and account for JSON expansion", () => {
+  const initial = prepareStartForm(form, {});
+  assert.equal(initial.input, "");
+  assert.deepEqual(initial.visibleErrors, {});
+  const good = {count: "0", decision: "Готово", confirmed: true};
+  assert.deepEqual(JSON.parse(prepareStartForm(form, good).input), {...good, count: 0});
+  const tooLarge = prepareStartForm(form, {...good, count: "9007199254740993"});
+  assert.equal(tooLarge.input, "");
+  assert.match(tooLarge.visibleErrors.count!, /целое/);
+  assert.equal(prepareStartForm(form, {...good, confirmed: false}).input, "");
+  const fields = Array.from({length: 5}, (_, index) => ({id: "key" + index, label: "Text", required: true, type: "text" as const}));
+  const result = prepareStartForm({...form, fields}, Object.fromEntries(fields.map(f => [f.id, '"'.repeat(10000)])));
+  assert.ok(result.tooLong);
+  assert.equal(result.input, "");
+});
+
+test("start form readiness catches empty schemas and conflicting modes before publication", () => {
+  const graph: ProcessGraph = {
+    nodes: [{id: "s", type: "start", name: "Заявка", config: {inputForm: form}, position: {x: 0, y: 0}},
+      {id: "e", type: "end", name: "Итог", config: {}, position: {x: 200, y: 0}}],
+    edges: [{id: "se", source: "s", target: "e", branch: "default"}],
+  };
+  assert.deepEqual(processReadiness(graph, []), []);
+  const start = graph.nodes[0]!;
+  for (const conflict of [{inputTemplate: "other"}, {inputContract: "report-request.v1"}]) {
+    start.config = {inputForm: form, ...conflict};
+    assert.ok(processReadiness(graph, []).some(issue => issue.id === "s:start-mode"));
+  }
+  start.config = {inputForm: {...form, fields: [], resultExample: "x".repeat(2001)}};
+  assert.deepEqual(processReadiness(graph, []).map(issue => issue.id), ["s:start-form-0", "s:example"]);
+});
+
+test("the form builder enforces the coordinator's trimmed option limit", () => {
+  const withLength = (length: number) => formDefinitionIssues({...form,
+    fields: [{...form.fields[1]!, options: [" " + "Я".repeat(length) + " "]}]});
+  assert.deepEqual(withLength(200), []);
+  assert.match(withLength(201)[0]!, /до 200/);
 });

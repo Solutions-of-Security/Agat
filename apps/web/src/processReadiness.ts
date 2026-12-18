@@ -47,6 +47,18 @@ export function processReadiness(graph: ProcessGraph, agents: Pick<Agent, "id">[
     if (node.type === "signal" && !node.config.signalName?.trim()) add("signal", "укажите имя ожидаемого события.");
     if (node.type === "subprocess" && !node.config.subprocessProcessId) add("subprocess", "выберите вложенный процесс.");
     if (node.type === "parallel_join" && !node.config.forkId) add("fork", "выберите начало параллельных веток.");
+    if (node.type === "start" && node.config.inputTemplate && (graph.dataPolicy || node.config.inputContract)) {
+      add("template-mode", "удалите несовместимый шаблон входных данных.");
+    }
+    if (node.config.inputForm) {
+      if (node.type !== "start" || node.config.inputTemplate || node.config.inputContract || graph.dataPolicy) {
+        add("start-mode", "проверьте совместимость формы и настроек стартового шага.");
+      }
+      formDefinitionIssues(node.config.inputForm).forEach((issue, index) => add(`start-form-${index}`, issue));
+      if ((node.config.inputForm.resultExample?.length ?? 0) > 2_000) {
+        add("example", "сократите пример результата до 2 000 символов.");
+      }
+    }
     if (node.config.approvalForm) {
       formDefinitionIssues(node.config.approvalForm).forEach((issue, index) => add(`form-${index}`, issue));
       if (node.type === "agent" && !node.config.approvalRequired) add("form-approval", "включите подтверждение оператора для формы.");

@@ -131,6 +131,8 @@ function ParametersTab({
     caseSensitive: false,
   };
   const assignedAgent = agents.find((agent) => agent.id === node.config.agentId);
+  const protectedStart = node.type === "start" && (processNodes.some(item => item.type === "data_classification")
+    || processes.find(item => item.id === currentProcessId)?.draftGraph.dataPolicy === "sensitive-v1");
 
   function updateConfig(config: ProcessGraphNode["config"]) {
     onChange({ ...node, config });
@@ -143,18 +145,40 @@ function ParametersTab({
         <input value={node.name} maxLength={80} onChange={(event) => onChange({ ...node, name: event.target.value })} />
       </label>
 
-      {node.type === "start" ? (
-        <label className="field">
-          <span>Шаблон входных данных</span>
-          <textarea
-            rows={16}
-            maxLength={100_000}
-            value={node.config.inputTemplate ?? ""}
-            placeholder="Параметры, которые нужно заполнить перед запуском процесса"
-            onChange={(event) => updateConfig({ ...node.config, inputTemplate: event.target.value })}
-          />
-          <small>Этот текст подставляется в поле «Входные данные» при запуске. Укажите значения по умолчанию и отметьте параметры для заполнения. Для доступов используйте ссылки на сохранённые секреты.</small>
-        </label>
+      {node.type === "start" && (node.config.inputContract || protectedStart) ? (
+        <>
+          <p className="process-field-help">{protectedStart
+            ? "Ввод задаётся правилами защищённого процесса."
+            : "Формат ввода определяет контракт отчёта."}</p>
+          {node.config.inputTemplate && <>
+            <p className="process-human-form__error">Для публикации удалите несовместимый шаблон из черновика.</p>
+            <label className="field"><span>Сохранённый шаблон</span>
+              <textarea rows={4} readOnly value={node.config.inputTemplate} />
+            </label>
+            <button type="button" className="button button--secondary"
+              onClick={() => updateConfig({...node.config, inputTemplate: undefined})}>Удалить шаблон ввода</button>
+          </>}
+        </>
+      ) : node.type === "start" ? (
+        <>
+          {!node.config.inputTemplate ? (
+            <ProcessFormBuilder key={node.id} start form={node.config.inputForm}
+              onChange={inputForm => updateConfig({...node.config, inputForm})} />
+          ) : <p className="process-field-help">Чтобы собрать форму запуска, сначала очистите шаблон входных данных.</p>}
+          {!node.config.inputForm && (
+            <label className="field">
+              <span>Шаблон входных данных</span>
+              <textarea
+                rows={7}
+                maxLength={100_000}
+                value={node.config.inputTemplate ?? ""}
+                placeholder="Параметры, которые нужно заполнить перед запуском процесса"
+                onChange={(event) => updateConfig({ ...node.config, inputTemplate: event.target.value })}
+              />
+              <small>Этот текст подставляется в поле «Входные данные» при запуске. Укажите значения по умолчанию и отметьте параметры для заполнения. Для доступов используйте ссылки на сохранённые секреты.</small>
+            </label>
+          )}
+        </>
       ) : null}
 
       {node.type === "agent" || node.type === "data_classification" ? (
@@ -610,6 +634,7 @@ export function ProcessInspector({
   }, [defaultInput, testInput]);
 
   if (!node) return null;
+  const usesStartForm = processNodes.some(item => item.type === "start" && item.config.inputForm);
 
   const inspectorTabs: readonly TabDefinition<InspectorTab>[] = [
     { id: "parameters", label: "Настройка" },
@@ -719,8 +744,9 @@ export function ProcessInspector({
           <button
             className="button button--secondary"
             type="button"
-            disabled={!canRun || testBusy || !canRunFrom || !testInput.trim()}
-            title={canRunFrom ? "Запустить опубликованный процесс с этого шага" : "Сначала сохраните и опубликуйте процесс"}
+            disabled={!canRun || testBusy || !canRunFrom || usesStartForm || !testInput.trim()}
+            title={usesStartForm ? "Запустите процесс целиком и заполните форму" :
+              canRunFrom ? "Запустить опубликованный процесс с этого шага" : "Сначала сохраните и опубликуйте процесс"}
             onClick={() => onRunFrom(node, testInput)}
           >
             <Icon name="runs" size={15} />Запустить отсюда

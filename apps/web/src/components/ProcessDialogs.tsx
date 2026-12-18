@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from "react";
 
-import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ResultDestination, StartProcessRequest } from "../types";
+import type { Agent, AgatRole, CreateProcessRequest, KnowledgeCollection, ProcessDefinition, ProcessInputFile, ProcessTemplateCatalog, ProcessVersionDocument, ResultDestination, StartProcessRequest } from "../types";
 import { DATA_CATEGORY_LABELS, DATA_CATEGORIES } from "../dataPolicy";
 import { api } from "../lib/api";
 import { catalogProcessRequest, suggestedProcessName, type CatalogProcessTemplate } from "../processTemplates";
@@ -190,7 +190,13 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
   const [artifactPath, setArtifactPath] = useState("");
   const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
   const [startMode, setStartMode] = useState<"queue" | "now">("now");
-  const [pinnedVersion, setPinnedVersion] = useState<number | undefined>();
+  const [versionInfo, setVersionInfo] = useState<Pick<ProcessVersionDocument, "name" | "version">>();
+  const pinnedVersion = process?.publishedVersion || undefined;
+  const versionReady = versionInfo?.version === (pinnedVersion ?? "draft");
+  const versionLoaded = useCallback(({name, version, graph}: ProcessVersionDocument) => {
+    setVersionInfo({name, version});
+    setSelectedCollections(graph.requiredKnowledgeCollectionIds ?? []);
+  }, []);
   const [inputReady, setInputReady] = useState(false);
   const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
   const [publicConfirmed, setPublicConfirmed] = useState(false);
@@ -201,7 +207,10 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
     setPublicConfirmed(false);
   }, []);
   const draftOnly = !process?.publishedVersion;
-  const preflight = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && !draftOnly);
+  const check = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && versionReady && !draftOnly);
+  const preflight = check.result && (check.result.version !== pinnedVersion || check.result.processId !== process?.id)
+    ? {...check, result: null, error: "Проверка готовности относится к другому процессу или версии"}
+    : check;
   const external = preflight.result?.externalModels ?? [];
   const recipients = [...new Set(external.map(c => c.reference))].sort();
   const consentKey = JSON.stringify([pinnedVersion, recipients]);
@@ -216,9 +225,9 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
       setPriority(50);
       setResultDestination("artifacts");
       setArtifactPath("");
-      setSelectedCollections(process?.draftGraph.requiredKnowledgeCollectionIds ?? []);
+      setVersionInfo(undefined);
+      setSelectedCollections([]);
       setStartMode("now");
-      setPinnedVersion(process?.publishedVersion);
       changeFiles([]);
       dialog.showModal();
     }
@@ -227,7 +236,7 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (draftOnly || !inputReady || !scenarioStartAllowed(preflight.result, startMode)) return;
+    if (busy || draftOnly || !versionReady || !inputReady || !scenarioStartAllowed(preflight.result, startMode)) return;
     const data = new FormData(event.currentTarget);
     onSubmit({
       input: String(data.get("input") ?? ""),
@@ -252,13 +261,13 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
         <div className="dialog-head">
           <div>
             <h2 id="start-process-dialog-title">{draftOnly ? "Входные данные процесса" : "Запустить процесс"}</h2>
-            <p>{process ? `${process.name} · ${draftOnly ? "черновик" : `версия ${pinnedVersion ?? process.publishedVersion}`}` : "Опубликованный процесс"}</p>
+            <p>{versionReady && versionInfo ? `${versionInfo.name} · ${draftOnly ? "черновик" : `версия ${pinnedVersion}`}` : "Входные данные процесса"}</p>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть">
             <Icon name="close" />
           </button>
         </div>
-        <ProcessInputField processId={process?.id ?? null} version={pinnedVersion || process?.publishedVersion || "draft"}
+        <ProcessInputField processId={process?.id ?? null} version={pinnedVersion ?? "draft"} onVersionLoaded={versionLoaded}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
           onTextChange={() => { setPublicConfirmed(false); setConsent(""); }} />
         {!protectedStart && external.length>0 && <label className="approval-toggle">
@@ -279,29 +288,31 @@ export function StartProcessDialog({ process, collections, open, busy, error, on
           <span>Приоритет · {priority}</span>
           <input type="range" min="0" max="100" value={priority} onChange={(event) => setPriority(Number(event.target.value))} />
         </label>
-        <KnowledgeCollectionPicker
+        {versionReady && <KnowledgeCollectionPicker
           collections={collections}
           selectedIds={selectedCollections}
-          onToggle={(collectionId) => setSelectedCollections((current) =>
-            current.includes(collectionId)
-              ? current.filter((id) => id !== collectionId)
-              : [...current, collectionId]
-          )}
-        />
+          onToggle={collectionId => {
+            setConsent("");
+            setPublicConfirmed(false);
+            setSelectedCollections(current => current.includes(collectionId)
+              ? current.filter(id => id !== collectionId)
+              : [...current, collectionId]);
+          }}
+        />}
         <ResultStorageFields
           destination={resultDestination}
           artifactPath={artifactPath}
           onDestinationChange={setResultDestination}
           onArtifactPathChange={setArtifactPath}
         />
-        {!draftOnly ? <ScenarioPreflightPanel {...preflight} roles={roles} onRefresh={preflight.refresh} onRecover={() => onClose()} /> : null}
+        {!draftOnly && versionReady ? <ScenarioPreflightPanel {...preflight} roles={roles} onRefresh={preflight.refresh} onRecover={() => onClose()} /> : null}
         <label className="field"><span>Способ запуска</span><select value={startMode} onChange={(event) => setStartMode(event.target.value as "queue" | "now")} disabled={busy}>
           <option value="now">Выполнить сейчас</option><option value="queue">Поставить в очередь и ждать готовности</option>
         </select></label>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy || !process || draftOnly || !inputReady || !scenarioStartAllowed(preflight.result, startMode)}>
+          <button className="button button--primary" type="submit" disabled={busy || !process || draftOnly || !versionReady || !inputReady || !scenarioStartAllowed(preflight.result, startMode)}>
             <Icon name="play" size={17} />{busy ? "Запускаем…" : startMode === "queue" ? "Поставить в очередь" : "Выполнить сейчас"}
           </button>
         </div>

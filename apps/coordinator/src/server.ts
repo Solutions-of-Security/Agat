@@ -920,7 +920,7 @@ export function createCoordinatorServer(
           response.setHeader("www-authenticate", 'Bearer realm="agat-process-webhook"');
           throw new HttpError(401, "Нужен действующий bearer token process webhook");
         }
-        const body = await readJson<DeliverProcessWebhookInput>(request);
+        const body = await readJson<DeliverProcessWebhookInput>(request, JSON_LIMIT_BYTES, true);
         const idempotencyKey = singleHeader(request.headers["idempotency-key"]) ?? null;
         const context = await scenarioContext(request);
         let result: Record<string, unknown> | null;
@@ -1208,7 +1208,7 @@ export function createCoordinatorServer(
         if (typeof supplied !== "string" || !tokensEqual(supplied, config.temporalInternalToken)) {
           throw new HttpError(401, "Внутренний токен Temporal недействителен");
         }
-        const body = await readJson<StartProcessInput & { projectId?: unknown }>(request);
+        const body = await readJson<StartProcessInput & { projectId?: unknown }>(request, JSON_LIMIT_BYTES, true);
         if (typeof body.projectId !== "string") throw new HttpError(400, "projectId обязателен");
         const { projectId, ...input } = body;
         if (pathname.endsWith("/scheduled-cancel")) {
@@ -2588,7 +2588,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const definition = store.getProcess(startProcessId, auth.projectId);
         if (!definition) throw new HttpError(404, "Процесс не найден");
-        const raw = await readJson<StartProcessFileInput>(request, PROCESS_INPUT_JSON_LIMIT_BYTES);
+        const raw = await readJson<StartProcessFileInput>(request, PROCESS_INPUT_JSON_LIMIT_BYTES, true);
         if (raw?.version !== undefined && (!Number.isSafeInteger(raw.version) || raw.version < 1)) {
           throw new HttpError(400, "Версия процесса должна быть положительным целым числом");
         }
@@ -2596,7 +2596,14 @@ export function createCoordinatorServer(
         // transaction to the same version that selected the file processor.
         const version = raw?.version ?? Number(definition.publishedVersion);
         const document = store.getProcessVersion(startProcessId, version, auth.projectId);
-        const sanitizer = document ? fileSanitizationNode(document.graph as import("./types.js").ProcessGraph) : null;
+        // A single file can become a plain string during parsing. Require
+        // the version first, but preserve normal 409 preflight for text.
+        if (!document && raw?.files?.length) throw new HttpError(400, "Для запуска выберите опубликованную версию процесса");
+        const graph = document?.graph as import("./types.js").ProcessGraph | undefined;
+        if (graph?.nodes.some(node => node.type === "start" && node.config.inputForm) && raw?.files?.length) {
+          throw new HttpError(400, "Эта форма запуска не принимает вложения");
+        }
+        const sanitizer = graph ? fileSanitizationNode(graph) : null;
         if (sanitizer && raw?.files?.length && raw.startNodeId) throw new HttpError(400, "Очистка файлов требует полного запуска со стартового шага");
         let body: Awaited<ReturnType<typeof prepareProcessStartInput>>;
         let files: PreparedSanitizationFiles | undefined;
