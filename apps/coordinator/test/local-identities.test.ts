@@ -72,16 +72,22 @@ test("credential grants cannot exceed the principal; project-scoped admin has no
     const service = provider.createPrincipal({ username: "robot", kind: "service", roles: ["operator"], projectIds: ["alpha"] });
     assert.throws(() => provider.issueCredential(service.subject, input(service, Date.now(), { scopes: ["approve"] })), /human/);
     const observation = request({}, "POST");
-    observation.url = "/api/v1/mcp/tool-calls/call-id/reconcile";
+    const paths = ["/api/v1/mcp/tool-calls/call-id/reconcile", "/api/v1/http-actions/stage-id/reconcile"];
     const robot = provider.verify(provider.issueCredential(service.subject, input(service)).token);
-    assert.throws(() => provider.authorizeOperation(observation, robot, ["operator"]), /human/);
+    for (const path of paths) {
+      observation.url = path;
+      assert.throws(() => provider.authorizeOperation(observation, robot, ["operator"]), /human/);
+    }
     const op = provider.createPrincipal({username: "reviewer", kind: "user", roles: ["operator"], projectIds: ["alpha"]});
     for (const approve of [false, true]) {
       const key = provider.issueCredential(op.subject, input(op, Date.now(), {scopes: approve ? ["read", "approve"] : ["read", "run"]}));
       const permission = provider.verify(key.token);
       const check = () => provider.authorizeOperation(observation, permission, ["operator"]);
-      if (approve) assert.doesNotThrow(check);
-      else assert.throws(check, /approve/);
+      for (const path of paths) {
+        observation.url = path;
+        if (approve) assert.doesNotThrow(check);
+        else assert.throws(check, /approve/);
+      }
     }
     assert.throws(() => provider.issueCredential(service.subject, input(service, Date.now(), { purpose: "personal" })), /Персональный/);
   } finally { store.close(); }

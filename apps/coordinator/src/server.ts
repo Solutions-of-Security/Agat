@@ -1897,6 +1897,16 @@ export function createCoordinatorServer(
         return;
       }
 
+      const httpActionId = routeParam(pathname, /^\/api\/v1\/http-actions\/([^/]+)\/reconcile$/);
+      if (request.method === "POST" && httpActionId) {
+        const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
+        const input = await readJson<unknown>(request, 2048, true);
+        const receipt = store.reconcileHttpAction(httpActionId, auth.projectId, {subject: auth.subject, display: auth.username}, input);
+        if (!receipt) throw new HttpError(404, "HTTP-операция не найдена");
+        json(response, 200, {runId: (input as {runId: string}).runId, stageId: httpActionId, receipt});
+        return;
+      }
+
       const reconcileCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/reconcile$/);
       if (request.method === "POST" && reconcileCallId) {
         const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
@@ -2861,14 +2871,17 @@ export function createCoordinatorServer(
         return;
       }
 
-      const runActionsId = routeParam(pathname, /^\/api\/v1\/runs\/([^/]+)\/mcp-actions$/);
+      const runHttpId = routeParam(pathname, /^\/api\/v1\/runs\/([^/]+)\/http-actions$/);
+      const runActionsId = runHttpId ?? routeParam(pathname, /^\/api\/v1\/runs\/([^/]+)\/mcp-actions$/);
       if (request.method === "GET" && runActionsId) {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
         const before = url.searchParams.getAll("before");
         if (before.length > 1 || (before.length && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(before[0]!))) {
           throw new HttpError(400, "Укажите идентификатор вызова из предыдущей страницы");
         }
-        const actions = store.listRunMcpActions(runActionsId, auth.projectId, before[0]);
+        const actions = runHttpId
+          ? store.listRunHttpActions(runHttpId, auth.projectId, before[0])
+          : store.listRunMcpActions(runActionsId, auth.projectId, before[0]);
         if (!actions) throw new HttpError(404, "Запуск или вызов не найден");
         json(response, 200, actions);
         return;

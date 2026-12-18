@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { RunMcpActions } from "./RunMcpActions";
+import { RunExternalActions } from "./RunExternalActions";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api, subscribeToAdminTokenRequests } from "../lib/api";
@@ -164,8 +164,18 @@ function triggerDownload(blob: Blob, filename: string) {
 }
 
 function attemptedStage(run: Run) {
-  if (run.status === "failed") return run.stages.find(stage => stage.status === "failed");
-  if (run.status === "queued") return run.stages.find(stage => stage.status === "queued" && stage.attempt > 0);
+  if (run.status === "failed") return run.stages.find(stage => stage.status === "failed" && stage.kind !== "compensation");
+  if (run.status === "compensating") return run.stages.find(stage => stage.kind === "compensation" && stage.status === "queued" && stage.attempt > 0);
+  if (run.status === "queued" || run.status === "running") {
+    return run.stages.find(stage => stage.status === "queued" && stage.attempt > 0 && stage.kind === "http")
+      ?? (run.status === "queued" ? run.stages.find(stage => stage.status === "queued" && stage.attempt > 0) : undefined);
+  }
+}
+
+function failedCompensation(run: Run) {
+  if (run.status === "failed" || run.status === "cancelled" || run.status === "compensating") {
+    return [...run.stages].reverse().find(stage => stage.kind === "compensation" && stage.status === "failed");
+  }
 }
 
 function stageLabel(status: StageStatus, stopped: boolean) {
@@ -639,7 +649,9 @@ export function RunDetail({
     || Boolean(runId && sanitizedFileDownload([], events.filter(event => event.runId === runId)));
   // A failure or requeue may be older than the overview's last 80 events.
   const stoppedStage = run && attemptedStage(run);
-  const missingFailure = Boolean(run && stoppedStage && !failureEvent(run, stoppedStage, events));
+  const stoppedUndo = run && failedCompensation(run);
+  const missingFailure = Boolean(run && ((stoppedStage && !failureEvent(run, stoppedStage, events))
+    || (stoppedUndo && !failureEvent(run, stoppedUndo, events))));
   const [sourceState, setSourceState] = useState<{ runId: string; sources: KnowledgeSource[]; error: string | null } | null>(null);
   const [sourceLoading, setSourceLoading] = useState(true);
   const [sourceRetry, setSourceRetry] = useState(0);
@@ -768,15 +780,23 @@ export function RunDetail({
   const completedStages = detailedRun.stages.filter((stage) => stage.status === "completed").length;
   const terminal = ["completed", "failed", "cancelled"].includes(detailedRun.status);
   const cancellable = ["queued", "running", "waiting_approval", "waiting_external"].includes(detailedRun.status);
+  // Old coordinators could mark interrupted siblings as failed. Prefer the
+  // stage with a matching failure, even when a sibling comes first.
+  const confirmed = detailedRun.status === "failed" ? detailedRun.stages.find(stage =>
+    stage.status === "failed" && stage.kind !== "compensation"
+    && (failureEvent(detailedRun, stage, traceEvents) || failureEvent(detailedRun, stage, fallbackEvents))) : undefined;
+  const issueStage = confirmed ?? attemptedStage(detailedRun);
   const terminalStage = detailedRun.status === "failed"
-    ? detailedRun.stages.find((stage) => stage.status === "failed")
+    ? issueStage ?? detailedRun.stages.find((stage) => stage.status === "failed")
     : detailedRun.status === "cancelled"
       ? detailedRun.stages.find((stage) => stage.status === "cancelled")
       : [...detailedRun.stages].reverse().find((stage) => stage.status === "completed");
   const replayBlock = replayBlockReason(detailedRun, canReplayRuns);
-  const issueStage = attemptedStage(detailedRun);
   const issue = failureEvent(detailedRun, issueStage, traceEvents) ?? failureEvent(detailedRun, issueStage, fallbackEvents);
   const guidance = explainFailure(issueStage, issue);
+  const undoStage = failedCompensation(detailedRun);
+  const undoGuidance = explainFailure(undoStage, failureEvent(detailedRun, undoStage, traceEvents)
+    ?? failureEvent(detailedRun, undoStage, fallbackEvents));
   const latestError = (draft && reportRejection(traceEvents, draft.reviewer.id))
     ?? guidance
     ?? issue?.message
@@ -805,18 +825,18 @@ export function RunDetail({
       && !detailedRun.stages.some(stage => stage.status === "running"))
       ? guidance ?? "Запуск в очереди. Статус обновится автоматически."
     : detailedRun.status === "running"
-      ? "Агент выполняет задачу. Статус обновится автоматически."
+      ? guidance ?? (current?.kind === "http" ? "Выполняется HTTP-запрос. Статус обновится автоматически." : "Агент выполняет задачу. Статус обновится автоматически.")
       : detailedRun.status === "waiting_approval"
         ? "Для продолжения требуется решение оператора."
         : detailedRun.status === "waiting_external"
           ? "Процесс продолжится после получения ожидаемого события."
           : detailedRun.status === "compensating"
-            ? "Система безопасно отменяет уже выполненные изменения."
+            ? guidance ?? "Выполняются обратные операции. Проверьте их результат после завершения."
             : detailedRun.status === "completed"
               ? emptyFinal ? "Последний этап завершён без ответа." : "Этапы завершены. Проверьте результат и источники перед использованием."
               : detailedRun.status === "failed"
                 ? guidance ?? "Проверьте ошибку и технические детали перед повтором."
-                : "Выполнение остановлено; завершённые данные сохранены.";
+                : undoGuidance ?? "Выполнение остановлено; завершённые данные сохранены.";
   const statusIcon = detailedRun.status === "completed"
     ? "check"
     : detailedRun.status === "failed" || detailedRun.status === "waiting_approval"
@@ -974,7 +994,14 @@ export function RunDetail({
       </section>
 
       {terminal && visible && !detailedRun.dataPolicy ? (
-        <RunMcpActions key={detailsKey} projectId={projectId} run={detailedRun} accessRevision={accessRevision} canReconcile={canDecideApproval} />
+        <>
+          {detailedRun.stages.some(stage => stage.attempt > 0 && (stage.kind === "http" || stage.kind === "compensation")) ? (
+            <RunExternalActions key={"http:" + detailsKey} kind="http" projectId={projectId} run={detailedRun}
+              accessRevision={accessRevision} canReconcile={canDecideApproval} />
+          ) : null}
+          <RunExternalActions key={"mcp:" + detailsKey} kind="mcp" projectId={projectId} run={detailedRun}
+            accessRevision={accessRevision} canReconcile={canDecideApproval} />
+        </>
       ) : null}
 
       {relevantApproval ? (
@@ -1017,6 +1044,7 @@ export function RunDetail({
           {!reportCopy && !checkingArtifact ? download : null}
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
+        {undoGuidance ? <p className="run-result__error" role="alert">{undoGuidance}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
         {requiresFileArtifact && traceError && !trace && <p role="alert">Не удалось проверить выходные файлы. <button type="button" onClick={() => { requestedTrace.current = detailsKey; setOfficeRetry(n => n + 1); }}>Повторить проверку</button></p>}
         {sanitationNotices.length ? <div className="run-result__notice" role="note">{sanitationNotices.map(notice => <p key={notice}>{notice}</p>)}</div> : null}

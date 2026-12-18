@@ -3,8 +3,9 @@ import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
+import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-failure.js";
 import { missingReplayResult } from "./replay-result.js";
-import { mcpReconciliation, type McpReceipt } from "./mcp-reconciliation.js";
+import { actionReconciliation, type ActionReceipt } from "./action-reconciliation.js";
 import { approvalHistory } from "./approval-history.js";
 import { REPORT_MEMORY_SCHEMA, REPORT_MEMORY_INFO, REPORT_MEMORY_VALID, availableReportFacts, parseReportFactBasis, parseReportFact, recordReportFact, reportMemoryTarget } from "./business-report-memory.js";
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
@@ -14128,7 +14129,7 @@ export class AgatStore {
           this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?")
             .run(stoppedAt, stoppedAt, String(candidate.run_id));
           this.addEvent(String(candidate.run_id), String(candidate.stage_id), null, "error", "stage.failed",
-            "Тест HTTP-шага остановлен. Нет сохранённого ключа повтора. До нового запуска проверьте запись в целевой системе.",
+            httpTestMissingKey,
             {attempt: candidate.attempt, maxAttempts: candidate.max_attempts});
         }
         return null;
@@ -14928,6 +14929,9 @@ export class AgatStore {
       // A prior owner must not clear a replacement lease while this request waits.
       assertUnexpiredStageLease(stage);
       failedRunId = String(stage.run_id);
+      if (stage.stage_kind === "http" || stage.stage_kind === "compensation") {
+        errorMessage = httpActivityFailureMessage(errorMessage);
+      }
       if (contextLimit !== undefined) {
         if (!isContextLimit(contextLimit)) throw new Error("Неизвестный лимит контекста");
         errorMessage = contextLimitHints[contextLimit];
@@ -15290,20 +15294,20 @@ export class AgatStore {
     return run ? this.runDto(run) : null;
   }
 
-  private mcpReconciliations(runId: string, project: string, callIds: string[]) {
-    const records = new Map<string, {subject: string; receipt: McpReceipt}>();
-    if (!callIds.length) return records;
-    const field = this.stateStoreDriver === "postgresql"
+  private actionReceipts(kind: "http" | "mcp", runId: string, project: string, ids: string[]) {
+    const records = new Map<string, {subject: string; receipt: ActionReceipt}>();
+    if (!ids.length) return records;
+    const field = kind === "http" ? "stage_id" : this.stateStoreDriver === "postgresql"
       ? "(CAST(data_json AS json) ->> 'callId')"
       : "json_extract(data_json, '$.callId')";
     const rows = this.db.prepare(`
-      SELECT data_json, created_at FROM events
-      WHERE run_id = ? AND project_id = ? AND type = 'mcp.call.reconciled'
-        AND ${field} IN (${callIds.map(() => "?").join(", ")})
-    `).all(runId, project, ...callIds) as Row[];
+      SELECT stage_id, data_json, created_at FROM events
+      WHERE run_id = ? AND project_id = ? AND type = ?
+        AND ${field} IN (${ids.map(() => "?").join(", ")})
+    `).all(runId, project, kind === "http" ? "http.action.reconciled" : "mcp.call.reconciled", ...ids) as Row[];
     for (const row of rows) {
       const data = JSON.parse(String(row.data_json));
-      records.set(data.callId, {
+      records.set(kind === "http" ? String(row.stage_id) : data.callId, {
         subject: data.actorSubject,
         receipt: { outcome: data.outcome, evidence: data.evidence, actor: data.actor, recordedAt: String(row.created_at) },
       });
@@ -15311,28 +15315,45 @@ export class AgatStore {
     return records;
   }
 
-  reconcileMcpCall(callId: string, projectId: string, actor: McpDecisionActor, input: unknown): McpReceipt | null {
+  reconcileMcpCall(callId: string, projectId: string, actor: McpDecisionActor, input: unknown) {
+    return this.reconcileAction("mcp", callId, projectId, actor, input);
+  }
+
+  reconcileHttpAction(stageId: string, projectId: string, actor: McpDecisionActor, input: unknown) {
+    return this.reconcileAction("http", stageId, projectId, actor, input);
+  }
+
+  private reconcileAction(kind: "http" | "mcp", id: string, projectId: string, actor: McpDecisionActor, input: unknown): ActionReceipt | null {
     const project = normalizeProjectId(projectId);
-    const {runId, outcome, evidence} = mcpReconciliation(input);
+    const {runId, outcome, evidence} = actionReconciliation(input);
     if ([actor.subject, actor.display].some(value => !value?.trim() || /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(value))) {
       throw new Error("Не удалось подтвердить учётную запись оператора");
     }
     return this.transaction(() => {
-      // SQLite holds BEGIN IMMEDIATE. In PostgreSQL take the same call lock on every replica,
-      // then read the committed receipt in a separate statement after acquiring it.
-      const row = this.db.prepare(`
+      // SQLite holds BEGIN IMMEDIATE. In PostgreSQL lock the same stage or
+      // call on every replica, then read the receipt in a fresh snapshot.
+      const http = kind === "http";
+      const row = this.db.prepare(http ? `
+        SELECT s.id AS stage_id, s.status, s.stage_kind, r.status AS run_status
+        FROM stages s JOIN runs r ON r.id = s.run_id
+        WHERE s.id = ? AND s.run_id = ? AND r.project_id = ? AND ${this.httpActionFields().attempted}
+          AND NOT EXISTS (SELECT 1 FROM request_data_runs p WHERE p.run_id = r.id)
+        ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF s" : ""}
+      ` : `
         SELECT c.stage_id, c.status, c.started_at, c.risk, r.status AS run_status
         FROM mcp_tool_calls c JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
         WHERE c.id = ? AND c.run_id = ? AND c.project_id = ?
           AND NOT EXISTS (SELECT 1 FROM request_data_runs p WHERE p.run_id = r.id)
         ${this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF c" : ""}
-      `).get(callId, runId, project) as Row | undefined;
+      `).get(id, runId, project) as Row | undefined;
       if (!row) return null;
-      if (!["failed", "cancelled", "completed"].includes(String(row.run_status))
-          || row.risk === "read" || !row.started_at || !["failed", "expired", "completed"].includes(String(row.status))) {
+      const terminal = ["failed", "cancelled", "completed"];
+      const finished = http ? terminal.includes(String(row.status))
+        : row.risk !== "read" && row.started_at && ["failed", "expired", "completed"].includes(String(row.status));
+      if (!terminal.includes(String(row.run_status)) || !finished) {
         throw new ApprovalConflict("Сверка доступна только после окончания запуска и попытки внешней записи");
       }
-      const previous = this.mcpReconciliations(runId, project, [callId]).get(callId);
+      const previous = this.actionReceipts(kind, runId, project, [id]).get(id);
       if (previous) {
         if (previous.subject === actor.subject && previous.receipt.outcome === outcome && previous.receipt.evidence === evidence) {
           return previous.receipt;
@@ -15340,11 +15361,76 @@ export class AgatStore {
         throw new ApprovalConflict("Результат сверки уже сохранён. Обновите статусы");
       }
       const display = Array.from(actor.display.trim()).slice(0, 200).join("").trimEnd();
-      const event = this.addEvent(runId, String(row.stage_id), null, "info", "mcp.call.reconciled",
-        outcome === "applied" ? "Оператор подтвердил внешнюю запись" : "Оператор подтвердил отсутствие внешней записи",
-        {callId, outcome, evidence, actorSubject: actor.subject, actor: display, callStatus: row.status});
+      const observation = {outcome, evidence, actorSubject: actor.subject, actor: display};
+      const event = http
+        ? this.addEvent(runId, id, null, "info", "http.action.reconciled",
+          outcome === "applied" ? "Оператор подтвердил выполнение HTTP-операции" : "Оператор подтвердил, что HTTP-операция не выполнена",
+          {...observation, stageKind: row.stage_kind, stageStatus: row.status})
+        : this.addEvent(runId, String(row.stage_id), null, "info", "mcp.call.reconciled",
+          outcome === "applied" ? "Оператор подтвердил внешнюю запись" : "Оператор подтвердил отсутствие внешней записи",
+          {...observation, callId: id, callStatus: row.status});
       return {outcome, evidence, actor: display, recordedAt: event.createdAt};
     }, "read_committed");
+  }
+
+  // Project a bounded description of an attempted request, never the URL,
+  // credential, payload or response. The body can exceed the bridge limit.
+  private httpActionFields() {
+    const postgres = this.stateStoreDriver === "postgresql";
+    const method = postgres
+      ? "(CASE WHEN s.activity_json IS JSON OBJECT THEN CAST(s.activity_json AS json) -> 'request' ->> 'method' END)"
+      : "(CASE WHEN json_valid(s.activity_json) THEN json_extract(s.activity_json, '$.request.method') END)";
+    const header = postgres
+      ? "(CASE WHEN s.activity_json IS JSON OBJECT THEN CAST(s.activity_json AS json) ->> 'idempotencyHeader' END)"
+      : "(CASE WHEN json_valid(s.activity_json) THEN json_extract(s.activity_json, '$.idempotencyHeader') END)";
+    // A safe replay records an internal result with attempt zero. Failed or
+    // cancelled attempts may have reached the target even without a response.
+    const attempted = `s.attempt > 0 AND (s.stage_kind = 'compensation' OR
+      (s.stage_kind = 'http' AND COALESCE(${method}, '') <> 'GET'))`;
+    return {method, header, attempted};
+  }
+
+  listRunHttpActions(runId: string, projectId: string, before?: string) {
+    const project = normalizeProjectId(projectId);
+    const run = this.db.prepare(`
+      SELECT 1 FROM runs r WHERE r.id = ? AND r.project_id = ?
+        AND NOT EXISTS (SELECT 1 FROM request_data_runs p WHERE p.run_id = r.id)
+    `).get(runId, project);
+    if (!run) return null;
+    const {method, header, attempted} = this.httpActionFields();
+    const cursor = before === undefined ? null : this.db.prepare(`
+      SELECT s.position FROM stages s WHERE s.run_id = ? AND s.id = ? AND ${attempted}
+    `).get(runId, before);
+    if (before !== undefined && !cursor) return null;
+    const rows = this.db.prepare(`
+      SELECT s.id, s.status, s.stage_kind, s.attempt, s.started_at, s.idempotency_key, s.lease_expires_at,
+             ${method} AS request_method, ${header} AS key_header
+      FROM stages s WHERE s.run_id = ? AND ${attempted} ${cursor ? "AND s.position < ?" : ""}
+      ORDER BY s.position DESC LIMIT 21
+    `).all(runId, ...(cursor ? [Number(cursor.position)] : [])) as Row[];
+    const page = rows.slice(0, 20);
+    const receipts = this.actionReceipts("http", runId, project, page.map(row => String(row.id)));
+    const actions = page.map(row => {
+      const undo = row.stage_kind === "compensation";
+      const method = String(row.request_method);
+      const known = ["POST", "PATCH", "PUT", "DELETE"].includes(method) || (undo && method === "GET");
+      const key = typeof row.idempotency_key === "string" ? row.idempotency_key : "";
+      const valid = undo ? /^agat-[a-f0-9]{64}-compensate$/.test(key) : /^agat-[a-f0-9]{64}$/.test(key);
+      return {
+        stageId: String(row.id),
+        receipt: receipts.get(String(row.id))?.receipt ?? null,
+        kind: undo ? "compensation" as const : "http" as const,
+        method: known ? method : null,
+        key: known && valid && typeof row.key_header === "string"
+          && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,80}$/.test(row.key_header) ? key : null,
+        attempts: Number(row.attempt),
+        startedAt: row.started_at == null ? null : String(row.started_at),
+        outcome: row.status === "completed" ? "response_received" as const
+          : row.status === "running" && unexpiredLeaseDeadline(row) !== null ? "executing" as const
+          : row.status === "queued" ? "retry_pending" as const : "unknown" as const,
+      };
+    });
+    return {actions, nextBefore: rows.length > actions.length ? actions.at(-1)!.stageId : null};
   }
 
   listRunMcpActions(runId: string, projectId: string, before?: string) {
@@ -15368,7 +15454,7 @@ export class AgatStore {
       ORDER BY started_at DESC, id DESC LIMIT 21
     `).all(project, runId, ...(cursor ? [String(cursor.started_at), before!] : [])) as Row[];
     const page = rows.slice(0, 20);
-    const receipts = this.mcpReconciliations(runId, project, page.map(row => String(row.id)));
+    const receipts = this.actionReceipts("mcp", runId, project, page.map(row => String(row.id)));
     const actions = page.map(row => ({
       callId: String(row.id),
       receipt: receipts.get(String(row.id))?.receipt ?? null,
@@ -17138,27 +17224,25 @@ export class AgatStore {
         const retrying = Number(stage.attempt) < Number(stage.max_attempts) && !sideEffectGuard;
         const processInstance = this.db.prepare("SELECT id FROM process_instances WHERE run_id = ?")
           .get(String(stage.run_id)) as Row | undefined;
+        // An earlier terminal failure (even a child compensation) can end
+        // this lease while processing the same batch. Never revive that row.
+        const changed = this.db.prepare(`
+          UPDATE stages
+          SET status = ?, node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
+              completed_at = COALESCE(?, completed_at), updated_at = ?
+          WHERE id = ? AND status = 'running' AND lease_id = ?
+        `).run(retrying ? "queued" : "failed", retrying ? null : timestamp, timestamp, String(stage.id), String(stage.lease_id));
+        if (changed.changes !== 1) continue;
         if (typeof stage.lease_id === "string") {
           this.telemetry.endStage(stage.lease_id, { status: "failed", errorType: "LeaseExpired" });
         }
         if (retrying) {
-          this.db.prepare(`
-            UPDATE stages
-            SET status = 'queued', node_id = NULL, lease_id = NULL, lease_expires_at = NULL, updated_at = ?
-            WHERE id = ?
-          `).run(timestamp, String(stage.id));
           const retryStatus = stage.stage_kind === "compensation" ? "compensating" : "queued";
           this.db.prepare("UPDATE runs SET status = ?, updated_at = ? WHERE id = ?")
             .run(retryStatus, timestamp, String(stage.run_id));
           this.db.prepare("UPDATE process_instances SET status = ?, updated_at = ? WHERE run_id = ?")
             .run(retryStatus, timestamp, String(stage.run_id));
         } else {
-          this.db.prepare(`
-            UPDATE stages
-            SET status = 'failed', node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
-                completed_at = ?, updated_at = ?
-            WHERE id = ?
-          `).run(timestamp, timestamp, String(stage.id));
           if (stage.stage_kind === "compensation" && processInstance) {
             this.db.prepare(`
               UPDATE process_compensations
@@ -17784,9 +17868,7 @@ export class AgatStore {
     };
   }
 
-  private cancelReplaySiblings(runId: string): void {
-    // The unavailable visit already has its own failed stage. Pending parallel
-    // work was interrupted, not the cause of this failure.
+  private cancelInterruptedStages(runId: string): void {
     const active = this.db.prepare(`
       SELECT lease_id FROM stages WHERE run_id = ? AND status = 'running' AND lease_id IS NOT NULL
     `).all(runId);
@@ -17797,7 +17879,7 @@ export class AgatStore {
       WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval', 'waiting_external')
     `).run(timestamp, timestamp, runId);
     for (const stage of active) {
-      this.expireWaitingMcpCallsForLease(String(stage.lease_id), "Безопасный повтор остановлен");
+      this.expireWaitingMcpCallsForLease(String(stage.lease_id), "Выполнение этапа прервано");
       this.telemetry.endStage(String(stage.lease_id), {status: "cancelled"});
     }
   }
@@ -18060,7 +18142,6 @@ export class AgatStore {
           this.recordInternalStage(runId, tokenId, node, node.type, lastOutput, "", {
             message, replayMissingResult: node.type, visit, sourceStageId,
           });
-          this.cancelReplaySiblings(runId);
           this.failProcessInstance(instanceId, runId, message);
           return false;
         }
@@ -18991,12 +19072,13 @@ export class AgatStore {
     const armed = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM process_compensations WHERE instance_id = ? AND status = 'armed'
     `).get(instanceId) as Row).count);
+    // When the actual failure already has a stage, other interrupted
+    // branches must not appear as additional causes of the same failure.
+    if (armed > 0 || terminalStatus === "cancelled" ||
+        this.db.prepare("SELECT 1 FROM stages WHERE run_id = ? AND status = 'failed' LIMIT 1").get(runId)) {
+      this.cancelInterruptedStages(runId);
+    }
     if (armed > 0) {
-      this.db.prepare(`
-        UPDATE stages SET status = 'cancelled', node_id = NULL, lease_id = NULL, lease_expires_at = NULL,
-          completed_at = COALESCE(completed_at, ?), updated_at = ?
-        WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval', 'waiting_external')
-      `).run(timestamp, timestamp, runId);
       this.db.prepare(`
         UPDATE process_instances
         SET status = 'compensating', terminal_status_after_compensation = ?, error = ?, updated_at = ?

@@ -47,3 +47,35 @@ export function verifyReversedSignals(first: AgatStore, second: AgatStore, proje
   assert.deepEqual(events.map(e => e.data!.sourceStageId), answered ? [right.stage.id, left.stage.id] : [right.stage.id]);
   assert.equal(second.leaseNext(worker), null);
 }
+
+export function verifyInterruptedLeases(first: AgatStore, second: AgatStore, project: string, worker: string, max: number) {
+  const request = {method: "POST" as const, url: "https://example.test/items", headers: {}, body: "{}"};
+  const graph: ProcessGraph = {
+    nodes: [
+      node("start", "start"), node("fork", "parallel_fork"), node("left", "http", request), node("right", "http", request),
+      node("join", "parallel_join", {forkId: "fork"}), node("end", "end"),
+    ],
+    edges: [
+      ["start", "fork"], ["fork", "left"], ["fork", "right"], ["left", "join"], ["right", "join"], ["join", "end"],
+    ].map(([source, target], i) => ({id: "e" + i, source: source!, target: target!, branch: "default"})),
+  };
+  const processId = String(first.createProcess({name: "Expired siblings " + max, graph}, project).id);
+  first.publishProcess(processId, project);
+  const run = first.startProcess(processId, {input: "Test"}, project)!;
+  const left = first.leaseNext(worker)!;
+  const right = second.leaseNext(worker)!;
+  assert.equal(left.stage.processNodeId, "left");
+  assert.equal(right.stage.processNodeId, "right");
+  first.db.prepare("UPDATE stages SET max_attempts = CASE WHEN lease_id = ? THEN 1 ELSE ? END, lease_expires_at = ? WHERE run_id = ?")
+    .run(left.leaseId, max, "2000-01-01T00:00:00.000Z", run.runId);
+  assert.equal(second.leaseNext(worker), null);
+  assert.equal(first.getProcessInstance(String(run.id), project)?.status, "failed");
+  const stages = first.db.prepare("SELECT status, lease_id FROM stages WHERE run_id = ?").all(run.runId);
+  assert.deepEqual(stages.map(s => s.status).sort(), ["cancelled", "failed"]);
+  assert.equal(stages.every(s => s.lease_id === null), true);
+  assert.throws(() => first.completeLease(worker, right.leaseId, "late"), /аренд/);
+  const history = second.listRunHttpActions(String(run.runId), project)!;
+  assert.deepEqual(history.actions.map(a => [a.stageId, a.outcome, a.key]), [right, left].map(lease =>
+    [lease.stage.id, "unknown", lease.activity!.request.headers["Idempotency-Key"]]));
+  assert.deepEqual(first.listRunHttpActions(String(run.runId), project, right.stage.id)!.actions, history.actions.slice(1));
+}

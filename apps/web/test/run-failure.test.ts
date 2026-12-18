@@ -68,3 +68,30 @@ test("queue notices require the current queued stage and a known reason", () => 
   assert.equal(explainQueue(run, {...stage, status: "completed"}), null);
   assert.equal(explainQueue({...run, queueHint: {...run.queueHint, reason: "constructor" as never}}, stage), null);
 });
+
+test("keeps HTTP and undo failure notices actionable without old response details", () => {
+  const http = { ...stage, kind: "http" as const };
+  for (const [message, reason] of [
+    ["WebToolError: HTTP-шаг получил 503: private", /получил 503/],
+    ["TimeoutError: private", /не дождался ответа/],
+    ["URLError: <urlopen error private>", /соединения/],
+    ["private", /не подтверждён/],
+  ] as const) {
+    const advice = explainFailure(http, { ...failure, message })!;
+    assert.match(advice, reason);
+    assert.match(advice, /целевой системе/);
+    assert.doesNotMatch(advice, /private/);
+  }
+  const expired = { ...failure, message: "Аренда истекла, попытки этапа исчерпаны", data: { retrying: false } };
+  assert.match(explainFailure(http, expired)!, /Исполнитель.*целевой системе/);
+  assert.equal(explainFailure({ ...http, attempt: 0 }, { ...failure, message: "Повторный запрос не отправлен" }), null);
+  const undo = { ...stage, kind: "compensation" as const };
+  const lost = failureEvent({ ...run, status: "cancelled" }, undo, [expired]);
+  assert.equal(lost, expired);
+  assert.match(explainFailure(undo, lost)!, /Обратная операция.*целевой системе/);
+  const queued = { ...undo, status: "queued" as const, attempt: 1 };
+  const retry = { ...failure, type: "stage.retrying", data: { attempt: 1 }, message: "Timeout: private" };
+  assert.equal(failureEvent({ ...run, status: "compensating" }, queued, [retry]), retry);
+  assert.match(explainFailure(queued, retry)!, /Обратная операция.*не дождался.*попытка 2 из 3/);
+  assert.equal(failureEvent({ ...run, status: "compensating" }, { ...queued, kind: "http" }, [retry]), undefined);
+});

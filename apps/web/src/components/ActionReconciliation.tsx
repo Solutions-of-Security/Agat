@@ -1,13 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
-import type { McpReceipt, McpReconciliation, RunMcpAction } from "../types";
+import type { ActionReceipt, ActionReconciliation } from "../types";
 
 interface Props {
-  item: RunMcpAction;
+  item: {id: string; label: string; kind: "http" | "mcp" | "compensation"; receipt: ActionReceipt | null};
   projectId: string;
   runId: string;
-  saved: (receipt: McpReceipt) => void;
+  saved: (receipt: ActionReceipt) => void;
   refresh: () => void;
   refreshDisabled: boolean;
   savingChanged: (started: boolean) => void;
@@ -15,10 +15,11 @@ interface Props {
 
 const evidenceNames = {target_log: "Журнал целевой системы", system_owner: "Подтверждение владельца системы"};
 
-export function McpReconciliationForm({item, projectId, runId, saved, refresh, refreshDisabled, savingChanged}: Props) {
+export function ActionReconciliationForm({item, projectId, runId, saved, refresh, refreshDisabled, savingChanged}: Props) {
+  const http = item.kind !== "mcp";
   const [open, setOpen] = useState(false);
-  const [outcome, setOutcome] = useState<McpReconciliation["outcome"] | "">("");
-  const [evidence, setEvidence] = useState<McpReconciliation["evidence"] | "">("");
+  const [outcome, setOutcome] = useState<ActionReconciliation["outcome"] | "">("");
+  const [evidence, setEvidence] = useState<ActionReconciliation["evidence"] | "">("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
@@ -50,7 +51,8 @@ export function McpReconciliationForm({item, projectId, runId, saved, refresh, r
     setBusy(true);
     savingChanged(true);
     try {
-      const receipt = await api.reconcileMcpCall(runId, item.callId, {outcome, evidence}, controller.signal);
+      const reconcile = http ? api.reconcileHttpAction : api.reconcileMcpCall;
+      const receipt = await reconcile(runId, item.id, {outcome, evidence}, controller.signal);
       if (!current()) return;
       focusResult.current = true;
       saved(receipt);
@@ -71,21 +73,24 @@ export function McpReconciliationForm({item, projectId, runId, saved, refresh, r
   if (item.receipt) {
     const {outcome, evidence, actor, recordedAt} = item.receipt;
     return <div className="run-mcp__receipt" tabIndex={-1} role="status" ref={result}>
-      <strong>{outcome === "applied" ? "Запись подтверждена" : "Подтверждено отсутствие записи"}</strong>
+      <strong>{http
+        ? (outcome === "applied" ? "Оператор подтвердил выполнение операции" : "Оператор подтвердил, что операция не выполнена")
+        : (outcome === "applied" ? "Запись подтверждена" : "Подтверждено отсутствие записи")}</strong>
       <span>{evidenceNames[evidence]} · {actor} · <time dateTime={recordedAt}>{new Date(recordedAt).toLocaleString("ru-RU", {timeZone: "UTC"})} UTC</time></span>
     </div>;
   }
 
   if (!open) return <button type="button" className="button button--secondary run-mcp__check" ref={trigger}
-    aria-label={"Сверить результат вызова " + item.callId} onClick={() => setOpen(true)}>Сверить результат</button>;
+    aria-label={"Сверить результат " + item.label} onClick={() => setOpen(true)}>Сверить результат</button>;
 
-  return <form ref={form} className="run-mcp__check" aria-label={"Сверка вызова " + item.callId} onSubmit={event => { event.preventDefault(); void record(); }}>
+  return <form ref={form} className="run-mcp__check" aria-label={"Сверка " + item.label} onSubmit={event => { event.preventDefault(); void record(); }}>
+    {http ? <p>{item.kind === "compensation" ? "Сверяете обратную операцию" : "Сверяете исходную операцию"}. Проверьте все попытки в целевой системе.</p> : null}
     <p>Сохраните только подтверждённый результат. Если операция ещё может завершиться, отложите сверку.</p>
     <label>Результат в целевой системе
       <select autoFocus required disabled={busy || !!error} value={outcome} onChange={event => setOutcome(event.target.value as typeof outcome)}>
         <option value="">Выберите результат</option>
-        <option value="applied">Запись выполнена</option>
-        <option value="not_applied">Запись не выполнена</option>
+        <option value="applied">{http ? "Операция выполнена" : "Запись выполнена"}</option>
+        <option value="not_applied">{http ? "Операция не выполнена" : "Запись не выполнена"}</option>
       </select>
     </label>
     <label>Основание

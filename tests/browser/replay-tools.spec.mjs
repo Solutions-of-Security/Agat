@@ -333,6 +333,12 @@ test("reconciliation uses a personal approval grant and persists independently o
   let server;
   try {
     const {source, ids: [callId]} = possibleWrites(store, 1);
+    const {runId} = store.testProcessNode({input: "order", node: {id: "delivery", type: "http", name: "Доставка",
+      position: {x: 1, y: 1}, config: {method: "POST", url: "https://example.test/orders", body: "{}", headers: {}}}});
+    const worker = store.registerNode({name: "http-history", platform: "test", models: []}).id;
+    const lease = store.leaseNext(worker);
+    expect(lease.run.id).toBe(runId);
+    store.cancelRun(runId);
     const users = new LocalIdentityProvider(store.db, origin);
     users.bootstrap("owner");
     const operator = users.createPrincipal({username: "checker", kind: "user", roles: ["operator"], projectIds: ["default"]});
@@ -361,6 +367,13 @@ test("reconciliation uses a personal approval grant and persists independently o
     const data = {runId: source.id, outcome: "applied", evidence: "system_owner"};
     const url = origin + "/api/v1/mcp/tool-calls/" + callId + "/reconcile";
     expect((await page.request.post(url, {headers: {authorization: "Bearer " + read}, data})).status()).toBe(403);
+    const httpData = {runId, outcome: "not_applied", evidence: "target_log"};
+    const actionUrl = origin + "/api/v1/http-actions/" + lease.stage.id + "/reconcile";
+    await page.goto(origin + "/#runs/" + runId);
+    const http = page.getByRole("region", {name: "HTTP-запросы"});
+    await expect(http).toContainText("Исход неизвестен");
+    await expect(http.getByRole("button", {name: /Сверить результат/})).toHaveCount(0);
+    expect((await page.request.post(actionUrl, {headers: {authorization: "Bearer " + read}, data: httpData})).status()).toBe(403);
     await page.getByLabel("Открыть меню профиля").click();
     await page.getByRole("button", {name: "Выйти", exact: true}).click();
     await signin(review);
@@ -369,6 +382,12 @@ test("reconciliation uses a personal approval grant and persists independently o
     await list.getByLabel("Основание").selectOption("system_owner");
     await list.getByRole("button", {name: "Сохранить сверку"}).click();
     await expect(list.locator(".run-mcp__receipt")).toContainText("checker");
+    await page.goto(origin + "/#runs/" + runId);
+    await http.getByRole("button", {name: /Сверить результат/}).click();
+    await http.getByLabel("Результат в целевой системе").selectOption("not_applied");
+    await http.getByLabel("Основание").selectOption("target_log");
+    await http.getByRole("button", {name: "Сохранить сверку"}).click();
+    await expect(http.locator(".run-mcp__receipt")).toContainText(/операция не выполнена.*checker/);
     await page.close();
     stop.abort();
     await new Promise(resolve => server.close(resolve));
@@ -379,6 +398,11 @@ test("reconciliation uses a personal approval grant and persists independently o
       expect(receipt).toMatchObject({outcome: "applied", evidence: "system_owner", actor: "checker"});
       expect(recovered.reconcileMcpCall(callId, "default", {subject: operator.subject, display: "checker"}, data)).toEqual(receipt);
       expect(recovered.listEvents().filter(e => e.type === "mcp.call.reconciled")).toHaveLength(1);
+      const action = recovered.listRunHttpActions(runId, "default").actions[0];
+      expect(action.outcome).toBe("unknown");
+      expect(action.receipt).toMatchObject({outcome: "not_applied", evidence: "target_log", actor: "checker"});
+      expect(recovered.reconcileHttpAction(lease.stage.id, "default", {subject: operator.subject, display: "checker"}, httpData)).toEqual(action.receipt);
+      expect(recovered.listEvents().filter(e => e.type === "http.action.reconciled")).toHaveLength(1);
     } finally { recovered.close(); }
   } finally {
     if (!stop.signal.aborted) {
