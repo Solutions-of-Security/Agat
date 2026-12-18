@@ -1923,6 +1923,51 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("pins a node test before another replica can lease it and restores old contract replays", () => {
+    const project = "node-test-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-node-test-"));
+    const first = store(project + "-a", dir), second = store(project + "-b", dir);
+    let workerId: string | undefined;
+    try {
+      first.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const author = first.createAgent({name: "Writer", role: "Writer", systemPrompt: "Write", model: project}, project);
+      const worker = second.registerNode({name: project, platform: "test", models: [project], enrollmentToken: "test",
+        region: cellRegion, residencyDomain: cellResidencyDomain});
+      workerId = worker.id;
+      let checked = false;
+      const create = first.createRun.bind(first);
+      first.createRun = (...args) => {
+        const result = create(...args);
+        // Interleave the two replicas between initial run creation and descriptor capture.
+        assert.equal(second.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(result.id), undefined);
+        assert.equal(second.leaseNext(worker.id), null);
+        checked = true;
+        return result;
+      };
+      const tested = first.testProcessNode({input: "July", node: {id: "n", name: "Check", type: "agent",
+        position: {x: 0, y: 0}, config: {agentId: String(author.id), outputContract: "business-report.v1"}}}, project);
+      first.createRun = create;
+      assert.ok(checked);
+      const initial = second.leaseNext(worker.id)!;
+      assert.equal(initial.run.id, tested.runId);
+      assert.match(initial.agent.systemPrompt, /business-report\.v1/);
+      first.cancelRun(initial.run.id, project);
+      const old = second.replayRun(initial.run.id, {}, project)!.runs[0]!.id;
+      first.db.prepare("UPDATE stages SET activity_json = NULL WHERE run_id = ?").run(old);
+      const replay = first.leaseNext(worker.id)!;
+      assert.equal(replay.run.id, old);
+      assert.match(String(second.db.prepare("SELECT activity_json FROM stages WHERE id = ?").get(replay.stage.id)?.activity_json),
+        /business-report\.v1/);
+      first.db.prepare("UPDATE stages SET activity_json = NULL WHERE run_id = ?").run(old);
+      second.completeLease(worker.id, replay.leaseId, "Plain text");
+      assert.equal(first.getRun(old, project)?.status, "failed");
+      assert.equal(second.leaseNext(worker.id), null);
+    } finally {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close(); first.close(); fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
   it("isolates server model revisions and usage across project roles and coordinator replicas", async () => {
     const suffix = randomUUID().slice(0,8), project = "models-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-models-"));

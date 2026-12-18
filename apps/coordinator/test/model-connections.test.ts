@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import type { ProcessGraph, ProcessGraphNode } from "../src/types.js";
 import { AgatStore } from "../src/database.js";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { runServerModel } from "../src/model-executor.js";
 import { adapters, approvedEndpoint } from "../src/model-providers.js";
 import { EXECUTOR, pinned } from "../src/model-connections.js";
@@ -29,6 +31,128 @@ function publish(store: AgatStore, ...agents: string[]) {
   store.publishProcess(id);
   return id;
 }
+
+function reportGraph(agentId: string): ProcessGraph {
+  const position = {x: 0, y: 0};
+  return {nodes: [
+    {id: "start", name: "Start", type: "start", position, config: {}},
+    {id: "writer", name: "Writer", type: "agent", position, config: {agentId, outputContract: "business-report.v1"}},
+    {id: "end", name: "End", type: "end", position, config: {}},
+  ], edges: [
+    {id: "a", source: "start", target: "writer", branch: "default"},
+    {id: "b", source: "writer", target: "end", branch: "default"},
+  ]};
+}
+
+for (const provider of ["ollama", "openrouter"] as const) {
+  test("source-bound reports require a worker before queueing or testing " + provider, t => {
+    const endpoint = "http://127.0.0.1:11434";
+    const store = new AgatStore(":memory:", provider === "ollama" ? {...options, modelEndpoints: [endpoint]} : cloudOptions);
+    t.after(() => store.close());
+    const c = store.modelConnections.create("default", provider === "ollama"
+      ? {name: "Local text", provider, endpoint, model: "test"} : remote, "admin");
+    const author = create(store, c.reference);
+    const graph = reportGraph(author);
+    const id = String(store.createProcess({name: "Report", graph}).id);
+    store.publishProcess(id);
+    const check = store.preflightProcess(id, {version: 1})!;
+    assert.equal(check.queueable, false);
+    assert.equal(check.runnableNow, false);
+    const issue = check.blockers.find(item => item.code === "server_report_contract:" + id + ":writer");
+    assert.equal(issue?.category, "model");
+    assert.match(issue!.message, /модель на воркере/);
+    assert.ok(issue!.recovery.href.includes(encodeURIComponent(author)));
+    assert.throws(() => store.startProcess(id, {input: "Totals", publicModelContext: [pinned(c)]}), /модель на воркере/);
+    assert.throws(() => store.testProcessNode({node: graph.nodes[1]!, input: "Totals"}), /модель на воркере/);
+    assert.equal(store.listProcessInstances().length, 0);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs").get()!.n, 0);
+    assert.deepEqual(store.modelConnections.summary("default").calls, []);
+    store.modelConnections.update("default", c.id, {revision: 1, enabled: false}, "admin");
+    const disabled = store.preflightProcess(id, {version: 1})!;
+    assert.ok(disabled.blockers.some(item => item.code === issue!.code));
+    assert.ok(disabled.blockers.every(item => !item.code.startsWith("team_invalid:")));
+  });
+}
+
+for (const shape of ["direct", "nested", "parallel"]) test("changing a later report agent never rolls back its predecessor, " + shape, t => {
+  const endpoint = "http://127.0.0.1:11434";
+  const store = new AgatStore(":memory:", {...options, modelEndpoints: [endpoint]});
+  t.after(() => store.close());
+  const c = store.modelConnections.create("default", {name: "Local", provider: "ollama", endpoint, model: "alpha"}, "admin");
+  const editor = create(store, "beta", "Editor");
+  const author = create(store, "beta", "Writer");
+  const prompt = store.listPromptRegistry().find(row => row.agentId === author)!;
+  const data = store.createEvalDataset({name: "Smoke", examples: [{input: "Question", requiredTerms: ["approved"]}]});
+  const experiment = store.createEvalExperiment({name: "Promote", agentId: author, datasetId: String(data.id),
+    promptId: String(prompt.id), promptVersion: 1, model: pinned(c)});
+  const candidate = store.leaseServerModel()!;
+  store.completeLease(EXECUTOR, candidate.leaseId, "approved");
+  const graph = reportGraph(author);
+  if (shape === "nested") {
+    const child = store.createProcess({name: "Nested writer", graph: reportGraph(author)});
+    store.publishProcess(String(child.id));
+    graph.nodes[1] = {id: "writer", type: "subprocess", name: "Nested", position: {x: 200, y: 0},
+      config: {subprocessProcessId: String(child.id), subprocessVersion: 1, subprocessInputTemplate: "{{ lastOutput }}"}};
+  }
+  graph.nodes.push({id: "collect", name: "Draft", type: "agent", position: {x: 0, y: 0}, config: {agentId: editor}});
+  graph.edges[0]!.target = "collect";
+  graph.edges.push({id: "c", source: "collect", target: "writer", branch: "default"});
+  if (shape === "parallel") {
+    const position = {x: 200, y: 0};
+    const sibling = create(store, c.reference, "Sibling");
+    graph.nodes.push(
+      {id: "fork", name: "Fork", type: "parallel_fork", position, config: {}},
+      {id: "other", name: "Other", type: "agent", position, config: {agentId: sibling}},
+      {id: "join", name: "Join", type: "parallel_join", position, config: {forkId: "fork"}},
+    );
+    graph.edges[2]!.target = "fork";
+    graph.edges[1]!.target = "join";
+    graph.edges.push(...[["fork", "writer"], ["fork", "other"], ["other", "join"], ["join", "end"]].map(([source, target]) =>
+      ({id: source + "-" + target, source: source!, target: target!, branch: "default" as const})));
+  }
+  const id = String(store.createProcess({name: "Review", graph}).id);
+  store.publishProcess(id);
+  const worker = store.registerNode({name: "Worker", models: ["beta"], enrollmentToken: "fake", platform: "test"});
+  const instance = store.startProcess(id, {input: "Totals"})!;
+  const lease = store.leaseNext(worker.id)!;
+  assert.equal(store.promotePrompt(String(prompt.id), {version: 1, experimentId: String(experiment.id)})?.activeModel, c.reference);
+  store.completeLease(worker.id, lease.leaseId, "First draft");
+  const stopped = store.getProcessInstance(String(instance.id))!;
+  assert.equal(stopped.status, "failed");
+  assert.match(String(stopped.error), /модель на воркере/);
+  const stages = store.getRun(lease.run.id)!.stages as Array<{status: string, output: string}>;
+  assert.deepEqual(stages.map(s => s.status), shape === "nested" ? ["completed", "failed"] : ["completed"]);
+  assert.equal(stages[0]!.output, "First draft");
+  assert.equal(store.listProcessInstances().length, 1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs").get()!.n, 2, "only the eval and the original process");
+  assert.equal(store.leaseNext(worker.id), null);
+  assert.equal(store.leaseServerModel(), null);
+  assert.deepEqual(store.modelConnections.summary("default").calls, []);
+});
+
+test("a previously queued contract in the graph blocks a server request even without activity metadata", async t => {
+  let sent = 0;
+  const server = http.createServer((_req, res) => { sent++; res.end(); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const endpoint = "http://127.0.0.1:" + (server.address() as {port: number}).port;
+  const store = new AgatStore(":memory:", {...options, modelEndpoints: [endpoint]});
+  t.after(() => store.close());
+  const c = store.modelConnections.create("default", {name: "Text", provider: "ollama", endpoint, model: "alpha"}, "admin");
+  const writer = create(store, c.reference);
+  const graph = reportGraph(writer);
+  delete graph.nodes[1]!.config.outputContract;
+  const id = String(store.createProcess({name: "Old report", graph}).id);
+  store.publishProcess(id);
+  const instance = store.startProcess(id, {input: "Totals"})!;
+  store.db.prepare("UPDATE process_instances SET graph_json = ? WHERE id = ?")
+    .run(JSON.stringify(reportGraph(writer)), String(instance.id));
+  assert.equal((await runServerModel(store))?.reason, "lease.failed");
+  assert.equal(store.getProcessInstance(String(instance.id))?.status, "failed");
+  assert.equal(sent, 0);
+  assert.deepEqual(store.modelConnections.summary("default").calls, []);
+});
 
 test("one process moves between a worker and a server connection and back", async t => {
   let body = "";
@@ -194,4 +318,74 @@ test("vendor contracts reject incomplete output, restrict upstream selection and
   const reply=adapters.anthropic.parse({stop_reason:"end_turn",content:[{type:"text",text:"hello"}]});
   assert.equal(reply.text,"hello");assert.equal(reply.inputTokens,undefined);
   assert.equal(adapters.anthropic.headers("key")["x-api-key"],"key");
+});
+
+test("node replays preserve only their business descriptor and reject an incompatible model before creating variants", t => {
+  const endpoint = "http://127.0.0.1:11434";
+  const store = new AgatStore(":memory:", {...options, modelEndpoints: [endpoint]});
+  t.after(() => store.close());
+  const c = store.modelConnections.create("default", {name: "Local", provider: "ollama", endpoint, model: "alpha"}, "admin");
+  const author = create(store, "beta");
+  const worker = store.registerNode({name: "Worker", models: ["beta"], enrollmentToken: "fake", platform: "test"});
+  const tested = store.testProcessNode({node: reportGraph(author).nodes[1]!, input: "Totals"});
+  const source = tested.runId!;
+  store.cancelRun(source);
+  const info = (id: string) => JSON.parse(String(store.db.prepare("SELECT activity_json FROM stages WHERE run_id = ?").get(id)!.activity_json));
+  const activity = info(source);
+  const agent = (id: string) => JSON.parse(String(store.db.prepare("SELECT agent_snapshot_json FROM stages WHERE run_id = ?").get(id)!.agent_snapshot_json));
+  const original = agent(source);
+  assert.match(original.systemPrompt, /business-report\.v1/);
+  assert.equal(original.promptVersion, createHash("sha256").update(original.systemPrompt).digest("hex"));
+  assert.equal(activity.businessOutputContract.id, "business-report.v1");
+  store.db.prepare("UPDATE stages SET activity_json = ? WHERE run_id = ?")
+    .run(JSON.stringify({...activity, previousAttempt: true}), source);
+  const override = {name: "Server", modelOverrides: {[author]: pinned(c)}};
+  assert.throws(() => store.replayRun(source, {variants: [{name: "Worker"}, override]}), /модель на воркере/);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs").get()!.n, 1);
+  const first = store.replayRun(source, {})!.runs[0]!.id;
+  assert.deepEqual(info(first), activity);
+  assert.equal(agent(first).promptVersion, original.promptVersion);
+  assert.equal(agent(first).definitionVersion, original.definitionVersion);
+  const lease = store.leaseNext(worker.id)!;
+  assert.equal(lease.run.id, first);
+  store.completeLease(worker.id, lease.leaseId, "plain text");
+  assert.equal(store.getRun(first)?.status, "failed");
+
+  // Older generations kept the prompt and replay lineage, with no descriptor.
+  store.db.prepare("UPDATE stages SET activity_json = NULL WHERE run_id = ?").run(first);
+  assert.throws(() => store.replayRun(first, {variants: [override]}), /модель на воркере/);
+  const next = store.replayRun(first, {})!.runs[0]!.id;
+  assert.deepEqual(info(next), activity);
+  store.db.prepare("UPDATE stages SET activity_json = NULL WHERE run_id = ?").run(next);
+  const restored = store.leaseNext(worker.id)!;
+  assert.equal(restored.run.id, next);
+  assert.deepEqual(info(next), activity);
+  store.db.prepare("UPDATE stages SET activity_json = NULL WHERE run_id = ?").run(next);
+  store.completeLease(worker.id, restored.leaseId, "plain text");
+  assert.equal(store.getRun(next)?.status, "failed");
+  assert.deepEqual(info(next), activity);
+});
+
+test("late binding rejection during a node test rolls back its run and closes the telemetry span", t => {
+  const endpoint = "http://127.0.0.1:11434";
+  const telemetry = new CoordinatorTelemetry({enabled: false, serviceName: "test", exporterEndpoint: ""});
+  const store = new AgatStore(":memory:", {...options, modelEndpoints: [endpoint], telemetry});
+  t.after(() => store.close());
+  const c = store.modelConnections.create("default", {name: "Local", provider: "ollama", endpoint, model: "alpha"}, "admin");
+  const author = create(store, "beta");
+  const end = t.mock.method(telemetry, "endRun");
+  const createRun = store.createRun.bind(store);
+  let created = "";
+  store.createRun = (...args) => {
+    store.db.prepare("UPDATE prompt_registry SET active_model = ? WHERE agent_id = ?").run(c.reference, author);
+    const result = createRun(...args);
+    created = result.id;
+    return result;
+  };
+  assert.throws(() => store.testProcessNode({node: reportGraph(author).nodes[1]!, input: "Totals"}), /модель на воркере/);
+  assert.ok(created);
+  assert.equal(store.getRun(created), null);
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(end.mock.calls[0]!.arguments[0], created);
+  assert.equal(end.mock.calls[0]!.arguments[1].status, "failed");
 });

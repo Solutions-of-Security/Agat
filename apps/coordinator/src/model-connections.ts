@@ -5,7 +5,7 @@ import { encryptCredential, decryptCredential, providerCredentialsKey } from "./
 import type { AgatStore } from "./database.js";
 import { approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
-import type { LeasePayload } from "./types.js";
+import type { LeasePayload, ProcessGraph } from "./types.js";
 import {
   checkGenerationUsage, DEFAULT_SERVER_WINDOW, MAX_SERVER_WINDOW, ModelContextError, type GenerationBudget,
 } from "./model-context.js";
@@ -80,6 +80,7 @@ function decode(row: Fields) {
     updatedAt: String(row.updated_at) };
 }
 type Connection = ReturnType<typeof decode>;
+export const SERVER_REPORT_CONSTRAINT = "Серверная модель и внешний агент работают без доступа к коллекциям. Для отчёта с проверяемыми ссылками выберите модель на воркере.";
 export const isBinding = (model: unknown): model is string => typeof model === "string" && model.startsWith("connection:");
 export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 
@@ -298,7 +299,17 @@ export class ModelConnections {
         known,JSON.stringify(details),project,lease.leaseId);
   }
   async execute(lease: LeasePayload, signal: AbortSignal) {
-    const row = this.db.prepare("SELECT project_id FROM runs WHERE id=?").get(lease.run.id)!;
+    // Older coordinators could already have queued a structured node, including
+    // a standalone node test. Check its pinned configuration before any reservation.
+    const row = this.db.prepare(`SELECT r.project_id, s.activity_json, s.process_node_id, pi.graph_json
+      FROM runs r JOIN stages s ON s.run_id = r.id LEFT JOIN process_instances pi ON pi.run_id = r.id
+      WHERE r.id = ? AND s.id = ? AND s.lease_id = ?`).get(lease.run.id, lease.stage.id, lease.leaseId);
+    if (!row) throw new Error("Запуск больше не активен");
+    const activity = JSON.parse(String(row.activity_json ?? "{}"));
+    const graph = row.graph_json ? JSON.parse(String(row.graph_json)) as ProcessGraph : undefined;
+    if (activity?.businessOutputContract || graph?.nodes.some(node => node.id === row.process_node_id && node.config.outputContract)) {
+      throw new Error(SERVER_REPORT_CONSTRAINT);
+    }
     const project = String(row.project_id);
     const c = this.resolve(project,lease.agent.model!);
     if (pinned(c)!==lease.agent.model || lease.agent.runtime!=="single" || lease.knowledge.groups.length || lease.mcpTools.length || lease.dataPolicy)

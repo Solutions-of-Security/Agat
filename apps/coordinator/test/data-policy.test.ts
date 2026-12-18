@@ -17,8 +17,8 @@ import { zipSync, strToU8 } from "fflate";
 
 const stores: AgatStore[] = [];
 afterEach(() => { while (stores.length) stores.pop()!.close(); });
-function fixture(options: { pin?: string; prompt?: string; router?: boolean } = {}) {
-  const store = new AgatStore(":memory:", { seedDemo: false }); stores.push(store);
+function fixture(options: { pin?: string; prompt?: string; router?: boolean; modelEndpoints?: string[] } = {}) {
+  const store = new AgatStore(":memory:", { seedDemo: false, modelEndpoints: options.modelEndpoints }); stores.push(store);
   store.setDataPolicySettings(true, "synthetic-test");
   store.updateModelRouterPolicy({ enabled: options.router ?? true, allowUnknownProfiles: true });
   const classifier = store.createAgent({ name: "Classifier", role: "classify", systemPrompt: "Classify", model: "classifier" });
@@ -47,7 +47,7 @@ function fixture(options: { pin?: string; prompt?: string; router?: boolean } = 
     store.completeLease(inside, lease.leaseId, JSON.stringify({ ...(raw as object), contextSha256: prepared.contextSha256 }));
     return prepared;
   }
-  return { store, inside, cloud, process, start, classify, node };
+  return { store, inside, cloud, process, start, classify, node, classifier, responder };
 }
 
 test("duplicate or unexpected classifier fields cannot authorize a cloud response", () => {
@@ -535,4 +535,36 @@ test("protected indexing preserves only the static context limit and hides docum
   const saved = f.store.getKnowledgeDocument(String(doc.id))!;
   assert.match(String(saved.error), /окно модели эмбеддингов/);
   assert.ok(!String(saved.error).includes("private-error"));
+});
+
+for (const role of ["classifier", "responder"] as const) {
+  test("protected snapshot rejects a server binding promoted after preflight for " + role, t => {
+    const endpoint = "http://127.0.0.1:11434";
+    const f = fixture({pin: "internal-answer", modelEndpoints: [endpoint]});
+    const connection = f.store.modelConnections.create("default", {name: "Local", provider: "ollama", endpoint, model: "alpha"}, "admin");
+    let checks = 0;
+    const original = DataPolicyStore.prototype.assertCollections;
+    t.mock.method(DataPolicyStore.prototype, "assertCollections", function (this: DataPolicyStore, ids: string[], project: string) {
+      original.call(this, ids, project);
+      // Simulate a committed registry change between provider discovery and pinning.
+      if (++checks === 2) f.store.db.prepare("UPDATE prompt_registry SET active_model = ? WHERE agent_id = ?")
+        .run(connection.reference, String(f[role].id));
+    });
+    assert.throws(() => f.start(), /несовместимо с sensitive-v1/);
+    assert.equal(checks, 2);
+    assert.equal(f.store.listProcessInstances().length, 0);
+    assert.equal(f.store.leaseServerModel(), null);
+  });
+}
+
+test("a protected answer keeps its pinned worker even if the live registry changes", () => {
+  const endpoint = "http://127.0.0.1:11434";
+  const f = fixture({pin: "internal-answer", modelEndpoints: [endpoint]});
+  const connection = f.store.modelConnections.create("default", {name: "Local", provider: "ollama", endpoint, model: "alpha"}, "admin");
+  const instance = f.start();
+  f.store.db.prepare("UPDATE prompt_registry SET active_model = ? WHERE agent_id = ?")
+    .run(connection.reference, String(f.responder.id));
+  f.classify(instance);
+  assert.equal(f.store.leaseServerModel(), null);
+  assert.equal(f.store.leaseNext(f.inside)?.agent.model, "internal-answer");
 });
