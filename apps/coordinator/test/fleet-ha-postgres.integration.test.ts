@@ -4688,7 +4688,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(committed.job.status, batch === "partial" ? "pending" : "completed");
         assert.equal(committed.job.node_id, null); assert.equal(committed.job.lease_id, null); assert.equal(committed.job.lease_expires_at, null);
         assert.equal(committed.job.failures, 0); assert.equal(committed.job.last_error, null);
-        assert.equal(committed.document.status, batch === "partial" ? "indexing" : "ready");
+        assert.equal(committed.document.status, batch === "partial" ? "pending" : "ready");
         assert.equal(committed.document.chunk_count, batch === "partial" ? 33 : 1);
         assert.equal(committed.document.embedded_count, results.length); assert.equal(committed.document.error, null);
         assert.equal(committed.chunks.length, batch === "partial" ? 33 : 1);
@@ -4728,7 +4728,12 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           assert.equal(lease.document.id, f.document); assert.notEqual(lease.leaseId, f.lease.leaseId);
           assert.deepEqual(lease.chunks.map(chunk => chunk.id), [committed.chunks[32]!.id]);
           assert.equal(f.job().node_id, f.other.id); assert.equal(f.job().lease_id, lease.leaseId);
+          const resumed = snapshot();
+          assert.equal(resumed.document.status, "indexing");
+          assert.equal(resumed.document.embedded_count, 32);
+          assert.deepEqual(resumed.chunks, committed.chunks);
           await rejectOldLease();
+          assert.deepEqual(snapshot(), resumed, "An obsolete lease cannot change the active batch");
           const remaining = lease.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [0, 1] }));
           const completed = await post("complete", lease.leaseId, remaining, f.other.token);
           assert.equal(completed.status, 200, completed.body); assert.deepEqual(JSON.parse(completed.body), { completed: true, remainingChunks: 0 });

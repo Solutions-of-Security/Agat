@@ -28,6 +28,29 @@ function createEmbeddingNode(store: AgatStore, name = "rag-node"): string {
 }
 
 describe("local knowledge and memory", () => {
+  it("reports queued, leased and ready states for a document that needs a second batch", () => {
+    const store = createStore();
+    const node = createEmbeddingNode(store);
+    const { id } = store.createKnowledgeCollection({ name: "Batches", embeddingModel: "embeddinggemma", chunkSize: 400, chunkOverlap: 0 }) as { id: string };
+    const document = store.ingestKnowledgeDocument(id, { name: "Index", content: "a".repeat(33 * 400) }) as { id: string };
+    function check(expected: string, embedded: number) {
+      const row = store.getKnowledgeDocument(document.id)!;
+      assert.equal(row.status, expected);
+      assert.equal(row.embeddedCount, embedded);
+      const overview = store.knowledgeOverview() as { collections: Array<{ indexingDocuments: number; pendingJobs: number }> };
+      assert.equal(overview.collections[0]!.indexingDocuments, Number(expected === "indexing"));
+      assert.equal(overview.collections[0]!.pendingJobs, Number(expected !== "ready"));
+    }
+    check("pending", 0);
+    for (const count of [0, 32]) {
+      const lease = store.leaseKnowledgeEmbedding(node)!;
+      check("indexing", count);
+      store.completeKnowledgeEmbedding(node, lease.leaseId, lease.chunks.map(chunk => ({ chunkId: chunk.id, embedding: [1, 0] })));
+      if (count === 0) check("pending", 32);
+    }
+    check("ready", 33);
+  });
+
   it("leases beyond the oldest 100 incompatible or protected embedding jobs without bypassing policy", () => {
     const store = createStore();
     const node = createEmbeddingNode(store);

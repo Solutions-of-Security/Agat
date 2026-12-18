@@ -10195,7 +10195,7 @@ export class AgatStore {
       `).get(String(job.document_id)) as Row).count);
       this.db.prepare(`
         UPDATE knowledge_documents SET status = ?, embedded_count = ?, error = NULL, updated_at = ? WHERE id = ?
-      `).run(remaining === 0 ? "ready" : "indexing", embedded, timestamp, String(job.document_id));
+      `).run(remaining === 0 ? "ready" : "pending", embedded, timestamp, String(job.document_id));
       this.db.prepare(`
         UPDATE knowledge_embedding_jobs SET status = ?, node_id = NULL, lease_id = NULL,
           lease_expires_at = NULL, last_error = NULL, updated_at = ? WHERE id = ?

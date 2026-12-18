@@ -137,9 +137,9 @@ export function ReportTaskForm({ installation, example, onExamplePreview, onReje
     return () => onSubmitting?.(false);
   }, [submitting, onSubmitting]);
   useLayoutEffect(() => {
-    onDraftChange?.(hasDraft);
+    onDraftChange?.(hasDraft || (!runId && mode !== "now"));
     return () => onDraftChange?.(false);
-  }, [hasDraft, onDraftChange]);
+  }, [hasDraft, mode, runId, onDraftChange]);
   const offerExample = matchesExample && !refreshRequired && tracked && !previous && !runId
     && ((!usedExample && !requestId) || restoringExample)
     && untouched;

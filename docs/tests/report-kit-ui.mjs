@@ -110,6 +110,7 @@ async function prepare(owner, runtime, operator) {
   await button(owner, "Коллекция").click();
   const form = owner.locator("form.knowledge-form").filter({hasText: "Новая коллекция"});
   await field(form, "Название").fill(collection);
+  await form.getByText("Настройки поиска", {exact: true}).click();
   await field(form, "Embedding-модель").fill(embedding);
   await button(form, "Создать коллекцию").click();
   if (!recoverEmpty) await uploadSource(owner, input);
@@ -233,6 +234,7 @@ async function recoverSources(owner, operator, runtime, input) {
   await uploadSource(owner, input);
   mark("index");
   await expect.poll(() => runtime.observe(project, "health").ready, {timeout: 60000, intervals: [500, 1000, 2000]}).toBe(true);
+  await expect(region(operator, "Источники отчёта")).toContainText("Готово 1 из 1", {timeout: 30000});
   await button(panel, "Проверить снова").click();
   await expect(panel.getByText("Блокирующих причин сейчас нет.")).toBeVisible();
   await expect(help).toHaveCount(0);
@@ -274,6 +276,24 @@ async function requestReport(page, runtime, repeat = false, owner) {
     await button(page, "Отчёты").click();
   }
   const form = region(page, "Задание для отчёта");
+  let selectedSource;
+  if (!repeat) {
+    const sources = region(page, "Источники отчёта");
+    await expect(sources).toContainText("Готово 1 из 1", {timeout: 30000});
+    const toggle = sources.getByText(collection, {exact: true});
+    await toggle.click();
+    const link = sources.getByRole("link", {name: "requests.csv", exact: true});
+    await expect(link).toBeVisible();
+    await expect(sources.getByText("Готов", {exact: true})).toBeVisible();
+    const href = await link.getAttribute("href");
+    assert.ok(href.startsWith("#knowledge?"));
+    selectedSource = new URLSearchParams(href.slice(11));
+    assert.equal(selectedSource.get("projectId"), project);
+    assert.ok(selectedSource.get("documentId"));
+    assert.match(selectedSource.get("sha256"), /^[a-f0-9]{64}$/);
+    await toggle.click();
+    mark("sourceSelected");
+  }
   const operation = form.getByRole("combobox", {name: "Операция", exact: true});
   const fill = button(form, "Заполнить пример");
   if (fillExample && !repeat) {
@@ -340,6 +360,14 @@ async function requestReport(page, runtime, repeat = false, owner) {
   await expect(draft.getByText("(10 − 8) / |8| × 100 = 25 %", {exact: true})).toBeVisible();
   await expect(draft.locator("a[href^='#knowledge?']").first()).toBeVisible();
   links[run] = await draft.locator("a[href^='#knowledge?']").evaluateAll(nodes => nodes.map(a => a.getAttribute("href")));
+  if (selectedSource) {
+    assert.ok(links[run].length > 0);
+    for (const href of links[run]) {
+      const citation = new URLSearchParams(href.slice(11));
+      for (const key of ["projectId", "documentId", "sha256"]) assert.equal(citation.get(key), selectedSource.get(key));
+    }
+    mark("sourceMatched");
+  }
   mark(repeat ? "secondDraft" : "draft");
   return run;
 }
