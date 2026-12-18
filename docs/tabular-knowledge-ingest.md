@@ -8,8 +8,11 @@ PDF, DOCX and direct text documents retain their behavior.
 
 The file picker sends CSV/XLSX bytes to the server rather than parsing them in
 the browser. Extraction runs in the existing bounded worker: 20 seconds, 256 MiB,
-at most two concurrent parses, at most 5 MiB uploaded bytes. Failure preserves
-the original and exposes the parse error with zero indexed chunks.
+at most two concurrent parses per coordinator, at most 5 MiB uploaded bytes.
+A busy coordinator returns HTTP 503 without writing a new document or changing
+an existing one. After a timeout the original is stored with a parse error and
+zero indexed chunks. The slot stays occupied until the thread exits.
+Use **Переиндексировать** to retry on the stored original.
 
 CSV accepts UTF-8 (including BOM), comma/semicolon/tab delimiters, quoted fields,
 escaped quotes and embedded newlines. Delimiter detection uses the first nonempty

@@ -8435,6 +8435,8 @@ p {
 .knowledge-progress small { color: var(--muted); font-family: var(--mono); font-size: 7px; white-space: nowrap; }
 .knowledge-ingest { margin: 10px 14px; border-color: rgb(24 117 92 / 24%); }
 .knowledge-file input { padding: 7px; }
+.knowledge-file-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.knowledge-file-error [role="alert"] { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; color: var(--danger); font-size: 13px; line-height: 1.45; }
 
 .knowledge-documents > p { padding: 18px 14px; color: var(--muted); font-size: 8px; text-align: center; }
 .knowledge-document { display: grid; grid-template-columns: 86px minmax(160px, 1fr) 90px 92px 28px; align-items: center; gap: 10px; min-height: 51px; padding: 7px 14px; border-top: 1px solid var(--line-soft); }

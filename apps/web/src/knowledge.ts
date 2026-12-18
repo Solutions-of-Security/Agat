@@ -23,7 +23,16 @@ export async function readKnowledgeFile(file: File): Promise<UploadKnowledgeDocu
   if (!file.type.startsWith("text/") && !["md", "txt", "csv", "json"].includes(extension ?? "")) {
     throw new Error("Выберите PDF, DOCX, CSV, XLSX или текстовый файл");
   }
-  return { name: file.name, mediaType: file.type.startsWith("text/") ? file.type : "text/plain", content: await file.text() };
+  const bytes = await file.arrayBuffer();
+  let content: string;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("Не удалось прочитать текст. Сохраните файл в UTF-8 и выберите его снова.");
+  }
+  if (content.includes("\0")) throw new Error("Текст содержит нулевой символ. Сохраните файл в UTF-8 без нулевых символов.");
+  if (!content.trim()) throw new Error("Выбранный файл пуст");
+  return { name: file.name, mediaType: file.type.startsWith("text/") ? file.type : "text/plain", content };
 }
 
 export function knowledgeDocumentHref(projectId: string, documentId: string): string {
