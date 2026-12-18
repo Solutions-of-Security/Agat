@@ -54,6 +54,7 @@ import type {
   ProcessVersionDocument,
   ProcessWebhook,
   ProcessWebhookSecret,
+  ProcessWebhookReceipt,
   ProjectSummary,
   ProjectFleetPolicy,
   RegisterWorkerReleaseRequest,
@@ -143,7 +144,9 @@ export function provideAdminToken(token: string | null): void {
   resolve?.(normalized || null);
 }
 
-async function authorizedFetch(path: string, init?: RequestInit, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
+type RequestOptions = RequestInit & {attemptTimeoutMs?: number};
+
+async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
   const token = localAuthEnabled() ? null : window.localStorage.getItem(TOKEN_KEY);
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
@@ -154,7 +157,14 @@ async function authorizedFetch(path: string, init?: RequestInit, retryAuth = tru
   headers.set("x-agat-project-id", projectId);
   if (localAuthEnabled() && csrfToken() && !["GET", "HEAD"].includes(init?.method ?? "GET")) headers.set("x-agat-csrf-token", csrfToken()!);
 
-  const response = await fetch(`${API_ROOT}${path}`, { ...init, credentials: "same-origin", headers });
+  // Human authentication may take longer than a network attempt. Recreate
+  // its deadline on retry without discarding a caller's cancellation signal.
+  const {attemptTimeoutMs, ...options} = init ?? {};
+  if (attemptTimeoutMs !== undefined) {
+    const deadline = AbortSignal.timeout(attemptTimeoutMs);
+    options.signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  }
+  const response = await fetch(`${API_ROOT}${path}`, { ...options, credentials: "same-origin", headers });
   if (response.status === 401 && localAuthEnabled()) expireLocalSession();
   if (response.status === 401 && retryAuth && !oidcEnabled() && !localAuthEnabled()) {
     window.localStorage.removeItem(TOKEN_KEY);
@@ -164,7 +174,7 @@ async function authorizedFetch(path: string, init?: RequestInit, retryAuth = tru
   return response;
 }
 
-async function request<T>(path: string, init?: RequestInit, retryAuth = true): Promise<T> {
+async function request<T>(path: string, init?: RequestOptions, retryAuth = true): Promise<T> {
   const response = await authorizedFetch(path, init, retryAuth);
   return parseResponse<T>(response);
 }
@@ -538,10 +548,10 @@ export const api = {
     return parseResponse<ProcessDefinition>(response);
   },
   processSchedule: (processId: string) =>
-    request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, { signal: AbortSignal.timeout(10_000) }),
+    request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, { attemptTimeoutMs: 10_000 }),
   saveProcessSchedule: (processId: string, payload: SaveProcessScheduleRequest & {expectedEditVersion: string | null}) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule`, {
-      method: "PUT", signal: AbortSignal.timeout(20_000),
+      method: "PUT", attemptTimeoutMs: 20_000,
       body: JSON.stringify(payload),
     }),
   deleteProcessSchedule: (processId: string) =>
@@ -549,7 +559,13 @@ export const api = {
   triggerProcessSchedule: (processId: string) =>
     request<ProcessSchedule>(`/processes/${encodeURIComponent(processId)}/schedule/trigger`, { method: "POST" }),
   processWebhooks: (processId: string) =>
-    request<{ webhooks: ProcessWebhook[] }>(`/processes/${encodeURIComponent(processId)}/webhooks`, { signal: AbortSignal.timeout(10_000) }),
+    request<{ webhooks: ProcessWebhook[] }>(`/processes/${encodeURIComponent(processId)}/webhooks`, { attemptTimeoutMs: 10_000 }),
+  webhookTargets: () =>
+    request<{webhooks: Array<Pick<ProcessWebhook, "id" | "name">>}>("/process-webhooks", {attemptTimeoutMs: 10_000}),
+  processWebhookReceipt: (id: string, key: string) =>
+    request<ProcessWebhookReceipt>(`/process-webhooks/${encodeURIComponent(id)}/receipt`, {
+      headers: {"Idempotency-Key": key}, attemptTimeoutMs: 10_000, cache: "no-store",
+    }),
   createProcessWebhook: (
     processId: string,
     payload: { name: string; kind: "start" | "signal"; signalName?: string; defaultInput?: string },

@@ -2472,6 +2472,22 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (request.method === "GET" && pathname === "/api/v1/process-webhooks") {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
+        json(response, 200, {webhooks: store.listWebhookTargets(auth.projectId)});
+        return;
+      }
+
+      const receiptWebhookId = routeParam(pathname, /^\/api\/v1\/process-webhooks\/([^/]+)\/receipt$/);
+      if (request.method === "GET" && receiptWebhookId) {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
+        const key = singleHeader(request.headers["idempotency-key"]) ?? "";
+        const receipt = store.getProcessWebhookReceipt(receiptWebhookId, key, auth.projectId);
+        if (!receipt) throw new HttpError(404, "Квитанция события не найдена");
+        json(response, 200, receipt);
+        return;
+      }
+
       const rotateProcessWebhookId = routeParam(pathname, /^\/api\/v1\/process-webhooks\/([^/]+)\/rotate$/);
       if (request.method === "POST" && rotateProcessWebhookId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);

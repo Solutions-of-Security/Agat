@@ -2498,7 +2498,19 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(Number(database.db.prepare("SELECT priority FROM runs WHERE id = ?").get(String(instance.runId))?.priority),
         started[0].priority);
       assert.equal(database.listProcessInstances(100, id).length, 1);
+      const receipt = () => database.getProcessWebhookReceipt(String(start.id), "one", id);
+      const waiting = receipt();
+      assert.ok(waiting?.outcome === "matched");
+      assert.equal(waiting.status, "waiting_external");
+      assert.equal(waiting.runId, instance.runId);
+      assert.equal(waiting.temporalObserved, false);
+      assert.equal(database.getProcessWebhookReceipt(String(start.id), "one", "default"), null);
       const continued = await race(resume, "one");
+      assert.deepEqual(receipt(), {...waiting, status: "completed"});
+      const signal = database.getProcessWebhookReceipt(String(resume.id), "one", id);
+      assert.ok(signal?.outcome === "matched");
+      assert.equal(signal.kind, "signal");
+      assert.equal(signal.runId, waiting.runId);
       assert.deepEqual(continued.map(r => r.duplicate).sort(), [false, true]);
       for (const result of continued) {
         assert.equal(result.delivered, true);

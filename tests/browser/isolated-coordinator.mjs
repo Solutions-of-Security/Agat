@@ -26,7 +26,7 @@ export const test = baseTest.extend({
       await page.addInitScript(({ base, adminToken }) => {
         if (location.origin === base) localStorage.setItem("agat.admin-token.v1", adminToken);
       }, { base, adminToken });
-      await use({store, base});
+      await use({store, base, adminToken});
     } finally {
       await page.close();
       shutdown.abort();

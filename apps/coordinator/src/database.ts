@@ -185,6 +185,8 @@ import type {
   ReplayProcessInstanceInput,
   CreateProcessWebhookInput,
   DeliverProcessWebhookInput,
+  ProcessWebhookReceipt,
+  RunStatus,
   ReplayRunInput,
   PromotePromptInput,
   ResultDestination,
@@ -10923,6 +10925,52 @@ export class AgatStore {
     return true;
   }
 
+  listWebhookTargets(projectId = "default"): Array<{id: string; name: string}> {
+    // Webhook names are unique within a project. The run viewer does not
+    // need default input, tokens or the full process definitions.
+    return this.db.prepare("SELECT id, name FROM process_webhooks WHERE project_id = ? ORDER BY name, id")
+      .all(normalizeProjectId(projectId)).map(row => ({id: String(row.id), name: String(row.name)}));
+  }
+
+  getProcessWebhookReceipt(webhookId: string, key: string, projectId = "default"): ProcessWebhookReceipt | null {
+    const project = normalizeProjectId(projectId);
+    const normalized = key.trim();
+    if (!normalized || normalized.length > 200 || /[\u0000-\u001f\u007f]/u.test(normalized)) {
+      throw new Error("Укажите Idempotency-Key исходного события");
+    }
+    const receipt = this.db.prepare(`SELECT w.process_id, w.kind, wr.created_at, wr.response_json
+      FROM process_webhook_receipts wr JOIN process_webhooks w ON w.id = wr.webhook_id
+      WHERE w.project_id = ? AND w.id = ? AND wr.idempotency_key = ?`).get(project, webhookId, normalized);
+    if (!receipt || (receipt.kind !== "start" && receipt.kind !== "signal")) return null;
+    // Never return the stored response: it includes the launch input and
+    // initial instance state. Resolve the current state in the same project.
+    const info = {kind: receipt.kind as "start" | "signal", acceptedAt: String(receipt.created_at)};
+    const unavailable = {...info, outcome: "unavailable"} as const;
+    const saved = parseJson<Record<string, unknown> | null>(receipt.response_json, null);
+    if (!saved || saved.projectId !== project || saved.processId !== receipt.process_id || saved.kind !== info.kind) {
+      return unavailable;
+    }
+    let instanceId: unknown;
+    if (info.kind === "signal") {
+      if (!Array.isArray(saved.instanceIds)) return unavailable;
+      if (saved.delivered === false && !saved.instanceIds.length) return {...info, outcome: "unmatched"};
+      if (saved.delivered !== true || saved.instanceIds.length !== 1) return unavailable;
+      instanceId = saved.instanceIds[0];
+    } else {
+      instanceId = (saved.instance as {id?: unknown} | null)?.id;
+    }
+    if (typeof instanceId !== "string" || !instanceId) return unavailable;
+    const run = this.db.prepare(`SELECT pi.run_id, pi.process_version, pi.status, pi.runtime,
+        EXISTS (SELECT 1 FROM events e WHERE e.run_id = pi.run_id
+          AND e.type = 'process.scenario.temporal_observed') AS observed
+      FROM process_instances pi JOIN runs r ON r.id = pi.run_id
+      WHERE pi.id = ? AND pi.process_id = ? AND r.project_id = ?`)
+      .get(instanceId, String(receipt.process_id), project);
+    if (!run || (run.runtime !== "database" && run.runtime !== "temporal" && run.runtime !== "embedded")) return unavailable;
+    return {...info, outcome: "matched", runId: String(run.run_id), version: Number(run.process_version),
+      status: String(run.status) as RunStatus, runtime: run.runtime, temporalObserved: Boolean(run.observed)};
+  }
+
   invokeProcessWebhook(
     webhookId: string,
     token: string,
@@ -12302,9 +12350,12 @@ export class AgatStore {
           ${this.stateStoreDriver === "postgresql" ? "FOR NO KEY UPDATE" : ""}`).get(instanceId);
         // Use a fresh statement snapshot after taking the lock so that
         // concurrent activity retries across replicas produce one receipt.
-        if (completed && this.db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'process.scenario.started'
-          AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = ? AND type = 'process.scenario.temporal_observed') LIMIT 1`)
-          .get(String(completed.run_id), String(completed.run_id))) {
+        // A signal may also complete a replay or a partial start. Record
+        // observation for that run. Verification still requires the separate
+        // process.scenario.started event and the exact scenario fingerprint.
+        if (completed && !this.db.prepare(`SELECT 1 FROM events
+          WHERE run_id = ? AND type = 'process.scenario.temporal_observed' LIMIT 1`)
+          .get(String(completed.run_id))) {
           this.addEvent(String(completed.run_id), null, null, "info", "process.scenario.temporal_observed",
             "Воркер Temporal запросил состояние завершённого процесса", {processInstanceId: instanceId});
         }

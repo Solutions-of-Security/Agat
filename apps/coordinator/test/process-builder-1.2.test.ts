@@ -181,6 +181,23 @@ describe("process builder 1.2", () => {
     assert.equal(store.getProcessInstance(String(instance.id))?.status, "completed");
     const duplicate = store.invokeProcessWebhook(String(webhook.id), String(webhook.token), {}, "delivery-1")!;
     assert.equal(duplicate.duplicate, true);
+    const receipt = store.getProcessWebhookReceipt(String(webhook.id), "delivery-1");
+    assert.ok(receipt?.outcome === "matched");
+    assert.equal(receipt.runId, instance.runId);
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.runtime, "database");
+    assert.doesNotMatch(JSON.stringify(receipt), /order-7|accepted":|delivery-1/);
+    for (const changed of [
+      "bad json",
+      JSON.stringify({...delivered, projectId: "other"}),
+      JSON.stringify({...delivered, instanceIds: ["missing"]}),
+      JSON.stringify({...delivered, instanceIds: [instance.id, instance.id]}),
+    ]) {
+      store.db.prepare("UPDATE process_webhook_receipts SET response_json = ? WHERE webhook_id = ?")
+        .run(changed, String(webhook.id));
+      assert.deepEqual(store.getProcessWebhookReceipt(String(webhook.id), "delivery-1"),
+        {kind: "signal", outcome: "unavailable", acceptedAt: receipt.acceptedAt});
+    }
   });
 
   it("starts webhook instances exactly once for one Idempotency-Key", () => {
@@ -240,6 +257,37 @@ describe("process builder 1.2", () => {
     assert.equal(unknown.runUnavailable, true);
     assert.equal(Object.hasOwn(unknown, "priority"), false);
     assert.equal(store.listProcessInstances().length, 0);
+  });
+
+  it("observes a signal completing a partial start and replay without verifying a full scenario", () => {
+    const store = new AgatStore(":memory:", {seedDemo: false, temporalProcesses: true});
+    stores.push(store);
+    const graph: ProcessGraph = {
+      nodes: [node("start", "start"), node("hold", "signal", {signalName: "ready", signalTimeoutSeconds: 3600}),
+        node("end", "end")],
+      edges: [{id: "in", source: "start", target: "hold", branch: "default"},
+        {id: "out", source: "hold", target: "end", branch: "default"}],
+    };
+    const id = String(store.createProcess({name: "Partial", graph}).id);
+    store.publishProcess(id);
+    const hook = store.createProcessWebhook(id, {name: "Ready", kind: "signal", signalName: "ready"});
+    const partial = store.startProcess(id, {input: "Test", version: 1, startNodeId: "hold"})!;
+    const check = (instance: Record<string, unknown>, key: string) => {
+      const instanceId = String(instance.id);
+      assert.equal(instance.status, "waiting_external");
+      store.invokeProcessWebhook(String(hook.id), String(hook.token), {instanceId, payload: "OK"}, key);
+      const receipt = () => store.getProcessWebhookReceipt(String(hook.id), key);
+      const before = receipt();
+      assert.ok(before?.outcome === "matched");
+      assert.equal(before.status, "completed");
+      assert.equal(before.temporalObserved, false);
+      assert.equal(store.temporalProcessTick(instanceId, "default")?.status, "completed");
+      assert.deepEqual(receipt(), {...before, temporalObserved: true});
+      assert.equal(store.preflightProcess(id, {version: 1}, "default", {runtime: {mode: "temporal", connected: true}})!.scenarioVerified, false);
+      assert.equal(store.listEvents(0, 1000).filter(e => e.type === "process.scenario.started").length, 0);
+    };
+    check(partial, "one");
+    check(store.replayProcessInstance(String(partial.id), {mode: "live"})!, "two");
   });
 
   it("pins subprocess versions and clones reusable templates", () => {
@@ -315,10 +363,17 @@ describe("process builder 1.2", () => {
     const parentInstance = store.startProcess(String(parent.id), { input: "correlation-1" })!;
     const childInstance = (parentInstance.embeddedSubprocesses as Array<Record<string, unknown>>)[0]!;
     assert.equal(store.processRuntimeOwnerInstance(String(childInstance.id)), parentInstance.id);
-    const delivered = store.deliverProcessSignal(String(child.id), "child.ready", {
-      instanceId: String(childInstance.id),
-      payload: "ready",
-    })!;
+    const hook = store.createProcessWebhook(String(child.id), {kind: "signal", name: "Child ready", signalName: "child.ready"});
+    const delivered = store.invokeProcessWebhook(String(hook.id), String(hook.token), {
+      instanceId: String(childInstance.id), payload: "ready",
+    }, "child-1")!;
+    const result = store.getProcessWebhookReceipt(String(hook.id), "child-1");
+    assert.ok(result?.outcome === "matched");
+    assert.equal(result.runtime, "embedded");
+    assert.equal(result.temporalObserved, false);
+    assert.equal(result.status, "completed");
+    assert.equal(result.runId, store.getProcessInstance(String(childInstance.id))?.runId);
+    assert.notEqual(result.runId, parentInstance.runId);
     assert.equal(delivered.delivered, true);
     assert.equal(store.getProcessInstance(String(parentInstance.id))?.status, "completed");
     assert.equal(store.processRuntimeOwnerInstance(String(childInstance.id)), parentInstance.id);

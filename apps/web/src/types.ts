@@ -1861,6 +1861,15 @@ export interface SaveProcessScheduleRequest {
   knowledgeCollectionIds: string[];
 }
 
+export type ProcessWebhookReceipt = {
+  kind: "start" | "signal";
+  acceptedAt: string;
+} & (
+  | { outcome: "unmatched" | "unavailable" }
+  | { outcome: "matched"; runId: string; version: number; status: RunStatus;
+      runtime: "database" | "temporal" | "embedded"; temporalObserved: boolean }
+);
+
 export interface ProcessWebhook {
   id: string;
   processId: string;

@@ -122,8 +122,31 @@ test("synchronous completion before Temporal start is never proof of worker part
       } finally { lock.mock.restore(); }
     }
     assert.equal((await post("process-webhooks/" + hook.id, {input: "test"}, {authorization: "Bearer " + hook.token})).status, 400);
+    const receiptUrl = new URL("process-webhooks/" + hook.id + "/receipt", `http://127.0.0.1:${address.port}/api/v1/`);
+    const lookup = (key = "same-delivery", project = "default") => fetch(receiptUrl, {
+      headers: {"x-agat-admin-token": "admin-test", "x-agat-project-id": project, "idempotency-key": key},
+    });
+    assert.equal((await lookup()).status, 404);
     assert.equal((await deliver()).status, 503);
     assert.equal((await preflight(trigger)).scenarioVerified, false);
+    assert.equal((await fetch(receiptUrl, {headers: {authorization: "Bearer " + hook.token, "idempotency-key": "same-delivery"}})).status, 401);
+    assert.equal((await lookup("")).status, 400);
+    assert.equal((await lookup("x".repeat(201))).status, 400);
+    const missing = await lookup("not-same-delivery");
+    const foreign = await lookup("same-delivery", "other");
+    assert.equal(foreign.status, 404);
+    assert.equal(missing.status, 404);
+    assert.equal(await foreign.text(), await missing.text());
+    const accepted = await lookup();
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers.get("cache-control"), "no-store");
+    const receiptText = await accepted.text();
+    assert.doesNotMatch(receiptText, /same-delivery|Test|input|token/);
+    const snapshot = JSON.parse(receiptText);
+    assert.deepEqual(snapshot, {kind: "start", acceptedAt: snapshot.acceptedAt, outcome: "matched",
+      runId: store.getProcessInstance(starts[1]!)!.runId, runtime: "temporal", version: 1,
+      status: "completed", temporalObserved: false});
+    assert.ok(Number.isFinite(Date.parse(snapshot.acceptedAt)));
     fail = false;
     assert.equal((await deliver(1)).status, 200);
     assert.equal(starts.length, 3);
@@ -136,6 +159,7 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal((await tick()).status, 200);
     assert.equal((await tick()).status, 200);
     assert.equal((await preflight(trigger)).verification?.instanceId, starts[1]);
+    assert.deepEqual(await (await lookup()).json(), {...snapshot, temporalObserved: true});
     assert.equal((await preflight()).verification, null);
 
     connected = false;
@@ -196,6 +220,9 @@ test("synchronous completion before Temporal start is never proof of worker part
     assert.equal(receipt.runUnavailable, true);
     assert.equal(receipt.priority, 80);
     assert.equal(starts.length, dispatched, "do not dispatch an instance removed by retention");
+    assert.deepEqual(await (await lookup()).json(), {kind: "start", outcome: "unavailable", acceptedAt: snapshot.acceptedAt});
+    store.deleteProcessWebhook(String(hook.id));
+    assert.equal((await lookup()).status, 404);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

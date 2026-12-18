@@ -14,6 +14,7 @@ import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
 import { ProcessScheduleStatus } from "./ProcessScheduleStatus";
 import { ScheduleConflict } from "./ScheduleConflict";
+import { WebhookReceiptLookup } from "./WebhookReceiptLookup";
 
 type ReleaseTab = "triggers" | "versions" | "bpmn";
 
@@ -495,6 +496,8 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                 </fieldset>
                 <details className="process-trigger-help"><summary>Как подключить внешнюю систему</summary><p>После создания сохраните выданный токен. Отправляйте POST-запрос на адрес webhook с заголовком Authorization: Bearer. Для запуска передавайте уникальный Idempotency-Key, чтобы повторная доставка события не создала дубликат.</p></details>
                 <div className="process-webhook-list">{webhooks.map((webhook) => <article key={webhook.id}><span><strong>{webhook.name}</strong><small>{webhook.kind === "start" ? "Запуск процесса" : "Продолжение по событию"}{webhook.signalName ? ` · ${webhook.signalName}` : ""}</small></span><button type="button" disabled={!canDesign || busy} onClick={() => void rotateWebhook(webhook)} title="Обновить токен"><Icon name="repeat" size={14} /></button><button type="button" disabled={!canDesign || busy} onClick={() => void removeWebhook(webhook)} title="Удалить"><Icon name="trash" size={14} /></button></article>)}</div>
+                {webhookState === "ready" ? <WebhookReceiptLookup key={process.id}
+                  webhooks={webhooks.filter(hook => hook.processId === process.id)} onOpenResult={openResult}/> : null}
               </div>
             </div>
             </>
