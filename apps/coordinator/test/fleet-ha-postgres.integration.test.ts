@@ -888,6 +888,77 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     });
   });
 
+  it("isolates process intent commands by both instance and stage and removes them with the run", async () => {
+    const suffix = randomUUID().slice(0, 8), project = "intent-" + suffix, other = project + "-other";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-intent-pg-"));
+    const author = store("intent-author-" + suffix, dir);
+    const tenant = new pg.Client({connectionString: tenantUrl, ssl: false});
+    const prepare = (scope: string) => {
+      author.createProject({id: scope, name: scope, homeRegion: cellRegion, allowedRegions: [cellRegion],
+        residencyDomain: cellResidencyDomain});
+      const id = String(author.createProcess({name: "Intent", graph: approvalGraph}, scope).id);
+      author.publishProcess(id, scope);
+      return () => {
+        const instance = author.startProcess(id, {input: "fixture"}, scope)!;
+        const run = String(instance.runId);
+        const stage = String(author.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run)!.id);
+        return {instance: String(instance.id), run, stage};
+      };
+    };
+    try {
+      const create = prepare(project);
+      const first = create(), sibling = create(), foreign = prepare(other)();
+      const sql = `INSERT INTO process_intent_commands(instance_id, command_id, stage_id, run_id, actor_subject, request_sha256,
+        kind, expected_revision, revision, head, status, mode, state_json, created_at, decided_at)
+        VALUES ($1, $2, $3, $6, 'fixture', $4, 'pause', 0, 1, 1, 'applied', 'paused', 'test-state', $5, $5)`;
+      const put = (id: string, stage: string, key = "owner") =>
+        tenant.query(sql, [id, key, stage, "a".repeat(64), new Date().toISOString(),
+          id === foreign.instance ? foreign.run : first.run]);
+      const system = new pg.Client({connectionString: systemUrl, ssl: false});
+      await system.connect();
+      try {
+        for (const target of [sibling, foreign]) {
+          for (const run of [first.run, target.run]) {
+            await assert.rejects(system.query(sql, [first.instance, "mixed", target.stage, "a".repeat(64),
+              new Date().toISOString(), run]), {code: "23503"});
+          }
+        }
+      } finally { await system.end(); }
+      await tenant.connect();
+      const scope = async (id: string) => {
+        await tenant.query("BEGIN");
+        await tenant.query("SELECT set_config('agat.current_project_id', $1, true)", [id]);
+      };
+      for (const [instance, stage] of [[foreign.instance, foreign.stage], [first.instance, foreign.stage],
+        [first.instance, sibling.stage]] as const) {
+        await scope(project);
+        await assert.rejects(put(instance, stage), {code: "42501"});
+        await tenant.query("ROLLBACK");
+      }
+      await scope(project);
+      await put(first.instance, first.stage);
+      await tenant.query("COMMIT");
+      await scope(project);
+      await assert.rejects(put(first.instance, first.stage, "duplicate"), {code: "23505"});
+      await tenant.query("ROLLBACK");
+      await scope(other);
+      for (const operation of ["SELECT * FROM", "DELETE FROM", "UPDATE"]) {
+        const clause = operation === "UPDATE" ? " SET head = NULL" : "";
+        const result = await tenant.query(operation + " process_intent_commands" + clause +
+          " WHERE instance_id = $1", [first.instance]);
+        assert.equal(result.rowCount, 0);
+      }
+      await tenant.query("COMMIT");
+      const entry = () => author.db.prepare("SELECT head FROM process_intent_commands WHERE instance_id = ?").get(first.instance);
+      assert.equal(entry()?.head, 1);
+      author.db.prepare("DELETE FROM runs WHERE id = ?").run(first.run);
+      assert.equal(entry(), undefined);
+    } finally {
+      await tenant.end();
+      await releaseResources(() => author.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
   it("keeps stage checkpoints behind the stage project and drops them with the run", async () => {
     const suffix = randomUUID().slice(0, 8), project = "checkpoint-" + suffix, other = "other-" + suffix;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-checkpoint-"));
