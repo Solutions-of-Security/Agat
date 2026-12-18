@@ -36,3 +36,14 @@ export function docxFile(body = "<w:p><w:r><w:t>Проверенный факт 
     "word/document.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`),
   }));
 }
+
+export const xlsxMain = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+export function xlsxFixture(cells = '<c r="A1" t="s"><v>0</v></c><c r="B1"><v>120.50</v></c><c r="C1" t="b"><v>1</v></c>', extra: Record<string, string> = {}) {
+  return Buffer.from(zipSync(Object.fromEntries(Object.entries({
+    "xl/workbook.xml": `<workbook xmlns="${xlsxMain}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Данные" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    "xl/sharedStrings.xml": `<sst xmlns="${xlsxMain}"><si><r><t>Заявки &amp; </t></r><r><t>часы</t></r></si></sst>`,
+    "xl/worksheets/sheet1.xml": `<worksheet xmlns="${xlsxMain}"><sheetData><row r="1">${cells}</row></sheetData></worksheet>`,
+    ...extra,
+  }).map(([key, value]) => [key, strToU8(value)]))));
+}
