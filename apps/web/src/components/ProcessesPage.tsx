@@ -7,6 +7,7 @@ import {
   useState,
   type DragEvent,
 } from "react";
+import { useMobileLayout } from "../hooks/useMobileLayout";
 import {
   addEdge,
   applyEdgeChanges,
@@ -123,17 +124,6 @@ const executionStatusLabels: Record<ProcessNodeExecutionDetails["status"], strin
   cancelled: "Остановлено",
   visited: "Пройдено",
 };
-
-function useMobileEditor(): boolean {
-  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 760px)").matches);
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 760px)");
-    const update = () => setMobile(query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return mobile;
-}
 
 function cloneGraph(graph: ProcessGraph): ProcessGraph {
   return structuredClone(graph);
@@ -546,7 +536,7 @@ export function ProcessesPage({
   onChanged,
 }: ProcessesPageProps) {
   const recovery = useRecoveryTarget();
-  const mobile = useMobileEditor();
+  const mobile = useMobileLayout();
   const pendingSaveRef = useRef<Promise<boolean> | null>(null);
   const pendingLeaveRef = useRef<Promise<boolean> | null>(null);
   const requestAction = useActionDialog();

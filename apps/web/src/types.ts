@@ -903,6 +903,8 @@ export type Approval = StageApproval | McpToolApproval;
 
 export type ApprovalDecision = "approve" | "reject";
 
+export type ApprovalDecisionResult = "waiting_approval" | "recorded" | "blocked";
+
 export interface ApprovalDecisionInput {
   decision: ApprovalDecision;
   comment?: string;
@@ -1162,6 +1164,8 @@ export interface Artifact {
   rendering?: { format?: string; profile?: string; contentSha256?: string; sourceArtifactId?: string; sourceSha256?: string;
     documentSha256?: string; rendererSha256?: string; origin?: string } | null;
   sourceArtifactId?: string | null;
+  storageState?: string;
+  deletedAt?: string | null;
 }
 
 export type ReportDecisionKind = "accepted" | "rework_requested";

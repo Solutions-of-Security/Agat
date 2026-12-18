@@ -30,6 +30,7 @@ import type {
   Agent,
   Approval,
   ApprovalDecisionInput,
+  ApprovalDecisionResult,
   AuthUser,
   CreateAgentRequest,
   CreateCredentialRequest,
@@ -551,12 +552,17 @@ export default function App() {
     }
   }
 
-  async function decideApproval(approval: Approval, decision: ApprovalDecisionInput) {
+  async function decideApproval(approval: Approval, decision: ApprovalDecisionInput): Promise<ApprovalDecisionResult> {
     setBusy(true);
     try {
-      if (approval.kind === "mcp_tool") await api.decideMcpToolCall(approval.callId, decision);
-      else await api.decideApproval(approval.stageId, decision);
+      let result: ApprovalDecisionResult = "recorded";
+      if (approval.kind === "mcp_tool") {
+        const response = await api.decideMcpToolCall(approval.callId, decision);
+        if (response.status === "waiting_approval") result = "waiting_approval";
+        if (decision.decision === "approve" && response.status === "rejected") result = "blocked";
+      } else await api.decideApproval(approval.stageId, decision);
       await refresh();
+      return result;
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
       throw requestError;

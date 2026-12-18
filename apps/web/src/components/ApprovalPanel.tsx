@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { formatApprovalDeadline, formatApprovalWait, previousAgentAnswers, type ApprovalInboxItem } from "../approvalInbox";
 import { ReportDraft } from "./ReportDraft";
-import type { AgatEvent, ApprovalDecisionInput, KnowledgeSource, ProcessFormData, Run } from "../types";
+import type { AgatEvent, ApprovalDecisionInput, ApprovalDecisionResult, KnowledgeSource, ProcessFormData, Run } from "../types";
 import { prepareProcessFormData } from "../processForms";
 import { Icon } from "./Icon";
 import { ProcessFormFields } from "./ProcessFormFields";
@@ -17,7 +17,7 @@ interface ApprovalPanelProps {
   canDecide: boolean;
   variant?: "full" | "compact";
   onBack?: () => void;
-  onDecision: (item: ApprovalInboxItem, decision: ApprovalDecisionInput) => Promise<void>;
+  onDecision: (item: ApprovalInboxItem, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
 }
 
 function formatDate(value: string) {
@@ -43,6 +43,19 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const decisionRef = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
+  const [submittedDecision, setSubmittedDecision] = useState<{id: string; status: "approved" | "rejected" | "waiting_approval" | "blocked"} | null>(null);
+  // A successful POST and the render of its resolution can occur in either order.
+  // Only the operator who submitted this decision should receive focus on commit.
+  useLayoutEffect(() => {
+    if (!submittedDecision) return;
+    if (item?.id === submittedDecision.id && item.status === "pending") return;
+    setSubmittedDecision(null);
+    const resolution = resolutionRef.current;
+    if (!resolution || item?.id !== submittedDecision.id || item.status !== submittedDecision.status) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    resolution.focus({ preventScroll: true });
+    resolution.scrollIntoView({ block: "center", behavior: "instant" });
+  }, [submittedDecision, item?.id, item?.status]);
   const [formValues, setFormValues] = useState<ProcessFormData>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [comment, setComment] = useState("");
@@ -90,7 +103,7 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
   const answers = resolved ? [] : previousAgentAnswers(approval, run);
 
   async function submit(decision: "approve" | "reject") {
-    if (!item || busy || submitting.current) return;
+    if (!item || busy || submitting.current || submittedDecision?.id === item.id) return;
     if (decision === "reject" && !reason.trim()) {
       setError("Укажите причину отклонения");
       reasonRef.current?.focus();
@@ -107,18 +120,13 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
     setError(null);
     submitting.current = true;
     try {
-      await onDecision(item, {
+      const result = await onDecision(item, {
         decision,
         ...(comment.trim() ? { comment: comment.trim() } : {}),
         ...(decision === "reject" ? { reason: reason.trim() } : {}),
         ...(prepared ? { formData: prepared.data } : {}),
       });
-      window.requestAnimationFrame(() => {
-        const resolution = resolutionRef.current;
-        if (!resolution || resolution.dataset.resolution !== item.id) return;
-        resolution.focus({ preventScroll: true });
-        resolution.scrollIntoView({ block: "center", behavior: "instant" });
-      });
+      setSubmittedDecision({id: item.id, status: result !== "recorded" ? result : decision === "reject" ? "rejected" : "approved"});
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
     } finally {
@@ -214,6 +222,14 @@ export function ApprovalPanel({ item, missingTarget, run, sources, events, busy,
             {item.decidedAt ? <time dateTime={item.decidedAt}>{formatDate(item.decidedAt)}</time> : null}
             {approval.kind === "stage" && approval.form ? <ProcessFormFields form={approval.form} values={item.formData ?? {}} disabled onChange={() => {}} /> : null}
           </div>
+        </div>
+      ) : submittedDecision?.id === item.id ? (
+        <div className="approval-decision" role="status">
+          {submittedDecision.status === "blocked"
+            ? "Вызов отклонён при проверке. Сверьте историю инструмента."
+            : submittedDecision.status === "waiting_approval"
+              ? "Ваш голос учтён. Ожидается решение другого оператора."
+              : "Решение сохранено. Обновляем карточку…"}
         </div>
       ) : canDecide ? (
         <form ref={decisionRef} className={`approval-decision${rejecting ? " is-rejecting" : ""}`} noValidate onSubmit={(event) => { event.preventDefault(); void submit(rejecting ? "reject" : "approve"); }}>

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
@@ -13,6 +13,7 @@ import type {
   KnowledgeCollection,
   Approval,
   ApprovalDecisionInput,
+  ApprovalDecisionResult,
   Artifact,
   EvaluationGate,
   ReplayRunRequest,
@@ -31,6 +32,8 @@ import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
 import { DecisionObservations } from "./DecisionObservations";
 import { ReportFormatBoundary } from "./ReportFormatBoundary";
+import { ReportExports } from "./ReportExports";
+import { isArtifactAvailable, isReportSource, verifyReportBytes } from "../reportDownloads";
 import { ReportDecisionBoundary } from "./ReportDecisionBoundary";
 
 const ReportMarkdown = lazy(() => import("./ReportMarkdown").then((module) => ({ default: module.ReportMarkdown })));
@@ -262,11 +265,12 @@ interface InputOutputPanelProps {
   run: Run;
   sources: KnowledgeSource[];
   download: React.ReactNode;
+  reportCopy: string | null;
   interim: boolean;
   fileOutput: SanitizedFileDownload | null;
 }
 
-function InputOutputPanel({ run, sources, download, interim, fileOutput }: InputOutputPanelProps) {
+function InputOutputPanel({ run, sources, download, reportCopy, interim, fileOutput }: InputOutputPanelProps) {
   const stopped = run.status === "failed" || run.status === "cancelled";
   return (
     <div className="io-panel">
@@ -288,10 +292,12 @@ function InputOutputPanel({ run, sources, download, interim, fileOutput }: Input
       ))}
       {download && <div className="io-download">
         <div>
-          <strong>{fileOutput ? "Очищенные файлы" : interim ? "Промежуточный ответ" : "Финальный результат"}</strong>
+          <strong>{fileOutput ? "Очищенные файлы" : interim ? "Промежуточный ответ" : reportCopy ? "Копия ответа" : "Финальный результат"}</strong>
           <small>{fileOutput ? (fileOutput.artifact ? `Очищенные файлы в исходных форматах: ${fileOutput.fileCount}.`
             : stopped ? "Итог не создан." : "Очищенные файлы появятся после согласования.")
-            : interim ? "Сохранён ответ завершённого этапа." : "Доступен как Markdown-файл независимо от выбранного хранилища."}</small>
+            : interim ? "Сохранён ответ завершённого этапа." : reportCopy
+              ? reportCopy
+              : "Доступен как Markdown-файл независимо от выбранного хранилища."}</small>
         </div>
         {download}
       </div>}
@@ -300,6 +306,7 @@ function InputOutputPanel({ run, sources, download, interim, fileOutput }: Input
 }
 
 interface ArtifactsPanelProps {
+  unavailableId: string | null;
   run: Run;
   artifacts: Artifact[];
   downloadingId: string | null;
@@ -307,7 +314,7 @@ interface ArtifactsPanelProps {
   onDownload: (artifact: Artifact) => void;
 }
 
-function ArtifactsPanel({ run, artifacts, downloadingId, error, onDownload }: ArtifactsPanelProps) {
+function ArtifactsPanel({ run, artifacts, unavailableId, downloadingId, error, onDownload }: ArtifactsPanelProps) {
   return (
     <div className="artifacts-panel">
       <div className="artifact-destination">
@@ -341,10 +348,10 @@ function ArtifactsPanel({ run, artifacts, downloadingId, error, onDownload }: Ar
               <button
                 className="button button--secondary"
                 type="button"
-                disabled={downloadingId === artifact.id}
+                disabled={downloadingId !== null || artifact.id === unavailableId || !isArtifactAvailable(artifact)}
                 onClick={() => onDownload(artifact)}
               >
-                <Icon name="save" size={15} />{downloadingId === artifact.id ? "Скачиваем…" : "Скачать"}
+                <Icon name="save" size={15} />{artifact.id === unavailableId || !isArtifactAvailable(artifact) ? "Недоступен" : downloadingId === artifact.id ? "Скачиваем…" : "Скачать"}
               </button>
             </article>
           ))}
@@ -507,6 +514,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 }
 
 interface RunDetailProps {
+  visible: boolean;
   collections: KnowledgeCollection[];
   canManageSources: boolean;
   projectId?: string;
@@ -528,7 +536,7 @@ interface RunDetailProps {
   onBack: () => void;
   onCancel: (runId: string) => Promise<void>;
   onSchedulerChange: (mode: SchedulerMode) => void;
-  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<void>;
+  onApproval: (approval: Approval, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
   models: string[];
   onReplay: (runId: string, payload: ReplayRunRequest) => Promise<void>;
 }
@@ -546,6 +554,7 @@ function ReportOpening({ artifactId, project }: { artifactId: string; project: s
 }
 
 export function RunDetail({
+  visible,
   collections,
   canManageSources,
   projectId = "default",
@@ -583,12 +592,21 @@ export function RunDetail({
   const [outputView, setOutputView] = useState<"source" | "formatted">("source");
   const [opened, setOpened] = useState<{ project: string; run: string; stage: string; attempt: number } | null>(null);
   const [officeFiles, setOfficeFiles] = useState<{ runId: string; artifacts: Artifact[]; error: string | null } | null>(null);
+  const downloadRequest = useRef<AbortController | null>(null);
+  const [unavailableId, setUnavailableId] = useState<string | null>(null);
   const [officeRetry, setOfficeRetry] = useState(0);
-  const [officeAction, setOfficeAction] = useState<{ runId: string; key: string; busy: boolean; error: string | null } | null>(null);
   const runId = run?.id ?? null;
   const runUpdatedAt = run?.updatedAt ?? null;
   const eventRevision = events.filter(event => event.runId === runId).at(-1)?.id ?? 0;
   const officeEligible = run?.status === "completed";
+  useLayoutEffect(() => {
+    setDownloadingId(null);
+    setDownloadError(null);
+    return () => {
+      downloadRequest.current?.abort();
+      downloadRequest.current = null;
+    };
+  }, [projectId, runId, visible]);
   useEffect(() => {
     if (!runId || !officeEligible) return;
     const controller = new AbortController();
@@ -662,11 +680,10 @@ export function RunDetail({
   const trace = loadedTrace?.run.id === run.id && (loadedTrace.run.updatedAt > run.updatedAt
     || (loadedTrace.run.updatedAt === run.updatedAt && loadedTrace.run.status === run.status)) ? loadedTrace : null;
   const detailedRun = trace?.run ?? run;
-  const reportFiles = officeFiles?.runId === run.id ? officeFiles.artifacts.filter(artifact => artifact.rendering?.format === "business-report-markdown.v1"
-    && artifact.rendering.contentSha256 === artifact.sha256) : [];
+  const reportFiles = officeFiles?.runId === run.id ? officeFiles.artifacts.filter(artifact => isReportSource(artifact, run.id)) : [];
   const reportArtifact = [...reportFiles].sort((a, b) => (detailedRun.stages.find(stage => stage.id === a.stageId)?.position ?? 0)
     - (detailedRun.stages.find(stage => stage.id === b.stageId)?.position ?? 0)).at(-1);
-  const currentOfficeAction = officeAction?.runId === run.id ? officeAction : null;
+  const reportAvailable = reportArtifact && reportArtifact.id !== unavailableId && isArtifactAvailable(reportArtifact);
   const sources = sourceState?.runId === run.id ? sourceState.sources : [];
   const sourcesReady = sourceState?.runId === run.id && !sourceState.error && !sourceLoading && (!requiresFileArtifact || !!trace);
   const fallbackEvents = events.filter((event) => event.runId === run.id);
@@ -699,16 +716,24 @@ export function RunDetail({
   const interim = Boolean(result && !fileOutput && detailedRun.status !== "completed");
   const resultStage = usageEnabled && result && detailedRun.status === "completed" ? saved?.id : undefined;
   const outputSources = saved ? sourcesThrough(detailedRun, saved.position, sources) : [];
+  const reportCopy = !fileOutput && !interim && Boolean(result && reportArtifact && saved?.id === reportArtifact.stageId);
+  const storedOutput = !fileOutput && !interim && saved?.kind === "artifact";
+  const checkingArtifact = storedOutput && officeFiles?.runId !== run.id;
+  const useCopyLabel = reportCopy || checkingArtifact || (storedOutput && Boolean(officeFiles?.error));
+  const copyInfo = useCopyLabel
+    ? (outputSources.length ? "К тексту добавлен список найденных фрагментов. " : "Текст ответа из запуска. ")
+      + (reportAvailable ? "Файл для решения скачайте в разделе «Результат»." : "Подлинность файла по этой копии проверить нельзя.")
+    : null;
   const download = !draft && (fileOutput || result) ? (
     <button className="button button--secondary" type="button"
-      disabled={fileOutput ? !fileOutput.artifact || downloadingId === fileOutput.artifact.id : !sourcesReady || traceLoading}
+      disabled={fileOutput ? !fileOutput.artifact || downloadingId !== null || !isArtifactAvailable(fileOutput.artifact) : !sourcesReady || traceLoading}
       onClick={() => {
         if (fileOutput?.artifact) void downloadArtifact(fileOutput.artifact);
-        else if (!fileOutput && result) triggerDownload(new Blob([knowledgeReport(result, outputSources, window.location.href)],
+        else if (!fileOutput && result) triggerDownload(new Blob([knowledgeReport(result, outputSources, window.location.href, useCopyLabel)],
           { type: "text/markdown;charset=utf-8" }), interim ? "stage-output.md" : "result.md");
       }}>
       <Icon name="save" size={16} />{fileOutput ? (fileOutput.fileCount > 1 ? "Скачать ZIP" : "Скачать очищенный файл")
-        : interim ? "Скачать ответ этапа" : "Скачать"}
+        : interim ? "Скачать ответ этапа" : useCopyLabel ? (outputSources.length ? "Скачать копию с источниками" : "Скачать копию ответа") : "Скачать"}
     </button>
   ) : null;
   const markOpening = resultStage && reportArtifact?.stageId === resultStage && opened?.project === projectId
@@ -791,29 +816,24 @@ export function RunDetail({
   }
 
   async function downloadArtifact(artifact: Artifact) {
+    if (!visible || downloadRequest.current || !isArtifactAvailable(artifact) || activeProjectId() !== projectId) return;
+    const request = new AbortController();
+    downloadRequest.current = request;
+    const stale = () => request.signal.aborted || activeProjectId() !== projectId;
     setDownloadingId(artifact.id);
     setDownloadError(null);
     try {
-      const blob = await api.downloadArtifact(artifact.id);
-      triggerDownload(blob, artifact.name);
+      const blob = await api.downloadArtifact(artifact.id, request.signal);
+      const file = isReportSource(artifact, detailedRun.id) || artifact.kind === "business_report_export"
+        ? await verifyReportBytes(artifact, blob) : blob;
+      if (!stale()) triggerDownload(file, artifact.name);
     } catch (requestError) {
-      setDownloadError(requestError instanceof Error ? requestError.message : "Не удалось скачать артефакт");
+      if (!stale()) setDownloadError(requestError instanceof Error ? requestError.message : "Не удалось скачать артефакт");
     } finally {
-      setDownloadingId(null);
-    }
-  }
-
-  async function exportOffice(artifact: Artifact, format: "docx" | "pdf") {
-    const selectedRun = detailedRun.id, key = `${artifact.id}:${format}`;
-    setOfficeAction({ runId: selectedRun, key, busy: true, error: null });
-    try {
-      const result = await api.exportArtifact(artifact.id, { format, expectedSha256: artifact.sha256, origin: window.location.origin });
-      triggerDownload(await api.downloadArtifact(result.artifact.id), result.artifact.name);
-      setOfficeRetry(value => value + 1);
-    } catch (error) {
-      setOfficeAction(current => current?.key === key ? { ...current, error: error instanceof Error ? error.message : "Не удалось подготовить файл" } : current);
-    } finally {
-      setOfficeAction(current => current?.key === key ? { ...current, busy: false } : current);
+      if (!request.signal.aborted) {
+        downloadRequest.current = null;
+        setDownloadingId(null);
+      }
     }
   }
 
@@ -965,20 +985,21 @@ export function RunDetail({
               ? (result ? "Сохранён ответ предыдущего этапа. Итог не создан." : "Итог не создан.")
               : result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
           </div>
-          {download}
+          {!reportCopy && !checkingArtifact ? download : null}
         </header>
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
         {requiresFileArtifact && traceError && !trace && <p role="alert">Не удалось проверить выходные файлы. <button type="button" onClick={() => setOfficeRetry(n => n + 1)}>Повторить проверку</button></p>}
         {sanitationNotices.length ? <div className="run-result__notice" role="note">{sanitationNotices.map(notice => <p key={notice}>{notice}</p>)}</div> : null}
-        {reportArtifact ? <div className="report-export" role="group" aria-label="Экспорт сохранённого отчёта">
-          <p><strong>{reportArtifact.name}</strong><span>DOCX и PDF сохраняют содержание этого файла и ссылки на источники.</span></p>
-          <div>{(["docx", "pdf"] as const).map(format => <button key={format} className="button button--secondary" type="button" disabled={Boolean(currentOfficeAction?.busy)}
-            onClick={() => void exportOffice(reportArtifact, format)}>{currentOfficeAction?.busy && currentOfficeAction.key === `${reportArtifact.id}:${format}` ? "Готовим файл…" : `Скачать ${format.toUpperCase()}`}</button>)}</div>
-          {currentOfficeAction?.error ? <p role="alert">{currentOfficeAction.error}</p> : null}
-        </div> : officeEligible && officeFiles?.runId === run.id && officeFiles.error ? <p role="alert">Не удалось загрузить форматы отчёта. <button className="button button--secondary" type="button" onClick={() => setOfficeRetry(value => value + 1)}>Повторить загрузку файлов</button></p> : null}
+        {visible && reportAvailable ? <ReportExports key={JSON.stringify([projectId, reportArtifact.id, reportArtifact.sha256])}
+          source={reportArtifact} projectId={projectId} onExport={() => setOfficeRetry(value => value + 1)} save={triggerDownload} /> : officeEligible && officeFiles?.runId === run.id && officeFiles.error ? <p role="alert">Не удалось загрузить форматы отчёта. <button className="button button--secondary" type="button" onClick={() => setOfficeRetry(value => value + 1)}>Повторить загрузку файлов</button></p> : null}
+        {reportArtifact && !reportAvailable ? <p role="status">Файл отчёта недоступен. Скачивание и экспорт отключены.</p> : null}
         {reportArtifact ? <ReportDecisionBoundary key={`${projectId}:${reportArtifact.id}:${reportArtifact.sha256}`}><Suspense fallback={<p role="status">Загружаем действия с отчётом…</p>}>
-          <ReportDecisionPanel canSaveReportFacts={canSaveReportFacts} onReportRun={onReportRun} artifact={reportArtifact} projectId={projectId} canPrepareEval={canPrepareEval} canReview={canDecideApproval} onDownloadSource={async () => triggerDownload(await api.downloadArtifact(reportArtifact.id), reportArtifact.name)} />
+          <ReportDecisionPanel visible={visible} onSourceState={setUnavailableId} canSaveReportFacts={canSaveReportFacts} onReportRun={onReportRun} artifact={reportArtifact} projectId={projectId} canPrepareEval={canPrepareEval} canReview={canDecideApproval} onDownloadSource={async signal => {
+            if (activeProjectId() !== projectId) return;
+            const file = await verifyReportBytes(reportArtifact, await api.downloadArtifact(reportArtifact.id, signal));
+            if (!signal.aborted && activeProjectId() === projectId) triggerDownload(file, reportArtifact.name);
+          }} />
         </Suspense></ReportDecisionBoundary> : null}
         {result ? <>
           <div className="run-result__view" role="group" aria-label="Представление результата">
@@ -1029,11 +1050,12 @@ export function RunDetail({
                 onExport={exportTrace}
               />
             </TabPanel>
-            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} fileOutput={fileOutput} download={download} interim={interim} /></TabPanel>
+            <TabPanel active={activeTab === "io"} idPrefix="run-detail" tabId="io"><InputOutputPanel run={detailedRun} sources={sources} fileOutput={fileOutput} download={download} reportCopy={copyInfo} interim={interim} /></TabPanel>
             <TabPanel active={activeTab === "artifacts"} idPrefix="run-detail" tabId="artifacts">
               <ArtifactsPanel
                 run={detailedRun}
                 artifacts={trace?.artifacts ?? []}
+                unavailableId={reportArtifact && !reportAvailable ? reportArtifact.id : null}
                 downloadingId={downloadingId}
                 error={downloadError}
                 onDownload={(artifact) => void downloadArtifact(artifact)}

@@ -92,7 +92,7 @@ export function missingReportSettings(modelMissing: boolean, sourcesInvalid: boo
 
 export const readOnlyReportNote = help + "\nВ этом режиме доступен просмотр. Подскажите, кто сможет запустить отчёт в проекте.";
 export const unsupportedReportNote = help + "\nПроверьте совместимость активного пакета с версией приложения.";
-export function reportReadinessNote(result: ScenarioPreflight | null, failed: boolean, sourcesMissing = false) {
+export function reportReadinessNote(result: ScenarioPreflight | null, failed: boolean, sourcesMissing = false, pastRefusal = false) {
   if (sourcesMissing) return help + "\nВ списке источников нет части выбранных коллекций. " + advice.knowledge;
   if (failed) return unavailableReportNote;
   if (!result || result.runnableNow && result.queueable && !result.blockers.length) return null;
@@ -103,6 +103,10 @@ export function reportReadinessNote(result: ScenarioPreflight | null, failed: bo
   if (result.blockers.some(blocker => blocker.category === "embeddings" && typeof blocker.code === "string" && blocker.code.startsWith("knowledge_index_failed:"))) {
     actions.push("Индексация завершилась ошибкой. Перед повтором проверьте, какие запуски используют коллекцию.");
   }
+  if (pastRefusal) return [help, result.queueable
+    ? "При последней попытке не удалось сразу запустить отчёт."
+    : "При последней попытке постановка отчёта в очередь была недоступна.",
+    "Сведения об источниках изменились. Прошу проверить готовность заново.", ...actions].join("\n");
   return [help, result.queueable ? "Запуск сейчас недоступен. Можно поставить отчёт в очередь."
     : "Постановка отчёта в очередь недоступна.", ...actions].join("\n");
 }

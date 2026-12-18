@@ -12,7 +12,11 @@ import { kitRuntime } from "./report-kit-runtime.mjs";
 const fromV1 = process.argv[3] === "--from-v1";
 const changeExample = process.argv[3] === "--change-example";
 const recoverEmpty = process.argv[3] === "--recover-empty";
-const fillExample = recoverEmpty || changeExample || process.argv[3] === "--fill-example";
+const rework = process.argv[3] === "--rework";
+const privateMarker = "QA-R17";
+const privateReason = `Перепроверьте формулу и адреса ячеек. Служебная отметка ${privateMarker}.`;
+const correctionInstruction = "Явно укажи формулу изменения и проверь адреса ячеек.";
+const fillExample = rework || recoverEmpty || changeExample || process.argv[3] === "--fill-example";
 const fromRuns = fromV1 || fillExample || process.argv[3] === "--from-runs";
 const project = "fixture-report", title = "Учебный отдел", collection = "Учебные заявки";
 const model = "qwen3:8b", embedding = "embeddinggemma";
@@ -27,6 +31,7 @@ const links = {};
 let interrupted = false;
 const times = {};
 let phase = "initial";
+let stoppedDraft;
 function mark(step) {
   assert.ok(!interrupted, "Interrupted");
   phase = step;
@@ -268,9 +273,11 @@ async function addControl(owner, runtime, name) {
   };
 }
 
-async function requestReport(page, runtime, repeat = false, owner) {
-  mark(repeat ? "repeat" : "request");
-  if (repeat) await button(page, "Следующий отчёт").click();
+async function requestReport(page, runtime, intent, owner) {
+  const repeat = intent !== "initial";
+  const correcting = intent === "rework";
+  mark(repeat ? intent : "request");
+  if (repeat) await button(page, correcting ? "Подготовить исправление" : "Следующий отчёт").click();
   else if (!recoverEmpty) {
     if (!fromRuns) await page.goto(runtime.origin + "/#runs");
     await button(page, "Отчёты").click();
@@ -334,16 +341,20 @@ async function requestReport(page, runtime, repeat = false, owner) {
     }
   } else {
     if (fillExample) await expect(fill).toHaveCount(0);
-    for (const [label, value] of fields) await field(form, label).fill(value);
+    for (const [label, value] of fields) {
+      const input = field(form, label);
+      if (correcting) await expect(input).toHaveValue("");
+      await input.fill(correcting && label === "Требования к отчёту" ? value + "\n" + correctionInstruction : value);
+    }
     await operation.selectOption("percent_change");
   }
   assert.equal(await field(form, "Лист").inputValue(), "CSV");
   const previous = page.url();
-  await button(form, "Запустить отчёт").click();
+  await button(form, correcting ? "Запустить исправление" : "Запустить отчёт").click();
   await page.waitForURL(url => url.href !== previous && url.hash.startsWith("#runs/"));
   const run = new URL(page.url()).hash.split("/")[1];
   assert.match(run, /^[0-9a-f-]{36}$/);
-  mark(repeat ? "secondGeneration" : "generation");
+  mark(correcting ? "reworkGeneration" : repeat ? "secondGeneration" : "generation");
   const deadline = Date.now() + 300000;
   let result;
   do {
@@ -351,6 +362,7 @@ async function requestReport(page, runtime, repeat = false, owner) {
     if (["failed", "cancelled", "waiting_approval", "completed"].includes(result.status)) break;
     await delay(1800);
   } while (Date.now() < deadline);
+  if (result.status !== "waiting_approval") stoppedDraft = await runtime.stoppedDraft(project, run, result.status);
   assert.equal(result.status, "waiting_approval");
   assert.ok(result.approvalId && !result.artifactId);
   const draft = region(page, "Черновик отчёта");
@@ -368,7 +380,7 @@ async function requestReport(page, runtime, repeat = false, owner) {
     }
     mark("sourceMatched");
   }
-  mark(repeat ? "secondDraft" : "draft");
+  mark(correcting ? "reworkDraft" : repeat ? "secondDraft" : "draft");
   return run;
 }
 
@@ -388,10 +400,12 @@ async function exportText(bytes, format) {
   } finally { await task.destroy(); }
 }
 
-async function confirmFixture(page, runtime, run) {
+async function confirmFixture(page, runtime, run, intent) {
+  const correcting = intent === "rework";
+  const requestChanges = rework && !correcting;
   // Synthetic decisions are made only after matching the fixture's
   // expected operands, source addresses and operation in the UI.
-  mark("allowSave");
+  mark(correcting ? "allowReworkSave" : "allowSave");
   await button(page, "Разрешить продолжение").click();
   await expect.poll(() => runtime.observe(project, "status", run).status, {timeout: 45000}).toBe("completed");
   const result = page.locator("#run-result");
@@ -399,9 +413,37 @@ async function confirmFixture(page, runtime, run) {
   await expect(result.locator(".report-markdown table").first()).toBeVisible();
   const source = runtime.observe(project, "status", run);
   assert.ok(source.artifactId && source.revision === 0 && !source.decisionId);
-  mark("downloads");
+  mark(correcting ? "reworkDownloads" : "downloads");
+  const downloads = await downloadFiles(page, result, source);
+  mark(correcting ? "acceptCorrection" : "decision");
+  const review = region(page, "Решение о результате");
+  await button(review, requestChanges ? "Нужны исправления" : "Принять отчёт").click();
+  const form = review.getByRole("form", {name: requestChanges ? "Запрос исправлений" : "Принять отчёт", exact: true});
+  if (requestChanges) {
+    await expect(button(form, "Сохранить решение")).toBeDisabled();
+    await field(form, "Комментарий (обязательно)").fill(privateReason);
+  } else {
+    await field(form, "Комментарий (необязательно)").fill("Автоматическая проверка на учебных данных.");
+  }
+  await button(form, "Сохранить решение").click();
+  await expect(review.locator(requestChanges ? '[data-decision="rework_requested"]' : '[data-decision="accepted"]')).toBeVisible();
+  const saved = runtime.observe(project, "status", run);
+  assert.equal(saved.artifactId, source.artifactId);
+  assert.equal(saved.sha256, source.sha256);
+  assert.equal(saved.revision, 1);
+  assert.ok(saved.decisionId);
+  return {saved, downloads};
+}
+
+async function downloadFiles(page, result, source) {
   const office = result.getByRole("group", {name: "Экспорт сохранённого отчёта"});
-  const downloads = {};
+  const [markdown] = await Promise.all([
+    page.waitForEvent("download", {timeout: 30000}), button(office, "Скачать Markdown").click(),
+  ]);
+  const content = readFileSync(await markdown.path());
+  assert.equal(markdown.suggestedFilename(), "internal-report.md");
+  assert.equal(hash(content), source.sha256);
+  const downloads = {md: hash(content)};
   for (const format of ["docx", "pdf"]) {
     const [file] = await Promise.all([
       page.waitForEvent("download", {timeout: 45000}), button(office, "Скачать " + format.toUpperCase()).click(),
@@ -414,19 +456,25 @@ async function confirmFixture(page, runtime, run) {
       assert.ok(rendered.includes(term), "Invalid " + format + " evidence");
     }
   }
-  mark("decision");
+  return downloads;
+}
+
+async function verifyReworkTask(page, saved, downloads) {
+  mark("reopenTask");
   const review = region(page, "Решение о результате");
-  await button(review, "Принять отчёт").click();
-  const form = review.getByRole("form", {name: "Принять отчёт", exact: true});
-  await field(form, "Комментарий (необязательно)").fill("Автоматическая проверка на учебных данных.");
-  await button(form, "Сохранить решение").click();
-  await expect(review.locator('[data-decision="accepted"]')).toBeVisible();
-  const saved = runtime.observe(project, "status", run);
-  assert.equal(saved.artifactId, source.artifactId);
-  assert.equal(saved.sha256, source.sha256);
-  assert.equal(saved.revision, 1);
-  assert.ok(saved.decisionId);
-  return {saved, downloads};
+  await expect(review.locator('[data-decision="rework_requested"]')).toBeVisible();
+  await button(review, "Открыть задачу").click();
+  const task = page.getByRole("dialog", {name: "Задача исправления", exact: true});
+  await expect(task).toContainText("Требуется ручное исправление");
+  await expect(task).toContainText(privateReason);
+  const [file] = await Promise.all([
+    page.waitForEvent("download", {timeout: 30000}), button(task, "Скачать исходный отчёт").click(),
+  ]);
+  assert.equal(file.suggestedFilename(), "internal-report.md");
+  assert.equal(hash(readFileSync(await file.path())), saved.sha256);
+  await page.keyboard.press("Escape");
+  await expect(task).toBeHidden();
+  assert.deepEqual(await downloadFiles(page, page.locator("#run-result"), saved), downloads);
 }
 
 async function revoke(owner, operator, key) {
@@ -488,8 +536,8 @@ async function main() {
     await expect(field(operator, "Активный проект").locator("option")).toHaveText([title]);
     const pack = await prepare(owner, runtime, operator);
     if (!fromRuns) await operator.reload();
-    const first = await requestReport(operator, runtime, false, owner);
-    const {saved, downloads} = await confirmFixture(operator, runtime, first);
+    const first = await requestReport(operator, runtime, "initial", owner);
+    const {saved, downloads} = await confirmFixture(operator, runtime, first, "initial");
     mark("restart");
     await runtime.stop();
     await runtime.start();
@@ -498,23 +546,51 @@ async function main() {
     await owner.reload();
     await expect(field(operator, "Активный проект")).toHaveValue(project);
     assert.deepEqual(runtime.observe(project, "status", first), saved);
-    const next = await requestReport(operator, runtime, true);
+    let correction;
+    if (rework) {
+      await verifyReworkTask(operator, saved, downloads);
+      const run = await requestReport(operator, runtime, "rework");
+      assert.notEqual(run, first);
+      correction = {run, privateMarker, privateReason, correctionInstruction, ...await confirmFixture(operator, runtime, run, "rework")};
+      assert.notEqual(correction.saved.artifactId, saved.artifactId);
+      assert.notEqual(correction.saved.decisionId, saved.decisionId);
+      assert.deepEqual(runtime.observe(project, "status", first), saved);
+      mark("verifyOriginalAfterCorrection");
+      await operator.goto(runtime.origin + "/#runs/" + first);
+      const review = region(operator, "Решение о результате");
+      await expect(review.locator('[data-decision="rework_requested"]')).toBeVisible();
+      assert.deepEqual(await downloadFiles(operator, operator.locator("#run-result"), saved), downloads);
+      await operator.goto(runtime.origin + "/#runs/" + run);
+      await expect(review.locator('[data-decision="accepted"]')).toBeVisible();
+      assert.deepEqual(await downloadFiles(operator, operator.locator("#run-result"), correction.saved), correction.downloads);
+    }
+    const next = await requestReport(operator, runtime, "repeat");
+    assert.notEqual(next, correction?.run);
     assert.notEqual(next, first);
     await revoke(owner, operator, token);
     assert.deepEqual(runtime.observe(project, "status", first), saved);
+    if (correction) assert.deepEqual(runtime.observe(project, "status", correction.run), correction.saved);
     const afterRevoke = runtime.observe(project, "status", next);
     assert.equal(afterRevoke.status, "cancelled");
     assert.ok(!afterRevoke.artifactId);
     for (const tab of [operator, owner]) {
       assert.equal(await tab.evaluate(() => /agat_personal_/.test(JSON.stringify([localStorage, sessionStorage]))), false);
     }
+    mark("metrics");
+    const {scope, attempts, tasks, tasksWithRework, accepted, reviewed, cancelledAttempts} = runtime.observe(project, "metrics");
+    assert.equal(scope, "report_tasks_only");
+    assert.deepEqual({attempts, tasks, tasksWithRework, accepted, reviewed, cancelledAttempts}, {
+      attempts: rework ? 3 : 2, tasks: 2, tasksWithRework: rework ? 1 : 0, accepted: 1, reviewed: 1, cancelledAttempts: 1,
+    });
     mark("stored");
     await runtime.stop();
-    const usage = runtime.verifyStored({project, first, next, saved, downloads, pack, links, csvSha256: hash(csv), model, embedding});
+    const usage = runtime.verifyStored({project, first, next, saved, downloads, correction, pack, links, csvSha256: hash(csv), model, embedding});
     assert.deepEqual(errors, []);
     assert.deepEqual(runtime.diagnostics(), platform);
     summary = {revision: runtime.meta.revision, ...platform, chrome: browser.version(), pack, csvSha256: hash(csv),
       ...(fromRuns && {entry: "runs", initialVersion: fromV1 ? 1 : null}), ...(fillExample && {example: "requests-csv.v1"}),
+      ...(correction && {correction: {priorDownloadsPreserved: true, downloads: correction.downloads,
+        saved: correction.saved.sha256, sameTask: true, attempts, tasks, tasksWithRework, accepted, reviewed, cancelledAttempts}}),
       ...(recoverEmpty && {recovered: "empty-collection"}), ...(changeExample && {conflict: "report_example_changed"}), times, usage, downloads, saved: saved.sha256, revoked: afterRevoke.status, synthetic: true, humanReview: false};
   } finally {
     try {
@@ -526,6 +602,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(JSON.stringify({failedStep: phase, type: error.name, site: error.stack?.split("\n").filter(l => l.includes("report-kit-")).map(l => l.match(/mjs:(\d+)/)?.[1])}));
+  console.error(JSON.stringify({failedStep: phase, stoppedDraft, type: error.name, site: error.stack?.split("\n").filter(l => l.includes("report-kit-")).map(l => l.match(/mjs:(\d+)/)?.[1])}));
   process.exitCode = interrupted ? 130 : 1;
 });
