@@ -109,7 +109,7 @@ test("synchronous completion before Temporal start is never proof of worker part
     const trigger = {kind: "webhook", webhookId: String(hook.id)};
     const deliver = (priority = 80) => post("process-webhooks/" + hook.id, {input: "Test", priority},
       {authorization: "Bearer " + hook.token, "idempotency-key": "same-delivery"});
-    for (const code of ["55P03", "57014", "40P01", "40001", "AGAT_COMMIT_UNKNOWN", null]) {
+    for (const code of ["55P03", "57014", "40P01", "40001", "AGAT_COMMIT_UNKNOWN", "AGAT_COMMIT_ROLLED_BACK", null]) {
       const lock = t.mock.method(store, "invokeProcessWebhook", () => {
         throw Object.assign(new Error(code ? "private diagnostic" : "Query read timeout"), {code});
       });

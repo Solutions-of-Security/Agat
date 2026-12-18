@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { useProcessResult } from "./useProcessResult";
 import { RunExternalActions } from "./RunExternalActions";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
@@ -28,7 +29,7 @@ import type {
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { ApprovalPanel } from "./ApprovalPanel";
 import { reportRejection, unsavedReport } from "../reportPreview";
-import { activeRunStage, approvalGuidance, pendingRunApproval, stageTitleWithAgent, lastCompletedStage } from "../runProgress";
+import { activeRunStage, approvalGuidance, pendingRunApproval, stageTitleWithAgent, lastCompletedStage, runDetailsKey } from "../runProgress";
 import { explainFailure, explainQueue, failureEvent } from "../runFailure";
 import { Icon } from "./Icon";
 import { PolicyControl } from "./PolicyControl";
@@ -601,7 +602,7 @@ export function RunDetail({
   const [technicalOpen, setTechnicalOpen] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [loadedTrace, setTrace] = useState<RunTrace | null>(null);
+  const [loadedTrace, setTrace] = useState<{ key: string; value: RunTrace } | null>(null);
   const [traceLoading, setTraceLoading] = useState(false);
   const [traceError, setTraceError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -623,7 +624,7 @@ export function RunDetail({
   }), []);
   // A background fetch may require legacy credentials. Consume the user's request
   // to open a prompt only once, on the intended resource in the current run.
-  const detailsKey = JSON.stringify([projectId, runId]);
+  const detailsKey = runDetailsKey(projectId, run);
   const requestedFiles = useRef<string | null>(null);
   const requestedTrace = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -692,8 +693,11 @@ export function RunDetail({
     requestedTrace.current = null;
     api.runTrace(runId, controller.signal, promptForToken)
       .then((next) => {
-        if (controller.signal.aborted || next.run.id !== runId) return;
-        setTrace(next);
+        if (controller.signal.aborted || activeProjectId() !== projectId) return;
+        if (runDetailsKey(projectId, next.run) !== detailsKey) {
+          throw new Error("Журнал относится к другому запуску или версии процесса. Обновите данные.");
+        }
+        setTrace({ key: detailsKey, value: next });
         setTraceError(null);
       })
       .catch((requestError: unknown) => {
@@ -704,14 +708,17 @@ export function RunDetail({
         if (!controller.signal.aborted) setTraceLoading(false);
       });
     return () => controller.abort();
-  }, [eventRevision, runId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure, detailsKey, accessRevision]);
+  }, [eventRevision, runId, projectId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure, detailsKey, accessRevision]);
 
+  const sameRun = loadedTrace?.key === detailsKey ? loadedTrace.value : null;
+  const trace = run && sameRun && (sameRun.run.updatedAt > run.updatedAt
+    || (sameRun.run.updatedAt === run.updatedAt && sameRun.run.status === run.status)) ? sameRun : null;
+  // An older replica may omit the result in the trace during a rolling update.
+  const resultRun = run?.status === "completed" && run.process?.result ? run : trace?.run ?? run;
+  const processResult = useProcessResult(resultRun, projectId, visible);
   if (!run) {
     return <section className="run-detail empty-state" id="active-run">Выберите запуск, чтобы увидеть цепочку агентов.</section>;
   }
-
-  const trace = loadedTrace?.run.id === run.id && (loadedTrace.run.updatedAt > run.updatedAt
-    || (loadedTrace.run.updatedAt === run.updatedAt && loadedTrace.run.status === run.status)) ? loadedTrace : null;
   const detailedRun = trace?.run ?? run;
   const reportFiles = officeFiles?.runId === run.id ? officeFiles.artifacts.filter(artifact => isReportSource(artifact, run.id)) : [];
   const reportArtifact = [...reportFiles].sort((a, b) => (detailedRun.stages.find(stage => stage.id === a.stageId)?.position ?? 0)
@@ -742,13 +749,21 @@ export function RunDetail({
     : null;
   const draft = unsavedReport(detailedRun);
   const completedChain = detailedRun.status === "completed" && !detailedRun.process;
-  const saved = draft ? undefined : completedChain ? detailedRun.stages.at(-1)
+  const saved = draft || processResult ? undefined : completedChain ? detailedRun.stages.at(-1)
     : [...detailedRun.stages].reverse().find(stage => stage.status === "completed" && stage.output);
-  const result = saved?.status === "completed" && saved.output?.trim() ? saved.output : null;
-  const emptyFinal = completedChain && !result && !fileOutput;
+  const answer = draft ? null : processResult ? processResult.text : saved?.status === "completed" ? saved.output : null;
+  const result = answer?.trim() ? answer : null;
+  const awaitingResult = !!processResult && processResult.text === undefined && !draft;
+  const emptyFinal = (completedChain || !!processResult) && !awaitingResult && !result && !fileOutput && !draft;
   const interim = Boolean(result && !fileOutput && detailedRun.status !== "completed");
   const resultStage = usageEnabled && result && detailedRun.status === "completed" ? saved?.id : undefined;
-  const outputSources = saved ? sourcesThrough(detailedRun, saved.position, sources) : [];
+  // Match the coordinator's result.md boundary. Original excerpts stay in
+  // the technical history and must not undo a successful sanitization.
+  const sanitized = [run, detailedRun].some(item => item.stages.some(
+    stage => stage.kind === "data_sanitization" && stage.status === "completed",
+  ));
+  const outputSources = sanitized ? [] : processResult ? sourcesThrough(detailedRun, Infinity, sources)
+    : saved ? sourcesThrough(detailedRun, saved.position, sources) : [];
   const reportCopy = !fileOutput && !interim && Boolean(result && reportArtifact && saved?.id === reportArtifact.stageId);
   const storedOutput = !fileOutput && !interim && saved?.kind === "artifact";
   const checkingArtifact = storedOutput && officeFiles?.runId !== run.id;
@@ -837,7 +852,8 @@ export function RunDetail({
           : detailedRun.status === "compensating"
             ? guidance ?? "Выполняются обратные операции. Проверьте их результат после завершения."
             : detailedRun.status === "completed"
-              ? emptyFinal ? "Последний этап завершён без ответа." : "Этапы завершены. Проверьте результат и источники перед использованием."
+              ? awaitingResult ? (processResult.failed ? "Не удалось получить итог процесса." : "Загружаем итог процесса…")
+                : emptyFinal ? "Последний этап завершён без ответа." : "Этапы завершены. Проверьте результат и источники перед использованием."
               : detailedRun.status === "failed"
                 ? guidance ?? "Проверьте ошибку и технические детали перед повтором."
                 : undoGuidance ?? "Выполнение остановлено; завершённые данные сохранены.";
@@ -1057,12 +1073,17 @@ export function RunDetail({
         <header>
           <div>
             <h3 id="run-result-title">{detailedRun.status === "failed" ? "Ошибка" : interim ? "Промежуточный ответ" : "Результат"}</h3>
-            <p>{reportNotice ?? (emptyFinal ? "Последний этап завершён без ответа." : terminal && detailedRun.status !== "completed"
+            <p>{reportNotice ?? (processResult ? (emptyFinal ? "Итог процесса пуст." : "Итог процесса после объединения ветвей.")
+              : emptyFinal ? "Последний этап завершён без ответа." : terminal && detailedRun.status !== "completed"
               ? (result ? "Сохранён ответ предыдущего этапа. Итог не создан." : "Итог не создан.")
               : result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
           </div>
           {!reportCopy && !checkingArtifact ? download : null}
         </header>
+        {awaitingResult && processResult.failed && <p role="alert">
+          Не удалось загрузить итог процесса. Ответы отдельных этапов доступны в журнале.{" "}
+          <button className="button button--secondary" type="button" onClick={processResult.retry}>Повторить загрузку результата</button>
+        </p>}
         {latestError && detailedRun.status === "failed" ? <p className="run-result__error" role="alert">{latestError}</p> : null}
         {undoGuidance ? <p className="run-result__error" role="alert">{undoGuidance}</p> : null}
         {downloadError ? <p className="run-result__error" role="alert">{downloadError}</p> : null}
@@ -1089,11 +1110,13 @@ export function RunDetail({
               {markOpening}
             </Suspense>
           </ReportFormatBoundary> : <><KnowledgeLinkedOutput text={result} sources={outputSources} />{markOpening}</>}
-        </> : draft || emptyFinal || (terminal && detailedRun.status !== "completed") ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
+        </> : draft || awaitingResult || emptyFinal || (terminal && detailedRun.status !== "completed") ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
         {sourceLoading ? <p role="status">Загружаем источники…</p> : null}
         {sourceState?.runId === run.id && sourceState.error ? <p role="alert">Источники недоступны: {sourceState.error} <button type="button" onClick={() => setSourceRetry((value) => value + 1)}>Повторить загрузку источников</button></p> : null}
-        <KnowledgeSources sources={sources} stages={detailedRun.stages}
-          history={detailedRun.status !== "completed" || detailedRun.stages.some(stage => stage.attempt > 1)} />
+        {sanitized && sources.length > 0
+          ? <p>После очистки исходные фрагменты доступны отдельно в технических деталях на вкладке «Вход и результат».</p>
+          : <KnowledgeSources sources={sources} stages={detailedRun.stages}
+              history={detailedRun.status !== "completed" || detailedRun.stages.some(stage => stage.attempt > 1)} />}
       </section>
 
       <details

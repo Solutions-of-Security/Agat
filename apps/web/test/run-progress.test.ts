@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {activeRunStage, approvalGuidance, pendingRunApproval, stageTitleWithAgent, lastCompletedStage} from "../src/runProgress.ts";
-import type {Approval, Run} from "../src/types.ts";
+import {activeRunStage, approvalGuidance, pendingRunApproval, stageTitleWithAgent, lastCompletedStage, retainResultMarkers} from "../src/runProgress.ts";
+import type {Approval, Overview, Run} from "../src/types.ts";
 
 const run = {
   id: "r", process: {version: 2}, status: "running",
@@ -52,4 +52,22 @@ test("simultaneous approvals follow the chosen request and completed branches fo
   const completed = stages.map((s, i) => ({...s, status: "completed" as const, completedAt: `2026-12-18T00:00:0${2-i}Z`}));
   assert.equal(lastCompletedStage(completed)?.id, "first");
   assert.equal(lastCompletedStage(completed.map(s => ({...s, completedAt: null})))?.id, "second");
+});
+
+test("a legacy refresh retains only a matching completed result marker, never its text or access", () => {
+  const process = {name: "test", instanceId: "i", processId: "p", version: 1};
+  const item = {...run, status: "completed", process} as Run;
+  const overview = (row: Run, project = "alpha") => ({runs: [row], project: {id: project}} as Overview);
+  const previous = overview({...item, process: {...process, result: {source: "instance", text: "private"}}});
+  const next = overview({...item, name: "New name"});
+  const kept = retainResultMarkers(previous, next);
+  assert.deepEqual(kept.runs[0]!.process?.result, {source: "instance"});
+  assert.equal(kept.runs[0]!.name, "New name");
+  assert.equal(next.runs[0]!.process?.result, undefined);
+  for (const different of [
+    overview(item, "beta"), overview({...item, id: "x"}), overview({...item, status: "running"}),
+    overview({...item, process: {...process, processId: "other"}}),
+    overview({...item, process: {...process, instanceId: "other"}}),
+    overview({...item, process: {...process, version: 2}}),
+  ]) assert.deepEqual(retainResultMarkers(previous, different), different);
 });

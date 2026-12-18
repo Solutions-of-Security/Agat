@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyControlJoin } from "./control-join-fixture.js";
 import { issueParallelRequests, verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -661,6 +662,50 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       author.cancelProcessInstance(String(run.id), project);
     } finally {
       await releaseResources(() => author.close(), () => reviewer.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
+  it("reads a stage-free join artifact from another replica and keeps replay separate", async () => {
+    const id = randomUUID(), project = "control-" + id.slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-control-"));
+    const author = store("author-" + id, path.join(dir, "author"));
+    const reader = store("reader-" + id, path.join(dir, "reader"));
+    try {
+      author.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      verifyControlJoin(author, reader, project);
+    } finally {
+      await releaseResources(() => author.close(), () => reader.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
+  });
+
+  it("reads the joined process result on another replica without copying it into the overview", async () => {
+    const id = randomUUID(), project = "join-" + id.slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-join-"));
+    const author = store("author-" + id, dir), operator = store("operator-" + id, dir);
+    try {
+      author.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const graph: ProcessGraph = {
+        nodes: [
+          {id: "start", name: "Start", type: "start", position: {x: 0, y: 0}, config: {}},
+          {id: "fork", name: "Fork", type: "parallel_fork", position: {x: 200, y: 0}, config: {}},
+          {id: "a", name: "A", type: "transform", position: {x: 400, y: 0}, config: {template: "A {{ input }}"}},
+          {id: "b", name: "B", type: "transform", position: {x: 400, y: 200}, config: {template: "B {{ input }}"}},
+          {id: "join", name: "Join", type: "parallel_join", position: {x: 600, y: 0}, config: {forkId: "fork"}},
+          {id: "end", name: "End", type: "end", position: {x: 800, y: 0}, config: {}},
+        ],
+        edges: [["start", "fork"], ["fork", "a"], ["fork", "b"], ["a", "join"], ["b", "join"], ["join", "end"]]
+          .map(([source, target]) => ({id: source + "-" + target, source: source!, target: target!, branch: "default"})),
+      };
+      const key = String(author.createProcess({name: "Сводка", graph}, project).id);
+      author.publishProcess(key, project);
+      const runId = String(author.startProcess(key, {input: "example", version: 1}, project)!.runId);
+      const listed = (operator.getOverview(project).runs as {id: string; process?: {result?: unknown}}[]).find(item => item.id === runId);
+      assert.deepEqual(listed?.process?.result, {source: "instance"});
+      const detailed = operator.getRun(runId, project)!.process as {result: {text: string}};
+      assert.deepEqual(JSON.parse(detailed.result.text), [{branch: "fork-a", output: "A example"}, {branch: "fork-b", output: "B example"}]);
+      assert.equal(operator.getRun(runId, "default"), null);
+    } finally {
+      await releaseResources(() => author.close(), () => operator.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
     }
   });
 
@@ -3985,6 +4030,46 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         database.exec("COMMIT");
       } finally { database.close(); }
     });
+  });
+
+  it("rejects COMMIT returning ROLLBACK and cleans only the aborted transaction cache", async () => {
+    const project = "aborted-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-aborted-"));
+    const owner = store("owner-" + project, path.join(dir, "owner"));
+    const reader = store("reader-" + project, path.join(dir, "reader"));
+    try {
+      owner.createProject({id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain});
+      const id = String(owner.createProcess({name: "Transactional result", graph: {
+        nodes: [
+          {id: "start", name: "Start", type: "start", config: {}, position: {x: 0, y: 0}},
+          {id: "answer", name: "Answer", type: "transform", config: {template: "{{ input }}"}, position: {x: 200, y: 0}},
+          {id: "end", name: "End", type: "end", config: {}, position: {x: 400, y: 0}},
+        ],
+        edges: [{id: "a", source: "start", target: "answer", branch: "default"}, {id: "b", source: "answer", target: "end", branch: "default"}],
+      }}, project).id);
+      owner.publishProcess(id, project);
+      const start = (input: string) => String(owner.startProcess(id, {input, resultDestination: "artifacts"}, project)!.runId);
+      const kept = start("first");
+      const cache = () => fs.readdirSync(path.join(dir, "owner"), {recursive: true, withFileTypes: true})
+        .filter(item => item.isFile()).map(item => path.join(item.parentPath, item.name)).sort();
+      const before = cache();
+      assert.equal(before.length, 1);
+      let aborted = "";
+      assert.throws(() => owner.atomic(() => {
+        aborted = start("second");
+        assert.equal(cache().length, 2);
+        // Catching a statement error does not recover a PostgreSQL transaction.
+        assert.throws(() => owner.db.prepare("SELECT 1 / 0 AS x").get(), {code: "22012"});
+      }), {code: "AGAT_COMMIT_ROLLED_BACK"});
+      assert.ok(aborted);
+      assert.equal(reader.getRun(aborted, project), null);
+      assert.deepEqual(cache(), before);
+      const file = reader.listRunArtifacts(kept)[0]!;
+      assert.equal(fs.readFileSync(reader.getArtifactDownload(String(file.id), project)!.filePath, "utf8"), "first");
+      assert.equal(reader.getRun(start("third"), project)!.status, "completed");
+    } finally {
+      await releaseResources(() => owner.close(), () => reader.close(), () => fs.rmSync(dir, {recursive: true, force: true}));
+    }
   });
 
   it("rejects commit after the request deadline, permits rollback and restores the SQL timeout", () => {

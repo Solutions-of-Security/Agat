@@ -160,3 +160,26 @@ for (const isolated of [false, true]) test(`candidate limit reaches worker HTTP 
     await f.close();
   }
 });
+
+test("a confirmed rollback rejects just the affected retrieval and drains the queue", async t => {
+  const f = await fixture(2);
+  try {
+    const {worker} = f.executor as unknown as {worker: import("node:worker_threads").Worker};
+    const send = t.mock.method(worker, "postMessage");
+    send.mock.mockImplementationOnce(({id}: {id: number}) => {
+      queueMicrotask(() => worker.emit("message", {
+        type: "result", id, ok: false, status: 503, code: "AGAT_COMMIT_ROLLED_BACK", error: "private",
+      }));
+    });
+    const rejected = assert.rejects(f.search(0), (error: unknown) =>
+      error instanceof KnowledgeSearchExecutorError && error.status === 503 && /откат/.test(error.message)
+      && !/неизвестен|private/.test(error.message));
+    const next = f.search(1);
+    assert.equal(f.executor.snapshot().queued, 1);
+    await rejected;
+    assert.equal((await next).hits.length, 1);
+    assert.equal(f.executor.snapshot().accepting, true);
+    assert.equal((await f.search(0)).hits.length, 1);
+    send.mock.restore();
+  } finally { await f.close(); }
+});

@@ -1,4 +1,24 @@
-import type {Approval, Run, Stage} from "./types";
+import type {Approval, Overview, Run, Stage} from "./types";
+
+export function runDetailsKey(projectId: string, run: Run | null) {
+  return JSON.stringify([projectId, run?.id, run?.process?.processId, run?.process?.instanceId, run?.process?.version]);
+}
+
+// A replica from before the rollout may not know this optional field.
+// Preserve only the marker, never text, permissions or unrelated run data.
+export function retainResultMarkers(previous: Overview | null, next: Overview): Overview {
+  const project = next.project?.id;
+  if (!project || previous?.project?.id !== project) return next;
+  const known = new Set(previous.runs
+    .filter(run => run.status === "completed" && run.process?.result?.source === "instance")
+    .map(run => runDetailsKey(project, run)));
+  if (!known.size) return next;
+  const runs = next.runs.map((run): Run => {
+    if (run.status !== "completed" || !run.process || run.process.result || !known.has(runDetailsKey(project, run))) return run;
+    return { ...run, process: { ...run.process, result: { source: "instance" } } };
+  });
+  return { ...next, runs };
+}
 
 // A process can have a queued branch ahead of a running one in the stage list.
 // Prefer the stage corresponding to the coordinator's aggregate status.

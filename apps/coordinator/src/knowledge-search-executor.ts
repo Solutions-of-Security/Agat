@@ -72,6 +72,14 @@ export class KnowledgeSearchExecutor implements KnowledgeSearchService {
         this.fail(new KnowledgeSearchExecutorError(504, "Ответ retrieval получен после deadline; результат может быть сохранён"));
         return;
       }
+      if (!message.ok && message.status === 503 && message.code === "AGAT_COMMIT_ROLLED_BACK") {
+        // A confirmed rollback affects this task only. No result can arrive
+        // late from that transaction, so continue with the next request.
+        this.active = undefined;
+        this.finish(task, new KnowledgeSearchExecutorError(503, "PostgreSQL подтвердил откат запроса поиска"));
+        this.dispatch();
+        return;
+      }
       if (!message.ok && (message.status === 503 || message.status === 504)) {
         this.fail(new KnowledgeSearchExecutorError(message.status, "PostgreSQL retrieval прерван; результат активного запроса неизвестен"));
         return;
