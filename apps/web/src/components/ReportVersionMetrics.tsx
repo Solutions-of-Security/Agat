@@ -6,6 +6,42 @@ import "./ReportVersionMetrics.css";
 
 type Outcomes = UsageSummary["packOutcomes"];
 
+type Operations = NonNullable<Outcomes["versions"][number]["operations"]>;
+
+function OperationsBreakdown({data}: {data: Operations}) {
+  const {checks, approvals} = data;
+  const decided = approvals.approved + approvals.rejected;
+  return <details className="report-operations">
+    <summary>Проверки и согласование · попыток {data.attempts}</summary>
+    <p>Здесь учтены и повторные запуски после исправлений. Проверка учитывает первую выявленную причину остановки.</p>
+    <div className="report-operations__groups">
+      <div>
+        <h5>Автоматическая проверка</h5>
+        <ul>
+          <li>Проверка пройдена <strong>{checks.validated}</strong></li>
+          <li>Нужны дополнительные данные <strong>{checks.reviewRequired}</strong></li>
+          <li>Ошибки полей и формата <strong>{checks.fieldError}</strong></li>
+          <li>Ошибки вычислений <strong>{checks.calculationError}</strong></li>
+          <li>Проблемы с источниками <strong>{checks.evidenceError}</strong></li>
+          <li>Нет подтверждения <strong>{checks.unknown}</strong></li>
+        </ul>
+        <small>Достоверность утверждений проверяет человек.</small>
+      </div>
+      <div>
+        <h5>Разрешение сохранить отчёт</h5>
+        <ul>
+          <li>Согласовано <strong>{approvals.approved}</strong></li>
+          <li>Отказано <strong>{approvals.rejected}</strong></li>
+          <li>Нет подтверждения <strong>{approvals.unknown}</strong></li>
+        </ul>
+        <p>Доля отказов среди решений — {decided ? pilotRate(approvals.rejected/decided) : "нет данных"}.</p>
+        <small>После сохранения пользователь отдельно решает, принять ли готовый отчёт.</small>
+      </div>
+    </div>
+    {(approvals.unknown > 0 || checks.unknown > 0) && <small>В строку «Нет подтверждения» входят попытки без решения, без записи или с противоречивыми данными.</small>}
+  </details>;
+}
+
 function Share({ n, total, rate }: { n:number; total:number; rate:number|null }) {
   return <>
     <span>{rate === null ? "Нет данных" : pilotRate(rate)}</span>
@@ -58,7 +94,8 @@ export function ReportVersionMetrics({report, duration}: {report?: Outcomes; dur
             </dd></div>
           </dl>
           <small>Проверено — {row.reviewed}, на доработке — {row.reworkRequested}, отклонено — {row.rejected}.</small>
-          {row.incomplete > 0 && <p>Неполная история у {row.incomplete} из {row.started} задач. Доли и сравнение с целью скрыты. Время указано по подтверждённым решениям.</p>}
+          {row.incomplete > 0 && <p>Неполная история у {row.incomplete} из {row.started} задач. Доли завершения и принятия задач, а также сравнение с целью скрыты. Время указано по подтверждённым решениям.</p>}
+          {row.operations && <OperationsBreakdown data={row.operations} />}
         </article>;
       })}
       <small>Каждая задача учитывается один раз. Время включает ожидание и исправления. В срок p95 уложились не менее 95 % принятых задач.</small>

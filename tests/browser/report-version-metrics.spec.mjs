@@ -26,6 +26,10 @@ function sample(store, version, minutes, decision = "accepted") {
   append("scenario_started",0,{entryPoint:"pack"});
   if (!minutes) return;
   append("run_submitted",1,{runId,replayOfRunId:null});
+  if (decision==="cancelled" || decision==="failed") {
+    append("run_completed",2,{runId,status:decision});
+    return;
+  }
   if (decision!=="missing") append("run_completed",2,{runId,status:"completed"});
   append("outcome_recorded",minutes,{decision:decision==="missing"?"accepted":decision,revision:1,decisionId:randomUUID(),runId,artifactId});
 }
@@ -67,6 +71,12 @@ test("compare versions on coordinator data and apply an exact target without ano
     await four.screenshot({path:info.outputPath("version-4.png")});
     await three.screenshot({path:info.outputPath("version-3.png")});
   } else await panel.screenshot({path:info.outputPath("report-versions.png")});
+  await four.getByText("Проверки и согласование",{exact:false}).click();
+  await expect(four).toContainText("Автоматическая проверка");
+  await expect(four).toContainText("Разрешение сохранить отчёт");
+  // These fixtures have observed submissions but no linked operational records.
+  await expect(four).toContainText("Доля отказов среди решений — нет данных");
+  await expect(four.getByRole("listitem").filter({hasText:"Нет подтверждения"})).toHaveText(["Нет подтверждения 3","Нет подтверждения 3"]);
   await input.fill("-1");
   await expect(input).toHaveAttribute("aria-invalid","true");
   await expect(panel).not.toContainText("Выше цели");
@@ -90,11 +100,12 @@ test("missing completion, malformed aggregates and partial responses do not conf
   await expect(panel).toContainText("Неполная история");
   await panel.getByLabel("Цель по p95, мин").fill("20");
   await expect(panel).toContainText("Цель не оценена");
-  for (const issue of ["missing","wrong","partial"]) {
+  for (const issue of ["missing","wrong","partial","operations"]) {
     await page.route(endpoint,async route=>{
       const response=await route.fetch();
       const json=await response.json();
       if (issue==="missing") delete json.coverage.incomplete7dRate;
+      if (issue==="operations") json.packOutcomes.versions[0].operations.approvals.rejected=3;
       if (issue==="wrong") json.packOutcomes.versions[0].accepted=100;
       await route.fulfill({status:issue==="partial"?206:200,json});
     },{times:1});
@@ -104,4 +115,31 @@ test("missing completion, malformed aggregates and partial responses do not conf
   }
   await calculate.click();
   await expect(panel).toContainText("Неполная история");
+});
+
+test("approval rejections use decisions as denominator and show missing outcomes separately",async ({page,recovery},info)=>{
+  sample(recovery.store,4,6,"rejected");
+  sample(recovery.store,4,8,"cancelled");
+  sample(recovery.store,4,7,"failed");
+  const {calculate,panel}=await open(page,recovery);
+  await page.route(endpoint,async route=>{
+    const response=await route.fetch();
+    const json=await response.json();
+    json.packOutcomes.versions[0].operations={
+      attempts:3,
+      checks:{validated:2,reviewRequired:1,fieldError:0,calculationError:0,evidenceError:0,unknown:0},
+      approvals:{approved:1,rejected:1,unknown:1},
+    };
+    await route.fulfill({json});
+  },{times:1});
+  await calculate.click();
+  const four=panel.getByRole("article",{name:"Версия 4"});
+  const control=four.getByText("Проверки и согласование",{exact:false});
+  await control.focus();
+  await page.keyboard.press("Enter");
+  await expect(four.getByRole("heading",{name:"Разрешение сохранить отчёт"})).toBeVisible();
+  await expect(four.getByText(/Доля отказов/)).toContainText(/50\s*%/);
+  await expect(four.getByRole("listitem").filter({hasText:"Нужны дополнительные данные"})).toHaveText("Нужны дополнительные данные 1");
+  expect(await panel.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await four.locator(".report-operations__groups").screenshot({path:info.outputPath("checks-and-approvals.png")});
 });
