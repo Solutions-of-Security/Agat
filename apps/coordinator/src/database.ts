@@ -140,6 +140,7 @@ import {
   A2A_PROTOCOL_VERSION,
   A2AProtocolError,
   normalizeA2AEndpointInput,
+  validateA2AOutboundResponse,
   runStatusToA2AState,
 } from "./a2a.js";
 import { checkedDraftResponse, supportsDraft } from "./a2a-agent.js";
@@ -341,7 +342,7 @@ function mcpRemovalRevision(row: Readonly<Record<string, unknown>>, rules: reado
     rules.map(rule => [rule.tool_name, rule.policy])]));
 }
 
-function mcpRevisionTime(previous?: string): string {
+function connectionRevisionTime(previous?: string): string {
   const prior = previous ? Date.parse(previous) : NaN;
   return new Date(Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()).toISOString();
 }
@@ -511,6 +512,17 @@ export class ProcessDraftConflict extends Error {}
 export class McpCallConflict extends Error {
   constructor() {
     super("Этот clientCallId уже использован для другого инструмента или набора аргументов.");
+  }
+}
+
+export class A2AOutboundConflict extends Error {
+  constructor(message: string, readonly outboundTaskId?: string, readonly code = "A2A_OUTBOUND_CONFLICT") {
+    super(message);
+  }
+
+  static registrationChanged() {
+    return new A2AOutboundConflict("Настройки A2A изменились до отправки. Откройте форму заново.",
+      undefined, "A2A_REGISTRATION_CHANGED");
   }
 }
 
@@ -5419,7 +5431,7 @@ export class AgatStore {
         const invalidNamespace = boundNamespaces.find((namespace) => !credential.scope.serverNamespaces.includes(namespace));
         if (invalidNamespace) throw new Error(`Scope credentials не разрешает уже привязанный MCP namespace ${invalidNamespace}`);
       }
-      const timestamp = mcpRevisionTime(String(existing.updated_at));
+      const timestamp = connectionRevisionTime(String(existing.updated_at));
       try {
         this.db.prepare(`
           UPDATE credentials
@@ -5448,7 +5460,7 @@ export class AgatStore {
         for (const row of http) {
           this.db.prepare(`UPDATE mcp_servers SET catalog_json = '[]', last_sync_at = NULL, catalog_expires_at = NULL,
             last_error = NULL, updated_at = ? WHERE id = ? AND project_id = ?`)
-            .run(mcpRevisionTime(String(row.updated_at)), String(row.id), project);
+            .run(connectionRevisionTime(String(row.updated_at)), String(row.id), project);
         }
       }
       this.addEvent(null, null, null, "info", "credential.updated", `Обновлены credentials «${credential.name}»`, {
@@ -6008,7 +6020,7 @@ export class AgatStore {
     const keepError = !resetCatalog && (normalized.transport === "http" || isManagedStdio(normalized.sandbox));
     const ready = normalized.transport !== "http" && !retainUnverified && catalog.length > 0;
     const keepSync = !resetCatalog && (normalized.transport === "http" || (isManagedStdio(normalized.sandbox) && ready)) ? 1 : 0;
-    const timestamp = mcpRevisionTime(current.updatedAt);
+    const timestamp = connectionRevisionTime(current.updatedAt);
     try {
       const result = this.db.prepare(`
         UPDATE mcp_servers SET
@@ -6088,7 +6100,7 @@ export class AgatStore {
       if (this.db.prepare(`SELECT id ${where} LIMIT 1`).get(project, id)) {
         if (Number(server.enabled)) {
           this.db.prepare("UPDATE mcp_servers SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
-            .run(mcpRevisionTime(String(server.updated_at)), id, project);
+            .run(connectionRevisionTime(String(server.updated_at)), id, project);
           this.addEvent(null, null, null, "warn", "mcp.server.disabled", "MCP-сервер отключён с сохранением истории вызовов", audit);
         }
       } else {
@@ -6111,7 +6123,7 @@ export class AgatStore {
       if (!server) return null;
       if (!server.catalog.some((tool) => tool.name === toolName)) throw new Error("MCP-инструмент не найден в каталоге");
       if (!(["allow", "approval", "deny"] as const).includes(policy)) throw new Error("Неизвестная policy инструмента");
-      const timestamp = mcpRevisionTime(server.updatedAt);
+      const timestamp = connectionRevisionTime(server.updatedAt);
       const changed = this.db.prepare("UPDATE mcp_servers SET updated_at = ? WHERE id = ? AND project_id = ? AND updated_at = ?")
         .run(timestamp, serverId, project, server.updatedAt ?? "");
       if (!Number(changed.changes)) throw new McpSettingsConflict();
@@ -6177,7 +6189,7 @@ export class AgatStore {
 
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void {
     const guard = catalogWriteGuard(expected);
-    const timestamp = mcpRevisionTime(expected?.updatedAt);
+    const timestamp = connectionRevisionTime(expected?.updatedAt);
     const boundedTtl = Math.max(30_000, Math.min(86_400_000, Math.trunc(ttlMs)));
     const expiresAt = new Date(Date.now() + boundedTtl).toISOString();
     const result = this.db.prepare(`
@@ -6198,7 +6210,7 @@ export class AgatStore {
 
   saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void {
     const guard = catalogWriteGuard(expected);
-    const timestamp = mcpRevisionTime(expected?.updatedAt);
+    const timestamp = connectionRevisionTime(expected?.updatedAt);
     // PostgreSQL TEXT rejects NUL. A malformed error must still revoke the catalog.
     const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
       .replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD") || "Ошибка синхронизации MCP";
@@ -7953,16 +7965,25 @@ export class AgatStore {
     actor = "system",
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const current = this.getA2ARemoteConnection(id, project);
-    if (!current) return null;
-    const currentAuth = this.getA2ARemoteAuth(id, project)!;
-    const auth = input.auth ? this.normalizeA2ARemoteAuth(input.auth) : currentAuth;
+    return this.guardedWrite(() => this.editA2ARemote(id, input, project, actor), "read_committed");
+  }
+
+  private editA2ARemote(id: string, input: UpdateA2ARemoteInput, project: string, actor: string) {
+    const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+    const row = this.db.prepare("SELECT * FROM a2a_remotes WHERE id = ? AND project_id = ?" + lock).get(id, project) as Row | undefined;
+    if (!row) return null;
+    const current = this.a2aRemoteConnection(row);
+    if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== current.updatedAt) {
+      throw new A2AOutboundConflict("Настройки A2A изменились. Обновите страницу.");
+    }
+    const auth = input.auth ? this.normalizeA2ARemoteAuth(input.auth)
+      : decryptJson(row.auth_blob, this.credentialsKey) as A2ARemoteAuthMaterial;
     const authSecret = auth.mode === "bearer" ? auth.bearerToken! : auth.mode === "oauth2_token_exchange" ? auth.clientSecret! : "";
-    const timestamp = nowIso();
-    this.db.prepare(`
+    const timestamp = connectionRevisionTime(current.updatedAt);
+    const changed = this.db.prepare(`
       UPDATE a2a_remotes SET name = ?, auth_mode = ?, auth_blob = ?, auth_suffix = ?,
         enabled = ?, allow_file_artifacts = ?, max_response_bytes = ?, updated_at = ?
-      WHERE id = ? AND project_id = ?
+      WHERE id = ? AND project_id = ? AND updated_at = ?
     `).run(
       input.name ? requiredAgentText(input.name, "Название outbound A2A peer", 120) : current.name,
       auth.mode,
@@ -7974,7 +7995,9 @@ export class AgatStore {
       timestamp,
       id,
       project,
+      current.updatedAt,
     );
+    if (Number(changed.changes) !== 1) throw new A2AOutboundConflict("Настройки A2A изменились. Обновите страницу.");
     this.addEvent(null, null, null, "info", "a2a.remote.updated", `Обновлён outbound A2A peer «${current.name}»`, {
       projectId: project,
       remoteId: id,
@@ -7987,21 +8010,76 @@ export class AgatStore {
     return this.listA2ARemotes(project).find((remote) => remote.id === id) ?? null;
   }
 
-  deleteA2ARemote(id: string, projectId = "default", actor = "system"): boolean {
+  deleteA2ARemote(id: string, projectId = "default", actor = "system", expectedUpdatedAt?: string): boolean {
     const project = this.requireProject(projectId);
-    const remote = this.getA2ARemoteConnection(id, project);
-    if (!remote) return false;
-    if (this.db.prepare(`SELECT id FROM a2a_outbound_tasks WHERE project_id = ?
-      AND remote_id = ? AND client_message_id LIKE 'agat-draft-%' LIMIT 1`).get(project, id)) {
-      throw new Error("История черновиков A2A сохраняется вместе с подключением. Отключите peer вместо удаления");
-    }
-    this.db.prepare("DELETE FROM a2a_remotes WHERE id = ? AND project_id = ?").run(id, project);
-    this.addEvent(null, null, null, "warn", "a2a.remote.deleted", `Удалён outbound A2A peer «${remote.name}»`, {
-      projectId: project,
-      remoteId: id,
-      actor: actor.slice(0, 200),
+    return this.guardedWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+      const remote = this.db.prepare("SELECT name, enabled, updated_at FROM a2a_remotes WHERE id = ? AND project_id = ?" + lock).get(id, project);
+      if (!remote) return false;
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== remote.updated_at) {
+        throw new A2AOutboundConflict("Настройки A2A изменились. Обновите страницу.");
+      }
+      const used = this.db.prepare("SELECT id FROM a2a_outbound_tasks WHERE project_id = ? AND remote_id = ? LIMIT 1")
+        .get(project, id);
+      if (used || this.modelConnections.hasRemoteBinding(project, id)) {
+        if (Number(remote.enabled)) {
+          this.db.prepare("UPDATE a2a_remotes SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
+            .run(connectionRevisionTime(String(remote.updated_at)), id, project);
+          this.addEvent(null, null, null, "warn", "a2a.remote.disabled", "Агент A2A отключён с сохранением связей и истории", {
+            projectId: project, remoteId: id, actor: actor.slice(0, 200),
+          });
+        }
+        return true;
+      }
+      this.db.prepare("DELETE FROM a2a_remotes WHERE id = ? AND project_id = ?").run(id, project);
+      this.addEvent(null, null, null, "warn", "a2a.remote.deleted", `Удалён outbound A2A peer «${remote.name}»`, {
+        projectId: project, remoteId: id, actor: actor.slice(0, 200),
+      });
+      return true;
+    }, "read_committed");
+  }
+
+  reserveDirectA2A(
+    remote: A2ARemoteConnection, request: Record<string, unknown>,
+    actor: { subject: string; display: string }, delegated: boolean,
+  ): string {
+    return this.guardedWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+      if (!this.db.prepare(`SELECT id FROM a2a_remotes
+        WHERE project_id = ? AND id = ? AND enabled = 1 AND updated_at = ?` + lock)
+        .get(remote.projectId, remote.id, remote.updatedAt)) {
+        throw A2AOutboundConflict.registrationChanged();
+      }
+      return String(this.insertA2AOutboundTask(remote, request, null, actor, delegated).id);
+    }, "read_committed");
+  }
+
+  saveDirectA2AResult(remote: A2ARemoteConnection, localId: string, response: Record<string, unknown>) {
+    validateA2AOutboundResponse(response, remote);
+    // Only accept the first validated reply to this local reservation. It
+    // remains a receipt if the registration was disabled while in flight.
+    return this.guardedWrite(() => {
+      const task = response.task as Record<string, unknown> | undefined;
+      const state = task ? String((task.status as Row).state) : "TASK_STATE_COMPLETED";
+      const remoteTaskId = task ? String(task.id) : null;
+      const payload = task ?? response.message as Record<string, unknown>;
+      const context = typeof payload.contextId === "string" ? payload.contextId : null;
+      const changed = this.db.prepare(`UPDATE a2a_outbound_tasks
+        SET remote_task_id = ?, context_id = COALESCE(?, context_id), state = ?, response_blob = ?, updated_at = ?
+        WHERE project_id = ? AND remote_id = ? AND id = ? AND state = 'AGAT_OUTCOME_UNKNOWN'
+          AND remote_task_id IS NULL AND substr(client_message_id, 1, 11) <> 'agat-draft-'`)
+        .run(remoteTaskId, context, state, encryptJson(response, this.credentialsKey), nowIso(),
+          remote.projectId, remote.id, localId);
+      if (Number(changed.changes) !== 1) throw new A2AOutboundConflict("Запись отправки A2A изменилась");
+      const row = this.db.prepare(`SELECT id, remote_id, remote_task_id, context_id, client_message_id, state,
+        trace_id, delegated, actor_display, created_at, updated_at FROM a2a_outbound_tasks
+        WHERE id = ? AND project_id = ? AND remote_id = ?`).get(localId,remote.projectId,remote.id) as Row;
+      this.addEvent(null, null, null, "info", "a2a.outbound.recorded", "Получен ответ внешнего агента A2A", {
+        projectId: remote.projectId, remoteId: remote.id, outboundTaskId: localId,
+        remoteTaskId, state, delegated: Number(row.delegated) === 1, actor: row.actor_display,
+      });
+      return this.a2aOutboundTaskDto(row);
     });
-    return true;
   }
 
   recordA2AOutboundTask(
@@ -8012,28 +8090,44 @@ export class AgatStore {
     delegated: boolean,
     reservation?: { runId: string; stageId: string; assignment: DelegationTask },
   ): Record<string, unknown> {
+    return this.insertA2AOutboundTask(remote, request, response, actor, delegated, reservation);
+  }
+
+  private insertA2AOutboundTask(
+    remote: A2ARemoteConnection,
+    request: Record<string, unknown>,
+    response: Record<string, unknown> | null,
+    actor: { subject: string; display: string },
+    delegated: boolean,
+    reservation?: { runId: string; stageId: string; assignment: DelegationTask },
+  ): Record<string, unknown> {
     const message = request.message && typeof request.message === "object" && !Array.isArray(request.message)
       ? request.message as Record<string, unknown>
       : {};
     const messageId = typeof message.messageId === "string" ? message.messageId : "";
     if (!messageId) throw new Error("Outbound A2A messageId обязателен");
     if (messageId.startsWith("agat-draft-") && !reservation) throw new Error("Зарезервированный messageId A2A");
-    const task = response.task && typeof response.task === "object" && !Array.isArray(response.task)
+    const task = response?.task && typeof response.task === "object" && !Array.isArray(response.task)
       ? response.task as Record<string, unknown>
       : null;
     const status = task?.status && typeof task.status === "object" && !Array.isArray(task.status)
       ? task.status as Record<string, unknown>
       : {};
-    const state = reservation ? "AGAT_OUTCOME_UNKNOWN"
+    const state = reservation || !response ? "AGAT_OUTCOME_UNKNOWN"
       : typeof status.state === "string" ? status.state : task ? "TASK_STATE_UNSPECIFIED" : "TASK_STATE_COMPLETED";
     const remoteTaskId = task && typeof task.id === "string" ? task.id : null;
     const contextId = task && typeof task.contextId === "string"
       ? task.contextId
       : typeof message.contextId === "string" ? message.contextId : randomUUID();
     const requestSha256 = createHash("sha256").update(JSON.stringify(request)).digest("hex");
-    const existing = this.db.prepare("SELECT * FROM a2a_outbound_tasks WHERE remote_id = ? AND client_message_id = ?")
-      .get(remote.id, messageId) as Row | undefined;
+    const existing = this.db.prepare(`SELECT id, remote_id, remote_task_id, context_id, client_message_id, state,
+      trace_id, delegated, actor_display, created_at, updated_at, request_sha256 FROM a2a_outbound_tasks
+      WHERE project_id = ? AND remote_id = ? AND client_message_id = ?`)
+      .get(remote.projectId, remote.id, messageId) as Row | undefined;
     if (existing) {
+      if (!response) {
+        throw new A2AOutboundConflict("Отправка с этим messageId уже зарегистрирована. Проверьте историю A2A.", String(existing.id));
+      }
       if (reservation) throw new Error("Вызов A2A уже зарегистрирован для этого шага");
       if (existing.request_sha256 !== requestSha256) throw new Error("Outbound A2A messageId уже использован с другим содержимым");
       return this.a2aOutboundTaskDto(existing);
@@ -8057,7 +8151,7 @@ export class AgatStore {
       state,
       requestSha256,
       encryptJson(request, this.credentialsKey),
-      encryptJson(response, this.credentialsKey),
+      encryptJson(response ?? {}, this.credentialsKey),
       traceId,
       actor.subject.slice(0, 500),
       actor.display.slice(0, 200),
@@ -8066,8 +8160,9 @@ export class AgatStore {
       timestamp,
     );
     this.addEvent(reservation?.runId ?? null, reservation?.stageId ?? null, null, "info",
-      reservation ? "a2a.draft.reserved" : "a2a.outbound.recorded",
-      reservation ? "Зарегистрирована отправка черновика A2A" : `Outbound task отправлен peer «${remote.name}»`, {
+      reservation ? "a2a.draft.reserved" : !response ? "a2a.outbound.reserved" : "a2a.outbound.recorded",
+      reservation ? "Зарегистрирована отправка черновика A2A" : !response ? "Зарегистрирована отправка A2A"
+        : `Outbound task отправлен peer «${remote.name}»`, {
       projectId: remote.projectId,
       remoteId: remote.id,
       outboundTaskId: id,
@@ -8081,7 +8176,8 @@ export class AgatStore {
       delegated,
       actor: actor.display.slice(0, 200),
     });
-    const row = this.db.prepare("SELECT * FROM a2a_outbound_tasks WHERE id = ?").get(id) as Row;
+    const row = this.db.prepare(`SELECT id, remote_id, remote_task_id, context_id, client_message_id, state,
+      trace_id, delegated, actor_display, created_at, updated_at FROM a2a_outbound_tasks WHERE id = ?`).get(id) as Row;
     return this.a2aOutboundTaskDto(row);
   }
 
@@ -8209,6 +8305,13 @@ export class AgatStore {
            t.trace_id, t.delegated, t.actor_display, t.created_at, t.updated_at, r.name AS remote_name
     FROM a2a_outbound_tasks t
     JOIN a2a_remotes r ON r.id = t.remote_id AND r.project_id = t.project_id`;
+
+  getDirectA2AReceipt(remoteId: string, messageId: string, projectId: string) {
+    const row = this.db.prepare(`${AgatStore.outboundTaskSummarySql}
+      WHERE t.remote_id = ? AND t.client_message_id = ? AND t.project_id = ?`)
+      .get(remoteId, messageId, normalizeProjectId(projectId)) as Row | undefined;
+    return row ? { ...this.a2aOutboundTaskDto(row), remoteName: row.remote_name } : null;
+  }
 
   getA2AOutboundTask(id: string, projectId = "default"): Record<string, unknown> | null {
     const row = this.db.prepare(`

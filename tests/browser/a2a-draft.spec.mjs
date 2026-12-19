@@ -384,3 +384,258 @@ test("opening the A2A form while its page loads works once and does not reopen i
   await expect(page.getByRole("heading",{name:"A2A adapter"})).toBeVisible();
   await expect(editor).toHaveCount(0);
 });
+
+async function withRemote(run) {
+  const directory = await mkdtemp(path.join(tmpdir(),"agat-a2a-registration-"));
+  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const origin = "http://127.0.0.1:" + port;
+  const endpoint = "https://peer.invalid/agent";
+  const store = new AgatStore(":memory:",{ seedDemo:false, artifactsDir:directory, credentialsKey:"test-local-only-a2a-browser",
+    modelEndpoints:[endpoint], modelA2APolicy:{allowLoopback:false,timeoutMs:3000,maxResponseBytes:65536} });
+  const shutdown = new AbortController();
+  const server = createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port,authMode:"legacy",deploymentProfile:"single-user",
+    adminToken:"",serveWeb:true,allowedOrigins:[origin],oidcEnabled:false,mcpEnabled:false,
+    a2aEnabled:true,a2aOutboundEnabled:true,temporalEnabled:false,sandboxEnabled:false,localWorkerLauncherEnabled:false},
+    store,undefined,undefined,undefined,undefined,undefined,shutdown.signal);
+  try {
+    const remote = store.createA2ARemote({agentCardUrl:"https://peer.invalid/card",auth:{mode:"none"}},{
+      name:"Проверка отчётов",description:"Fixture",agentCardUrl:"https://peer.invalid/card",interfaceUrl:endpoint,
+      protocolVersion:"1.0",tenant:null,skillId:"review",skillName:"Проверить",inputModes:["text/plain"],outputModes:["text/plain"],
+      capabilities:{streaming:false,pushNotifications:false},cardSha256:"a".repeat(64),
+    });
+    server.listen(port,"127.0.0.1");
+    await once(server,"listening");
+    await run({store,remote,origin,endpoint});
+  } finally {
+    shutdown.abort();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    store.close();
+    await rm(directory, { recursive:true, force:true });
+  }
+}
+
+test("a remote binding survives removal and an obsolete confirmation cannot disable a newer registration", async ({page},info) => {
+  await withRemote(async ({store,remote,origin,endpoint}) => {
+    const binding = store.modelConnections.create("default",{provider:"a2a",name:"Отчёты",model:remote.id,
+      endpoint,upstream:"a".repeat(64),priceMicros:4,budgetMicros:400},"owner");
+    await page.goto(origin+"/#a2a");
+    const open = async () => {
+      await page.getByRole("button",{name:"Удалить подключение A2A"}).click();
+      const dialog = page.getByRole("dialog",{name:"Удалить подключение A2A?"});
+      await expect(dialog).toContainText("История и настройки сохранятся");
+      return dialog;
+    };
+    const confirm = async (dialog,status) => {
+      const reply = page.waitForResponse(r => r.request().method()==="DELETE" && r.url().includes("/a2a/remotes/"+remote.id));
+      await dialog.getByRole("button",{name:"Подтвердить удаление"}).click();
+      expect((await reply).status()).toBe(status);
+    };
+    const dialog = await open();
+    await dialog.screenshot({path:info.outputPath("remove-agent.png"),scale:"css"});
+    store.updateA2ARemote(remote.id,{name:"Изменённая проверка"});
+    await confirm(dialog,409);
+    expect(store.getA2ARemoteConnection(remote.id).enabled).toBe(true);
+    await page.reload();
+    await confirm(await open(),204);
+    await expect(page.getByRole("button",{name:"Включить peer"})).toBeVisible();
+    expect(store.getA2ARemoteConnection(remote.id).enabled).toBe(false);
+    expect(store.modelConnections.list("default").map(c=>c.id)).toContain(binding.id);
+    await page.getByRole("button",{name:"Включить peer"}).click();
+    await expect(page.getByRole("button",{name:"Выключить peer"})).toBeVisible();
+    expect(store.modelConnections.resolve("default",binding.reference).model).toBe(remote.id);
+  });
+});
+
+test("a lost browser reply recovers the local receipt without a second send", async ({page},info) => {
+  await withRemote(async ({store,remote,origin}) => {
+    const live = store.getA2ARemoteConnection(remote.id);
+    const requests = [], receipts = [];
+    const root = origin + "/api/v1/a2a/remotes/" + remote.id;
+    await page.clock.install();
+    await page.route(root + "/message:send",async route => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      const id = store.reserveDirectA2A(live,body,{subject:"fixture",display:"Operator"},false);
+      receipts.push(id);
+      if (requests.length === 1) return route.abort();
+      const response = {message:{messageId:"reply",contextId:"answer",role:"ROLE_AGENT",parts:[{text:"Принято"}]}};
+      const outboundTask = store.saveDirectA2AResult(live,id,response);
+      await route.fulfill({json:{outboundTask,response}});
+    });
+    await page.goto(origin + "/#a2a");
+    const open = page.getByRole("button",{name:"Invoke",exact:true});
+    await open.click();
+    const dialog = page.getByRole("dialog",{name:remote.name});
+    const field = dialog.getByRole("textbox",{name:"Поручение"});
+    const send = dialog.getByRole("button",{name:"Отправить"});
+    const check = dialog.getByRole("button",{name:"Проверить запись"});
+    await field.fill("Подготовить сводку");
+    await send.click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    expect(requests[0].expectedUpdatedAt).toBe(remote.updatedAt);
+    await expect(dialog).toContainText(requests[0].message.messageId);
+    await expect(send).toHaveCount(0);
+    await expect(field).not.toBeEditable();
+    const receipt = dialog.getByRole("link",{name:"Сверить вызов"});
+    await expect(receipt).toHaveAttribute("href","#a2a?outbound="+receipts[0]);
+    const updated = page.waitForResponse(r => r.url()===origin+"/api/v1/a2a" && r.status()===200);
+    await page.clock.fastForward(11_000);
+    await updated;
+    await expect(dialog).toContainText("Сверьте результат");
+    await check.click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    await expect(dialog).toBeVisible();
+    expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+    await dialog.screenshot({path:info.outputPath("agent-recovery.png"),scale:"css"});
+    await dialog.getByRole("button",{name:"Закрыть",exact:true}).click();
+    await open.click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    await expect(receipt).toHaveAttribute("href","#a2a?outbound="+receipts[0]);
+    expect(requests).toHaveLength(1);
+    await dialog.getByRole("button",{name:"Новое поручение"}).click();
+    await expect(field).toHaveValue("");
+    await expect(receipt).toHaveCount(0);
+    await field.fill("Новое задание");
+    await send.click();
+    await expect(dialog.getByRole("textbox",{name:"Ответ агента"})).toHaveValue(/Принято/);
+    expect(requests).toHaveLength(2);
+    expect(requests[1].message.messageId).not.toBe(requests[0].message.messageId);
+    await expect(receipt).toHaveAttribute("href","#a2a?outbound="+receipts[1]);
+    await receipt.click();
+    await expect(page.getByRole("region",{name:"Сверка вызова"})).toContainText(requests[1].message.messageId);
+    expect(requests).toHaveLength(2);
+  });
+});
+
+test("agent send hides mismatched replies and keeps only a confirmed local link", async ({page}) => {
+  await withRemote(async ({store,remote,origin}) => {
+    let sends=0, stale=true, target;
+    const root = origin + "/api/v1/a2a/remotes/" + remote.id;
+    await page.route(root+"/message:send", async route => {
+      sends++;
+      const body = route.request().postDataJSON();
+      const id = store.reserveDirectA2A(store.getA2ARemoteConnection(remote.id),body,{subject:"fixture",display:"Operator"},false);
+      target = store.getA2AOutboundTask(id);
+      await route.fulfill({json:{outboundTask:{...target,clientMessageId:"wrong"},response:{text:"unrelated-private-body"}}});
+    });
+    await page.route(root+"/outbound-messages/*", async route => {
+      expect(route.request().method()).toBe("GET");
+      await route.fulfill({json:stale ? {...target,remoteId:"other"} : target});
+    });
+    await page.goto(origin+"/#a2a");
+    await page.getByRole("button",{name:"Invoke",exact:true}).click();
+    const dialog = page.getByRole("dialog",{name:remote.name});
+    await dialog.getByRole("textbox",{name:"Поручение"}).fill("Сводка");
+    await dialog.getByRole("button",{name:"Отправить"}).click();
+    await expect(dialog.getByRole("alert")).toContainText("Не удалось сверить");
+    await expect(dialog.getByRole("link")).toHaveCount(0);
+    await expect(dialog.getByRole("textbox",{name:"Ответ агента"})).toHaveCount(0);
+    stale=false;
+    await dialog.getByRole("button",{name:"Проверить запись"}).click();
+    await expect(dialog.getByRole("link",{name:"Сверить вызов"})).toHaveAttribute("href","#a2a?outbound="+target.id);
+    expect(sends).toBe(1);
+  });
+});
+
+test("disabled agents keep a read-only entry to the last outbound message", async ({page},info) => {
+  await withRemote(async ({store,remote,origin}) => {
+    const root = origin + "/api/v1/a2a/remotes/" + remote.id;
+    let sends = 0, id;
+    await page.route(root+"/message:send", async route => {
+      sends++;
+      id = store.reserveDirectA2A(store.getA2ARemoteConnection(remote.id),route.request().postDataJSON(),
+        {subject:"fixture",display:"Operator"},false);
+      store.updateA2ARemote(remote.id,{enabled:false});
+      await route.abort();
+    });
+    await page.goto(origin+"/#a2a");
+    await page.getByRole("button",{name:"Invoke",exact:true}).click();
+    const dialog = page.getByRole("dialog",{name:remote.name});
+    await dialog.getByRole("textbox",{name:"Поручение"}).fill("Проверить отчёт");
+    await dialog.getByRole("button",{name:"Отправить"}).click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    await expect(dialog).toContainText("Отправка недоступна");
+    await dialog.getByRole("button",{name:"Закрыть",exact:true}).click();
+    await page.getByRole("button",{name:"Сверить отправку",exact:true}).click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    await expect(dialog.getByRole("link",{name:"Сверить вызов"})).toHaveAttribute("href","#a2a?outbound="+id);
+    await expect(dialog.getByRole("button",{name:/Новое поручение|Отправить/})).toHaveCount(0);
+    await dialog.getByRole("button",{name:"Проверить запись"}).click();
+    await expect(dialog).toContainText("Исход неизвестен");
+    await dialog.screenshot({path:info.outputPath("agent-readonly.png"),scale:"css"});
+    expect(sends).toBe(1);
+  });
+});
+
+test("a registration change before reservation asks to reopen without suggesting delivery", async ({page}) => {
+  await withRemote(async ({store,remote,origin}) => {
+    const root = origin + "/api/v1/a2a/remotes/" + remote.id;
+    const calls = [];
+    await page.route(root+"/**", async route => {
+      const method = route.request().method();
+      calls.push(method);
+      if (method === "POST") store.updateA2ARemote(remote.id,{name:"Новый получатель"});
+      await route.continue();
+    });
+    await page.goto(origin+"/#a2a");
+    const open = page.getByRole("button",{name:"Invoke",exact:true});
+    await open.click();
+    const dialog = page.getByRole("dialog",{name:remote.name});
+    const field = dialog.getByRole("textbox",{name:"Поручение"});
+    await field.fill("Обзор");
+    await dialog.getByRole("button",{name:"Отправить"}).click();
+    await expect(dialog.getByRole("alert")).toContainText("Поручение не отправлено");
+    await expect(field).toHaveValue("Обзор");
+    await expect(dialog.getByRole("button",{name:/Новое поручение|Отправить|Проверить запись/})).toHaveCount(0);
+    await dialog.getByRole("button",{name:"Закрыть",exact:true}).click();
+    await expect(page.locator(".a2a-remote-list strong")).toContainText("Новый получатель");
+    await open.click();
+    await expect(page.getByRole("dialog",{name:"Новый получатель"}).getByRole("textbox",{name:"Поручение"})).toBeEditable();
+    expect(calls).toEqual(["POST"]);
+    expect(store.listRecentA2AOutboundTasks()).toEqual([]);
+  });
+});
+
+test("a matching receipt does not attest a different task or message", async ({page}) => {
+  await withRemote(async ({store,remote,origin}) => {
+    const root = origin + "/api/v1/a2a/remotes/" + remote.id;
+    const live = store.getA2ARemoteConnection(remote.id);
+    const task = {id:"accepted",contextId:"context",status:{state:"TASK_STATE_SUBMITTED"}};
+    const message = {messageId:"ok",contextId:"context",role:"ROLE_AGENT",parts:[{text:"wrong text"}]};
+    const cases = [
+      [{task},{}],
+      [{task},{task:{...task,id:"wrong"}}],
+      [{task},{task:{...task,status:{state:"TASK_STATE_COMPLETED"}}}],
+      [{message},{message:{...message,contextId:"another"}}],
+      [{message},{message,task}],
+      [{task},{task}],
+    ];
+    let sends = 0, checks = 0, id;
+    await page.route(root+"/message:send", async route => {
+      const [saved,response] = cases[sends++];
+      id = store.reserveDirectA2A(live,route.request().postDataJSON(),{subject:"fixture",display:"Operator"},false);
+      const outboundTask = store.saveDirectA2AResult(live,id,saved);
+      await route.fulfill({json:{outboundTask,response}});
+    });
+    await page.route(root+"/outbound-messages/*",async route => {
+      checks++;
+      await route.continue();
+    });
+    await page.goto(origin+"/#a2a");
+    await page.getByRole("button",{name:"Invoke",exact:true}).click();
+    const dialog = page.getByRole("dialog",{name:remote.name});
+    const answer = dialog.getByRole("textbox",{name:"Ответ агента"});
+    for (let index = 0; index < cases.length; index++) {
+      if (index) await dialog.getByRole("button",{name:"Новое поручение"}).click();
+      await dialog.getByRole("textbox",{name:"Поручение"}).fill("Отчёт "+index);
+      await dialog.getByRole("button",{name:"Отправить"}).click();
+      const link = dialog.getByRole("link",{name:"Сверить вызов"});
+      await expect(link).toBeVisible();
+      await expect(link).toHaveAttribute("href","#a2a?outbound="+id);
+      if (index === cases.length-1) await expect(answer).toHaveValue(/accepted/);
+      else await expect(answer).toHaveCount(0);
+    }
+    expect(sends).toBe(cases.length);
+    expect(checks).toBe(cases.length-1);
+  });
+});

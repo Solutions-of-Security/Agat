@@ -3778,6 +3778,141 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
   });
 
+  it("records one direct agent send across replicas before the external reply", async () => {
+    const suffix = randomUUID().slice(0,8), project = "receipt-" + suffix, token = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-receipt-"));
+    const owner = new AgatStore(":postgresql:", {...storeOptions("receipt-" + suffix,dir), credentialsKey:token});
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    let sends = 0, finish!: () => void;
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const peer = http.createServer(async (req,res) => {
+      req.resume();
+      sends++;
+      await release;
+      res.writeHead(200, {"content-type":"application/a2a+json"});
+      res.end(JSON.stringify({task:{id:"external",contextId:"remote-context",status:{state:"TASK_STATE_SUBMITTED"}}}));
+    });
+    try {
+      peer.listen(0, "127.0.0.1");
+      await once(peer, "listening");
+      const addr = peer.address();
+      assert.ok(addr && typeof addr !== "string");
+      const origin = "http://127.0.0.1:" + addr.port;
+      owner.createProject({id:project, name:project, homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const { id } = owner.createA2ARemote({agentCardUrl:origin+"/card",auth:{mode:"none"}},{
+        name:"Peer",description:"Direct send",agentCardUrl:origin+"/card",interfaceUrl:origin+"/agent",
+        protocolVersion:"1.0",tenant:null,skillId:"read",skillName:"Read",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"a".repeat(64),
+      },project);
+      for (let i=0; i<2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        project + "-" + i, dir, {AGAT_CREDENTIALS_KEY:token,AGAT_ADMIN_TOKEN:token,
+          AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true",
+          AGAT_MODEL_ENDPOINTS:origin+"/agent"})));
+      const headers = {"content-type":"application/json","x-agat-admin-token":token,"x-agat-project-id":project};
+      const path = (n:number) => "http://127.0.0.1:" + children[n]!.port + "/api/v1/a2a/remotes/" + id;
+      const messageId = randomUUID();
+      const send = (n:number) => fetch(path(n) + "/message:send", {method:"POST", headers, signal:AbortSignal.timeout(20_000),
+        body:JSON.stringify({message:{messageId,role:"ROLE_USER",parts:[{text:"fixture"}]}})});
+      const requests = [send(0), send(1)];
+      const duplicate = await Promise.race(requests);
+      assert.equal(duplicate.status, 409);
+      await eventually(async () => sends === 1,"No outbound message reached the fixture");
+      const pending = owner.listRecentA2AOutboundTasks(project);
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]!.state, "AGAT_OUTCOME_UNKNOWN");
+      assert.equal((await fetch(path(1), {method:"DELETE", headers})).status, 204);
+      assert.equal(owner.getA2ARemoteConnection(String(id),project)?.enabled,false);
+      for (const n of [0, 1]) {
+        const result = await fetch(path(n)+"/outbound-messages/"+messageId,{headers});
+        assert.equal(result.status,200);
+        assert.deepEqual(await result.json(),pending[0]);
+      }
+      finish();
+      const replies = await Promise.all(requests);
+      assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+      const task = owner.getA2AOutboundTask(String(pending[0]!.id),project)!;
+      assert.equal(task.state,"TASK_STATE_SUBMITTED");
+      assert.equal(task.remoteTaskId,"external");
+      for (const n of [0, 1]) {
+        const result = await fetch(path(n)+"/outbound-messages/"+messageId,{headers});
+        assert.equal(result.status,200);
+        assert.deepEqual(await result.json(),task);
+      }
+      assert.equal(task.contextId,"remote-context");
+      assert.equal((await send(1)).status,404);
+      assert.equal(sends,1);
+      assert.equal(owner.listRecentA2AOutboundTasks(project).length,1);
+      // A not-yet-committed deletion must stop the first model binding,
+      // even though the remote id lives in JSON without a foreign key.
+      const makeRemote = (label: string) => owner.createA2ARemote({agentCardUrl:origin+"/"+label,auth:{mode:"none"}},{
+        name:label,description:"Agent",agentCardUrl:origin+"/"+label,interfaceUrl:origin+"/agent",
+        protocolVersion:"1.0",tenant:null,skillId:label,skillName:"Draft",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"b".repeat(64),
+      },project);
+      const bind = (remoteId: string) => fetch("http://127.0.0.1:" + children[0]!.port + "/api/v1/model-connections",
+        {method:"POST", headers, signal:AbortSignal.timeout(20_000), body:JSON.stringify({
+          provider:"a2a",name:"Draft",model:remoteId,endpoint:origin+"/agent",upstream:"b".repeat(64),priceMicros:7,budgetMicros:500,
+        })});
+      const locker = new pg.Client({connectionString:systemUrl,statement_timeout:10_000});
+      const endpoint = (remoteId: string) => "http://127.0.0.1:" + children[1]!.port + "/api/v1/a2a/remotes/" + remoteId;
+      const waitForReader = async () => {
+        try {
+          await eventually(async () => {
+            // Identify the waiting tenant by its actual relation lock. The setup role need not see its SQL.
+            const blocked = await locker.query(`SELECT DISTINCT pid FROM pg_locks
+              WHERE relation = 'a2a_remotes'::regclass AND mode = 'RowShareLock'
+                AND granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`);
+            return blocked.rows.length === 1;
+          }, "Request did not wait for the registration");
+        } finally { await locker.query("COMMIT"); }
+      };
+      await locker.connect();
+      try {
+        for (const action of ["bind", "edit"]) {
+          const victim = String(makeRemote(action).id);
+          await locker.query("BEGIN");
+          const deleted = await locker.query("DELETE FROM a2a_remotes WHERE id = $1 AND project_id = $2", [victim,project]);
+          assert.equal(deleted.rowCount,1);
+          const stale = action === "bind" ? bind(victim) : fetch(endpoint(victim), {
+            method:"PATCH", headers, body:JSON.stringify({enabled:false}), signal:AbortSignal.timeout(20_000),
+          });
+          await waitForReader();
+          assert.equal((await stale).status,action==="bind" ? 400 : 404);
+          assert.equal(owner.modelConnections.list(project).length,0);
+        }
+        const saved = String(makeRemote("kept").id);
+        const attached = await bind(saved);
+        assert.equal(attached.status,201,await attached.text());
+        assert.equal((await fetch(endpoint(saved),{method:"DELETE",headers})).status,204);
+        assert.equal(owner.getA2ARemoteConnection(saved,project)?.enabled,false);
+        assert.equal(owner.modelConnections.list(project)[0]?.model,saved);
+
+        // Reverse the order: pause the first binding before COMMIT. DELETE
+        // must refresh its snapshot after acquiring the parent lock.
+        const target = String(makeRemote("pending").id);
+        const source = owner.db.prepare("SELECT config_json FROM model_connections WHERE project_id=?").get(project)!;
+        const config = {...JSON.parse(String(source.config_json)),model:target,skillId:"pending"};
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM a2a_remotes WHERE project_id=$1 AND id=$2 FOR SHARE",[project,target]);
+        await locker.query(`INSERT INTO model_connections
+          (id,project_id,revision,name,config_json,secret_blob,enabled,budget_micros,updated_at)
+          VALUES($1,$2,1,'Pending',$3,'',1,500,$4)`,[randomUUID(),project,JSON.stringify(config),new Date().toISOString()]);
+        const removal = fetch(endpoint(target), {method:"DELETE",headers,signal:AbortSignal.timeout(20_000)});
+        await waitForReader();
+        assert.equal((await removal).status,204);
+        assert.equal(owner.getA2ARemoteConnection(target,project)?.enabled,false);
+        assert.ok(owner.modelConnections.list(project).some(binding=>binding.model===target));
+      } finally { await locker.end(); }
+    } finally {
+      finish();
+      await Promise.all(children.map(child=>child.stop()));
+      peer.closeAllConnections();
+      peer.close();
+      owner.close();
+      fs.rmSync(dir, { recursive:true, force:true });
+    }
+  });
+
   it("keeps the selected A2A draft skill, approval and receipt across tenant-scoped replicas", async () => {
     const project = "peer-" + randomUUID().slice(0,8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-peer-"));

@@ -355,6 +355,7 @@ export async function outboundAuthorization(
   auth: A2ARemoteAuthMaterial,
   subjectToken: string | null,
   policy: A2AOutboundPolicy,
+  beforeExchange?: () => void,
 ): Promise<string | null> {
   if (auth.mode === "none") return null;
   if (auth.mode === "bearer") {
@@ -381,6 +382,7 @@ export async function outboundAuthorization(
       authorization: `Basic ${clientCredential}`,
       "content-type": "application/x-www-form-urlencoded",
     },
+    beforeSend: beforeExchange,
     body: parameters.toString(),
   }, { ...policy, maxResponseBytes: Math.min(policy.maxResponseBytes, 262_144) });
   const token = parseJsonObject(response, "OAuth token exchange");
@@ -400,9 +402,9 @@ export async function invokeA2ARemote(
   operation: "message:send" | `tasks/${string}` | `tasks/${string}:cancel`,
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
+  controls: { beforeSend?: () => void; beforeExchange?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
 ): Promise<Record<string, unknown>> {
-  const authorization = await outboundAuthorization(auth, subjectToken, policy);
+  const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange);
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
   const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
   const poll = operation.startsWith("tasks/") && !operation.endsWith(":cancel");

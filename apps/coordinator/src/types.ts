@@ -1060,6 +1060,7 @@ export interface CreateA2ARemoteInput {
 }
 
 export interface UpdateA2ARemoteInput extends Partial<Omit<CreateA2ARemoteInput, "agentCardUrl">> {
+  expectedUpdatedAt?: string;
   auth?: CreateA2ARemoteInput["auth"];
 }
 
@@ -1102,6 +1103,7 @@ export interface A2ARemoteAuthMaterial {
 }
 
 export interface A2AOutboundInvocationInput {
+  expectedUpdatedAt?: string;
   message: A2AMessage;
   configuration?: A2ASendMessageRequest["configuration"];
   metadata?: Record<string, unknown>;
