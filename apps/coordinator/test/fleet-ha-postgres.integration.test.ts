@@ -28,6 +28,7 @@ import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
+import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
 import { KnowledgeSearchExecutor, type KnowledgeSearchStoreOptions } from "../src/knowledge-search-executor.js";
@@ -3787,6 +3788,18 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(recent.length, 100);
         assert.equal(recent.some(item => item.id === exact.id), false);
         assert.deepEqual(b.getA2AOutboundTask(failed.details.requestId, project), exact);
+        // Confirming the provider charge must not confirm delivery of the draft.
+        const invoice = {connectionId:String(failed.connection_id),runId:interrupted.id,revision:Number(failed.revision),
+          receiptSha256:"a".repeat(64),costMicros:0,reservedMicros:100};
+        const settled = reconcileModelCall(a,project,String(failed.id),invoice,"owner");
+        assert.equal(settled.status,"failed_settled");
+        assert.deepEqual(reconcileModelCall(b,project,String(failed.id),invoice,"owner"),{...settled,replayed:true});
+        assert.throws(()=>reconcileModelCall(b,project,String(failed.id),{...invoice,costMicros:100},"owner"),{status:409});
+        const verified=b.modelConnections.summary(project);
+        assert.equal(verified.spentMicros,100);
+        assert.equal(verified.audit.filter(entry=>entry.action==="reconcile").length,1);
+        assert.deepEqual(a.getA2AOutboundTask(failed.details.requestId,project),exact);
+        assert.equal(sends.length,2);
       });
       runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope("default");

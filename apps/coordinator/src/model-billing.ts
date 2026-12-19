@@ -48,3 +48,19 @@ export function modelCharge(reservation: ModelReservation, receipt?: ModelReceip
   const charge = receipt.inputTokens * reservation.inputMicros + receipt.outputTokens * reservation.outputMicros;
   return count(charge) ? charge : null;
 }
+
+// Read the immutable ceiling with the same rules as the original reservation.
+export function validReservation(raw: unknown, budget: unknown, held: number): raw is ModelReservation {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const saved = raw as ModelReservation;
+  if (saved.reservedMicros !== held) return false;
+  if (saved.kind === "fixed") {
+    return Object.keys(saved).length === 2 && validBound(held, 2_000_000_000) && budget === undefined;
+  }
+  if (saved.kind !== "tokens" || Object.keys(saved).length !== 6 || !budget || typeof budget !== "object") return false;
+  const limits = budget as GenerationBudget;
+  if (saved.inputLimit !== limits.contextWindow || saved.outputLimit !== limits.maxTokens) return false;
+  try {
+    return modelReservation({...saved,local:false,provider:"tokens",priceMicros:0}, limits).reservedMicros === held;
+  } catch { return false; }
+}
