@@ -1,3 +1,4 @@
+import { validOptionalFactCheck } from "../../coordinator/src/report-fact-check";
 import type { Artifact, ReportDecisionBinding, ReportDecisionHistory, ReportDecisionKind, ReportDecisionRecord, ReportReworkTask, RecordReportDecisionRequest, RecordReportDecisionResponse } from "./types";
 
 type Source = Pick<Artifact, "id" | "sha256" | "runId">;
@@ -14,7 +15,8 @@ export function reportDecisionRequest(source: Source, revision: number, decision
 }
 
 function validBinding(binding: ReportDecisionBinding, source: Source) {
-  return binding?.artifactId === source.id && binding.sourceSha256 === source.sha256 && binding.runId === source.runId
+  return binding?.artifactId === source.id && !Object.hasOwn(binding, "factCheck")
+    && binding.sourceSha256 === source.sha256 && binding.runId === source.runId
     && [binding.stageId, binding.processInstanceId, binding.processId].every(value => typeof value === "string" && value.length > 0)
     && Number.isInteger(binding.processVersion) && binding.processVersion > 0
     && sha(binding.graphSha256) && sha(binding.inputSha256) && sha(binding.schemaSha256);
@@ -22,7 +24,7 @@ function validBinding(binding: ReportDecisionBinding, source: Source) {
 
 function validDecision(row: ReportDecisionRecord, source: Source) {
   return row && row.profile === "business-report-decision.v1" && typeof row.id === "string" && row.artifactId === source.id && row.sourceSha256 === source.sha256
-    && Number.isInteger(row.revision) && row.revision > 0 && row.revision <= 1000
+    && validOptionalFactCheck(row) && Number.isInteger(row.revision) && row.revision > 0 && row.revision <= 1000
     && ["accepted", "rework_requested"].includes(row.decision) && typeof row.reason === "string" && typeof row.actor === "string"
     && row.runId === source.runId && Number.isFinite(Date.parse(row.createdAt)) && validBinding(row.binding, source)
     && (row.decision === "accepted" ? row.reworkTaskId === null : typeof row.reworkTaskId === "string" && row.reworkTaskId.length > 0);
@@ -42,7 +44,7 @@ export function verifiedDecisionHistory(value: ReportDecisionHistory, source: So
 
 export function verifiedReworkTask(value: ReportReworkTask, source: Source, taskId: string): ReportReworkTask {
   if (!value || value.id !== taskId || value.kind !== "business_report_rework" || value.execution !== "manual"
-    || value.artifactId !== source.id || value.sourceSha256 !== source.sha256 || !validBinding(value.binding, source) || !["open", "superseded"].includes(value.state)
+    || !validOptionalFactCheck(value) || value.artifactId !== source.id || value.sourceSha256 !== source.sha256 || !validBinding(value.binding, source) || !["open", "superseded"].includes(value.state)
     || typeof value.reason !== "string" || typeof value.sourceAvailable !== "boolean" || value.runId !== source.runId
     || typeof value.decisionId !== "string" || !value.decisionId || typeof value.requestedBy !== "string" || !Number.isFinite(Date.parse(value.createdAt))) {
     throw new Error("Не удалось подтвердить связь задачи с этим отчётом");
@@ -52,6 +54,8 @@ export function verifiedReworkTask(value: ReportReworkTask, source: Source, task
 
 export function verifiedDecisionReceipt(value: RecordReportDecisionResponse, source: Source, request: RecordReportDecisionRequest): RecordReportDecisionResponse {
   if (!value || typeof value.created !== "boolean" || !validDecision(value.decision, source) || value.decision.decision !== request.decision
+    || !validOptionalFactCheck(request) || value.decision.factCheck !== request.factCheck
+    || (value.reworkTask && value.reworkTask.factCheck !== request.factCheck)
     || value.decision.reason !== request.reason || value.decision.revision !== request.expectedRevision + 1
     || (request.decision === "accepted" ? value.reworkTask !== null || value.decision.reworkTaskId !== null
       : !value.reworkTask || value.reworkTask.id !== value.decision.reworkTaskId || value.reworkTask.decisionId !== value.decision.id)) {

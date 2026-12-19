@@ -155,7 +155,9 @@ function versionBucket(version: number) {
 // A missing binding or cross-version retry cannot identify one release.
 type ObserveAttempt = (submission: Checkpoint<"run_submitted">, confirmedAt?: string) => void;
 
-function reportOutcomes(observe?: ObserveAttempt) {
+type ObserveDecision = (decision: Checkpoint<"outcome_recorded">) => void;
+
+function reportOutcomes(observe?: ObserveAttempt, observeDecision?: ObserveDecision) {
   const versions = new Map<number, ReturnType<typeof versionBucket>>();
   let unattributed = 0;
   return {
@@ -186,6 +188,7 @@ function reportOutcomes(observe?: ObserveAttempt) {
       const decision = final.decisions.at(-1);
       if (!decision) return;
       row.reviewed++;
+      observeDecision?.(decision);
       if (decision.data.decision === "rework_requested") row.reworkRequested++;
       else if (decision.data.decision === "rejected") row.rejected++;
       else if (acceptedAt) {
@@ -207,7 +210,7 @@ function reportOutcomes(observe?: ObserveAttempt) {
 
 /** One project and one explicit sample. No subject, task ID or document is returned. */
 export function productUsageMetrics(raw: unknown, input: UsageWindow,
-  observe?: ObserveAttempt): UsageMetrics {
+  observe?: ObserveAttempt, observeDecision?: ObserveDecision): UsageMetrics {
   const window = usageWindow(input);
   const { events } = dedupeProductUsageEvents(raw);
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: window.timeZone, dateStyle: "short" });
@@ -235,7 +238,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow,
   const followUps: { participant: string; start: string; end: string }[] = [];
   const runMs: number[] = [], reviewMs: number[] = [], firstAcceptedMs: number[] = [];
   const execution = { local: 0, cloud: 0, mixed: 0, unknown: 0 };
-  const outcomes = reportOutcomes(observe);
+  const outcomes = reportOutcomes(observe, observeDecision);
   let attempts = 0;
   for (const events of grouped.values()) {
     const start = events.find(event => event.name === "scenario_started");

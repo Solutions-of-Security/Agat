@@ -64,6 +64,11 @@ test("a lost submission cannot redirect a user to an unrelated or malformed run"
 test("missing observations and a measured zero stay distinct", () => {
   assert.equal(pilotRate(null), "Нет данных");
   assert.match(pilotRate(0), /^0\s*%$/);
+  assert.match(pilotRate(1), /^100\s*%$/);
+  assert.match(pilotRate(1 / 2001), /^менее 0,1\s*%$/);
+  assert.match(pilotRate(1 / 1000), /^0,1\s*%$/);
+  assert.match(pilotRate(999 / 1000), /^99,9\s*%$/);
+  assert.match(pilotRate(1999 / 2000), /^более 99,9\s*%$/);
   assert.match(pilotRate(2 / 3), /^66,7\s*%$/);
 });
 

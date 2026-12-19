@@ -43,15 +43,15 @@
   font-weight: 600;
   font-size: 14px;
 }
-.report-operations__groups {
+.report-operations__groups, .report-fact-counts__groups {
   display: grid;
   grid-template-columns: repeat(auto-fit,minmax(min(280px,100%),1fr));
   gap: 8px 24px;
   margin: 12px 0;
 }
-.report-operations__groups h5 { font-size: 14px; margin: 5px 0; }
-.report-operations__groups ul { padding: 0; margin: 0 0 8px; }
-.report-operations__groups li {
+.report-operations__groups h5, .report-fact-counts h5 { font-size: 14px; margin: 5px 0; }
+.report-operations__groups ul, .report-fact-counts ul { padding: 0; margin: 0 0 8px; }
+.report-operations__groups li, .report-fact-counts li {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -62,6 +62,9 @@
   font-size: 14px;
 }
 .report-operations p { font-size: 14px; margin: 3px 0 8px; }
+
+.report-fact-counts__groups p { margin: 5px 0; font-variant-numeric: tabular-nums; }
+.report-fact-counts__groups strong { font-size: 18px; font-weight: 600; }
 
 .report-changes { border-top: 1px solid var(--line); margin-top: 18px; font-variant-numeric: tabular-nums; }
 .report-changes .report-usage__rows > div {

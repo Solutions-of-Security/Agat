@@ -109,11 +109,19 @@ test("history pagination retains every revision and rejects unsupported or ambig
 test("file retention preserves the decision/task history while refusing new decisions for a deleted source", () => {
   const f = fixture();
   try {
-    const saved = f.store.recordBusinessReportDecision(String(f.canonical.id), f.body)!;
+    const request={...f.body,factCheck:"error_found"};
+    const saved = f.store.recordBusinessReportDecision(String(f.canonical.id), request)!;
     f.store.db.prepare("UPDATE artifacts SET storage_state = 'deleted', deleted_at = ? WHERE id = ?").run(new Date().toISOString(), String(f.canonical.id));
     const history = f.store.getBusinessReportDecisions(String(f.canonical.id))!;
     assert.equal(history.revision, 1); assert.equal(history.sourceReady, false); assert.equal(history.decisions[0]!.reason, f.body.reason);
     assert.equal(f.store.getBusinessReportReworkTask(saved.reworkTask!.id)!.sourceAvailable, false);
+    const replay=f.store.recordBusinessReportDecision(String(f.canonical.id), request)!;
+    assert.equal(replay.created,false);
+    assert.deepEqual(replay.decision,saved.decision);
+    assert.equal(replay.reworkTask!.sourceAvailable,false);
+    assert.equal(replay.reworkTask!.factCheck,"error_found");
+    assert.throws(()=>f.store.recordBusinessReportDecision(String(f.canonical.id), f.body),{code:"idempotency_conflict"});
+    assert.throws(()=>f.store.recordBusinessReportDecision(String(f.canonical.id), request,"default","different-reviewer"));
     assert.throws(() => f.store.recordBusinessReportDecision(String(f.canonical.id), { ...f.body, requestId: randomUUID(), expectedRevision: 1 }), /сохранённого проверенного отчёта/);
     f.store.db.prepare("DELETE FROM runs WHERE id = ?").run(f.runId);
     assert.equal(f.store.getBusinessReportDecisions(String(f.canonical.id)), null);
@@ -156,6 +164,9 @@ test("HTTP decisions authenticate, scope history/tasks, return one receipt on re
     const body = { ...f.body, reason: "<script>alert(1)</script> — проверьте период" };
     const post = (data = body, extra = {}) => fetch(url, { method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify(data) });
     assert.equal((await post(body, { "x-agat-admin-token": "wrong" })).status, 401);
+    const ambiguous = JSON.stringify(body).slice(0,-1)+',"factCheck":"error_found","factCheck":"no_error_found"}';
+    assert.equal((await fetch(url,{method:"POST",headers,body:ambiguous})).status,400);
+    assert.equal(f.store.getBusinessReportDecisions(String(f.canonical.id))!.revision,0);
     const first = await post(); assert.equal(first.status, 201, await first.clone().text());
     const receipt = await first.json() as { reworkTask: { id: string; reason: string } };
     assert.equal(receipt.reworkTask.reason, body.reason);
@@ -207,4 +218,41 @@ test("OIDC viewers can read; only operator/admin can record business decisions, 
     if (server) { server.closeAllConnections(); await new Promise<void>(resolve => server!.close(() => resolve())); }
     identity.closeAllConnections(); await new Promise<void>(resolve => identity.close(() => resolve())); f.cleanup();
   }
+});
+
+test("a human fact check belongs to one immutable decision, including its manual rework receipt",()=>{
+  const f=fixture();
+  try {
+    const artifact=String(f.canonical.id);
+    const save=(body:unknown)=>f.store.recordBusinessReportDecision(artifact,body,"default","reviewer")!;
+    for (const factCheck of [null,"",true,1,["error_found"],"verified","error_found ",{reason:"text"}]) {
+      assert.throws(()=>save({...f.body,factCheck}),{code:"invalid_request"});
+    }
+    const body={...f.body,factCheck:"error_found"};
+    const first=save(body);
+    assert.equal(first.decision.factCheck,"error_found");
+    assert.equal(first.reworkTask!.factCheck,"error_found");
+    assert.equal(Object.hasOwn(first.decision.binding,"factCheck"),false);
+    assert.deepEqual(save(body),{...first,created:false});
+    for (const change of [f.body,{...body,factCheck:"inconclusive"}]) {
+      assert.throws(()=>save(change),{code:"idempotency_conflict"});
+    }
+    const later={...f.body,requestId:randomUUID(),expectedRevision:1,decision:"accepted",reason:""};
+    assert.equal(save({...later,factCheck:"inconclusive"}).decision.factCheck,"inconclusive");
+    assert.equal(save({...later,requestId:randomUUID(),expectedRevision:2,factCheck:"no_error_found"}).decision.factCheck,"no_error_found");
+    const legacy={...later,requestId:randomUUID(),expectedRevision:3};
+    const unassessed=save(legacy).decision;
+    assert.equal(Object.hasOwn(unassessed,"factCheck"),false);
+    const hash=f.store.db.prepare("SELECT request_sha256 FROM business_report_decisions WHERE id=?").get(unassessed.id);
+    const expected={requestId:legacy.requestId,expectedSha256:legacy.expectedSha256,
+      expectedRevision:3,decision:"accepted",reason:""};
+    assert.equal(hash!.request_sha256,createHash("sha256").update(JSON.stringify(expected)).digest("hex"));
+    assert.deepEqual(f.store.getBusinessReportDecisions(artifact)!.decisions.map(row=>row.factCheck),
+      [undefined,"no_error_found","inconclusive","error_found"]);
+    assert.equal(f.store.getBusinessReportReworkTask(first.reworkTask!.id)!.factCheck,"error_found");
+    assert.equal(save(body).decision.factCheck,"error_found");
+    const audit=f.store.listEvents(0,1000).filter(event=>event.type==="business.report.decision.recorded");
+    assert.equal(audit.length,4);
+    assert.doesNotMatch(JSON.stringify(audit),/factCheck|error_found|inconclusive/);
+  } finally {f.cleanup();}
 });

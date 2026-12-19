@@ -2902,6 +2902,14 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(first.db.prepare("SELECT status FROM process_instances WHERE id = ?").get(receipt.instanceId)?.status, expected);
         const terminal = first.db.prepare("SELECT event_json FROM product_usage_events WHERE run_id = ? AND name = 'run_completed'").all(receipt.runId);
         assert.deepEqual(terminal.map(row => JSON.parse(String(row.event_json)).data.status), [expected]);
+        if (approveFirst) {
+          const report = first.listRunArtifacts(receipt.runId).find(file => file.kind === "process_artifact")!;
+          const result = await post(0, "/artifacts/" + report.id + "/decisions", {
+            requestId:randomUUID(), expectedRevision:0, expectedSha256:report.sha256,
+            decision:"accepted", reason:"", factCheck:"no_error_found",
+          });
+          assert.ok(result.ok, await result.text());
+        }
       }
       const params = new URLSearchParams({from:"2020-01-01T00:00:00.000Z", to:"now", asOf:"now", sample:"test",
         cohortId:"", timeZone:"UTC"});
@@ -2911,6 +2919,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         });
         const data = await response.json() as import("../src/product-usage-contract.js").UsageMetrics;
         assert.equal(response.status, 200, JSON.stringify(data));
+        assert.deepEqual(data.packOutcomes.versions.map(row => row.factChecks), [{
+          noErrorFound:1, errorFound:0, inconclusive:0, unassessed:0, unknown:0,
+        }]);
         assert.deepEqual(data.packOutcomes.versions.map(row => row.operations), [{
           attempts: 2,
           checks: {validated:2, reviewRequired:0, fieldError:0, calculationError:0, evidenceError:0, unknown:0},
@@ -4561,12 +4572,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const post = (index: number, body: Record<string, unknown>, report = reports[0]!, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/artifacts/${report.canonical.id}/decisions`, {
         method: "POST", headers: headers(tenant), body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
       });
-      const input = { requestId: randomUUID(), expectedSha256: reports[0]!.canonical.sha256, expectedRevision: 0, decision: "rework_requested", reason: "Synthetic replica feedback" };
+      const input = { requestId: randomUUID(), expectedSha256: reports[0]!.canonical.sha256, expectedRevision: 0, decision: "rework_requested", reason: "Synthetic replica feedback", factCheck: "error_found" };
       const responses = await Promise.all([0, 1, 0, 1].map(index => post(index, input)));
-      const receipts = await Promise.all(responses.map(response => response.json() as Promise<{ decision: { id: string }; reworkTask: { id: string } }>));
+      const receipts = await Promise.all(responses.map(response => response.json() as Promise<{ decision: { id: string; factCheck?:string }; reworkTask: { id: string; factCheck?:string } }>));
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201], JSON.stringify(receipts));
       assert.equal(new Set(receipts.map(receipt => receipt.decision.id)).size, 1);
       assert.equal(new Set(receipts.map(receipt => receipt.reworkTask.id)).size, 1);
+      for (const receipt of receipts) {
+        assert.equal(receipt.decision.factCheck, "error_found");
+        assert.equal(receipt.reworkTask.factCheck, "error_found");
+      }
+      assert.equal((await post(1, {...input, factCheck:"inconclusive"})).status,409);
       const candidate = (index: number, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/artifacts/${reports[0]!.canonical.id}/eval-candidate`, {
         method: "POST", headers: headers(tenant), body: JSON.stringify({ expectedSha256: input.expectedSha256, expectedRevision: 1 }), signal: AbortSignal.timeout(20_000),
       });

@@ -65,3 +65,23 @@ test("task handoff retains the exact source and cannot silently become an automa
   assert.throws(() => correctionTaskBrief(task, "Отчёт.md", "javascript:alert(1)"));
   assert.throws(() => correctionTaskBrief(task, "Отчёт.md", "https://agat.example/foreign"));
 });
+
+test("fact checks must agree with the submitted decision and rework receipt",()=>{
+  const request={...reportDecisionRequest(source,0,"rework_requested",decision.reason,requestId),factCheck:"error_found" as const};
+  const row={...decision,factCheck:request.factCheck};
+  const receipt={created:true,decision:row,reworkTask:{...task,factCheck:request.factCheck}};
+  assert.equal(verifiedDecisionReceipt(receipt,source,request),receipt);
+  // A reader predating the extension could return a nested assessment.
+  const nested={...decision.binding,factCheck:request.factCheck};
+  assert.throws(()=>verifiedDecisionHistory({...history,decisions:[{...decision,binding:nested}]},source));
+  assert.throws(()=>verifiedReworkTask({...task,binding:nested},source,task.id));
+  assert.equal(verifiedDecisionHistory({...history,decisions:[row]},source).decisions[0]!.factCheck,"error_found");
+  assert.throws(()=>verifiedDecisionReceipt({...receipt,decision},source,request));
+  assert.throws(()=>verifiedDecisionReceipt({...receipt,reworkTask:task},source,request));
+  assert.throws(()=>verifiedDecisionReceipt(receipt,source,{...request,factCheck:"inconclusive"}));
+  for (const factCheck of [null,undefined,"mistake",{},["error_found"]]) {
+    const change={factCheck} as unknown as Pick<ReportDecisionRecord,"factCheck">;
+    assert.throws(()=>verifiedDecisionHistory({...history,decisions:[{...decision,...change}]},source));
+    assert.throws(()=>verifiedReworkTask({...task,...change},source,task.id));
+  }
+});

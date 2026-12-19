@@ -87,7 +87,7 @@ import { tableDocuments } from "./business-report-inventory.js";
 import { BusinessReportRenderingError, normalizeBusinessReportFormat, renderValidatedBusinessReport } from "./business-report-markdown.js";
 import { renderBusinessReportOffice } from "./business-report-office.js";
 import { BUSINESS_REPORT_OFFICE_PROFILE, BUSINESS_REPORT_OFFICE_RENDERER_SHA256, BusinessReportOfficeError, normalizeOfficeFormat, normalizeOfficeOrigin } from "./business-report-office-document.js";
-import { BUSINESS_REPORT_DECISION_LIMIT, BUSINESS_REPORT_DECISION_PROFILE, BusinessReportDecisionError, normalizeBusinessReportDecision } from "./business-report-decisions.js";
+import { readDecisionBinding, BUSINESS_REPORT_DECISION_LIMIT, BUSINESS_REPORT_DECISION_PROFILE, BusinessReportDecisionError, normalizeBusinessReportDecision } from "./business-report-decisions.js";
 import { BUSINESS_REPORT_EVAL_PROFILE, BusinessReportEvalError, normalizeReportEvalRequest, type BusinessReportEvalCandidate } from "./business-report-eval.js";
 import { BUSINESS_REPORT_EVAL_IMPORT_PROFILE, normalizeReportEvalImport, reportEvalDatasetId, type BusinessReportEvalImportReceipt } from "./business-report-eval-import.js";
 import { rankKnowledgeCandidates } from "./knowledge-ranking.js";
@@ -16635,7 +16635,7 @@ export class AgatStore {
   private businessReportDecisionDto(row: Row) {
     return { id: String(row.id), profile: BUSINESS_REPORT_DECISION_PROFILE, artifactId: String(row.artifact_id), sourceSha256: String(row.artifact_sha256),
       runId: String(row.run_id), revision: Number(row.revision), decision: String(row.decision), reason: String(row.reason),
-      actor: String(row.actor_id), binding: parseJson<Record<string, unknown>>(row.binding_json, {}),
+      actor: String(row.actor_id), ...readDecisionBinding(row.binding_json),
       reworkTaskId: row.rework_task_id ? String(row.rework_task_id) : null, createdAt: String(row.created_at) };
   }
 
@@ -16678,11 +16678,27 @@ export class AgatStore {
       state: Number(row.revision) === Number(latest.revision) ? "open" : "superseded", decisionId: String(row.id),
       artifactId: String(row.artifact_id), sourceSha256: String(row.artifact_sha256), runId: String(row.run_id),
       sourceAvailable: row.storage_state === "ready" && !row.deleted_at && row.current_sha256 === row.artifact_sha256,
-      reason: String(row.reason), requestedBy: String(row.actor_id), binding: parseJson<Record<string, unknown>>(row.binding_json, {}), createdAt: String(row.created_at) };
+      reason: String(row.reason), requestedBy: String(row.actor_id), ...readDecisionBinding(row.binding_json), createdAt: String(row.created_at) };
   }
 
   recordBusinessReportDecision(artifactId: string, raw: unknown, projectId = "default", actor = "system") {
     const project = this.requireProject(projectId), input = normalizeBusinessReportDecision(raw), actorSha256 = sha256Text(actor);
+    // A retry can read the existing receipt after source retention.
+    // A different intent or a new decision never bypasses source checks.
+    const replay = () => {
+      const prior = this.db.prepare(`SELECT d.*, t.id AS rework_task_id FROM business_report_decisions d
+        LEFT JOIN business_report_rework_tasks t ON t.decision_id = d.id AND t.project_id = d.project_id
+        WHERE d.project_id = ? AND d.actor_sha256 = ? AND d.request_id = ?`).get(project, actorSha256, input.requestId) as Row | undefined;
+      if (prior) {
+        if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
+          throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
+        }
+        return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
+      }
+      return null;
+    };
+    const previous = replay();
+    if (previous) return previous;
     const before = this.businessReportArtifactSource(artifactId, project);
     if (!before) return null;
     if (before.sha256 !== input.expectedSha256) throw new BusinessReportDecisionError("source_changed", "Версия отчёта изменилась. Обновите результат", 409);
@@ -16696,15 +16712,8 @@ export class AgatStore {
       if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id = ? FOR NO KEY UPDATE").get(project);
       const source = this.businessReportArtifactSource(artifactId, project, true);
       if (!source) return null;
-      const prior = this.db.prepare(`SELECT d.*, t.id AS rework_task_id FROM business_report_decisions d
-        LEFT JOIN business_report_rework_tasks t ON t.decision_id = d.id AND t.project_id = d.project_id
-        WHERE d.project_id = ? AND d.actor_sha256 = ? AND d.request_id = ?`).get(project, actorSha256, input.requestId) as Row | undefined;
-      if (prior) {
-        if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
-          throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
-        }
-        return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
-      }
+      const raced = replay();
+      if (raced) return raced;
       if (source.sha256 !== input.expectedSha256) throw new BusinessReportDecisionError("source_changed", "Версия отчёта изменилась. Обновите результат", 409);
       const current = this.db.prepare("SELECT MAX(revision) AS revision FROM business_report_decisions WHERE artifact_id = ? AND project_id = ?")
         .get(artifactId, project) as Row;
@@ -16722,7 +16731,7 @@ export class AgatStore {
       this.db.prepare(`INSERT INTO business_report_decisions(id, project_id, run_id, artifact_id, artifact_sha256, revision,
         request_id, actor_sha256, request_sha256, actor_id, decision, reason, binding_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, project, String(source.run_id), artifactId, input.expectedSha256, revision + 1, input.requestId, actorSha256, input.requestSha256,
-          actor.slice(0, 200), input.decision, input.reason, JSON.stringify(binding), timestamp);
+          actor.slice(0, 200), input.decision, input.reason, JSON.stringify({...binding, factCheck:input.factCheck}), timestamp);
       if (taskId) this.db.prepare("INSERT INTO business_report_rework_tasks(id, project_id, decision_id, created_at) VALUES (?, ?, ?, ?)").run(taskId, project, id, timestamp);
       reportDecided(this, project, { runId: binding.runId, artifactId, decisionId: id, revision: revision + 1,
         decision: input.decision }, timestamp);
