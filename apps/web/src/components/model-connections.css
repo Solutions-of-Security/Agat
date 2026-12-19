@@ -64,3 +64,6 @@
 @media(max-width: 400px) {
   .model-spend { grid-template-columns: 1fr; gap: 8px; }
 }
+
+.connection-confirm { display: flex; grid-column: 1 / -1; gap: 10px; align-items: center; min-height: 44px; cursor: pointer; }
+.connection-confirm input[type=checkbox] { margin: 0; flex: none; width: 18px; height: 18px; accent-color: var(--lime-dark); }

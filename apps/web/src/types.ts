@@ -1718,6 +1718,7 @@ export interface ModelRegistry extends ModelSpend {
   connections: Array<ModelConnection & ModelSpend & {
     id: string; endpoint: string; hasKey: boolean; budgetMicros: number;
     skillId?: string; tenant?: string | null; priceMicros?: number;
+    inputMicros?: number; outputMicros?: number;
     contextWindow?: number; maxTokens: number;
   }>;
 }

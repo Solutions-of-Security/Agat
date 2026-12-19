@@ -447,3 +447,89 @@ test("a project admin can find older holds without losing the full run and proje
   await expect(region).toContainText(/Лимит проекта превышен на 9\s007\s199\s245,465993/);
   expect(await region.evaluate(el=>el.scrollWidth <= el.clientWidth+1)).toBe(true);
 });
+
+test("a project admin previews the reservation and confirms the exact tariff revision",async ({page,request},info)=>{
+  const path="/api/v1/model-connections", name="Условия "+info.project.name;
+  const created=await request.post(path,{data:{name,provider:"openai-compatible",model:"draft",
+    endpoint:"https://provider.invalid/v1",apiKey:"synthetic-rate-fixture",inputMicros:1,outputMicros:2,
+    contextWindow:4096,maxTokens:256,budgetMicros:200000}});
+  expect(created.ok(),await created.text()).toBe(true);
+  const model=await created.json();
+  const url=path+"/"+model.id;
+  const changes=[];
+  page.on("request",req=>{
+    if (req.method()==="PATCH" && req.url().endsWith(url)) changes.push(req.postDataJSON());
+  });
+  await page.goto("/#models");
+  const region=page.getByRole("region",{name:"Подключения проекта"});
+  const row=region.locator(".connection-row").filter({has:page.getByText(name,{exact:true})});
+  await row.getByRole("button",{name:"Тариф и бюджет"}).click();
+  const form=row.getByRole("form",{name:"Тариф и бюджет "+name});
+  const input=form.getByLabel("Вход,");
+  const output=form.getByLabel("Ответ,");
+  const budget=form.getByLabel("Лимит подключения");
+  const confirm=form.getByRole("checkbox");
+  const save=form.getByRole("button",{name:"Сохранить условия"});
+  await expect(form).toContainText("Резерв на один вызов 0,004608");
+  await expect(confirm).toBeDisabled();
+  await input.fill("2.5");
+  await expect(confirm).toBeDisabled();
+  await input.fill("3");
+  await expect(form).toContainText("Резерв на один вызов 0,0128");
+  await confirm.check();
+  await budget.fill("0,000001");
+  await expect(form).toContainText("недостаточно лимита");
+  await expect(confirm).not.toBeChecked();
+  await expect(save).toBeDisabled();
+  await budget.fill("2.00");
+  await confirm.check();
+  const changed=await request.patch(url,{data:{revision:1,inputMicros:10,outputMicros:15}});
+  expect(changed.status()).toBe(200);
+  await save.click();
+  await expect(form).toContainText("Сейчас действует версия 2");
+  await expect(input).toHaveValue("3");
+  await expect(input).toBeDisabled();
+  await expect(save).toHaveCount(0);
+  await form.getByRole("button",{name:"Загрузить версию 2"}).click();
+  await expect(confirm).not.toBeChecked();
+  await expect(input).toHaveValue("10");
+  await expect(output).toHaveValue("15");
+  await expect(budget).toHaveValue("0,2");
+  await output.fill("25");
+  await budget.fill("1,200001");
+  await expect(form).toContainText("Резерв на один вызов 0,04736");
+  await expect(form).toContainText("Предыдущие вызовы сохранят исходный тариф");
+  await confirm.check();
+  await form.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+  await form.screenshot({path:info.outputPath("model-tariff.png"),scale:"css"});
+  await save.click();
+  await expect(form).toHaveCount(0);
+  await expect(row).toContainText("версия 3");
+  await expect(row).toContainText("вход 10 $ · ответ 25 $");
+  expect(changes).toEqual([{revision:1,inputMicros:3,outputMicros:2,budgetMicros:2000000},
+    {revision:2,inputMicros:10,outputMicros:25,budgetMicros:1200001}]);
+  const registry=await (await request.get(path)).json();
+  expect(registry.connections.find(c=>c.id===model.id)).toMatchObject({
+    inputMicros:10,outputMicros:25,budgetMicros:1200001,hasKey:true,revision:3});
+  expect(registry.audit.filter(entry=>entry.target===model.id && entry.action==="tariff")).toHaveLength(2);
+  // Commit the edit, then deliberately lose the response before the browser sees it.
+  await row.getByRole("button",{name:"Тариф и бюджет"}).click();
+  await output.fill("30");
+  await confirm.check();
+  await page.route("**"+url,async route=>{
+    const result=await route.fetch();
+    expect(result.status()).toBe(200);
+    await route.fulfill({status:503,json:{error:"Ответ потерян"}});
+  },{times:1});
+  await save.click();
+  await expect(region).toContainText("Не удалось подтвердить изменение");
+  await expect(save).toBeDisabled();
+  await expect(confirm).toHaveCount(0);
+  await region.getByRole("button",{name:"Повторить загрузку"}).click();
+  await expect(form).toContainText("Сейчас действует версия 4");
+  await form.getByRole("button",{name:"Загрузить версию 4"}).click();
+  await expect(output).toHaveValue("30");
+  await expect(confirm).not.toBeChecked();
+  expect(changes).toHaveLength(3);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+});
