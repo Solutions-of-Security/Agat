@@ -149,7 +149,7 @@ test("the directory accepts only authenticated project-scoped reads and strict f
   try {
     const get=async (query:string,token:string=adminToken,project="other")=>{
       const r=await fetch(base+"/api/v1/connections"+query,{headers:{"x-agat-admin-token":token,"x-agat-project-id":project}});
-      return {status:r.status,text:await r.text()};
+      return {status:r.status,text:await r.text(),location:r.headers.get("content-location")};
     };
     const rejected=await get("?kind=unknown","");
     assert.ok([401,403].includes(rejected.status));
@@ -166,7 +166,11 @@ test("the directory accepts only authenticated project-scoped reads and strict f
     assert.equal((await get(path+"?section=history",adminToken,"default")).status,404);
     assert.equal((await get("/model/"+remote.id+"/usage?section=history")).status,404);
     assert.equal((await get("/api/"+remote.id+"/usage?section=history")).status,400);
-    assert.deepEqual(JSON.parse((await get(path+"?section=history")).text),{items:[],next:null});
+    const history=await get(path+"?section=history");
+    assert.equal(history.location,"/api/v1/connections"+path+"?section=history");
+    assert.deepEqual(JSON.parse(history.text),{items:[],next:null});
+    const after = path+"?section=assignments&after="+randomUUID();
+    assert.equal((await get(after)).location,"/api/v1/connections"+after);
     const result=await get("?kind=a2a");
     assert.equal(result.status,200);
     assert.deepEqual(JSON.parse(result.text),connectionPage(store,"other",{...channels,a2aOutboundEnabled:false},{kind:"a2a"}));

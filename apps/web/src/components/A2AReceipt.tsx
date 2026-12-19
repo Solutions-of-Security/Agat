@@ -1,3 +1,4 @@
+import { stateCopy } from "../lib/connectionLabels";
 import { useEffect, useState } from "react";
 
 import { useRecoveryFocus } from "../hooks/useRecoveryTarget";
@@ -5,19 +6,6 @@ import { api, ApiError } from "../lib/api";
 import type { A2AOutboundTaskSummary as Receipt } from "../types";
 import { Icon } from "./Icon";
 import "./a2a-receipt.css";
-
-export const stateCopy: Record<Receipt["state"], string> = {
-  AGAT_OUTCOME_UNKNOWN: "Исход неизвестен",
-  TASK_STATE_UNSPECIFIED: "Неизвестно",
-  TASK_STATE_SUBMITTED: "В очереди",
-  TASK_STATE_WORKING: "Выполняется",
-  TASK_STATE_COMPLETED: "Завершён",
-  TASK_STATE_FAILED: "Ошибка",
-  TASK_STATE_CANCELED: "Отменён",
-  TASK_STATE_INPUT_REQUIRED: "Нужен ввод",
-  TASK_STATE_REJECTED: "Отклонён",
-  TASK_STATE_AUTH_REQUIRED: "Нужно решение",
-};
 
 type Result = { task: Receipt } | { error: string } | null;
 

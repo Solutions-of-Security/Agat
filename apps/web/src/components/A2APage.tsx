@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 
 import { api, ApiError } from "../lib/api";
 import { outboundTaskRoute } from "../navigation";
-import { A2AReceipt, stateCopy } from "./A2AReceipt";
+import { A2AReceipt } from "./A2AReceipt";
+import { stateCopy } from "../lib/connectionLabels";
 import { A2ASendDialog } from "./A2ASendDialog";
 import type {
   A2AEndpoint,

@@ -2112,6 +2112,7 @@ export function createCoordinatorServer(
         const result = connectionUsage(store, auth.projectId, query);
         if (!result) throw new HttpError(404, "Подключение не найдено");
         if (result === "invalid-cursor") throw new HttpError(400, "Обновите историю использования");
+        response.setHeader("content-location", pathname + url.search);
         json(response, 200, result);
         return;
       }

@@ -1,3 +1,4 @@
+import { mcpStatus as statusCopy } from "../lib/connectionLabels";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { api } from "../lib/api";
@@ -39,15 +40,6 @@ const policyCopy = {
   allow: "Разрешить",
   approval: "Подтверждение",
   deny: "Запретить",
-};
-
-const statusCopy = {
-  waiting_approval: "Ждёт решения",
-  executing: "Выполняется",
-  completed: "Завершён",
-  failed: "Ошибка",
-  rejected: "Отклонён",
-  expired: "Истёк",
 };
 
 function serverForm(server: McpServer | null): SaveMcpServerRequest {

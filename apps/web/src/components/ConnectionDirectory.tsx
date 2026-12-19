@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { subscribeLocalSession } from "../lib/auth";
 import { api, ApiError } from "../lib/api";
 import {
   checkedDirectory, connectionKinds, entryKey, type ConnectionFilter, type DirectoryEntry, type DirectoryPage,
 } from "../lib/connectionDirectory";
+import type { UsageSection } from "../lib/connectionUsage";
+import { ConnectionUsage } from "./ConnectionUsage";
 import { Icon, type IconName } from "./Icon";
 import { ModalLayer } from "./ModalLayer";
 import "./connection-directory.css";
@@ -29,17 +31,24 @@ function Settings({entry}: {entry: DirectoryEntry}) {
   return <span className="directory-status" data-on={entry.enabled && entry.channelEnabled}>{status}</span>;
 }
 
-function ConnectionDetails({entry}: {entry: DirectoryEntry}) {
+function ConnectionDetails({entry,unavailable}: {entry: DirectoryEntry; unavailable: (status:number) => void}) {
+  const [section,setSection] = useState<"settings" | UsageSection>("settings");
   return <section className="directory-scroll directory-details" aria-labelledby="directory-name" tabIndex={0}>
     <div><Settings entry={entry}/><h3 id="directory-name"><bdi>{entry.name}</bdi></h3><p>{label(entry)}</p></div>
-    <dl>
+    <div role="group" className="directory-filter detail-sections" aria-label="Раздел подключения">
+      {(["settings","assignments","history"] as const).map(value =>
+        <button type="button" key={value} aria-pressed={section === value} onClick={() => setSection(value)}>
+          {value === "settings" ? "Сведения" : value === "assignments" ? "Назначения" : "История"}
+        </button>)}
+    </div>
+    {section === "settings" ? <dl>
       <dt>Идентификатор</dt><dd><code dir="ltr">{entry.id}</code></dd>
       <dt>Настройки</dt><dd>{entry.enabled ? "Включены" : "Отключены"}</dd>
       <dt>Канал</dt><dd>{entry.channelEnabled ? "Разрешён" : "Недоступен по настройкам"}</dd>
       <dt>Изменено</dt><dd><time dateTime={entry.updatedAt} title={entry.updatedAt}>{dateFormat.format(new Date(entry.updatedAt))}</time></dd>
       <dt>Версия</dt><dd><code dir="ltr">{entry.kind === "model" ? entry.revision :
         entry.kind === "a2a" ? entry.updatedAt : entry.settingsRevision}</code></dd>
-    </dl>
+    </dl> : <ConnectionUsage key={section} entry={entry} section={section} unavailable={unavailable}/>}
   </section>;
 }
 
@@ -54,6 +63,13 @@ function Records({query, change}: {query: Query; change: (filter: ConnectionFilt
   const activeFilter = useRef<HTMLButtonElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
+  const unavailable = useCallback((status:number) => {
+    opener.current = null;
+    setData(undefined);
+    setSelected(undefined);
+    setError(status === 404 ? "Подключение больше недоступно. Обновите список."
+      : "Для просмотра подключений нужны права администратора проекта.");
+  }, []);
   useEffect(() => {
     const ctrl = new AbortController();
     api.connectionDirectory(filter, after, ctrl.signal).then(page => {
@@ -67,8 +83,8 @@ function Records({query, change}: {query: Query; change: (filter: ConnectionFilt
     return () => ctrl.abort();
   }, [filter, after]);
   useLayoutEffect(() => {
-    if (query.generation) activeFilter.current?.focus({preventScroll:true});
-  }, [query.generation]);
+    if (query.generation || error) activeFilter.current?.focus({preventScroll:true});
+  }, [query.generation, error]);
   useLayoutEffect(() => {
     if (selected) back.current?.focus();
     else if (opener.current) {
@@ -109,7 +125,7 @@ function Records({query, change}: {query: Query; change: (filter: ConnectionFilt
           </li>)}
         </ul>}
     </div>
-    {selected ? <ConnectionDetails entry={selected}/>
+    {selected ? <ConnectionDetails entry={selected} unavailable={unavailable}/>
       : <footer className="directory-pager">
         <span role="status">Страница {cursors.length + 1}{data && " · " + countLabel(data.items.length)}</span>
         <button className="button button--secondary" type="button" disabled={!after}
