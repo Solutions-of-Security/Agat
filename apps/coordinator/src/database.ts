@@ -69,6 +69,7 @@ import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
+import { checkPackGolden, packGoldenInput, reportCaseStamp, reportEvaluationStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
@@ -8895,6 +8896,7 @@ export class AgatStore {
           insertStage.run(randomUUID(), runId, String(input.agentId), JSON.stringify(snapshot), timestamp, timestamp);
           insertItem.run(randomUUID(), experimentId, String(example.id), runId, timestamp, timestamp);
           this.addEvent(runId, null, null, "info", "eval.candidate.queued", "Golden eval пример добавлен в batch", {
+            reportCaseSha256: reportCaseStamp(experimentId, runId, minQualityScore, example),
             experimentId,
             datasetId: input.datasetId,
             datasetVersion,
@@ -11807,6 +11809,16 @@ export class AgatStore {
       throw new BusinessReportDecisionError("report_example_changed",
         "Учебная таблица изменилась или недоступна. Проверьте готовность ещё раз.", 409);
     }
+  }
+
+  evaluatePackRelease(input: unknown, projectId = "default", context?: ScenarioPreflightContext): PackGoldenResult {
+    const checked = packGoldenInput(input);
+    const read = () => {
+      const project = this.requireProject(projectId);
+      const preview = this.previewPackRelease({ version: checked.version, manifestSha256: checked.manifestSha256 }, project, context);
+      return checkPackGolden(this, project, checked, preview, experiment => this.evalExperimentState(experiment, true));
+    };
+    return this.transactionDepth ? read() : this.readSnapshot("Pack release experiments", read);
   }
 
   previewPackRelease(input: unknown, projectId = "default", context?: ScenarioPreflightContext): ReleasePreview {
@@ -15485,6 +15497,9 @@ export class AgatStore {
         characters: output.length,
         storedArtifacts,
         metrics,
+        ...(snapshot?.source === "evaluation" || snapshot?.source === "model_judge" ? {
+          reportEvaluationSha256: reportEvaluationStamp(stage, sha256Text(output), JSON.stringify(metrics), executionMetrics?.model),
+        } : {}),
       });
 
       if (stage.stage_kind === "compensation") {

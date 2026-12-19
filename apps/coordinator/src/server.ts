@@ -2400,10 +2400,13 @@ export function createCoordinatorServer(
       }
 
       const releasePath = "/api/v1/process-packs/internal-report/release";
-      if (request.method === "POST" && pathname === releasePath + "/preview") {
+      if (request.method === "POST" && (pathname === releasePath + "/preview" || pathname === releasePath + "/evaluate")) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<unknown>(request, 1024);
-        json(response, 200, store.previewPackRelease(body, auth.projectId, await scenarioContext(request, auth.projectId)));
+        const body = await readJson<unknown>(request, 1024, true);
+        const context = await scenarioContext(request, auth.projectId);
+        json(response, 200, pathname === releasePath + "/preview"
+          ? store.previewPackRelease(body, auth.projectId, context)
+          : store.evaluatePackRelease(body, auth.projectId, context));
         return;
       }
 
