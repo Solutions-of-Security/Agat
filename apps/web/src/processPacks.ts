@@ -20,7 +20,10 @@ export interface ProcessPackManifest {
   evaluation?: { gate: string; status: "required"; humanAcceptance: "required" };
 }
 export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[]; usageRequestId?: string }
-export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null }
+export interface ProcessPackActivation {
+  version: number; manifestSha256: string; expectedActiveManifestSha256: string;
+  expectedDefinitionSha256: string; expectedActiveRevision: string;
+}
 export interface ProcessPackChange { section: string; before: unknown; after: unknown }
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackCatalog {
@@ -30,6 +33,8 @@ export interface ProcessPackCatalog {
   activeInstallation: ProcessPackInstallation | null;
 }
 export interface ProcessPackPreview {
+  installedDefinition?: { definitionSha256: string | null; issues: Array<{ code: string; role?: string }> };
+  activeRevision?: string;
   example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];

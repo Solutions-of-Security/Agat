@@ -2399,6 +2399,14 @@ export function createCoordinatorServer(
         return;
       }
 
+      const releasePath = "/api/v1/process-packs/internal-report/release";
+      if (request.method === "POST" && pathname === releasePath + "/preview") {
+        const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        const body = await readJson<unknown>(request, 1024);
+        json(response, 200, store.previewPackRelease(body, auth.projectId, await scenarioContext(request, auth.projectId)));
+        return;
+      }
+
       const usagePath = "/api/v1/process-packs/internal-report/usage";
       if (pathname === usagePath && request.method === "GET") {
         const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);

@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
+import type { SyncDatabase } from "./sync-database.js";
 import { getInternalReportPack, validateProcessPackInput, validateStoredPackModel, type ProcessPackHistoryEntry, type ProcessPackInstallation } from "./process-packs.js";
 import { parseStrictJsonText } from "./strict-json.js";
 
@@ -76,4 +78,15 @@ export function processPackState(packId: string, rows: Record<string, unknown>[]
     // JSON parse diagnostics must never expose a fragment of stored state.
     throw new ProcessPackHistoryError();
   }
+}
+
+// The project lock serializes switches. Use the retained project audit
+// count, not wall-clock order, to distinguish v1 -> v2 -> v1 from v1.
+// There is currently one pack family. An unrelated project never advances it.
+export function activePackRevision(db: SyncDatabase, project: string, active: ProcessPackInstallation): string {
+  const row = db.prepare(`SELECT COUNT(*) AS switches FROM events
+    WHERE project_id = ? AND run_id IS NULL AND type = 'process.pack.activated'`).get(project);
+  if (!row || !Number.isSafeInteger(Number(row.switches))) throw new ProcessPackHistoryError();
+  return createHash("sha256").update(JSON.stringify(["pack.selection.v1", project, active.packId,
+    active.version, active.manifestSha256, active.processId, active.installedAt, String(row.switches)])).digest("hex");
 }

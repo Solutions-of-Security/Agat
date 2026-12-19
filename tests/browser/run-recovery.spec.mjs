@@ -152,7 +152,9 @@ test("failed indexing explains the existing wait, stops new queues and allows re
   const refreshButton = updated.getByRole("button", {name: "Проверить снова"});
   await page.route("**/process-packs/internal-report/preflight", route => route.fulfill({status: 503, json: {}}), {times: 1});
   await refreshButton.click();
-  await expect(updated.getByRole("alert")).toContainText("Повторите проверку");
+  await expect(updated.getByRole("alert")).toHaveText("Ошибка запроса. Нажмите «Проверить снова».");
+  await expect(refreshButton).toBeEnabled();
+  await expect(queue).toBeDisabled();
   await expect(stale.getByText(/Готовность изменилась/)).toHaveCount(0);
   await expect(question).toBeDisabled();
   await expect(question).toHaveValue("Мой вопрос");

@@ -48,7 +48,7 @@ export function ScenarioPreflightPanel({ result, error, onRefresh, onRecover, ro
         <ul className="scenario-preflight__blockers">{result.blockers.map(blocker =>
           <li key={blocker.code}><p>{blocker.message}</p></li>)}</ul>
       </> : null}
-    </> : error ? <p role="alert" className="form-error">{error}. Повторите проверку перед запуском.</p> : !result ? <p role="status">Проверяем сценарий…</p> : <>
+    </> : error ? <p role="alert" className="form-error">{error.trim().replace(/([^.!?…])$/, "$1.")} Нажмите «Проверить снова».</p> : !result ? <p role="status">Проверяем сценарий…</p> : <>
       <ul className="scenario-preflight__states" aria-label="Состояния сценария">{states.map(([label, ready]) => <li key={label} data-ready={ready}><strong>{label}</strong><span>{ready ? "Да" : "Нет"}</span></li>)}</ul>
       {result.version ? <p>Для процесса проверена закреплённая версия v{result.version}.</p> : null}
       {result.blockers.length ? <ul className="scenario-preflight__blockers">{result.blockers.map((blocker) => <li key={blocker.code}>

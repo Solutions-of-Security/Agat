@@ -48,6 +48,12 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   const installation = preview?.installation ?? pack?.installation;
   const active = preview ? preview.activeInstallation : catalog?.activeInstallation;
   const selectedIsActive = sameInstallation(installation, active);
+  const definition = preview?.installedDefinition;
+  const proof = definition?.definitionSha256;
+  const revision = preview?.activeRevision;
+  const verified = typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof) && Array.isArray(definition?.issues)
+    && definition.issues.length === 0 && typeof revision === "string" && /^[0-9a-f]{64}$/.test(revision)
+    && typeof preview?.activeInstallation?.manifestSha256 === "string" && /^[0-9a-f]{64}$/.test(preview.activeInstallation.manifestSha256);
   const single = pack?.roles.length === 1;
   const modelLabel = single ? "Локальная модель автора отчёта" : "Локальная модель для трёх ролей";
   const canManage = roles.some(role => role === "admin" || role === "designer");
@@ -155,11 +161,19 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
   }
 
   async function activate() {
-    if (!pack || !installation || !preview || busy || submitting) return;
+    if (!pack || !installation || !preview?.activeInstallation || !verified || !preview.preflight.queueable
+      || !canManage || busy || submitting || project !== activeProjectId()) return;
     setBusy(true); setError(null);
-    try { applyPreview(await api.activateProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256,
-      expectedActiveManifestSha256: preview.activeInstallation?.manifestSha256 ?? null })); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "Версия не переключена. Повторите проверку различий."); setResponse(null); }
+    try {
+      const result = await api.activateProcessPack(pack.id, { version: pack.version, manifestSha256: pack.manifestSha256,
+        expectedActiveManifestSha256: preview.activeInstallation.manifestSha256,
+        expectedActiveRevision: revision, expectedDefinitionSha256: proof });
+      if (project === activeProjectId()) applyPreview(result);
+    } catch (cause) {
+      if (project !== activeProjectId()) return;
+      setError(cause instanceof Error ? cause.message : "Версия не переключена. Повторите проверку различий.");
+      setResponse(null);
+    }
     finally { setBusy(false); }
   }
 
@@ -213,10 +227,13 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
     }} /> : <p role={error ? "alert" : "status"} className={error ? "form-error" : "muted"}>{error ?? (!model.trim() ? "Укажите модель для проверки готовности." : "Выберите от 1 до 20 коллекций для проверки готовности.")}</p>}
     {ownDocuments && !canPreview ? <ReportHandoff note={error ? unavailableReportNote
       : missingReportSettings(!model.trim(), !collectionIds.length || collectionIds.length > 20)} /> : null}
+    {canManage && installation && !selectedIsActive && preview?.preflight.queueable && (!verified || !preview.activeInstallation)
+      ? <p role="alert" className="form-error">Не удалось подтвердить состав и текущую версию пакета. Нажмите «Проверить снова». Если сообщение останется, проверьте версию координатора.</p>
+      : null}
     <div className="dialog-actions">
       {!installation ? <button id="install-report-pack" className="button button--primary" type="button" disabled={busy || !preview || !canManage} onClick={() => void install()}>{busy ? "Устанавливаем…" : "Установить пакет"}</button> : <>
         <a className="button button--secondary" href={`#processes?processId=${encodeURIComponent(installation.processId)}&tab=readiness`} onClick={recover}>Открыть процесс</a>
-        {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || submitting || !canManage || !preview?.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
+        {!selectedIsActive ? <button type="button" className="button button--secondary" disabled={busy || submitting || !canManage || !verified || !preview?.activeInstallation || !preview.preflight.queueable} onClick={() => void activate()}>{active && pack.version < active.version ? `Вернуться к v${pack.version}` : `Переключить на v${pack.version}`}</button> : null}
       </>}
     </div>
     {installation && ownDocuments && !canExecute ? <p>Для запуска отчёта нужен оператор с правом запуска задач.</p> : null}

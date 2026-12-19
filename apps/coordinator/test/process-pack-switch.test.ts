@@ -124,3 +124,46 @@ test("a newly failed source cancels the entire switch including its event", () =
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM knowledge_documents WHERE status='failed'").get()!.n, 0);
   } finally { store.close(); }
 });
+
+test("active revision rejects a delayed retry after switching back, even with an identical version and definition", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  try {
+    const { previous, next, activation, options, events } = setup(store);
+    const preview = () => store.preflightProcessPack(id, options);
+    const expectedActiveRevision = preview().activeRevision!;
+    assert.match(expectedActiveRevision, /^[0-9a-f]{64}$/);
+    const command = { ...activation, expectedActiveRevision };
+    assert.throws(() => store.activateProcessPack(id, { ...command, expectedActiveRevision: "" }), /manifest/);
+    assert.throws(() => store.activateProcessPack(id, { ...command, expectedActiveRevision: ["0".repeat(64)] as unknown as string }), /manifest/);
+    const active = store.activateProcessPack(id, command);
+    assert.notEqual(active.activeRevision, expectedActiveRevision);
+    assert.equal(store.activateProcessPack(id, command).activeRevision, active.activeRevision);
+    assert.equal(events().length, 1);
+    const restored = store.activateProcessPack(id, { version: 1, manifestSha256: previous.manifestSha256,
+      expectedActiveManifestSha256: next.manifestSha256, expectedActiveRevision: active.activeRevision! });
+    assert.notEqual(restored.activeRevision, expectedActiveRevision);
+    assert.equal(preview().activeRevision, restored.activeRevision);
+    assert.equal(preview().installedDefinition?.definitionSha256, activation.expectedDefinitionSha256);
+    assert.throws(() => store.activateProcessPack(id, command), { code: "pack_changed", status: 409 });
+    assert.deepEqual(store.getProcessPackInstallation(id), previous);
+    assert.equal(events().length, 2);
+    assert.deepEqual(store.activateProcessPack(id, { ...command, expectedActiveRevision: restored.activeRevision! }).activeInstallation, next);
+  } finally { store.close(); }
+});
+
+test("a new installation and switches in another project do not invalidate this selection", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  try {
+    const { previous, options } = setup(store);
+    const before = store.preflightProcessPack(id, options).activeRevision;
+    const third = getInternalReportPack(3);
+    store.installProcessPack(id, { ...options, version: 3, manifestSha256: third.manifestSha256 });
+    const project = "independent";
+    store.createProject({ id: project, name: project });
+    const old = store.installProcessPack(id, { version: 1, manifestSha256: initial.manifestSha256, model: initial.defaults.model }, project);
+    const target = store.installProcessPack(id, { ...options, knowledgeCollectionIds: old.installation!.knowledgeCollectionIds }, project);
+    store.activateProcessPack(id, { version: 2, manifestSha256: target.manifest.manifestSha256,
+      expectedActiveManifestSha256: previous.manifestSha256, expectedActiveRevision: target.activeRevision! }, project);
+    assert.equal(store.preflightProcessPack(id, options).activeRevision, before);
+  } finally { store.close(); }
+});
