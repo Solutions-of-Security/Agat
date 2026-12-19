@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS model_audit (
 type Fields = Record<string,unknown>;
 type ModelConfig = (ProviderConfig | (Omit<ProviderConfig,"provider"> & {provider:"a2a";skillId?:string;tenant?:string|null})) & {
   inputMicros: number; outputMicros: number; priceMicros: number;
+  archive?: { at: string; requiresKey: boolean };
 };
 function integer(x: unknown, min = 0, max = 2_000_000_000) {
   if (typeof x !== "number" || !Number.isSafeInteger(x) || x < min || x > max) throw new Error("Проверьте целочисленные лимиты и тарифы");
@@ -79,7 +80,7 @@ function decode(row: Fields) {
   if (config.provider !== "a2a" && config.contextWindow === undefined) config.contextWindow = DEFAULT_SERVER_WINDOW;
   const recipient = describeRecipient(config);
   return { ...config, recipient, id: String(row.id), reference: "connection:" + row.id, name: String(row.name),
-    revision: Number(row.revision), enabled: Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
+    revision: Number(row.revision), enabled: !config.archive && Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
     local: config.provider !== "a2a" && isLocal(config.endpoint), budgetMicros: Number(row.budget_micros), ...modelSpend(row),
     updatedAt: String(row.updated_at) };
 }
@@ -100,7 +101,7 @@ export class ModelConnections {
       let config;
       try { config = JSON.parse(String(row.config_json)); } catch { continue; }
       if (config?.provider !== "a2a" || config.model !== remoteId) continue;
-      yield { id: String(row.id), name: String(row.name), revision: Number(row.revision), enabled: Number(row.enabled) === 1 };
+      yield { id: String(row.id), name: String(row.name), revision: Number(row.revision), enabled: !config.archive && Number(row.enabled) === 1 };
     }
   }
   hasRemoteBinding(project: string, id: string): boolean {
@@ -178,6 +179,13 @@ export class ModelConnections {
     if (!providerCredentialsKey(this.key)) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
     return encryptCredential({ key },this.key);
   }
+  private lockRegistration(project: string, id: string) {
+    // Serialize both creating and restoring a binding with peer deactivation.
+    if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM a2a_remotes
+      WHERE id = ? AND project_id = ? AND enabled = 1 FOR SHARE`).get(id,project)) {
+      throw new Error("Регистрация A2A отключена или удалена");
+    }
+  }
   create(project: string, body: Fields, actor: string) {
     const provider = required(body.provider) as ModelConfig["provider"];
     const a2a = provider === "a2a";
@@ -196,12 +204,7 @@ export class ModelConnections {
     const id = randomUUID();
     return this.store.atomic(()=>{
       if (config.provider === "a2a") {
-        // Serialize registration removal with the first binding. The
-        // provider-specific checks below must also observe the locked row.
-        if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM a2a_remotes
-          WHERE id = ? AND project_id = ? AND enabled = 1 FOR SHARE`).get(config.model, project)) {
-          throw new Error("Регистрация A2A отключена или удалена");
-        }
+        this.lockRegistration(project,config.model);
         const remote = requireA2AAgent(this.store,project,config);
         if ((body.skillId !== undefined && body.skillId !== remote.skillId) ||
             (body.tenant !== undefined && body.tenant !== remote.tenant)) {
@@ -217,11 +220,51 @@ export class ModelConnections {
       return this.present(project, [this.row(project,id)])[0]!;
     });
   }
+  retire(project: string, id: string, revision: number, actor: string) {
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("Укажите текущую версию подключения");
+    return this.store.modelCostWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+      const row = this.db.prepare("SELECT * FROM model_connections WHERE id=? AND project_id=?" + lock).get(id,project);
+      if (!row) return null;
+      const c = decode(row);
+      if (revision !== c.revision) throw new ModelRevisionConflict();
+      if (c.archive && Number(row.enabled) === 0 && !c.hasKey) return { id, revision, archived: true };
+      // Preserve the original configuration for old manifests and cost reconciliation.
+      // A peer's shared credentials are managed separately in the A2A registry.
+      const at = new Date().toISOString();
+      const requiresKey = c.provider !== "a2a" && (!c.local || c.hasKey || c.archive?.requiresKey === true);
+      const config = JSON.stringify({ ...JSON.parse(String(row.config_json)), archive: { at, requiresKey } });
+      const changed = this.db.prepare(`UPDATE model_connections
+        SET enabled=0, secret_blob='', config_json=?, revision=revision+1, updated_at=?
+        WHERE id=? AND project_id=? AND revision=?`).run(config,at,id,project,revision);
+      if (Number(changed.changes) !== 1) throw new ModelRevisionConflict();
+      this.audit(project,actor,"retire",id,revision+1);
+      return { id, revision: revision+1, archived: true };
+    });
+  }
+  private restore(project: string, c: Connection, rawConfig: string, body: Fields, actor: string) {
+    if (!c.archive || body.restore !== true || Object.keys(body).some(k => !["revision","restore","apiKey"].includes(k))) {
+      throw new Error("Подключение в архиве. Сначала восстановите его отдельно.");
+    }
+    if (c.provider === "a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
+    const blob = this.secret(body.apiKey, c.provider !== "a2a" && (!c.local || c.archive.requiresKey));
+    if (c.provider === "a2a") this.lockRegistration(project,c.model);
+    const config = JSON.parse(rawConfig);
+    delete config.archive;
+    const changed = this.db.prepare(`UPDATE model_connections
+      SET enabled=1, secret_blob=?, config_json=?, revision=revision+1, updated_at=?
+      WHERE id=? AND project_id=? AND revision=?`).run(blob,JSON.stringify(config),new Date().toISOString(),c.id,project,c.revision);
+    if (Number(changed.changes) !== 1) throw new ModelRevisionConflict();
+    this.resolve(project,c.reference);
+    this.audit(project,actor,"restore",c.id,c.revision+1);
+    return this.withSpend(project,c.id)[0]!;
+  }
   update(project: string, id: string, body: Fields, actor: string) {
-    return this.store.atomic(()=>{
+    return this.store.modelCostWrite(()=>{
       const row = this.row(project,id), c = decode(row);
       if (!Number.isSafeInteger(body.revision)) throw new Error("Укажите текущую версию подключения");
       if (body.revision !== c.revision) throw new ModelRevisionConflict();
+      if (c.archive) return this.restore(project,c,String(row.config_json),body,actor);
       if (Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros","contextWindow","maxTokens","inputMicros","outputMicros","priceMicros"].includes(k))
         || body.enabled !== undefined && typeof body.enabled !== "boolean") throw new Error("Проверьте версию и параметры подключения");
       if (c.provider==="a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
@@ -255,7 +298,7 @@ export class ModelConnections {
   }
   resolve(project: string, reference: string) {
     const c = decode(this.row(project,reference.split(":")[1] ?? ""));
-    if (!c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
+    if (c.archive || !c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
     if (c.provider==="a2a") {
       if (!this.a2aPolicy) throw new Error("A2A выключен");
       const peer = requireA2AAgent(this.store,project,c);

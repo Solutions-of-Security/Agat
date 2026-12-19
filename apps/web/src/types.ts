@@ -1712,6 +1712,7 @@ export interface ModelCallSummary {
     budget?: { contextWindow: number; maxTokens: number; estimatedInputTokens: number; requestBytes: number };
   };
 }
+export type ModelArchiveChange = { restore: false } | { restore: true; apiKey?: string };
 export interface ModelRegistry extends ModelSpend {
   calls: ModelCallSummary[];
   callFilter?: "all"|"held";
@@ -1720,6 +1721,7 @@ export interface ModelRegistry extends ModelSpend {
   endpoints: string[]; budgetMicros: number; runMicros: number;
   connections: Array<ModelConnection & ModelSpend & {
     id: string; endpoint: string; hasKey: boolean; budgetMicros: number;
+    archive?: {at:string; requiresKey:boolean};
     skillId?: string; tenant?: string | null; priceMicros?: number;
     inputMicros?: number; outputMicros?: number;
     contextWindow?: number; maxTokens: number;

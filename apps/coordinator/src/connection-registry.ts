@@ -36,8 +36,10 @@ const projections = {
 };
 
 function modelLabel(raw: unknown, channels: Channels, allowlist: string[]) {
+  const archive: { archived?: true } = {};
   try {
     const c = JSON.parse(String(raw));
+    if (c?.archive) archive.archived = true;
     if (typeof c?.provider === "string" && (Object.hasOwn(adapters, c.provider) || c.provider === "a2a")
       && typeof c.model === "string" && c.model.length <= 160 && !c.model.includes("://")
       && /^[a-z0-9._/@:+-]+$/i.test(c.model)) {
@@ -46,13 +48,13 @@ function modelLabel(raw: unknown, channels: Channels, allowlist: string[]) {
       try {
         approvedEndpoint(provider === "a2a" ? "openai-compatible" : provider, c.endpoint, allowlist);
         const channelEnabled = provider !== "a2a" || channels.a2aEnabled && channels.a2aOutboundEnabled;
-        return { provider, model, channelEnabled };
+        return { provider, model, channelEnabled, ...archive };
       } catch {
-        return { provider, model, channelEnabled: false };
+        return { provider, model, channelEnabled: false, ...archive };
       }
     }
   } catch { /* A damaged record can still be identified by id and revision. */ }
-  return { provider: null, model: null, channelEnabled: false };
+  return { provider: null, model: null, channelEnabled: false, ...archive };
 }
 
 type Channels = Pick<CoordinatorConfig, "mcpEnabled" | "a2aEnabled" | "a2aOutboundEnabled">;
@@ -67,7 +69,7 @@ function readKind(store: AgatStore, project: string, channels: Channels, kind: K
       settingsRevision: mcpSettingsRevision(row), channelEnabled: channels.mcpEnabled };
     if (kind === "a2a") return { ...common, kind, skillId: String(row.skill_id), channelEnabled: channels.a2aOutboundEnabled };
     const label = modelLabel(row.config_json, channels, store.modelConnections.allowlist);
-    return { ...common, kind, ...label, revision: Number(row.revision), reference: "connection:" + common.id };
+    return { ...common, kind, ...label, enabled: common.enabled && !label.archived, revision: Number(row.revision), reference: "connection:" + common.id };
   });
 }
 

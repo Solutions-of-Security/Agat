@@ -669,6 +669,20 @@ export const api = {
     if (before) params.set("before", before);
     return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""), {signal,attemptTimeoutMs:15_000});
   },
+  changeModelArchive: async (id: string, revision: number, change: import("../types").ModelArchiveChange, checkContext: () => void) => {
+    checkContext();
+    const path = "/model-connections/" + encodeURIComponent(id);
+    const data = await requestAction<Record<string,unknown>>(change.restore ? path : path+"?revision="+revision, {
+      method: change.restore ? "PATCH" : "DELETE", checkContext, attemptTimeoutMs:15_000,
+      ...(change.restore && {body:JSON.stringify({revision,...change})}),
+    }, false);
+    checkContext();
+    if (!data || data.id!==id || data.revision!==revision+1 || (change.restore
+      ? data.reference!=="connection:"+id || data.enabled!==true || data.archive!==undefined || data.hasKey!==!!change.apiKey
+      : data.archived!==true)) {
+      throw new Error("Не удалось подтвердить состояние подключения");
+    }
+  },
   saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
     request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
   settleModelCall: async (expected:ModelSettlement,checkContext:()=>void) => {

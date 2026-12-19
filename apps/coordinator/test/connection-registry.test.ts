@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
+import { AgatApiClient } from "../src/api-client.js";
+import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
 import { createCoordinatorServer } from "../src/server.js";
@@ -349,4 +351,180 @@ test("removal preserves even an unused disabled binding and rolls back with the 
   assert.equal(read().enabled,true);
   assert.equal(store.deleteA2ARemote(String(other.remote.id),"other"),true);
   assert.equal(store.getA2ARemoteConnection(String(other.remote.id),"other"),null);
+});
+
+test("archiving keeps the original consent, manifest, assignments and the final cost of an old call", async t => {
+  const {store,bind} = fixture(t);
+  const registry = store.modelConnections;
+  const model = bind("Review");
+  const pin = model.reference + ":1";
+  registry.limits("default",{budgetMicros:1000,runMicros:500},"owner");
+  const agent = store.createAgent({name:"Test",role:"Reviewer",systemPrompt:"Check",model:model.reference});
+  const request = {name:"Fixture",input:"Public",agentIds:[String(agent.id)],publicModelContext:[pin],approvalRequired:false};
+  const runId = String(store.createRun(request).id);
+  const manifest = store.getRunTrace(runId)!.manifest;
+  assert.ok(JSON.stringify(manifest).includes(pin));
+  const consent = () => store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(runId)?.targets_json;
+  assert.deepEqual(JSON.parse(String(consent())),[pin]);
+  const id = randomUUID(), createdAt = new Date().toISOString();
+  store.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
+    context_sha256,status,charged_micros,details_json,created_at)
+    VALUES (?,'default',?,1,?,?,'private','unknown',42,'{}',?)`).run(id,model.id,runId,randomUUID(),createdAt);
+  const raw = () => store.db.prepare("SELECT secret_blob FROM model_connections WHERE id=?").get(model.id)!.secret_blob;
+  const old = raw();
+  assert.ok(old);
+  assert.equal(registry.retire("other",model.id,1,"admin"),null);
+  assert.throws(()=>registry.retire("default",model.id,2,"admin"),/версию/);
+  assert.equal(raw(),old);
+  assert.deepEqual(registry.retire("default",model.id,1,"owner"),{id:model.id,revision:2,archived:true});
+  const state = registry.summary("default");
+  const c = state.connections[0]!;
+  assert.equal(raw(),"");
+  assert.equal(c.hasKey,false);
+  assert.equal(c.enabled,false);
+  assert.equal(c.archive?.requiresKey,true);
+  assert.equal(c.archive.at,c.updatedAt);
+  assert.equal(c.spentMicros,42);
+  assert.equal(state.spentMicros,42);
+  assert.doesNotMatch(JSON.stringify(state),/test-private-value|secret_blob/);
+  const page = connectionPage(store,"default",channels,{});
+  assert.ok(page.items.some(item=>"archived" in item && item.archived && item.id===model.id && !item.enabled));
+  assert.doesNotMatch(JSON.stringify(page),/requiresKey|test-private-value/);
+  assert.deepEqual(connectionUsage(store,"default",{kind:"model",id:model.id,section:"assignments"}),
+    {items:[{kind:"agent",id:agent.id,name:agent.name}],next:null});
+  assert.deepEqual(connectionUsage(store,"default",{kind:"model",id:model.id,section:"history"}),
+    {items:[{kind:"model",id,createdAt,status:"unknown",revision:1,runId}],next:null});
+  assert.throws(()=>registry.resolve("default",model.reference),/отключено/);
+  assert.throws(()=>store.createRun(request));
+  await assert.rejects(registry.catalog("default",model.id),/отключено/);
+  assert.deepEqual(store.getRunTrace(runId)!.manifest,manifest);
+  const receipt = {connectionId:model.id,runId,revision:1,reservedMicros:42,receiptSha256:"c".repeat(64),costMicros:19};
+  assert.equal(reconcileModelCall(store,"default",id,receipt,"finance").chargedMicros,19);
+  assert.equal(registry.summary("default").spentMicros,19);
+  const update = (body: object) => registry.update("default",model.id,{revision:2,...body},"restorer");
+  const restore = {restore:true,apiKey:"new-synthetic-key"};
+  for (const body of [{enabled:true},{restore:true},{restore:true,apiKey:"short"},{...restore,maxTokens:5},
+    {...restore,revision:1},{apiKey:"new-synthetic-key"}]) assert.throws(()=>update(body));
+  assert.equal(raw(),"");
+  assert.deepEqual(registry.retire("default",model.id,2,"second"),{id:model.id,revision:2,archived:true});
+  const restored = update(restore);
+  assert.ok(restored.enabled && restored.hasKey && !restored.archive && restored.revision===3);
+  assert.ok(raw() && raw()!==old);
+  assert.equal(restored.spentMicros,19);
+  assert.throws(()=>registry.retire("default",model.id,2,"second"),/версию/);
+  assert.throws(()=>registry.resolve("default",pin),/версия/);
+  assert.throws(()=>store.createRun(request));
+  assert.equal(registry.resolve("default",model.reference).revision,3);
+  assert.deepEqual(store.getRunTrace(runId)!.manifest,manifest);
+  assert.deepEqual(JSON.parse(String(consent())),[pin]);
+  assert.ok(store.createRun({...request,publicModelContext:[model.reference+":3"]}).id);
+  const events = registry.summary("default").audit.filter(row=>["retire","restore"].includes(String(row.action)));
+  assert.deepEqual(events.map(row=>[row.action,row.actor,row.revision]).sort(),[["restore","restorer",3],["retire","owner",2]]);
+});
+
+test("a failed audit or invalid restoration leaves the model and shared agent credentials intact", t => {
+  const {store,add,card} = fixture(t);
+  const {model,remote} = add("default");
+  const registry = store.modelConnections;
+  const read = () => store.db.prepare("SELECT * FROM model_connections WHERE id=?").get(model.id);
+  const active = read();
+  store.db.exec(`CREATE TRIGGER stop_retire BEFORE INSERT ON model_audit WHEN NEW.action = 'retire'
+    BEGIN SELECT RAISE(ABORT,'test audit unavailable'); END;`);
+  assert.throws(()=>registry.retire("default",model.id,1,"owner"),/test audit/);
+  assert.deepEqual(read(),active);
+  store.db.exec("DROP TRIGGER stop_retire");
+  registry.update("default",model.id,{revision:1,enabled:false},"owner");
+  assert.ok(read()?.secret_blob);
+  registry.retire("default",model.id,2,"owner");
+  const archived = read();
+  registry.allowlist.splice(0,1);
+  assert.throws(()=>registry.update("default",model.id,{revision:3,restore:true,apiKey:"another-secret"},"owner"));
+  assert.deepEqual(read(),archived);
+
+  const id = String(remote.id);
+  const auth = () => store.getA2ARemoteAuth(id,"default");
+  const before = auth();
+  assert.ok(before);
+  const linked = registry.create("default",{provider:"a2a",name:"Review agent",model:id,
+    endpoint,upstream:card.cardSha256,priceMicros:10,budgetMicros:500},"owner");
+  registry.retire("default",linked.id,1,"owner");
+  assert.deepEqual(auth(),before);
+  const restore = (body: object) => registry.update("default",linked.id,{revision:2,restore:true,...body},"owner");
+  assert.throws(()=>restore({apiKey:"unrelated-secret"}),/A2A/);
+  store.updateA2ARemote(id,{enabled:false,expectedUpdatedAt:String(remote.updatedAt)});
+  assert.throws(()=>restore({}),/A2A/);
+  const disabled = store.getA2ARemoteConnection(id,"default")!;
+  store.updateA2ARemote(id,{enabled:true,expectedUpdatedAt:disabled.updatedAt});
+  const restored = restore({});
+  assert.ok(restored.enabled && restored.revision===3 && !restored.hasKey);
+  assert.deepEqual(auth(),before);
+});
+
+test("only a project admin can archive an exact revision or restore a local model", async t => {
+  const {store,api,token,cleanup,url} = await programmaticFixture();
+  t.after(()=>cleanup());
+  const registry = store.modelConnections;
+  const endpoint = "http://127.0.0.1:11434";
+  registry.allowlist.push(endpoint);
+  const input = {provider:"ollama",name:"Same name",model:"fixture",endpoint};
+  const model = registry.create("alpha",input,"owner");
+  const other = registry.create("beta",input,"owner");
+  const path = "/model-connections/"+model.id;
+  const admin = token("admin");
+  for (const role of ["viewer","designer","operator","auditor"] as const) {
+    assert.equal((await api(token(role),path+"?revision=1","DELETE")).status,403,role);
+  }
+  const remove = (query: string) => api(admin,path+query,"DELETE");
+  for (const query of ["","?revision=1&revision=1","?revision=1&x=2","?revision=1.0","?revision=0",
+    "?revision=-1","?revision=01","?revision=1e0","?revision=9007199254740992"]) {
+    assert.equal((await remove(query)).status,400,query);
+  }
+  const missing = await api(admin,"/model-connections/"+other.id+"?revision=1","DELETE");
+  assert.equal(missing.status,404);
+  assert.doesNotMatch(await missing.text(),/Same name/);
+  const ok = await remove("?revision=1");
+  assert.equal(ok.status,200);
+  assert.deepEqual(await ok.json(),{id:model.id,revision:2,archived:true});
+  const stale = await remove("?revision=1");
+  assert.equal(stale.status,409);
+  assert.equal((await stale.json() as {code:string}).code,"MODEL_REVISION_CONFLICT");
+  const client = new AgatApiClient({url,accessToken:admin,projectId:"alpha"});
+  for (const query of ["","?revision=0","?revision=2&revision=2","?revision=9007199254740992","/catalog"]) {
+    await assert.rejects(client.request("DELETE",path+query),{code:"USAGE"});
+  }
+  await assert.rejects(client.request("POST",path+"?revision=2"),{code:"USAGE"});
+  await assert.rejects(client.request("DELETE",path+"?revision=2",{}),{code:"USAGE"});
+  assert.deepEqual(await client.request("DELETE",path+"?revision=2"),{id:model.id,revision:2,archived:true});
+  assert.equal((await api(admin,path,"PATCH",{revision:2,enabled:true})).status,400);
+  const body = {revision:2,restore:true};
+  assert.equal((await api(token("designer"),path,"PATCH",body)).status,403);
+  assert.equal((await api(admin,path+"?revision=2","PATCH",body)).status,400);
+  assert.equal((await api(admin,path,"PATCH",body)).status,200);
+  assert.equal(registry.resolve("alpha",model.reference).revision,3);
+  assert.equal(registry.resolve("beta",other.reference).revision,1);
+  assert.equal(registry.summary("alpha").audit.filter(row=>row.action==="retire").length,1);
+});
+
+test("a local connection with a key cannot fall back to anonymous access on restore", t => {
+  const {store} = fixture(t);
+  const registry = store.modelConnections, endpoint = "http://127.0.0.1:11434";
+  registry.allowlist.push(endpoint);
+  const model = registry.create("default",{provider:"ollama",name:"With key",endpoint,model:"local",apiKey:"test-local-key"},"owner");
+  registry.retire("default",model.id,1,"owner");
+  const restore = (apiKey?: string) => registry.update("default",model.id,{revision:2,restore:true,apiKey},"owner");
+  assert.throws(()=>restore());
+  assert.throws(()=>restore(""));
+  assert.ok(restore("new-test-key").hasKey);
+});
+
+test("the directory keeps archive state even when a provider label must be withheld", t => {
+  const {store} = fixture(t);
+  const id = store.modelConnections.create("default",{provider:"openrouter",name:"Hidden",upstream:"demo",
+    model:"models://team/item",apiKey:"test-secret",inputMicros:1,outputMicros:1,budgetMicros:1000},"owner").id;
+  store.modelConnections.retire("default",id,1,"owner");
+  const page = connectionPage(store,"default",channels,{});
+  const row = page.items[0]!;
+  assert.ok(row.kind==="model" && row.archived && !row.enabled && !row.channelEnabled);
+  assert.equal(row.model,null);
+  assert.doesNotMatch(JSON.stringify(page),/models:|team|requiresKey/);
 });
