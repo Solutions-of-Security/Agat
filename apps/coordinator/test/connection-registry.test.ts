@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
+import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
@@ -304,6 +305,12 @@ test("history uses creation time and a stable tie break, omits foreign runs and 
   expectTask("TASK_STATE_UNSPECIFIED");
   assert.equal(history("a2a",other.remote.id), null);
   assert.equal(history("mcp",other.mcp.id), null);
+});
+
+test("history seeks into a shared timestamp in every call log without sorting earlier rows", t => {
+  const {store,add} = fixture(t);
+  const {model,remote,mcp} = add("default");
+  return checkConnectionHistory(store,store,"default",String(model.id),String(remote.id),String(mcp.id));
 });
 
 test("removal preserves even an unused disabled binding and rolls back with the audit event", t => {

@@ -50,6 +50,7 @@ import { readUsageMetrics, reportUsageStart } from "../src/product-usage-store.j
 import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
+import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionUsage } from "../src/connection-registry.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
@@ -484,6 +485,32 @@ it("waits for the current PostgreSQL admission in the Kubernetes init container"
 describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl || !tenantUrl }, () => {
   before(async () => {
     await migratePostgresSchemaAndAdmit();
+  });
+
+  it("restores the connection history indexes through the offline admission job", async () => {
+    const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-call-history-"));
+    const open = () => store("call-history-" + randomUUID().slice(0,8),dir);
+    try {
+      await migration.connect();
+      try {
+        await migration.query("DROP INDEX idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history");
+      } finally { await migration.end(); }
+      let result;
+      try {
+        assert.throws(() => open().close(), /schema manifest drift/i);
+      } finally {
+        result = await migratePostgresSchemaAndAdmit();
+      }
+      assert.equal(result.schemaVersion, POSTGRES_SCHEMA_VERSION);
+      assert.equal(result.contractId, POSTGRES_SCHEMA_CONTRACT);
+      const restored = open();
+      try {
+        const indexes = restored.db.prepare(`SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
+          AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_a2a_outbound_history')`).all();
+        assert.equal(indexes.length,3);
+      } finally { restored.close(); }
+    } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   });
 
   it("checks the latest PostgreSQL admission before deployment, startup and migration", async () => {
@@ -1625,7 +1652,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
-  it("limits the connection directory to the active project on either replica", () => {
+  it("limits the connection directory to the active project on either replica", async () => {
     const suffix = randomUUID().slice(0, 8);
     const root = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-directory-"));
     const endpoint = "http://127.0.0.1:11434";
@@ -1698,10 +1725,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const edited = connectionPage(reader,project,channels,{kind:"model"}).items.find(c=>c.id===ids[0])!;
         assert.ok(edited.kind==="model" && edited.revision===2 && !edited.enabled);
       });
-      runWithPostgresSystemScope(() => {
+      await runWithPostgresSystemScope(async () => {
         enterPostgresTenantScope(other);
         assert.deepEqual(connectionPage(reader,other,channels,{}).items.map(row=>row.id),foreign);
         assert.deepEqual(connectionPage(reader,project,channels,{}).items,[]);
+        await checkConnectionHistory(writer,reader,other,foreign[0]!,foreign[1]!,foreign[2]!,async () => {
+          const migration = new pg.Client({connectionString:migrationUrl,ssl:false});
+          try {
+            await migration.connect();
+            await migration.query("ANALYZE model_calls, mcp_tool_calls, a2a_outbound_tasks");
+          } finally { await migration.end(); }
+        });
       });
     } finally {
       reader.close();

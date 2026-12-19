@@ -2707,6 +2707,7 @@ export class AgatStore {
       CREATE INDEX IF NOT EXISTS idx_a2a_push_deliveries_due ON a2a_push_deliveries(status, next_attempt_at);
       CREATE INDEX IF NOT EXISTS idx_a2a_remotes_project ON a2a_remotes(project_id, enabled, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_a2a_outbound_project ON a2a_outbound_tasks(project_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_a2a_outbound_history ON a2a_outbound_tasks(project_id, remote_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_a2a_outbound_remote ON a2a_outbound_tasks(remote_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_model_benchmarks_model ON model_benchmarks(model, last_observed_at DESC);
       CREATE INDEX IF NOT EXISTS idx_knowledge_collections_project ON knowledge_collections(project_id, updated_at DESC);
@@ -2955,6 +2956,10 @@ export class AgatStore {
       this.db.exec("ALTER TABLE mcp_servers ADD COLUMN sandbox_summary_json TEXT;");
     }
     const mcpCallColumns = this.db.prepare("PRAGMA table_info(mcp_tool_calls)").all() as Row[];
+    // Archives predating server bindings have no connection to index.
+    if (mcpCallColumns.some(column => column.name === "server_id")) {
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_mcp_calls_history ON mcp_tool_calls(project_id, server_id, created_at DESC, id DESC);");
+    }
     // Older call archives can lack the run association. This is a query accelerator, not a read prerequisite.
     if (["run_id", "started_at"].every(name => mcpCallColumns.some(column => column.name === name))) {
       this.db.exec(`

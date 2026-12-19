@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
+import { ConnectionDirectoryButton } from "./ConnectionDirectory";
 import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
 import { splitSpend, usd } from "./model-cost";
 import { ModelTariffEditor } from "./ModelTariffEditor";
@@ -59,7 +60,7 @@ function checkedPage(data:ModelRegistry, page:JournalPage) {
   return data;
 }
 
-export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>}) {
+export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged:()=>Promise<void>; canReadConnections:boolean}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
   const [page,setPage] = useState<JournalPage>({held:false,cursors:[]});
   const [provider,setProvider] = useState("ollama");
@@ -149,9 +150,12 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
   }
   return <section className="data-model-policies model-connections" aria-labelledby="connections-title">
     <div className="connection-bar"><h2 id="connections-title">Подключения проекта</h2>
-      <button type="button" className="button button--secondary" disabled={locked || !registry} onClick={()=>{if (!open) chooseProvider(provider);setOpen(!open);setError("");setNotice("");}}>
-        {open?"Закрыть форму":"Добавить подключение"}
-      </button>
+      <div className="directory-actions">
+        {canReadConnections && <ConnectionDirectoryButton/>}
+        <button type="button" className="button button--secondary" disabled={locked || !registry} onClick={()=>{if (!open) chooseProvider(provider);setOpen(!open);setError("");setNotice("");}}>
+          {open?"Закрыть форму":"Добавить подключение"}
+        </button>
+      </div>
     </div>
     {registry && <ProjectSpend registry={registry}/>}
     {registry && !registry.connections.length && <p>Подключите серверную модель для текстовых задач без локального воркера.</p>}
