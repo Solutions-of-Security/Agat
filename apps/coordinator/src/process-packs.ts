@@ -196,7 +196,7 @@ function rolesForVersion(version: number) {
 }
 
 export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[] }
-export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null; expectedDefinitionSha256?: string }
+export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null; expectedDefinitionSha256?: string; expectedActiveRevision?: string }
 export interface ProcessPackInstallation {
   packId: string; version: number; manifestSha256: string; model: string; processId: string; processVersion: number;
   agentIds: Record<string, string>; knowledgeCollectionIds: string[]; installedAt: string;
@@ -205,6 +205,7 @@ export interface ProcessPackChange { section: string; before: unknown; after: un
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackPreview {
   installedDefinition?: ProcessPackDefinition;
+  activeRevision?: string;
   example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];

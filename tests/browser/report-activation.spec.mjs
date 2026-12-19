@@ -368,3 +368,74 @@ test("after two lost replies only an acknowledged delivery from this form can op
   await expect.poll(() => new URL(page.url()).hash).toBe("#runs/" + runId);
   expect(submissions).toHaveLength(2);
 });
+
+test("a delayed pack selection cannot override a round trip in another tab", async ({page, recovery}, info) => {
+  const {store} = recovery;
+  const {dialog, question, refresh, switchBack, deactivate} = await prepare(page, recovery);
+  const v1 = getInternalReportPack(1);
+  const writes = [];
+  page.on("request", req => {
+    if (req.method() === "POST" && req.url().endsWith("/process-packs/internal-report/activate")) writes.push(req.postDataJSON());
+  });
+  await question.fill("Сравнить месяцы без приложений");
+  deactivate();
+  await refresh.click();
+  await expect(switchBack).toBeEnabled();
+  const other = await page.context().newPage();
+  try {
+    await other.goto(recovery.base + "/#processes?packId=internal-report");
+    const menu = other.getByRole("dialog", {name: "Новый процесс"}).getByLabel("Версия пакета");
+    await expect(menu).toHaveValue("1");
+    await menu.selectOption("4");
+    const activate = other.getByRole("button", {name: "Переключить на v4"});
+    await activate.click();
+    await expect(activate).toHaveCount(0);
+    await menu.selectOption("1");
+    const rollback = other.getByRole("button", {name: "Вернуться к v1"});
+    await rollback.click();
+    await expect(rollback).toHaveCount(0);
+  } finally { await other.close(); }
+  const refused = page.waitForResponse(r => r.url().endsWith("/process-packs/internal-report/activate"));
+  await switchBack.click();
+  expect((await refused).status()).toBe(409);
+  await expect(dialog.getByText("Активную версию уже переключали. Проверьте состав пакета ещё раз. Нажмите «Проверить снова».", {exact: true})).toBeVisible();
+  await expect(question).toHaveValue("Сравнить месяцы без приложений");
+  await expect(switchBack).toBeDisabled();
+  expect(store.getProcessPackInstallation(v1.id).version).toBe(1);
+  expect(writes).toHaveLength(1);
+  expect(writes[0].expectedActiveRevision).toMatch(/^[0-9a-f]{64}$/);
+  expect(writes[0].expectedDefinitionSha256).toMatch(/^[0-9a-f]{64}$/);
+  await dialog.getByText(/Активную версию уже переключали/).scrollIntoViewIfNeeded();
+  await page.screenshot({path: info.outputPath("switch-conflict.png")});
+  await refresh.click();
+  await expect(switchBack).toBeEnabled();
+  await switchBack.click();
+  await expect(switchBack).toHaveCount(0);
+  expect(writes).toHaveLength(2);
+  expect(writes[1].expectedActiveRevision).not.toBe(writes[0].expectedActiveRevision);
+  expect(writes[1].expectedDefinitionSha256).toBe(writes[0].expectedDefinitionSha256);
+  expect(store.getProcessPackInstallation(v1.id).version).toBe(4);
+  await expect(question).toHaveValue("Сравнить месяцы без приложений");
+});
+
+test("an incomplete pack preview cannot silently fall back to an unchecked switch", async ({page, recovery}) => {
+  const {dialog, refresh, switchBack, deactivate} = await prepare(page, recovery);
+  deactivate();
+  const endpoint = "**/api/v1/process-packs/internal-report/preflight";
+  for (const field of ["activeRevision", "manifestSha256", "definitionSha256"]) {
+    await page.route(endpoint, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (field === "activeRevision") delete json.activeRevision;
+      if (field === "manifestSha256") delete json.activeInstallation.manifestSha256;
+      if (field === "definitionSha256") delete json.installedDefinition.definitionSha256;
+      await route.fulfill({ response, json });
+    });
+    await refresh.click();
+    await expect(dialog.getByText(/Не удалось подтвердить состав/)).toBeVisible();
+    await expect(switchBack).toBeDisabled();
+    await page.unroute(endpoint);
+    await refresh.click();
+    await expect(switchBack).toBeEnabled();
+  }
+});

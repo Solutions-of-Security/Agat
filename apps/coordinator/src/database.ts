@@ -67,7 +67,7 @@ import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process
 import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
-import { processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
+import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
@@ -11809,13 +11809,16 @@ export class AgatStore {
   }
 
   preflightProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
-    const read = () => this.readProcessPackPreview(packId, input, projectId, context);
+    const read = () => {
+      const project = this.requireProject(projectId);
+      const preview = this.readProcessPackPreview(packId, input, project, context);
+      return preview.activeInstallation ? { ...preview, activeRevision: activePackRevision(this.db, project, preview.activeInstallation) } : preview;
+    };
     return this.transactionDepth ? read() : this.readSnapshot("Pack preflight", read);
   }
 
-  private readProcessPackPreview(packId: string, input: ProcessPackInput, projectId: string, context?: ScenarioPreflightContext): ProcessPackPreview {
+  private readProcessPackPreview(packId: string, input: ProcessPackInput, project: string, context?: ScenarioPreflightContext): ProcessPackPreview {
     const options = validateProcessPackInput(packId, input);
-    const project = this.requireProject(projectId);
     const manifest = getInternalReportPack(options.version);
     const { activeInstallation, history } = this.getProcessPackState(packId, project);
     const installation = history.find(entry => entry.manifest.version === options.version)?.installation ?? null;
@@ -11896,7 +11899,9 @@ export class AgatStore {
   activateProcessPack(packId: string, input: ProcessPackActivation, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
     const project = this.requireProject(projectId);
     if (!input || typeof input !== "object" || Array.isArray(input) || !Number.isInteger(input.version)
-      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256", "expectedDefinitionSha256"].includes(key))
+      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256", "expectedDefinitionSha256", "expectedActiveRevision"].includes(key))
+      || (input.expectedActiveRevision !== undefined && (typeof input.expectedActiveRevision !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedActiveRevision)))
       || (input.expectedDefinitionSha256 !== undefined && (typeof input.expectedDefinitionSha256 !== "string"
         || !/^[a-f0-9]{64}$/.test(input.expectedDefinitionSha256)))
       || (input.expectedActiveManifestSha256 !== null && (typeof input.expectedActiveManifestSha256 !== "string"
@@ -11910,6 +11915,9 @@ export class AgatStore {
         ...(installation.version !== 1 ? { knowledgeCollectionIds: installation.knowledgeCollectionIds } : {}) };
       const preview = this.preflightProcessPack(packId, options, project, context);
       if (active?.manifestSha256 === installation.manifestSha256) return preview;
+      if (input.expectedActiveRevision !== undefined && input.expectedActiveRevision !== preview.activeRevision) {
+        throw new BusinessReportDecisionError("pack_changed", "Активную версию уже переключали. Проверьте состав пакета ещё раз.", 409);
+      }
       if ((active?.manifestSha256 ?? null) !== input.expectedActiveManifestSha256) throw new Error("Активная версия изменилась. Повторите проверку различий перед переключением.");
       if (!preview.preflight.queueable) throw new ScenarioPreflightError(preview.preflight);
       const expected = preview.installedDefinition?.definitionSha256;
