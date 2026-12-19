@@ -236,13 +236,13 @@ export function validateProcessPackInput(packId: string, input: ProcessPackInput
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Параметры установки должны быть объектом");
   const pack = getInternalReportPack(input.version);
   if (input.version !== pack.version || input.manifestSha256 !== pack.manifestSha256) throw new Error("Версия пакета изменилась. Обновите экран установки.");
+  if (Object.keys(input).some((key) => !["version", "manifestSha256", "model", "knowledgeCollectionIds"].includes(key))) throw new Error("Неизвестные параметры установки пакета");
   validateStoredPackModel(input.model);
   if (input.model.trim().startsWith("connection:")) throw new Error("Для поиска по коллекциям нужна модель на воркере. Серверное подключение поддерживает текстовые шаги без поиска.");
   if (pack.version === 1) {
     if (input.knowledgeCollectionIds !== undefined) throw new Error("Для своих документов выберите v2, v3 или v4. В v1 доступна учебная коллекция");
     return { version: input.version, manifestSha256: input.manifestSha256, model: input.model.trim() };
   }
-  if (Object.keys(input).some((key) => !["version", "manifestSha256", "model", "knowledgeCollectionIds"].includes(key))) throw new Error("Неизвестные параметры установки пакета");
   const ids = input.knowledgeCollectionIds;
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > 20 || ids.some((id) => typeof id !== "string" || !id.trim() || id.trim() !== id || id.length > 100)
     || new Set(ids).size !== ids.length) throw new Error("Выберите от 1 до 20 разных коллекций текущего проекта");

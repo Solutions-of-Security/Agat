@@ -58,7 +58,7 @@ function attemptsFor(events: ProductUsageEvent[]) {
 // A missing or contradictory attempt cannot silently restore an older
 // acceptance. Only a unique latest submission can represent the task.
 function validateAttempts(attempts: Map<string, Attempt>, start: string) {
-  const parents = new Set<string>();
+  const sameTimeParents = new Set<string>();
   for (const attempt of attempts.values()) {
     const { submitted, completed, decisions } = attempt;
     if (!submitted) return "missingSubmission";
@@ -69,7 +69,7 @@ function validateAttempts(attempts: Map<string, Attempt>, start: string) {
       if (!parent?.submitted) return "missingParent";
       if (!parent.completed) return "missingCompletion";
       if (at(parent.completed) > at(submitted)) return "inconsistentTimeline";
-      parents.add(parentId);
+      if (at(parent.submitted) === at(submitted)) sameTimeParents.add(parentId);
     }
     if (!completed && (decisions.length || attempt.openings.size)) return "missingCompletion";
     if (!completed) continue;
@@ -93,10 +93,104 @@ function validateAttempts(attempts: Map<string, Attempt>, start: string) {
     }
     for (const visited of path) seen.add(visited);
   }
-  const latest = [...attempts.entries()].filter(([id]) => !parents.has(id)).map(([, attempt]) => attempt)
+  // A parent can hand off to its child in the same millisecond. In that
+  // case only the child can represent that instant. Independent branches
+  // tied at any point cannot be ordered by event UUID, even after a retry.
+  const tips = [...attempts.entries()].filter(([id]) => !sameTimeParents.has(id)).map(([, attempt]) => attempt)
     .sort((a, b) => at(b.submitted!).localeCompare(at(a.submitted!)));
-  if (latest.length > 1 && at(latest[0]!.submitted!) === at(latest[1]!.submitted!)) return "inconsistentTimeline";
-  return latest[0];
+  const history: Attempt[] = [];
+  for (const tip of tips) {
+    const instant = at(tip.submitted!);
+    if (history.length && at(history.at(-1)!.submitted!) === instant) return "inconsistentTimeline";
+    // Walk a same-tick chain newest first. Earlier decisions can still
+    // interrupt acceptance even when the next submission is instantaneous.
+    let current: Attempt | undefined = tip;
+    while (current && at(current.submitted!) === instant) {
+      history.push(current);
+      const parent: string | null = current.submitted!.data.replayOfRunId;
+      current = parent ? attempts.get(parent) : undefined;
+    }
+  }
+  return history;
+}
+
+/** For a single task after contract validation and deduplication. */
+export function usageAttempts(events: ProductUsageEvent[], start: string) {
+  const runs = attemptsFor(events);
+  const result = validateAttempts(runs, start);
+  if (typeof result === "string") return { runs, final: result, history: [] as Attempt[] } as const;
+  return { runs, final: result[0], history: result } as const;
+}
+
+// A reconfirmation, even on a replay, cannot move an uninterrupted
+// acceptance. A later change on an obsolete attempt cannot revoke it.
+function acceptanceTime(history: Attempt[]): string | undefined {
+  const final = history[0];
+  const decision = final?.decisions.at(-1);
+  if (!final || decision?.data.decision !== "accepted") return;
+  let end = at(decision);
+  let newer: Attempt | undefined;
+  for (const run of history) {
+    for (let i = run.decisions.length - 1; i >= 0; i--) {
+      const item = run.decisions[i]!;
+      if (newer) {
+        const next = newer.submitted!;
+        // At an equal timestamp only a direct parent has a known order.
+        if (at(item) > at(next) || (at(item) === at(next) && next.data.replayOfRunId !== run.submitted!.data.runId)) continue;
+      }
+      if (item.data.decision !== "accepted") return end;
+      end = at(item);
+    }
+    newer = run;
+  }
+  return end;
+}
+
+function versionBucket(version: number) {
+  return { version, started: 0, submitted: 0, completed: 0, reviewed: 0, accepted: 0,
+    rejected: 0, reworkRequested: 0, incomplete: 0, cycles: [] as number[] };
+}
+
+// Use the same cohort, time window and latest attempt as the funnel.
+// A missing binding or cross-version retry cannot identify one release.
+function reportOutcomes() {
+  const versions = new Map<number, ReturnType<typeof versionBucket>>();
+  let unattributed = 0;
+  return {
+    record(events: ProductUsageEvent[], start: Checkpoint<"scenario_started">, submitted: boolean,
+      final: ReturnType<typeof usageAttempts>["final"], acceptedAt: string | undefined) {
+      const version = start.definition.packVersion;
+      if (version === null || events.some(e => e.definition.packVersion !== version)) {
+        unattributed++;
+        return;
+      }
+      const row = versions.get(version) ?? versionBucket(version);
+      versions.set(version, row);
+      row.started++;
+      if (submitted) row.submitted++;
+      if (typeof final === "string") { row.incomplete++; return; }
+      if (final?.completed?.data.status !== "completed") return;
+      row.completed++;
+      const decision = final.decisions.at(-1);
+      if (!decision) return;
+      row.reviewed++;
+      if (decision.data.decision === "rework_requested") row.reworkRequested++;
+      else if (decision.data.decision === "rejected") row.rejected++;
+      else if (acceptedAt) {
+        row.accepted++;
+        row.cycles.push(elapsed(at(start), acceptedAt));
+      }
+    },
+    summary() {
+      const rows = [...versions.values()].sort((a, b) => b.version - a.version);
+      return { unattributed, versions: rows.map(({ cycles, ...counts }) => ({
+        ...counts,
+        completionRate: counts.incomplete ? null : rate(counts.completed, counts.submitted),
+        acceptedPerStart: counts.incomplete ? null : rate(counts.accepted, counts.started),
+        cycleMs: distribution(cycles),
+      })) };
+    },
+  };
 }
 
 /** One project and one explicit sample. No subject, task ID or document is returned. */
@@ -128,6 +222,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
   const followUps: { participant: string; start: string; end: string }[] = [];
   const runMs: number[] = [], reviewMs: number[] = [], firstAcceptedMs: number[] = [];
   const execution = { local: 0, cloud: 0, mixed: 0, unknown: 0 };
+  const outcomes = reportOutcomes();
   let attempts = 0;
   for (const events of grouped.values()) {
     const start = events.find(event => event.name === "scenario_started");
@@ -139,28 +234,12 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
     const started = at(start);
     if (started < window.from) continue;
     const key = start.participantKey;
-    const runs = attemptsFor(events);
-    const final = validateAttempts(runs, started);
+    const {history, final} = usageAttempts(events, started);
     const valid = typeof final === "object" ? final : undefined;
     const decision = valid?.decisions.at(-1);
     if (typeof final === "string") gap(key, started);
-    if (key && decision?.data.decision === "accepted") {
-      // A reconfirmation, even on a replay, cannot move an uninterrupted
-      // acceptance. A later change on an obsolete attempt cannot revoke it.
-      const ordered = [...runs.values()].sort((a, b) => at(b.submitted!).localeCompare(at(a.submitted!)));
-      let end = at(decision);
-      let until = at(valid!.submitted!);
-      history: for (const run of [valid!, ...ordered.filter(item => item !== valid)]) {
-        for (let i = run.decisions.length - 1; i >= 0; i--) {
-          const item = run.decisions[i]!;
-          if (run !== valid && at(item) >= until) continue;
-          if (item.data.decision !== "accepted") break history;
-          end = at(item);
-        }
-        until = at(run.submitted!);
-      }
-      followUps.push({ participant: key, start: started, end });
-    }
+    const acceptedAt = acceptanceTime(history);
+    if (key && acceptedAt) followUps.push({ participant: key, start: started, end: acceptedAt });
     if (started >= window.to) continue;
     funnel.started++;
     if (key) {
@@ -172,6 +251,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
     if (events.some(event => event.name === "readiness_blocked")) funnel.blocked++;
     if (events.some(event => event.name === "outcome_recorded" && event.data.decision === "rework_requested")) tasks.everReworked++;
     const submissions = events.filter(event => event.name === "run_submitted");
+    outcomes.record(events, start, submissions.length > 0, final, acceptedAt);
     attempts += submissions.length;
     if (submissions.length) funnel.submitted++;
     if (typeof final === "string") { coverage[final]++; tasks.incomplete++; continue; }
@@ -213,7 +293,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
       && day.format(Date.parse(task.end)) !== day.format(Date.parse(first.end)))) returned7d++;
   }
   return {
-    window, funnel, tasks, attempts, execution,
+    window, funnel, tasks, attempts, execution, packOutcomes: outcomes.summary(),
     participants: { started: people.size, firstAccepted, unfinished: people.size - firstAccepted, eligible7d, returned7d,
       firstAcceptanceRate: rate(firstAccepted, people.size), returnRate7d: rate(returned7d, eligible7d) },
     acceptanceRate: rate(funnel.accepted, funnel.reviewed),

@@ -284,6 +284,14 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.equal(funnel.source, "coordinator");
     assert.deepEqual(funnel.funnel, { started: 2, installed: 1, blocked: 1, submitted: 2, completed: 2, opened: 2, reviewed: 2, accepted: 2 });
     assert.equal(funnel.attempts, 3);
+    assert.equal(funnel.packOutcomes.unattributed, 0);
+    assert.equal(funnel.packOutcomes.versions.length, 1);
+    const outcomes = funnel.packOutcomes.versions[0]!;
+    assert.equal(outcomes.version, version);
+    assert.equal(outcomes.started, 2);
+    assert.equal(outcomes.accepted, 2);
+    assert.equal(outcomes.completionRate, 1);
+    assert.equal(outcomes.cycleMs.count, 2);
     assert.equal(funnel.participants.started, 1);
     assert.equal(funnel.tasks.everReworked, 1);
     assert.equal(funnel.coverage.missingStart, 1);

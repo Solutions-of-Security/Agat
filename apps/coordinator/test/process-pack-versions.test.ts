@@ -8,6 +8,7 @@ import { startReportTask } from "../src/business-report-pilot.js";
 import { observeReportStart } from "../src/product-usage-store.js";
 import type { AuthContext } from "../src/auth.js";
 import { AgatStore } from "../src/database.js";
+import { LocalIdentityProvider } from "../src/local-identities.js";
 import { loadConfig } from "../src/config.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { getInternalReportPack, getProcessPackReleases, validateProcessPackInput, type ProcessPackInput, type ProcessPackPreview } from "../src/process-packs.js";
@@ -81,6 +82,10 @@ test("install/update/rollback preserve active v1 instances, exact history, user 
     store.updateProcess(old.processId, { name: "My v1 draft", graph: oldProcess.draftGraph as ProcessGraph });
     const oldInstance = store.startProcess(old.processId, { input: legacy.sample.input, version: 1, startMode: "queue" })!;
     const runBefore = store.getRun(String(oldInstance.runId))!;
+    const instance = () => store.db.prepare("SELECT * FROM process_instances WHERE id=? AND process_id=?")
+      .get(String(oldInstance.id),old.processId);
+    const original = instance();
+    assert.ok(original && original.process_id === old.processId && original.graph_json);
     const collection = sources(store);
     const options = input([collection]);
     const preview = store.preflightProcessPack(pack.id, options);
@@ -88,6 +93,7 @@ test("install/update/rollback preserve active v1 instances, exact history, user 
     assert.ok(preview.changes.some(change => change.section === "schemas"));
     const next = store.installProcessPack(pack.id, options).installation!;
     assert.deepEqual(store.getProcessPackInstallation(pack.id), old, "installing a release does not replace active pointer");
+    assert.deepEqual(instance(), original);
     assert.equal((store.knowledgeOverview().collections as unknown[]).length, 2, "v2 reuses the user's collection");
     assert.deepEqual(store.installProcessPack(pack.id, options).installation, next);
     assert.equal(store.listAgents().length, agentsBefore + 6); assert.equal(store.listProcesses().length, 2);
@@ -97,7 +103,8 @@ test("install/update/rollback preserve active v1 instances, exact history, user 
     const events = store.listEvents(0, 200).filter(event => event.type === "process.pack.activated").length;
     assert.deepEqual(store.activateProcessPack(pack.id, activate).activeInstallation, next, "lost acknowledgement may retry safely");
     assert.equal(store.listEvents(0, 200).filter(event => event.type === "process.pack.activated").length, events);
-    assert.deepEqual(store.getRun(String(oldInstance.runId)), runBefore, "active instances are byte-for-byte untouched");
+    assert.deepEqual(store.getRun(String(oldInstance.runId)), runBefore);
+    assert.deepEqual(instance(), original, "the running graph and all instance fields survive activation");
     assert.deepEqual(store.getProcessPackHistory(pack.id).map(entry => entry.manifest.version), [2, 1]);
     assert.equal(store.getProcess(old.processId)!.name, "My v1 draft");
     store.close(); store = new AgatStore(database, { seedDemo: false, artifactsDir: root });
@@ -105,6 +112,7 @@ test("install/update/rollback preserve active v1 instances, exact history, user 
     assert.equal(store.getProcessPackHistory(pack.id)[1]!.manifest.manifestSha256, legacy.manifestSha256);
     assert.deepEqual(store.activateProcessPack(pack.id, { version: 1, manifestSha256: old.manifestSha256, expectedActiveManifestSha256: next.manifestSha256 }).activeInstallation, old);
     assert.deepEqual(store.getRun(String(oldInstance.runId)), runBefore);
+    assert.deepEqual(instance(), original, "the running graph and all instance fields survive restart and rollback");
     assert.equal(store.listProcesses().length, 2); assert.equal(store.getProcess(old.processId)!.name, "My v1 draft");
     const rollbackPreview = store.preflightProcessPack(pack.id, options);
     assert.deepEqual(rollbackPreview.changes.find(change => change.section === "knowledgeCollectionIds")!.after, [collection]);
@@ -112,6 +120,93 @@ test("install/update/rollback preserve active v1 instances, exact history, user 
     const other = store.createKnowledgeCollection({ name: "Other sources", embeddingModel: pack.defaults.embeddingModel });
     assert.throws(() => store.installProcessPack(pack.id, input([String(other.id)])), /конфигурацией/);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a pack installation, repeat, upgrade and rollback keep existing grants and connections intact", () => {
+  const store = new AgatStore(":memory:", { seedDemo:false, credentialsKey:randomUUID() });
+  try {
+    store.updateModelRouterPolicy({enabled:false});
+    const users=new LocalIdentityProvider(store.db);
+    users.bootstrap("owner");
+    const reader=users.createPrincipal({kind:"user",username:"reader",roles:["viewer"],projectIds:["default"]});
+    users.issueCredential(reader.subject,{label:"Reader",application:"browser",purpose:"personal",projectIds:["default"],
+      roles:["viewer"],scopes:["read"],expiresAt:new Date(Date.now()+3600000).toISOString()});
+    store.createCredential({name:"Unrelated",type:"api_key",data:{apiKey:randomUUID()},
+      scope:{kind:"mcp",serverNamespaces:["catalog"],toolPatterns:["browse"],risks:["read"],allowCatalog:true,expiresAt:null}});
+    // Compare the complete rows without including any material in assertion output.
+    const access = () => ["credentials","local_principals","local_identity_credentials","local_identity_sessions",
+      "local_run_identities","local_channel_bindings"].map(table => createHash("sha256")
+        .update(JSON.stringify(store.db.prepare("SELECT * FROM "+table+" ORDER BY 1,2").all())).digest("hex"));
+    const before=access();
+    const collection=sources(store);
+    let current=legacyInput;
+    for (const release of [...getProcessPackReleases()].reverse()) {
+      const options=release.version===1 ? legacyInput : {version:release.version,manifestSha256:release.manifestSha256,
+        model:release.defaults.model,knowledgeCollectionIds:[collection]};
+      store.preflightProcessPack(pack.id,options);
+      assert.deepEqual(access(),before);
+      const result=store.installProcessPack(pack.id,options);
+      assert.equal(result.created,true);
+      const process=store.getProcessVersion(result.installation!.processId,result.installation!.processVersion)!;
+      assert.deepEqual((process.graph as ProcessGraph).mcpToolAllowlist,[]);
+      assert.deepEqual(access(),before);
+      assert.equal(store.installProcessPack(pack.id,options).created,false);
+      assert.deepEqual(access(),before);
+      if (options.version!==1) {
+        const active=store.activateProcessPack(pack.id,{version:options.version,manifestSha256:options.manifestSha256,
+          expectedActiveManifestSha256:current.manifestSha256});
+        assert.equal(active.activeInstallation?.version,options.version);
+        assert.deepEqual(access(),before);
+      }
+      current=options;
+    }
+    const rollback=store.activateProcessPack(pack.id,{version:1,manifestSha256:legacy.manifestSha256,
+      expectedActiveManifestSha256:current.manifestSha256});
+    assert.equal(rollback.activeInstallation?.version,1);
+    assert.equal(store.getProcessPackHistory(pack.id).length,4);
+    assert.deepEqual(access(),before);
+  } finally { store.close(); }
+});
+
+test("HTTP preview, install and activation reject ambiguous fields before any project changes",async()=>{
+  const store=new AgatStore(":memory:",{seedDemo:false});
+  const config={...loadConfig(),host:"127.0.0.1",port:0,serveWeb:false,adminToken:randomUUID(),oidcEnabled:false,
+    mcpEnabled:false,sandboxEnabled:false,a2aEnabled:false,localWorkerLauncherEnabled:false};
+  const server=createCoordinatorServer(config,store);
+  try {
+    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+    const address=server.address();
+    assert.ok(address && typeof address==="object");
+    const post=async(route:string,body:string,expected:number)=>{
+      const response=await fetch("http://127.0.0.1:"+address.port+"/api/v1/process-packs/"+pack.id+"/"+route,{
+        method:"POST",body,headers:{"content-type":"application/json","x-agat-admin-token":config.adminToken}});
+      const text=await response.text();
+      assert.equal(response.status,expected,text);
+      return JSON.parse(text);
+    };
+    const events=()=>store.listEvents(0,200).filter(event=>event.type.startsWith("process.pack."));
+    const first=JSON.stringify(legacyInput);
+    for (const route of ["preflight","install"]) {
+      for (const extra of [{scopes:["read"]},{credentials:[]},{roles:["designer"]},{unknown:true}]) {
+        await post(route,JSON.stringify({...legacyInput,...extra}),400);
+      }
+      for (const value of [1,2]) await post(route,'{"version":'+value+','+first.slice(1),400);
+    }
+    assert.deepEqual(events(),[]);
+    assert.deepEqual(store.getProcessPackHistory(pack.id),[]);
+    const body=JSON.stringify({...legacyInput,usageRequestId:randomUUID()});
+    assert.equal((await post("preflight",body,200)).installation,null);
+    assert.equal((await post("install",body,201)).created,true);
+    assert.equal((await post("install",body,200)).created,false);
+    const activation=JSON.stringify({version:1,manifestSha256:legacy.manifestSha256,expectedActiveManifestSha256:legacy.manifestSha256});
+    await post("activate",'{"expectedActiveManifestSha256":null,'+activation.slice(1),400);
+    await post("activate",activation,200);
+    assert.deepEqual(events().map(event=>event.type),["process.pack.installed"]);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>(resolve=>server.close(()=>resolve()));
+    store.close();
+  }
 });
 
 test("v2 partial installation failure rolls back agents/history; foreign sources cannot install and deleted sources cannot activate", () => {

@@ -188,9 +188,10 @@ test("the offline report command labels a provided snapshot and returns only an 
   try {
     const filename = path.join(dir, "sample.json");
     writeFileSync(filename, JSON.stringify({ window, events: task().full }), { mode: 0o600 });
-    const report = await reportPilot(["usage-snapshot", filename]) as { source: string; funnel: { accepted: number } };
+    const report = await reportPilot(["usage-snapshot", filename]) as ReturnType<typeof productUsageMetrics> & { source: string };
     assert.equal(report.source, "provided_snapshot");
     assert.equal(report.funnel.accepted, 1);
+    assert.equal(report.packOutcomes.versions[0]!.cycleMs.p95, 600_000);
     assert.ok(!JSON.stringify(report).includes(personA));
     writeFileSync(filename, JSON.stringify({ window, events: [], prompt: "private content" }));
     await assert.rejects(reportPilot(["usage-snapshot", filename]), /Ожидаются только/);
@@ -199,4 +200,100 @@ test("the offline report command labels a provided snapshot and returns only an 
     writeFileSync(filename, '["private-hint"');
     await assert.rejects(reportPilot(["usage-snapshot", filename]), safe);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("release results distinguish attempts, participant acceptance and each task's full cycle", () => {
+  const first = task(), another = task(personA, 50), anonymous = task(null, 70);
+  const retried = task(personA, 22, first.full);
+  const changed = task(personB, 1), blocked = task(personB), pending = task(personB), declined = task(personB);
+  const earlier = task(null).full.map(event => ({...event, definition: {...event.definition, packVersion: 3}}));
+  const input = [
+    first.begin, first.submit, first.end("completed"), first.outcome("rework_requested"),
+    ...retried.complete, retried.outcome("accepted", 2, 14), ...another.full, ...anonymous.full,
+    ...changed.full, changed.outcome("rejected", 2, 15), changed.outcome("accepted", 3, 31),
+    blocked.begin, blocked.blocked, pending.begin, pending.submit,
+    declined.begin, declined.submit, declined.end("completed"), declined.outcome("rejected"),
+    ...earlier, ...earlier,
+  ];
+  const result = productUsageMetrics(input, window);
+  assert.deepEqual(result.packOutcomes, productUsageMetrics([...input].reverse(), window).packOutcomes);
+  assert.deepEqual(result.packOutcomes, { unattributed: 0, versions: [
+    { version: 4, started: 7, submitted: 6, completed: 5, reviewed: 5, accepted: 4, rejected: 1,
+      reworkRequested: 0, incomplete: 0, completionRate: 5/6, acceptedPerStart: 4/7,
+      cycleMs: {count: 4, p50: 10*60000, p95: 32*60000} },
+    { version: 3, started: 1, submitted: 1, completed: 1, reviewed: 1, accepted: 1, rejected: 0,
+      reworkRequested: 0, incomplete: 0, completionRate: 1, acceptedPerStart: 1,
+      cycleMs: {count: 1, p50: 10*60000, p95: 10*60000} },
+  ] });
+  assert.equal(result.participants.firstAccepted, 2);
+  assert.equal(result.cost, null);
+  for (const value of [first.begin.taskId, personA, definition.processId, definition.graphSha256]) {
+    assert.ok(!JSON.stringify(result.packOutcomes).includes(value));
+  }
+});
+
+test("release rows include enrolled tasks only and expose missing or conflicting version evidence", () => {
+  const unknown = task().full.map(event => ({...event, definition: {...event.definition, packId: null, packVersion: null}}));
+  const original = task(), replay = task(personA, 30, original.full);
+  const mixed = replay.complete.map(event => ({...event, definition: {...event.definition, packVersion: 3}}));
+  const missing = task(), blocked = task(), late = task(personA, 2*day), restored = task();
+  const input = [...unknown, ...original.full, ...mixed, ...late.full, missing.begin, missing.submit,
+    missing.outcome("accepted"), ...restored.full, restored.outcome("rework_requested", 2, 15*day)];
+  const result = productUsageMetrics(input, window);
+  assert.equal(result.packOutcomes.unattributed, 2);
+  assert.equal(result.packOutcomes.versions.length, 1);
+  const row = result.packOutcomes.versions[0]!;
+  assert.equal(row.version, 4);
+  assert.equal(row.started, 2);
+  assert.equal(row.incomplete, 1);
+  assert.equal(row.accepted, 1);
+  assert.equal(row.completionRate, null);
+  assert.equal(row.acceptedPerStart, null);
+  const after = productUsageMetrics(input, {...window, asOf: date(16*day)}).packOutcomes.versions[0]!;
+  assert.equal(after.accepted, 0);
+  assert.equal(after.reworkRequested, 1);
+  assert.deepEqual(after.cycleMs, {count: 0, p50: null, p95: null});
+  const unsent = productUsageMetrics([blocked.begin, blocked.blocked], window).packOutcomes.versions[0]!;
+  assert.equal(unsent.completionRate, null);
+  assert.equal(unsent.acceptedPerStart, 0);
+  assert.deepEqual(productUsageMetrics(input, {...window, cohortId: randomUUID()}).packOutcomes, {unattributed: 0, versions: []});
+});
+
+test("a later retry cannot order simultaneous siblings by their event IDs", () => {
+  const root = task(), left = task(personA, 20, root.full), right = task(personA, 20, root.full);
+  const last = task(personA, 40, left.full);
+  const rejected = [right.submit, right.end("completed"), right.outcome("rejected")];
+  for (const id of ["00000000-0000-4000-8000-000000000001", "ffffffff-ffff-4fff-bfff-ffffffffffff"]) {
+    const result = productUsageMetrics([...root.full, ...left.complete.map(e => e === left.submit ? {...e,eventId:id} : e),
+      ...rejected, ...last.complete], window);
+    assert.equal(result.coverage.inconsistentTimeline, 1);
+    assert.equal(result.packOutcomes.versions[0]!.incomplete, 1);
+    assert.equal(result.packOutcomes.versions[0]!.cycleMs.count, 0);
+    assert.equal(result.participants.firstAccepted, 0);
+  }
+});
+
+test("a causal handoff in the same tick keeps the child as the effective attempt", () => {
+  const root = task(), child = task(personA, 0, root.full), later = task(personA, 25, child.full);
+  const completion = {...root.end("completed"), occurredAt: date(3), recordedAt: date(3)};
+  const input = [root.begin, root.submit, completion, ...child.complete, ...later.complete];
+  const result = productUsageMetrics(input, window);
+  assert.equal(result.coverage.inconsistentTimeline, 0);
+  assert.equal(result.packOutcomes.versions[0]!.cycleMs.p95, 600000);
+  assert.equal(result.timing.firstAcceptedMs.p95, 600000);
+});
+
+test("a request for correction at the exact handoff ends the previous acceptance", () => {
+  const a = task(), b = task(personA, 20, a.full), c = task(personA, 27, b.full);
+  const request = b.outcome("rework_requested", 1, 10);
+  for (const immediate of [false, true]) {
+    const shifted = (event: ProductUsageEvent) => immediate
+      ? {...event, occurredAt: date(30), recordedAt: date(30)} : event;
+    const events = [...a.full, shifted(b.submit), shifted(b.end("completed")), request, ...c.complete];
+    const result = productUsageMetrics(events, window);
+    assert.equal(result.tasks.everReworked, 1);
+    assert.equal(result.packOutcomes.versions[0]!.cycleMs.p95, 37*60000);
+    assert.equal(result.timing.firstAcceptedMs.p50, 37*60000);
+    assert.deepEqual(productUsageMetrics([...events].reverse(), window), result);
+  }
 });
