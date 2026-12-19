@@ -1,6 +1,7 @@
 import { parseStrictJson } from "./strict-json.js";
 import { contextLimitHints } from "./context-limits.js";
 
+export const MODEL_CALL_TIMEOUT_MS = 90_000;
 export const DEFAULT_SERVER_WINDOW = 16_384;
 export const MAX_SERVER_WINDOW = 2_000_000;
 

@@ -1,5 +1,5 @@
 import type { AgatStore } from "./database.js";
-import { ModelContextError } from "./model-context.js";
+import { MODEL_CALL_TIMEOUT_MS, ModelContextError } from "./model-context.js";
 import { EXECUTOR } from "./model-connections.js";
 
 export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
@@ -7,7 +7,7 @@ export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
   if (!lease) return null;
   const started = Date.now();
   const owner = new AbortController();
-  const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(90000), ...(shutdown ? [shutdown] : [])]);
+  const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(MODEL_CALL_TIMEOUT_MS), ...(shutdown ? [shutdown] : [])]);
   const renew = setInterval(() => {
     try {
       if (!store.renewLease(EXECUTOR, lease.leaseId)) owner.abort();
