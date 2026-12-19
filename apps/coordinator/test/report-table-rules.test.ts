@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { tableCitationHint } from "../src/knowledge-table-ranking.js";
 import { AgatStore } from "../src/database.js";
 import { getInternalReportPack } from "../src/process-packs.js";
 import { citationPlan, citationSummary } from "./report-citation-trial.js";
@@ -40,6 +41,30 @@ function dataset(a = "8", b = "10", extra = "") {
 }
 
 const expected = { status: "ready", operation: "percent_change", operands: [8, 10], result: 25, valueCells: ["C2", "C3"] };
+
+test("citation hints use only unambiguous markers of one returned table revision", () => {
+  const { hit } = dataset();
+  const table = JSON.parse(input()).table;
+  const fragment = (source: KnowledgeSource) => ({marker: source.marker, provenance: source.provenance,
+    content: source.content!, score: -1});
+  const header = fragment(hit("K50", 1, 2)), may = fragment(hit("K12", 2, 3)), june = fragment(hit("K91", 3));
+  const duplicate = dataset("8", "10", "Север,Июнь,999\n").hit;
+  const hints = tableCitationHint(table, [june, header, may]);
+  assert.deepEqual(hints, {calculation: ["K12", "K50", "K91"], values: ["K12", "K91"]});
+  const overlap = fragment(hit("K42", 1, 3));
+  assert.deepEqual(tableCitationHint(table, [june, header, may, overlap]),
+    {calculation: ["K42", "K91"], values: ["K42", "K91"]});
+  for (const fragments of [
+    [may, june], [header, may], [header, may, june, fragment(hit("K40"))],
+    [header, may, {...june, marker: header.marker}], [header, may, {...june, marker: "K123456789"}],
+    [header, may, {...june, content: june.content + " "}],
+    [header, may, {...june, provenance: {...june.provenance, documentId: "other"}}],
+    [header, may, {...june, provenance: {...june.provenance,
+      extraction: {...june.provenance.extraction!, extractionRevision: "new"}}}],
+    [header, may, june, {...header, marker: "K77", provenance: {...header.provenance, projectId: "other"}}],
+    [fragment(duplicate("K1", 1, 2)), fragment(duplicate("K2", 2, 3)), fragment(duplicate("K3", 3, 5))],
+  ]) assert.equal(tableCitationHint(table, fragments), undefined);
+});
 
 test("rules cite the header only for the calculation, with current markers in any order", () => {
   const { file, hit } = dataset();

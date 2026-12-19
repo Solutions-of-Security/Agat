@@ -1332,6 +1332,17 @@ export interface KnowledgeSearchHit {
   provenance: KnowledgeProvenance;
 }
 
+/** Fragment references only. These do not establish inventory completeness or validate a report. */
+export interface TableCitationHint {
+  calculation: string[];
+  values: string[];
+}
+
+export interface KnowledgeSearchResult {
+  hits: KnowledgeSearchHit[];
+  tableCitations?: TableCitationHint;
+}
+
 export interface KnowledgeSource {
   retrievalId: string;
   stageAttempt?: number;

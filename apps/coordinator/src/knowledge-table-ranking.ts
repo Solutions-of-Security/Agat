@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { TABLE_MAX_CHARACTERS, TABLE_MAX_FILES, tableCellCandidates, type TableComparison } from "./business-report-table.js";
+import { TABLE_MAX_CHARACTERS, TABLE_MAX_FILES, tableCellCandidates, tableReportEvidence, type TableComparison } from "./business-report-table.js";
 import type { RankedKnowledgeCandidate } from "./knowledge-ranking.js";
 import { KNOWLEDGE_CSV_MEDIA_TYPE, KNOWLEDGE_XLSX_MEDIA_TYPE } from "./knowledge-tables.js";
+import type { KnowledgeSearchHit, TableCitationHint } from "./types.js";
 
 interface Choice {
   ids: string[];
@@ -42,6 +43,26 @@ export function chooseTableChunks(cells: readonly ReadonlySet<string>[],
     }
   }
   return best[full]?.ids;
+}
+
+/** Only suggest markers from this response. Full inventory and citation
+ * checks still run on the actual report, independently of the suggestion. */
+export function tableCitationHint(table: TableComparison, hits: readonly KnowledgeSearchHit[]): TableCitationHint | undefined {
+  const first = hits[0]?.provenance;
+  if (!first?.extraction?.extractionRevision || hits.length < 2 || hits.length > 20
+    || hits.some(({ marker, provenance: p }) => !/^K[1-9][0-9]{0,7}$/.test(marker)
+      || p.projectId !== first.projectId || p.collectionId !== first.collectionId || p.documentId !== first.documentId
+      || p.documentSha256 !== first.documentSha256 || p.originalSha256 !== first.originalSha256
+      || p.extraction?.profile !== first.extraction?.profile
+      || p.extraction?.extractionRevision !== first.extraction?.extractionRevision)) return undefined;
+  const scores = new Map(hits.map(hit => [hit.marker, hit.score]));
+  if (scores.size !== hits.length) return undefined;
+  const evidence = tableReportEvidence(table, hits);
+  if ("error" in evidence) return undefined;
+  const calculation = chooseTableChunks(evidence.required.map(cell => cell.markers), scores, hits.length);
+  if (!calculation || calculation.length < 2) return undefined;
+  const values = calculation.filter(ref => evidence.values.some(cell => cell.markers.has(ref)));
+  return { calculation, values };
 }
 
 /** Keep only metadata from the validated cursor, never vectors or originals.

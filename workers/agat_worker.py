@@ -697,6 +697,41 @@ def _embedding_items(raw: bytes, model: str, budget: EmbeddingBudget, count: int
     return data
 
 
+class _TableText(str):
+    """The original evidence is always the default, including for hashes and joins."""
+
+    with_citations: str
+
+    def __new__(cls, plain: str, with_citations: str) -> "_TableText":
+        value = super().__new__(cls, plain)
+        value.with_citations = with_citations
+        return value
+
+    def __getnewargs__(self) -> tuple[str, str]:
+        return str(self), self.with_citations
+
+
+def _table_citation_notice(hint: Any, markers: set[str]) -> str:
+    """Optional references to this retrieval only. Never interpolate free text."""
+    if not isinstance(hint, dict) or set(hint) != {"calculation", "values"}:
+        return ""
+
+    def refs(items: Any, minimum: int) -> bool:
+        return (isinstance(items, list) and minimum <= len(items) <= len(markers)
+                and all(isinstance(ref, str) and re.fullmatch(r"K[1-9][0-9]{0,7}", ref) and ref in markers
+                        for ref in items)
+                and len(set(items)) == len(items))
+
+    calculation, values = hint["calculation"], hint["values"]
+    if not refs(calculation, 2) or not refs(values, 1) or not set(values).issubset(calculation):
+        return ""
+    return (
+        "Маркеры найденных ячеек для сравнения по таблице. Если данных достаточно, "
+        f"полный набор для calculations[0].sourceRefs: {json.dumps(calculation, separators=(',', ':'))} (заголовок и оба периода). "
+        f"Ссылки в claims[].sourceRefs — только из {json.dumps(values, separators=(',', ':'))} (сами значения).\n\n"
+    )
+
+
 def _same_table_extraction(hits: list[dict[str, Any]]) -> bool:
     """Only combine identical notices for one revision of one uploaded table."""
     if len(hits) < 2:
@@ -1205,6 +1240,9 @@ class LocalModelClient:
             formatted_memory.append(f"[M{index}] ({kind} память) {item['content']}")
 
         hits: list[dict[str, Any]] = []
+        table_citations = None
+        notice = ""
+        knowledge_heading = "Локальная база знаний:\n\n"
         if groups:
             if self.coordinator_client is None:
                 raise RuntimeError("Knowledge retrieval requires a coordinator client")
@@ -1296,6 +1334,8 @@ class LocalModelClient:
             if len(raw_hits) > 20:
                 raise ContextLimitExceeded("retrieval_hits")
             hits = raw_hits
+            if "dataPolicy" not in lease and "embeddingProtection" not in knowledge:
+                table_citations = result.get("tableCitations")
 
         sections: list[str] = []
         if hits:
@@ -1340,15 +1380,21 @@ class LocalModelClient:
             knowledge_text = "\n\n".join(formatted_hits)
             if shared_notice:
                 knowledge_text = f"Все фрагменты взяты из одного файла.{shared_notice}\n\n{knowledge_text}"
+                notice = _table_citation_notice(table_citations, markers)
+                if len(notice) + len(knowledge_text) > 50_000:
+                    notice = ""
             if len(knowledge_text) > 50_000:
                 raise ContextLimitExceeded("retrieval_hits")
-            sections.append("Локальная база знаний:\n\n" + knowledge_text)
+            sections.append(knowledge_heading + knowledge_text)
 
         if knowledge.get("memoryLimited") is True:
             formatted_memory.insert(0, "Передана только часть доступной памяти. Не делай выводов об остальных записях.")
         if formatted_memory:
             sections.append("Локальная память:\n\n" + "\n\n".join(formatted_memory))
-        return "\n\n".join(sections)
+        text = "\n\n".join(sections)
+        if notice:
+            return _TableText(text, notice + text)
+        return text
 
     def complete(
         self,
@@ -1434,6 +1480,8 @@ class LocalModelClient:
                             if reference_last and index == len(context) - 1 else item["output"])
                     parts.append(f"Результат агента «{item['agentName']}»:\n{text}")
                 user += "\n\nКонтекст предыдущих этапов:\n" + "\n\n".join(parts)
+            if isinstance(knowledge_text, _TableText):
+                return _TableText(f"{user}\n\n{knowledge_text}", f"{user}\n\n{knowledge_text.with_citations}")
             if knowledge_text:
                 user += f"\n\n{knowledge_text}"
             return user
@@ -2583,6 +2631,21 @@ class LocalModelClient:
             payload["tool_choice"] = "auto"
             payload["parallel_tool_calls"] = False
         budget.check_input(payload)
+        # Keep the original user message for admission, history and replay.
+        # Only the outgoing request may use the optional citation metadata.
+        if any(isinstance(m.get("content"), _TableText) and m.get("role") == "user" for m in messages):
+            annotated = [
+                {**m, "content": m["content"].with_citations}
+                if m.get("role") == "user" and isinstance(m.get("content"), _TableText) else m
+                for m in messages
+            ]
+            try:
+                budget.check_input({**payload, "messages": annotated})
+            except ContextLimitExceeded as error:
+                if error.code not in ("model_input", "tool_context"):
+                    raise
+            else:
+                payload["messages"] = messages = annotated
         protected = authorize_call(self, model, "model", messages)
         if protected and with_tools:
             raise RuntimeError("Tools are forbidden for protected inference")

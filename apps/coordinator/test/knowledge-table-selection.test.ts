@@ -114,10 +114,18 @@ test("three searches cannot evict the only low-score header from the final twent
     knowledgeCollectionIds: [collection] }).installation!;
   store.startProcess(installed.processId, { input: pack.sample.input, startMode: "queue" });
   const lease = store.leaseNext(worker.id)!;
-  const { hits } = store.searchKnowledge(worker.id, lease.leaseId, {
+  const { hits, tableCitations } = store.searchKnowledge(worker.id, lease.leaseId, {
     queries: vectors.map(vector => ({ embeddingModel, collectionIds: [collection], vector, topK: 9 })),
   });
   assert.equal(hits.length, 20);
+  assert.ok(tableCitations);
+  assert.equal(tableCitations.calculation.length, 9);
+  assert.equal(tableCitations.values.length, 2);
+  for (const address of seen.keys()) {
+    const cited: typeof hits = hits.filter(hit => tableCitations.calculation.includes(hit.marker) && hit.content.includes(address));
+    assert.equal(cited.length, 1);
+    assert.equal(tableCitations.values.includes(cited[0]!.marker), /^!AI[23] /.test(address));
+  }
   for (const address of seen.keys()) assert.ok(hits.some(hit => hit.content.includes(address)), address);
   const stored = store.db.prepare("SELECT queries_json FROM knowledge_retrievals WHERE run_id = ?").get(lease.run.id)!;
   const queries = JSON.parse(String(stored.queries_json)) as { tableChunks: string[] }[];

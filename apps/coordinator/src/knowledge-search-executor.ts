@@ -4,9 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { StoreOptions } from "./database.js";
-import type { KnowledgeSearchHit, KnowledgeSearchRequest } from "./types.js";
+import type { KnowledgeSearchRequest, KnowledgeSearchResult } from "./types.js";
 
-export type KnowledgeSearchResult = { hits: KnowledgeSearchHit[] };
+export type { KnowledgeSearchResult } from "./types.js";
 export interface KnowledgeSearchService {
   search(token: string, nodeId: string, leaseId: string, request: KnowledgeSearchRequest): Promise<KnowledgeSearchResult>;
   snapshot(): { active: number; queued: number; maxPending: number; accepting: boolean };
