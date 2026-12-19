@@ -130,7 +130,8 @@ test("the JSONL runner has no framing messages and diagnostic output cannot inte
   for (const extra of ['ERROR {"id":"another"}', '[{"id":"extra"}]', '"id": "hidden"']) {
     assert.throws(() => compareReports(a, extra + "\n" + b));
     assert.throws(() => compareReports(a, b + "\n" + extra));
-    assert.throws(() => compareReports(a.replace("\n","\n"+extra+"\n"), b));
+    const [header,...attempts] = a.split("\n");
+    assert.throws(() => compareReports([header,extra,...attempts].join("\n"), b));
   }
 });
 
