@@ -30,8 +30,15 @@ function operationsMatch(row: Row) {
       counts.every(integer) && counts.reduce((sum, n) => sum+n, 0) === data.attempts);
 }
 
+function factsMatch({factChecks: facts, reviewed}: Row) {
+  if (facts === undefined) return true;
+  if (!facts || Array.isArray(facts) || Object.keys(facts).length !== 5) return false;
+  const counts = [facts.noErrorFound, facts.errorFound, facts.inconclusive, facts.unassessed, facts.unknown];
+  return counts.every(integer) && counts.reduce((sum, value) => sum + value, 0) === reviewed;
+}
+
 function validRow(r: Row, limit: number) {
-  return r && integer(r.version) && r.version > 0 && consistent(r) && r.started > 0 && operationsMatch(r)
+  return r && integer(r.version) && r.version > 0 && consistent(r) && r.started > 0 && operationsMatch(r) && factsMatch(r)
     && r.completionRate === (r.incomplete ? null : rate(r.completed, r.submitted))
     && r.acceptedPerStart === (r.incomplete ? null : rate(r.accepted, r.started))
     && duration(r.cycleMs, limit) && r.cycleMs.count === r.accepted;

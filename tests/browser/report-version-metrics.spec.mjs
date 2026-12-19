@@ -31,6 +31,7 @@ function sample(store, version, minutes, decision = "accepted") {
     return;
   }
   if (decision!=="missing") append("run_completed",2,{runId,status:"completed"});
+  if (decision==="unreviewed") return;
   append("outcome_recorded",minutes,{decision:decision==="missing"?"accepted":decision,revision:1,decisionId:randomUUID(),runId,artifactId});
 }
 
@@ -104,11 +105,12 @@ test("missing completion, malformed aggregates and partial responses do not conf
   await expect(panel).toContainText("Неполная история");
   await panel.getByLabel("Цель по p95, мин").fill("20");
   await expect(panel).toContainText("Цель не оценена");
-  for (const issue of ["missing","wrong","partial","operations"]) {
+  for (const issue of ["missing","wrong","partial","operations","facts"]) {
     await page.route(endpoint,async route=>{
       const response=await route.fetch();
       const json=await response.json();
       if (issue==="missing") delete json.coverage.incomplete7dRate;
+      if (issue==="facts") json.packOutcomes.versions[0].factChecks.errorFound=1;
       if (issue==="operations") json.packOutcomes.versions[0].operations.approvals.rejected=3;
       if (issue==="wrong") json.packOutcomes.versions[0].accepted=100;
       await route.fulfill({status:issue==="partial"?206:200,json});
@@ -231,4 +233,51 @@ test("the v1 runs dialog keeps labels readable for tasks started on another vers
   await expect(totals.getByRole("article",{name:"Версия 3"})).toBeVisible();
   expect(await dialog.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
   await chart.screenshot({path:info.outputPath("runs-funnel.png")});
+});
+
+test("human review shows both denominators, uncertain verdicts and unavailable receipts",async ({page,recovery},info)=>{
+  for (let i=0;i<4;i++) sample(recovery.store,4,10);
+  for (const status of ["rejected","rework_requested","unreviewed","failed"]) sample(recovery.store,4,10,status);
+  sample(recovery.store,3,10);
+  sample(recovery.store,2,0);
+  const {calculate,panel}=await open(page,recovery);
+  const facts = version => panel.getByRole("article",{name:"Версия "+version}).locator(".report-fact-counts");
+  const heading="Проверка фактов человеком";
+  await page.route(endpoint,async route=>{
+    const json=await (await route.fetch()).json();
+    json.packOutcomes.versions.find(row=>row.version===4).factChecks={
+      noErrorFound:2,errorFound:1,inconclusive:1,unassessed:1,unknown:1,
+    };
+    await route.fulfill({json});
+  },{times:1});
+  await calculate.click();
+  const four=facts(4);
+  await four.getByText(heading).focus();
+  await page.keyboard.press("Enter");
+  const version=panel.getByRole("article",{name:"Версия 4"});
+  await expect(version).toContainText("7 из 8");
+  await expect(version).toContainText("4 из 8");
+  await expect(version).toContainText("Проверено — 6, на доработке — 1, отклонено — 1");
+  const ratios=four.locator(".report-fact-counts__groups p");
+  await expect(ratios).toHaveText(["50 % · 3 из 6","33,3 % · 1 из 3"]);
+  await expect(four.getByRole("listitem")).toHaveText(["Ошибок не обнаружено 2","Есть фактическая ошибка 1",
+    "Проверить не удалось 1","Без оценки 1","Не удалось подтвердить запись 1"]);
+  expect(await four.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await four.screenshot({path:info.outputPath("fact-counts.png")});
+  const three=facts(3);
+  await three.getByText(heading).click();
+  await expect(three.locator(".report-fact-counts__groups p")).toHaveText(["0 % · 0 из 1","Нет данных"]);
+  await expect(three.getByRole("listitem").last()).toHaveText("Не удалось подтвердить запись 1");
+  const two=facts(2);
+  await two.getByText(heading).click();
+  await expect(two.locator(".report-fact-counts__groups p")).toHaveText(["Нет данных","Нет данных"]);
+  await page.route(endpoint,async route=>{
+    const json=await (await route.fetch()).json();
+    for (const row of json.packOutcomes.versions) delete row.factChecks;
+    await route.fulfill({json});
+  },{times:1});
+  await calculate.click();
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText(heading)).toHaveCount(0);
+  await expect(panel.getByRole("article",{name:"Версия 4"})).toContainText("Начато задач — 8");
 });

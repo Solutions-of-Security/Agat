@@ -49,5 +49,10 @@ export function verifiedReportReceipt(receipt: ReportTaskReceipt, decision?: Rep
 }
 
 export function pilotRate(value: number | null) {
-  return value === null ? "Нет данных" : value.toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 });
+  if (value === null) return "Нет данных";
+  // Small nonzero shares and near-complete coverage must stay distinct
+  // from the two exact endpoints at the displayed precision.
+  if (value > 0 && value < 0.001) return "менее 0,1\u00a0%";
+  if (value > 0.999 && value < 1) return "более 99,9\u00a0%";
+  return value.toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 });
 }

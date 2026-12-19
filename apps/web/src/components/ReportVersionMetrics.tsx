@@ -8,6 +8,38 @@ type Outcomes = UsageSummary["packOutcomes"];
 
 type Operations = NonNullable<Outcomes["versions"][number]["operations"]>;
 
+type FactChecks = NonNullable<Outcomes["versions"][number]["factChecks"]>;
+
+function FactBreakdown({data, reviewed}: {data: FactChecks; reviewed: number}) {
+  const checked = data.noErrorFound + data.errorFound;
+  function fraction(n: number, total: number) {
+    return total ? <><strong>{pilotRate(n / total)}</strong> · {n} из {total}</> : "Нет данных";
+  }
+  return <details className="report-operations report-fact-counts">
+    <summary>Проверка фактов человеком</summary>
+    <p>Учитываем последнее полученное решение по каждой задаче. Принятие отчёта само по себе не подтверждает его точность.</p>
+    <div className="report-fact-counts__groups">
+      <div>
+        <h5>Охват проверки</h5>
+        <p>{fraction(checked, reviewed)}</p>
+        <small>В скольких отчётах с решением проверяющий смог сказать, есть ли ошибки.</small>
+      </div>
+      <div>
+        <h5>Доля отчётов с отмеченной ошибкой</h5>
+        <p>{fraction(data.errorFound, checked)}</p>
+        <small>Среди отчётов, где проверяющий дал определённый ответ.</small>
+      </div>
+    </div>
+    <ul>
+      <li>Ошибок не обнаружено <strong>{data.noErrorFound}</strong></li>
+      <li>Есть фактическая ошибка <strong>{data.errorFound}</strong></li>
+      <li>Проверить не удалось <strong>{data.inconclusive}</strong></li>
+      <li>Без оценки <strong>{data.unassessed}</strong></li>
+      <li>Не удалось подтвердить запись <strong>{data.unknown}</strong></li>
+    </ul>
+  </details>;
+}
+
 function OperationsBreakdown({data}: {data: Operations}) {
   const {checks, approvals} = data;
   const decided = approvals.approved + approvals.rejected;
@@ -95,6 +127,7 @@ export function ReportVersionMetrics({report, duration}: {report?: Outcomes; dur
           </dl>
           <small>Проверено — {row.reviewed}, на доработке — {row.reworkRequested}, отклонено — {row.rejected}.</small>
           {row.incomplete > 0 && <p>Неполная история у {row.incomplete} из {row.started} задач. Доли завершения и принятия задач, а также сравнение с целью скрыты. Время указано по подтверждённым решениям.</p>}
+          {row.factChecks && <FactBreakdown data={row.factChecks} reviewed={row.reviewed} />}
           {row.operations && <OperationsBreakdown data={row.operations} />}
         </article>;
       })}

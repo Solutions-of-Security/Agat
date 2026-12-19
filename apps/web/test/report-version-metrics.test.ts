@@ -136,3 +136,16 @@ test("project histories have separate availability, bounded counts and unique ve
     assert.equal(accepts({switches:[],withdrawals}),false);
   }
 });
+
+test("the five mutually exclusive fact counts cover reviewed tasks exactly", () => {
+  const accepts = (factChecks:unknown) => matchesUsage({...data,
+    packOutcomes:{unattributed:0,versions:[{...row,factChecks}]}} as UsageSummary,"default",filters);
+  const counts = {noErrorFound:0,errorFound:0,inconclusive:0,unassessed:0,unknown:0};
+  assert.equal(accepts(undefined),true);
+  for (const key of Object.keys(counts)) assert.equal(accepts({...counts,[key]:1}),true);
+  for (const bad of [null,[],{},counts,{...counts,errorFound:2},{...counts,errorFound:1,unknown:1},
+    {...counts,unknown:undefined,errorFound:1},{...counts,unassessed:-1,inconclusive:2},
+    {...counts,unknown:0.5,noErrorFound:0.5},{...counts,noErrorFound:"1"},{...counts,errorFound:1,extra:0}]) {
+    assert.equal(accepts(bad),false);
+  }
+});
