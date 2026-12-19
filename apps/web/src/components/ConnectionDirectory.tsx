@@ -27,7 +27,7 @@ function label(entry: DirectoryEntry) {
 }
 
 function Settings({entry}: {entry: DirectoryEntry}) {
-  const status = !entry.enabled ? "Отключено" : !entry.channelEnabled ? "Канал закрыт" : "Включено";
+  const status = entry.kind==="model" && entry.archived ? "В архиве" : !entry.enabled ? "Отключено" : !entry.channelEnabled ? "Канал закрыт" : "Включено";
   return <span className="directory-status" data-on={entry.enabled && entry.channelEnabled}>{status}</span>;
 }
 
@@ -43,7 +43,7 @@ function ConnectionDetails({entry,unavailable}: {entry: DirectoryEntry; unavaila
     </div>
     {section === "settings" ? <dl>
       <dt>Идентификатор</dt><dd><code dir="ltr">{entry.id}</code></dd>
-      <dt>Настройки</dt><dd>{entry.enabled ? "Включены" : "Отключены"}</dd>
+      <dt>Настройки</dt><dd>{entry.kind==="model" && entry.archived ? "В архиве" : entry.enabled ? "Включены" : "Отключены"}</dd>
       <dt>Канал</dt><dd>{entry.channelEnabled ? "Разрешён" : "Недоступен по настройкам"}</dd>
       <dt>Изменено</dt><dd><time dateTime={entry.updatedAt} title={entry.updatedAt}>{dateFormat.format(new Date(entry.updatedAt))}</time></dd>
       <dt>Версия</dt><dd><code dir="ltr">{entry.kind === "model" ? entry.revision :

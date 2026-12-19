@@ -22,7 +22,7 @@ export type DirectoryEntry = {
   channelEnabled: boolean;
   updatedAt: string;
 } & (
-  | { kind: "model"; provider: string | null; model: string | null; reference: string; revision: number }
+  | { kind: "model"; archived?: true; provider: string | null; model: string | null; reference: string; revision: number }
   | { kind: "a2a"; skillId: string }
   | { kind: "mcp"; namespace: string; transport: string; settingsRevision: string }
 );
@@ -40,7 +40,8 @@ function valid(entry: DirectoryEntry) {
     || !nonempty(entry.updatedAt) || !Number.isFinite(Date.parse(entry.updatedAt))) return false;
   switch (entry.kind) {
     case "model":
-      return entry.reference === "connection:" + entry.id && Number.isSafeInteger(entry.revision) && entry.revision > 0
+      return (entry.archived === undefined || (entry.archived === true && !entry.enabled))
+        && entry.reference === "connection:" + entry.id && Number.isSafeInteger(entry.revision) && entry.revision > 0
         && ((entry.provider === null && entry.model === null && !entry.channelEnabled)
           || (nonempty(entry.provider) && nonempty(entry.model)));
     case "a2a":

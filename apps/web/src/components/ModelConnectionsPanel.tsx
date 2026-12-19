@@ -1,10 +1,11 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
 import { ConnectionDirectoryButton } from "./ConnectionDirectory";
 import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
 import { splitSpend, usd } from "./model-cost";
 import { ModelTariffEditor } from "./ModelTariffEditor";
-import type { ModelRegistry } from "../types";
+import type { ModelArchiveChange, ModelRegistry } from "../types";
+import { ArchiveButton, RestoreModel } from "./ModelArchive";
 import "./model-connections.css";
 
 const fixed: Record<string,string> = { openrouter:"https://openrouter.ai/api/v1", anthropic:"https://api.anthropic.com/v1" };
@@ -12,6 +13,15 @@ const micros = (data:FormData,name:string) => Math.round(Number(data.get(name))*
 const failure = (e:unknown) => e instanceof Error ? e.message : "Не удалось выполнить запрос";
 
 type Connection = ModelRegistry["connections"][number];
+type KnownRevision = {
+  revision: number;
+  expected?: { enabled: boolean; hasKey: boolean; requiresKey?: boolean };
+};
+function matchesRevision(c: Connection | undefined, {revision,expected}: KnownRevision) {
+  if (!c || !Number.isSafeInteger(c.revision) || c.revision<revision) return false;
+  return c.revision>revision || !expected || (c.enabled===expected.enabled && c.hasKey===expected.hasKey
+    && c.archive?.requiresKey===expected.requiresKey);
+}
 const remoteKey = (remote: ModelRegistry["remotes"][number]) =>
   JSON.stringify([remote.id, remote.cardSha256, remote.endpoint, remote.skillId, remote.tenant, remote.skill]);
 function addresses(registry: ModelRegistry | undefined, provider: string) {
@@ -19,7 +29,7 @@ function addresses(registry: ModelRegistry | undefined, provider: string) {
     && (fixed[provider] ? url === fixed[provider] : !Object.values(fixed).includes(url)));
 }
 
-type Editor = { id: string; revision: number; mode: "limits" | "key" | "tariff" };
+type Editor = { id: string; revision: number; mode: "limits" | "key" | "tariff" | "restore" };
 const number = new Intl.NumberFormat("ru-RU");
 
 function TokenLimits({ connection }: { connection?: Connection }) {
@@ -48,6 +58,10 @@ function TokenLimits({ connection }: { connection?: Connection }) {
 function checkedPage(data:ModelRegistry, page:JournalPage) {
   const {held,cursors}=page;
   const {calls,nextBefore,callFilter}=data;
+  if (!Array.isArray(data.connections) || data.connections.some(c=>c.archive!==undefined && (
+    !c.archive || c.enabled!==false || c.hasKey!==false || !Number.isFinite(Date.parse(c.archive.at))
+    || typeof c.archive.requiresKey!=="boolean" || (c.provider==="a2a" ? c.archive.requiresKey : !c.local && !c.archive.requiresKey)
+  ))) throw new Error("Не удалось проверить состояние архива. Обновите данные.");
   // A pre-pagination coordinator can ignore a cursor and return the newest
   // calls. Accept that legacy response only on the unfiltered first page.
   const legacy = callFilter === undefined && !held && !cursors.length && nextBefore == null;
@@ -62,6 +76,7 @@ function checkedPage(data:ModelRegistry, page:JournalPage) {
 
 export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged:()=>Promise<void>; canReadConnections:boolean}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
+  const minimumRevisions = useRef(new Map<string,KnownRevision>());
   const [page,setPage] = useState<JournalPage>({held:false,cursors:[]});
   const [provider,setProvider] = useState("ollama");
   // null marks a lost selection. Reappearing after a refresh requires explicit selection.
@@ -84,10 +99,26 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       .catch(e=>{if(!controller.signal.aborted) setError(failure(e));});
     return ()=>controller.abort();
   },[]);
-  async function reloadRegistry(target = page) {
+  async function reloadRegistry(target = page, check?: () => void) {
     try {
+      check?.();
       const next = await api.modelRegistry(undefined,target.held,target.cursors.at(-1));
-      setRegistry(checkedPage(next,target));
+      check?.();
+      checkedPage(next,target);
+      // A lagging read must not unlock an older version even on manual refresh.
+      if (minimumRevisions.current.size) {
+        const byId = new Map(next.connections.map(item=>[item.id,item]));
+        for (const [id,minimum] of minimumRevisions.current) {
+          const current = byId.get(id);
+          if (byId.size!==next.connections.length || !current || !matchesRevision(current,minimum)) {
+            setOutdated(true);
+            setError("Список не подтверждает новую версию подключения. Обновите данные.");
+            return false;
+          }
+          if (current.revision>minimum.revision) minimumRevisions.current.set(id,{revision:current.revision});
+        }
+      }
+      setRegistry(next);
       setPage(target);
       if (endpoint) {
         const available = provider === "a2a"
@@ -96,8 +127,14 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         if (!available) setEndpoint(null);
       }
       setOutdated(false);
-      return true;
-    } catch {
+      return next;
+    } catch (error) {
+      check?.();
+      if (error instanceof ApiError && [401,403].includes(error.status)) {
+        setRegistry(undefined);
+        setEditor(null);
+        setOpen(false);
+      }
       setOutdated(true);
       setError("Не удалось получить свежие данные. Повторите загрузку перед сохранением.");
       return false;
@@ -122,6 +159,63 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       }
     }
     finally {setBusy(false);}
+  }
+  async function changeArchive(c: Connection, change: ModelArchiveChange, check: () => void) {
+    if (locked) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      let problem = "";
+      let uncertain = false;
+      let minimum = c.revision+1;
+      try {
+        await api.changeModelArchive(c.id,c.revision,change,check);
+      } catch (error) {
+        if (error instanceof ApiError && [401,403].includes(error.status)) {
+          setRegistry(undefined);
+          setOpen(false);
+          setEditor(null);
+          setOutdated(true);
+          setError("Для изменения подключения нужен доступ администратора проекта.");
+          return;
+        }
+        if (error instanceof ApiError && error.code === "MODEL_REVISION_CONFLICT") {
+          problem = "Версия подключения изменилась. Сверьте настройки.";
+        } else {
+          minimum = c.revision;
+          uncertain = !(error instanceof ApiError && error.status === 400);
+          problem = uncertain ? "Изменение не подтверждено. Проверьте состояние подключения перед повторной попыткой."
+            : "Проверьте настройки подключения и доступность канала.";
+        }
+      }
+      // A lost reply can follow a committed change. Never replay the write.
+      check();
+      minimumRevisions.current.set(c.id,{
+        revision: minimum,
+        expected: problem ? undefined : change.restore
+          ? {enabled:true,hasKey:!!change.apiKey}
+          : {enabled:false,hasKey:false,requiresKey:c.hasKey || (!c.local && c.provider!=="a2a")},
+      });
+      const updated = await reloadRegistry(page,check);
+      if (updated) {
+        const current = updated.connections.find(item=>item.id===c.id);
+        if (!current || (uncertain && current.revision===c.revision)) {
+          setOutdated(true);
+          setError("Ответ не получен. Обновите данные и проверьте состояние подключения перед новой попыткой.");
+        } else if (problem) setError(problem);
+        else if (current.revision!==c.revision+1)
+          setError("После запроса настройки изменились. Сверьте текущую версию.");
+        else setNotice(change.restore ? "Подключение восстановлено и включено." : "Подключение в архиве. История и расходы сохранены.");
+      }
+      await onChanged();
+    } catch {
+      setOutdated(true);
+      setError("Не удалось обновить данные проекта. Откройте список подключений заново.");
+    } finally {
+      setEditor(previous=>previous?.id===c.id ? null : previous);
+      setBusy(false);
+    }
   }
   const a2a = provider==="a2a";
   function chooseProvider(next: string) {
@@ -196,7 +290,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     {notice && <p role="status">{notice}</p>}
     {(!registry || outdated) && error && <button className="button button--secondary" disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>}
     {registry?.connections.map(c=><div className="connection-row" key={c.id}>
-      <div><strong>{c.name}</strong><small>{c.provider === "a2a" ? "A2A · " + (c.skillId ? c.endpoint : c.model) : c.provider + " · " + c.model} · версия {c.revision} · {c.enabled?"включено":"отключено"}</small>
+      <div><strong>{c.name}</strong><small>{c.provider === "a2a" ? "A2A · " + (c.skillId ? c.endpoint : c.model) : c.provider + " · " + c.model} · версия {c.revision} · {c.archive?"в архиве":c.enabled?"включено":"отключено"}</small>
         {c.provider === "a2a" && c.skillId && <small>Навык {c.skillId}{c.tenant ? " · "+c.tenant : ""}</small>}
         {c.provider === "a2a" && c.priceMicros != null && <small>Цена за черновик {usd(c.priceMicros)}</small>}
         {c.provider !== "a2a" && <small>Окно {number.format(c.contextWindow ?? 16384)} · лимит ответа {number.format(c.maxTokens)} токенов</small>}
@@ -207,6 +301,10 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         {!c.local && <small>Занято {usd(c.spentMicros)} из {usd(c.budgetMicros)}</small>}
         {!c.local && splitSpend(c) && <small>{splitSpend(c)}</small>}</div>
       <div className="connection-actions">
+        {c.archive ? <button className="button button--secondary" type="button" disabled={locked}
+          aria-expanded={editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision}
+          onClick={()=>editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision
+            ? setEditor(null) : edit(c,"restore")}>Восстановить</button> : <>
         {c.provider!=="a2a" && <>
         <button className="button button--secondary" disabled={locked || !c.enabled} onClick={()=>void perform(async()=>{
           const list=await api.catalogModels(c.id);
@@ -226,15 +324,21 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         <button className="button button--secondary" disabled={locked} onClick={()=>void perform(async()=>{
           await api.saveModelConnection({revision:c.revision,enabled:!c.enabled},c.id);return c.enabled?"Подключение отключено.":"Подключение включено.";
         })}>{c.enabled?"Отключить":"Включить"}</button>
+        <ArchiveButton key={c.revision} model={c} locked={locked}
+          change={(change,check)=>void changeArchive(c,change,check)}/>
+        </>}
       </div>
-      {editor?.id===c.id && editor.mode==="tariff" && !c.local &&
+      {c.archive && editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision &&
+        <RestoreModel key={c.revision} model={c} locked={locked} close={()=>setEditor(null)}
+          change={(change,check)=>void changeArchive(c,change,check)}/>}
+      {!c.archive && editor?.id===c.id && editor.mode==="tariff" && !c.local &&
         <ModelTariffEditor key={editor.mode+editor.revision} current={c} registry={registry} busy={busy} outdated={outdated}
           reload={()=>edit(c,"tariff")} close={()=>setEditor(null)} save={(patch,check)=>void perform(async()=>{
             await api.reviseModelTariff(c.id,patch,check);
             setEditor(null);
             return "Условия обновлены. Для следующих отправок потребуется новое согласие.";
           },page,true)}/>}
-      {editor?.id === c.id && editor.mode !== "tariff" && <form key={editor.mode + editor.revision} className="connection-form connection-edit"
+      {!c.archive && editor?.id === c.id && editor.mode !== "tariff" && editor.mode !== "restore" && <form key={editor.mode + editor.revision} className="connection-form connection-edit"
         aria-label={editor.mode === "limits" ? "Лимиты модели " + c.name : "Смена ключа " + c.name} onSubmit={event => {
           event.preventDefault();
           if (editor.revision !== c.revision || locked) return;
