@@ -464,6 +464,29 @@ test("failure before recording an A2A send is blocked and consumes no budget", a
   assert.equal(store.listRecentA2AOutboundTasks().length,0);
 });
 
+test("a revoked draft after recording its outbound id but before POST releases the model reserve",async t=>{
+  const {store,state,submit,registry} = await paidDraft(t);
+  const record = store.recordA2AOutboundTask.bind(store);
+  t.mock.method(store,"recordA2AOutboundTask",(...args:Parameters<typeof record>)=>{
+    const row=record(...args);
+    t.mock.method(store,"getA2ARemoteAuth",()=>null);
+    return row;
+  });
+  const run=submit("Public");
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(state.sends,0);
+  assert.equal(state.polls,0);
+  const [task] = store.listRecentA2AOutboundTasks();
+  assert.ok(task);
+  const summary=registry.summary("default");
+  const call=summary.calls.find(item=>item.run_id===run.id)!;
+  assert.equal(call.details.requestId,task.id);
+  assert.deepEqual(call.details.reservation,{kind:"fixed",reservedMicros:50});
+  assert.equal(call.status,"blocked");
+  assert.equal(call.charged_micros,0);
+  assert.equal(summary.spentMicros,0);
+});
+
 test("the outbox and its event roll back together if the reserved receipt cannot be linked",async t=>{
   const {store,state,submit,registry} = await paidDraft(t);
   store.db.exec(`CREATE TEMP TRIGGER fail_draft_link BEFORE UPDATE OF details_json ON model_calls
@@ -739,4 +762,85 @@ test("a nested extension cannot replace the result of a legacy manual Task conta
   assert.equal(observe(primary)?.state, "TASK_STATE_COMPLETED");
   assert.throws(() => observe(extra), /конечное состояние/);
   assert.throws(() => observe(completed(state.context, "Primary")), /конечное состояние/);
+});
+
+test("revising the fixed draft fee does not authorize an old approval",async t=>{
+  const {registry,submit,state,store} = await paidDraft(t);
+  const [c]=registry.list("default");
+  assert.ok(c);
+  assert.throws(()=>registry.update("default",c.id,{revision:1,inputMicros:2,outputMicros:3},"owner"));
+  assert.throws(()=>registry.update("default",c.id,{revision:1,priceMicros:0},"owner"));
+  const current=registry.update("default",c.id,{revision:1,priceMicros:80},"owner");
+  assert.equal(current.priceMicros,80);
+  assert.equal(current.revision,2);
+  assert.throws(()=>submit("Public"),/получателей/);
+  const writer=store.createAgent({name:"Updated",model:current.reference,role:"Editor",systemPrompt:"Draft"});
+  store.createRun({name:"Draft",input:"Public",approvalRequired:false,agentIds:[String(writer.id)],
+    publicModelContext:[current.reference+":2"]});
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,80);
+  assert.deepEqual(summary.calls[0]?.details.reservation,{kind:"fixed",reservedMicros:80});
+});
+
+test("the next draft cannot reuse a run budget already charged for its first stage", async t => {
+  const {registry, store, state, submit} = await paidDraft(t);
+  registry.limits("default",{budgetMicros:5000,runMicros:99},"owner");
+  state.mode="sync";
+  const run=submit("Public",true);
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(store.getRun(run.id)?.status,"failed");
+  assert.equal(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run.id)?.message,
+    "Недостаточный бюджет проекта, запуска или подключения");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.status),["settled"]);
+  submit("Independent");
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,2);
+  assert.equal(registry.summary("default").spentMicros,100);
+});
+
+test("a connection budget counts its existing charges across runs", async t => {
+  const {registry, store, state} = await paidDraft(t);
+  const [c]=registry.list("default");
+  assert.ok(c);
+  const current=registry.update("default",c.id,{revision:1,budgetMicros:99},"owner");
+  const agent=store.createAgent({name:"Writer",model:current.reference,role:"Editor",systemPrompt:"Draft"});
+  const submit=()=>store.createRun({name:"Draft",input:"Public",approvalRequired:false,agentIds:[String(agent.id)],
+    publicModelContext:[current.reference+":"+current.revision]});
+  state.mode="sync";
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const second=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(store.getRun(second.id)?.status,"failed");
+  assert.equal(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(second.id)?.message,
+    "Недостаточный бюджет проекта, запуска или подключения");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.run_id),[run.id]);
+});
+
+test("cancelling a sent draft retains its unconfirmed charge without a second dispatch", async t => {
+  const {registry, store, state, submit} = await paidDraft(t);
+  const run=submit("Public");
+  state.reply=contextId=>{
+    store.cancelRun(run.id);
+    return JSON.stringify({message:{messageId:"reply",contextId,role:"ROLE_AGENT",parts:[{text:"Draft"}]}});
+  };
+  assert.equal(await runServerModel(store),null);
+  assert.equal(store.getRun(run.id)?.status,"cancelled");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.status),["failed_unknown"]);
+  assert.ok(summary.calls[0]?.details.requestId);
 });

@@ -20616,6 +20616,10 @@ export class AgatStore {
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
 
+  // A budget lock may wait for another replica to commit its reservation.
+  // Its next statement must read the newly committed total.
+  modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
+
   // A waiter must see a new pointer or receipt after the project lock.
   // A caught failure inside an outer transaction must still roll back.
   packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }

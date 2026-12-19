@@ -80,6 +80,7 @@ import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
+import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
 import { isManagedStdio, managedTools } from "./managed-stdio.js";
@@ -241,7 +242,7 @@ function attachmentDisposition(filename: string): string {
 }
 
 const requestAuthorizationGuards = new WeakMap<IncomingMessage, () => void>();
-async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict = false): Promise<T> {
+async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict: boolean | "unsigned-integer" = false): Promise<T> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -254,7 +255,7 @@ async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYT
   if (chunks.length === 0) return {} as T;
   try {
     const body = Buffer.concat(chunks);
-    return (strict ? parseStrictJson(body) : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))) as T;
+    return (strict ? parseStrictJson(body, strict === true ? undefined : strict) : JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body))) as T;
   } catch {
     throw new HttpError(400, "Некорректный JSON");
   }
@@ -2069,20 +2070,27 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-connections" && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 201, store.modelConnections.create(auth.projectId,body,auth.username));
+        return;
+      }
+      const settlementCall = routeParam(pathname, /^\/api\/v1\/model-calls\/([^/]+)\/settlement$/);
+      if (settlementCall && request.method === "PUT") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const body = await readJson<unknown>(request, 4096, "unsigned-integer");
+        json(response, 200, reconcileModelCall(store, auth.projectId, settlementCall, body, auth.username));
         return;
       }
       if (pathname === "/api/v1/model-budgets" && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 200, store.modelConnections.limits(auth.projectId,body,auth.username));
         return;
       }
       const connectionId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)$/);
       if (connectionId && request.method === "PATCH") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,auth.username));
         return;
       }
@@ -3736,6 +3744,10 @@ export function createCoordinatorServer(
       if (error instanceof InvalidIntentCommand || error instanceof IntentJournalConflict) {
         const invalid = error instanceof InvalidIntentCommand;
         json(response, invalid ? 400 : 409, { error: error.message, code: invalid ? "INTENT_INVALID" : "INTENT_CONFLICT" });
+        return;
+      }
+      if (error instanceof ModelReconciliationError) {
+        json(response, error.status, {error:error.message,code:"MODEL_RECONCILIATION"});
         return;
       }
       if (error instanceof ModelRevisionConflict) {

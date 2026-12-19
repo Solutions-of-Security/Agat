@@ -55,6 +55,7 @@ type Adapter = {
   catalog: string;
   headers: (key: string) => Record<string,string>;
   request: (c: ProviderConfig, messages: PreparedMessage[]) => ObjectMap;
+  receipt: (body: ObjectMap) => ModelReceipt;
   parse: (body: ObjectMap, recordUsage?: (receipt: ModelReceipt) => void) => Answer;
 };
 function bearer(key: string): Record<string,string> {
@@ -63,14 +64,15 @@ function bearer(key: string): Record<string,string> {
 function parseAnswer(
   receipt: (body: ObjectMap) => ModelReceipt,
   content: (body: ObjectMap) => string,
-): Adapter["parse"] {
-  return (body, recordUsage) => {
+): Pick<Adapter, "receipt" | "parse"> {
+  const parse: Adapter["parse"] = (body, recordUsage) => {
     // A valid usage receipt may accompany a truncated or refused answer.
     const usage = receipt(body);
     recordUsage?.(usage);
     if (body.error != null) incomplete();
     return { ...usage, text: content(body) };
   };
+  return { receipt, parse };
 }
 
 // Shift the decimal representation before rounding. Binary multiplication
@@ -117,7 +119,7 @@ function compatibleText(body: ObjectMap) {
 const compatible: Adapter = {
   path: "/chat/completions", catalog: "/models", headers: bearer,
   request: (c, messages) => ({ model: c.model, messages, stream: false, max_tokens: c.maxTokens }),
-  parse: parseAnswer(compatibleUsage, compatibleText),
+  ...parseAnswer(compatibleUsage, compatibleText),
 };
 export const adapters: Record<Provider, Adapter> = {
   "openai-compatible": compatible,
@@ -125,7 +127,7 @@ export const adapters: Record<Provider, Adapter> = {
     ...compatible, endpoint: "https://openrouter.ai/api/v1",
     request: (c, messages) => ({ ...compatible.request(c, messages),
       provider: { only: [c.upstream], order: [c.upstream], data_collection: "deny", allow_fallbacks: false, require_parameters: true } }),
-    parse: parseAnswer(body => {
+    ...parseAnswer(body => {
       return { ...compatibleUsage(body), costMicros: costMicros(obj(body.usage).cost) };
     }, compatibleText),
   },
@@ -133,7 +135,7 @@ export const adapters: Record<Provider, Adapter> = {
     headers: bearer, path: "/api/chat", catalog: "/api/tags",
     request: (c, messages) => ({ model: c.model, messages, stream: false,
       options: { num_ctx: c.contextWindow ?? DEFAULT_SERVER_WINDOW, num_predict: c.maxTokens } }),
-    parse: parseAnswer(body => ({
+    ...parseAnswer(body => ({
       inputTokens: checkedCount(body.prompt_eval_count), outputTokens: checkedCount(body.eval_count), model: label(body.model),
     }), body => {
       if (body.done !== true) incomplete();
@@ -147,7 +149,7 @@ export const adapters: Record<Provider, Adapter> = {
     endpoint: "https://api.anthropic.com/v1", path: "/messages", catalog: "/models",
     headers: key => ({ "x-api-key": key, "anthropic-version": "2023-06-01" }),
     request: (c, messages) => ({ model: c.model, system: messages[0]!.content, messages: messages.slice(1), max_tokens: c.maxTokens }),
-    parse: parseAnswer(body => {
+    ...parseAnswer(body => {
       const usage = usageFields(body);
       const input = checkedCount(usage.input_tokens);
       const created = checkedCount(usage.cache_creation_input_tokens) ?? 0;
@@ -184,7 +186,7 @@ export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]
 }
 
 export async function providerRequest(c: ProviderConfig, key: string, body: string | null,
-  beforeSend: () => void, signal: AbortSignal) {
+  beforeSend: () => void, signal: AbortSignal, recordFailure?: (usage: ModelReceipt) => void) {
   const adapter = adapters[c.provider];
   let response;
   try {
@@ -199,6 +201,13 @@ export async function providerRequest(c: ProviderConfig, key: string, body: stri
     throw error;
   }
   if (response.status < 200 || response.status >= 300) {
+    // A complete error response may still carry billable usage. Read only
+    // the receipt through the same decoder as a successful generation.
+    if (body && recordFailure && response.status >= 400 && response.status < 600 && !isPartialResponse(response)
+      && !(key && response.body.includes(Buffer.from(key)))) {
+      try { recordFailure(adapter.receipt(obj(parseModelJson(response.body)))); }
+      catch { /* Preserve the HTTP failure and leave the uncertain charge reserved. */ }
+    }
     const reasons: Record<number,string> = { 401:"неверный ключ", 402:"квота исчерпана", 403:"доступ запрещён", 429:"лимит запросов", 408:"таймаут", 504:"таймаут" };
     throw new Error("Провайдер HTTP " + response.status + " — " + (reasons[response.status] ?? "ошибка запроса"));
   }

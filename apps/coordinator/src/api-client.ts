@@ -83,6 +83,7 @@ export class AgatApiClient {
     const connection = /^\/model-connections\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(\/catalog)?$/.exec(apiPath);
     const modelPath = (apiPath === "/model-connections" && (method === "GET" || method === "POST"))
       || (apiPath === "/model-budgets" && method === "PUT")
+      || (method === "PUT" && /^\/model-calls\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/settlement$/.test(apiPath))
       || (connection !== null && method === (connection[1] ? "POST" : "PATCH"));
     const reportPath = /^\/(?:artifacts\/[^/]+\/(?:decisions|export|eval-candidate|eval-dataset)|report-rework-tasks\/[^/]+)$/.test(decoded);
     if (!apiPath.startsWith("/") || apiPath.startsWith("//") || /[\\#\x00-\x20\x7f]/.test(apiPath)

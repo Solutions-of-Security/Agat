@@ -7,6 +7,8 @@
     "checkJs": true
   },
   "include": [
+    "test/model-reconciliation.test.ts",
+    "test/model-billing.test.ts",
     "test/report-fact-metrics.test.ts",
     "test/report-project-changes.test.ts",
     "test/report-operations.test.ts",
