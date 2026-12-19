@@ -221,6 +221,8 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   const agent = store.createAgent({ name: "Cloud", role: "Test", model: c.reference, systemPrompt: "Reply" });
   let sends = 0;
   let receipt: unknown;
+  let statusCode = 200;
+  let partial = false;
   let onLookup: (() => void) | undefined;
   const original = dns.lookup;
   const originalRequest = https.request;
@@ -237,9 +239,9 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     return Object.assign(new EventEmitter(), {
       setTimeout() {}, write() {},
       end() {
-        const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: {} });
+        const response = Object.assign(new EventEmitter(), { statusCode, headers: partial ? {"content-range":"bytes 0-12/90"} : {} });
         callback(response);
-        response.emit("data", Buffer.from(JSON.stringify(receipt)));
+        response.emit("data", Buffer.from(typeof receipt === "string" ? receipt : JSON.stringify(receipt)));
         response.emit("end");
       },
     });
@@ -252,13 +254,32 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
 
   const run = () => store.createRun({ name: "Invoice", agentIds: [String(agent.id)], input: "example",
     publicModelContext: [pinned(c)], approvalRequired: false });
-  const expectedReserve = Buffer.byteLength(JSON.stringify([{ role: "system", content: "Reply" }, { role: "user", content: "example" }])) + 1024 + 128;
+  const expectedReserve = 4096 + 128;
+  const reservation = {kind:"tokens",reservedMicros:expectedReserve,inputLimit:4096,outputLimit:128,inputMicros:1,outputMicros:1};
+  // A small prompt used to pass this limit. Refuse before opening a connection.
+  registry.limits("default",{budgetMicros:100_000,runMicros:expectedReserve-1},"owner");
+  let lookups = 0;
+  onLookup = () => { lookups++; };
+  run();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(lookups,0);
+  assert.equal(sends,0);
+  assert.deepEqual(registry.summary("default").calls,[]);
+  registry.limits("default",{budgetMicros:100_000,runMicros:expectedReserve},"owner");
+  onLookup = () => {
+    const pending = registry.summary("default").calls.filter(row=>row.status==="reserved");
+    assert.equal(pending.length,1);
+    assert.deepEqual(pending[0]!.details.reservation,reservation);
+    assert.equal(pending[0]!.charged_micros,expectedReserve);
+  };
   for (const [reason, output, cost, expectedStatus, charged, content = "result"] of [
     ["length", 128, 0.002, "failed_settled", 2000],
     ["stop", 129, 0.002, "failed_settled", 2000],
     ["length", 128, undefined, "failed_settled", 138],
     ["length", 128, 0.000123, "failed_settled", 123],
     ["stop", 80, 0.002, "settled", 2000],
+    ["stop", 80, 0.006, "settled", 6000],
+    ["stop", undefined, undefined, "unknown", expectedReserve],
     ["stop", 80, 0.002, "failed_settled", 2000, "result\0tail"],
     ["stop", undefined, undefined, "failed_unknown", expectedReserve, "result\0tail"],
     ["stop", -1, undefined, "failed_unknown", expectedReserve],
@@ -268,7 +289,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     receipt = { id: "receipt-123", choices: [{ finish_reason: reason, message: { content } }],
       usage: output === undefined ? undefined : { prompt_tokens: 10, completion_tokens: output, total_tokens: 10 + output, cost } };
     const started = run();
-    assert.equal((await runServerModel(store))?.reason, expectedStatus === "settled" ? "lease.completed" : "lease.failed");
+    assert.equal((await runServerModel(store))?.reason, (expectedStatus === "settled" || expectedStatus === "unknown") ? "lease.completed" : "lease.failed");
     assert.equal(await runServerModel(store), null);
     assert.equal(sends, count + 1);
     const summary = registry.summary("default");
@@ -277,6 +298,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     assert.equal(extra, undefined);
     assert.equal(call!.status, expectedStatus);
     assert.equal(call!.charged_micros, charged);
+    assert.deepEqual(call!.details.reservation,reservation);
     if (output !== undefined && output > 0) {
       assert.equal(call!.details.requestId, "receipt-123");
       assert.equal(call!.details.outputTokens, output);
@@ -284,6 +306,29 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     }
     assert.doesNotMatch(JSON.stringify(call), /synthetic-test-key|example|result/);
   }
+  statusCode = 400;
+  const rejection = {id:"billable",error:{message:"private error text"},usage:{cost:0.006}};
+  for (const [body, incomplete, known] of [
+    [rejection,false,true],
+    [rejection,true,false],
+    ['{"id":"duplicate","usage":{"cost":0,"cost":1}}',false,false],
+    [{...rejection,usage:{cost:-1}},false,false],
+    [{...rejection,id:"synthetic-test-key"},false,false],
+  ] as const) {
+    partial = incomplete;
+    receipt = body;
+    const started = run();
+    const before = registry.summary("default").spentMicros;
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    const summary = registry.summary("default");
+    const call = summary.calls.find(item=>item.run_id===started.id)!;
+    assert.equal(call.status,known ? "failed_settled" : "failed_unknown");
+    assert.equal(call.charged_micros,known ? 6000 : expectedReserve);
+    assert.equal(summary.spentMicros,before + (known ? 6000 : expectedReserve));
+    assert.equal(call.details.requestId,known ? "billable" : undefined);
+    assert.doesNotMatch(JSON.stringify(call),/private error text|synthetic-test-key/);
+  }
+  statusCode = 200;
   const last = run();
   const count = sends;
   const before = registry.summary("default").spentMicros;
@@ -295,4 +340,6 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   const blocked = summary.calls.find(row => row.run_id === last.id)!;
   assert.equal(blocked.status, "blocked");
   assert.equal(blocked.charged_micros, 0);
+  assert.deepEqual(blocked.details.reservation,reservation);
+  for (const original of summary.calls) assert.deepEqual(original.details.reservation,reservation);
 });

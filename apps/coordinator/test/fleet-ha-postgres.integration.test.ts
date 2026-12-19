@@ -3757,12 +3757,14 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(failed.status,"failed_unknown");
       assert.equal(failed.details.contextLimit,"a2a_output");
       assert.equal(after.spentMicros,200);
+      for (const call of after.calls) assert.deepEqual(call.details.reservation,{kind:"fixed",reservedMicros:100});
       assert.equal(sends.length,2);
       assert.equal(pending.length,2);
       for (const entry of pending) {
         assert.equal(entry?.status,"reserved");
         const details = JSON.parse(String(entry.details_json));
         assert.equal(details.requestId,entry.outbound_id);
+        assert.deepEqual(details.reservation,{kind:"fixed",reservedMicros:100});
         assert.equal(details.skillId,"article");
         assert.equal(details.provider,"a2a");
       }

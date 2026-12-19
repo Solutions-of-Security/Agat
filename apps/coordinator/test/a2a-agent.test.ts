@@ -464,6 +464,29 @@ test("failure before recording an A2A send is blocked and consumes no budget", a
   assert.equal(store.listRecentA2AOutboundTasks().length,0);
 });
 
+test("a revoked draft after recording its outbound id but before POST releases the model reserve",async t=>{
+  const {store,state,submit,registry} = await paidDraft(t);
+  const record = store.recordA2AOutboundTask.bind(store);
+  t.mock.method(store,"recordA2AOutboundTask",(...args:Parameters<typeof record>)=>{
+    const row=record(...args);
+    t.mock.method(store,"getA2ARemoteAuth",()=>null);
+    return row;
+  });
+  const run=submit("Public");
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(state.sends,0);
+  assert.equal(state.polls,0);
+  const [task] = store.listRecentA2AOutboundTasks();
+  assert.ok(task);
+  const summary=registry.summary("default");
+  const call=summary.calls.find(item=>item.run_id===run.id)!;
+  assert.equal(call.details.requestId,task.id);
+  assert.deepEqual(call.details.reservation,{kind:"fixed",reservedMicros:50});
+  assert.equal(call.status,"blocked");
+  assert.equal(call.charged_micros,0);
+  assert.equal(summary.spentMicros,0);
+});
+
 test("the outbox and its event roll back together if the reserved receipt cannot be linked",async t=>{
   const {store,state,submit,registry} = await paidDraft(t);
   store.db.exec(`CREATE TEMP TRIGGER fail_draft_link BEFORE UPDATE OF details_json ON model_calls

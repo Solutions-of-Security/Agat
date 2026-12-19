@@ -124,6 +124,7 @@ export async function dispatchA2A(
   store: AgatStore, project: string, c: DraftBinding, lease: DraftLease, draft: PreparedDraft,
   beforeSend: () => void, signal: AbortSignal, policy: A2AOutboundPolicy,
   reserveDraft: (register: () => string) => string,
+  sending?: () => void,
 ): Promise<Answer> {
   const remote = requireA2AAgent(store, project, c);
   if (draft.skillId !== remote.skillId) throw new Error("Подключение A2A изменило навык");
@@ -174,6 +175,7 @@ export async function dispatchA2A(
     // The reservation can wait behind another transaction. Check live
     // authority and the wall clock again just before handing off to HTTP.
     check();
+    sending?.();
   };
   let response = await invokeA2ARemote(remote, auth, null, "message:send", request, policy, { beforeSend: reserve, signal });
   let taskId: string | null = null;
