@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
 import { localDate, usageFilters, type UsageSummary } from "../reportUsage";
+import { matchesUsage } from "../reportVersionMetrics";
+import { ReportVersionMetrics } from "./ReportVersionMetrics";
 import { pilotRate } from "../reportTasks";
 
 const samples = { test: "Тестовые задачи", demo: "Демонстрация", unclassified: "Без категории", real: "Участники пилота" };
@@ -28,6 +30,7 @@ function Totals({ data }: { data: UsageSummary }) {
         без отправки — {tasks.notSubmitted}.</p>
       <p>В работе — {tasks.inProgress}, отменено — {tasks.cancelled}, с ошибкой — {tasks.failed}. Ждут проверки — {tasks.unreviewed},
         требуют правок — {tasks.reworkRequested}, отклонено — {tasks.rejected}. Прошли через доработку — {tasks.everReworked}.</p>
+      <ReportVersionMetrics report={data.packOutcomes} duration={duration} />
       <h4>Принятие и возврат</h4>
       <dl className="report-usage__rows">
         <div><dt>Принято из проверенных</dt><dd>{pilotRate(data.acceptanceRate)}</dd></div>
@@ -83,10 +86,8 @@ export function ReportUsage() {
       setLoading(true);
       const result = await api.reportUsage(filters, controller.signal);
       if (controller.signal.aborted || activeProjectId() !== project) return;
-      if (result?.source !== "coordinator" || result.window?.projectId !== project || result.window.sample !== sample
-        || result.window.cohortId !== (filters.get("cohortId") || null) || result.window.from !== filters.get("from")
-        || (filters.get("to") !== "now" && result.window.to !== filters.get("to"))) {
-        throw new Error("Не удалось подтвердить границы отчёта. Повторите расчёт.");
+      if (!matchesUsage(result, project, filters)) {
+        throw new Error("Не удалось подтвердить показатели и границы отчёта. Повторите расчёт.");
       }
       setData(result);
     } catch (cause) {

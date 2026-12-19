@@ -1,0 +1,35 @@
+.report-versions {
+  container-type: inline-size;
+  margin-block: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.report-versions__goal {
+  display: grid;
+  grid-template-columns: minmax(120px, 155px) 1fr;
+  align-items: end;
+  gap: 8px 16px;
+  margin: 10px 0 14px;
+}
+.report-versions__goal label, .report-versions__goal input { min-width: 0; width: 100%; }
+.report-versions__goal label { font-size: 13px; font-weight: 600; }
+.report-versions__goal input { display: block; min-height: 42px; margin-top: 4px; padding: 6px 10px; border: 1px solid var(--line); background: var(--surface); color: inherit; border-radius: 6px; }
+.report-versions__goal input:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
+.report-versions__row { border-top: 1px solid var(--line); padding: 14px 0; }
+.report-versions__heading { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; font-size: 14px; }
+.report-versions__heading strong { font-size: 17px; }
+.report-versions__result { margin-left: auto; font-weight: 600; }
+.report-versions__result[data-result="met"] { color: var(--lime); }
+.report-versions__result[data-result="late"] { color: var(--danger); }
+.report-versions__row dl { margin: 12px 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.report-versions__row dl > div { display: flex; flex-direction: column; justify-content: space-between; }
+.report-versions__row dt { font-size: 13px; color: var(--muted-strong); }
+.report-versions__row dd { display: grid; align-content: space-between; gap: 4px; min-height: 55px; margin: 4px 0 0; font-size: 17px; font-weight: 600; }
+.report-versions__row small { font-weight: 400; line-height: 1.45; }
+.report-versions__track { display: block; background: var(--line); height: 5px; border-radius: 3px; }
+.report-versions__track > span { display: block; background: var(--lime); height: 100%; border-radius: inherit; }
+@container (max-width: 470px) {
+  .report-versions__goal { grid-template-columns: 1fr; align-items: start; }
+  .report-versions__row dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .report-versions__row dl > div:last-child { grid-column: 1/-1; }
+  .report-versions__result { margin-left: 0; }
+}

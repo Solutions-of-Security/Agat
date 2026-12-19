@@ -709,8 +709,14 @@ export const api = {
   reportUsageOpen: (artifactId: string, signal: AbortSignal) =>
     request<{ recorded: boolean }>("/process-packs/internal-report/usage/open",
       { method: "POST", signal, body: JSON.stringify({ artifactId }) }, false),
-  reportUsage: (filters: URLSearchParams, signal: AbortSignal) =>
-    request<import("../reportUsage").UsageSummary>("/process-packs/internal-report/usage?" + filters, { signal, cache: "no-store" }),
+  reportUsage: async (filters: URLSearchParams, signal: AbortSignal) => {
+    const response = await authorizedFetch("/process-packs/internal-report/usage?" + filters,
+      { signal, cache: "no-store", redirect: "error" });
+    if (response.ok && (response.status !== 200 || response.redirected || response.headers.has("content-range"))) {
+      throw new Error("Неполный ответ с показателями. Повторите расчёт.");
+    }
+    return parseResponse<import("../reportUsage").UsageSummary>(response);
+  },
   processPacks: (signal?: AbortSignal) => request<ProcessPackCatalog>("/process-packs", { signal }),
   processPackHistory: (id: string, signal?: AbortSignal) => request<{ history: ProcessPackHistoryEntry[]; activeInstallation: ProcessPackInstallation | null }>(`/process-packs/${encodeURIComponent(id)}/history`, { signal }),
   previewProcessPack: (id: string, input: ProcessPackInput, signal?: AbortSignal) => request<ProcessPackPreview>(`/process-packs/${encodeURIComponent(id)}/preflight`, { method: "POST", body: JSON.stringify(input), signal }),
