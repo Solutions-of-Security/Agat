@@ -3101,7 +3101,7 @@ export function createCoordinatorServer(
       if ((request.method === "GET" || request.method === "POST") && reportDecisionArtifactId) {
         const writing = request.method === "POST";
         const auth = await authorize(request, config, identityProvider, writing ? APPROVE_ROLES : READ_ROLES, true);
-        const result = writing ? store.recordBusinessReportDecision(reportDecisionArtifactId, await readJson<unknown>(request), auth.projectId, auth.subject)
+        const result = writing ? store.recordBusinessReportDecision(reportDecisionArtifactId, await readJson<unknown>(request, JSON_LIMIT_BYTES, true), auth.projectId, auth.subject)
           : store.getBusinessReportDecisions(reportDecisionArtifactId, auth.projectId, normalizeDecisionHistoryCursor(url.searchParams.get("beforeRevision")));
         if (!result) throw new HttpError(404, "Отчёт не найден");
         json(response, writing && "created" in result && result.created ? 201 : 200, result);

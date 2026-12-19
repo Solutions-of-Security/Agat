@@ -4561,12 +4561,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const post = (index: number, body: Record<string, unknown>, report = reports[0]!, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/artifacts/${report.canonical.id}/decisions`, {
         method: "POST", headers: headers(tenant), body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
       });
-      const input = { requestId: randomUUID(), expectedSha256: reports[0]!.canonical.sha256, expectedRevision: 0, decision: "rework_requested", reason: "Synthetic replica feedback" };
+      const input = { requestId: randomUUID(), expectedSha256: reports[0]!.canonical.sha256, expectedRevision: 0, decision: "rework_requested", reason: "Synthetic replica feedback", factCheck: "error_found" };
       const responses = await Promise.all([0, 1, 0, 1].map(index => post(index, input)));
-      const receipts = await Promise.all(responses.map(response => response.json() as Promise<{ decision: { id: string }; reworkTask: { id: string } }>));
+      const receipts = await Promise.all(responses.map(response => response.json() as Promise<{ decision: { id: string; factCheck?:string }; reworkTask: { id: string; factCheck?:string } }>));
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201], JSON.stringify(receipts));
       assert.equal(new Set(receipts.map(receipt => receipt.decision.id)).size, 1);
       assert.equal(new Set(receipts.map(receipt => receipt.reworkTask.id)).size, 1);
+      for (const receipt of receipts) {
+        assert.equal(receipt.decision.factCheck, "error_found");
+        assert.equal(receipt.reworkTask.factCheck, "error_found");
+      }
+      assert.equal((await post(1, {...input, factCheck:"inconclusive"})).status,409);
       const candidate = (index: number, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/artifacts/${reports[0]!.canonical.id}/eval-candidate`, {
         method: "POST", headers: headers(tenant), body: JSON.stringify({ expectedSha256: input.expectedSha256, expectedRevision: 1 }), signal: AbortSignal.timeout(20_000),
       });
