@@ -16,6 +16,13 @@ type Props = {
   close: ()=>void;
 };
 
+function confirmation(interrupted:boolean, zero:boolean, mode:SettlementFields["mode"]) {
+  if (!interrupted) return zero ? "Подтверждаю нулевой расход по этой строке счёта" : "Сумма и строка счёта относятся к этому вызову";
+  if (zero) return "Поставщик подтвердил отсутствие начисления за этот вызов";
+  return mode==="tokens" ? "Поставщик подтвердил итоговые счётчики этого вызова"
+    : "Поставщик подтвердил итоговую сумму за этот вызов";
+}
+
 export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
   const check=useModelEditContext();
   const hint=useId(), note=useId();
@@ -45,7 +52,7 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
         check();
         const receiptSha256=await receiptDigest(line);
         check();
-        const result=await api.settleModelCall({callId:call.id,failed:call.status==="failed_unknown",
+        const result=await api.settleModelCall({callId:call.id,failed:call.status==="failed_unknown" || call.status==="reserved",
           costMicros:preview.costMicros,body:{...preview.body,receiptSha256}},check);
         close();
         return (result.replayed?"Расход уже был учтён. ":"Расход подтверждён. ") + usd(preview.costMicros)
@@ -54,6 +61,9 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
     }}>
     <p>Вызов {call.id} · версия {call.revision}. Запуск {call.run_id}.
       {info.requestId && <> Запрос {info.requestId}.</>}</p>
+    {call.interrupted && <p className="connection-call__failure">
+      Этап прерван. Поставщик мог выполнить запрос. Сверьте итоговую сумму или счётчики с данными поставщика.
+    </p>}
     <div className="connection-receipt-line">
       <label className="field"><span>Данные строки счёта</span>
         <select value={line.method} disabled={locked} onChange={e=>{
@@ -103,7 +113,7 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
     <p>Сверка изменит только учёт расходов. Состояние запуска и доставки сохранится.</p>
     <label className="connection-confirm">
       <input type="checkbox" checked={confirmed} required disabled={!ready} onChange={e=>setConfirmed(e.target.checked)}/>
-      {preview?.costMicros===0 ? "Подтверждаю нулевой расход по этой строке счёта" : "Сумма и строка счёта относятся к этому вызову"}
+      {confirmation(call.interrupted===true,preview?.costMicros===0,fields.mode)}
     </label>
     <div className="connection-actions">
       <button className="button button--primary" disabled={!ready || !confirmed}>Подтвердить расход</button>

@@ -69,7 +69,9 @@ export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
       const original = info.reservation?.reservedMicros ?? info.reconciliation?.reservedMicros;
       const difference = original == null ? null : call.charged_micros - original;
       const status = local ? call.status === "reserved" ? "Ожидание ответа"
-        : call.status === "settled" ? "Выполнено" : call.status.startsWith("failed") ? "Ошибка" : null : null;
+        : call.status === "settled" ? "Выполнено" : call.status.startsWith("failed") ? "Ошибка" : null
+        : call.status === "reserved" && call.interrupted === true ? "Этап прерван, расход неизвестен"
+        : call.status === "failed_settled" && info.reconciliation?.priorStatus === "reserved" ? "Этап прерван, расход учтён" : null;
       const editing = editor?.registry===registry && editor.id===call.id;
       const payable = !local && canSettle(call);
       const run = call.runSpend;

@@ -535,11 +535,12 @@ test("a project admin previews the reservation and confirms the exact tariff rev
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
 });
 
-test("a late token statement uses the original tariff and never resubmits a failed generation",async ({page},info)=>{
+for (const interrupted of [false,true]) test("a late token statement uses the original tariff after "+
+  (interrupted?"interruption":"a failed generation"),async ({page},info)=>{
   const path="/api/v1/model-connections";
   const call={id:"93ee39f9-b92e-4100-b6ad-b8fc90d59ccc",run_id:"6aef5de2-c7d4-4ef8-94d3-f1457b72faaf",
     connection_id:"d824cb55-7b48-40af-a8f8-068284505a43",revision:3,status:"failed_unknown",charged_micros:2748,
-    created_at:"2026-12-01T00:00:00.000Z",details:{inputTokens:10,totalTokens:15,requestId:"old-call",
+    created_at:"2026-12-01T00:00:00.000Z",details:{...(!interrupted && {inputTokens:10,totalTokens:15,requestId:"old-call"}),
       budget:{contextWindow:1024,maxTokens:100,estimatedInputTokens:700,requestBytes:156},
       reservation:{kind:"tokens",inputMicros:2,outputMicros:7,inputLimit:1024,outputLimit:100,reservedMicros:2748}}};
   const writes=[];
@@ -551,14 +552,15 @@ test("a late token statement uses the original tariff and never resubmits a fail
     const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,
       enabled:false,local:false,contextWindow:1024,maxTokens:100,inputMicros:100,outputMicros:200,budgetMicros:500000,...totals};
     const result=paid ? {...call,status:"failed_settled",charged_micros:55,details:{...call.details,
-      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,source:"tokens",inputTokens:10,outputTokens:5}}}:call;
+      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,source:"tokens",inputTokens:10,outputTokens:5,
+        priorStatus:interrupted?"reserved":"failed_unknown"}}}:interrupted?{...call,status:"reserved",interrupted}:call;
     return route.fulfill({json:{...totals,budgetMicros:1000000,runMicros:300000,connections:[connection],endpoints:[],
       remotes:[],calls:[{...result,runSpend:totals}],callFilter:"all",nextBefore:null}});
   });
   await page.route("**/api/v1/model-calls/"+call.id+"/settlement",route=>{
     expect(route.request().method()).toBe("PUT");
     writes.push(route.request().postDataJSON());
-    if (writes.length===1) return route.fulfill({status:503,json:{error:"Сверьте журнал"}});
+    if (!interrupted && writes.length===1) return route.fulfill({status:503,json:{error:"Сверьте журнал"}});
     paid=true;
     return route.fulfill({json:{id:call.id,chargedMicros:55,status:"failed_settled",recordedAt,replayed:false}});
   });
@@ -568,40 +570,117 @@ test("a late token statement uses the original tariff and never resubmits a fail
   const edit=history.getByRole("button",{name:"Сверить расход "+call.id});
   await edit.click();
   const form=history.getByRole("form",{name:"Сверка расхода "+call.id});
-  const line=form.getByLabel("Идентификатор строки счёта");
-  await line.fill(identifier);
-  await form.getByLabel("Подтверждённый расход").fill("0,000055");
-  await form.getByRole("checkbox").check();
-  await form.getByRole("button",{name:"Подтвердить расход"}).click();
-  await expect(history).toContainText("Данные могли измениться");
-  await expect(line).toBeDisabled();
-  await expect(line).toHaveValue("");
-  await expect(form.getByRole("button",{name:"Подтвердить расход"})).toBeDisabled();
-  expect(writes).toHaveLength(1);
-  expect(JSON.stringify(writes)).not.toContain(identifier);
-  expect(writes[0].receiptSha256).toBe(digest);
-  await history.getByRole("button",{name:"Обновить журнал"}).click();
-  await expect(form).toHaveCount(0);
-  await edit.click();
+  if (!interrupted) {
+    const line=form.getByLabel("Идентификатор строки счёта");
+    await line.fill(identifier);
+    await form.getByLabel("Подтверждённый расход").fill("0,000055");
+    await form.getByRole("checkbox").check();
+    await form.getByRole("button",{name:"Подтвердить расход"}).click();
+    await expect(history).toContainText("Данные могли измениться");
+    await expect(line).toBeDisabled();
+    await expect(line).toHaveValue("");
+    await expect(form.getByRole("button",{name:"Подтвердить расход"})).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    expect(JSON.stringify(writes)).not.toContain(identifier);
+    expect(writes[0].receiptSha256).toBe(digest);
+    await history.getByRole("button",{name:"Обновить журнал"}).click();
+    await expect(form).toHaveCount(0);
+    await edit.click();
+  }
   await form.getByLabel("Данные строки счёта").selectOption("hash");
   await form.getByLabel("SHA-256 строки счёта").fill(digest);
   await form.getByLabel("Способ сверки").selectOption("tokens");
-  await expect(form.getByLabel("Входных токенов")).toHaveValue("10");
-  await expect(form.getByLabel("Входных токенов")).not.toBeEditable();
-  const output=form.getByLabel("Токенов ответа");
-  await output.fill("6");
-  await expect(form.getByRole("checkbox")).toBeDisabled();
+  const input=form.getByLabel("Входных токенов"), output=form.getByLabel("Токенов ответа");
+  if (interrupted) {
+    await expect(input).toHaveValue("");
+    await expect(output).toHaveValue("");
+    await input.fill("0");
+    await expect(form.getByRole("checkbox")).toBeDisabled();
+    await output.fill("0");
+    await form.getByLabel("Поставщик подтвердил отсутствие начисления").check();
+    await input.fill("10");
+    await expect(form.getByRole("checkbox")).not.toBeChecked();
+    await expect(form.getByRole("button",{name:"Подтвердить расход"})).toBeDisabled();
+  } else {
+    await expect(input).toHaveValue("10");
+    await expect(input).not.toBeEditable();
+    await output.fill("6");
+    await expect(form.getByRole("checkbox")).toBeDisabled();
+  }
   await output.fill("5");
   await expect(form).toContainText("вход 2 $ · ответ 7 $");
   await expect(form).toContainText("заменится на 0,000055");
+  if (interrupted) await expect(form.getByRole("checkbox")).toHaveAccessibleName("Поставщик подтвердил итоговые счётчики этого вызова");
   await form.getByRole("checkbox").check();
   await form.getByRole("button",{name:"Подтвердить расход"}).click();
   await expect(form).toHaveCount(0);
   await expect(edit).toHaveCount(0);
-  await expect(history).toContainText(/Ошибка, расход учтён.*0,000055.*по токенам.*Вход 10 · ответ 5/);
-  expect(writes).toHaveLength(2);
-  expect(writes.slice(1)).toEqual([{revision:3,connectionId:call.connection_id,runId:call.run_id,reservedMicros:2748,
-    inputTokens:10,outputTokens:5,receiptSha256:digest}]);
+  await expect(history).toContainText(interrupted?"Этап прерван, расход учтён":"Ошибка, расход учтён");
+  await expect(history).toContainText(/0,000055.*по токенам.*Вход 10 · ответ 5/);
+  expect(writes).toHaveLength(interrupted?1:2);
+  expect(writes.slice(-1)).toEqual([{revision:3,connectionId:call.connection_id,runId:call.run_id,reservedMicros:2748,
+    inputTokens:10,outputTokens:5,receiptSha256:digest,...(interrupted && {interrupted:true})}]);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
-  await history.screenshot({path:info.outputPath("model-token-receipt.png"),scale:"css"});
+  await history.screenshot({path:info.outputPath(interrupted?"model-token-interrupted.png":"model-token-receipt.png"),scale:"css"});
+});
+
+test("a reserved call requires server proof of interruption and the final statement",async ({page},info)=>{
+  const path="/api/v1/model-connections";
+  const call={id:"f43db72c-7466-43db-a556-0423947281bd",run_id:"093e262e-2bad-43bb-90a5-b90b67b8d836",
+    connection_id:"136d0e6e-36ef-4c58-a970-977cd5ab20fc",revision:2,status:"reserved",charged_micros:200,
+    created_at:"2026-12-01T00:00:00.000Z",details:{provider:"a2a",model:"Черновик",
+      reservation:{kind:"fixed",reservedMicros:200},requestId:"outbound-draft-42"}};
+  const digest="d".repeat(64),recordedAt="2026-12-18T12:00:00.000Z";
+  let eligible=false,paid=false;
+  const writes=[];
+  await page.route("**"+path+"*",route=>{
+    const totals={confirmedMicros:0,heldMicros:paid?0:200,spentMicros:paid?0:200};
+    const connection={id:call.connection_id,name:"Редакция",provider:"a2a",model:"draft",revision:2,
+      enabled:false,local:false,priceMicros:200,budgetMicros:500000,...totals};
+    const item=paid ? {...call,status:"failed_settled",charged_micros:0,details:{...call.details,
+      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:200,source:"amount",priorStatus:"reserved"}}}
+      : {...call,...(eligible && {interrupted:true})};
+    return route.fulfill({json:{...totals,budgetMicros:1000000,runMicros:300000,connections:[connection],endpoints:[],
+      remotes:[],calls:[{...item,runSpend:totals}],callFilter:"all",nextBefore:null}});
+  });
+  await page.route("**/api/v1/model-calls/"+call.id+"/settlement",route=>{
+    expect(route.request().method()).toBe("PUT");
+    writes.push(route.request().postDataJSON());
+    paid=true;
+    return route.fulfill({json:{id:call.id,chargedMicros:0,status:"failed_settled",recordedAt,replayed:false}});
+  });
+  await page.goto("/#models");
+  const history=page.locator(".connection-history");
+  await history.locator("summary").click();
+  const edit=history.getByRole("button",{name:"Сверить расход "+call.id});
+  await expect(history).toContainText("Средства зарезервированы");
+  await expect(edit).toHaveCount(0);
+  eligible=true;
+  await history.getByRole("button",{name:"Обновить журнал"}).click();
+  await expect(history).toContainText("Этап прерван, расход неизвестен");
+  await edit.click();
+  const form=history.getByRole("form",{name:"Сверка расхода "+call.id});
+  await expect(form).toContainText("Поставщик мог выполнить запрос");
+  await expect(form).toContainText(call.details.requestId);
+  await form.getByLabel("Данные строки счёта").selectOption("hash");
+  await form.getByLabel("SHA-256 строки счёта").fill(digest);
+  const cost=form.getByLabel("Подтверждённый расход");
+  const confirm=form.getByRole("button",{name:"Подтвердить расход"});
+  await cost.fill("0.0002");
+  await form.getByLabel("Поставщик подтвердил итоговую сумму").check();
+  await cost.fill("0");
+  await expect(confirm).toBeDisabled();
+  const zero=form.getByLabel("Поставщик подтвердил отсутствие начисления");
+  await expect(zero).not.toBeChecked();
+  expect(writes).toHaveLength(0);
+  await zero.check();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+  await history.screenshot({path:info.outputPath("model-interrupted.png"),scale:"css"});
+  await confirm.click();
+  await expect(form).toHaveCount(0);
+  await expect(edit).toHaveCount(0);
+  await expect(history).toContainText("Этап прерван, расход учтён");
+  await expect(history).toContainText("Исходящий вызов "+call.details.requestId);
+  expect(writes).toEqual([{revision:2,connectionId:call.connection_id,runId:call.run_id,reservedMicros:200,
+    costMicros:0,interrupted:true,receiptSha256:digest}]);
 });

@@ -1680,6 +1680,7 @@ export interface ModelSpend {
 
 export interface ModelCallSummary {
   runSpend?: ModelSpend;
+  interrupted?: true;
   id: string;
   connection_id: string;
   run_id: string;
@@ -1700,6 +1701,7 @@ export interface ModelCallSummary {
     };
     reconciliation?: {
       source:"tokens"|"amount"; reservedMicros:number; recordedAt:string;
+      priorStatus?:"reserved"|"unknown"|"failed_unknown";
       inputTokens?:number; outputTokens?:number; receiptSha256:string;
     };
     inputTokens?: number;
