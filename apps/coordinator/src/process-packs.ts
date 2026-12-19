@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { checkStoredText } from "./stored-text.js";
+import type { ProcessPackDefinition } from "./process-pack-definition.js";
 import type { ProcessGraph, ProcessGraphNode } from "./types.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
 import { BUSINESS_REPORT_CONTRACT, BUSINESS_REPORT_INPUT_CONTRACT, SCOPED_REPORT_INPUT_CONTRACT,
@@ -194,7 +196,7 @@ function rolesForVersion(version: number) {
 }
 
 export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[] }
-export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null }
+export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null; expectedDefinitionSha256?: string }
 export interface ProcessPackInstallation {
   packId: string; version: number; manifestSha256: string; model: string; processId: string; processVersion: number;
   agentIds: Record<string, string>; knowledgeCollectionIds: string[]; installedAt: string;
@@ -202,6 +204,7 @@ export interface ProcessPackInstallation {
 export interface ProcessPackChange { section: string; before: unknown; after: unknown }
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackPreview {
+  installedDefinition?: ProcessPackDefinition;
   example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];
@@ -222,12 +225,17 @@ export function processPackChanges(before: ProcessPackManifest | null, after: Pr
   return changes;
 }
 
+export function validateStoredPackModel(model: string): void {
+  if (typeof model !== "string" || !model.trim() || model.length > 100 || /[\r\n]/.test(model)) throw new Error("Укажите имя локальной модели (до 100 символов)");
+  checkStoredText(model, "Модель");
+}
+
 export function validateProcessPackInput(packId: string, input: ProcessPackInput): ProcessPackInput {
   if (packId !== manifest.id) throw new Error("Пакет не найден");
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Параметры установки должны быть объектом");
   const pack = getInternalReportPack(input.version);
   if (input.version !== pack.version || input.manifestSha256 !== pack.manifestSha256) throw new Error("Версия пакета изменилась. Обновите экран установки.");
-  if (typeof input.model !== "string" || !input.model.trim() || input.model.length > 100 || /[\r\n]/.test(input.model)) throw new Error("Укажите имя локальной модели (до 100 символов)");
+  validateStoredPackModel(input.model);
   if (input.model.trim().startsWith("connection:")) throw new Error("Для поиска по коллекциям нужна модель на воркере. Серверное подключение поддерживает текстовые шаги без поиска.");
   if (pack.version === 1) {
     if (input.knowledgeCollectionIds !== undefined) throw new Error("Для своих документов выберите v2, v3 или v4. В v1 доступна учебная коллекция");

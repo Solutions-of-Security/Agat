@@ -3782,6 +3782,117 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     assert.deepEqual(released, ["worker", "server", "database"]);
   });
 
+  it("installs agents under the pack transaction with repeatable read as tenant default",()=>{
+    const suffix=randomUUID().slice(0,8),project="pack-repeat-"+suffix;
+    const artifacts=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pack-repeat-"));
+    const repeatable=new URL(tenantUrl);
+    repeatable.searchParams.set("options","-cdefault_transaction_isolation=repeatable\\ read");
+    const options=storeOptions(project,artifacts);
+    const first=new AgatStore(":postgresql:",{...options,postgres:{...options.postgres!,tenantUrl:repeatable.href}});
+    let nodeId:string|undefined;
+    try {
+      first.createProject({id:project,name:project});
+      const pack=getInternalReportPack(1);
+      nodeId=first.registerNode({enrollmentToken:"test",name:project,platform:"test",models:[pack.defaults.model],
+        region:cellRegion,residencyDomain:cellResidencyDomain}).id;
+      enterPostgresTenantScope(project);
+      assert.equal(first.db.prepare("SHOW default_transaction_isolation").get()?.default_transaction_isolation, "repeatable read");
+      assert.throws(() => first.atomic(() => {
+        assert.equal(first.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation, "repeatable read");
+        first.installProcessPack(pack.id, { version: 1, manifestSha256: pack.manifestSha256, model: pack.defaults.model }, project);
+      }), /READ COMMITTED/);
+      assert.equal(first.getProcessPackInstallation(pack.id, project), null);
+      const install=()=>{
+        // Match the HTTP boundary even when this is the only online worker.
+        // Tenant SQL has no access to the global release registry.
+        const fleet=runWithPostgresSystemScope(()=>first.scenarioFleetReadiness(project));
+        assert.ok(fleet.eligibleWorkerIds.includes(nodeId!));
+        return first.packWrite(()=>{
+          assert.equal(first.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation,"read committed");
+          assert.equal(first.db.prepare("SELECT has_table_privilege(current_user, 'worker_releases', 'SELECT') AS allowed").get()?.allowed,false);
+          return first.installProcessPack(pack.id,{version:1,manifestSha256:pack.manifestSha256,model:pack.defaults.model},
+            project,{fleet,runtime:{mode:"database",connected:true},mcpEnabled:false});
+        });
+      };
+      assert.equal(install().created,true);
+      assert.equal(install().created,false);
+      assert.equal(first.listAgents(project).filter(a=>String(a.name).startsWith(pack.name+" · ")).length,pack.roles.length);
+    } finally {
+      try {
+        runWithPostgresSystemScope(()=>{
+          try { if (nodeId) first.db.prepare("UPDATE nodes SET status='offline' WHERE id=?").run(nodeId); }
+          finally { first.close(); }
+        });
+      } finally {
+        fs.rmSync(artifacts,{recursive:true,force:true});
+      }
+    }
+  });
+
+  it("refreshes the selected pack after a project wait under a repeatable-read tenant default", async () => {
+    const project = "pack-wait-" + randomUUID().slice(0, 8);
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-pack-wait-"));
+    const first = store("setup-" + project, artifacts);
+    const token = randomUUID();
+    const barrier = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+    let child: Awaited<ReturnType<typeof startCoordinatorProcess>> | undefined;
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion, allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const pack = getInternalReportPack(2), legacy = getInternalReportPack();
+      const sources = first.createKnowledgeCollection({ name: "Sources", embeddingModel: pack.defaults.embeddingModel }, project);
+      const options = { version: 2, manifestSha256: pack.manifestSha256, model: pack.defaults.model,
+        knowledgeCollectionIds: [String(sources.id)] };
+      const installed = first.installProcessPack(pack.id, options, project).installation!;
+      const other = first.installProcessPack(pack.id, { version: 1, manifestSha256: legacy.manifestSha256,
+        model: legacy.defaults.model }, project).installation!;
+      const repeatable = new URL(tenantUrl);
+      repeatable.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
+      child = await startCoordinatorProcess(coordinatorProcessEnvironment(project, artifacts, {
+        AGAT_ADMIN_TOKEN: token, AGAT_POSTGRES_TENANT_URL: repeatable.href, AGAT_REPORT_PILOT_KEY: randomUUID(), AGAT_REPORT_USAGE_SAMPLE: "test",
+      }));
+      const base = "http://127.0.0.1:" + child.port + "/api/v1/";
+      await barrier.connect();
+      // Reproduce a second activation which changes only the pointer.
+      // Locking the unchanged projects row does not invalidate an old MVCC snapshot.
+      const afterWait = async (path: string, body: unknown, active: typeof installed) => {
+        await barrier.query("BEGIN");
+        await barrier.query("SELECT id FROM projects WHERE id=$1 FOR UPDATE", [project]);
+        assert.equal((await barrier.query("UPDATE process_pack_installations SET installation_json=$1 WHERE project_id=$2 AND pack_id=$3",
+          [JSON.stringify(active), project, pack.id])).rowCount, 1);
+        const pending = fetch(base + path, { method: "POST", signal: AbortSignal.timeout(20_000),
+          headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project },
+          body: JSON.stringify(body) });
+        void pending.catch(() => {});
+        await eventually(async () => {
+          await barrier.query("SELECT pg_stat_clear_snapshot()");
+          return (await barrier.query(`SELECT 1 FROM pg_stat_activity a WHERE a.application_name=$1
+            AND pg_backend_pid()=ANY(pg_blocking_pids(a.pid))`, ["agat-" + project + "-tenant"])).rowCount;
+        }, "the tenant did not reach the project lock");
+        await barrier.query("COMMIT");
+        return pending;
+      };
+      const stale = await afterWait("processes/" + installed.processId + "/report-tasks", {
+        requestId: randomUUID(), manifestSha256: pack.manifestSha256, input: pack.sample.input, startMode: "queue",
+      }, other);
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json() as { code: string }).code, "pack_changed");
+      assert.equal(Number(first.db.prepare("SELECT COUNT(*) AS n FROM report_pilot_runs WHERE project_id=?").get(project)!.n), 0);
+      const retry = await afterWait("process-packs/internal-report/activate", { version: 2, manifestSha256: pack.manifestSha256,
+        expectedActiveManifestSha256: legacy.manifestSha256 }, installed);
+      assert.equal(retry.status, 200);
+      assert.deepEqual((await retry.json() as ProcessPackPreview).activeInstallation, installed);
+      assert.equal(first.db.prepare("SELECT id FROM events WHERE project_id=? AND type='process.pack.activated'").all(project).length, 0);
+      const again = await afterWait("process-packs/internal-report/install", options, other);
+      assert.equal(again.status, 200);
+      assert.deepEqual((await again.json() as ProcessPackPreview).activeInstallation, other);
+    } finally {
+      await barrier.end();
+      await child?.stop();
+      first.close();
+      fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
   it("serializes report pack installs and extraction reviews across real coordinator replicas with tenant RLS", async () => {
     const suffix = randomUUID().slice(0, 8), project = `pack-${suffix}`, foreign = `pack-other-${suffix}`;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-pack-history-"));
@@ -3802,6 +3913,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const post = (index: number, action: string, body: unknown, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/process-packs/internal-report/${action}`, {
         method: "POST", headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
       });
+      const draft = await post(0, "preflight", options);
+      assert.equal(draft.status, 200);
+      assert.equal((await draft.json() as ProcessPackPreview).installedDefinition, undefined);
       const starts = await Promise.all([0, 1, 1, 0].map(index => post(index, "usage/start",
         { requestId: openingId, entryPoint: "pack", manifestSha256: pack.manifestSha256 })));
       for (const response of starts) assert.deepEqual(await response.json(), { recorded: true });
@@ -3809,6 +3923,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201]);
       const previews = await Promise.all(responses.map(response => response.json() as Promise<ProcessPackPreview>));
       const installed = previews[0]!.installation!;
+      const definition = previews[0]!.installedDefinition!;
+      assert.match(definition.definitionSha256!, /^[0-9a-f]{64}$/);
+      assert.deepEqual(definition.issues, []);
+      for (const preview of previews) assert.deepEqual(preview.installedDefinition, definition);
+      const separate = await post(1, "preflight", options);
+      assert.equal(separate.status, 200);
+      const confirmed = await separate.json() as ProcessPackPreview;
+      assert.deepEqual(confirmed.installedDefinition, definition);
+      assert.equal(confirmed.preflight.fingerprint, previews[0]!.preflight.fingerprint);
       const savedUsage = () => first.db.prepare("SELECT name, event_json FROM product_usage_events WHERE project_id = ?").all(project);
       runWithPostgresSystemScope(() => {
         enterPostgresTenantScope(foreign);
@@ -3854,7 +3977,44 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const oldResponse = await post(1, "install", { version: 1, manifestSha256: legacy.manifestSha256, model: legacy.defaults.model });
       assert.equal(oldResponse.status, 201);
       assert.equal(first.getProcessPackInstallation(pack.id, project)!.version, 2, "install does not switch the active version");
-      const rollback = await post(0, "activate", { version: 1, manifestSha256: legacy.manifestSha256, expectedActiveManifestSha256: installed.manifestSha256 });
+      const older = await oldResponse.json() as ProcessPackPreview;
+      const target = older.installation!;
+      const rollbackRequest = { version: 1, manifestSha256: legacy.manifestSha256, expectedActiveManifestSha256: installed.manifestSha256,
+        expectedDefinitionSha256: older.installedDefinition!.definitionSha256 };
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      try {
+        await locker.connect();
+        const locks = [
+          ["SELECT id FROM agents WHERE id=$1 FOR NO KEY UPDATE", target.agentIds.reviewer!],
+          ["SELECT id FROM prompt_registry WHERE agent_id=$1 FOR NO KEY UPDATE", target.agentIds.reviewer!],
+          ["SELECT pv.version FROM prompt_versions pv JOIN prompt_registry pr ON pr.id=pv.prompt_id WHERE pr.agent_id=$1 FOR UPDATE OF pv", target.agentIds.reviewer!],
+          ["SELECT id FROM knowledge_collections WHERE id=$1 FOR NO KEY UPDATE", target.knowledgeCollectionIds[0]!],
+          ["SELECT id FROM processes WHERE id=$1 FOR NO KEY UPDATE", target.processId],
+          ["SELECT id FROM knowledge_documents WHERE collection_id=$1 AND status<>'ready' ORDER BY id LIMIT 1 FOR NO KEY UPDATE",
+            target.knowledgeCollectionIds[0]!],
+          ["SELECT version FROM process_versions WHERE process_id=$1 FOR UPDATE", target.processId],
+        ] as const;
+        for (const [query, key] of locks) {
+          await locker.query("BEGIN");
+          assert.equal((await locker.query(query, [key])).rowCount, 1);
+          const blocked = await post(0, "activate", rollbackRequest);
+          assert.equal(blocked.status, 409);
+          assert.equal((await blocked.json() as { code: string }).code, "pack_changed");
+          assert.equal(first.getProcessPackInstallation(pack.id, project)?.version, 2);
+          await locker.query("ROLLBACK");
+        }
+        const actor: AuthContext & { projectId: string } = { subject: "test", username: "test", email: null, roles: new Set(["operator"]),
+          local: true, principalKind: "user", projectIds: new Set([project]), projectId: project };
+        await locker.query("BEGIN");
+        assert.equal((await locker.query("SELECT id FROM prompt_registry WHERE agent_id=$1 FOR NO KEY UPDATE",
+          [installed.agentIds.reviewer!])).rowCount, 1);
+        assert.throws(() => startReportTask(first, installed.processId, actor, { requestId: randomUUID(),
+          manifestSha256: pack.manifestSha256, input: pack.sample.input, startMode: "queue" },
+          { runtime: { mode: "database", connected: true }, mcpEnabled: false }), { code: "pack_changed", status: 409 });
+        assert.equal(Number(first.db.prepare("SELECT COUNT(*) AS n FROM report_pilot_runs WHERE project_id=?").get(project)!.n), 0);
+        await locker.query("ROLLBACK");
+      } finally { await locker.end(); }
+      const rollback = await post(0, "activate", rollbackRequest);
       assert.equal(rollback.status, 200); await rollback.arrayBuffer();
       assert.equal(first.getProcessPackInstallation(pack.id, project)!.version, 1);
       assert.equal(first.getProcessPackHistory(pack.id, project).length, 2);

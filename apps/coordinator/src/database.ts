@@ -67,6 +67,8 @@ import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process
 import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
+import { processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
+import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
@@ -4492,6 +4494,11 @@ export class AgatStore {
     const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
     const project = this.db.prepare(`SELECT * FROM projects WHERE id = ?${lockClause}`).get(projectId) as Row | undefined;
     if (!project) throw new Error("Проект не найден");
+    this.checkQueueCapacity(projectId, project, additional);
+    return project;
+  }
+
+  private checkQueueCapacity(projectId: string, project: Row, additional: number): void {
     if (project.home_region !== this.region || project.residency_domain !== this.residencyDomain) {
       throw new Error("Project data residency не совпадает с текущей HA-cell");
     }
@@ -4502,7 +4509,6 @@ export class AgatStore {
     if (outstanding + Math.max(1, additional) > Number(project.max_queued_tasks)) {
       throw new Error(`Project queue quota exceeded: максимум ${Number(project.max_queued_tasks)} незавершённых задач`);
     }
-    return project;
   }
 
   registerWorkerRelease(input: RegisterWorkerReleaseInput, actor = "system"): Record<string, unknown> {
@@ -10096,12 +10102,12 @@ export class AgatStore {
 
   // An outer atomic callback may catch an error after the live entry was
   // removed. In that case the transaction must not be allowed to commit.
-  private memoryWrite<T>(write: () => T, isolation: "default" | "read_committed" = "default"): T {
+  private guardedWrite<T>(write: () => T, isolation: "default" | "read_committed" = "default"): T {
     if (!this.transactionDepth) return this.transaction(write, isolation);
     try {
       return this.transaction(write, isolation);
     } catch (error) {
-      this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось обновить память");
+      this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось завершить запись");
       throw error;
     }
   }
@@ -10112,7 +10118,7 @@ export class AgatStore {
     // Reuse the canonical artifact, frozen output, graph and revision checks.
     const candidate = this.prepareBusinessReportEvalCandidate(input.artifactId, input.expected, project);
     if (!candidate) throw new BusinessReportDecisionError("report_missing", "Отчёт не найден", 404);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       // Serialize fact saves and decisions, while allowing an upload holding
       // a collection lock to complete its foreign-key check on this project.
       if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE").get(project);
@@ -10132,7 +10138,7 @@ export class AgatStore {
   saveMemory(input: SaveMemoryInput, projectId = "default", writer: MemoryWriter = "internal"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const memory = normalizeMemoryInput(input);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
         throw new Error("Агент для memory entry не найден в проекте");
       }
@@ -10157,7 +10163,7 @@ export class AgatStore {
   changeMemory(memoryId: string, raw: unknown, projectId: string, writer: MemoryWriter) {
     const project = this.requireProject(projectId);
     const change = parseMemoryChange(raw);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       const head = lockMemory(this.db, project, memoryId, change.action);
       if (!head) throw new MemoryConflict();
       const now = new Date();
@@ -10178,7 +10184,7 @@ export class AgatStore {
 
   deleteMemory(memoryId: string, projectId = "default", writer: MemoryWriter = "internal"): boolean {
     const project = this.requireProject(projectId);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       if (discardClosedCopy(this.db, project, memoryId)) return true;
       const head = lockMemory(this.db, project, memoryId, "delete");
       if (!head) return false;
@@ -10925,7 +10931,7 @@ export class AgatStore {
   }
 
   private cleanupExpiredMemory(project?: string): void {
-    this.memoryWrite(() => expireMemory(this.db, nowIso(), project));
+    this.guardedWrite(() => expireMemory(this.db, nowIso(), project));
   }
 
   private cleanupEdgeEnrollmentChallenges(): void {
@@ -11734,36 +11740,35 @@ export class AgatStore {
     return { blockers, signatures, notices, blockedTools };
   }
 
-  getProcessPackInstallation(packId: string, projectId = "default", version?: number): ProcessPackInstallation | null {
+  getProcessPackState(packId: string, projectId = "default"): ProcessPackState {
     const project = this.requireProject(projectId);
-    if (version !== undefined) {
-      const historical = this.db.prepare("SELECT installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ? AND version = ?").get(project, packId, version) as Row | undefined;
-      if (historical) return parseJson<ProcessPackInstallation | null>(historical.installation_json, null);
+    const rows = this.db.prepare(`
+      SELECT CAST(version AS TEXT) AS version, manifest_json, installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ?
+      UNION ALL
+      SELECT NULL AS version, NULL AS manifest_json, installation_json FROM process_pack_installations WHERE project_id = ? AND pack_id = ?
+    `).all(project, packId, project, packId);
+    return processPackState(packId, rows);
+  }
+
+  getProcessPackInstallation(packId: string, projectId = "default", version?: number): ProcessPackInstallation | null {
+    const { activeInstallation, history } = this.getProcessPackState(packId, projectId);
+    return version === undefined ? activeInstallation : history.find(entry => entry.manifest.version === version)?.installation ?? null;
+  }
+
+  // Optional overview and retrieval hints must not block unrelated work.
+  // Installation, activation and new report starts always use the strict read.
+  getProcessPackHint(packId: string, projectId: string, version?: number): ProcessPackInstallation | null {
+    try {
+      const pack = this.getProcessPackInstallation(packId, projectId, version);
+      return pack && isBinding(pack.model) ? null : pack;
+    } catch (error) {
+      if (error instanceof ProcessPackHistoryError) return null;
+      throw error;
     }
-    const row = this.db.prepare("SELECT installation_json FROM process_pack_installations WHERE project_id = ? AND pack_id = ?").get(project, packId) as Row | undefined;
-    const active = row ? parseJson<ProcessPackInstallation | null>(row.installation_json, null) : null;
-    return version === undefined || active?.version === version ? active : null;
   }
 
   getProcessPackHistory(packId: string, projectId = "default"): ProcessPackHistoryEntry[] {
-    const project = this.requireProject(projectId);
-    const rows = this.db.prepare("SELECT manifest_json, installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ? ORDER BY version DESC").all(project, packId) as Row[];
-    const entries = rows.map((row) => {
-      const manifest = JSON.parse(String(row.manifest_json)) as ProcessPackHistoryEntry["manifest"];
-      const installation = JSON.parse(String(row.installation_json)) as ProcessPackInstallation;
-      const { manifestSha256, ...content } = manifest;
-      if (manifestSha256 !== installation.manifestSha256 || manifest.id !== packId || manifest.version !== installation.version
-        || createHash("sha256").update(JSON.stringify(content)).digest("hex") !== manifestSha256) throw new Error("История пакета повреждена");
-      return { manifest, installation };
-    });
-    // Legacy v1 rows are visible without a write during GET/preflight. Snapshot them before activation changes the pointer.
-    const active = this.getProcessPackInstallation(packId, project);
-    if (active && !entries.some((entry) => entry.installation.version === active.version)) {
-      const manifest = getInternalReportPack(active.version);
-      if (manifest.manifestSha256 !== active.manifestSha256) throw new Error("Исторический manifest пакета недоступен");
-      entries.push({ manifest, installation: active });
-    }
-    return entries.sort((a, b) => b.installation.version - a.installation.version);
+    return this.getProcessPackState(packId, projectId).history;
   }
 
   private recordProcessPackHistory(installation: ProcessPackInstallation, project: string): void {
@@ -11804,20 +11809,31 @@ export class AgatStore {
   }
 
   preflightProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
+    const read = () => this.readProcessPackPreview(packId, input, projectId, context);
+    return this.transactionDepth ? read() : this.readSnapshot("Pack preflight", read);
+  }
+
+  private readProcessPackPreview(packId: string, input: ProcessPackInput, projectId: string, context?: ScenarioPreflightContext): ProcessPackPreview {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
     const manifest = getInternalReportPack(options.version);
-    const activeInstallation = this.getProcessPackInstallation(packId, project);
-    const installation = this.getProcessPackInstallation(packId, project, options.version);
+    const { activeInstallation, history } = this.getProcessPackState(packId, project);
+    const installation = history.find(entry => entry.manifest.version === options.version)?.installation ?? null;
     const changes = processPackChanges(activeInstallation ? getInternalReportPack(activeInstallation.version) : null, manifest, activeInstallation, options, installation);
     if (installation) {
       if (installation.manifestSha256 !== options.manifestSha256 || installation.model !== options.model
         || (options.version !== 1 && JSON.stringify([...installation.knowledgeCollectionIds].sort()) !== JSON.stringify(options.knowledgeCollectionIds))) {
         throw new Error("Пакет уже установлен с другой конфигурацией. Откройте установленный процесс; повторная установка не перезаписывает его.");
       }
-      const preflight = this.preflightProcess(installation.processId, { version: installation.processVersion, knowledgeCollectionIds: installation.knowledgeCollectionIds }, project, context);
-      if (!preflight) throw new Error("Установленный процесс удалён. Восстановите процесс из резервной копии проекта.");
-      return { manifest, installation, preflight, activeInstallation, changes,
+      const resources = readPackResources(this.db, project, { manifest, installation });
+      const installedDefinition = resources.inspection;
+      if (!resources.graph) {
+        const preflight = blockedPackDefinition({ manifest, installation }, installedDefinition.issues);
+        return { manifest, installation, installedDefinition, preflight, activeInstallation, changes };
+      }
+      const preflight = this.evaluateScenario(installation.processId, installation.processVersion, resources.graph,
+        { version: installation.processVersion, knowledgeCollectionIds: installation.knowledgeCollectionIds }, project, context, resources.agents);
+      return { manifest, installation, installedDefinition, preflight, activeInstallation, changes,
         ...(this.hasReportExample(project, installation) ? { example: "requests-csv.v1" as const } : {}) };
     }
     const agents = Object.fromEntries(manifest.roles.map((role) => [role.id, {
@@ -11839,10 +11855,13 @@ export class AgatStore {
   installProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview & { created: boolean } {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.packWrite(() => {
       // Serialize installations for a project, including concurrent PostgreSQL requests.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
-      if (this.getProcessPackInstallation(packId, project, options.version)) return { ...this.preflightProcessPack(packId, options, project, context), created: false };
+      const { history, activeInstallation } = this.getProcessPackState(packId, project);
+      if (history.some(entry => entry.manifest.version === options.version)) {
+        return { ...this.preflightProcessPack(packId, options, project, context), created: false };
+      }
       const manifest = getInternalReportPack(options.version);
       if (options.version !== 1) {
         for (const id of options.knowledgeCollectionIds!) {
@@ -11866,7 +11885,7 @@ export class AgatStore {
       const installation: ProcessPackInstallation = { packId, version: manifest.version, manifestSha256: manifest.manifestSha256, model: options.model,
         processId: String(process.id), processVersion: Number(published.publishedVersion), agentIds, knowledgeCollectionIds, installedAt: nowIso() };
       this.recordProcessPackHistory(installation, project);
-      if (!this.getProcessPackInstallation(packId, project)) {
+      if (!activeInstallation) {
         this.db.prepare("INSERT INTO process_pack_installations(project_id, pack_id, installation_json) VALUES (?, ?, ?)").run(project, packId, JSON.stringify(installation));
       }
       this.addEvent(null, null, null, "info", "process.pack.installed", `Установлен пакет «${manifest.name}» v${manifest.version}`, { projectId: project, ...installation });
@@ -11877,19 +11896,28 @@ export class AgatStore {
   activateProcessPack(packId: string, input: ProcessPackActivation, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
     const project = this.requireProject(projectId);
     if (!input || typeof input !== "object" || Array.isArray(input) || !Number.isInteger(input.version)
-      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256"].includes(key))
-      || (input.expectedActiveManifestSha256 !== null && !/^[a-f0-9]{64}$/.test(String(input.expectedActiveManifestSha256)))) throw new Error("Укажите версию и ожидаемый manifest активной установки");
-    return this.transaction(() => {
+      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256", "expectedDefinitionSha256"].includes(key))
+      || (input.expectedDefinitionSha256 !== undefined && (typeof input.expectedDefinitionSha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedDefinitionSha256)))
+      || (input.expectedActiveManifestSha256 !== null && (typeof input.expectedActiveManifestSha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedActiveManifestSha256)))) throw new Error("Укажите версию и ожидаемый manifest активной установки");
+    return this.packWrite(() => {
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
-      const installation = this.getProcessPackInstallation(packId, project, input.version);
+      const { activeInstallation: active, history } = this.getProcessPackState(packId, project);
+      const installation = history.find(entry => entry.manifest.version === input.version)?.installation;
       if (!installation || installation.manifestSha256 !== input.manifestSha256) throw new Error("Установленная версия пакета с таким manifest не найдена");
-      const active = this.getProcessPackInstallation(packId, project);
       const options: ProcessPackInput = { version: installation.version, manifestSha256: installation.manifestSha256, model: installation.model,
         ...(installation.version !== 1 ? { knowledgeCollectionIds: installation.knowledgeCollectionIds } : {}) };
       const preview = this.preflightProcessPack(packId, options, project, context);
       if (active?.manifestSha256 === installation.manifestSha256) return preview;
       if ((active?.manifestSha256 ?? null) !== input.expectedActiveManifestSha256) throw new Error("Активная версия изменилась. Повторите проверку различий перед переключением.");
       if (!preview.preflight.queueable) throw new ScenarioPreflightError(preview.preflight);
+      const expected = preview.installedDefinition?.definitionSha256;
+      if (!expected || (input.expectedDefinitionSha256 !== undefined && input.expectedDefinitionSha256 !== expected)
+        || !holdPackDefinition(this.db, project, { manifest: preview.manifest, installation }, expected)
+        || !this.holdProcessKnowledge(project, installation.knowledgeCollectionIds)) {
+        throw new BusinessReportDecisionError("pack_changed", "Состав пакета изменён или обновляется. Повторите проверку перед переключением.", 409);
+      }
       if (active) this.recordProcessPackHistory(active, project);
       this.recordProcessPackHistory(installation, project);
       this.db.prepare(`INSERT INTO process_pack_installations(project_id, pack_id, installation_json) VALUES (?, ?, ?)
@@ -11897,8 +11925,11 @@ export class AgatStore {
       this.addEvent(null, null, null, "info", "process.pack.activated", "Изменена активная версия пакета", {
         projectId: project, packId, fromVersion: active?.version ?? null, fromManifestSha256: active?.manifestSha256 ?? null,
         toVersion: installation.version, toManifestSha256: installation.manifestSha256, processId: installation.processId,
+        definitionSha256: expected,
       });
-      return this.preflightProcessPack(packId, options, project, context);
+      const result = this.preflightProcessPack(packId, options, project, context);
+      if (!result.preflight.queueable) throw new ScenarioPreflightError(result.preflight);
+      return result;
     });
   }
 
@@ -12137,7 +12168,12 @@ export class AgatStore {
         }
       }
     }
-    try { this.assertProjectQueueCapacity(project); }
+    try {
+      // The pack preview reads quota from its snapshot. Actual submissions
+      // still serialize on the project row and repeat the quota check.
+      if (previewAgents.length) this.checkQueueCapacity(project, projectRow, 1);
+      else this.assertProjectQueueCapacity(project);
+    }
     catch (error) { add("queue_capacity", "capacity", "queue", (error as Error).message, "fleet", { projectId: project, section: "policy" }, "Проверить квоту и размещение проекта"); }
     const active = this.db.prepare(`SELECT (SELECT COUNT(*) FROM stages WHERE status = 'running') + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running') AS global_count,
       (SELECT COUNT(*) FROM stages s JOIN runs r ON r.id = s.run_id WHERE s.status = 'running' AND r.project_id = ?) + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running' AND project_id = ?) AS project_count`).get(project, project) as Row;
@@ -12271,7 +12307,7 @@ export class AgatStore {
 
   /** Serialize process admission with changes that could strand the new run.
    * The caller holds a write transaction. Read-only previews take no such locks. */
-  private preflightProcessWrite(processId: string, version: number, project: string, ids: string[], context?: ScenarioPreflightContext) {
+  private holdProcessKnowledge(project: string, ids: string[]): boolean {
     let busy = false;
     if (ids.length && this.stateStoreDriver === "postgresql") {
       this.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE").get(project);
@@ -12294,6 +12330,11 @@ export class AgatStore {
         busy = Number(row.held) !== Number(row.needed);
       }
     }
+    return !busy;
+  }
+
+  private preflightProcessWrite(processId: string, version: number, project: string, ids: string[], context?: ScenarioPreflightContext) {
+    const busy = !this.holdProcessKnowledge(project, ids);
     const result = this.preflightProcess(processId, { version, knowledgeCollectionIds: ids }, project, context)!;
     if (busy && !result.blockers.some(item => item.code.startsWith("knowledge_missing:"))) {
       throw new ScenarioPreflightError({ ...result, runnableNow: false, queueable: false, blockers: [{
@@ -14188,7 +14229,7 @@ export class AgatStore {
       || knowledge.groups.length !== 1 || knowledge.groups[0]!.collectionIds.length !== 1
       || typeof candidate.run_input !== "string" || !candidate.run_input.trim()
       || typeof candidate.stage_input !== "string") return;
-    const pack = this.getProcessPackInstallation("internal-report", String(candidate.project_id), 1);
+    const pack = this.getProcessPackHint("internal-report", String(candidate.project_id), 1);
     if (!pack || pack.packId !== "internal-report" || pack.version !== 1 || pack.processId !== candidate.instance_process_id
       || pack.processVersion !== Number(candidate.instance_process_version) || pack.agentIds?.[node] !== snapshot.id
       || pack.model !== snapshot.model || pack.knowledgeCollectionIds?.length !== 1
@@ -20498,6 +20539,10 @@ export class AgatStore {
   }
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
+
+  // A waiter must see a new pointer or receipt after the project lock.
+  // A caught failure inside an outer transaction must still roll back.
+  packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
   // On PostgreSQL the server keeps a stable snapshot without locking all
   // document rows while the coordinator is assembling a multi-query response.

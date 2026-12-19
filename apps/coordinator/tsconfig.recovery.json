@@ -7,6 +7,9 @@
     "checkJs": true
   },
   "include": [
+    "test/process-pack-switch.test.ts",
+    "test/process-pack-definition.test.ts",
+    "test/process-pack-history.test.ts",
     "test/business-report-study-summary.test.ts",
     "../../scripts/summarize-report-study.ts",
     "test/business-report-study-log.test.ts",
