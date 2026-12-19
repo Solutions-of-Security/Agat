@@ -1103,6 +1103,7 @@ export interface A2ARemoteAuthMaterial {
 }
 
 export interface A2AOutboundInvocationInput {
+  expectedUpdatedAt?: string;
   message: A2AMessage;
   configuration?: A2ASendMessageRequest["configuration"];
   metadata?: Record<string, unknown>;

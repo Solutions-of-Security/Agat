@@ -439,11 +439,14 @@ export const api = {
     const query = updatedAt === undefined ? "" : "?expectedUpdatedAt=" + encodeURIComponent(updatedAt);
     return request<void>(`/a2a/remotes/${encodeURIComponent(remoteId)}${query}`, { method: "DELETE" });
   },
-  invokeA2ARemote: (remoteId: string, payload: InvokeA2ARemoteRequest) =>
-    request<A2AOutboundInvocationResponse>(`/a2a/remotes/${encodeURIComponent(remoteId)}/message:send`, {
-      method: "POST",
+  directA2AReceipt: (remoteId: string, messageId: string, signal: AbortSignal) =>
+    requestAction<A2AOutboundTaskSummary>(`/a2a/remotes/${encodeURIComponent(remoteId)}/outbound-messages/${encodeURIComponent(messageId)}`,
+      { signal, attemptTimeoutMs: 15_000 }),
+  invokeA2ARemote: (remoteId: string, payload: InvokeA2ARemoteRequest, signal: AbortSignal) =>
+    requestAction<A2AOutboundInvocationResponse>(`/a2a/remotes/${encodeURIComponent(remoteId)}/message:send`, {
+      method: "POST", signal, attemptTimeoutMs: 130_000,
       body: JSON.stringify(payload),
-    }),
+    }, false),
   evals: (signal?: AbortSignal) => request<EvalSnapshot>("/evals", { signal }),
   evalExperiment: (experimentId: string, signal?: AbortSignal) =>
     request<GoldenEvalExperiment>(`/evals/experiments/${encodeURIComponent(experimentId)}`, { signal }),

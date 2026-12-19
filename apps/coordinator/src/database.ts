@@ -516,8 +516,13 @@ export class McpCallConflict extends Error {
 }
 
 export class A2AOutboundConflict extends Error {
-  constructor(message: string, readonly outboundTaskId?: string) {
+  constructor(message: string, readonly outboundTaskId?: string, readonly code = "A2A_OUTBOUND_CONFLICT") {
     super(message);
+  }
+
+  static registrationChanged() {
+    return new A2AOutboundConflict("Настройки A2A изменились до отправки. Откройте форму заново.",
+      undefined, "A2A_REGISTRATION_CHANGED");
   }
 }
 
@@ -8043,7 +8048,7 @@ export class AgatStore {
       if (!this.db.prepare(`SELECT id FROM a2a_remotes
         WHERE project_id = ? AND id = ? AND enabled = 1 AND updated_at = ?` + lock)
         .get(remote.projectId, remote.id, remote.updatedAt)) {
-        throw new A2AOutboundConflict("Настройки A2A изменились до отправки");
+        throw A2AOutboundConflict.registrationChanged();
       }
       return String(this.insertA2AOutboundTask(remote, request, null, actor, delegated).id);
     }, "read_committed");
@@ -8300,6 +8305,13 @@ export class AgatStore {
            t.trace_id, t.delegated, t.actor_display, t.created_at, t.updated_at, r.name AS remote_name
     FROM a2a_outbound_tasks t
     JOIN a2a_remotes r ON r.id = t.remote_id AND r.project_id = t.project_id`;
+
+  getDirectA2AReceipt(remoteId: string, messageId: string, projectId: string) {
+    const row = this.db.prepare(`${AgatStore.outboundTaskSummarySql}
+      WHERE t.remote_id = ? AND t.client_message_id = ? AND t.project_id = ?`)
+      .get(remoteId, messageId, normalizeProjectId(projectId)) as Row | undefined;
+    return row ? { ...this.a2aOutboundTaskDto(row), remoteName: row.remote_name } : null;
+  }
 
   getA2AOutboundTask(id: string, projectId = "default"): Record<string, unknown> | null {
     const row = this.db.prepare(`

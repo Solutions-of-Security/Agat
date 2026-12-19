@@ -421,16 +421,41 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(store.listRecentA2AOutboundTasks().length, 4);
     assert.doesNotMatch(JSON.stringify(store.listRecentA2AOutboundTasks()), /private-/);
     const earlier = store.listRecentA2AOutboundTasks().find(row => row.clientMessageId === "lost")!;
-    store.db.prepare("UPDATE a2a_outbound_tasks SET updated_at=? WHERE id=?")
-      .run("2025-01-01T00:00:00.000Z", String(earlier.id));
+    const formId = "6d4a53fb-54ee-4835-8555-e8feda7d22c3";
+    const byMessage = url + "/outbound-messages/" + formId;
+    assert.equal((await fetch(byMessage)).status, 404);
+    assert.equal((await fetch(url + "/outbound-messages/invalid")).status, 400);
+    const fromForm = await send(formId);
+    assert.equal(fromForm.status,200);
+    const accepted = (await fromForm.json() as {outboundTask:{id:string}}).outboundTask;
+    store.db.prepare("UPDATE a2a_outbound_tasks SET updated_at=? WHERE id IN (?,?)")
+      .run("2025-01-01T00:00:00.000Z", String(earlier.id), accepted.id);
     for (let i = 0; i < 101; i++) store.recordA2AOutboundTask(live, {message:{messageId:"later-"+i}},
       {task:{id:"task-"+i,status:{state:"TASK_STATE_COMPLETED"}}}, {subject:"test",display:"Test"}, false);
     assert.equal(store.listRecentA2AOutboundTasks().some(row=>row.id===earlier.id), false);
     const retried = await send("lost");
     assert.equal(retried.status, 409);
-    assert.equal((await retried.json() as {outboundTaskId:string}).outboundTaskId, earlier.id);
-    assert.equal(observed.length, 4);
+    const conflict = await retried.json() as {code:string,outboundTaskId:string};
+    assert.equal(conflict.code,"A2A_OUTBOUND_CONFLICT");
+    assert.equal(conflict.outboundTaskId,earlier.id);
+    assert.equal(observed.length, 5);
+    assert.equal(store.listRecentA2AOutboundTasks().some(row => row.id === accepted.id),false);
+    const check = await fetch(byMessage);
+    assert.equal(check.status,200);
+    assert.match(check.headers.get("cache-control") ?? "",/no-store/);
+    const receipt = await check.text();
+    assert.doesNotMatch(receipt,/private-|blob|request_sha256/i);
+    assert.equal(JSON.parse(receipt).id,accepted.id);
+    assert.equal(JSON.parse(receipt).remoteId,live.id);
+    assert.equal(JSON.parse(receipt).clientMessageId,formId);
+    store.createProject({id:"elsewhere",name:"Other"});
+    assert.equal((await fetch(byMessage,{headers:{"x-agat-project-id":"elsewhere"}})).status,404);
+    assert.equal((await fetch(byMessage.replace(live.id,formId))).status,404);
     store.updateA2ARemote(live.id, { name: "Changed" });
+    const rejected = await fetch(url+"/message:send", {method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({expectedUpdatedAt:live.updatedAt,message:{messageId:"old",role:"ROLE_USER",parts:[{text:"test"}]}})});
+    assert.equal(rejected.status,409);
+    assert.equal((await rejected.json() as {code:string}).code,"A2A_REGISTRATION_CHANGED");
     assert.throws(() => store.reserveDirectA2A(live, {message:{messageId:"late"}}, {subject:"tester",display:"Test"}, false),
       /изменились/);
     const stale = "?expectedUpdatedAt=" + encodeURIComponent(live.updatedAt);
@@ -441,7 +466,8 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(store.getA2ARemoteConnection(live.id)?.enabled, true);
     assert.equal((await fetch(url, {method:"DELETE"})).status, 204);
     assert.equal((await send("another")).status, 404);
-    assert.equal(observed.length, 4);
+    assert.equal((await fetch(byMessage)).status, 200);
+    assert.equal(observed.length, 5);
     assert.equal(store.getA2AOutboundTask(String(earlier.id))?.state, "AGAT_OUTCOME_UNKNOWN");
   });
 

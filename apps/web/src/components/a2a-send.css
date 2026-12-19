@@ -1,0 +1,19 @@
+.a2a-send .a2a-form-note, .a2a-send .a2a-send__status { font-size: 14px; line-height: 1.5; }
+.a2a-send .dialog-actions { flex-wrap: wrap; }
+.a2a-send > header > div { min-width: 0; overflow-wrap: anywhere; }
+.a2a-send .a2a-send__status {
+  display: grid;
+  gap: 6px;
+  padding: 14px;
+  color: var(--text);
+  background: rgb(36 120 129 / 5%);
+  border-inline-start: 3px solid var(--cyan);
+  overflow-wrap: anywhere;
+}
+.a2a-send__status p { margin: 0; }
+.a2a-send__status span { margin-top: 4px; color: var(--muted-strong); }
+.a2a-send__status code { font-size: 13px; }
+.a2a-send__status a { justify-self: start; color: var(--cyan); text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 560px) {
+  .a2a-send .dialog-actions .button { flex: 1 1 auto; min-height: 42px; }
+}

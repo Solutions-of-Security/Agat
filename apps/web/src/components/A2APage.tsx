@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { api, ApiError } from "../lib/api";
 import { outboundTaskRoute } from "../navigation";
 import { A2AReceipt, stateCopy } from "./A2AReceipt";
+import { A2ASendDialog } from "./A2ASendDialog";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -241,8 +242,11 @@ function A2ARegistry({
   const [snapshot, setSnapshot] = useState<A2ASnapshot | null>(null);
   const [editor, setEditor] = useState<{ endpointId: string | null; form: EndpointForm } | null>(null);
   const [remoteEditor, setRemoteEditor] = useState<RemoteForm | null>(null);
-  const [invokeRemote, setInvokeRemote] = useState<{ remote: A2ARemote; input: string } | null>(null);
-  const [invokeResult, setInvokeResult] = useState<string | null>(null);
+  const [invokeRemote, setInvokeRemote] = useState<A2ARemote | null>(null);
+  const previousMessages = useRef(new Map<string, string>());
+  const mayInvoke = (remote: A2ARemote) => canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate);
+  const canSend = (remote: A2ARemote) => mayInvoke(remote) && !!snapshot?.outboundEnabled &&
+    snapshot.remotes.some(current => current.id === remote.id && current.enabled && current.updatedAt === remote.updatedAt);
   const [secret, setSecret] = useState<A2AEndpointSecret | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -351,34 +355,6 @@ function A2ARegistry({
       await mutate(`remote-delete:${remote.id}`, () => api.deleteA2ARemote(remote.id, remote.updatedAt));
     } catch {
       // Ошибка показана на странице.
-    }
-  }
-
-  async function sendRemote(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!invokeRemote || !invokeRemote.input.trim()) return;
-    setBusyKey(`invoke:${invokeRemote.remote.id}`);
-    setError(null);
-    setInvokeResult(null);
-    try {
-      const result = await api.invokeA2ARemote(invokeRemote.remote.id, {
-        message: {
-          messageId: crypto.randomUUID(),
-          role: "ROLE_USER",
-          parts: [{ text: invokeRemote.input.trim(), mediaType: "text/plain" }],
-        },
-        configuration: {
-          acceptedOutputModes: invokeRemote.remote.outputModes,
-          historyLength: 1,
-          returnImmediately: true,
-        },
-      });
-      setInvokeResult(JSON.stringify(result.response, null, 2));
-      await Promise.all([load(), onChanged()]);
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Outbound A2A вызов завершился ошибкой");
-    } finally {
-      setBusyKey(null);
     }
   }
 
@@ -538,7 +514,11 @@ function A2ARegistry({
               </div>
               <span className={`a2a-live${remote.enabled ? " is-online" : ""}`}><i />{remote.enabled ? "ready" : "disabled"}</span>
               <div className="a2a-endpoint__actions">
-                {canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate) ? <button className="button button--secondary" type="button" disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => { setInvokeResult(null); setInvokeRemote({ remote, input: "" }); }}><Icon name="publish" size={14} />Invoke</button> : null}
+                {previousMessages.current.has(remote.id) && !canSend(remote)
+                  ? <button className="button button--secondary" type="button" onClick={() => setInvokeRemote(remote)}>Сверить отправку</button>
+                  : mayInvoke(remote) && <button className="button button--secondary" type="button"
+                    disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => setInvokeRemote(remote)}>
+                    <Icon name="publish" size={14} />Invoke</button>}
                 {canDesign ? <button className="icon-button" type="button" aria-label={remote.enabled ? "Выключить peer" : "Включить peer"} onClick={() => void toggleRemote(remote)}><Icon name={remote.enabled ? "close" : "play"} size={15} /></button> : null}
                 {canDesign ? <button className="icon-button" type="button" aria-label="Удалить подключение A2A" onClick={() => void removeRemote(remote)}><Icon name="trash" size={15} /></button> : null}
               </div>
@@ -634,18 +614,15 @@ function A2ARegistry({
         </div>
       </ModalLayer> : null}
 
-      {invokeRemote ? <ModalLayer className="eval-modal" labelledBy="a2a-invoke-title" onClose={() => { setInvokeRemote(null); setInvokeResult(null); }}>
-        <div className="eval-modal__surface a2a-editor a2a-invoke">
-          <header><div><h2 id="a2a-invoke-title">Invoke {invokeRemote.remote.name}</h2><p>{invokeRemote.remote.skillId} · {invokeRemote.remote.authMode === "oauth2_token_exchange" ? "delegated OAuth" : invokeRemote.remote.authMode}</p></div><button className="icon-button" type="button" aria-label="Закрыть" onClick={() => { setInvokeRemote(null); setInvokeResult(null); }}><Icon name="close" /></button></header>
-          <form className="eval-form" onSubmit={sendRemote}>
-            <label className="field"><span>Message</span><textarea required autoFocus maxLength={100_000} rows={7} placeholder="Задача для внешнего агента" value={invokeRemote.input} onChange={(event) => setInvokeRemote({ ...invokeRemote, input: event.target.value })} /></label>
-            <p className="a2a-form-note"><Icon name="shield" size={15} />В audit и task mirror сохраняются correlation и состояние, но не delegated token и не transport credentials.</p>
-            {invokeResult ? <label className="field a2a-invoke-result"><span>Нормализованный A2A response</span><textarea readOnly rows={12} value={invokeResult} /></label> : null}
-            {error ? <p className="form-error" role="alert">{error}</p> : null}
-            <div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => { setInvokeRemote(null); setInvokeResult(null); }}>Закрыть</button><button className="button button--primary" type="submit" disabled={busyKey === `invoke:${invokeRemote.remote.id}` || !invokeRemote.input.trim()}>{busyKey === `invoke:${invokeRemote.remote.id}` ? "Вызываем…" : "Отправить"}</button></div>
-          </form>
-        </div>
-      </ModalLayer> : null}
+      {invokeRemote && <A2ASendDialog key={invokeRemote.id} remote={invokeRemote}
+        canSend={canSend(invokeRemote)} previous={previousMessages.current.get(invokeRemote.id)}
+        remember={id => {
+          if (id) previousMessages.current.set(invokeRemote.id, id);
+          else previousMessages.current.delete(invokeRemote.id);
+        }}
+        onClose={() => setInvokeRemote(null)}
+        onRecorded={() => { void load(); void onChanged().catch(() => {}); }}
+      />}
 
       {secret ? <ModalLayer className="eval-modal" labelledBy="a2a-secret-title" onClose={() => setSecret(null)}>
         <div className="eval-modal__surface a2a-secret"><header><div><h2 id="a2a-secret-title">Сохраните bearer token</h2><p>После закрытия АГАТ больше не покажет его целиком</p></div><Icon name="shield" size={23} /></header><div><p>Передайте token только доверенному A2A client по защищённому каналу. В базе хранится SHA-256 hash.</p><textarea readOnly rows={3} value={secret.accessToken} aria-label="Новый A2A bearer token" /><button className="button button--primary" type="button" onClick={() => void copyValue("secret", secret.accessToken)}><Icon name={copied === "secret" ? "check" : "publish"} size={16} />{copied === "secret" ? "Token скопирован" : "Скопировать token"}</button></div><footer><button className="button button--secondary" type="button" onClick={() => setSecret(null)}>Я сохранил token</button></footer></div>

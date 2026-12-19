@@ -2175,6 +2175,7 @@ export interface UpdateA2ARemoteRequest {
 }
 
 export interface InvokeA2ARemoteRequest {
+  expectedUpdatedAt?: string;
   message: {
     messageId: string;
     contextId?: string;

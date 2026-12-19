@@ -3810,8 +3810,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           AGAT_MODEL_ENDPOINTS:origin+"/agent"})));
       const headers = {"content-type":"application/json","x-agat-admin-token":token,"x-agat-project-id":project};
       const path = (n:number) => "http://127.0.0.1:" + children[n]!.port + "/api/v1/a2a/remotes/" + id;
+      const messageId = randomUUID();
       const send = (n:number) => fetch(path(n) + "/message:send", {method:"POST", headers, signal:AbortSignal.timeout(20_000),
-        body:JSON.stringify({message:{messageId:"same",role:"ROLE_USER",parts:[{text:"fixture"}]}})});
+        body:JSON.stringify({message:{messageId,role:"ROLE_USER",parts:[{text:"fixture"}]}})});
       const requests = [send(0), send(1)];
       const duplicate = await Promise.race(requests);
       assert.equal(duplicate.status, 409);
@@ -3821,12 +3822,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(pending[0]!.state, "AGAT_OUTCOME_UNKNOWN");
       assert.equal((await fetch(path(1), {method:"DELETE", headers})).status, 204);
       assert.equal(owner.getA2ARemoteConnection(String(id),project)?.enabled,false);
+      for (const n of [0, 1]) {
+        const result = await fetch(path(n)+"/outbound-messages/"+messageId,{headers});
+        assert.equal(result.status,200);
+        assert.deepEqual(await result.json(),pending[0]);
+      }
       finish();
       const replies = await Promise.all(requests);
       assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
       const task = owner.getA2AOutboundTask(String(pending[0]!.id),project)!;
       assert.equal(task.state,"TASK_STATE_SUBMITTED");
       assert.equal(task.remoteTaskId,"external");
+      for (const n of [0, 1]) {
+        const result = await fetch(path(n)+"/outbound-messages/"+messageId,{headers});
+        assert.equal(result.status,200);
+        assert.deepEqual(await result.json(),task);
+      }
       assert.equal(task.contextId,"remote-context");
       assert.equal((await send(1)).status,404);
       assert.equal(sends,1);
