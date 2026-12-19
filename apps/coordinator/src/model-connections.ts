@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS model_calls (
   UNIQUE(stage_id)
 );
 CREATE INDEX IF NOT EXISTS idx_model_calls_project ON model_calls(project_id, connection_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_model_calls_history ON model_calls(project_id, connection_id, created_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS model_audit (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), target TEXT NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL

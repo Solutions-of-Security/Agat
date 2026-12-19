@@ -141,6 +141,17 @@ export function connectionUsage(store: AgatStore, project: string, query: UsageQ
   return store.connectionRead(() => readUsage(store, project, query));
 }
 
+// Both columns are non-null. Seek the same tuple used by the index, even
+// when many calls share a creation timestamp.
+export function connectionHistorySql(kind: Kind, continuation: boolean) {
+  const { calls, field } = sources[kind];
+  const details = kind === "a2a" ? "c.state AS status" : "c.status, r.id AS run_id" + (kind === "model" ? ", c.revision" : "");
+  const join = kind === "a2a" ? "" : "LEFT JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id";
+  const filter = continuation ? " AND (c.created_at, c.id) < (?, ?)" : "";
+  return `SELECT c.id, c.created_at, ${details} FROM ${calls} c ${join}
+    WHERE c.project_id = ? AND c.${field} = ?${filter} ORDER BY c.created_at DESC, c.id DESC LIMIT ?`;
+}
+
 function readUsage(store: AgatStore, project: string, query: UsageQuery) {
   const { kind, id, section, after } = query;
   const { table, calls, field } = sources[kind];
@@ -149,17 +160,12 @@ function readUsage(store: AgatStore, project: string, query: UsageQuery) {
 
   const args = [project, id];
   const where = `c.project_id = ? AND c.${field} = ?`;
-  let filter = "";
   if (after) {
     const cursor = store.db.prepare(`SELECT c.created_at FROM ${calls} c WHERE ${where} AND c.id = ?`).get(...args, after);
     if (!cursor) return "invalid-cursor";
-    filter = " AND (c.created_at < ? OR (c.created_at = ? AND c.id < ?))";
-    args.push(String(cursor.created_at), String(cursor.created_at), after);
+    args.push(String(cursor.created_at), after);
   }
-  const details = kind === "a2a" ? "c.state AS status" : "c.status, r.id AS run_id" + (kind === "model" ? ", c.revision" : "");
-  const join = kind === "a2a" ? "" : "LEFT JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id";
-  const rows = store.db.prepare(`SELECT c.id, c.created_at, ${details} FROM ${calls} c ${join}
-    WHERE ${where}${filter} ORDER BY c.created_at DESC, c.id DESC LIMIT ?`).all(...args, pageSize + 1);
+  const rows = store.db.prepare(connectionHistorySql(kind, !!after)).all(...args, pageSize + 1);
   return page(rows.map(row => {
     const status = String(row.status);
     const common = { id: String(row.id), createdAt: String(row.created_at) };
