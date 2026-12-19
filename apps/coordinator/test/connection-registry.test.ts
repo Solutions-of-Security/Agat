@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test, { type TestContext } from "node:test";
+import { connectionPage, connectionQuery } from "../src/connection-registry.js";
+import { loadConfig } from "../src/config.js";
+import { AgatStore } from "../src/database.js";
+import { createCoordinatorServer } from "../src/server.js";
+import { close, listen, programmaticFixture } from "./helpers/programmatic-access.js";
+
+const channels = { mcpEnabled: true, a2aEnabled: true, a2aOutboundEnabled: true };
+const endpoint = "https://peer.invalid/a2a";
+function fixture(t: TestContext) {
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: randomUUID(),
+    modelEndpoints: ["https://openrouter.ai/api/v1", endpoint],
+    modelA2APolicy: { allowLoopback: false, timeoutMs: 1000, maxResponseBytes: 200000 } });
+  t.after(() => store.close());
+  store.createProject({id: "other", name: "Other"});
+  const bind = (name: string, project = "default") => store.modelConnections.create(project, {
+    provider: "openrouter", name, model: "demo/text", upstream: "fixture", apiKey: "test-private-value",
+    inputMicros: 1, outputMicros: 2, budgetMicros: 1000,
+  }, "admin");
+  const card = {name: "Remote", description: "private-description", agentCardUrl: "https://peer.invalid/card",
+    interfaceUrl: endpoint, protocolVersion: "1.0", tenant: null, skillId: "review", skillName: "Review",
+    inputModes: ["text/plain"], outputModes: ["text/plain"], capabilities: {streaming:false,pushNotifications:false},
+    cardSha256: "e".repeat(64)};
+  function add(project: string) {
+    const model = bind("Review", project);
+    const remote = store.createA2ARemote({agentCardUrl: card.agentCardUrl,
+      auth: {mode: "bearer", bearerToken: "synthetic-private-token"}}, card, project);
+    const mcp = store.createMcpServer({name:"Reports",namespace:"reports",endpoint:"https://tool.invalid/data"}, project);
+    return { model, remote, mcp };
+  }
+  return { store, bind, add, card };
+}
+
+test("the project directory reflects existing settings without returning endpoint, auth or catalog data", t => {
+  const {store,add,card} = fixture(t);
+  const {model,remote,mcp} = add("default");
+  const other = add("other");
+  const ref = store.modelConnections.create("default", {provider:"a2a",name:"External review",model:remote.id,
+    endpoint,upstream:card.cardSha256,priceMicros:10,budgetMicros:500}, "admin");
+  const page = () => connectionPage(store,"default",channels,{});
+  const {items,next} = page();
+  assert.equal(next,null);
+  assert.deepEqual(items.map(c=>c.kind),["model","model","a2a","mcp"]);
+  assert.deepEqual(new Set(items.map(c=>c.id)),new Set([model.id,ref.id,remote.id,mcp.id]));
+  assert.equal(items.find(c=>c.id===ref.id && c.kind==="model")?.name,"External review");
+  const direct=items.find(c=>c.id===model.id)!;
+  assert.deepEqual(direct,{kind:"model",id:model.id,name:model.name,model:model.model,provider:model.provider,
+    reference:model.reference,revision:1,updatedAt:model.updatedAt,enabled:true,channelEnabled:true});
+  assert.deepEqual(items[2],{kind:"a2a",id:remote.id,name:remote.name,skillId:"review",
+    updatedAt:remote.updatedAt,enabled:true,channelEnabled:true});
+  assert.deepEqual(items[3],{kind:"mcp",id:mcp.id,name:mcp.name,namespace:"reports",transport:"http",
+    updatedAt:mcp.updatedAt,settingsRevision:mcp.settingsRevision,enabled:true,channelEnabled:true});
+  const json = JSON.stringify(items);
+  assert.doesNotMatch(json,/private|https:|tool\.invalid|peer\.invalid|auth|token|credential|secret|catalog|key/i);
+  for (const entry of Object.values(other)) assert.ok(!json.includes(String(entry.id)));
+  store.modelConnections.update("default",model.id,{revision:1,enabled:false},"admin");
+  store.updateMcpServer(String(mcp.id),{enabled:false});
+  store.updateA2ARemote(String(remote.id),{enabled:false});
+  const changed=page().items;
+  const edited=changed.find(c=>c.id===model.id)!;
+  assert.ok(edited.kind==="model" && edited.revision===2 && !edited.enabled);
+  assert.ok(changed[3]?.kind==="mcp" && !changed[3].enabled && changed[3].settingsRevision!==mcp.settingsRevision);
+  assert.equal(changed[2]?.enabled,false);
+  assert.ok(connectionPage(store,"other",channels,{}).items.every(c=>c.enabled));
+  const directOnly=connectionPage(store,"default",{...channels,a2aEnabled:false},{}).items;
+  assert.equal(directOnly.find(row=>row.id===ref.id)?.channelEnabled,false);
+  assert.equal(directOnly.find(row=>row.id===remote.id)?.channelEnabled,true);
+  assert.equal(directOnly.find(row=>row.id===model.id)?.channelEnabled,true);
+  const closed=connectionPage(store,"default",{...channels,mcpEnabled:false,a2aOutboundEnabled:false},{}).items;
+  assert.deepEqual(closed.filter(c=>c.channelEnabled).map(c=>c.id),[model.id]);
+  // The directory does not require decrypting a credential, even for an OAuth registration.
+  store.db.prepare("UPDATE a2a_remotes SET auth_mode='oauth2_token_exchange',auth_blob='unreadable' WHERE id=?").run(String(remote.id));
+  assert.deepEqual(page().items,changed);
+  store.modelConnections.allowlist.splice(0);
+  assert.ok(page().items.filter(row=>row.kind==="model").every(row=>!row.channelEnabled));
+});
+
+test("stable pagination keeps kind boundaries and never treats a cursor as a project selection", t=>{
+  const {store,bind,add}=fixture(t);
+  const {remote,mcp}=add("default");
+  const other=add("other");
+  for (let i=1;i<30;i++) bind("Binding "+i);
+  const first=connectionPage(store,"default",channels,{});
+  assert.equal(first.items.length,30);
+  assert.ok(first.next && first.items.every(c=>c.kind==="model"));
+  assert.deepEqual(first.items.map(c=>c.id),first.items.map(c=>c.id).sort());
+  const after=connectionQuery(new URLSearchParams({after:first.next}))!;
+  const last=connectionPage(store,"default",channels,after);
+  assert.deepEqual(last.items.map(c=>c.id),[remote.id,mcp.id]);
+  assert.equal(last.next,null);
+  const allowed=new Set(Object.values(other).map(c=>c.id));
+  assert.ok(connectionPage(store,"other",channels,after).items.every(c=>allowed.has(c.id)));
+  assert.equal(connectionPage(store,"default",channels,{kind:"model"}).next,null);
+  assert.equal(connectionQuery(new URLSearchParams({kind:"mcp",after:first.next})),null);
+  assert.deepEqual(connectionPage(store,"default",channels,{...after,kind:"model"}).items,[]);
+});
+
+test("every returned cursor works inside its kind and in the combined directory", t=>{
+  const {store,bind,card}=fixture(t);
+  const count=31;
+  for (let i=0;i<count;i++) {
+    bind("Binding "+i);
+    const peer={...card,agentCardUrl:card.agentCardUrl+"/"+i,name:"Agent "+i};
+    store.createA2ARemote({agentCardUrl:peer.agentCardUrl,auth:{mode:"none"}},peer);
+    store.createMcpServer({name:"Server "+i,namespace:"tools"+i,endpoint:"https://tools.invalid/"+i});
+  }
+  const read=(kind?:string)=>{
+    const params=new URLSearchParams(kind ? {kind} : {});
+    const ids:string[]=[], cursors:string[]=[];
+    for (;;) {
+      const parsed=connectionQuery(params);
+      assert.ok(parsed,params.toString());
+      const page=connectionPage(store,"default",channels,parsed);
+      ids.push(...page.items.map(item=>item.kind+"."+item.id));
+      if (page.next===null) break;
+      assert.equal(page.items.length,30);
+      assert.equal(page.next,ids.at(-1));
+      assert.ok(!cursors.includes(page.next) && cursors.length<4);
+      cursors.push(page.next);
+      params.set("after",page.next);
+    }
+    assert.equal(new Set(ids).size,ids.length);
+    return {ids,cursors};
+  };
+  const groups=["model","a2a","mcp"];
+  const pages=groups.map(kind=>{
+    const page=read(kind);
+    assert.equal(page.ids.length,count);
+    assert.equal(page.cursors.length,1);
+    assert.ok(page.ids.every(key=>key.startsWith(kind+".")));
+    return page;
+  });
+  const all=read();
+  assert.deepEqual(all.cursors.map(c=>c.split(".")[0]),groups);
+  assert.deepEqual(all.ids,pages.flatMap(p=>p.ids));
+});
+
+test("the directory accepts only authenticated project-scoped reads and strict filters", async t=>{
+  const {store,add}=fixture(t);
+  const {remote}=add("other");
+  const adminToken=randomUUID();
+  const server=createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port:0,authMode:"legacy",adminToken,
+    modelEndpoints:[],serveWeb:false,oidcEnabled:false,temporalEnabled:false,mcpEnabled:false,a2aEnabled:false,
+    a2aOutboundEnabled:false,sandboxEnabled:false,localWorkerLauncherEnabled:false},store);
+  const base=await listen(server);
+  try {
+    const get=async (query:string,token:string=adminToken,project="other")=>{
+      const r=await fetch(base+"/api/v1/connections"+query,{headers:{"x-agat-admin-token":token,"x-agat-project-id":project}});
+      return {status:r.status,text:await r.text()};
+    };
+    const rejected=await get("?kind=unknown","");
+    assert.ok([401,403].includes(rejected.status));
+    for (const bad of ["?kind=", "?kind=webhook", "?kind=model&kind=mcp", "?project=default",
+      "?after=", "?after=mcp.invalid", "?after=bad&after=also-bad", "?after=other."+remote.id]) {
+      assert.equal((await get(bad)).status,400,bad);
+    }
+    const result=await get("?kind=a2a");
+    assert.equal(result.status,200);
+    assert.deepEqual(JSON.parse(result.text),connectionPage(store,"other",{...channels,a2aOutboundEnabled:false},{kind:"a2a"}));
+    assert.equal(JSON.parse(result.text).items[0].id,remote.id);
+    assert.deepEqual(JSON.parse((await get("",adminToken,"default")).text),{items:[],next:null});
+  } finally { await close(server); }
+});
+
+test("the directory uses the same admin boundary as model settings", async t => {
+  const fixture=await programmaticFixture();
+  t.after(()=>fixture.cleanup());
+  const input={name:"Alpha tools",namespace:"tools",endpoint:"https://tools.invalid"};
+  fixture.store.createMcpServer(input,"alpha");
+  fixture.store.createMcpServer({...input,name:"Second project"},"beta");
+  for (const role of ["viewer","designer","operator","auditor"] as const) {
+    const r=await fixture.api(fixture.token(role),"/connections");
+    assert.equal(r.status,403,role);
+    assert.doesNotMatch(await r.text(),/Alpha tools|Second project/);
+  }
+  const r=await fixture.api(fixture.token("admin"),"/connections");
+  assert.equal(r.status,200);
+  const body=await r.text();
+  assert.match(body,/Alpha tools/);
+  assert.doesNotMatch(body,/Second project|tools\.invalid/);
+});
+
+test("a broken binding cannot leak configuration or hide other records", t=>{
+  const {store, add}=fixture(t);
+  const {model}=add("default");
+  for (const raw of ["private-not-json", JSON.stringify({provider:"other",model:"private-name"}),
+    JSON.stringify({provider:"openrouter",model:"x".repeat(161)}),
+    JSON.stringify({provider:"openrouter",model:"https://hidden.invalid"})]) {
+    store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?").run(raw,model.id);
+    const {items}=connectionPage(store,"default",channels,{});
+    assert.equal(items.length,3);
+    const row=items[0]!;
+    assert.ok(row.kind==="model" && row.id===model.id && row.provider===null && row.model===null && !row.channelEnabled);
+    assert.doesNotMatch(JSON.stringify(items),/private|hidden\.invalid/);
+  }
+});

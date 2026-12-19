@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/connection-registry.test.ts",
     "test/report-table-rules.test.ts",
     "test/knowledge-table-selection.test.ts",
     "test/model-reconciliation.test.ts",

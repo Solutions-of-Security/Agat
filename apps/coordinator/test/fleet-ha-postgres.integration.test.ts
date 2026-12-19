@@ -50,6 +50,7 @@ import { readUsageMetrics, reportUsageStart } from "../src/product-usage-store.j
 import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
+import { connectionPage } from "../src/connection-registry.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
   enterPostgresTenantScope,
@@ -1621,6 +1622,53 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       await child?.stop();
       first.close();
       fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it("limits the connection directory to the active project on either replica", () => {
+    const suffix = randomUUID().slice(0, 8);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-directory-"));
+    const endpoint = "http://127.0.0.1:11434";
+    const open = (side: string) => new AgatStore(":postgresql:", {
+      ...storeOptions("directory-" + side + suffix, root), modelEndpoints:[endpoint], credentialsKey: randomUUID(),
+    });
+    const writer = open("a"), reader = open("b");
+    const channels = {mcpEnabled:true, a2aEnabled:true, a2aOutboundEnabled:true};
+    try {
+      const project = "directory-" + suffix, other = "another-" + suffix;
+      for (const id of [project, other]) writer.createProject({id, name:id, homeRegion:cellRegion,
+        allowedRegions:[cellRegion], residencyDomain:cellResidencyDomain});
+      const create = (id:string) => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(id);
+        const c = writer.modelConnections.create(id,{name:"Local",provider:"ollama",endpoint,model:"text"},"admin");
+        const m = writer.createMcpServer({name:"Documents",namespace:"documents",endpoint:"https://tools.invalid"},id);
+        const card = {name:"Author",description:"fixture",agentCardUrl:"https://peer.invalid/card",
+          interfaceUrl:"https://peer.invalid/service",protocolVersion:"1.0",tenant:null,skillId:"draft",skillName:"Draft",
+          inputModes:["text/plain"],outputModes:["text/plain"],capabilities:{streaming:false,pushNotifications:false},
+          cardSha256:"a".repeat(64)};
+        const a = writer.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"bearer",bearerToken:"fixture-token"}},card,id);
+        return [c.id,String(a.id),String(m.id)];
+      });
+      const ids = create(project), foreign = create(other);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const rows = connectionPage(reader,project,channels,{}).items;
+        assert.deepEqual(rows.map(item=>item.id),ids);
+        assert.deepEqual(rows,connectionPage(writer,project,channels,{}).items);
+        assert.deepEqual(connectionPage(reader,other,channels,{}).items,[]);
+        writer.modelConnections.update(project,ids[0]!,{enabled:false,revision:1},"admin");
+        const edited = connectionPage(reader,project,channels,{kind:"model"}).items[0]!;
+        assert.ok(edited.kind==="model" && edited.revision===2 && !edited.enabled);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(other);
+        assert.deepEqual(connectionPage(reader,other,channels,{}).items.map(row=>row.id),foreign);
+        assert.deepEqual(connectionPage(reader,project,channels,{}).items,[]);
+      });
+    } finally {
+      reader.close();
+      writer.close();
+      fs.rmSync(root, { recursive:true, force:true });
     }
   });
 

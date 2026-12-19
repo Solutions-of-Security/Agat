@@ -326,7 +326,7 @@ function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool &
 }
 
 // Only operator-editable fields. Background discovery must not invalidate a form.
-function mcpSettingsRevision(row: Row): string {
+export function mcpSettingsRevision(row: Readonly<Record<string, unknown>>): string {
   return sha256Text(canonicalJson([
     row.id, row.project_id, row.name, row.namespace, row.transport, row.endpoint,
     row.credential_id, row.enabled, row.trust_annotations, row.allow_insecure_http,
