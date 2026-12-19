@@ -1424,7 +1424,7 @@ export function createCoordinatorServer(
         // A link can refer to a completed run beyond the overview window.
         // Keep the regular list and its counts unchanged.
         const linkedInstance = requested ? store.getProcessInstance(requested, auth.projectId) : undefined;
-        const reportPack = store.getProcessPackInstallation("internal-report", auth.projectId);
+        const reportPack = store.getProcessPackHint("internal-report", auth.projectId);
         const mcp = overview.mcp && typeof overview.mcp === "object" ? overview.mcp as Record<string, unknown> : {};
         json(response, 200, {
           ...overview,
@@ -2378,11 +2378,13 @@ export function createCoordinatorServer(
       if (request.method === "GET" && pathname === "/api/v1/process-packs") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         const manifest = getInternalReportPack();
+        const { history, activeInstallation } = store.getProcessPackState(manifest.id, auth.projectId);
+        const installed = (version: number) => history.find(item => item.manifest.version === version)?.installation ?? null;
         json(response, 200, {
           // Existing qualification clients explicitly consume the v1 catalog shape.
-          packs: [{ ...manifest, installation: store.getProcessPackInstallation(manifest.id, auth.projectId, 1) }],
-          releases: getProcessPackReleases().map((release) => ({ ...release, installation: store.getProcessPackInstallation(release.id, auth.projectId, release.version) })),
-          activeInstallation: store.getProcessPackInstallation(manifest.id, auth.projectId),
+          packs: [{ ...manifest, installation: installed(1) }],
+          releases: getProcessPackReleases().map((release) => ({ ...release, installation: installed(release.version) })),
+          activeInstallation,
           usageEnabled: reportUsageEnabled(auth),
         });
         return;
@@ -2393,7 +2395,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         const id = decodeURIComponent(packHistoryMatch[1]!);
         if (id !== getInternalReportPack().id) throw new HttpError(404, "Пакет не найден");
-        json(response, 200, { history: store.getProcessPackHistory(id, auth.projectId), activeInstallation: store.getProcessPackInstallation(id, auth.projectId) });
+        json(response, 200, store.getProcessPackState(id, auth.projectId));
         return;
       }
 

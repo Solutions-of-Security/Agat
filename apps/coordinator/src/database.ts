@@ -67,6 +67,7 @@ import { getProcessTemplateCatalog, instantiateCatalogTemplate } from "./process
 import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type PreparedSanitizationFiles } from "./preserved-file-output.js";
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
+import { processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
@@ -11734,36 +11735,35 @@ export class AgatStore {
     return { blockers, signatures, notices, blockedTools };
   }
 
-  getProcessPackInstallation(packId: string, projectId = "default", version?: number): ProcessPackInstallation | null {
+  getProcessPackState(packId: string, projectId = "default"): ProcessPackState {
     const project = this.requireProject(projectId);
-    if (version !== undefined) {
-      const historical = this.db.prepare("SELECT installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ? AND version = ?").get(project, packId, version) as Row | undefined;
-      if (historical) return parseJson<ProcessPackInstallation | null>(historical.installation_json, null);
+    const rows = this.db.prepare(`
+      SELECT CAST(version AS TEXT) AS version, manifest_json, installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ?
+      UNION ALL
+      SELECT NULL AS version, NULL AS manifest_json, installation_json FROM process_pack_installations WHERE project_id = ? AND pack_id = ?
+    `).all(project, packId, project, packId);
+    return processPackState(packId, rows);
+  }
+
+  getProcessPackInstallation(packId: string, projectId = "default", version?: number): ProcessPackInstallation | null {
+    const { activeInstallation, history } = this.getProcessPackState(packId, projectId);
+    return version === undefined ? activeInstallation : history.find(entry => entry.manifest.version === version)?.installation ?? null;
+  }
+
+  // Optional overview and retrieval hints must not block unrelated work.
+  // Installation, activation and new report starts always use the strict read.
+  getProcessPackHint(packId: string, projectId: string, version?: number): ProcessPackInstallation | null {
+    try {
+      const pack = this.getProcessPackInstallation(packId, projectId, version);
+      return pack && isBinding(pack.model) ? null : pack;
+    } catch (error) {
+      if (error instanceof ProcessPackHistoryError) return null;
+      throw error;
     }
-    const row = this.db.prepare("SELECT installation_json FROM process_pack_installations WHERE project_id = ? AND pack_id = ?").get(project, packId) as Row | undefined;
-    const active = row ? parseJson<ProcessPackInstallation | null>(row.installation_json, null) : null;
-    return version === undefined || active?.version === version ? active : null;
   }
 
   getProcessPackHistory(packId: string, projectId = "default"): ProcessPackHistoryEntry[] {
-    const project = this.requireProject(projectId);
-    const rows = this.db.prepare("SELECT manifest_json, installation_json FROM process_pack_history WHERE project_id = ? AND pack_id = ? ORDER BY version DESC").all(project, packId) as Row[];
-    const entries = rows.map((row) => {
-      const manifest = JSON.parse(String(row.manifest_json)) as ProcessPackHistoryEntry["manifest"];
-      const installation = JSON.parse(String(row.installation_json)) as ProcessPackInstallation;
-      const { manifestSha256, ...content } = manifest;
-      if (manifestSha256 !== installation.manifestSha256 || manifest.id !== packId || manifest.version !== installation.version
-        || createHash("sha256").update(JSON.stringify(content)).digest("hex") !== manifestSha256) throw new Error("История пакета повреждена");
-      return { manifest, installation };
-    });
-    // Legacy v1 rows are visible without a write during GET/preflight. Snapshot them before activation changes the pointer.
-    const active = this.getProcessPackInstallation(packId, project);
-    if (active && !entries.some((entry) => entry.installation.version === active.version)) {
-      const manifest = getInternalReportPack(active.version);
-      if (manifest.manifestSha256 !== active.manifestSha256) throw new Error("Исторический manifest пакета недоступен");
-      entries.push({ manifest, installation: active });
-    }
-    return entries.sort((a, b) => b.installation.version - a.installation.version);
+    return this.getProcessPackState(packId, projectId).history;
   }
 
   private recordProcessPackHistory(installation: ProcessPackInstallation, project: string): void {
@@ -11807,8 +11807,8 @@ export class AgatStore {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
     const manifest = getInternalReportPack(options.version);
-    const activeInstallation = this.getProcessPackInstallation(packId, project);
-    const installation = this.getProcessPackInstallation(packId, project, options.version);
+    const { activeInstallation, history } = this.getProcessPackState(packId, project);
+    const installation = history.find(entry => entry.manifest.version === options.version)?.installation ?? null;
     const changes = processPackChanges(activeInstallation ? getInternalReportPack(activeInstallation.version) : null, manifest, activeInstallation, options, installation);
     if (installation) {
       if (installation.manifestSha256 !== options.manifestSha256 || installation.model !== options.model
@@ -11842,7 +11842,10 @@ export class AgatStore {
     return this.transaction(() => {
       // Serialize installations for a project, including concurrent PostgreSQL requests.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
-      if (this.getProcessPackInstallation(packId, project, options.version)) return { ...this.preflightProcessPack(packId, options, project, context), created: false };
+      const { history, activeInstallation } = this.getProcessPackState(packId, project);
+      if (history.some(entry => entry.manifest.version === options.version)) {
+        return { ...this.preflightProcessPack(packId, options, project, context), created: false };
+      }
       const manifest = getInternalReportPack(options.version);
       if (options.version !== 1) {
         for (const id of options.knowledgeCollectionIds!) {
@@ -11866,7 +11869,7 @@ export class AgatStore {
       const installation: ProcessPackInstallation = { packId, version: manifest.version, manifestSha256: manifest.manifestSha256, model: options.model,
         processId: String(process.id), processVersion: Number(published.publishedVersion), agentIds, knowledgeCollectionIds, installedAt: nowIso() };
       this.recordProcessPackHistory(installation, project);
-      if (!this.getProcessPackInstallation(packId, project)) {
+      if (!activeInstallation) {
         this.db.prepare("INSERT INTO process_pack_installations(project_id, pack_id, installation_json) VALUES (?, ?, ?)").run(project, packId, JSON.stringify(installation));
       }
       this.addEvent(null, null, null, "info", "process.pack.installed", `Установлен пакет «${manifest.name}» v${manifest.version}`, { projectId: project, ...installation });
@@ -11881,9 +11884,9 @@ export class AgatStore {
       || (input.expectedActiveManifestSha256 !== null && !/^[a-f0-9]{64}$/.test(String(input.expectedActiveManifestSha256)))) throw new Error("Укажите версию и ожидаемый manifest активной установки");
     return this.transaction(() => {
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
-      const installation = this.getProcessPackInstallation(packId, project, input.version);
+      const { activeInstallation: active, history } = this.getProcessPackState(packId, project);
+      const installation = history.find(entry => entry.manifest.version === input.version)?.installation;
       if (!installation || installation.manifestSha256 !== input.manifestSha256) throw new Error("Установленная версия пакета с таким manifest не найдена");
-      const active = this.getProcessPackInstallation(packId, project);
       const options: ProcessPackInput = { version: installation.version, manifestSha256: installation.manifestSha256, model: installation.model,
         ...(installation.version !== 1 ? { knowledgeCollectionIds: installation.knowledgeCollectionIds } : {}) };
       const preview = this.preflightProcessPack(packId, options, project, context);
@@ -14188,7 +14191,7 @@ export class AgatStore {
       || knowledge.groups.length !== 1 || knowledge.groups[0]!.collectionIds.length !== 1
       || typeof candidate.run_input !== "string" || !candidate.run_input.trim()
       || typeof candidate.stage_input !== "string") return;
-    const pack = this.getProcessPackInstallation("internal-report", String(candidate.project_id), 1);
+    const pack = this.getProcessPackHint("internal-report", String(candidate.project_id), 1);
     if (!pack || pack.packId !== "internal-report" || pack.version !== 1 || pack.processId !== candidate.instance_process_id
       || pack.processVersion !== Number(candidate.instance_process_version) || pack.agentIds?.[node] !== snapshot.id
       || pack.model !== snapshot.model || pack.knowledgeCollectionIds?.length !== 1

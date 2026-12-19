@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { checkStoredText } from "./stored-text.js";
 import type { ProcessGraph, ProcessGraphNode } from "./types.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
 import { BUSINESS_REPORT_CONTRACT, BUSINESS_REPORT_INPUT_CONTRACT, SCOPED_REPORT_INPUT_CONTRACT,
@@ -222,12 +223,17 @@ export function processPackChanges(before: ProcessPackManifest | null, after: Pr
   return changes;
 }
 
+export function validateStoredPackModel(model: string): void {
+  if (typeof model !== "string" || !model.trim() || model.length > 100 || /[\r\n]/.test(model)) throw new Error("Укажите имя локальной модели (до 100 символов)");
+  checkStoredText(model, "Модель");
+}
+
 export function validateProcessPackInput(packId: string, input: ProcessPackInput): ProcessPackInput {
   if (packId !== manifest.id) throw new Error("Пакет не найден");
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Параметры установки должны быть объектом");
   const pack = getInternalReportPack(input.version);
   if (input.version !== pack.version || input.manifestSha256 !== pack.manifestSha256) throw new Error("Версия пакета изменилась. Обновите экран установки.");
-  if (typeof input.model !== "string" || !input.model.trim() || input.model.length > 100 || /[\r\n]/.test(input.model)) throw new Error("Укажите имя локальной модели (до 100 символов)");
+  validateStoredPackModel(input.model);
   if (input.model.trim().startsWith("connection:")) throw new Error("Для поиска по коллекциям нужна модель на воркере. Серверное подключение поддерживает текстовые шаги без поиска.");
   if (pack.version === 1) {
     if (input.knowledgeCollectionIds !== undefined) throw new Error("Для своих документов выберите v2, v3 или v4. В v1 доступна учебная коллекция");

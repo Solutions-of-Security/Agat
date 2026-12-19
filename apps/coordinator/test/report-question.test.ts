@@ -98,3 +98,20 @@ test("a changed transform, prior response, token or node cannot authorize histor
     } finally { store.close(); }
   }
 });
+
+test("an unreadable inactive SQL version disables only the optional v1 retrieval hint", () => {
+  const {store, node, start, installation} = fixture();
+  try {
+    const other = getInternalReportPack(2);
+    store.installProcessPack(other.id, {version: 2, manifestSha256: other.manifestSha256,
+      model: other.defaults.model, knowledgeCollectionIds: installation.knowledgeCollectionIds});
+    start();
+    store.completeLease(node, store.leaseNext(node)!.leaseId, "First");
+    store.db.prepare("UPDATE process_pack_history SET version=9223372036854775807 WHERE version=2").run();
+    assert.throws(() => store.getProcessPackHistory(other.id), /История пакета повреждена/);
+    const lease = store.leaseNext(node)!;
+    assert.equal(lease.stage.processNodeId, "analyst");
+    assert.equal(lease.knowledge.reportQuestion, undefined);
+    assert.equal(lease.knowledge.reportHistorySha256, undefined);
+  } finally { store.close(); }
+});
