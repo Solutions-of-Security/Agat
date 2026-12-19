@@ -12,6 +12,7 @@ test("a temporary worker completes all study paths with isolated accounting and 
   const refusal = JSON.stringify({schemaVersion:"business-report.v1",status:"insufficient",summary:"Нет данных.",
     claims:[],calculations:[],limitations:["Нет данных за период."],artifactRefs:[]});
   let generations = 0, searches = 0;
+  let direct:string|undefined;
   const provider = createServer(async (req,res)=>{
     let raw = "";
     req.setEncoding("utf8");
@@ -26,11 +27,18 @@ test("a temporary worker completes all study paths with isolated accounting and 
     assert.equal(req.url,"/v1/chat/completions");
     assert.equal(model,models[0].name);
     generations++;
-    const supervisor = messages.find((m:{content:string})=>m.content.includes("Ты supervisor ограниченной команды."));
+    const systems = messages.filter((m:{role:string})=>m.role==="system");
+    const supervisor = systems.find((m:{content:string})=>m.content.includes('"action":"delegate"'));
     let content = refusal;
     if (supervisor) {
-      const catalog = JSON.parse(supervisor.content.split("Каталог: ").at(-1));
-      content = JSON.stringify({action:"delegate",specialistId:catalog[0].id,task:"Сверь записи"});
+      assert.equal(systems.length,1);
+      assert.match(supervisor.content,/business-report\.v1/);
+      assert.match(supervisor.content,/"action":"finish"/);
+      const catalog = JSON.parse(supervisor.content.split("\nКаталог: ").at(-1).split("\n")[0]);
+      assert.equal(catalog.length,2);
+      content = direct===undefined
+        ? JSON.stringify({action:"delegate",specialistId:catalog[0].id,task:"Сверь записи"})
+        : JSON.stringify({action:"finish",answer:direct});
     }
     res.end(JSON.stringify({model,choices:[{finish_reason:"stop",message:{role:"assistant",content}}],
       usage:{prompt_tokens:100,completion_tokens:30,total_tokens:130}}));
@@ -90,6 +98,25 @@ test("a temporary worker completes all study paths with isolated accounting and 
   }
   assert.equal(generations,7);
   assert.equal(searches,lab.setup.indexRequests+6);
+  for (const [value,code] of [[refusal,"insufficient_evidence"],['{"status":',"invalid_json"]] as const) {
+    direct = value;
+    const r = await lab.run("team",task);
+    const outcome = studyObservation(lab,task,r);
+    assert.equal(r.stop,undefined);
+    assert.equal(r.meter.problem,null);
+    assert.equal(r.meter.generations,1);
+    assert.equal(r.meter.searches,1);
+    assert.equal(r.stages[0]!.output,value);
+    assert.ok(outcome.matched && outcome.trajectory && outcome.verified);
+    assert.equal(outcome.retries,0);
+    assert.deepEqual(outcome.transfers,[]);
+    assert.deepEqual(outcome.codes,[code]);
+    assert.equal(outcome.passed,value===refusal);
+    assert.equal(outcome.status,"failed");
+    assert.equal(outcome.waiting,false);
+  }
+  assert.equal(generations,9);
+  assert.equal(searches,lab.setup.indexRequests+8);
   const result = await lab.run("rules",studyCases().tasks[1]!);
   assert.equal(result.trace.run.status,"waiting_approval");
   assert.equal(result.meter.generations,0);
