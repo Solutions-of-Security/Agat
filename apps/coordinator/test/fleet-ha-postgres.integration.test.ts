@@ -3982,15 +3982,26 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       });
       await eventually(async()=>sends===2,"The peer should receive the second paid request");
       const sender=children[0]!;
-      assert.ok(sender.crash());
-      assert.equal((await within(sender.closed,5000,"The sender did not exit")).signal,"SIGKILL");
-      const interrupted=summary().calls.find(c=>c.run_id===lost.id)!;
-      assert.equal(interrupted.status,"reserved");
-      assert.ok(interrupted.details.requestId);
-      assert.equal(summary().heldMicros,100);
       const old=new Date(Date.now()-180_000).toISOString();
-      observer.db.prepare("UPDATE stages SET lease_expires_at=? WHERE run_id=?").run(old,lost.id);
-      children.push(await startReplica(2));
+      const senderStatus=()=>observer.db.prepare("SELECT status FROM coordinator_replicas WHERE instance_id=?")
+        .get(project+"-0")?.status;
+      let interrupted:typeof call;
+      assert.ok(sender.crash());
+      const exit=await within(sender.closed,5000,"The sender did not exit");
+      try {
+        assert.equal(exit.signal,"SIGKILL");
+        interrupted=summary().calls.find(c=>c.run_id===lost.id)!;
+        assert.equal(interrupted.status,"reserved");
+        assert.ok(interrupted.details.requestId);
+        assert.equal(summary().heldMicros,100);
+        observer.db.prepare("UPDATE stages SET lease_expires_at=? WHERE run_id=?").run(old,lost.id);
+        assert.equal(senderStatus(),"ready");
+      } finally {
+        // SIGKILL leaves the heartbeat ready for three minutes. Restart the
+        // exited instance even on assertion failure so teardown can retire
+        // its row normally before the next test exercises migration.
+        children.push(await startReplica(0));
+      }
       await eventually(async()=>observer.getRun(lost.id,project)?.status==="failed","The lease should expire without a retry");
       const api="http://127.0.0.1:"+children[1]!.port+"/api/v1";
       const headers={"content-type":"application/json","x-agat-admin-token":admin,"x-agat-project-id":project};
@@ -4015,7 +4026,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const [stale]=await Promise.all([recover(),eventually(async()=>{
         const result=await monitor.query(`SELECT 1 FROM pg_stat_activity
           WHERE application_name=$1 AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid))
-            AND query LIKE '%FOR UPDATE OF s%'`,["agat-"+project+"-2-tenant",blocker]);
+            AND query LIKE '%FOR UPDATE OF s%'`,["agat-"+project+"-0-tenant",blocker]);
         return result.rowCount===1;
       },"Recovery must recheck the locked stage").finally(()=>locker.query("COMMIT"))]);
       assert.equal(stale.status,409);
@@ -4030,6 +4041,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(summary().audit.filter(row=>row.action==="reconcile").length,2);
       assert.equal(observer.getRun(lost.id,project)?.status,"failed");
       assert.equal(sends,2);
+      assert.deepEqual(await children.pop()!.stop(),{code:0,signal:null});
+      assert.equal(senderStatus(),"stopped");
       const max=Number.MAX_SAFE_INTEGER;
       observer.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
         context_sha256,status,charged_micros,details_json,created_at)
