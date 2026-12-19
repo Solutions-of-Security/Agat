@@ -7,6 +7,7 @@ import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, Pro
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
+import type { LocalStatus } from "./connectionStatus";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -652,6 +653,8 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
+  connectionStatus: (kind: ConnectionKind, id:string, signal:AbortSignal) =>
+    connectionRead<LocalStatus>(`/connections/${kind}/${encodeURIComponent(id)}/status`,signal,true),
   connectionUsage: (kind: ConnectionKind, id: string, section: UsageSection, after: string | undefined, signal: AbortSignal) => {
     const params = new URLSearchParams({section});
     if (after) params.set("after", after);

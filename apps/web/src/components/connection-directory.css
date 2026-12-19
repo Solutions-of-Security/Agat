@@ -102,3 +102,17 @@
   .directory-scroll { flex-shrink: 0; }
 }
 .directory-details:focus-visible { outline-offset: -3px; }
+
+.connection-check { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 14px; }
+.connection-check header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.connection-check h4 { margin: 0; font-size: 15px; }
+.connection-check button[aria-disabled="true"] { cursor: progress; }
+.connection-check p, .connection-check [role="status"] { font-size: 13px; line-height: 1.5; }
+.connection-check [role="status"]:not(:empty) { margin-top: 10px; padding: 12px; border-radius: 8px; }
+.connection-check [data-state="configured"] { background: var(--surface-soft); }
+.connection-check [data-state="attention"]:not(:empty) {
+  background: color-mix(in srgb, var(--amber) 8%, var(--surface));
+  border-inline-start: 3px solid var(--amber);
+}
+.connection-check strong { display: block; margin-bottom: 4px; font-size: 14px; }
+.connection-check [role="status"] div { color: var(--muted-strong); }

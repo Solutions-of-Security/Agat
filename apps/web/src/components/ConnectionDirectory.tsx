@@ -7,6 +7,7 @@ import {
 } from "../lib/connectionDirectory";
 import type { UsageSection } from "../lib/connectionUsage";
 import { ConnectionUsage } from "./ConnectionUsage";
+import { ConnectionStatus } from "./ConnectionStatus";
 import { Icon, type IconName } from "./Icon";
 import { ModalLayer } from "./ModalLayer";
 import "./connection-directory.css";
@@ -43,14 +44,16 @@ function ConnectionDetails({entry,unavailable}: {entry: DirectoryEntry; unavaila
           {value === "settings" ? "Сведения" : value === "assignments" ? "Назначения" : value === "history" ? "История" : "Изменения"}
         </button>)}
     </div>
-    {section === "settings" ? <dl>
+    {section === "settings" ? <><dl>
       <dt>Идентификатор</dt><dd><code dir="ltr">{entry.id}</code></dd>
       <dt>Настройки</dt><dd>{entry.kind==="model" && entry.archived ? "В архиве" : entry.enabled ? "Включены" : "Отключены"}</dd>
       <dt>Канал</dt><dd>{entry.channelEnabled ? "Разрешён" : "Недоступен по настройкам"}</dd>
       <dt>Изменено</dt><dd><time dateTime={entry.updatedAt} title={entry.updatedAt}>{dateFormat.format(new Date(entry.updatedAt))}</time></dd>
       <dt>Версия</dt><dd><code dir="ltr">{entry.kind === "model" ? entry.revision :
         entry.kind === "a2a" ? entry.updatedAt : entry.settingsRevision}</code></dd>
-    </dl> : <ConnectionUsage key={section} entry={entry} section={section} unavailable={unavailable}/>}
+    </dl>
+      <ConnectionStatus key={entryKey(entry)} entry={entry} unavailable={unavailable}/>
+    </> : <ConnectionUsage key={section} entry={entry} section={section} unavailable={unavailable}/>}
   </section>;
 }
 
