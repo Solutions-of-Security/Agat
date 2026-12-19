@@ -119,9 +119,33 @@ test("versioned graph, role bindings and collection visibility are checked withi
     store.db.prepare("UPDATE agents SET project_id='another' WHERE id=?").run(agentIds.reviewer!);
     store.db.prepare("UPDATE knowledge_collections SET project_id='another' WHERE id=?").run(installation.knowledgeCollectionIds[0]!);
     assert.deepEqual(inspect(), { definitionSha256: null, issues: [
-      { code: "collections" }, { code: "agent", role: "reviewer" },
+      { code: "collections", collectionId: installation.knowledgeCollectionIds[0]! }, { code: "agent", role: "reviewer" },
     ] });
-    assert.deepEqual(preview().preflight.blockers.map(b => b.recovery.href), ["#knowledge", "#agents"]);
+    assert.deepEqual(preview().preflight.blockers.map(b => b.recovery.href),
+      [`#processes?processId=${processId}&tab=readiness&field=requiredKnowledge`, "#agents"]);
+  } finally { store.close(); }
+});
+
+test("only missing pinned sources link to the required collections editor, including the last slot", () => {
+  const store = new AgatStore(":memory:", { seedDemo: false });
+  try {
+    const manifest = getInternalReportPack(4);
+    const ids = Array.from({ length: 20 }, (_, i) => String(store.createKnowledgeCollection({
+      name: "Source " + i, embeddingModel: manifest.defaults.embeddingModel,
+    }).id)).sort();
+    const options = { version: 4, manifestSha256: manifest.manifestSha256, model: manifest.defaults.model, knowledgeCollectionIds: ids };
+    const { installation, installedDefinition } = store.installProcessPack(manifest.id, options);
+    assert.ok(installedDefinition?.definitionSha256);
+    const missing = [ids[2]!, ids[19]!];
+    for (const id of missing) store.deleteKnowledgeCollection(id);
+    const result = store.preflightProcessPack(manifest.id, options);
+    assert.equal(result.preflight.queueable, false);
+    assert.equal(result.installedDefinition?.definitionSha256, null);
+    assert.deepEqual(result.preflight.blockers.map(item => item.code), missing.map(id => "knowledge_missing:" + id));
+    for (const blocker of result.preflight.blockers) {
+      assert.equal(blocker.category, "knowledge");
+      assert.equal(blocker.recovery.href, `#processes?processId=${installation!.processId}&tab=readiness&field=requiredKnowledge`);
+    }
   } finally { store.close(); }
 });
 
