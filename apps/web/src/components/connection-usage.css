@@ -1,0 +1,31 @@
+.directory-details .detail-sections {
+  display: flex;
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.directory-details .detail-sections + dl { border-top: 0; padding-top: 0; }
+.connection-usage { margin-top: 14px; }
+.connection-usage > header, .usage-pages { display: flex; gap: 8px; align-items: center; }
+.connection-usage > header { justify-content: space-between; padding-left: 2px; }
+.connection-usage h4 { margin: 0; font-size: 15px; }
+.connection-usage p { padding: 10px 2px; }
+.connection-usage ul { list-style: none; margin: 0; padding: 0; }
+.connection-usage li {
+  display: grid; align-items: start; grid-template-columns: minmax(0,1fr) auto;
+  gap: 5px 16px; border-top: 1px solid var(--line-soft); padding: 14px 2px;
+}
+.connection-usage li:last-child { padding-bottom: 2px; }
+.connection-usage li code, .connection-usage li span, .usage-pages span { color: var(--muted-strong); font-size: 13px; }
+.connection-usage li a { color: var(--cyan); justify-self: end; font-weight: 600; text-underline-offset: 3px; }
+.connection-usage li > :nth-child(even) { text-align: right; }
+.usage-pages { padding-top: 16px; flex-wrap: wrap; }
+.usage-pages span { margin-right: auto; }
+.usage-error p { color: var(--danger); }
+@media (max-width: 560px) {
+  .directory-details .detail-sections button { flex: 1; }
+  .connection-usage li { grid-template-columns: minmax(0,1fr); }
+  .connection-usage li > :nth-child(even) { text-align: left; }
+  .connection-usage li a { justify-self: start; padding: 10px 0; }
+  .usage-pages .button { padding-inline: 12px; }
+}

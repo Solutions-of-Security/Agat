@@ -5,7 +5,8 @@ import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../r
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
-import { connectionContext, type ConnectionFilter, type DirectoryPage } from "./connectionDirectory";
+import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
+import type { UsagePage, UsageSection } from "./connectionUsage";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -272,9 +273,19 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
   return parseResponse<T>(response);
 }
 
-async function connectionRead<T>(path: string, signal: AbortSignal) {
+async function connectionRead<T>(path: string, signal: AbortSignal, matchLocation = false) {
   const checkContext = connectionContext(signal);
-  const page = await requestAction<T>(path, {signal, checkContext, attemptTimeoutMs:15_000}, false);
+  const response = await authorizedFetch(path, {
+    signal, checkContext, attemptTimeoutMs:15_000, redirect:"error", cache:"no-store",
+  }, false);
+  // Clear restricted data as soon as access is denied. An error body may
+  // itself be delayed, incomplete or unreadable.
+  if (response.status !== 200 || response.redirected || response.headers.has("content-range")
+    || (matchLocation && response.headers.get("content-location") !== API_ROOT + path)) {
+    void response.body?.cancel().catch(() => {});
+    throw new ApiError(response.status, "Не удалось получить сведения о подключении");
+  }
+  const page = await response.json() as T;
   checkContext();
   return page;
 }
@@ -641,6 +652,11 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
+  connectionUsage: (kind: ConnectionKind, id: string, section: UsageSection, after: string | undefined, signal: AbortSignal) => {
+    const params = new URLSearchParams({section});
+    if (after) params.set("after", after);
+    return connectionRead<UsagePage>(`/connections/${kind}/${encodeURIComponent(id)}/usage?${params}`, signal, true);
+  },
   connectionDirectory: (filter: ConnectionFilter, after: string | undefined, signal: AbortSignal) => {
     const params = new URLSearchParams();
     if (filter !== "all") params.set("kind", filter);

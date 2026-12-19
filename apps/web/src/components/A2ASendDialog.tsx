@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
 import { outboundTaskRoute } from "../navigation";
 import type { A2AOutboundTaskSummary as Receipt, A2ARemote } from "../types";
-import { stateCopy } from "./A2AReceipt";
+import { stateCopy } from "../lib/connectionLabels";
 import { Icon } from "./Icon";
 import { ModalLayer } from "./ModalLayer";
 import "./a2a-send.css";

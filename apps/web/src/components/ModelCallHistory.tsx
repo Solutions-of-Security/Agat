@@ -1,3 +1,4 @@
+import { callStatus } from "../lib/connectionLabels";
 import { useId, useState } from "react";
 import { canSettle } from "./model-settlement";
 import { ModelSettlementForm } from "./ModelSettlementForm";
@@ -25,11 +26,6 @@ export function ProjectSpend({registry}:{registry:ModelRegistry}) {
     {spent != null && spent > budgetMicros && <p className="connection-call__failure">Лимит проекта превышен на {usd(String(spent-BigInt(budgetMicros)))}.</p>}
   </>;
 }
-
-const callStatus = {
-  settled: "Расход учтён", unknown: "Стоимость неизвестна", reserved: "Средства зарезервированы",
-  failed_settled: "Ошибка, расход учтён", failed_unknown: "Ошибка, стоимость неизвестна", blocked: "Отправка отменена",
-};
 
 export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
   submit:(action:()=>Promise<string>)=>void;
