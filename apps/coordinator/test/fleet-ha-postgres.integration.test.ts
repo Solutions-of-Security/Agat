@@ -50,7 +50,7 @@ import { readUsageMetrics, reportUsageStart } from "../src/product-usage-store.j
 import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
-import { connectionPage } from "../src/connection-registry.js";
+import { connectionPage, connectionUsage } from "../src/connection-registry.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
   enterPostgresTenantScope,
@@ -1630,7 +1630,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     const root = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-directory-"));
     const endpoint = "http://127.0.0.1:11434";
     const open = (side: string) => new AgatStore(":postgresql:", {
-      ...storeOptions("directory-" + side + suffix, root), modelEndpoints:[endpoint], credentialsKey: randomUUID(),
+      ...storeOptions("directory-" + side + suffix, root), credentialsKey: randomUUID(),
+      modelEndpoints:[endpoint,"https://peer.invalid/service"],
+      modelA2APolicy: {allowLoopback:false,timeoutMs:1000,maxResponseBytes:200000},
     });
     const writer = open("a"), reader = open("b");
     const channels = {mcpEnabled:true, a2aEnabled:true, a2aOutboundEnabled:true};
@@ -1656,8 +1658,44 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(rows.map(item=>item.id),ids);
         assert.deepEqual(rows,connectionPage(writer,project,channels,{}).items);
         assert.deepEqual(connectionPage(reader,other,channels,{}).items,[]);
+        const agent = writer.createAgent({name:"Review",role:"Writer",systemPrompt:"Private input",
+          model:"connection:"+ids[0]},project);
+        const binding = writer.modelConnections.create(project, {name:"External",model:ids[1],provider:"a2a",
+          endpoint:"https://peer.invalid/service",upstream:"a".repeat(64),priceMicros:4,budgetMicros:400},"admin");
+        const createdAt = new Date().toISOString(), modelCall = randomUUID(), toolCall = randomUUID();
+        const runId = writer.createRun({name:"Test",input:"Fixture",agentIds:["collector"]},project).id;
+        writer.db.prepare(`INSERT INTO model_calls(id, project_id, connection_id, revision, run_id, stage_id,
+          context_sha256, status, charged_micros, details_json, created_at)
+          VALUES (?, ?, ?, 1, ?, ?, 'private', 'settled', 1, '{}', ?)`)
+          .run(modelCall,project,ids[0]!,runId,randomUUID(),createdAt);
+        writer.db.prepare(`INSERT INTO mcp_tool_calls(id,project_id,run_id,stage_id,lease_id,node_id,client_call_id,
+          server_id, server_name, tool_name, public_name, risk, policy, status, arguments_blob, expires_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'node', 'client', ?, 'tools', 'fixture', 'fixture', 'low',
+            'approval', 'completed', 'unreadable', ?, ?, ?)`)
+          .run(toolCall,project,runId,randomUUID(),randomUUID(),ids[2]!,createdAt,createdAt,createdAt);
+        const task = writer.recordA2AOutboundTask(writer.getA2ARemoteConnection(ids[1]!,project)!,
+          {message:{messageId:randomUUID()}},{task:{status:{state:"TASK_STATE_COMPLETED"}}},
+          {subject:"tester",display:"Tester"},false);
+        for (const item of rows) {
+          const query = {kind:item.kind,id:item.id,section:"assignments" as const};
+          const assignments = connectionUsage(reader,project,query);
+          assert.deepEqual(assignments, {items:item.kind==="model" ?
+            [{kind:"agent",id:agent.id,name:agent.name}] : item.kind==="a2a" ?
+            [{kind:"model",id:binding.id,name:binding.name,enabled:true,revision:1}] : [], next:null});
+          for (const section of ["assignments","history"] as const) {
+            const remote = foreign[ids.indexOf(item.id)]!;
+            assert.equal(connectionUsage(reader,other,{...query,id:remote,section}),null);
+            assert.equal(connectionUsage(reader,project,{...query,id:remote,section}),null);
+          }
+          const history = {...query,section:"history" as const};
+          const record = item.kind==="a2a" ? {kind:"a2a",id:task.id,createdAt:task.createdAt,status:"TASK_STATE_COMPLETED"}
+            : item.kind==="model" ? {kind:"model",id:modelCall,createdAt,status:"settled",revision:1,runId}
+            : {kind:"mcp",id:toolCall,createdAt,status:"completed",runId};
+          assert.deepEqual(connectionUsage(reader,project,history), {items:[record],next:null});
+          assert.deepEqual(connectionUsage(reader,project,{...history,after:String(record.id)}),{items:[],next:null});
+        }
         writer.modelConnections.update(project,ids[0]!,{enabled:false,revision:1},"admin");
-        const edited = connectionPage(reader,project,channels,{kind:"model"}).items[0]!;
+        const edited = connectionPage(reader,project,channels,{kind:"model"}).items.find(c=>c.id===ids[0])!;
         assert.ok(edited.kind==="model" && edited.revision===2 && !edited.enabled);
       });
       runWithPostgresSystemScope(() => {

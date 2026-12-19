@@ -20629,6 +20629,9 @@ export class AgatStore {
   // Its next statement must read the newly committed total.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
+  // Keep the three directory projections or a connection and its links consistent.
+  connectionRead<T>(read: () => T): T { return this.readSnapshot("Connection directory", read); }
+
   // Limits, calls and per-run totals must see the same side of a receipt.
   modelCostRead<T>(read: () => T): T { return this.readSnapshot("Model costs",read); }
 

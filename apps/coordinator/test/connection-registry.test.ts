@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
-import { connectionPage, connectionQuery } from "../src/connection-registry.js";
+import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
 import { createCoordinatorServer } from "../src/server.js";
@@ -156,6 +156,16 @@ test("the directory accepts only authenticated project-scoped reads and strict f
       "?after=", "?after=mcp.invalid", "?after=bad&after=also-bad", "?after=other."+remote.id]) {
       assert.equal((await get(bad)).status,400,bad);
     }
+    const path="/a2a/"+remote.id+"/usage";
+    for (const bad of ["", "?section=", "?section=other", "?section=history&section=history",
+      "?section=history&after=", "?section=history&project=other", "?section=history&after="+randomUUID(),
+      "?section=assignments&after=invalid", "?section=history&after="+remote.id+"&after="+remote.id]) {
+      assert.equal((await get(path+bad)).status,400,bad);
+    }
+    assert.equal((await get(path+"?section=history",adminToken,"default")).status,404);
+    assert.equal((await get("/model/"+remote.id+"/usage?section=history")).status,404);
+    assert.equal((await get("/api/"+remote.id+"/usage?section=history")).status,400);
+    assert.deepEqual(JSON.parse((await get(path+"?section=history")).text),{items:[],next:null});
     const result=await get("?kind=a2a");
     assert.equal(result.status,200);
     assert.deepEqual(JSON.parse(result.text),connectionPage(store,"other",{...channels,a2aOutboundEnabled:false},{kind:"a2a"}));
@@ -168,12 +178,14 @@ test("the directory uses the same admin boundary as model settings", async t => 
   const fixture=await programmaticFixture();
   t.after(()=>fixture.cleanup());
   const input={name:"Alpha tools",namespace:"tools",endpoint:"https://tools.invalid"};
-  fixture.store.createMcpServer(input,"alpha");
+  const local = fixture.store.createMcpServer(input,"alpha");
   fixture.store.createMcpServer({...input,name:"Second project"},"beta");
   for (const role of ["viewer","designer","operator","auditor"] as const) {
     const r=await fixture.api(fixture.token(role),"/connections");
     assert.equal(r.status,403,role);
     assert.doesNotMatch(await r.text(),/Alpha tools|Second project/);
+    const usage = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/usage?section=history");
+    assert.equal(usage.status,403,role);
   }
   const r=await fixture.api(fixture.token("admin"),"/connections");
   assert.equal(r.status,200);
@@ -195,4 +207,101 @@ test("a broken binding cannot leak configuration or hide other records", t=>{
     assert.ok(row.kind==="model" && row.id===model.id && row.provider===null && row.model===null && !row.channelEnabled);
     assert.doesNotMatch(JSON.stringify(items),/private|hidden\.invalid/);
   }
+});
+
+test("assignments reflect effective prompts and exact remote references, even after deactivation", t => {
+  const { store, add, bind, card } = fixture(t);
+  const { model, remote, mcp } = add("default");
+  const other = add("other");
+  const second = bind("Other model");
+  const usage = (kind: "model" | "mcp" | "a2a", id: unknown, after?: string) =>
+    connectionUsage(store, "default", { kind, id: String(id), section: "assignments", after });
+  const input = { name: "Writer", role: "Review", systemPrompt: "private-instructions" };
+  const agent = store.createAgent({ ...input, model: model.reference });
+  store.createAgent({ ...input, model: other.model.reference }, "other");
+  const assignment = { items: [{ kind: "agent", id: agent.id, name: agent.name }], next: null };
+  assert.deepEqual(usage("model", model.id), assignment);
+  store.db.prepare("UPDATE prompt_registry SET active_model=? WHERE project_id='default' AND agent_id=?")
+    .run(second.reference, String(agent.id));
+  assert.deepEqual(usage("model", model.id), { items: [], next: null });
+  assert.deepEqual(usage("model", second.id), assignment);
+  store.db.prepare("UPDATE prompt_registry SET active_model=NULL WHERE project_id='default' AND agent_id=?")
+    .run(String(agent.id));
+  assert.deepEqual(usage("model", model.id), { items: [], next: null });
+  store.db.prepare("UPDATE prompt_registry SET active_model=? WHERE project_id=? AND agent_id='collector'")
+    .run(model.reference, "default");
+  store.db.prepare("UPDATE prompt_registry SET active_model=? WHERE project_id=? AND agent_id='collector'")
+    .run(other.model.reference, "other");
+  const collector = store.listAgents().find(row => row.id === "collector")!;
+  const builtin = { items: [{ kind: "agent", id: "collector", name: collector.name }], next: null };
+  assert.deepEqual(usage("model", model.id), builtin);
+  assert.deepEqual(connectionUsage(store,"other",{kind:"model",id:other.model.id,section:"assignments"}),
+    { items: [...builtin.items, ...store.listAgents("other").filter(a=>a.name===input.name)
+      .map(a=>({kind:"agent",id:a.id,name:input.name}))].sort((a,b)=>String(a.id)<String(b.id)?-1:1), next:null });
+  assert.equal(usage("model", other.model.id), null);
+  assert.deepEqual(usage("mcp", mcp.id), { items: [], next: null });
+  // The id can occur in unrelated fields and in damaged configuration.
+  store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?")
+    .run(JSON.stringify({ provider: "openrouter", model: remote.id }), second.id);
+  store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?").run("private-" + remote.id, model.id);
+  const refs = Array.from({ length: 31 }, (_, i) => store.modelConnections.create("default", {
+    provider: "a2a", name: "Review " + i, model: remote.id, endpoint, upstream: card.cardSha256,
+    priceMicros: 10, budgetMicros: 500 }, "admin")).sort((a,b) => a.id < b.id ? -1 : 1);
+  store.modelConnections.update("default", refs[0]!.id, { revision: 1, enabled: false }, "admin");
+  store.updateA2ARemote(String(remote.id), { enabled: false });
+  store.db.prepare("UPDATE a2a_remotes SET auth_blob='unreadable' WHERE id=?").run(String(remote.id));
+  const expected = refs.map((c,i) => ({ kind: "model", id: c.id, name: c.name, revision: i ? 1 : 2, enabled: i !== 0 }));
+  assert.deepEqual(usage("a2a", remote.id), { items: expected.slice(0,30), next: refs[29]!.id });
+  assert.deepEqual(usage("a2a", remote.id, refs[29]!.id), { items: expected.slice(30), next: null });
+  assert.equal(usage("a2a", other.remote.id), null);
+});
+
+test("history uses creation time and a stable tie break, omits foreign runs and reads no message bodies", t => {
+  const { store, add, bind } = fixture(t);
+  const { model, remote, mcp } = add("default");
+  const other = add("other");
+  const second = bind("Sibling");
+  const run = (project: string) => store.createRun({ name: "Fixture", input: "private", agentIds: ["collector"] }, project).id;
+  const local = run("default"), foreign = run("other");
+  const history = (kind: "model" | "mcp" | "a2a", id: unknown, after?: string) =>
+    connectionUsage(store, "default", { kind, id: String(id), section: "history", after });
+  const call = (target: string, project: string, runId: string, createdAt: string) => {
+    const id = randomUUID();
+    store.db.prepare(`INSERT INTO model_calls(id, project_id, connection_id, revision, run_id, stage_id,
+      context_sha256, status, charged_micros, details_json, created_at)
+      VALUES (?, ?, ?, 1, ?, ?, 'private', 'settled', 1, 'private-invalid-json', ?)`)
+      .run(id,project,target,runId,randomUUID(),createdAt);
+    return { id, kind: "model", createdAt, status: "settled", revision: 1, runId: runId === local ? local : null };
+  };
+  const now = "2026-05-06T00:00:00.000Z";
+  const rows = Array.from({ length: 32 }, (_, i) => call(model.id, "default", i ? local : foreign, now))
+    .sort((a,b) => a.id < b.id ? 1 : -1);
+  rows.push(call(model.id, "default", randomUUID(), "2026-05-05T23:59:59.999Z"));
+  const sibling = call(second.id, "default", local, now);
+  const unrelated = call(other.model.id, "other", foreign, now);
+  store.modelConnections.update("default", model.id, { revision: 1, enabled: false }, "admin");
+  assert.deepEqual(history("model", model.id), { items: rows.slice(0,30), next: rows[29]!.id });
+  call(model.id, "default", local, "2026-05-06T00:00:01.000Z");
+  assert.deepEqual(history("model", model.id, rows[29]!.id), { items: rows.slice(30), next: null });
+  for (const id of [unrelated.id, sibling.id, randomUUID()]) assert.equal(history("model", model.id, id), "invalid-cursor");
+  const tool = randomUUID();
+  store.db.prepare(`INSERT INTO mcp_tool_calls(id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
+    server_id, server_name, tool_name, public_name, risk, policy, status, arguments_blob, expires_at, created_at, updated_at)
+    VALUES (?, 'default', ?, 'stage', 'lease', 'node', 'client', ?, 'tools', 'private', 'private', 'low',
+      'approval', 'completed', 'private-unreadable', ?, ?, ?)`).run(tool,local,String(mcp.id),now,now,now);
+  assert.deepEqual(history("mcp",mcp.id),{
+    items: [{ kind: "mcp", id: tool, status: "completed", createdAt: now, runId: local }], next: null });
+  const task = store.recordA2AOutboundTask(store.getA2ARemoteConnection(String(remote.id))!,
+    { message: { messageId: "private-client" } }, { task: { id: "private-remote", status: { state: "TASK_STATE_WORKING" } } },
+    { subject: "private-actor", display: "private-name" }, false);
+  store.db.prepare("UPDATE a2a_outbound_tasks SET request_blob='bad', response_blob='bad' WHERE id=?").run(String(task.id));
+  const expectTask = (status:string) => assert.deepEqual(history("a2a",remote.id),{
+    items: [{ kind: "a2a", id: task.id, createdAt: task.createdAt, status }], next: null });
+  expectTask("TASK_STATE_WORKING");
+  store.db.prepare("UPDATE a2a_outbound_tasks SET state='AGAT_OUTCOME_UNKNOWN' WHERE id=?").run(String(task.id));
+  expectTask("AGAT_OUTCOME_UNKNOWN");
+  store.db.prepare("UPDATE a2a_outbound_tasks SET state='private-upstream-text' WHERE id=?").run(String(task.id));
+  expectTask("TASK_STATE_UNSPECIFIED");
+  assert.equal(history("a2a",other.remote.id), null);
+  assert.equal(history("mcp",other.mcp.id), null);
 });

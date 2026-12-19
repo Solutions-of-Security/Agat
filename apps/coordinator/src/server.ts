@@ -82,7 +82,7 @@ import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
-import { connectionPage, connectionQuery } from "./connection-registry.js";
+import { connectionPage, connectionQuery, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
@@ -2071,6 +2071,17 @@ export function createCoordinatorServer(
         const query = connectionQuery(url.searchParams);
         if (!query) throw new HttpError(400, "Проверьте вид подключения и указатель страницы");
         json(response, 200, connectionPage(store, auth.projectId, config, query));
+        return;
+      }
+      const usage = /^\/api\/v1\/connections\/([^/]+)\/([^/]+)\/usage$/.exec(pathname);
+      if (usage && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const query = connectionUsageQuery(usage[1]!, usage[2]!, url.searchParams);
+        if (!query) throw new HttpError(400, "Проверьте вид подключения, раздел и указатель страницы");
+        const result = connectionUsage(store, auth.projectId, query);
+        if (!result) throw new HttpError(404, "Подключение не найдено");
+        if (result === "invalid-cursor") throw new HttpError(400, "Обновите историю использования");
+        json(response, 200, result);
         return;
       }
       if (pathname === "/api/v1/model-connections" && request.method === "GET") {
