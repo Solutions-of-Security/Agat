@@ -1,0 +1,22 @@
+.report-publication {
+  margin: 0 12px;
+  padding: 14px 18px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  line-height: 1.45;
+}
+.report-publication > div { min-width: 0; flex: 1 1 300px; }
+.report-publication h2 { margin: 0; font-size: 15px; }
+.report-publication p, .report-publication small { margin: 4px 0 0; color: var(--muted-strong); font-size: 13px; }
+.report-publication summary { padding: 8px 0; font-size: 14px; color: var(--lime); cursor: pointer; }
+.report-publication code { display: block; overflow-wrap: anywhere; }
+.report-publication .button { min-height: 42px; max-width: 100%; height: auto; white-space: normal; }
+@media (max-width: 720px) {
+  .report-publication { margin-inline: 0; padding: 12px; }
+  .report-publication .button { flex: 1 1 100%; }
+}

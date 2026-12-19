@@ -1705,6 +1705,7 @@ export interface Overview {
   oidcAccess?: Pick<AuthUser, "subject" | "roles" | "projectIds" | "globalProjectAccess">;
   localAccess?: Pick<AuthUser, "subject" | "roles" | "scopes" | "projectIds" | "globalProjectAccess">;
   reportPack?: import("./processPacks").ProcessPackInstallation | null;
+  reportExampleEventId?: number;
   reportExampleAllowed?: boolean;
   reportUsageEnabled?: boolean;
   reportOpeningEnabled?: boolean;

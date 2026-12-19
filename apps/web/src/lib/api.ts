@@ -198,6 +198,7 @@ function packReleaseSession(projectId:string, signal:AbortSignal) {
       const path = suffix==="user" ? "/auth/me" : "/process-packs/internal-report/release/"+suffix;
       const response = await authorizedFetch(path,{
         signal,checkContext,method:input===undefined?"GET":"POST",cache:"no-store",redirect:"error",attemptTimeoutMs:20000,
+        headers:local && initial && suffix==="marker" ? {"x-agat-csrf-token":initial} : undefined,
         body:input===undefined ? undefined : JSON.stringify(input),
       },false,projectId);
       // Loopback can read /auth/me without the configured admin token.
@@ -221,6 +222,10 @@ function packReleaseSession(projectId:string, signal:AbortSignal) {
     checkContext,
     user:()=>send("user") as Promise<AuthUser>,
     published:()=>send("published"),
+    confirmPublication:async (eventId:number)=>{
+      const marker = await send("marker") as {projectId?:unknown;eventId?:unknown};
+      return Number.isSafeInteger(eventId) && eventId>0 && marker?.projectId===projectId && marker.eventId===eventId;
+    },
     decisions:()=>send("decisions"),
     preview:(target:import("../packRelease").Target)=>send("preview",target) as Promise<import("../packRelease").Preview>,
     evaluate:(input:import("../packRelease").Candidate & {experiments:Record<string,string>})=>

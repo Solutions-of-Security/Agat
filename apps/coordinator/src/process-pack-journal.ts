@@ -102,6 +102,15 @@ export function journalData(projectId: string, decision: Decision, actor: Actor,
   return {projectId, packId:"internal-report", decision, actor, revision, ...(decidedAt ? {decidedAt} : {}), ...(health ? {health} : {})};
 }
 
+// The overview uses this only to invalidate an earlier display. It is
+// never an approval, a reason to open the file or a substitute for the ledger.
+export function lastPackEventId(db:SyncDatabase, project:string) {
+  const row = db.prepare(`SELECT id FROM events WHERE project_id=?
+    AND type IN ('${PACK_DECISION}', 'process.pack.activated') ORDER BY id DESC LIMIT 1`).get(project);
+  const id = row ? Number(row.id) : 0;
+  return Number.isSafeInteger(id) && id>=0 ? id : undefined;
+}
+
 export function readJournal(db: SyncDatabase, project: string): Journal {
   const journal: Journal = {current:null, latest:null, requests:new Map(), publication:null};
   const rows = db.prepare(`SELECT id, data_json, created_at, run_id, stage_id, node_id FROM events
