@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/report-operations.test.ts",
     "test/process-pack-publication.test.ts",
     "test/process-pack-decisions.test.ts",
     "test/process-pack-outcome.test.ts",

@@ -64,3 +64,57 @@ test("the target is optional and exact to the minute", () => {
     assert.equal(cycleTarget(value), "invalid");
   }
 });
+
+test("separate check and approval counts must each cover all attempts",()=>{
+  const checks = { validated:1, reviewRequired:0, fieldError:1, calculationError:0, evidenceError:0, unknown:0 };
+  const approvals = {approved:1, rejected:0, unknown:1};
+  const accepts = (operations:unknown) => matchesUsage({...data,
+    packOutcomes:{unattributed:0,versions:[{...row,operations}]}} as UsageSummary,"default",filters);
+  assert.ok(accepts({attempts:2,checks,approvals}));
+  assert.ok(accepts(undefined));
+  for (const bad of [null,{attempts:0}, {attempts:1,checks,approvals},
+    {attempts:2,checks:{...checks,unknown:-1,reviewRequired:1},approvals},
+    {attempts:2,checks:{...checks,validated:undefined},approvals},
+    {attempts:2,checks,approvals:{...approvals,unknown:2}},
+    {attempts:3,checks:{...checks,unknown:1},approvals:{...approvals,rejected:1}}]) {
+    assert.equal(accepts(bad),false);
+  }
+});
+
+test("complete operations include retries and reserve unconfirmed outcomes for unfinished tasks",()=>{
+  const checks={validated:2,reviewRequired:0,fieldError:0,calculationError:0,evidenceError:0,unknown:0};
+  const approvals={approved:2,rejected:0,unknown:0};
+  const operations={attempts:2,checks,approvals};
+  const accepts=(base:UsageSummary, version:typeof row & {operations?: typeof operations})=>
+    matchesUsage({...base,packOutcomes:{unattributed:0,versions:[version]}},"default",filters);
+  const replay={...data,attempts:3};
+  assert.ok(accepts(replay,row));
+  assert.equal(accepts(replay,{...row,operations}),false);
+  assert.ok(accepts(replay,{...row,operations:{attempts:3,checks:{...checks,fieldError:1},approvals:{...approvals,unknown:1}}}));
+  assert.ok(matchesUsage({...replay,packOutcomes:{unattributed:2,versions:[]}},"default",filters));
+  const pending={...data,funnel:{...data.funnel,completed:1},tasks:{...data.tasks,inProgress:1,unreviewed:0},
+    coverage:{...data.coverage,missingOpening:1},timing:{...data.timing,submittedToCompletedMs:{count:1,p50:0,p95:0}}};
+  const current={...row,completed:1,completionRate:.5};
+  const missingCheck={...checks,validated:1,unknown:1}, missingApproval={...approvals,approved:1,unknown:1};
+  assert.ok(accepts(pending,current));
+  assert.ok(accepts(pending,{...current,operations:{attempts:2,checks:missingCheck,approvals:missingApproval}}));
+  for (const result of [operations,{...operations,checks:missingCheck},{...operations,approvals:missingApproval}]) {
+    assert.equal(accepts(pending,{...current,operations:result}),false);
+  }
+});
+
+test("missing completion and work in progress require distinct unconfirmed submissions",()=>{
+  const accepts=(unknown:number)=>matchesUsage({...data,
+    funnel:{...data.funnel,completed:0,reviewed:0,accepted:0},acceptanceRate:null,
+    tasks:{...data.tasks,inProgress:1,incomplete:1,unreviewed:0},
+    coverage:{...data.coverage,missingCompletion:1,missingOpening:0,missingOpeningRate:null},
+    timing:{...data.timing,submittedToCompletedMs:duration},
+    packOutcomes:{unattributed:0,versions:[{...row,completed:0,reviewed:0,accepted:0,incomplete:1,
+      completionRate:null,acceptedPerStart:null,cycleMs:duration,
+      operations:{attempts:2,checks:{validated:2-unknown,reviewRequired:0,fieldError:0,calculationError:0,evidenceError:0,unknown},
+        approvals:{approved:2-unknown,rejected:0,unknown}}}]},
+  },"default",filters);
+  assert.ok(accepts(2));
+  assert.equal(accepts(1),false);
+  assert.equal(accepts(0),false);
+});

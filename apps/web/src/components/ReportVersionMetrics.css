@@ -33,3 +33,32 @@
   .report-versions__row dl > div:last-child { grid-column: 1/-1; }
   .report-versions__result { margin-left: 0; }
 }
+
+.report-operations { margin-top: 4px; }
+.report-operations > summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: 12px;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 14px;
+}
+.report-operations__groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(280px,100%),1fr));
+  gap: 8px 24px;
+  margin: 12px 0;
+}
+.report-operations__groups h5 { font-size: 14px; margin: 5px 0; }
+.report-operations__groups ul { padding: 0; margin: 0 0 8px; }
+.report-operations__groups li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  list-style: none;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.report-operations p { font-size: 14px; margin: 3px 0 8px; }

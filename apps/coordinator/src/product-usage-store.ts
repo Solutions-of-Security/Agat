@@ -5,6 +5,7 @@ import type { AgatStore } from "./database.js";
 import { getProcessPackReleases, isDocumentReportPack, type ProcessPackInstallation, type ProcessPackPreview } from "./process-packs.js";
 import { PRODUCT_USAGE_LIMITS, PRODUCT_USAGE_SCHEMA, ProductUsageContractError, normalizeProductUsageEvent,
   productUsageFactKey, productUsageId, productUsageParticipantKey, type ProductUsageEvent } from "./product-usage.js";
+import { reportOperations, type Submission } from "./report-operations.js";
 import { productUsageMetrics, usageWindow } from "./product-usage-metrics.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
 
@@ -315,14 +316,24 @@ export function readUsageMetrics(store: AgatStore, projectId: string, params: UR
   }
   catch { throw invalid(); }
   if (window.asOf > serverTime) throw invalid();
-  const rows = store.db.prepare(`SELECT e.event_json FROM product_usage_events e
-    WHERE e.project_id = ? AND e.sample = ? AND e.cohort_id = ? AND e.recorded_at <= ?
-      AND e.task_id IN (SELECT task_id FROM product_usage_events WHERE project_id = ?
-        AND sample = ? AND cohort_id = ? AND recorded_at >= ? AND recorded_at <= ?)
-    ORDER BY e.recorded_at, e.event_id LIMIT ?`).all(projectId, window.sample, window.cohortId ?? "", window.asOf,
-      projectId, window.sample, window.cohortId ?? "", window.from, window.asOf, PRODUCT_USAGE_LIMITS.events + 1);
   try {
-    return { source: "coordinator" as const, ...productUsageMetrics(rows.map(row => JSON.parse(String(row.event_json))), window) };
+    return store.packDecisionRead(() => {
+      const rows = store.db.prepare(`SELECT e.event_json FROM product_usage_events e
+        WHERE e.project_id = ? AND e.sample = ? AND e.cohort_id = ? AND e.recorded_at <= ?
+          AND e.task_id IN (SELECT task_id FROM product_usage_events WHERE project_id = ?
+            AND sample = ? AND cohort_id = ? AND recorded_at >= ? AND recorded_at <= ?)
+        ORDER BY e.recorded_at, e.event_id LIMIT ?`).all(projectId, window.sample, window.cohortId ?? "", window.asOf,
+          projectId, window.sample, window.cohortId ?? "", window.from, window.asOf, PRODUCT_USAGE_LIMITS.events + 1);
+      const submissions: Submission[] = [];
+      const metrics = productUsageMetrics(rows.map(row => JSON.parse(String(row.event_json))), window,
+        (submission, confirmedAt) => submissions.push({ ...submission, confirmedAt }));
+      const counts = reportOperations(store.db, projectId, window.asOf, submissions);
+      for (const row of metrics.packOutcomes.versions) {
+        const result = counts.get(row.version);
+        if (result) row.operations = result;
+      }
+      return { source: "coordinator" as const, ...metrics };
+    });
   } catch (error) {
     if (error instanceof ProductUsageContractError && error.code === "limit_exceeded") {
       throw new BusinessReportDecisionError("usage_limit", "Уменьшите период наблюдения", 413);

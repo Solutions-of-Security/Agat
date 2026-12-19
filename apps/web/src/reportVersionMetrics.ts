@@ -19,8 +19,19 @@ function consistent(r: Totals) {
     && r.accepted + r.rejected + r.reworkRequested === r.reviewed;
 }
 
+function operationsMatch(row: Row) {
+  const data = row.operations;
+  if (data === undefined) return true;
+  if (!data || !data.checks || !data.approvals || !integer(data.attempts)
+    || !row.submitted || data.attempts < row.submitted) return false;
+  const {checks: c, approvals: a} = data;
+  return [[c.validated, c.reviewRequired, c.fieldError, c.calculationError, c.evidenceError, c.unknown],
+    [a.approved, a.rejected, a.unknown]].every(counts =>
+      counts.every(integer) && counts.reduce((sum, n) => sum+n, 0) === data.attempts);
+}
+
 function validRow(r: Row, limit: number) {
-  return r && integer(r.version) && r.version > 0 && consistent(r) && r.started > 0
+  return r && integer(r.version) && r.version > 0 && consistent(r) && r.started > 0 && operationsMatch(r)
     && r.completionRate === (r.incomplete ? null : rate(r.completed, r.submitted))
     && r.acceptedPerStart === (r.incomplete ? null : rate(r.accepted, r.started))
     && duration(r.cycleMs, limit) && r.cycleMs.count === r.accepted;
@@ -36,13 +47,35 @@ function validOutcomes(data: UsageSummary, limit: number) {
   if (report === undefined) return true;
   if (!report || !integer(report.unattributed) || !Array.isArray(report.versions)) return false;
   const seen = new Set<number>();
+  let attempts = 0, unconfirmed = 0, possibleInProgress = 0, possibleMissing = 0;
+  function reserve(row: Totals, ops?: Row["operations"]) {
+    // Both a pending task and a broken completion history require a
+    // submission with no confirmation at either stage. Never reuse it.
+    const open = row.submitted - row.completed;
+    const available = ops ? Math.min(open, ops.checks.unknown, ops.approvals.unknown) : open;
+    unconfirmed += available;
+    possibleInProgress += Math.min(available, row.started - row.incomplete - row.completed);
+    possibleMissing += Math.min(available, row.incomplete);
+  }
+  let partial = false;
   for (const row of report.versions) {
     if (!validRow(row, limit) || seen.has(row.version)) return false;
     seen.add(row.version);
+    const ops = row.operations;
+    if (!ops && row.submitted) partial = true;
+    attempts += ops?.attempts ?? row.submitted;
+    reserve(row, ops);
     for (const key of Object.keys(totals) as (keyof Totals)[]) totals[key] -= row[key];
   }
   // Tasks without a unique version still have to form a possible funnel.
-  return totals.started === report.unattributed && consistent(totals);
+  if (totals.started !== report.unattributed || !consistent(totals)) return false;
+  reserve(totals);
+  const missing = data.coverage.missingCompletion;
+  if (!integer(missing) || possibleInProgress < data.tasks.inProgress || possibleMissing < missing
+    || unconfirmed < data.tasks.inProgress + missing) return false;
+  // An older server or an unattributed submission may have more than one
+  // attempt per task. With full coverage the sum must include every retry.
+  return (partial || totals.submitted > 0) ? attempts + totals.submitted <= data.attempts : attempts === data.attempts;
 }
 
 export function matchesUsage(data: UsageSummary, project: string, filters: URLSearchParams) {

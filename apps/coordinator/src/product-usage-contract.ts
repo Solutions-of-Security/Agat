@@ -13,7 +13,21 @@ type Counts<K extends string> = Record<K, number>;
 type Rate = number | null;
 type Duration = { count: number; p50: number | null; p95: number | null };
 
+export interface ReportOperations {
+  attempts: number;
+  checks: {
+    validated: number;
+    reviewRequired: number;
+    fieldError: number;
+    calculationError: number;
+    evidenceError: number;
+    unknown: number;
+  };
+  approvals: { approved: number; rejected: number; unknown: number };
+}
+
 export interface ReportVersionOutcomes {
+  operations?: ReportOperations;
   version: number;
   started: number;
   submitted: number;
