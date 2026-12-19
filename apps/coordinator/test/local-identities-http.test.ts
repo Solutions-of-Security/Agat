@@ -206,6 +206,16 @@ test("local execution scope covers process cancellation and memory, independentl
   assert.equal((await f.api("/agents", runner.token, "alpha", "POST", {})).status, 403);
 }));
 
+test("a local admin can inspect connection status with read scope only", async () => fixture(async f => {
+  const admin = f.issue(f.owner.principal,{scopes:["read"]});
+  const tool = f.store.createMcpServer({name:"Local reports",namespace:"localreports",endpoint:"https://reports.invalid"},"alpha");
+  const path = "/connections/mcp/"+tool.id+"/status";
+  const result = await f.api(path,admin.token,"alpha");
+  assert.equal(result.status,200);
+  assert.equal((await result.json()).code,"catalog-pending");
+  assert.equal((await f.api(path,admin.token,"beta")).status,404);
+}));
+
 test("installation-wide changes require an unrestricted local admin and admin scope", async () => fixture(async f => {
   const limited = f.issue(f.owner.principal, { scopes: ["read"] });
   const changes = [

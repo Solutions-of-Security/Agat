@@ -52,6 +52,7 @@ import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionUsage } from "../src/connection-registry.js";
+import { connectionStatus } from "../src/connection-status.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
   enterPostgresTenantScope,
@@ -1726,6 +1727,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           model:"connection:"+ids[0]},project);
         const binding = writer.modelConnections.create(project, {name:"External",model:ids[1],provider:"a2a",
           endpoint:"https://peer.invalid/service",upstream:"a".repeat(64),priceMicros:4,budgetMicros:400},"admin");
+        for (const item of rows) {
+          const {kind,id} = item;
+          const status = connectionStatus(reader,project,channels,{kind,id},null);
+          assert.equal(status?.code,kind==="mcp" ? "catalog-pending" : "configured");
+          const hidden = {kind,id:foreign[ids.indexOf(id)]!};
+          assert.equal(connectionStatus(reader,project,channels,hidden,null),null);
+          assert.equal(connectionStatus(reader,other,channels,hidden,null),null);
+        }
+        assert.equal(connectionStatus(reader,project,channels,{kind:"model",id:binding.id},null)?.code,"configured");
         const createdAt = new Date().toISOString(), modelCall = randomUUID(), toolCall = randomUUID();
         const runId = writer.createRun({name:"Test",input:"Fixture",agentIds:["collector"]},project).id;
         writer.db.prepare(`INSERT INTO model_calls(id, project_id, connection_id, revision, run_id, stage_id,

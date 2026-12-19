@@ -21,6 +21,10 @@ export const A2A_SUPPORTED_OUTPUT_MODES = ["text/plain"] as const;
 
 const INLINE_MODES = new Set<A2AInputMode>(["text/plain", "application/json"]);
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
+export function hasA2AInputMode(modes: readonly string[], files: boolean) {
+  return modes.some(mode=>INLINE_MODES.has(mode) || (files && MEDIA_TYPE.test(mode)));
+}
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
 const A2A_TASK_STATES = new Set<A2ATaskState>([
   "TASK_STATE_UNSPECIFIED",

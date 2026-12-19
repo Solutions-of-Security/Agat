@@ -123,7 +123,7 @@ function addressBlocked(address: string): boolean {
   return true;
 }
 
-async function pinnedAddress(url: URL, policy: A2AOutboundPolicy): Promise<{ address: string; family: 4 | 6 }> {
+function literalAddress(url: URL, policy: Pick<A2AOutboundPolicy,"allowLoopback">): {address:string;family:4|6} | null {
   const hostname = normalizedHostname(url);
   const directFamily = isIP(hostname);
   if (directFamily) {
@@ -136,6 +136,20 @@ async function pinnedAddress(url: URL, policy: A2AOutboundPolicy): Promise<{ add
     if (!policy.allowLoopback) throw new A2ATransportError("Loopback outbound A2A выключен policy", 400);
     return { address: "127.0.0.1", family: 4 };
   }
+  return null;
+}
+
+// Only inspect the stored URL and local policy. Dispatch must still resolve
+// the destination and check the actual addresses for every request.
+export function checkStoredA2AUrl(value: string, allowLoopback: boolean) {
+  const url = normalizedExternalUrl(value,"Outbound A2A URL",false);
+  literalAddress(url,{allowLoopback});
+}
+
+async function pinnedAddress(url: URL, policy: A2AOutboundPolicy): Promise<{ address: string; family: 4 | 6 }> {
+  const direct = literalAddress(url,policy);
+  if (direct) return direct;
+  const hostname = normalizedHostname(url);
   let addresses: Array<{ address: string; family: 4 | 6 }>;
   try {
     addresses = (await lookup(hostname, { all: true, verbatim: true }))
