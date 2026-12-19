@@ -16683,6 +16683,22 @@ export class AgatStore {
 
   recordBusinessReportDecision(artifactId: string, raw: unknown, projectId = "default", actor = "system") {
     const project = this.requireProject(projectId), input = normalizeBusinessReportDecision(raw), actorSha256 = sha256Text(actor);
+    // A retry can read the existing receipt after source retention.
+    // A different intent or a new decision never bypasses source checks.
+    const replay = () => {
+      const prior = this.db.prepare(`SELECT d.*, t.id AS rework_task_id FROM business_report_decisions d
+        LEFT JOIN business_report_rework_tasks t ON t.decision_id = d.id AND t.project_id = d.project_id
+        WHERE d.project_id = ? AND d.actor_sha256 = ? AND d.request_id = ?`).get(project, actorSha256, input.requestId) as Row | undefined;
+      if (prior) {
+        if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
+          throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
+        }
+        return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
+      }
+      return null;
+    };
+    const previous = replay();
+    if (previous) return previous;
     const before = this.businessReportArtifactSource(artifactId, project);
     if (!before) return null;
     if (before.sha256 !== input.expectedSha256) throw new BusinessReportDecisionError("source_changed", "Версия отчёта изменилась. Обновите результат", 409);
@@ -16696,15 +16712,8 @@ export class AgatStore {
       if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id = ? FOR NO KEY UPDATE").get(project);
       const source = this.businessReportArtifactSource(artifactId, project, true);
       if (!source) return null;
-      const prior = this.db.prepare(`SELECT d.*, t.id AS rework_task_id FROM business_report_decisions d
-        LEFT JOIN business_report_rework_tasks t ON t.decision_id = d.id AND t.project_id = d.project_id
-        WHERE d.project_id = ? AND d.actor_sha256 = ? AND d.request_id = ?`).get(project, actorSha256, input.requestId) as Row | undefined;
-      if (prior) {
-        if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
-          throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
-        }
-        return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
-      }
+      const raced = replay();
+      if (raced) return raced;
       if (source.sha256 !== input.expectedSha256) throw new BusinessReportDecisionError("source_changed", "Версия отчёта изменилась. Обновите результат", 409);
       const current = this.db.prepare("SELECT MAX(revision) AS revision FROM business_report_decisions WHERE artifact_id = ? AND project_id = ?")
         .get(artifactId, project) as Row;

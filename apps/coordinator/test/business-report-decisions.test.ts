@@ -109,11 +109,19 @@ test("history pagination retains every revision and rejects unsupported or ambig
 test("file retention preserves the decision/task history while refusing new decisions for a deleted source", () => {
   const f = fixture();
   try {
-    const saved = f.store.recordBusinessReportDecision(String(f.canonical.id), f.body)!;
+    const request={...f.body,factCheck:"error_found"};
+    const saved = f.store.recordBusinessReportDecision(String(f.canonical.id), request)!;
     f.store.db.prepare("UPDATE artifacts SET storage_state = 'deleted', deleted_at = ? WHERE id = ?").run(new Date().toISOString(), String(f.canonical.id));
     const history = f.store.getBusinessReportDecisions(String(f.canonical.id))!;
     assert.equal(history.revision, 1); assert.equal(history.sourceReady, false); assert.equal(history.decisions[0]!.reason, f.body.reason);
     assert.equal(f.store.getBusinessReportReworkTask(saved.reworkTask!.id)!.sourceAvailable, false);
+    const replay=f.store.recordBusinessReportDecision(String(f.canonical.id), request)!;
+    assert.equal(replay.created,false);
+    assert.deepEqual(replay.decision,saved.decision);
+    assert.equal(replay.reworkTask!.sourceAvailable,false);
+    assert.equal(replay.reworkTask!.factCheck,"error_found");
+    assert.throws(()=>f.store.recordBusinessReportDecision(String(f.canonical.id), f.body),{code:"idempotency_conflict"});
+    assert.throws(()=>f.store.recordBusinessReportDecision(String(f.canonical.id), request,"default","different-reviewer"));
     assert.throws(() => f.store.recordBusinessReportDecision(String(f.canonical.id), { ...f.body, requestId: randomUUID(), expectedRevision: 1 }), /сохранённого проверенного отчёта/);
     f.store.db.prepare("DELETE FROM runs WHERE id = ?").run(f.runId);
     assert.equal(f.store.getBusinessReportDecisions(String(f.canonical.id)), null);

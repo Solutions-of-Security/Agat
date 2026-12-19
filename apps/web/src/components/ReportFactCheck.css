@@ -1,0 +1,26 @@
+.report-check {
+  min-inline-size: 0;
+  margin: 4px 0;
+  padding: 0;
+  border: 0;
+}
+.report-check legend { padding: 0; font-weight: 600; font-size: 14px; }
+.report-check small { display: block; line-height: 1.5; margin: 4px 0 10px; }
+.report-review__form .report-check label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 4px 8px;
+  font-weight: 400;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.report-check input[type="radio"] { margin: 0; width: 17px; height: 17px; flex: none; accent-color: var(--accent); }
+.report-check label:has(:checked) { background: var(--accent-soft); }
+.report-check label:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.report-review__form .report-check:disabled label { cursor: default; }
+.report-check-result { margin: 6px 0; font-size: 14px; line-height: 1.5; }
+@media (max-width: 600px) {
+  .report-review__form .report-check label { min-height: 44px; }
+}
