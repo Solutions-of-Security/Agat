@@ -693,8 +693,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  deleteMcpServer: (serverId: string) =>
-    request<void>(`/mcp/servers/${encodeURIComponent(serverId)}`, { method: "DELETE" }),
+  deleteMcpServer: (serverId: string, revision?: string) => {
+    const query = revision === undefined ? "" : "?expectedRemovalRevision=" + encodeURIComponent(revision);
+    return request<void>(`/mcp/servers/${encodeURIComponent(serverId)}${query}`, { method: "DELETE" });
+  },
   syncMcpServer: (serverId: string) =>
     request<McpServer>(`/mcp/servers/${encodeURIComponent(serverId)}/sync`, { method: "POST" }),
   setMcpToolPolicy: (serverId: string, toolName: string, policy: McpToolPolicy) =>

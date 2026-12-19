@@ -704,6 +704,71 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(stored.arguments_summary_json.includes("[redacted]"), true);
   });
 
+  it("guards removal against a concurrent rule edit without treating discovery as an edit", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const server = await gateway.createServer({ name: "Review", namespace: "review", endpoint: "https://tools.invalid" }, "default");
+    const id = String(server.id);
+    const revision = () => String(store.listMcpServers()[0]!.removalRevision);
+    const before = revision();
+    store.setMcpToolPolicy(id, "find_customer", "deny");
+    assert.throws(() => gateway.deleteServer(id, "default", before), /изменились/);
+    const after = revision();
+    assert.notEqual(after, before);
+    upstream.tools = [readTool("replacement")];
+    await gateway.syncServer(id, "default");
+    assert.equal(revision(), after);
+    assert.throws(() => gateway.deleteServer(id, "default", before), /изменились/);
+    assert.equal(gateway.deleteServer(id, "default", after), true);
+  });
+
+  it("removes unused servers and disables used ones without altering prior calls or reuse of a lease", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const input = { name: "Service", namespace: "service", endpoint: "https://mcp.invalid", defaultPolicy: "approval" as const };
+    store.createProject({ id: "other", name: "Other" });
+    const unused = await gateway.createServer(input, "other");
+    assert.equal(gateway.deleteServer(String(unused.id), "default"), false);
+    assert.equal(gateway.deleteServer(String(unused.id), "other"), true);
+    assert.equal(store.getMcpServerConnection(String(unused.id), "other"), null);
+    const server = await gateway.createServer(input, "default");
+    const id = String(server.id);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const request = { nodeId, leaseId: lease.leaseId, publicName: "service__find_customer",
+      clientCallId: "approval", arguments: { id: "7" } };
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal(gateway.deleteServer(id, "other"), false);
+    assert.throws(() => gateway.deleteServer(id, "default"), /активными/);
+    assert.equal(store.getMcpServerConnection(id)?.enabled, true);
+    await gateway.decideCall(pending.callId, "reject", "default", "operator");
+    const readCall = () => store.db.prepare("SELECT * FROM mcp_tool_calls WHERE id=?").get(pending.callId);
+    const before = readCall();
+    assert.equal(before?.status, "rejected");
+    const updated = store.updateMcpServer(id, { name: "Renamed" })!;
+    assert.throws(() => gateway.deleteServer(id, "default", String(server.removalRevision)), /изменились/);
+    assert.equal(store.getMcpServerConnection(id)?.enabled, true);
+    const previous = store.getMcpServerConnection(id)!;
+    const revision = String(updated.removalRevision);
+    store.db.exec(`CREATE TRIGGER fail_retirement BEFORE INSERT ON events WHEN NEW.type='mcp.server.disabled'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+    assert.throws(() => gateway.deleteServer(id, "default", revision), /audit unavailable/);
+    assert.equal(store.getMcpServerConnection(id)?.enabled, true);
+    store.db.exec("DROP TRIGGER fail_retirement");
+    assert.equal(gateway.deleteServer(id, "default", revision, "tester"), true);
+    const disabled = store.getMcpServerConnection(id)!;
+    assert.equal(disabled.enabled, false);
+    assert.notEqual(disabled.settingsRevision, updated.settingsRevision);
+    assert.notEqual(store.listMcpServers()[0]!.removalRevision, revision);
+    assert.ok(disabled.updatedAt! > previous.updatedAt!);
+    assert.equal(gateway.deleteServer(id, "default"), true);
+    assert.deepEqual(store.getMcpServerConnection(id), disabled);
+    assert.deepEqual(readCall(), before);
+    assert.equal(store.db.prepare("SELECT id FROM events WHERE type='mcp.server.disabled' AND project_id='default'").all().length, 1);
+    await assert.rejects(gateway.callLeaseTool({ ...request, clientCallId: "late" }), /не разрешён/);
+    assert.equal(upstream.calls.length, 0);
+    assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls WHERE server_id=?").all(id).length, 1);
+  });
+
   it("rejects an approval without contacting the upstream", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];

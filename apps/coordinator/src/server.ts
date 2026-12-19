@@ -1940,7 +1940,13 @@ export function createCoordinatorServer(
         if (current.transport !== "http" && !hasInstallationAdminAccess(auth)) {
           throw new HttpError(403, "Изолированные MCP tools может удалять только администратор установки");
         }
-        if (!mcpGateway.deleteServer(mcpServerId, auth.projectId)) throw new HttpError(404, "MCP-сервер не найден");
+        const revisions = url.searchParams.getAll("expectedRemovalRevision");
+        if (revisions.length > 1 || revisions.length === 1 && revisions[0] !== current.removalRevision) {
+          throw new McpSettingsConflict();
+        }
+        if (!mcpGateway.deleteServer(mcpServerId, auth.projectId, String(current.removalRevision), auth.username)) {
+          throw new HttpError(404, "MCP-сервер не найден");
+        }
         noContent(response);
         return;
       }

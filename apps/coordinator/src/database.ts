@@ -334,6 +334,13 @@ export function mcpSettingsRevision(row: Readonly<Record<string, unknown>>): str
   ]));
 }
 
+// Deletion also discards tool overrides, including rules for tools that
+// are temporarily absent from the catalog. PATCH retains these rules.
+function mcpRemovalRevision(row: Readonly<Record<string, unknown>>, rules: readonly Record<string, unknown>[]): string {
+  return sha256Text(canonicalJson([mcpSettingsRevision(row), row.sandbox_summary_json ?? null,
+    rules.map(rule => [rule.tool_name, rule.policy])]));
+}
+
 function mcpRevisionTime(previous?: string): string {
   const prior = previous ? Date.parse(previous) : NaN;
   return new Date(Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()).toISOString();
@@ -5761,8 +5768,14 @@ export class AgatStore {
     const policies = this.db.prepare(`
       SELECT p.server_id, p.tool_name, p.policy
       FROM mcp_tool_policies p JOIN mcp_servers s ON s.id = p.server_id
-      WHERE s.project_id = ?
+      WHERE s.project_id = ? ORDER BY p.server_id, p.tool_name
     `).all(project) as Row[];
+    const rules = new Map<string, Row[]>();
+    for (const policy of policies) {
+      const id = String(policy.server_id);
+      if (!rules.has(id)) rules.set(id, []);
+      rules.get(id)!.push(policy);
+    }
     const policyMap = new Map(policies.map((row) => [`${String(row.server_id)}\0${String(row.tool_name)}`, String(row.policy) as McpToolPolicy]));
     const servers = (this.db.prepare(`
       SELECT s.*,
@@ -5813,6 +5826,7 @@ export class AgatStore {
         sandbox,
         requiresToolReview: row.transport !== "http" && !!issue,
         settingsRevision: mcpSettingsRevision(row),
+        removalRevision: mcpRemovalRevision(row, rules.get(String(row.id)) ?? []),
         managedStdio: isManagedStdio(sandbox),
         credentialId: row.credential_id,
         credentialUpdatedAt: row.credential_revision ?? null,
@@ -6054,17 +6068,35 @@ export class AgatStore {
     return this.listMcpServers(project).find((server) => server.id === id) ?? null;
   }
 
-  deleteMcpServer(id: string, projectId = "default"): boolean {
+  deleteMcpServer(id: string, projectId = "default", expectedRevision?: string, actor = "system"): boolean {
     const project = this.requireProject(projectId);
-    const active = Number((this.db.prepare(`
-      SELECT COUNT(*) AS count FROM mcp_tool_calls
-      WHERE server_id = ? AND status IN ('waiting_approval', 'executing')
-    `).get(id) as Row).count);
-    if (active > 0) throw new Error("Нельзя удалить MCP-сервер с активными вызовами");
-    const result = this.db.prepare("DELETE FROM mcp_servers WHERE id = ? AND project_id = ?").run(id, project);
-    if (Number(result.changes) === 0) return false;
-    this.addEvent(null, null, null, "warn", "mcp.server.deleted", "MCP-сервер удалён", { projectId: project, serverId: id });
-    return true;
+    return this.guardedWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+      const server = this.db.prepare(`SELECT id, project_id, name, namespace, transport, endpoint,
+        credential_id, enabled, trust_annotations, allow_insecure_http, default_policy, catalog_ttl_ms, updated_at,
+        sandbox_summary_json FROM mcp_servers WHERE id = ? AND project_id = ?` + lock).get(id, project);
+      if (!server) return false;
+      if (expectedRevision !== undefined) {
+        const rules = this.db.prepare("SELECT tool_name, policy FROM mcp_tool_policies WHERE server_id = ? ORDER BY tool_name").all(id);
+        if (expectedRevision !== mcpRemovalRevision(server, rules)) throw new McpSettingsConflict();
+      }
+      const where = "FROM mcp_tool_calls WHERE project_id = ? AND server_id = ?";
+      if (this.db.prepare(`SELECT id ${where} AND status IN ('waiting_approval', 'executing') LIMIT 1`).get(project, id)) {
+        throw new Error("Нельзя удалить MCP-сервер с активными вызовами");
+      }
+      const audit = { projectId: project, serverId: id, actor: actor.slice(0, 200) };
+      if (this.db.prepare(`SELECT id ${where} LIMIT 1`).get(project, id)) {
+        if (Number(server.enabled)) {
+          this.db.prepare("UPDATE mcp_servers SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
+            .run(mcpRevisionTime(String(server.updated_at)), id, project);
+          this.addEvent(null, null, null, "warn", "mcp.server.disabled", "MCP-сервер отключён с сохранением истории вызовов", audit);
+        }
+      } else {
+        this.db.prepare("DELETE FROM mcp_servers WHERE id = ? AND project_id = ?").run(id, project);
+        this.addEvent(null, null, null, "warn", "mcp.server.deleted", "MCP-сервер удалён", audit);
+      }
+      return true;
+    }, "read_committed");
   }
 
   setMcpToolPolicy(
@@ -6315,6 +6347,12 @@ export class AgatStore {
         }
       }
       const { resolved } = candidate;
+      // Serialize the first use with deletion across replicas. If deletion
+      // won, a lease that saw the old catalog must not create an orphan call.
+      if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM mcp_servers
+        WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ? FOR SHARE`)
+        .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "")) return null;
+      if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
       const status = resolved.decision.effect === "deny" ? "rejected"
         : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
       const traceparent = input.traceparent ?? resolved.traceparent;

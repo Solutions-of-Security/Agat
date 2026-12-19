@@ -1073,6 +1073,7 @@ export interface McpTool {
 
 export interface McpServer {
   settingsRevision?: string;
+  removalRevision?: string;
   managedStdio?: boolean;
   requiresToolReview?: boolean;
   id: string;
