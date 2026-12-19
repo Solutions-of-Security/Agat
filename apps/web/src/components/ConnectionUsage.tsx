@@ -10,7 +10,43 @@ import "./connection-usage.css";
 const date = new Intl.DateTimeFormat("ru-RU", { dateStyle:"short", timeStyle:"medium" });
 const labels = {model: callStatus, mcp: mcpStatus, a2a: stateCopy};
 
+const changes = {
+  create:"Подключение создано", update:"Настройки изменены", disable:"Подключение отключено",
+  rotate:"Настройки ключа изменены", tariff:"Тариф изменён", retire:"Перенесено в архив", restore:"Восстановлено из архива",
+  delete:"Подключение удалено", policy:"Правило инструмента изменено",
+};
+
+function ChangeLine({item}: {item: Extract<UsageItem,{action:string}>}) {
+  const version = item.kind==="model" ? "Версия " + item.revision
+    : item.revision===null ? "Версия неизвестна" : item.kind==="mcp" ? "Версия сервера" : "Версия агента";
+  return <li className="usage-change">
+    <strong>{changes[item.action]}</strong>
+    <span><time dateTime={item.createdAt} title={item.createdAt}>{date.format(new Date(item.createdAt))}</time></span>
+    <span>{item.actor===null ? "Исполнитель неизвестен" : <>Исполнитель · <bdi>{item.actor}</bdi></>}</span>
+    {item.kind!=="model" && item.enabled!==null && item.action!=="delete" &&
+      <span>{item.enabled ? "Включено" : "Отключено"}</span>}
+    <details>
+      <summary aria-label={version + " · Запись журнала " + item.id + " · " + changes[item.action]}>
+        {version} · Запись журнала
+      </summary>
+      {item.kind!=="model" && item.revision!==null && <div>{version} <code dir="ltr">{item.revision}</code></div>}
+      {item.action==="policy" && <div>Правило инструмента может измениться при той же версии сервера.</div>}
+      <div>Идентификатор записи <code dir="ltr">{item.id}</code></div>
+    </details>
+  </li>;
+}
+
+function journalNotice(entry: DirectoryEntry, latest: UsageItem | undefined) {
+  if (!latest || !("action" in latest)) return null;
+  if (latest.action==="delete") return "Подключение удалено. Журнал сохранён. Нажмите «Обновить список», чтобы вернуться к актуальным данным.";
+  const version = entry.kind==="model" ? entry.revision : entry.kind==="mcp" ? entry.settingsRevision : entry.updatedAt;
+  if (latest.revision!==null && latest.revision!==version)
+    return "В журнале другая версия подключения. Нажмите «Обновить список», чтобы заново открыть карточку.";
+  return null;
+}
+
 function UsageLine({item}: {item: UsageItem}) {
+  if ("action" in item) return <ChangeLine item={item}/>;
   if ("name" in item) {
     return <li>
       <strong><bdi>{item.name}</bdi></strong>
@@ -48,7 +84,8 @@ export function ConnectionUsage({entry, section, unavailable}: {
   const restore = useRef(false);
   const after = cursors.at(-1)?.id;
   const history = section === "history";
-  const title = history ? "История вызовов" : kind === "model" ? "Назначенные агенты" :
+  const notice = !after && section==="changes" ? journalNotice(entry,page?.items[0]) : null;
+  const title = section==="changes" ? "Изменения настроек" : history ? "История вызовов" : kind === "model" ? "Назначенные агенты" :
     kind === "a2a" ? "Подключения моделей" : "Доступ к инструментам";
   useEffect(() => {
     const controller = new AbortController();
@@ -86,6 +123,7 @@ export function ConnectionUsage({entry, section, unavailable}: {
       <button className="icon-button" type="button" title="Обновить раздел" aria-label="Обновить раздел"
         onClick={() => change([])}><Icon name="repeat" size={17}/></button>
     </header>
+    {notice && <p role="status">{notice}</p>}
     {error ? <div className="usage-error">
       <p role="alert">{error}</p>
       <button className="button button--secondary" type="button" onClick={() => change(after ? [] : [...cursors])}>
@@ -93,7 +131,7 @@ export function ConnectionUsage({entry, section, unavailable}: {
       </button>
     </div> : !page ? <p role="status">Загружаем данные…</p>
       : !page.items.length ? <p role="status">{after ? "Здесь больше нет записей. Вернитесь на предыдущую страницу."
-        : history ? "Вызовов пока нет." : emptyAssignments[kind]}</p>
+        : section==="changes" ? "В журнале пока нет изменений." : history ? "Вызовов пока нет." : emptyAssignments[kind]}</p>
         : <ul>{page.items.map(item => <UsageLine item={item} key={item.id}/>)}</ul>}
     {page && (after || page.next) && <div className="usage-pages">
       <span role="status">Страница {cursors.length + 1}</span>

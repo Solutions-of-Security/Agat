@@ -34,11 +34,13 @@ function Settings({entry}: {entry: DirectoryEntry}) {
 function ConnectionDetails({entry,unavailable}: {entry: DirectoryEntry; unavailable: (status:number) => void}) {
   const [section,setSection] = useState<"settings" | UsageSection>("settings");
   return <section className="directory-scroll directory-details" aria-labelledby="directory-name" tabIndex={0}>
-    <div><Settings entry={entry}/><h3 id="directory-name"><bdi>{entry.name}</bdi></h3><p>{label(entry)}</p></div>
+    <div>
+      <div className="directory-snapshot"><Settings entry={entry}/> при загрузке списка</div>
+      <h3 id="directory-name"><bdi>{entry.name}</bdi></h3><p>{label(entry)}</p></div>
     <div role="group" className="directory-filter detail-sections" aria-label="Раздел подключения">
-      {(["settings","assignments","history"] as const).map(value =>
+      {(["settings","assignments","history","changes"] as const).map(value =>
         <button type="button" key={value} aria-pressed={section === value} onClick={() => setSection(value)}>
-          {value === "settings" ? "Сведения" : value === "assignments" ? "Назначения" : "История"}
+          {value === "settings" ? "Сведения" : value === "assignments" ? "Назначения" : value === "history" ? "История" : "Изменения"}
         </button>)}
     </div>
     {section === "settings" ? <dl>

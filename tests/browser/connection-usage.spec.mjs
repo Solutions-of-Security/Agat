@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { withRemote } from "./remote-fixture.mjs";
+import { normalizeCatalogTools } from "../../apps/coordinator/dist/mcp.js";
 
 const open = async (page,origin,name) => {
   await page.goto(origin+"/#models");
@@ -190,5 +191,162 @@ test("a broken continuation or an old server cannot replace the current connecti
     await expect(log.getByRole("listitem")).toHaveCount(2);
     await expect(log.getByRole("listitem").first()).toContainText(row(2).id);
     expect(attempt).toBe(5);
+  });
+});
+
+const changes = box => box.getByRole("region",{name:"Изменения настроек"});
+
+test("an archived model retains its settings journal without an API key", async ({page}) => {
+  await withRemote(async ({store,origin})=>{
+    const model=store.modelConnections.create("default",{provider:"openai-compatible",name:"Прогноз",
+      endpoint:"https://provider.invalid/v1",model:"brief",apiKey:"first-key",inputMicros:2,outputMicros:1,budgetMicros:4000},"Автор");
+    store.modelConnections.update("default",model.id,{revision:1,apiKey:"next-key",inputMicros:3,outputMicros:2},"Редактор");
+    store.modelConnections.retire("default",model.id,2,"Администратор");
+    const box=await open(page,origin,model.name);
+    await tab(box,"Изменения");
+    const log=changes(box);
+    const rows=log.getByRole("listitem");
+    await expect(rows).toHaveCount(4);
+    await expect(rows.first()).toContainText("Перенесено в архив");
+    await expect(rows.first()).toContainText("Администратор");
+    await expect(rows.first()).toContainText("Версия 3");
+    await expect(log).toContainText("Настройки ключа изменены");
+    await expect(log).toContainText("Тариф изменён");
+    await expect(rows.filter({hasText:"Версия 2"})).toHaveCount(2);
+    await expect(rows.last()).toContainText("Автор");
+    await expect(log).not.toContainText(/first-key|next-key|provider\.invalid/);
+    await tab(box,"История");
+    await expect(calls(box)).toContainText("Вызовов пока нет");
+    await expect(changes(box)).toHaveCount(0);
+  });
+});
+
+test("MCP changes show the actor and server revision without attributing an old entry", async ({page},info) => {
+  await withRemote(async ({store,origin})=>{
+    const server=store.createMcpServer({name:"Недельные отчёты",namespace:"reports",endpoint:"https://tools.invalid"},"default","Автор");
+    store.saveMcpCatalog(server.id,normalizeCatalogTools("reports",[{name:"hidden_tool",inputSchema:{type:"object"}}]),600_000,"private");
+    store.db.prepare(`UPDATE events SET data_json=? WHERE type='mcp.server.created'`)
+      .run(JSON.stringify({projectId:"default",serverId:server.id,old:"private"}));
+    store.updateMcpServer(server.id,{enabled:false},"default","Оператор");
+    const changed=store.setMcpToolPolicy(server.id,"hidden_tool","deny","default","Редактор политики");
+    const box=await open(page,origin,server.name);
+    await tab(box,"Изменения");
+    const log=changes(box);
+    const rows=log.getByRole("listitem");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.first()).toContainText("Правило инструмента изменено");
+    await expect(rows.first()).toContainText("Редактор политики");
+    await rows.first().locator("summary").click();
+    await expect(rows.first().getByText(changed.settingsRevision,{exact:true})).toBeVisible();
+    await expect(rows.first()).toContainText("той же версии сервера");
+    await expect(rows.nth(1)).toContainText("Отключено");
+    await expect(rows.last()).toContainText("Исполнитель неизвестен");
+    await expect(rows.last()).toContainText("Версия неизвестна");
+    await expect(log).not.toContainText(/private|tools\.invalid|hidden_tool/);
+    const panel=box.getByRole("region",{name:server.name});
+    await panel.evaluate(el=>{el.scrollTop=0;});
+    expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+    await box.locator(".eval-modal__surface").screenshot({path:info.outputPath("usage-changes.png"),scale:"css"});
+  });
+});
+
+test("an A2A administrator can page through changes, go back and see rights expire", async ({page}) => {
+  await withRemote(async ({store,origin,remote})=>{
+    for(let i=1;i<=31;i++) {
+      store.updateA2ARemote(remote.id,{enabled:i%2===0},"default","Оператор "+i);
+    }
+    const box=await open(page,origin,remote.name);
+    await tab(box,"Изменения");
+    const log=changes(box);
+    const rows=log.getByRole("listitem");
+    await expect(rows).toHaveCount(30);
+    await expect(rows.first()).toContainText("Оператор 31");
+    await tab(log,"Далее");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.first()).toContainText("Оператор 1");
+    await expect(log.getByRole("heading")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(log.getByRole("button",{name:"Обновить раздел"})).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(rows.first().locator("summary")).toBeFocused();
+    await expect(rows.first().locator("summary")).toHaveAccessibleName(/Версия агента · Запись журнала [0-9]+ · Настройки изменены/);
+    await page.keyboard.press("Tab");
+    await expect(rows.last().locator("summary")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(rows.last().getByText(remote.updatedAt,{exact:true})).toBeVisible();
+    await tab(log,"Назад");
+    await expect(rows).toHaveCount(30);
+    await page.route(origin+"/api/v1/connections/a2a/"+remote.id+"/usage?section=changes",
+      route=>route.fulfill({status:403,json:{error:"permissions"}}));
+    await tab(log,"Обновить раздел");
+    await expect(box.getByRole("alert")).toContainText("права администратора");
+    await expect(box).not.toContainText(/Оператор|Проверка отчётов/);
+  });
+});
+
+test("configuration history rejects a call response, a wrong actor and a late response for a previous section", async ({page}) => {
+  await withRemote(async ({origin,remote})=>{
+    const path="/api/v1/connections/a2a/"+remote.id+"/usage?section=changes";
+    const row={kind:"a2a",id:"5",actor:"Старый ответ",action:"update",createdAt:remote.updatedAt,enabled:true,revision:null};
+    let attempt=0, release, started, finish;
+    const wait=new Promise(resolve=>{release=resolve;});
+    const began=new Promise(resolve=>{started=resolve;});
+    const done=new Promise(resolve=>{finish=resolve;});
+    await page.route(origin+path,async route=>{
+      const headers={"content-location":path};
+      const json={items:[row],next:null};
+      switch (++attempt) {
+        case 1: return route.fulfill({headers:{"content-location":path.replace("changes","history")},json});
+        case 2: return route.fulfill({headers,json:{items:[{...row,actor:{name:"hidden"}}],next:null}});
+        case 3: return route.fulfill({headers,json:{items:[{...row,id:randomUUID(),status:"success"}],next:null}});
+        case 4: return route.fulfill({headers,json:{items:[],next:null}});
+        default:
+          started();
+          await wait;
+          try { await route.fulfill({headers,json}); } catch { /* aborted section */ }
+          finally { finish(); }
+      }
+    });
+    const box=await open(page,origin,remote.name);
+    await tab(box,"Изменения");
+    const log=changes(box);
+    for (let i=0;i<3;i++) {
+      await expect(log.getByRole("alert")).toContainText("Не удалось проверить");
+      await expect(log).not.toContainText(/Старый ответ|hidden/);
+      await tab(log,"Повторить");
+    }
+    await expect(log).toContainText("В журнале пока нет изменений");
+    await tab(log,"Обновить раздел");
+    await began;
+    await tab(box,"История");
+    release();
+    await done;
+    await expect(calls(box)).toContainText("Вызовов пока нет");
+    await expect(box).not.toContainText(row.actor);
+    expect(attempt).toBe(5);
+  });
+});
+
+test("the journal remains readable when another editor changes and removes the selected connection", async ({page})=>{
+  await withRemote(async ({store,origin,remote})=>{
+    const box=await open(page,origin,remote.name);
+    await tab(box,"Изменения");
+    const log=changes(box);
+    await expect(log.getByRole("listitem")).toHaveCount(1);
+    await expect(box).toContainText("Включено при загрузке списка");
+    store.updateA2ARemote(remote.id,{enabled:false},"default","Оператор");
+    await tab(log,"Обновить раздел");
+    await expect(log.getByRole("status")).toContainText("В журнале другая версия");
+    await expect(log.getByRole("listitem").first()).toContainText("Отключено");
+    expect(store.deleteA2ARemote(remote.id,"default","Оператор")).toBe(true);
+    await tab(log,"Обновить раздел");
+    await expect(log.getByRole("status")).toContainText("Подключение удалено. Журнал сохранён.");
+    await expect(log.getByRole("listitem")).toHaveCount(3);
+    await expect(log.getByRole("listitem").first()).toContainText("Подключение удалено");
+    await tab(box,"Обновить список");
+    await expect(box.getByRole("button",{name:"Все",exact:true})).toBeFocused();
+    await expect(box.getByText("В проекте ещё нет подключений.",{exact:true})).toBeVisible();
+    await expect(log).toHaveCount(0);
+    await expect(box).not.toContainText(remote.name);
   });
 });
