@@ -36,7 +36,13 @@ test("the original rate replaces one hold, a retry is stable and a receipt canno
   const {call,summary,registry,connection,audits,store}=fixture(t);
   const a=call("failed_unknown",{reservation,budget,requestId:"provider-id",inputTokens:10});
   const b=call();
-  registry.update("default",connection.id,{revision:1,enabled:false,contextWindow:8192},"admin");
+  const updated=registry.update("default",connection.id,
+    {revision:1,enabled:false,contextWindow:8192,inputMicros:30,outputMicros:50},"admin");
+  assert.equal(updated.revision,2);
+  assert.equal(updated.spentMicros,5496);
+  assert.equal(updated.spentMicros,summary().connections[0]?.spentMicros);
+  assert.equal(updated.inputMicros,30);
+  assert.equal(updated.outputMicros,50);
   registry.limits("default",{budgetMicros:0,runMicros:0},"admin");
   const usage={...a.body,inputTokens:10,outputTokens:5};
   assert.throws(()=>a.settle({...usage,inputTokens:11}),{status:409});
@@ -99,6 +105,22 @@ test("HTTP settlement validates the admin, project, receipt shape and replay wit
       await response.text();
       return response.status;
     };
+    for (const invalid of [
+      '{"revision":1,"inputMicros":10,"outputMicros":2,"inputMicros":1}',
+      '{"revision":1,"inputMicros":1.0000000000000001,"outputMicros":2}',
+    ]) {
+      const patch=await fetch(url+"/api/v1/model-connections/"+body.connectionId,{method:"PATCH",headers:{
+        "content-type":"application/json","x-agat-admin-token":adminToken},body:invalid});
+      assert.equal(patch.status,400);
+      await patch.text();
+    }
+    const limits=await fetch(url+"/api/v1/model-budgets",{method:"PUT",headers:{
+      "content-type":"application/json","x-agat-admin-token":adminToken},
+      body:'{"budgetMicros":9000,"runMicros":-1e-400}'});
+    assert.equal(limits.status,400);
+    await limits.text();
+    assert.equal(store.modelConnections.summary("default").runMicros,3000);
+    assert.equal(store.modelConnections.summary("default").connections[0]?.revision,1);
     const amount={...body,costMicros:200};
     const wire=JSON.stringify(amount);
     assert.ok([401,403].includes(await put(wire,"")));

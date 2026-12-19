@@ -763,3 +763,23 @@ test("a nested extension cannot replace the result of a legacy manual Task conta
   assert.throws(() => observe(extra), /конечное состояние/);
   assert.throws(() => observe(completed(state.context, "Primary")), /конечное состояние/);
 });
+
+test("revising the fixed draft fee does not authorize an old approval",async t=>{
+  const {registry,submit,state,store} = await paidDraft(t);
+  const [c]=registry.list("default");
+  assert.ok(c);
+  assert.throws(()=>registry.update("default",c.id,{revision:1,inputMicros:2,outputMicros:3},"owner"));
+  assert.throws(()=>registry.update("default",c.id,{revision:1,priceMicros:0},"owner"));
+  const current=registry.update("default",c.id,{revision:1,priceMicros:80},"owner");
+  assert.equal(current.priceMicros,80);
+  assert.equal(current.revision,2);
+  assert.throws(()=>submit("Public"),/получателей/);
+  const writer=store.createAgent({name:"Updated",model:current.reference,role:"Editor",systemPrompt:"Draft"});
+  store.createRun({name:"Draft",input:"Public",approvalRequired:false,agentIds:[String(writer.id)],
+    publicModelContext:[current.reference+":2"]});
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,80);
+  assert.deepEqual(summary.calls[0]?.details.reservation,{kind:"fixed",reservedMicros:80});
+});

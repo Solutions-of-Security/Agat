@@ -2070,7 +2070,7 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-connections" && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 201, store.modelConnections.create(auth.projectId,body,auth.username));
         return;
       }
@@ -2083,14 +2083,14 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-budgets" && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 200, store.modelConnections.limits(auth.projectId,body,auth.username));
         return;
       }
       const connectionId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)$/);
       if (connectionId && request.method === "PATCH") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request);
+        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,auth.username));
         return;
       }

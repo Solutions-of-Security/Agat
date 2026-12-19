@@ -115,9 +115,13 @@ export class ModelConnections {
     return connections;
   }
   list(project: string) {
+    return this.withSpend(project);
+  }
+  private withSpend(project: string, id?: string) {
+    const filter = id === undefined ? "" : " AND c.id = ?";
     return this.present(project, this.db.prepare(`SELECT c.*, COALESCE((SELECT SUM(charged_micros) FROM model_calls x
       WHERE x.project_id = c.project_id AND x.connection_id = c.id),0) AS spent
-      FROM model_connections c WHERE c.project_id = ? ORDER BY c.name`).all(project));
+      FROM model_connections c WHERE c.project_id = ?${filter} ORDER BY c.name`).all(...(id === undefined ? [project] : [project,id])));
   }
   summary(project: string) {
     const budget = this.db.prepare("SELECT * FROM model_budgets WHERE project_id = ?").get(project);
@@ -187,7 +191,7 @@ export class ModelConnections {
       const row = this.row(project,id), c = decode(row);
       if (!Number.isSafeInteger(body.revision)) throw new Error("Укажите текущую версию подключения");
       if (body.revision !== c.revision) throw new ModelRevisionConflict();
-      if (Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros","contextWindow","maxTokens"].includes(k))
+      if (Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros","contextWindow","maxTokens","inputMicros","outputMicros","priceMicros"].includes(k))
         || body.enabled !== undefined && typeof body.enabled !== "boolean") throw new Error("Проверьте версию и параметры подключения");
       if (c.provider==="a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
       let config = String(row.config_json);
@@ -195,13 +199,27 @@ export class ModelConnections {
         if (c.provider === "a2a") throw new Error("Лимиты токенов задаются на стороне агента A2A");
         config = JSON.stringify({ ...JSON.parse(config), ...generationSettings(body, c) });
       }
+      const tariff = ["priceMicros","inputMicros","outputMicros"].some(key => Object.hasOwn(body,key));
+      if (tariff) {
+        if (c.local) throw new Error("Для локального адреса внешний тариф не применяется");
+        const fixed = c.provider === "a2a";
+        if (fixed ? Object.hasOwn(body,"inputMicros") || Object.hasOwn(body,"outputMicros") : Object.hasOwn(body,"priceMicros")) {
+          throw new Error("Тариф не соответствует типу подключения");
+        }
+        const prices = fixed ? {priceMicros:integer(body.priceMicros,1)}
+          : {inputMicros:integer(body.inputMicros,1,1_000_000),outputMicros:integer(body.outputMicros,1,1_000_000)};
+        config = JSON.stringify({...JSON.parse(config),...prices});
+      }
       const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local);
       const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,config_json=?,updated_at=?
         WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),config,
           new Date().toISOString(),id,project,c.revision);
       if (Number(changed.changes)!==1) throw new ModelRevisionConflict();
-      this.audit(project,actor,body.apiKey !== undefined ? "rotate" : body.enabled === false ? "disable" : "update",id,c.revision+1);
-      return this.present(project, [this.row(project,id)])[0]!;
+      if (tariff) this.audit(project,actor,"tariff",id,c.revision+1);
+      if (!tariff || body.apiKey !== undefined || body.enabled === false) {
+        this.audit(project,actor,body.apiKey !== undefined ? "rotate" : body.enabled === false ? "disable" : "update",id,c.revision+1);
+      }
+      return this.withSpend(project,id)[0]!;
     });
   }
   resolve(project: string, reference: string) {

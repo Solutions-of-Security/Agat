@@ -389,3 +389,45 @@ test("late binding rejection during a node test rolls back its run and closes th
   assert.equal(end.mock.calls[0]!.arguments[0], created);
   assert.equal(end.mock.calls[0]!.arguments[1].status, "failed");
 });
+
+test("a tariff change requires both ceilings and fresh consent, including after queueing", async t=>{
+  const store=new AgatStore(":memory:",cloudOptions);
+  t.after(()=>store.close());
+  const registry=store.modelConnections;
+  const c=registry.create("default",remote,"admin");
+  const writer=create(store,c.reference);
+  const old=launch(store,[writer],"Hello",[pinned(c)]);
+  for (const bad of [{priceMicros:20},{inputMicros:2},{inputMicros:0,outputMicros:3},
+    {inputMicros:10,outputMicros:1.5},{inputMicros:2,outputMicros:1_000_001}]) {
+    assert.throws(()=>registry.update("default",c.id,{revision:1,...bad},"operator"));
+  }
+  assert.equal(registry.resolve("default",pinned(c)).revision,1);
+  const current=registry.update("default",c.id,
+    {revision:1,inputMicros:6,outputMicros:18,contextWindow:8192,maxTokens:400,budgetMicros:100_000},"operator");
+  assert.equal(current.revision,2);
+  assert.equal(current.hasKey,true);
+  assert.deepEqual([current.inputMicros,current.outputMicros,current.contextWindow,current.maxTokens],[6,18,8192,400]);
+  assert.throws(()=>registry.resolve("default",pinned(c)),/версия/);
+  assert.throws(()=>registry.update("default",c.id,{revision:1,inputMicros:1,outputMicros:1},"stale"));
+  assert.throws(()=>launch(store,[writer],"changed",[pinned(c)]),/получателей/);
+  await runServerModel(store);
+  assert.equal(store.getRun(old.id)?.status,"failed");
+  const events = store.getRunTrace(old.id)!.events as Array<{type:string;message:string}>;
+  assert.match(events.find(e=>e.type==="stage.failed")!.message,/версия изменилась/);
+  assert.equal(registry.summary("default").calls.length,0);
+  const approved=launch(store,[writer],"new",[pinned(current)]);
+  assert.notEqual(approved.id,old.id);
+  const audit=registry.summary("default").audit.filter(item=>item.action==="tariff");
+  assert.equal(audit.length,1);
+  assert.equal(audit[0]?.actor,"operator");
+  assert.equal(Number(audit[0]?.revision),2);
+});
+
+test("a loopback model cannot acquire an external per-token price", t=>{
+  const endpoint="http://127.0.0.1:11434";
+  const store=new AgatStore(":memory:",{...options,modelEndpoints:[endpoint]});
+  t.after(()=>store.close());
+  const c=store.modelConnections.create("default",{name:"Local",provider:"ollama",endpoint,model:"local"},"admin");
+  assert.throws(()=>store.modelConnections.update("default",c.id,{revision:1,inputMicros:2,outputMicros:5},"admin"),/локального/);
+  assert.equal(store.modelConnections.resolve("default",pinned(c)).revision,1);
+});
