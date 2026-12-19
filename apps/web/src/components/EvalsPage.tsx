@@ -17,6 +17,7 @@ import type {
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
+import { PackReleasePanel } from "./PackReleasePanel";
 import { ModalLayer } from "./ModalLayer";
 import { ReportDatasetOrigin } from "./ReportDatasetOrigin";
 
@@ -418,6 +419,8 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
         <div><span>Experiments</span><strong>{snapshot?.counts.experiments ?? 0}</strong><small>{snapshot?.counts.passingExperiments ?? 0} прошли gate</small></div>
         <div><span>Активный gate</span><strong>{detail?.qualityScore === null || detail?.qualityScore === undefined ? "N/A" : `${detail.qualityScore}`}</strong><small>порог {detail?.minQualityScore ?? 80}/100</small></div>
       </section>
+
+      <PackReleasePanel key={projectId} projectId={projectId} />
 
       <AccessibleTabList activeTab={tab} ariaLabel="Разделы оценки качества" className="evals-tabs" idPrefix="quality" tabs={evalTabs} onChange={setTab} />
 
