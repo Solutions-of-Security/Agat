@@ -68,7 +68,7 @@ import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type Prepare
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
-import { blockedPackDefinition, readPackResources } from "./process-pack-definition.js";
+import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
@@ -10102,12 +10102,12 @@ export class AgatStore {
 
   // An outer atomic callback may catch an error after the live entry was
   // removed. In that case the transaction must not be allowed to commit.
-  private memoryWrite<T>(write: () => T, isolation: "default" | "read_committed" = "default"): T {
+  private guardedWrite<T>(write: () => T, isolation: "default" | "read_committed" = "default"): T {
     if (!this.transactionDepth) return this.transaction(write, isolation);
     try {
       return this.transaction(write, isolation);
     } catch (error) {
-      this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось обновить память");
+      this.transactionFailure ??= error instanceof Error ? error : new Error("Не удалось завершить запись");
       throw error;
     }
   }
@@ -10118,7 +10118,7 @@ export class AgatStore {
     // Reuse the canonical artifact, frozen output, graph and revision checks.
     const candidate = this.prepareBusinessReportEvalCandidate(input.artifactId, input.expected, project);
     if (!candidate) throw new BusinessReportDecisionError("report_missing", "Отчёт не найден", 404);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       // Serialize fact saves and decisions, while allowing an upload holding
       // a collection lock to complete its foreign-key check on this project.
       if (this.stateStoreDriver === "postgresql") this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE").get(project);
@@ -10138,7 +10138,7 @@ export class AgatStore {
   saveMemory(input: SaveMemoryInput, projectId = "default", writer: MemoryWriter = "internal"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const memory = normalizeMemoryInput(input);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
         throw new Error("Агент для memory entry не найден в проекте");
       }
@@ -10163,7 +10163,7 @@ export class AgatStore {
   changeMemory(memoryId: string, raw: unknown, projectId: string, writer: MemoryWriter) {
     const project = this.requireProject(projectId);
     const change = parseMemoryChange(raw);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       const head = lockMemory(this.db, project, memoryId, change.action);
       if (!head) throw new MemoryConflict();
       const now = new Date();
@@ -10184,7 +10184,7 @@ export class AgatStore {
 
   deleteMemory(memoryId: string, projectId = "default", writer: MemoryWriter = "internal"): boolean {
     const project = this.requireProject(projectId);
-    return this.memoryWrite(() => {
+    return this.guardedWrite(() => {
       if (discardClosedCopy(this.db, project, memoryId)) return true;
       const head = lockMemory(this.db, project, memoryId, "delete");
       if (!head) return false;
@@ -10931,7 +10931,7 @@ export class AgatStore {
   }
 
   private cleanupExpiredMemory(project?: string): void {
-    this.memoryWrite(() => expireMemory(this.db, nowIso(), project));
+    this.guardedWrite(() => expireMemory(this.db, nowIso(), project));
   }
 
   private cleanupEdgeEnrollmentChallenges(): void {
@@ -11855,7 +11855,7 @@ export class AgatStore {
   installProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview & { created: boolean } {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.packWrite(() => {
       // Serialize installations for a project, including concurrent PostgreSQL requests.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
       const { history, activeInstallation } = this.getProcessPackState(packId, project);
@@ -11896,9 +11896,12 @@ export class AgatStore {
   activateProcessPack(packId: string, input: ProcessPackActivation, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
     const project = this.requireProject(projectId);
     if (!input || typeof input !== "object" || Array.isArray(input) || !Number.isInteger(input.version)
-      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256"].includes(key))
-      || (input.expectedActiveManifestSha256 !== null && !/^[a-f0-9]{64}$/.test(String(input.expectedActiveManifestSha256)))) throw new Error("Укажите версию и ожидаемый manifest активной установки");
-    return this.transaction(() => {
+      || Object.keys(input).some((key) => !["version", "manifestSha256", "expectedActiveManifestSha256", "expectedDefinitionSha256"].includes(key))
+      || (input.expectedDefinitionSha256 !== undefined && (typeof input.expectedDefinitionSha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedDefinitionSha256)))
+      || (input.expectedActiveManifestSha256 !== null && (typeof input.expectedActiveManifestSha256 !== "string"
+        || !/^[a-f0-9]{64}$/.test(input.expectedActiveManifestSha256)))) throw new Error("Укажите версию и ожидаемый manifest активной установки");
+    return this.packWrite(() => {
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
       const { activeInstallation: active, history } = this.getProcessPackState(packId, project);
       const installation = history.find(entry => entry.manifest.version === input.version)?.installation;
@@ -11909,6 +11912,12 @@ export class AgatStore {
       if (active?.manifestSha256 === installation.manifestSha256) return preview;
       if ((active?.manifestSha256 ?? null) !== input.expectedActiveManifestSha256) throw new Error("Активная версия изменилась. Повторите проверку различий перед переключением.");
       if (!preview.preflight.queueable) throw new ScenarioPreflightError(preview.preflight);
+      const expected = preview.installedDefinition?.definitionSha256;
+      if (!expected || (input.expectedDefinitionSha256 !== undefined && input.expectedDefinitionSha256 !== expected)
+        || !holdPackDefinition(this.db, project, { manifest: preview.manifest, installation }, expected)
+        || !this.holdProcessKnowledge(project, installation.knowledgeCollectionIds)) {
+        throw new BusinessReportDecisionError("pack_changed", "Состав пакета изменён или обновляется. Повторите проверку перед переключением.", 409);
+      }
       if (active) this.recordProcessPackHistory(active, project);
       this.recordProcessPackHistory(installation, project);
       this.db.prepare(`INSERT INTO process_pack_installations(project_id, pack_id, installation_json) VALUES (?, ?, ?)
@@ -11916,8 +11925,11 @@ export class AgatStore {
       this.addEvent(null, null, null, "info", "process.pack.activated", "Изменена активная версия пакета", {
         projectId: project, packId, fromVersion: active?.version ?? null, fromManifestSha256: active?.manifestSha256 ?? null,
         toVersion: installation.version, toManifestSha256: installation.manifestSha256, processId: installation.processId,
+        definitionSha256: expected,
       });
-      return this.preflightProcessPack(packId, options, project, context);
+      const result = this.preflightProcessPack(packId, options, project, context);
+      if (!result.preflight.queueable) throw new ScenarioPreflightError(result.preflight);
+      return result;
     });
   }
 
@@ -12295,7 +12307,7 @@ export class AgatStore {
 
   /** Serialize process admission with changes that could strand the new run.
    * The caller holds a write transaction. Read-only previews take no such locks. */
-  private preflightProcessWrite(processId: string, version: number, project: string, ids: string[], context?: ScenarioPreflightContext) {
+  private holdProcessKnowledge(project: string, ids: string[]): boolean {
     let busy = false;
     if (ids.length && this.stateStoreDriver === "postgresql") {
       this.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE").get(project);
@@ -12318,6 +12330,11 @@ export class AgatStore {
         busy = Number(row.held) !== Number(row.needed);
       }
     }
+    return !busy;
+  }
+
+  private preflightProcessWrite(processId: string, version: number, project: string, ids: string[], context?: ScenarioPreflightContext) {
+    const busy = !this.holdProcessKnowledge(project, ids);
     const result = this.preflightProcess(processId, { version, knowledgeCollectionIds: ids }, project, context)!;
     if (busy && !result.blockers.some(item => item.code.startsWith("knowledge_missing:"))) {
       throw new ScenarioPreflightError({ ...result, runnableNow: false, queueable: false, blockers: [{
@@ -20522,6 +20539,10 @@ export class AgatStore {
   }
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
+
+  // A waiter must see a new pointer or receipt after the project lock.
+  // A caught failure inside an outer transaction must still roll back.
+  packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
   // On PostgreSQL the server keeps a stable snapshot without locking all
   // document rows while the coordinator is assembling a multi-query response.

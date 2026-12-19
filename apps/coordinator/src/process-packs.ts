@@ -196,7 +196,7 @@ function rolesForVersion(version: number) {
 }
 
 export interface ProcessPackInput { version: number; manifestSha256: string; model: string; knowledgeCollectionIds?: string[] }
-export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null }
+export interface ProcessPackActivation { version: number; manifestSha256: string; expectedActiveManifestSha256: string | null; expectedDefinitionSha256?: string }
 export interface ProcessPackInstallation {
   packId: string; version: number; manifestSha256: string; model: string; processId: string; processVersion: number;
   agentIds: Record<string, string>; knowledgeCollectionIds: string[]; installedAt: string;

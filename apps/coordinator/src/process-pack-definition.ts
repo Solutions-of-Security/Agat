@@ -125,3 +125,30 @@ export function blockedPackDefinition({ manifest, installation }: ProcessPackHis
     queueable: false, runnableNow: false, scenarioVerified: false, verification: null,
     fingerprint: sha(JSON.stringify(["pack.blocked.v1", manifestSha256, processId, version, issues])), blockers, notices: [] };
 }
+
+// Call only inside the project-locked activation/submission transaction.
+// SQLite already holds BEGIN IMMEDIATE. On PostgreSQL another writer may
+// have locked an agent or a collection before asking for the project row.
+// Do not wait in reverse order. Check all resources again after taking locks.
+export function holdPackDefinition(db: SyncDatabase, project: string, entry: ProcessPackHistoryEntry,
+  expected?: string): boolean {
+  const { installation } = entry;
+  if (db.dialect === "postgresql") {
+    const { processId, processVersion } = installation;
+    const ids = Object.values(installation.agentIds);
+    const pinned = db.prepare(`SELECT v.version FROM processes p JOIN process_versions v ON v.process_id = p.id
+      WHERE p.project_id = ? AND p.id = ? AND v.version = ?
+      FOR SHARE OF p, v SKIP LOCKED`).get(project, processId, processVersion);
+    if (!pinned) return false;
+    const agents = db.prepare(`SELECT a.id FROM agents a
+      JOIN prompt_registry pr ON pr.project_id = a.project_id AND pr.agent_id = a.id
+      JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version
+      WHERE a.project_id = ? AND a.id IN (${ids.map(() => "?").join(",")})
+      ORDER BY a.id FOR SHARE OF a, pr, pv SKIP LOCKED`).all(project, ...ids);
+    if (agents.length !== ids.length) return false;
+    // The caller also holds collection and indexing locks before accepting
+    // a switch (holdProcessKnowledge) or a report start (preflightProcessWrite).
+  }
+  const { definitionSha256 } = inspectProcessPackDefinition(db, project, entry);
+  return definitionSha256 !== null && (expected === undefined || expected === definitionSha256);
+}

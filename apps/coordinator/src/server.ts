@@ -2429,7 +2429,7 @@ export function createCoordinatorServer(
         const usageRequestId = body?.usageRequestId;
         if (usageRequestId !== undefined) delete body.usageRequestId;
         if (installing) {
-          const result = store.atomic(() => {
+          const result = store.packWrite(() => {
             const installed = store.installProcessPack(id, body, auth.projectId, context);
             reportPackUsage(store, auth, usageRequestId, installed, installed.created);
             return installed;

@@ -3,7 +3,8 @@ import type { AuthContext } from "./auth.js";
 import { validateBusinessReportInput } from "./business-contracts.js";
 import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import type { AgatStore } from "./database.js";
-import { getProcessPackReleases, isDocumentReportPack } from "./process-packs.js";
+import { getInternalReportPack, getProcessPackReleases, isDocumentReportPack } from "./process-packs.js";
+import { holdPackDefinition } from "./process-pack-definition.js";
 import { reportBlocked, reportParticipant, reportSubmitted, reportUsageStart } from "./product-usage-store.js";
 import { ScenarioPreflightError, type ScenarioPreflightContext } from "./scenario-preflight.js";
 
@@ -127,7 +128,7 @@ export function startReportTask(store: AgatStore, processId: string, auth: Repor
       throw new BusinessReportDecisionError("source_changed", "Предыдущий отчёт недоступен или изменён", 409);
     }
   }
-  const submit = () => store.atomic(() => {
+  const submit = () => store.packWrite(() => {
     if (store.db.dialect === "postgresql") store.db.prepare("SELECT id FROM projects WHERE id = ? FOR UPDATE").get(project);
     const duplicate = priorReceipt();
     if (duplicate) return duplicate;
@@ -136,6 +137,9 @@ export function startReportTask(store: AgatStore, processId: string, auth: Repor
       throw new BusinessReportDecisionError("pack_changed", "Проверьте активную версию пакета отчётов по документам", 409);
     }
     if (input.expectedExample) store.requireReportExample(project, active);
+    if (!holdPackDefinition(store.db, project, { manifest: getInternalReportPack(active.version), installation: active })) {
+      throw new BusinessReportDecisionError("pack_changed", "Состав пакета изменён или обновляется. Заново проверьте версию перед запуском.", 409);
+    }
     const key = Buffer.from(participantSecret ?? "");
     let participant = reportParticipant(auth, key);
     let parent: string | null = null;
