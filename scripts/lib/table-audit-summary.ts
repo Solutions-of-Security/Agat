@@ -8,7 +8,8 @@ import {tableRulesDraft} from "../../apps/coordinator/test/report-table-rules.js
 import {collectionSettings} from "../../apps/coordinator/test/report-comparison-pilot.js";
 import {comparisonCases, protocol, requestFor, sha} from "./report-comparison-cases.js";
 import {exactAnswer} from "./report-comparison-answer.js";
-import {checkedArithmetic, outcomes, totalCalls, validatedTableSeries} from "./report-comparison-summary.js";
+import {checkedArithmetic} from "./report-trial-checks.js";
+import {outcomes, totalCalls, validatedTableSeries} from "./report-comparison-summary.js";
 
 type Pair = ReturnType<typeof validatedTableSeries>["rows"][number];
 type Row = Record<string,unknown>;
