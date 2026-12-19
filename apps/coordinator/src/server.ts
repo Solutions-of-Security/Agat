@@ -2143,9 +2143,21 @@ export function createCoordinatorServer(
         return;
       }
       const connectionId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)$/);
+      if (connectionId && request.method === "DELETE") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const raw = url.searchParams.get("revision");
+        if (url.searchParams.size !== 1 || !raw || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+          throw new HttpError(400, "Укажите текущую версию подключения");
+        }
+        const result = store.modelConnections.retire(auth.projectId,connectionId,Number(raw),auth.username);
+        if (!result) throw new HttpError(404, "Подключение проекта не найдено");
+        json(response, 200, result);
+        return;
+      }
       if (connectionId && request.method === "PATCH") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
+        if (body?.restore && url.searchParams.size) throw new HttpError(400, "Восстановление не принимает параметры запроса");
         json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,auth.username));
         return;
       }

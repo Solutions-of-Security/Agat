@@ -3812,6 +3812,81 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
   });
 
+  it("isolates server model archival from concurrent rotation and restoration", async () => {
+    const project = "archive-" + randomUUID().slice(0,8), token = randomUUID(), key = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-model-archive-"));
+    const endpoint = "http://127.0.0.1:11434";
+    const owner = new AgatStore(":postgresql:",{...storeOptions(project,dir),credentialsKey:key,modelEndpoints:[endpoint]});
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    try {
+      owner.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const registry = owner.modelConnections;
+      const c = registry.create(project,{name:"Draft",provider:"ollama",endpoint,model:"local",apiKey:randomUUID()},"owner");
+      for (let i=0; i<2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        project + "-" + i, dir, {AGAT_CREDENTIALS_KEY:key,AGAT_ADMIN_TOKEN:token,AGAT_MODEL_ENDPOINTS:endpoint})));
+      const headers = {"content-type":"application/json","x-agat-admin-token":token,"x-agat-project-id":project};
+      const path = (n:number) => "http://127.0.0.1:" + children[n]!.port + "/api/v1/model-connections/" + c.id;
+      const remove = (n:number, revision:number) => fetch(path(n)+"?revision="+revision,
+        {method:"DELETE",headers,signal:AbortSignal.timeout(20_000)});
+      const edit = (n:number, revision:number, restore = false) => fetch(path(n),
+        {method:"PATCH",headers,signal:AbortSignal.timeout(20_000),
+          body:JSON.stringify({revision,apiKey:randomUUID(),...(restore && {restore})})});
+      const race = async (first: () => Promise<Response>, second: () => Promise<Response>) => {
+        const locker = new pg.Client({connectionString:systemUrl,statement_timeout:10_000});
+        await locker.connect();
+        try {
+          await locker.query("BEGIN");
+          await locker.query("SELECT id FROM model_connections WHERE id=$1 AND project_id=$2 FOR UPDATE",[c.id,project]);
+          const pending = Promise.all([first(),second()] as const);
+          try {
+            await eventually(async () => {
+              // Hold both writers at the same revision before letting either commit.
+              const blocked = await locker.query(`WITH RECURSIVE waiters(pid) AS (
+                  SELECT pg_backend_pid()
+                  UNION
+                  SELECT l.pid FROM pg_locks l JOIN waiters w ON w.pid=ANY(pg_blocking_pids(l.pid))
+                  WHERE l.relation='model_connections'::regclass AND l.granted
+                    AND l.mode IN ('RowShareLock','RowExclusiveLock')
+                ) SELECT pid FROM waiters WHERE pid<>pg_backend_pid()`);
+              return blocked.rows.length===2;
+            },"Both requests must contend for the same connection");
+          } finally {
+            await locker.query("COMMIT");
+            await pending;
+          }
+          return pending;
+        } finally { await locker.end(); }
+      };
+      const [archive,rotate] = await race(()=>remove(0,1),()=>edit(1,1));
+      const assertConflict = async (replies: Response[]) => {
+        assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+        const conflict = await replies.find(r=>r.status===409)!.json() as {code:string};
+        assert.equal(conflict.code,"MODEL_REVISION_CONFLICT");
+      };
+      await assertConflict([archive,rotate]);
+      const second = registry.list(project)[0]!;
+      assert.equal(second.revision,2);
+      assert.equal(second.hasKey,rotate.ok);
+      assert.equal(second.enabled,rotate.ok);
+      if (rotate.ok) assert.equal((await remove(0,2)).status,200);
+      const archived = registry.list(project)[0]!;
+      assert.ok(archived.archive?.requiresKey && !archived.hasKey && !archived.enabled);
+      const pair = await race(()=>edit(0,archived.revision,true),()=>edit(1,archived.revision,true));
+      await assertConflict(pair);
+      assert.equal((await remove(1,archived.revision)).status,409);
+      const restored = registry.resolve(project,c.reference);
+      assert.ok(restored.hasKey && restored.enabled && !restored.archive);
+      assert.equal(restored.revision,archived.revision+1);
+      const events = registry.summary(project).audit.map(action=>action.action);
+      for (const action of ["retire","restore"]) assert.equal(events.filter(x=>x===action).length,1);
+      assert.equal(events.filter(x=>x==="rotate").length,rotate.ok ? 1 : 0);
+    } finally {
+      await Promise.all(children.map(child=>child.stop()));
+      owner.close();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  });
+
   it("records one direct agent send across replicas before the external reply", async () => {
     const suffix = randomUUID().slice(0,8), project = "receipt-" + suffix, token = randomUUID();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-receipt-"));
@@ -3936,6 +4011,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal((await removal).status,204);
         assert.equal(owner.getA2ARemoteConnection(target,project)?.enabled,false);
         assert.ok(owner.modelConnections.list(project).some(binding=>binding.model===target));
+
+        // A concurrent restore must observe deactivation even if its request
+        // began while the registration still appeared enabled to readers.
+        const draft = owner.modelConnections.list(project).find(binding=>binding.model===saved)!;
+        owner.modelConnections.retire(project,draft.id,draft.revision,"owner");
+        owner.updateA2ARemote(saved,{enabled:true},project);
+        assert.ok(owner.getA2ARemoteConnection(saved,project,true));
+        await locker.query("BEGIN");
+        await locker.query("UPDATE a2a_remotes SET enabled=0 WHERE project_id=$1 AND id=$2",[project,saved]);
+        const restore = fetch("http://127.0.0.1:" + children[0]!.port + "/api/v1/model-connections/" + draft.id,
+          {method:"PATCH",headers,signal:AbortSignal.timeout(20_000),body:JSON.stringify({revision:draft.revision+1,restore:true})});
+        await waitForReader();
+        assert.equal((await restore).status,400);
+        const archived = owner.modelConnections.list(project).find(binding=>binding.id===draft.id)!;
+        assert.ok(archived.archive && !archived.enabled && archived.revision===draft.revision+1);
+        assert.ok(!owner.modelConnections.summary(project).audit.some(event=>event.action==="restore"));
       } finally { await locker.end(); }
     } finally {
       finish();
