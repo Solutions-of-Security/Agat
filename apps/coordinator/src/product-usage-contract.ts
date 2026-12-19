@@ -13,7 +13,23 @@ type Counts<K extends string> = Record<K, number>;
 type Rate = number | null;
 type Duration = { count: number; p50: number | null; p95: number | null };
 
+export interface ReportVersionOutcomes {
+  version: number;
+  started: number;
+  submitted: number;
+  completed: number;
+  reviewed: number;
+  accepted: number;
+  rejected: number;
+  reworkRequested: number;
+  incomplete: number;
+  completionRate: Rate;
+  acceptedPerStart: Rate;
+  cycleMs: Duration;
+}
+
 export interface UsageMetrics {
+  packOutcomes: { unattributed: number; versions: ReportVersionOutcomes[] };
   window: UsageWindow;
   attempts: number;
   funnel: Counts<"started" | "installed" | "blocked" | "submitted" | "completed" | "opened" | "reviewed" | "accepted">;
