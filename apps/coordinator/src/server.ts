@@ -82,6 +82,7 @@ import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
+import { A2AOutboundConflict } from "./database.js";
 import { connectionPage, connectionQuery, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
 import { runServerModel } from "./model-executor.js";
@@ -1582,23 +1583,29 @@ export function createCoordinatorServer(
           ...(body.metadata ? { metadata: body.metadata } : {}),
         };
         const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
-        const upstream = await invokeA2ARemote(
-          remote,
-          remoteAuth,
-          subjectToken,
-          "message:send",
-          outboundRequest,
-          a2aOutboundPolicy,
-        );
-        validateA2AOutboundResponse(upstream, remote);
-        const outboundTask = store.recordA2AOutboundTask(
-          remote,
-          outboundRequest,
-          upstream,
-          { subject: auth.subject, display: auth.username },
-          remoteAuth.mode === "oauth2_token_exchange",
-        );
-        json(response, 200, { outboundTask, response: upstream });
+        let localId: string | undefined;
+        try {
+          const upstream = await invokeA2ARemote(remote, remoteAuth, subjectToken, "message:send", outboundRequest,
+            a2aOutboundPolicy, {
+              beforeExchange: () => {
+                const current = store.getA2ARemoteConnection(remote.id, auth.projectId, true);
+                if (!current || current.updatedAt !== remote.updatedAt) {
+                  throw new A2AOutboundConflict("Настройки A2A изменились до отправки");
+                }
+              },
+              beforeSend: () => {
+                localId = store.reserveDirectA2A(remote, outboundRequest, { subject: auth.subject, display: auth.username },
+                  remoteAuth.mode === "oauth2_token_exchange");
+              },
+            });
+          if (!localId) throw new Error("Нет записи об отправке A2A");
+          const outboundTask = store.saveDirectA2AResult(remote, localId, upstream);
+          json(response, 200, { outboundTask, response: upstream });
+        } catch (error) {
+          if (!localId) throw error;
+          json(response, 502, { code: "A2A_OUTCOME_UNKNOWN", outboundTaskId: localId,
+            error: "Не удалось подтвердить результат отправки. Перед повтором проверьте историю A2A. Номер записи " + localId });
+        }
         return;
       }
 
@@ -3785,6 +3792,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof ModelRevisionConflict) {
         json(response, 409, { error: safeMessage(error), code: "MODEL_REVISION_CONFLICT" });
+        return;
+      }
+      if (error instanceof A2AOutboundConflict) {
+        json(response, 409, { error: error.message, code: "A2A_OUTBOUND_CONFLICT", outboundTaskId: error.outboundTaskId });
         return;
       }
       if (error instanceof McpCallConflict) {

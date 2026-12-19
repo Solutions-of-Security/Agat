@@ -3778,6 +3778,68 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
   });
 
+  it("records one direct agent send across replicas before the external reply", async () => {
+    const suffix = randomUUID().slice(0,8), project = "receipt-" + suffix, token = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-receipt-"));
+    const owner = new AgatStore(":postgresql:", {...storeOptions("receipt-" + suffix,dir), credentialsKey:token});
+    const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+    let sends = 0, finish!: () => void;
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const peer = http.createServer(async (req,res) => {
+      req.resume();
+      sends++;
+      await release;
+      res.writeHead(200, {"content-type":"application/a2a+json"});
+      res.end(JSON.stringify({task:{id:"external",contextId:"remote-context",status:{state:"TASK_STATE_SUBMITTED"}}}));
+    });
+    try {
+      peer.listen(0, "127.0.0.1");
+      await once(peer, "listening");
+      const addr = peer.address();
+      assert.ok(addr && typeof addr !== "string");
+      const origin = "http://127.0.0.1:" + addr.port;
+      owner.createProject({id:project, name:project, homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const { id } = owner.createA2ARemote({agentCardUrl:origin+"/card",auth:{mode:"none"}},{
+        name:"Peer",description:"Direct send",agentCardUrl:origin+"/card",interfaceUrl:origin+"/agent",
+        protocolVersion:"1.0",tenant:null,skillId:"read",skillName:"Read",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"a".repeat(64),
+      },project);
+      for (let i=0; i<2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        project + "-" + i, dir, {AGAT_CREDENTIALS_KEY:token,AGAT_ADMIN_TOKEN:token,
+          AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true"})));
+      const headers = {"content-type":"application/json","x-agat-admin-token":token,"x-agat-project-id":project};
+      const path = (n:number) => "http://127.0.0.1:" + children[n]!.port + "/api/v1/a2a/remotes/" + id;
+      const send = (n:number) => fetch(path(n) + "/message:send", {method:"POST", headers, signal:AbortSignal.timeout(20_000),
+        body:JSON.stringify({message:{messageId:"same",role:"ROLE_USER",parts:[{text:"fixture"}]}})});
+      const requests = [send(0), send(1)];
+      const duplicate = await Promise.race(requests);
+      assert.equal(duplicate.status, 409);
+      await eventually(async () => sends === 1,"No outbound message reached the fixture");
+      const pending = owner.listRecentA2AOutboundTasks(project);
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]!.state, "AGAT_OUTCOME_UNKNOWN");
+      assert.equal((await fetch(path(1), {method:"DELETE", headers})).status, 409);
+      owner.updateA2ARemote(String(id), {enabled:false}, project);
+      finish();
+      const replies = await Promise.all(requests);
+      assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+      const task = owner.getA2AOutboundTask(String(pending[0]!.id),project)!;
+      assert.equal(task.state,"TASK_STATE_SUBMITTED");
+      assert.equal(task.remoteTaskId,"external");
+      assert.equal(task.contextId,"remote-context");
+      assert.equal((await send(1)).status,404);
+      assert.equal(sends,1);
+      assert.equal(owner.listRecentA2AOutboundTasks(project).length,1);
+    } finally {
+      finish();
+      await Promise.all(children.map(child=>child.stop()));
+      peer.closeAllConnections();
+      peer.close();
+      owner.close();
+      fs.rmSync(dir, { recursive:true, force:true });
+    }
+  });
+
   it("keeps the selected A2A draft skill, approval and receipt across tenant-scoped replicas", async () => {
     const project = "peer-" + randomUUID().slice(0,8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-peer-"));
