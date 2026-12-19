@@ -151,3 +151,54 @@ test("failure in observation storage does not roll back the task receipt or run"
   assert.equal(events(store).length, 1);
   assert.equal(store.db.prepare("SELECT run_id FROM report_pilot_runs").get()?.run_id, receipt.runId);
 }));
+
+for (const change of ["keep","disable","sample","roster","cohort"] as const) {
+  test("report operations respect collection at completion: " + change, () => fixture(store => {
+    store.updateModelRouterPolicy({enabled:false});
+    const installed=install(store), request=begin();
+    const cohortId=process.env.AGAT_REPORT_USAGE_COHORT_ID!;
+    const embeddingModel=pack.defaults.embeddingModel;
+    const node=store.registerNode({name:"Example",platform:"test",models:[installed.model],embeddingModels:[embeddingModel]}).id;
+    for (let job=store.leaseKnowledgeEmbedding(node); job; job=store.leaseKnowledgeEmbedding(node)) {
+      store.completeKnowledgeEmbedding(node,job.leaseId,job.chunks.map(chunk=>({chunkId:chunk.id,embedding:[1,0]})));
+    }
+    assert.deepEqual(observeReportStart(store,alice,request),{recorded:true});
+    const receipt=startReportTask(store,installed.processId,alice,{requestId:request.requestId,
+      manifestSha256:pack.manifestSha256,input:pack.sample.input,startMode:"queue"},
+      {runtime:{mode:"database",connected:true}},key);
+    for (const role of pack.roles) {
+      const lease=store.leaseNext(node)!;
+      const source=store.searchKnowledge(node,lease.leaseId,{queries:[{
+        collectionIds:installed.knowledgeCollectionIds,embeddingModel,vector:[1,0]}]}).hits[0]!;
+      store.completeLease(node,lease.leaseId,role.id!=="reviewer"?"draft":JSON.stringify({
+        schemaVersion:"business-report.v1",status:"ready",summary:"Synthetic report",
+        claims:[{id:"volume",text:"100",sourceRefs:[source.marker]}],calculations:[],artifactRefs:[],limitations:[],
+      }));
+    }
+    const read=()=>readUsageMetrics(store,"default",new URLSearchParams({
+      sample:"real",cohortId,from:"2020-01-01T00:00:00.000Z",to:"now",asOf:"now",timeZone:"UTC",
+    })).packOutcomes.versions[0]!.operations!;
+    const pending=read();
+    assert.equal(pending.attempts,1);
+    assert.equal(pending.checks.unknown,1);
+    if (change==="disable") delete process.env.AGAT_REPORT_USAGE_SAMPLE;
+    if (change==="sample") process.env.AGAT_REPORT_USAGE_SAMPLE="demo";
+    if (change==="roster") process.env.AGAT_REPORT_USAGE_PARTICIPANTS='["local:bob"]';
+    if (change==="cohort") process.env.AGAT_REPORT_USAGE_COHORT_ID=randomUUID();
+    const stage=store.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(receipt.runId)!;
+    store.decideApproval(String(stage.id),false);
+    assert.equal(store.getRun(receipt.runId)!.status,"cancelled");
+    if (change==="keep") {
+      assert.equal(read().checks.validated,1);
+      assert.equal(read().approvals.rejected,1);
+      delete process.env.AGAT_REPORT_USAGE_SAMPLE;
+      assert.equal(read().approvals.rejected,1);
+    } else {
+      assert.deepEqual(read(),pending);
+      process.env.AGAT_REPORT_USAGE_SAMPLE="real";
+      process.env.AGAT_REPORT_USAGE_COHORT_ID=cohortId;
+      process.env.AGAT_REPORT_USAGE_PARTICIPANTS='["local:alice"]';
+      assert.deepEqual(read(),pending);
+    }
+  }));
+}

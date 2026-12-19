@@ -292,6 +292,12 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.equal(outcomes.accepted, 2);
     assert.equal(outcomes.completionRate, 1);
     assert.equal(outcomes.cycleMs.count, 2);
+    assert.deepEqual(outcomes.operations, {
+      attempts: 3,
+      checks: { validated: 3, reviewRequired: 0, fieldError: 0, calculationError: 0, evidenceError: 0, unknown: 0 },
+      approvals: { approved: 3, rejected: 0, unknown: 0 },
+    });
+    assert.ok(!JSON.stringify(outcomes).includes(first.runId));
     assert.equal(funnel.participants.started, 1);
     assert.equal(funnel.tasks.everReworked, 1);
     assert.equal(funnel.coverage.missingStart, 1);

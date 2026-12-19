@@ -153,11 +153,13 @@ function versionBucket(version: number) {
 
 // Use the same cohort, time window and latest attempt as the funnel.
 // A missing binding or cross-version retry cannot identify one release.
-function reportOutcomes() {
+type ObserveAttempt = (submission: Checkpoint<"run_submitted">, confirmedAt?: string) => void;
+
+function reportOutcomes(observe?: ObserveAttempt) {
   const versions = new Map<number, ReturnType<typeof versionBucket>>();
   let unattributed = 0;
   return {
-    record(events: ProductUsageEvent[], start: Checkpoint<"scenario_started">, submitted: boolean,
+    record(events: ProductUsageEvent[], start: Checkpoint<"scenario_started">, submissions: Checkpoint<"run_submitted">[],
       final: ReturnType<typeof usageAttempts>["final"], acceptedAt: string | undefined) {
       const version = start.definition.packVersion;
       if (version === null || events.some(e => e.definition.packVersion !== version)) {
@@ -167,7 +169,17 @@ function reportOutcomes() {
       const row = versions.get(version) ?? versionBucket(version);
       versions.set(version, row);
       row.started++;
-      if (submitted) row.submitted++;
+      if (submissions.length) row.submitted++;
+      if (observe) {
+        // A later completion in a different sample (or after opt-out) is
+        // absent here. Never reconstruct it from the operational journal.
+        const completed = new Map(events.filter(e => e.name === "run_completed").map(e => [e.data.runId, e]));
+        for (const submission of submissions) {
+          const end = completed.get(submission.data.runId);
+          observe(submission, end && end.occurredAt >= submission.occurredAt && end.recordedAt >= submission.recordedAt
+            ? end.recordedAt : undefined);
+        }
+      }
       if (typeof final === "string") { row.incomplete++; return; }
       if (final?.completed?.data.status !== "completed") return;
       row.completed++;
@@ -194,7 +206,8 @@ function reportOutcomes() {
 }
 
 /** One project and one explicit sample. No subject, task ID or document is returned. */
-export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetrics {
+export function productUsageMetrics(raw: unknown, input: UsageWindow,
+  observe?: ObserveAttempt): UsageMetrics {
   const window = usageWindow(input);
   const { events } = dedupeProductUsageEvents(raw);
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: window.timeZone, dateStyle: "short" });
@@ -222,7 +235,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
   const followUps: { participant: string; start: string; end: string }[] = [];
   const runMs: number[] = [], reviewMs: number[] = [], firstAcceptedMs: number[] = [];
   const execution = { local: 0, cloud: 0, mixed: 0, unknown: 0 };
-  const outcomes = reportOutcomes();
+  const outcomes = reportOutcomes(observe);
   let attempts = 0;
   for (const events of grouped.values()) {
     const start = events.find(event => event.name === "scenario_started");
@@ -251,7 +264,7 @@ export function productUsageMetrics(raw: unknown, input: UsageWindow): UsageMetr
     if (events.some(event => event.name === "readiness_blocked")) funnel.blocked++;
     if (events.some(event => event.name === "outcome_recorded" && event.data.decision === "rework_requested")) tasks.everReworked++;
     const submissions = events.filter(event => event.name === "run_submitted");
-    outcomes.record(events, start, submissions.length > 0, final, acceptedAt);
+    outcomes.record(events, start, submissions, final, acceptedAt);
     attempts += submissions.length;
     if (submissions.length) funnel.submitted++;
     if (typeof final === "string") { coverage[final]++; tasks.incomplete++; continue; }

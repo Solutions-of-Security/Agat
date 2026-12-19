@@ -2902,6 +2902,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const terminal = first.db.prepare("SELECT event_json FROM product_usage_events WHERE run_id = ? AND name = 'run_completed'").all(receipt.runId);
         assert.deepEqual(terminal.map(row => JSON.parse(String(row.event_json)).data.status), [expected]);
       }
+      const params = new URLSearchParams({from:"2020-01-01T00:00:00.000Z", to:"now", asOf:"now", sample:"test",
+        cohortId:"", timeZone:"UTC"});
+      for (const replica of children) {
+        const response = await fetch("http://127.0.0.1:" + replica.port + "/api/v1/process-packs/internal-report/usage?" + params, {
+          headers: {"x-agat-admin-token":token, "x-agat-project-id":project}, signal:AbortSignal.timeout(20000),
+        });
+        const data = await response.json() as import("../src/product-usage-contract.js").UsageMetrics;
+        assert.equal(response.status, 200, JSON.stringify(data));
+        assert.deepEqual(data.packOutcomes.versions.map(row => row.operations), [{
+          attempts: 2,
+          checks: {validated:2, reviewRequired:0, fieldError:0, calculationError:0, evidenceError:0, unknown:0},
+          approvals: {approved:1, rejected:0, unknown:1},
+        }]);
+      }
     } finally {
       await locker.query("ROLLBACK").catch(() => {});
       await locker.end();
