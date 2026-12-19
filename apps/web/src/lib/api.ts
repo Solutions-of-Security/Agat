@@ -626,7 +626,12 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
-  modelRegistry: (signal?: AbortSignal) => request<import("../types").ModelRegistry>("/model-connections", { signal }),
+  modelRegistry: (signal?: AbortSignal, held = false, before?: string) => {
+    const params = new URLSearchParams();
+    if (held) params.set("calls", "held");
+    if (before) params.set("before", before);
+    return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""), {signal});
+  },
   saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
     request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
   catalogModels: (id:string) => request<Array<{id:string}>>("/model-connections/" + encodeURIComponent(id) + "/catalog", {method:"POST"}),
