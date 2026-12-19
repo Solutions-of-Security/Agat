@@ -7,7 +7,8 @@ import type { SyncDatabase } from "./sync-database.js";
 import type { ProcessGraph } from "./types.js";
 
 type DefinitionIssue =
-  | { code: "process" | "graph" | "collections" }
+  | { code: "process" | "graph" }
+  | { code: "collections"; collectionId: string }
   | { code: "agent" | "role" | "prompt" | "model" | "runtime"; role: string };
 
 export interface ProcessPackDefinition {
@@ -38,10 +39,14 @@ export function readPackResources(db: SyncDatabase, project: string, { manifest,
   | { inspection: ProcessPackDefinition; graph: null } {
   const { agentIds, processId, processVersion, knowledgeCollectionIds, model, installedAt } = installation;
   const ids = manifest.roles.map(role => agentIds[role.id]!);
+  // At most twenty validated IDs. Keep their visibility and all other
+  // definition checks in the same statement, even if one source disappears.
+  const visibility = knowledgeCollectionIds.map((_, index) =>
+    `CASE WHEN EXISTS (SELECT 1 FROM knowledge_collections c WHERE c.project_id = p.project_id AND c.id = ?)
+      THEN 1 ELSE 0 END AS source_${index}`);
   const rows = db.prepare(`
     SELECT v.graph_json, v.published_at,
-      (SELECT COUNT(*) FROM knowledge_collections c WHERE c.project_id = ?
-        AND c.id IN (${knowledgeCollectionIds.map(() => "?").join(",")})) AS collection_count,
+      ${visibility.join(", ")},
       a.id, a.name, a.role, a.runtime, a.runtime_config_json,
       pr.id AS prompt_id, CAST(pr.active_version AS TEXT) AS prompt_version, pr.active_model,
       pv.content, pv.content_sha256
@@ -51,7 +56,7 @@ export function readPackResources(db: SyncDatabase, project: string, { manifest,
     LEFT JOIN prompt_registry pr ON pr.project_id = p.project_id AND pr.agent_id = a.id
     LEFT JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version
     WHERE p.project_id = ? AND p.id = ? AND p.published_version >= v.version
-  `).all(project, ...knowledgeCollectionIds, processVersion, ...ids, project, processId);
+  `).all(...knowledgeCollectionIds, processVersion, ...ids, project, processId);
   const first = rows[0];
   if (!first || !first.published_at || processVersion !== 1) {
     return { graph: null, inspection: { definitionSha256: null, issues: [{ code: "process" }] } };
@@ -59,7 +64,9 @@ export function readPackResources(db: SyncDatabase, project: string, { manifest,
 
   const issues: DefinitionIssue[] = [];
   if (!matches(first.graph_json, internalReportGraph(agentIds, knowledgeCollectionIds, manifest.version))) issues.push({ code: "graph" });
-  if (Number(first.collection_count) !== knowledgeCollectionIds.length) issues.push({ code: "collections" });
+  knowledgeCollectionIds.forEach((collectionId, index) => {
+    if (Number(first[`source_${index}`]) !== 1) issues.push({ code: "collections", collectionId });
+  });
   const expectedRuntime = { profile: manifest.profile?.runtimeProfile ?? "tool_loop_v1", maxIterations: manifest.profile?.maxIterations ?? 3 };
   const roles = manifest.roles.map(spec => {
     const role = spec.id;
@@ -91,7 +98,6 @@ export function readPackResources(db: SyncDatabase, project: string, { manifest,
 const messages = {
   process: "Закреплённая публикация процесса недоступна.",
   graph: "Схема закреплённого процесса расходится с установленной версией.",
-  collections: "Коллекция из установленной версии недоступна в проекте.",
   agent: "Агент недоступен в проекте.",
   role: "Изменилось имя или назначение агента.",
   prompt: "Инструкция агента недоступна или отличается от исходной.",
@@ -105,13 +111,17 @@ export function blockedPackDefinition({ manifest, installation }: ProcessPackHis
   issues: DefinitionIssue[]): ScenarioPreflight {
   const { processId, processVersion: version, manifestSha256 } = installation;
   const blockers = issues.map((issue): ScenarioBlocker => {
+    if (issue.code === "collections") return {
+      code: `knowledge_missing:${issue.collectionId}`, category: "knowledge", blocks: "queue",
+      message: `Обязательная коллекция ${issue.collectionId} недоступна. Восстановите её или выберите замену в новой версии процесса. Установленный пакет сохранит прежнюю привязку.`,
+      recovery: { label: "Проверить обязательные коллекции процесса",
+        href: recoveryLink("processes", { processId, tab: "readiness", field: "requiredKnowledge" }) },
+    };
     const role = "role" in issue ? manifest.roles.find(r => r.id === issue.role) : undefined;
-    const category = issue.code === "collections" ? "knowledge" : issue.code === "process" ? "version"
+    const category = issue.code === "process" ? "version"
       : issue.code === "graph" ? "graph" : issue.code === "model" ? "model" : "team";
     const recovery = role && issue.code !== "agent"
       ? { label: "Проверить агента", href: recoveryLink("agents", { agentId: installation.agentIds[role.id]! }) }
-      : issue.code === "collections"
-      ? { label: "Проверить коллекции", href: recoveryLink("knowledge", {}) }
       : issue.code === "agent"
       ? { label: "Открыть список агентов", href: recoveryLink("agents", {}) }
       : issue.code === "graph"
