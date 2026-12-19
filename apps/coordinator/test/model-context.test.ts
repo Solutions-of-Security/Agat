@@ -285,6 +285,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     ["stop", -1, undefined, "failed_unknown", expectedReserve],
   ] as const) {
     const before = registry.summary("default").spentMicros;
+    assert.ok(typeof before === "number");
     const count = sends;
     receipt = { id: "receipt-123", choices: [{ finish_reason: reason, message: { content } }],
       usage: output === undefined ? undefined : { prompt_tokens: 10, completion_tokens: output, total_tokens: 10 + output, cost } };
@@ -319,6 +320,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     receipt = body;
     const started = run();
     const before = registry.summary("default").spentMicros;
+    assert.ok(typeof before === "number");
     assert.equal((await runServerModel(store))?.reason,"lease.failed");
     const summary = registry.summary("default");
     const call = summary.calls.find(item=>item.run_id===started.id)!;

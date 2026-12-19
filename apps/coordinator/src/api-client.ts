@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { parseModelJournalQuery } from "./model-journal-query.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/server/validators/ajv";
 import type { JsonSchemaType } from "@modelcontextprotocol/server";
 import { OPERATIONS, operationRequest, type Operation } from "./operations.js";
@@ -82,6 +83,8 @@ export class AgatApiClient {
     catch { throw new AgatApiError("USAGE", "Invalid API path encoding"); }
     const connection = /^\/model-connections\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(\/catalog)?$/.exec(apiPath);
     const modelPath = (apiPath === "/model-connections" && (method === "GET" || method === "POST"))
+      || (method === "GET" && apiPath.startsWith("/model-connections?")
+        && parseModelJournalQuery(new URL(apiPath,this.base).searchParams) !== null)
       || (apiPath === "/model-budgets" && method === "PUT")
       || (method === "PUT" && /^\/model-calls\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/settlement$/.test(apiPath))
       || (connection !== null && method === (connection[1] ? "POST" : "PATCH"));

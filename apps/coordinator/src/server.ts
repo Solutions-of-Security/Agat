@@ -80,6 +80,8 @@ import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
+import { ModelJournalCursorError } from "./model-journal.js";
+import { parseModelJournalQuery } from "./model-journal-query.js";
 import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
@@ -2065,7 +2067,9 @@ export function createCoordinatorServer(
 
       if (pathname === "/api/v1/model-connections" && request.method === "GET") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        json(response, 200, { ...store.modelConnections.summary(auth.projectId), endpoints: store.modelConnections.allowlist });
+        const query = parseModelJournalQuery(url.searchParams);
+        if (!query) throw new HttpError(400,"Проверьте параметры журнала вызовов");
+        json(response, 200, { ...store.modelConnections.summary(auth.projectId,query), endpoints: store.modelConnections.allowlist });
         return;
       }
       if (pathname === "/api/v1/model-connections" && request.method === "POST") {
@@ -3744,6 +3748,10 @@ export function createCoordinatorServer(
       if (error instanceof InvalidIntentCommand || error instanceof IntentJournalConflict) {
         const invalid = error instanceof InvalidIntentCommand;
         json(response, invalid ? 400 : 409, { error: error.message, code: invalid ? "INTENT_INVALID" : "INTENT_CONFLICT" });
+        return;
+      }
+      if (error instanceof ModelJournalCursorError) {
+        json(response, 400, {error:error.message,code:"MODEL_JOURNAL_CURSOR"});
         return;
       }
       if (error instanceof ModelReconciliationError) {

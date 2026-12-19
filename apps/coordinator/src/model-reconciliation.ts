@@ -71,8 +71,8 @@ export function reconcileModelCall(store: AgatStore, project: string, id: string
         || (row.status !== "settled" && row.status !== "failed_settled")) throw conflict();
       return {id, status:row.status, chargedMicros:cost, recordedAt:previous.recordedAt, replayed:true};
     }
-    const total = Number(db.prepare("SELECT SUM(charged_micros) AS n FROM model_calls WHERE project_id=?").get(project)?.n);
-    if (!count(total) || !count(total - input.reservedMicros + cost)) throw invalid();
+    // Each line fits in an exact JS integer. A larger aggregate is kept
+    // exact by the journal and must not prevent settling another line.
     const status = row.status === "unknown" ? "settled" : "failed_settled";
     const recordedAt = new Date().toISOString();
     // A statement line can settle only one call in this project. The audit and
