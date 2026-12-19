@@ -212,10 +212,10 @@ export function validatedTableSeries(raw:string,profile:string) {
   return {model:describe(model),rows:paired.rows,failures:paired.failures};
 }
 
-export function outcomes(tasks: Task[], records: Pick<Observation,"id"|"passed">[]) {
+export function outcomes(tasks: Task[], records: Pick<Observation,"id"|"passed">[], repetitions:number=protocol.repetitions) {
   const counts = tasks.map(task => records.filter(r => r.id === task.id && r.passed).length);
-  return {tasks:tasks.length, all:counts.filter(n => n === protocol.repetitions).length,
-    any:counts.filter(n => n > 0).length, correct:counts.reduce((sum, n) => sum + n, 0), attempts:tasks.length * protocol.repetitions};
+  return {tasks:tasks.length, all:counts.filter(n => n === repetitions).length,
+    any:counts.filter(n => n > 0).length, correct:counts.reduce((sum, n) => sum + n, 0), attempts:tasks.length * repetitions};
 }
 
 function describe(series: ReturnType<typeof validate>) {
