@@ -68,6 +68,7 @@ import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type Prepare
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
+import { blockedPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
@@ -4493,6 +4494,11 @@ export class AgatStore {
     const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
     const project = this.db.prepare(`SELECT * FROM projects WHERE id = ?${lockClause}`).get(projectId) as Row | undefined;
     if (!project) throw new Error("Проект не найден");
+    this.checkQueueCapacity(projectId, project, additional);
+    return project;
+  }
+
+  private checkQueueCapacity(projectId: string, project: Row, additional: number): void {
     if (project.home_region !== this.region || project.residency_domain !== this.residencyDomain) {
       throw new Error("Project data residency не совпадает с текущей HA-cell");
     }
@@ -4503,7 +4509,6 @@ export class AgatStore {
     if (outstanding + Math.max(1, additional) > Number(project.max_queued_tasks)) {
       throw new Error(`Project queue quota exceeded: максимум ${Number(project.max_queued_tasks)} незавершённых задач`);
     }
-    return project;
   }
 
   registerWorkerRelease(input: RegisterWorkerReleaseInput, actor = "system"): Record<string, unknown> {
@@ -11804,6 +11809,11 @@ export class AgatStore {
   }
 
   preflightProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
+    const read = () => this.readProcessPackPreview(packId, input, projectId, context);
+    return this.transactionDepth ? read() : this.readSnapshot("Pack preflight", read);
+  }
+
+  private readProcessPackPreview(packId: string, input: ProcessPackInput, projectId: string, context?: ScenarioPreflightContext): ProcessPackPreview {
     const options = validateProcessPackInput(packId, input);
     const project = this.requireProject(projectId);
     const manifest = getInternalReportPack(options.version);
@@ -11815,9 +11825,15 @@ export class AgatStore {
         || (options.version !== 1 && JSON.stringify([...installation.knowledgeCollectionIds].sort()) !== JSON.stringify(options.knowledgeCollectionIds))) {
         throw new Error("Пакет уже установлен с другой конфигурацией. Откройте установленный процесс; повторная установка не перезаписывает его.");
       }
-      const preflight = this.preflightProcess(installation.processId, { version: installation.processVersion, knowledgeCollectionIds: installation.knowledgeCollectionIds }, project, context);
-      if (!preflight) throw new Error("Установленный процесс удалён. Восстановите процесс из резервной копии проекта.");
-      return { manifest, installation, preflight, activeInstallation, changes,
+      const resources = readPackResources(this.db, project, { manifest, installation });
+      const installedDefinition = resources.inspection;
+      if (!resources.graph) {
+        const preflight = blockedPackDefinition({ manifest, installation }, installedDefinition.issues);
+        return { manifest, installation, installedDefinition, preflight, activeInstallation, changes };
+      }
+      const preflight = this.evaluateScenario(installation.processId, installation.processVersion, resources.graph,
+        { version: installation.processVersion, knowledgeCollectionIds: installation.knowledgeCollectionIds }, project, context, resources.agents);
+      return { manifest, installation, installedDefinition, preflight, activeInstallation, changes,
         ...(this.hasReportExample(project, installation) ? { example: "requests-csv.v1" as const } : {}) };
     }
     const agents = Object.fromEntries(manifest.roles.map((role) => [role.id, {
@@ -12140,7 +12156,12 @@ export class AgatStore {
         }
       }
     }
-    try { this.assertProjectQueueCapacity(project); }
+    try {
+      // The pack preview reads quota from its snapshot. Actual submissions
+      // still serialize on the project row and repeat the quota check.
+      if (previewAgents.length) this.checkQueueCapacity(project, projectRow, 1);
+      else this.assertProjectQueueCapacity(project);
+    }
     catch (error) { add("queue_capacity", "capacity", "queue", (error as Error).message, "fleet", { projectId: project, section: "policy" }, "Проверить квоту и размещение проекта"); }
     const active = this.db.prepare(`SELECT (SELECT COUNT(*) FROM stages WHERE status = 'running') + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running') AS global_count,
       (SELECT COUNT(*) FROM stages s JOIN runs r ON r.id = s.run_id WHERE s.status = 'running' AND r.project_id = ?) + (SELECT COUNT(*) FROM knowledge_embedding_jobs WHERE status = 'running' AND project_id = ?) AS project_count`).get(project, project) as Row;

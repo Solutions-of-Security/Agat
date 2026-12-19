@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { checkStoredText } from "./stored-text.js";
+import type { ProcessPackDefinition } from "./process-pack-definition.js";
 import type { ProcessGraph, ProcessGraphNode } from "./types.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
 import { BUSINESS_REPORT_CONTRACT, BUSINESS_REPORT_INPUT_CONTRACT, SCOPED_REPORT_INPUT_CONTRACT,
@@ -203,6 +204,7 @@ export interface ProcessPackInstallation {
 export interface ProcessPackChange { section: string; before: unknown; after: unknown }
 export interface ProcessPackHistoryEntry { manifest: ProcessPackManifest; installation: ProcessPackInstallation }
 export interface ProcessPackPreview {
+  installedDefinition?: ProcessPackDefinition;
   example?: "requests-csv.v1";
   manifest: ProcessPackManifest; installation: ProcessPackInstallation | null; preflight: ScenarioPreflight;
   activeInstallation: ProcessPackInstallation | null; changes: ProcessPackChange[];

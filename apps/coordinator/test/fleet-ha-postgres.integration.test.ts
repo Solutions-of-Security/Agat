@@ -3802,6 +3802,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const post = (index: number, action: string, body: unknown, tenant = project) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/process-packs/internal-report/${action}`, {
         method: "POST", headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": tenant }, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
       });
+      const draft = await post(0, "preflight", options);
+      assert.equal(draft.status, 200);
+      assert.equal((await draft.json() as ProcessPackPreview).installedDefinition, undefined);
       const starts = await Promise.all([0, 1, 1, 0].map(index => post(index, "usage/start",
         { requestId: openingId, entryPoint: "pack", manifestSha256: pack.manifestSha256 })));
       for (const response of starts) assert.deepEqual(await response.json(), { recorded: true });
@@ -3809,6 +3812,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 200, 200, 201]);
       const previews = await Promise.all(responses.map(response => response.json() as Promise<ProcessPackPreview>));
       const installed = previews[0]!.installation!;
+      const definition = previews[0]!.installedDefinition!;
+      assert.match(definition.definitionSha256!, /^[0-9a-f]{64}$/);
+      assert.deepEqual(definition.issues, []);
+      for (const preview of previews) assert.deepEqual(preview.installedDefinition, definition);
+      const separate = await post(1, "preflight", options);
+      assert.equal(separate.status, 200);
+      const confirmed = await separate.json() as ProcessPackPreview;
+      assert.deepEqual(confirmed.installedDefinition, definition);
+      assert.equal(confirmed.preflight.fingerprint, previews[0]!.preflight.fingerprint);
       const savedUsage = () => first.db.prepare("SELECT name, event_json FROM product_usage_events WHERE project_id = ?").all(project);
       runWithPostgresSystemScope(() => {
         enterPostgresTenantScope(foreign);
