@@ -174,8 +174,16 @@ test("HTTP binds action and project on the server and rejects ambiguous or overs
     const draft = {requestId:randomUUID(),expectedRevision:null,candidate:{...target,candidateSha256:preview.body.candidateSha256}};
     const path = "decisions/draft";
     assert.equal((await call(path, draft, "wrong")).status,401);
-    for (const invalid of [{...draft,action:"approve"},{...draft,projectId:"other"},{...draft,actor:"user"},null,["draft"],
-      JSON.stringify(draft).replace("{", '{"expectedRevision":null,')]) assert.equal((await call(path,invalid)).status,400);
+    // An ordinary JSON parser would accept the last revision and create the draft.
+    for (const first of [null,"0".repeat(64)]) {
+      const duplicate = `{"requestId":"${draft.requestId}","expectedRevision":${JSON.stringify(first)},"expectedRevision":null,"candidate":${JSON.stringify(draft.candidate)}}`;
+      assert.deepEqual(JSON.parse(duplicate),draft);
+      assert.equal((await call(path,duplicate)).status,400);
+    }
+    for (const invalid of [{...draft,action:"approve"},{...draft,projectId:"other"},{...draft,actor:"user"},null,["draft"]]) {
+      assert.equal((await call(path,invalid)).status,400);
+    }
+    assert.equal((await call("decisions")).body.state?.total,0);
     assert.equal((await call(path,{...draft,padding:"x".repeat(2048)})).status,413);
     const ok = await call(path,draft);
     assert.equal(ok.status,200);
