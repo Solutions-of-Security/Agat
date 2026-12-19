@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/business-report-study-log.test.ts",
     "test/business-report-study-replay.test.ts",
     "test/business-report-comparison-pilot.test.ts",
     "test/business-report-comparison-summary.test.ts",
