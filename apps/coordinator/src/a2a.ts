@@ -33,6 +33,10 @@ const A2A_TASK_STATES = new Set<A2ATaskState>([
   "TASK_STATE_REJECTED",
   "TASK_STATE_AUTH_REQUIRED",
 ]);
+export function isA2ATaskState(value: unknown): value is A2ATaskState {
+  return typeof value === "string" && A2A_TASK_STATES.has(value as A2ATaskState);
+}
+
 const TERMINAL_OR_INTERRUPTED_STATES = new Set<A2ATaskState>([
   "TASK_STATE_COMPLETED",
   "TASK_STATE_FAILED",
@@ -778,7 +782,7 @@ export function validateA2AOutboundResponse(
   const status = record.status && typeof record.status === "object" && !Array.isArray(record.status)
     ? record.status as Record<string, unknown>
     : null;
-  if (!status || typeof status.state !== "string" || !A2A_TASK_STATES.has(status.state as A2ATaskState)) {
+  if (!status || !isA2ATaskState(status.state)) {
     throw new A2AProtocolError(502, "DATA_LOSS", "INVALID_RESPONSE", "Outbound Task не содержит status.state");
   }
   if (status.timestamp !== undefined

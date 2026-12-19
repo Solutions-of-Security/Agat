@@ -326,7 +326,7 @@ function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool &
 }
 
 // Only operator-editable fields. Background discovery must not invalidate a form.
-function mcpSettingsRevision(row: Row): string {
+export function mcpSettingsRevision(row: Readonly<Record<string, unknown>>): string {
   return sha256Text(canonicalJson([
     row.id, row.project_id, row.name, row.namespace, row.transport, row.endpoint,
     row.credential_id, row.enabled, row.trust_annotations, row.allow_insecure_http,
@@ -20628,6 +20628,9 @@ export class AgatStore {
   // A budget lock may wait for another replica to commit its reservation.
   // Its next statement must read the newly committed total.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
+
+  // Keep the three directory projections or a connection and its links consistent.
+  connectionRead<T>(read: () => T): T { return this.readSnapshot("Connection directory", read); }
 
   // Limits, calls and per-run totals must see the same side of a receipt.
   modelCostRead<T>(read: () => T): T { return this.readSnapshot("Model costs",read); }
