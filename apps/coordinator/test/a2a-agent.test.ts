@@ -783,3 +783,64 @@ test("revising the fixed draft fee does not authorize an old approval",async t=>
   assert.equal(summary.spentMicros,80);
   assert.deepEqual(summary.calls[0]?.details.reservation,{kind:"fixed",reservedMicros:80});
 });
+
+test("the next draft cannot reuse a run budget already charged for its first stage", async t => {
+  const {registry, store, state, submit} = await paidDraft(t);
+  registry.limits("default",{budgetMicros:5000,runMicros:99},"owner");
+  state.mode="sync";
+  const run=submit("Public",true);
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(store.getRun(run.id)?.status,"failed");
+  assert.equal(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run.id)?.message,
+    "Недостаточный бюджет проекта, запуска или подключения");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.status),["settled"]);
+  submit("Independent");
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,2);
+  assert.equal(registry.summary("default").spentMicros,100);
+});
+
+test("a connection budget counts its existing charges across runs", async t => {
+  const {registry, store, state} = await paidDraft(t);
+  const [c]=registry.list("default");
+  assert.ok(c);
+  const current=registry.update("default",c.id,{revision:1,budgetMicros:99},"owner");
+  const agent=store.createAgent({name:"Writer",model:current.reference,role:"Editor",systemPrompt:"Draft"});
+  const submit=()=>store.createRun({name:"Draft",input:"Public",approvalRequired:false,agentIds:[String(agent.id)],
+    publicModelContext:[current.reference+":"+current.revision]});
+  state.mode="sync";
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const second=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(store.getRun(second.id)?.status,"failed");
+  assert.equal(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(second.id)?.message,
+    "Недостаточный бюджет проекта, запуска или подключения");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.run_id),[run.id]);
+});
+
+test("cancelling a sent draft retains its unconfirmed charge without a second dispatch", async t => {
+  const {registry, store, state, submit} = await paidDraft(t);
+  const run=submit("Public");
+  state.reply=contextId=>{
+    store.cancelRun(run.id);
+    return JSON.stringify({message:{messageId:"reply",contextId,role:"ROLE_AGENT",parts:[{text:"Draft"}]}});
+  };
+  assert.equal(await runServerModel(store),null);
+  assert.equal(store.getRun(run.id)?.status,"cancelled");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const summary=registry.summary("default");
+  assert.equal(summary.spentMicros,50);
+  assert.deepEqual(summary.calls.map(call=>call.status),["failed_unknown"]);
+  assert.ok(summary.calls[0]?.details.requestId);
+});

@@ -3816,6 +3816,147 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes competing model charges and receipt replacements on different coordinators", async t => {
+    const suffix=randomUUID().slice(0,8), project="charge-"+suffix, admin=randomUUID(), key=randomUUID();
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-charge-"));
+    const policy={allowLoopback:true,timeoutMs:5000,maxResponseBytes:65536};
+    let base="", sends=0;
+    const peer=http.createServer((req,res)=>{
+      res.setHeader("content-type","application/json");
+      if (req.url==="/card") {
+        return res.end(JSON.stringify({name:"Draft",defaultInputModes:["text/plain"],defaultOutputModes:["text/plain"],
+          skills:[{id:"article",name:"Article"}],
+          supportedInterfaces:[{protocolBinding:"HTTP+JSON",protocolVersion:"1.0",url:base+"/a2a"}]}));
+      }
+      if (req.method==="POST" && req.url==="/a2a/message:send") {
+        req.resume();
+        sends++;
+        // The call was sent but the peer cannot confirm the outcome.
+        return res.writeHead(503).end("{}");
+      }
+      res.writeHead(404).end();
+    });
+    let opened:AgatStore|undefined;
+    t.after(async()=>{
+      peer.closeAllConnections();
+      await new Promise<void>(resolve=>peer.close(()=>resolve()));
+      try { opened?.close(); } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+    });
+    peer.listen(0,"127.0.0.1");
+    await once(peer,"listening");
+    const address=peer.address();
+    assert.ok(address && typeof address==="object");
+    base="http://127.0.0.1:"+address.port;
+    const observer=new AgatStore(":postgresql:",{...storeOptions(project+"-observer",dir),
+      credentialsKey:key,modelEndpoints:[base+"/a2a"],modelA2APolicy:policy});
+    opened=observer;
+    const children:Array<Awaited<ReturnType<typeof startCoordinatorProcess>>>=[];
+    const locker=new pg.Client({connectionString:systemUrl,statement_timeout:15_000});
+    const monitor=new pg.Client({connectionString:tenantUrl,statement_timeout:15_000});
+    const previous=observer.getSetting("scheduler_mode") as "auto"|"parallel"|"sequential";
+    const max=Number(observer.getSetting("global_max_concurrency"));
+    const executor="__agat_server_models__";
+    const before=observer.db.prepare("SELECT max_concurrency FROM nodes WHERE id=?").get(executor);
+    try {
+      await locker.connect();
+      await monitor.connect();
+      // Allow two concurrent leases on the shared virtual node for this test only.
+      observer.updateScheduler("parallel",2);
+      const stamp=new Date().toISOString();
+      observer.db.prepare(`INSERT INTO nodes(id,name,platform,token_hash,trust_kind,status,last_seen,created_at,updated_at,max_concurrency)
+        VALUES (?,?,'coordinator',?,'server','offline',?,?,?,2) ON CONFLICT(id) DO UPDATE SET max_concurrency=2`)
+        .run(executor,executor,randomUUID(),stamp,stamp,stamp);
+      observer.createProject({id:project,name:project,homeRegion:cellRegion,allowedRegions:[cellRegion],residencyDomain:cellResidencyDomain});
+      const card=await discoverA2ARemote(base+"/card","article",policy);
+      const {writer,connection}=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const r=observer.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"none"}},card,project);
+        const connection=observer.modelConnections.create(project,{name:"Draft",provider:"a2a",model:r.id,endpoint:card.interfaceUrl,
+          upstream:card.cardSha256,skillId:"article",priceMicros:100,budgetMicros:500},"admin");
+        observer.modelConnections.limits(project,{budgetMicros:100,runMicros:100},"admin");
+        const writer=observer.createAgent({name:"Writer",role:"Editor",systemPrompt:"Draft",model:connection.reference},project);
+        return {writer,connection};
+      });
+      for (const i of [0,1]) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+        project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,
+          AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true",
+          AGAT_MODEL_ENDPOINTS:base+"/a2a"})));
+      const block=async()=>{
+        await locker.query("BEGIN");
+        const result=await locker.query("SELECT project_id FROM model_budgets WHERE project_id=$1 FOR UPDATE",[project]);
+        assert.equal(result.rowCount,1);
+      };
+      const blocker=(await locker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      const waitForBoth=async(client:pg.Client,role:"system"|"tenant")=>{
+        const until=performance.now()+20_000;
+        while (performance.now()<until) {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          // A row lock may queue the second coordinator behind the first.
+          const {rows}=await client.query(`WITH RECURSIVE waiters(pid) AS (
+              SELECT $1::int
+              UNION
+              SELECT a.pid FROM pg_stat_activity a JOIN waiters w ON w.pid=ANY(pg_blocking_pids(a.pid))
+              WHERE a.application_name=ANY($2::text[])
+            )
+            SELECT DISTINCT a.application_name FROM pg_stat_activity a JOIN waiters USING(pid)
+            WHERE a.pid<>$1 AND a.wait_event_type='Lock' AND a.query LIKE '%FROM model_budgets%FOR UPDATE%'`,
+            [blocker,[0,1].map(i=>"agat-"+project+"-"+i+"-"+role)]);
+          if (rows.length===2) return;
+          await delay(30);
+        }
+        assert.fail("Both coordinators must contend on the same project budget");
+      };
+      await block();
+      const runs=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        return ["First","Second"].map(name=>observer.createRun({name,agentIds:[String(writer.id)],input:"Public",
+          approvalRequired:false,publicModelContext:[connection.reference+":1"]},project));
+      });
+      await waitForBoth(locker,"system");
+      assert.equal(sends,0);
+      await locker.query("COMMIT");
+      await eventually(async()=>runs.every(r=>observer.getRun(r.id,project)?.status==="failed"),"Both runs should terminate");
+      const summary=()=>observer.modelConnections.summary(project);
+      const held=summary();
+      assert.equal(held.calls.length,1);
+      const call=held.calls[0]!;
+      assert.ok(runs.some(r=>r.id===call.run_id));
+      const denied=runs.find(r=>r.id!==call.run_id)!;
+      assert.equal(observer.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(denied.id)?.message,
+        "Недостаточный бюджет проекта, запуска или подключения");
+      assert.equal(call.status,"failed_unknown");
+      assert.equal(held.spentMicros,100);
+      assert.equal(sends,1);
+      const settle=async(i:number)=>{
+        const response=await fetch("http://127.0.0.1:"+children[i]!.port+"/api/v1/model-calls/"+call.id+"/settlement",{
+          method:"PUT",headers:{"content-type":"application/json","x-agat-admin-token":admin,"x-agat-project-id":project},
+          body:JSON.stringify({connectionId:connection.id,runId:call.run_id,revision:1,reservedMicros:100,
+            receiptSha256:"b".repeat(64),costMicros:40+i}),signal:AbortSignal.timeout(30_000)});
+        return {status:response.status,data:await response.json() as {chargedMicros:number;replayed:boolean}};
+      };
+      await block();
+      const responses=Promise.all([settle(0),settle(1)]);
+      const [results]=await Promise.all([responses,
+        waitForBoth(monitor,"tenant").finally(()=>locker.query("COMMIT"))]);
+      assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+      const winner=results.findIndex(result=>result.status===200);
+      assert.equal(results[winner]!.data.chargedMicros,40+winner);
+      assert.equal(results[winner]!.data.replayed,false);
+      assert.deepEqual((await settle(winner)).data,{...results[winner]!.data,replayed:true});
+      const final=summary();
+      assert.equal(final.spentMicros,40+winner);
+      assert.equal(final.audit.filter(row=>row.action==="reconcile").length,1);
+      assert.equal(sends,1);
+    } finally {
+      await locker.query("ROLLBACK").catch(()=>{});
+      await locker.end();
+      await monitor.end();
+      await Promise.all(children.map(child=>child.stop()));
+      observer.db.prepare("UPDATE nodes SET max_concurrency=? WHERE id=?").run(Number(before?.max_concurrency ?? 1),executor);
+      observer.updateScheduler(previous,max);
+    }
+  });
+
   it("releases the remaining resources in order after a worker drain fails", async () => {
     const released: string[] = [];
     const timeout = new Error("worker timeout");
