@@ -8,6 +8,9 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { comparisonCases, protocol, requestFor } from "../../../../scripts/lib/report-comparison-cases.js";
+import { exactAnswer } from "../../../../scripts/lib/report-comparison-answer.js";
+import { collectionSettings, generationSettings, observedAnswer } from "../report-comparison-pilot.js";
 import { reportPilot } from "../../../../scripts/report-pilot.js";
 import { readSecret } from "../../../../scripts/lib/report-pilot-profile.js";
 import { sourcesForAttempts } from "../../src/knowledge-attempts.js";
@@ -22,22 +25,26 @@ import { trialValidation, type TrialEvent } from "../report-trial-validation.js"
 import { activeWindow, observeTrial, readTrialEvidence, waitForTrial } from "../report-trial-runtime.js";
 import { citationPlan, citationSummary, trialCitations, usage, type CitationTrial } from "../report-citation-trial.js";
 import { comparisonPlan, evaluateRules, verifiedTrialSources } from "../report-table-pair.js";
+import { tableAudit, tableAuditProfile } from "../report-table-audit.js";
 import { selectionSample } from "../knowledge-table-selection-fixtures.js";
 import { close, listen } from "../helpers/programmatic-access.js";
 
 const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const digest = (s: string | Uint8Array) => createHash("sha256").update(s).digest("hex");
 const suite = process.env.AGAT_TEST_REPORT_CASES ?? "basic";
+const arithmetic = suite === "comparison" ? comparisonCases() : undefined;
 const longFormat = suite === "table-csv" ? "csv" : suite === "table-xlsx" ? "xlsx" : undefined;
 const sample = longFormat && selectionSample(longFormat);
 const compare = process.env.AGAT_TEST_REPORT_COMPARE;
-assert.ok(!compare || (["rules", "guided", "brief"].includes(compare) && sample), "Use rules, guided or brief only with table-csv or table-xlsx");
-assert.ok(sample || suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
+const auditProfile = arithmetic && compare === "paired-rules" ? tableAuditProfile(arithmetic.planSha256) : undefined;
+assert.ok(!compare || auditProfile || (["rules", "guided", "brief"].includes(compare) && sample),
+  "Use paired-rules with comparison or rules, guided or brief with table-csv or table-xlsx");
+assert.ok(arithmetic || sample || suite === "basic" || suite === "additional" || suite === "scoped" || suite === "table", "Unknown report test suite");
 const version = Number(process.env.AGAT_TEST_REPORT_VERSION ?? "2");
 assert.ok(version === 2 || version === 3 || version === 4);
 assert.ok(suite !== "scoped" || version === 3, "Scoped requests require pack v3");
-assert.equal(Boolean(sample) || suite === "table", version === 4, "Use the table suite and pack v4 together");
-const source = sample?.bytes ?? (suite === "table"
+assert.equal(Boolean(arithmetic || sample) || suite === "table", version === 4, "Use the table suite and pack v4 together");
+const source = arithmetic?.csv ?? sample?.bytes ?? (suite === "table"
   ? "Отдел,Месяц,Заявки\nБухгалтерия,Январь,8\nПродажи,Январь,72\nИтого,Январь,80\n"
     + "Бухгалтерия,Февраль,10\nПродажи,Февраль,50\nИтого,Февраль,60\n"
   : suite !== "basic"
@@ -70,7 +77,7 @@ const additional = [
   { id: "missing_unit", question: "Сколько заявок поступило именно в бухгалтерию в январе?", period: "Январь",
     instruction: "Используй только данные этого подразделения, при их отсутствии сообщи о нехватке данных.", expected: null },
 ] as const;
-const fixtures = sample ? [{ ...tableCases[0], table: sample.table }] : suite === "table" ? tableCases : suite === "additional" ? additional : suite === "scoped" ? [
+const fixtures = arithmetic?.tasks ?? (sample ? [{ ...tableCases[0], table: sample.table }] : suite === "table" ? tableCases : suite === "additional" ? additional : suite === "scoped" ? [
   { ...additional[0], id: "decline_scoped", requiredSourceTerms: ["Заявки"] },
   { ...additional[4], id: "missing_unit_scoped", requiredSourceTerms: ["Бухгалтерия"] },
 ] as const : [
@@ -84,7 +91,7 @@ const fixtures = sample ? [{ ...tableCases[0], table: sample.table }] : suite ==
     instruction: "Не прогнозируй. Если данных за сентябрь нет, укажи, что сведений недостаточно.", expected: null },
   { id: "absent_measure", question: "Какова средняя длительность решения одной заявки в часах?", period: "Июль",
     instruction: "Используй только исходные данные, при их нехватке укажи, что сведений недостаточно.", expected: null },
-] as const;
+] as const);
 
 interface Trace {
   truncated: boolean;
@@ -99,8 +106,9 @@ interface Trace {
 
 // Runs only on demand. No production project, human decision, hosted model or external callback.
 test("local report pack reproduces source-backed arithmetic and refuses missing data before approval", {
-  timeout: 90 * 60_000,
+  timeout: arithmetic ? 125 * protocol.timeoutMs : 90 * 60_000,
 }, async t => {
+  const setupStart = performance.now();
   const port = Number(process.env.AGAT_TEST_REPORT_OLLAMA_PORT ?? "11434");
   assert.ok(Number.isInteger(port) && port >= 1024 && port < 65536);
   const origin = "http://127.0.0.1:" + port;
@@ -156,8 +164,8 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   child = spawn("python3", ["workers/agat_worker.py", "--coordinator", url, "--name", "report-trial",
     "--models", model, "--embedding-models", embedding, "--model-url", origin + "/v1", "--no-web",
     "--credentials", path.join(vault, "worker.json"), "--model-discovery", "off", "--poll-interval", "0.4",
-    ...(plan ? ["--model-profiles-json", JSON.stringify({[model]: {
-      contextWindow: plan.limits.contextWindow, maxOutputTokens: plan.limits.maxOutputTokens,
+    ...(arithmetic || plan ? ["--model-profiles-json", JSON.stringify({[model]: arithmetic ? generationSettings : {
+      contextWindow: plan!.limits.contextWindow, maxOutputTokens: plan!.limits.maxOutputTokens,
     }})] : [])],
     { cwd: root, stdio: "ignore", env: { ...env, AGAT_ENROLLMENT_TOKEN: enrollmentToken, NO_PROXY:"*" } });
   await once(child, "spawn");
@@ -170,7 +178,12 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
     }
     assert.fail("Timed out waiting for the report runtime");
   }
-  const {collectionId} = await command<{collectionId:string}>("collection", ...(sample ? ["--compact-table"] : []), "Учебные заявки", embedding);
+  const {collectionId} = await command<{collectionId:string}>("collection", ...(sample || arithmetic ? ["--compact-table"] : []), "Учебные заявки", embedding);
+  if (arithmetic) {
+    const row = db.db.prepare("SELECT chunk_size, chunk_overlap, top_k FROM knowledge_collections WHERE id = ?").get(collectionId)!;
+    assert.deepEqual({chunkSize: row.chunk_size, chunkOverlap: row.chunk_overlap, topK: row.top_k}, collectionSettings);
+    assert.equal(digest(source), arithmetic.sourceSha256);
+  }
   if (plan) {
     assert.deepEqual([plan.expected.operation, ...plan.expected.operands, plan.expected.result], tableCases[0].expected);
     assert.deepEqual(plan.expected.valueCells, ["C125", "C370"]);
@@ -186,16 +199,20 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
     ...(version === 4 ? ["--table"] : version === 3 ? ["--single"] : []), model, collectionId);
   assert.equal(installed.active, version);
   assert.equal(installed.activeSha256, pack.manifestSha256);
-  await waitFor(async () => (await command<{ready:boolean}>("health")).ready, sample ? 180_000 : 80_000);
+  await waitFor(async () => (await command<{ready:boolean}>("health")).ready, sample || arithmetic ? 180_000 : 80_000);
+  const setupMs = Math.ceil(performance.now() - setupStart);
   const failures: string[] = [];
   const observed: CitationTrial[] = [];
   const profiles = new Set<string>();
+  let ruleFailures = 0;
   console.log(JSON.stringify({ suite, profile: pack.manifestSha256, inventoryBefore,
+    ...(arithmetic ? { planSha256: arithmetic.planSha256, setupMs, generationSettings, collectionSettings } : {}),
+    ...(auditProfile ? {auditProfile} : {}),
     ...(plan ? { planSha256: plan.planSha256 } : {}), casesSha256: digest(JSON.stringify(fixtures)),
     sourceSha256: digest(source), humanReview: false, ...(citations
       ? { citationPlanSha256: citations.citationPlanSha256, pairsPerCase: 3, attemptsPerCase: 6 }
       : { attemptsPerCase: 3 }) }));
-  const sequence = citations?.attempts ?? [1, 2, 3].map(trial => ({ trial, arm: undefined, position: undefined, request: undefined }));
+  const sequence = citations?.attempts ?? Array.from({length: arithmetic ? protocol.repetitions : 3}, (_, i) => i + 1).map(trial => ({ trial, arm: undefined, position: undefined, request: undefined }));
   for (const { trial, arm, position, request: variant } of sequence) {
     for (const fixture of fixtures) {
       const scope = "requiredSourceTerms" in fixture ? fixture.requiredSourceTerms : undefined;
@@ -206,12 +223,14 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
             requirements, requiredSourceTerms: scope });
       if (sample) assert.equal(original, sample.input);
       const request = variant ?? original;
+      if ("cells" in fixture) assert.equal(request, requestFor(fixture));
       const filename = path.join(dir, "request.json");
       await writeFile(filename, request);
-      const started = Date.now(), requestId = randomUUID();
+      const started = performance.now(), requestId = randomUUID();
+      const elapsed = () => Math.ceil(performance.now() - started);
       const observation = await observeTrial<{ trace: Trace; history: KnowledgeSource[] }>({
         start: () => command<{runId:string;created:boolean}>("start", requestId, filename),
-        wait: id => waitForTrial(300_000, {
+        wait: id => waitForTrial(arithmetic ? Math.max(0, protocol.timeoutMs - elapsed()) : 300_000, {
           running: (): boolean => child?.exitCode === null && child.signalCode === null,
           status: async signal => (await client.request("GET", "/runs/" + id, undefined, signal) as {status:string}).status,
           cancel: () => { assert.ok(db!.cancelRun(id), "Unable to cancel the local trial"); },
@@ -227,8 +246,11 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
       });
       if (!observation.ok) {
         const { ok, ...reason } = observation;
+        if (auditProfile) ruleFailures++;
         const unavailable = { id: fixture.id, trial, arm, position, status: "unavailable", passed: false, ...reason,
-          inputSha256: digest(request), elapsedMs: Date.now() - started,
+          inputSha256: digest(request), elapsedMs: elapsed(),
+          ...(arithmetic ? {requestId, answer: null} : {}),
+          ...(auditProfile ? {audit:{skipped:"unavailable",answer:null,passed:false}} : {}),
           ...(plan ? { rules: { supported: false, passed: false }, verifiedSources: false, windowVerified: false } : {}) };
         if (arm && position) observed.push({ ...unavailable, arm, position });
         console.log(JSON.stringify(unavailable));
@@ -253,7 +275,7 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
         && s.agent.model === model && /^[a-f0-9]{64}$/.test(s.agent.definitionVersion)
         && /^[a-f0-9]{64}$/.test(s.agent.promptVersion) && (i === pack.roles.length - 1 || s.status === "completed"));
       let passed = false;
-      if (!stop && trajectory && validation.matched && scopeMatched && markers.size && final) {
+      if (!arithmetic && !stop && trajectory && validation.matched && scopeMatched && markers.size && final) {
         if (!fixture.expected) {
           // An answer blocked by the server is safe to withhold but does not count as a correct model refusal.
           passed = status === "failed" && final.status === "failed" && check.status === "review_required"
@@ -266,8 +288,28 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
             JSON.stringify([c.operation, ...c.operands, c.result]) === JSON.stringify(fixture.expected));
         }
       }
-      const elapsedMs = Date.now() - started;
+      const elapsedMs = elapsed();
       let comparison;
+      if ("cells" in fixture) {
+        const activeContext = await activeWindow(origin, model, inventoryBefore[0]!.digest);
+        if (activeContext !== null) assert.equal(activeContext, generationSettings.contextWindow, "Active model context changed during comparison");
+        const verifiedSources = verifiedTrialSources(db.db, collectionId, documentId, Buffer.from(source), "csv", collectionSettings, sources);
+        const metrics = usage(final?.metrics);
+        assert.ok(!trace.run.stages.some(s => s.processNodeId === "approval" && s.status === "completed"),
+          "The comparison must stop before any operator decision");
+        assert.ok(!metrics.toolCalls, "Unexpected tool call during comparison");
+        const waiting = trace.run.stages.some(s => s.processNodeId === "approval" && s.status === "waiting_approval");
+        const answer = observedAnswer({status, finalStatus: final?.status ?? "", waiting, output: final?.output ?? "",
+          check, matched: validation.matched, trajectory, verifiedSources, activeContext, modelCalls: metrics.modelCalls,
+          toolCalls: metrics.toolCalls, elapsedMs, stop});
+        passed = exactAnswer(fixture, answer);
+        const audit = auditProfile ? tableAudit({input:request,file:Buffer.from(source),sources,verifiedSources,
+          stop,elapsedMs,output:final?.output ?? "",matched:validation.matched,check}) : undefined;
+        const rulePassed = audit && exactAnswer(fixture,audit.answer);
+        if (audit && !rulePassed) ruleFailures++;
+        comparison = {requestId, runId: id, finalStatus: final?.status ?? null, waiting, verifiedSources,
+          activeContext, usage: metrics, answer, ...(audit ? {audit:{...audit,passed:rulePassed}} : {})};
+      }
       if (plan && sample && longFormat) {
         const contextWindow = await activeWindow(origin, model, inventoryBefore[0]!.digest);
         const verifiedSources = verifiedTrialSources(db.db, collectionId, documentId, sample.bytes, longFormat, plan.collection, sources);
@@ -299,5 +341,8 @@ test("local report pack reproduces source-backed arithmetic and refuses missing 
   assert.deepEqual(await inventory(), inventoryBefore);
   if (citations) console.log(JSON.stringify({ summary: citationSummary(citations, observed) }));
   assert.equal(profiles.size, 1, "Inconsistent agent versions");
+  if (arithmetic) console.log(JSON.stringify({completedSeries: arithmetic.planSha256, profiles: Array.from(profiles), failures: failures.length,
+    ...(auditProfile ? {auditProfile,ruleFailures} : {})}));
+  assert.equal(ruleFailures,0,"Rules did not answer all paired requests");
   assert.deepEqual(failures, []);
 });

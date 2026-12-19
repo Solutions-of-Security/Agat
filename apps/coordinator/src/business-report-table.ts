@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cellLine } from "./knowledge-cell-line.js";
 import type { BusinessReport } from "./business-contracts.js";
 import type { KnowledgeSource } from "./types.js";
 
@@ -51,7 +52,6 @@ const identity = (p: FileIdentity) => JSON.stringify([p.projectId, p.collectionI
 // A fragment can attest only to complete cell lines. The collection check
 // also reassembles consecutive segments to detect competing labels with
 // whitespace or long values. It never supplies a marker to the model.
-const cellLine = /^([A-Z]{1,3})([1-9][0-9]{0,4}) \[(text|n|s|str|inlineStr|d|b)(?:; style=\d{1,6})?\](?: \(часть (\d+)\/(\d+)\))? = ("(?:[^"\\]|\\.)*")$/u;
 function readCells(sheet: Sheet, content: string, name: string, marker?: string): boolean {
   const prefix = JSON.stringify(name) + "!";
   let segment: { address: string; type: string; count: number; next: number; text: string } | undefined;
