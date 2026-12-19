@@ -70,6 +70,7 @@ import { getInternalReportPack, internalReportGraph, validateProcessPackInput, p
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
@@ -2848,6 +2849,8 @@ export class AgatStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
       WHERE type = 'approval.decision.recorded';
+      CREATE INDEX IF NOT EXISTS idx_pack_decisions_project ON events(project_id, id)
+      WHERE type = '${PACK_DECISION}';
     `);
     const runColumns = this.db.prepare("PRAGMA table_info(runs)").all() as Row[];
     if (!runColumns.some((column) => column.name === "result_destination")) {
@@ -20495,7 +20498,9 @@ export class AgatStore {
       level: String(row.level),
       type: String(row.type),
       message: String(row.message),
-      data: parseJson<Record<string, unknown> | null>(row.data_json, null),
+      // The general feed is also visible to viewers. Requests and actor
+      // bindings stay in the internal ledger read by the decision service.
+      data: row.type === PACK_DECISION ? null : parseJson<Record<string, unknown> | null>(row.data_json, null),
       createdAt: String(row.created_at),
     };
   }
@@ -20579,6 +20584,16 @@ export class AgatStore {
   // A caught failure inside an outer transaction must still roll back.
   packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
+  packDecisionRead<T>(read: () => T): T { return this.readSnapshot("Pack decision", read); }
+
+  // A decision reads multiple mutable records (including human scores). A
+  // project row lock alone does not give those reads a consistent snapshot.
+  // Do not silently join a caller's older or weaker transaction.
+  packDecisionWrite<T>(callback: () => T): T {
+    if (this.transactionDepth) throw new Error("Решение о выпуске требует отдельной транзакции");
+    return this.transaction(callback, "repeatable_write");
+  }
+
   // On PostgreSQL the server keeps a stable snapshot without locking all
   // document rows while the coordinator is assembling a multi-query response.
   private readSnapshot<T>(label: string, read: () => T): T {
@@ -20604,7 +20619,7 @@ export class AgatStore {
     }
   }
 
-  private transaction<T>(callback: () => T, isolation: "default" | "read_committed" = "default"): T {
+  private transaction<T>(callback: () => T, isolation: "default" | "read_committed" | "repeatable_write" = "default"): T {
     const freshReads = isolation === "read_committed" && this.stateStoreDriver === "postgresql";
     if (this.transactionDepth > 0) {
       if (this.transactionFailure) throw this.transactionFailure;
@@ -20618,7 +20633,9 @@ export class AgatStore {
     // marker disappears on automatic rollback, before a nested write can run.
     const legacy = this.db instanceof DatabaseSync && typeof this.db.isTransaction !== "boolean";
     if (legacy) this.db.exec("CREATE TEMP TABLE IF NOT EXISTS agat_transaction_guard(active INTEGER); DELETE FROM agat_transaction_guard;");
-    this.db.exec(freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
+    const stableWrite = isolation === "repeatable_write" && this.stateStoreDriver === "postgresql";
+    this.db.exec(stableWrite ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE"
+      : freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
     this.transactionDepth = 1;
     this.transactionProcessSpans.clear();
     let committing = false;
