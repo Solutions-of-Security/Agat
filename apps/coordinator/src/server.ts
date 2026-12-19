@@ -2476,11 +2476,11 @@ export function createCoordinatorServer(
         const id = decodeURIComponent(packMatch[1]!);
         if (id !== getInternalReportPack().id) throw new HttpError(404, "Пакет не найден");
         if (activating) {
-          const body = await readJson<ProcessPackActivation>(request);
+          const body = await readJson<ProcessPackActivation>(request, JSON_LIMIT_BYTES, true);
           json(response, 200, store.activateProcessPack(id, body, auth.projectId, await scenarioContext(request, auth.projectId)));
           return;
         }
-        const body = await readJson<ProcessPackInput & { usageRequestId?: string }>(request);
+        const body = await readJson<ProcessPackInput & { usageRequestId?: string }>(request, JSON_LIMIT_BYTES, true);
         const context = await scenarioContext(request, auth.projectId);
         const usageRequestId = body?.usageRequestId;
         if (usageRequestId !== undefined) delete body.usageRequestId;
