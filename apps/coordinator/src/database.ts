@@ -20620,6 +20620,9 @@ export class AgatStore {
   // Its next statement must read the newly committed total.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
+  // Limits, calls and per-run totals must see the same side of a receipt.
+  modelCostRead<T>(read: () => T): T { return this.readSnapshot("Model costs",read); }
+
   // A waiter must see a new pointer or receipt after the project lock.
   // A caught failure inside an outer transaction must still roll back.
   packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }

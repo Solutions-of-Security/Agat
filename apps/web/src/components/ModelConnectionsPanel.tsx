@@ -1,11 +1,11 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
-import { outboundTaskRoute } from "../navigation";
+import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
+import { splitSpend, usd } from "./model-cost";
 import type { ModelRegistry } from "../types";
 import "./model-connections.css";
 
 const fixed: Record<string,string> = { openrouter:"https://openrouter.ai/api/v1", anthropic:"https://api.anthropic.com/v1" };
-const usd = (value:number) => new Intl.NumberFormat("ru-RU",{style:"currency",currency:"USD",maximumFractionDigits:6}).format(value/1e6);
 const micros = (data:FormData,name:string) => Math.round(Number(data.get(name))*1e6);
 const failure = (e:unknown) => e instanceof Error ? e.message : "Не удалось выполнить запрос";
 
@@ -19,7 +19,6 @@ function addresses(registry: ModelRegistry | undefined, provider: string) {
 
 type Editor = { id: string; revision: number; mode: "limits" | "key" };
 const number = new Intl.NumberFormat("ru-RU");
-const date = new Intl.DateTimeFormat("ru-RU", {dateStyle: "short", timeStyle: "medium"});
 
 function TokenLimits({ connection }: { connection?: Connection }) {
   const hint = useId();
@@ -44,64 +43,24 @@ function TokenLimits({ connection }: { connection?: Connection }) {
   </div>;
 }
 
-const callStatus = {
-  settled: "Расход учтён", unknown: "Стоимость неизвестна", reserved: "Средства зарезервированы",
-  failed_settled: "Ошибка, расход учтён", failed_unknown: "Ошибка, стоимость неизвестна", blocked: "Отправка отменена",
-};
-
-function ModelCallHistory({ registry, refresh, busy }: { registry: ModelRegistry; refresh: () => void; busy: boolean }) {
-  const connections = new Map(registry.connections.map(c => [c.id, c]));
-  return <details className="connection-history">
-    <summary>Последние вызовы ({registry.calls.length})</summary>
-    <div className="connection-bar">
-      <p>До 30 последних вызовов проекта. При неизвестной стоимости сохраняется резерв. Перед повтором сверьте счёт поставщика.</p>
-      <button type="button" disabled={busy} className="button button--secondary" onClick={refresh}>Обновить журнал</button>
-    </div>
-    {!registry.calls.length && <p>Вызовов пока нет.</p>}
-    {registry.calls.map(call => {
-      const info = call.details;
-      const connection = connections.get(call.connection_id);
-      const status = connection?.local ? call.status === "reserved" ? "Ожидание ответа"
-        : call.status === "settled" ? "Выполнено" : call.status.startsWith("failed") ? "Ошибка" : null : null;
-      const reserved = ["reserved", "failed_unknown", "unknown"].includes(call.status);
-      const failure = info.contextLimit === "model_input" ? "Превышено окно контекста"
-        : info.contextLimit === "model_output" ? "Исчерпан лимит ответа"
-        : info.contextLimit === "a2a_output" ? "Черновик не подтверждён. Сверьте исходящую задачу."
-        : info.contextLimit === "incomplete_output" ? "Неполный ответ" : null;
-      return <article className="connection-call" key={call.id}>
-        <div className="connection-call__main">
-          <strong>{connection?.name ?? info.model ?? "Подключение"} · версия {call.revision}</strong>
-          <time dateTime={call.created_at}>{date.format(new Date(call.created_at))}</time>
-          {failure && <span className="connection-call__failure">{failure}</span>}
-        </div>
-        <div>
-          {status ?? callStatus[call.status] ?? "Статус неизвестен"}
-          <strong>{connection?.local ? "Локальный вызов" : (reserved ? "Резерв " : "") + usd(Number(call.charged_micros))}</strong>
-        </div>
-        <div>
-          {(connection?.provider ?? info.provider) === "a2a" ?
-            <span>{connection?.priceMicros && connection.revision === call.revision
-              ? "Цена за черновик " + usd(connection.priceMicros) : "Черновик A2A"}</span>
-            : info.inputTokens != null || info.outputTokens != null
-            ? <span>Вход {info.inputTokens == null ? "—" : number.format(info.inputTokens)} · ответ {info.outputTokens == null ? "—" : number.format(info.outputTokens)}</span>
-            : info.totalTokens == null && <span>Нет данных о токенах</span>}
-          {info.provider === "a2a" && (info.actualModel ?? info.skillId) && <small>Навык {info.actualModel ?? info.skillId}</small>}
-          {info.provider === "a2a" && info.requestId && <small>Исходящий вызов {info.requestId}</small>}
-          {info.totalTokens != null && <span>Всего {number.format(info.totalTokens)} токенов</span>}
-          {info.budget && <small>Окно {number.format(info.budget.contextWindow)} · лимит ответа {number.format(info.budget.maxTokens)}</small>}
-        </div>
-        <div>
-          {info.provider === "a2a" && info.requestId &&
-            <a href={outboundTaskRoute(info.requestId)}>Сверить вызов</a>}
-          <a href={"#runs/" + encodeURIComponent(call.run_id)}>К запуску</a>
-        </div>
-      </article>;
-    })}
-  </details>;
+function checkedPage(data:ModelRegistry, page:JournalPage) {
+  const {held,cursors}=page;
+  const {calls,nextBefore,callFilter}=data;
+  // A pre-pagination coordinator can ignore a cursor and return the newest
+  // calls. Accept that legacy response only on the unfiltered first page.
+  const legacy = callFilter === undefined && !held && !cursors.length && nextBefore == null;
+  if (!Array.isArray(calls) || calls.length > 30 || (!legacy && callFilter !== (held ? "held" : "all"))
+      || (nextBefore != null && (!nextBefore || nextBefore !== calls.at(-1)?.id))
+      || calls.some(c=>cursors.includes(c.id) || (held && !(c.charged_micros>0
+        && ["reserved","unknown","failed_unknown"].includes(c.status))))) {
+    throw new Error("Не удалось проверить страницу журнала. Обновите данные.");
+  }
+  return data;
 }
 
 export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
+  const [page,setPage] = useState<JournalPage>({held:false,cursors:[]});
   const [provider,setProvider] = useState("ollama");
   // null marks a lost selection. Reappearing after a refresh requires explicit selection.
   const [endpoint,setEndpoint] = useState<string | null>("");
@@ -119,13 +78,15 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
   }
   useEffect(()=>{
     const controller = new AbortController();
-    api.modelRegistry(controller.signal).then(setRegistry).catch(e=>{if(!controller.signal.aborted) setError(failure(e));});
+    api.modelRegistry(controller.signal).then(data=>{if(!controller.signal.aborted) setRegistry(checkedPage(data,{held:false,cursors:[]}));})
+      .catch(e=>{if(!controller.signal.aborted) setError(failure(e));});
     return ()=>controller.abort();
   },[]);
-  async function reloadRegistry() {
+  async function reloadRegistry(target = page) {
     try {
-      const next = await api.modelRegistry();
-      setRegistry(next);
+      const next = await api.modelRegistry(undefined,target.held,target.cursors.at(-1));
+      setRegistry(checkedPage(next,target));
+      setPage(target);
       if (endpoint) {
         const available = provider === "a2a"
           ? next.remotes.some(r => remoteKey(r) === endpoint)
@@ -140,12 +101,12 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       return false;
     }
   }
-  async function perform(action?:()=>Promise<string>) {
+  async function perform(action?:()=>Promise<string>,target = page) {
     if (busy || (action && outdated)) return;
     setBusy(true);setNotice("");setError("");
     try {
       if (action) setNotice(await action());
-      const updated = await reloadRegistry();
+      const updated = await reloadRegistry(target);
       if (!action && updated) setNotice("Журнал вызовов обновлён.");
       if (action) await onChanged();
     } catch(e) {
@@ -187,7 +148,8 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
         {open?"Закрыть форму":"Добавить подключение"}
       </button>
     </div>
-    {registry && <p>Сервер выполняет текстовые задачи без локального воркера. Расход с учётом резервов — {usd(registry.spentMicros)} из {usd(registry.budgetMicros)}.</p>}
+    {registry && <ProjectSpend registry={registry}/>}
+    {registry && !registry.connections.length && <p>Подключите серверную модель для текстовых задач без локального воркера.</p>}
     {open && <form className="connection-form" onSubmit={submit} aria-label="Новое подключение" autoComplete="off">
       <label className="field"><span>Провайдер</span><select value={provider} disabled={busy} onChange={event=>chooseProvider(event.target.value)}>
         <option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-совместимый API</option>
@@ -231,7 +193,8 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
         {c.provider !== "a2a" && <small>Окно {number.format(c.contextWindow ?? 16384)} · лимит ответа {number.format(c.maxTokens)} токенов</small>}
         {c.provider !== "a2a" && c.maxTokens >= (c.contextWindow ?? 16384) &&
           <small className="connection-call__failure">Ответ занимает всё окно. Исправьте лимиты до запуска.</small>}
-        {!c.local && <small>{usd(c.spentMicros)} из {usd(c.budgetMicros)}</small>}</div>
+        {!c.local && <small>Занято {usd(c.spentMicros)} из {usd(c.budgetMicros)}</small>}
+        {!c.local && splitSpend(c) && <small>{splitSpend(c)}</small>}</div>
       <div className="connection-actions">
         {c.provider!=="a2a" && <>
         <button className="button button--secondary" disabled={locked || !c.enabled} onClick={()=>void perform(async()=>{
@@ -278,8 +241,8 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
         </div>
       </form>}
     </div>)}
-    {registry && <ModelCallHistory registry={registry} busy={busy}
-      refresh={() => void perform()} />}
+    {registry && <ModelCallHistory registry={registry} busy={busy} page={page} outdated={outdated}
+      go={target => void perform(undefined,target)} />}
     {registry && <details><summary>Лимиты расходов проекта</summary><form className="connection-form" key={registry.runMicros+"-"+registry.budgetMicros}
       onSubmit={event=>{event.preventDefault();const data=new FormData(event.currentTarget);
         void perform(async()=>{await api.modelLimits(micros(data,"project"),micros(data,"run"));return "Лимиты обновлены.";});}}>

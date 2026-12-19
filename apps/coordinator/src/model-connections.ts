@@ -2,6 +2,8 @@ import { dispatchA2A, prepareA2ADraft, requireA2AAgent, supportsDraft } from "./
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { randomUUID } from "node:crypto";
 import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
+import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model-journal.js";
+import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
 import { approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
@@ -77,7 +79,7 @@ function decode(row: Fields) {
   const recipient = describeRecipient(config);
   return { ...config, recipient, id: String(row.id), reference: "connection:" + row.id, name: String(row.name),
     revision: Number(row.revision), enabled: Number(row.enabled) === 1, hasKey: Boolean(row.secret_blob),
-    local: config.provider !== "a2a" && isLocal(config.endpoint), budgetMicros: Number(row.budget_micros), spentMicros: Number(row.spent ?? 0),
+    local: config.provider !== "a2a" && isLocal(config.endpoint), budgetMicros: Number(row.budget_micros), ...modelSpend(row),
     updatedAt: String(row.updated_at) };
 }
 type Connection = ReturnType<typeof decode>;
@@ -119,11 +121,18 @@ export class ModelConnections {
   }
   private withSpend(project: string, id?: string) {
     const filter = id === undefined ? "" : " AND c.id = ?";
-    return this.present(project, this.db.prepare(`SELECT c.*, COALESCE((SELECT SUM(charged_micros) FROM model_calls x
-      WHERE x.project_id = c.project_id AND x.connection_id = c.id),0) AS spent
-      FROM model_connections c WHERE c.project_id = ?${filter} ORDER BY c.name`).all(...(id === undefined ? [project] : [project,id])));
+    const calls = id === undefined ? "" : " AND connection_id = ?";
+    const args = id === undefined ? [project] : [project,id];
+    return this.present(project, this.db.prepare(`SELECT c.*, totals.spent_high, totals.spent_low, totals.confirmed_high, totals.confirmed_low
+      FROM model_connections c LEFT JOIN (
+        SELECT connection_id, ${costColumns} FROM model_calls WHERE project_id = ?${calls} GROUP BY connection_id
+      ) totals ON totals.connection_id = c.id
+      WHERE c.project_id = ?${filter} ORDER BY c.name`).all(...args,...args));
   }
-  summary(project: string) {
+  summary(project: string, query: ModelJournalQuery = {calls:"all"}) {
+    return this.store.modelCostRead(()=>this.readSummary(project,query));
+  }
+  private readSummary(project: string, query: ModelJournalQuery) {
     const budget = this.db.prepare("SELECT * FROM model_budgets WHERE project_id = ?").get(project);
     const connections = this.list(project);
     const remotes = this.a2aPolicy ? this.store.listA2ARemotes(project).flatMap(r=>{
@@ -132,10 +141,9 @@ export class ModelConnections {
         endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
     return { connections, remotes, budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
-      spentMicros: connections.reduce((n,c)=>n+c.spentMicros,0),
-      audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project),
-      calls: this.db.prepare("SELECT id,connection_id,revision,run_id,status,charged_micros,details_json,created_at FROM model_calls WHERE project_id = ? ORDER BY created_at DESC LIMIT 30").all(project)
-        .map(({details_json, ...row}) => Object.assign(row, {details: JSON.parse(String(details_json))})) };
+      ...modelSpend(this.db.prepare(`SELECT ${costColumns} FROM model_calls WHERE project_id=?`).get(project)!),
+      audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC,id DESC LIMIT 30").all(project),
+      ...modelCallPage(this.db,project,query) };
   }
   limits(project: string, body: Fields, actor: string) {
     const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
@@ -276,12 +284,8 @@ export class ModelConnections {
       // Recheck the pinned connection and lease after waiting for the budget.
       this.authorize(project,lease,c);
       if (amount) {
-        const totals = this.db.prepare(`SELECT COALESCE(SUM(charged_micros),0) AS total,
-          COALESCE(SUM(CASE WHEN connection_id=? THEN charged_micros ELSE 0 END),0) AS connection_total,
-          COALESCE(SUM(CASE WHEN run_id=? THEN charged_micros ELSE 0 END),0) AS run_total
-          FROM model_calls WHERE project_id=?`).get(c.id,lease.run.id,project)!;
-        if (!limits || Number(totals.total)+amount>Number(limits.budget_micros)
-          || Number(totals.connection_total)+amount>c.budgetMicros || Number(totals.run_total)+amount>Number(limits.run_micros))
+        if (!limits || !fitsModelBudget(this.db,project,c.id,lease.run.id,amount,
+          Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros)))
           throw new Error("Недостаточный бюджет проекта, запуска или подключения");
       }
       this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)

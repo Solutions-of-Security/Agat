@@ -3791,12 +3791,33 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         // Confirming the provider charge must not confirm delivery of the draft.
         const invoice = {connectionId:String(failed.connection_id),runId:interrupted.id,revision:Number(failed.revision),
           receiptSha256:"a".repeat(64),costMicros:0,reservedMicros:100};
-        const settled = reconcileModelCall(a,project,String(failed.id),invoice,"owner");
+        // Commit on another replica after the connection totals but before the
+        // run totals and journal page. A mixed read would lose the hold.
+        const registry=b.modelConnections, list=registry.list;
+        let settled:ReturnType<typeof reconcileModelCall>|undefined;
+        registry.list=(tenant)=>{
+          const connections=list.call(registry,tenant);
+          settled=reconcileModelCall(a,project,String(failed.id),invoice,"owner");
+          return connections;
+        };
+        try {
+          const during=registry.summary(project,{calls:"held"});
+          assert.equal(during.confirmedMicros,100);
+          assert.equal(during.heldMicros,100);
+          assert.equal(during.connections.find(c=>c.id===failed.connection_id)?.heldMicros,100);
+          assert.deepEqual(during.calls.map(c=>c.id),[failed.id]);
+          assert.deepEqual(during.calls[0]!.runSpend,{spentMicros:100,confirmedMicros:0,heldMicros:100});
+          assert.equal(during.audit.some(row=>row.action==="reconcile"),false);
+        } finally { registry.list=list; }
+        assert.ok(settled);
         assert.equal(settled.status,"failed_settled");
         assert.deepEqual(reconcileModelCall(b,project,String(failed.id),invoice,"owner"),{...settled,replayed:true});
         assert.throws(()=>reconcileModelCall(b,project,String(failed.id),{...invoice,costMicros:100},"owner"),{status:409});
         const verified=b.modelConnections.summary(project);
         assert.equal(verified.spentMicros,100);
+        assert.equal(verified.heldMicros,0);
+        assert.equal(verified.confirmedMicros,100);
+        assert.deepEqual(b.modelConnections.summary(project,{calls:"held"}).calls,[]);
         assert.equal(verified.audit.filter(entry=>entry.action==="reconcile").length,1);
         assert.deepEqual(a.getA2AOutboundTask(failed.details.requestId,project),exact);
         assert.equal(sends.length,2);
@@ -3947,6 +3968,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(final.spentMicros,40+winner);
       assert.equal(final.audit.filter(row=>row.action==="reconcile").length,1);
       assert.equal(sends,1);
+      const max=Number.MAX_SAFE_INTEGER;
+      observer.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
+        context_sha256,status,charged_micros,details_json,created_at)
+        VALUES (?,?,?,1,?,?,?,'settled',?,'{}',?)`).run(randomUUID(),project,connection.id,String(call.run_id),
+          randomUUID(),"d".repeat(64),max,new Date().toISOString());
+      const large=summary(), exact=String(BigInt(max)+BigInt(40+winner));
+      assert.equal(large.spentMicros,exact);
+      assert.equal(large.connections[0]?.confirmedMicros,exact);
+      assert.equal(large.calls[0]?.runSpend.spentMicros,exact);
     } finally {
       await locker.query("ROLLBACK").catch(()=>{});
       await locker.end();

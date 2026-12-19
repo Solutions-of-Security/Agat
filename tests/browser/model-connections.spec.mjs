@@ -337,7 +337,113 @@ test("refresh does not change the selected external agent or move the draft to a
   await expect(save).toBeDisabled();
   await page.getByLabel("Активный проект").selectOption(project);
   await expect(form).toHaveCount(0);
-  await expect(history.locator("summary")).toContainText("(0)");
+  await history.locator("summary").click();
+  await expect(history).toContainText("Страница 1 · вызовов 0");
+  await expect(history).toContainText("Вызовов пока нет.");
   await expect(region).not.toContainText("Внешняя модель");
   expect(writes).toEqual([]);
+});
+
+test("a project admin can find older holds without losing the full run and project charges", async ({page},info)=>{
+  const endpoint="/api/v1/model-connections";
+  const connection={id:"8b73a593-91c3-44a0-8581-7e0a7c8fe346",name:"Сводки",provider:"openrouter",model:"editor",
+    endpoint:"https://openrouter.ai/api/v1",enabled:true,revision:3,local:false,hasKey:true,maxTokens:1024,
+    contextWindow:8192,inputMicros:1,outputMicros:2,budgetMicros:5000000};
+  const amounts={spentMicros:2475000,confirmedMicros:1750000,heldMicros:725000};
+  const runSpend={spentMicros:1875000,confirmedMicros:1750000,heldMicros:125000};
+  const pending={id:"35d1dadf-30b2-4a05-b227-0024887e19e5",status:"unknown",connection_id:connection.id,revision:2,
+    created_at:"2026-12-17T12:00:00.000Z",run_id:"run-1",charged_micros:125000,runSpend,details:{}};
+  const paid={...pending,id:"e93489a4-fa0d-4452-a420-3959b1dccf43",status:"failed_settled",charged_micros:1750000,
+    details:{reconciliation:{source:"tokens",inputTokens:7500,outputTokens:500,recordedAt:"2026-12-18T12:00:00.000Z",
+      reservedMicros:1500000}}};
+  const older={...pending,id:"fbd57556-74d8-485c-a502-68e4196c0676",status:"failed_unknown",run_id:"run-2",
+    created_at:"2026-12-11T12:00:00.000Z",charged_micros:600000,runSpend:{spentMicros:600000,heldMicros:600000,confirmedMicros:0}};
+  // A local stage still shares the limit with paid stages in its run.
+  const mixed={...pending,id:"48467bdb-bad0-4777-93b6-84f4c88a6bb4",charged_micros:0,status:"settled",
+    connection_id:"offline",details:{model:"Локальный этап",reservation:{kind:"local",reservedMicros:0}}};
+  const requests=[];
+  let fail=false;
+  let large=false, stale=false;
+  await page.route("**"+endpoint+"*",async route=>{
+    const req=route.request(), url=new URL(req.url());
+    expect(req.method()).toBe("GET");
+    const held=url.searchParams.get("calls")==="held", before=url.searchParams.get("before");
+    requests.push(url.search);
+    if(fail) return route.fulfill({status:503,json:{error:"Сбой чтения"}});
+    if(stale) return route.fulfill({json:{...amounts,budgetMicros:10000000,runMicros:2000000,
+      connections:[],endpoints:[],remotes:[],calls:[paid]}});
+    const totals=large ? {confirmedMicros:"9007199254740993",spentMicros:"9007199255465993",heldMicros:725000}:amounts;
+    await route.fulfill({json:{...totals,budgetMicros:10000000,runMicros:2000000,connections:[{...connection,...totals}],
+      endpoints:[connection.endpoint],remotes:[],callFilter:held?"held":"all",
+      nextBefore:before?null:pending.id,calls:before?[older]:held?[pending]:[paid,mixed,pending]}});
+  });
+  await page.goto("/#models");
+  const region=page.getByRole("region",{name:"Подключения проекта"});
+  const total=region.locator(".model-spend");
+  await expect(total).toContainText(/Занято из лимита.*2,475.*из 10,00.*Подтверждено.*1,75.*В резерве.*0,725/);
+  const sizes=await total.evaluate(el=>["dd","dd span"].map(selector=>parseFloat(getComputedStyle(el.querySelector(selector)).fontSize)));
+  expect(sizes[0]).toBeGreaterThan(sizes[1]);
+  expect(sizes[0]).toBeGreaterThanOrEqual(16);
+  await expect(region.locator(".connection-row")).toContainText(/Подтверждено 1,75.*в резерве 0,725/);
+  const history=region.locator(".connection-history");
+  await history.locator("summary").click();
+  const calls=history.locator(".connection-call");
+  await expect(calls).toHaveCount(3);
+  await expect(calls.first()).toContainText(/Сверх резерва 0,25.*Сверено.*по токенам.*Вход 7\s500 · ответ 500/);
+  await expect(calls.nth(1)).toContainText(/Локальный вызов.*Весь запуск.*1,875.*в резерве 0,125/);
+  await expect(calls.last()).toContainText(/Весь запуск.*1,875.*Подтверждено 1,75.*в резерве 0,125/);
+  if (info.project.name==="mobile-chromium") {
+    await total.screenshot({path:info.outputPath("model-ledger.png"),scale:"css"});
+    await calls.first().evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    await calls.first().screenshot({path:info.outputPath("model-confirmed.png"),scale:"css"});
+  } else {
+    await region.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    await region.screenshot({path:info.outputPath("model-ledger.png"),scale:"css"});
+  }
+  const toggle=history.getByRole("checkbox",{name:"Только с резервом"});
+  const earlier=history.getByRole("button",{name:"Ранее"});
+  const recent=history.getByRole("button",{name:"Новее"});
+  stale=true;
+  await earlier.click();
+  await expect(history).toContainText("Данные могли измениться");
+  await expect(history).toContainText("Страница 1");
+  await expect(calls).toHaveCount(3);
+  stale=false;
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(history).not.toContainText("Данные могли измениться");
+  await expect(calls).toHaveCount(1);
+  await expect(calls).toContainText("Резерв 0,125");
+  await expect(total).toContainText("2,475");
+  await expect(recent).toBeDisabled();
+  fail=true;
+  await earlier.click();
+  await expect(history).toContainText("Данные могли измениться");
+  await expect(history).toContainText("Страница 1");
+  await expect(calls).toContainText("Резерв 0,125");
+  await expect(region.getByRole("button",{name:"Отключить"})).toBeDisabled();
+  fail=false;
+  await earlier.click();
+  await expect(history).toContainText("Страница 2");
+  await expect(earlier).toBeDisabled();
+  await expect(calls).toContainText("Резерв 0,60");
+  await expect(calls.getByRole("link",{name:"К запуску run-2",exact:true})).toHaveAttribute("href","#runs/run-2");
+  await expect(history).not.toContainText("Данные могли измениться");
+  await history.screenshot({path:info.outputPath("model-held.png"),scale:"css"});
+  const refresh=history.getByRole("button",{name:"Обновить журнал"});
+  await refresh.click();
+  await expect(recent).toBeEnabled();
+  expect(requests.slice(-3)).toEqual(Array(3).fill("?calls=held&before="+pending.id));
+  await recent.click();
+  await expect(history).toContainText("Страница 1");
+  await expect(toggle).toBeChecked();
+  await expect(calls).toContainText("Резерв 0,125");
+  await toggle.click();
+  await expect(calls).toHaveCount(3);
+  expect(requests.at(-1)).toBe("");
+  large=true;
+  await refresh.click();
+  await expect(total).toContainText(/9\s007\s199\s254,740993/);
+  await expect(region).toContainText(/Лимит проекта превышен на 9\s007\s199\s245,465993/);
+  expect(await region.evaluate(el=>el.scrollWidth <= el.clientWidth+1)).toBe(true);
 });

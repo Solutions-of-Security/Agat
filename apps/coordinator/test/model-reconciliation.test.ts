@@ -5,6 +5,7 @@ import { AgatApiClient } from "../src/api-client.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
+import { fitsModelBudget } from "../src/model-journal.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { close, listen } from "./helpers/programmatic-access.js";
 
@@ -134,11 +135,36 @@ test("HTTP settlement validates the admin, project, receipt shape and replay wit
     assert.equal(store.modelConnections.summary("default").spentMicros,2748);
     assert.equal(audits().length,0);
     const client=new AgatApiClient({url,adminToken});
+    const pathForJournal="/model-connections?calls=held";
+    const get=async (query:string,project="default",token:string=adminToken)=>{
+      const result=await fetch(url+"/api/v1/model-connections?"+query,{headers:{
+        "x-agat-admin-token":token,"x-agat-project-id":project}});
+      await result.text();
+      return result.status;
+    };
+    assert.ok([401,403].includes(await get("calls=held","default","wrong")));
+    for (const query of ["calls=x","?calls=held","calls=held&calls=all","before=","extra=held","before="+id+"&before="+id]) {
+      assert.equal(await get(query),400);
+      await assert.rejects(client.request("GET","/model-connections?"+query),{code:"USAGE"});
+    }
+    assert.equal(await get("before="+id,"other"),400);
+    assert.equal(await get("before="+randomUUID()),400);
+    const holds=async(suffix="")=>await client.request("GET",pathForJournal+suffix) as ReturnType<typeof store.modelConnections.summary>;
+    const pending=await holds();
+    assert.equal(pending.heldMicros,2748);
+    assert.equal(pending.confirmedMicros,0);
+    assert.deepEqual(pending.calls.map(c=>c.id),[id]);
+    assert.deepEqual((await holds("&before="+id)).calls,[]);
+    assert.equal(JSON.stringify(pending).includes("synthetic-test-key"),false);
     const response=await client.request("PUT",path,amount) as {id:string;chargedMicros:number;status:string;replayed:boolean};
     assert.equal(response.id,id);
     assert.equal(response.chargedMicros,200);
     assert.equal(response.status,"settled");
     assert.equal(response.replayed,false);
+    const after=await holds();
+    assert.equal(after.confirmedMicros,200);
+    assert.equal(after.heldMicros,0);
+    assert.deepEqual(after.calls,[]);
     assert.deepEqual(await client.request("PUT",path,amount),{...response,replayed:true});
     assert.equal(await put(JSON.stringify({...amount,costMicros:1})),409);
     for (const wrong of [path+"?method=PUT",path+"/more",path.replace(id,"other")]) {
@@ -161,4 +187,94 @@ test("a present but inconsistent tariff snapshot blocks either type of manual re
     assert.throws(()=>a.settle({...a.body,inputTokens:10,outputTokens:2}),{status:409});
   }
   assert.deepEqual(audits(),[]);
+});
+
+test("the ledger separates holds from confirmed charges across pages, stages and connections", t=>{
+  const {store,registry,connection,call,summary}=fixture(t);
+  const other=registry.create("default",{provider:"openrouter",name:"Second",model:"test",upstream:"vendor",
+    apiKey:"synthetic-other-key",inputMicros:2,outputMicros:7,contextWindow:1024,maxTokens:100,budgetMicros:9000},"admin");
+  const reserved=call("reserved"), pending=call("failed_unknown"), paid=call("unknown"), blocked=call("blocked");
+  store.db.prepare("UPDATE model_calls SET charged_micros=0 WHERE id=?").run(blocked.id);
+  store.db.prepare("UPDATE model_calls SET run_id=? WHERE id=?").run(pending.body.runId,paid.id);
+  store.db.prepare("UPDATE model_calls SET connection_id=? WHERE id=?").run(other.id,reserved.id);
+  paid.settle({...paid.body,runId:pending.body.runId,costMicros:55});
+  const held=registry.summary("default",{calls:"held"});
+  assert.deepEqual(held.calls.map(c=>c.id).sort(),[reserved.id,pending.id].sort());
+  assert.equal(held.nextBefore,null);
+  assert.equal(held.callFilter,"held");
+  assert.deepEqual(held.calls.find(c=>c.id===pending.id)?.runSpend,
+    {spentMicros:2803,confirmedMicros:55,heldMicros:2748});
+  const charges=({spentMicros,confirmedMicros,heldMicros}:typeof held.calls[number]["runSpend"])=>
+    [spentMicros,confirmedMicros,heldMicros];
+  assert.deepEqual(charges(held),[5551,55,5496]);
+  assert.deepEqual(charges(held.connections.find(c=>c.id===connection.id)!),[2803,55,2748]);
+  assert.deepEqual(charges(held.connections.find(c=>c.id===other.id)!),[2748,0,2748]);
+  pending.settle({...pending.body,costMicros:3000});
+  const final=summary();
+  assert.deepEqual(charges(final),[5803,3055,2748]);
+  assert.deepEqual(charges(final.calls.find(c=>c.id===paid.id)!.runSpend),[3055,3055,0]);
+  assert.equal(final.calls.find(c=>c.id===pending.id)?.status,"failed_settled");
+  assert.deepEqual(charges(registry.summary("other")),[0,0,0]);
+});
+
+test("equal timestamps, late settlement and filtered pages keep older charges reachable exactly once", t=>{
+  const {store,call,registry,summary}=fixture(t);
+  const pending=Array.from({length:32},()=>call());
+  const paid=Array.from({length:31},()=>call("settled"));
+  store.db.prepare(`UPDATE model_calls SET created_at=CASE WHEN status='settled'
+    THEN '2026-01-02T00:00:00.000Z' ELSE '2026-01-01T00:00:00.000Z' END`).run();
+  const ordered=(calls:typeof pending)=>calls.map(c=>c.id).sort().reverse();
+  const first=summary();
+  assert.equal(first.callFilter,"all");
+  assert.equal(first.calls.length,30);
+  assert.equal(first.nextBefore,first.calls.at(-1)?.id);
+  const second=registry.summary("default",{calls:"all",before:first.nextBefore!});
+  const third=registry.summary("default",{calls:"all",before:second.nextBefore!});
+  assert.equal(third.nextBefore,null);
+  assert.deepEqual([...first.calls,...second.calls,...third.calls].map(c=>c.id),[...ordered(paid),...ordered(pending)]);
+  const page=registry.summary("default",{calls:"held"});
+  assert.equal(page.calls.length,30);
+  const last=pending.find(c=>c.id===page.nextBefore)!;
+  last.settle({...last.body,costMicros:0});
+  const older=registry.summary("default",{calls:"held",before:page.nextBefore!});
+  assert.deepEqual([...page.calls,...older.calls].map(c=>c.id),ordered(pending));
+  assert.equal(older.nextBefore,null);
+  assert.equal(older.heldMicros,31*2748);
+  assert.equal(older.confirmedMicros,31*2748);
+  assert.equal(older.spentMicros,62*2748);
+});
+
+test("a late settlement and a larger provider response cannot overflow the ledger or reopen a budget", t=>{
+  const {store,call,summary,connection}=fixture(t);
+  const manual=call(), provider=call("reserved");
+  const max=Number.MAX_SAFE_INTEGER;
+  manual.settle({...manual.body,costMicros:max-2748});
+  assert.equal(summary().spentMicros,max);
+  // The already dispatched provider confirms one unit above its ceiling.
+  store.db.prepare("UPDATE model_calls SET status='settled', charged_micros=2749 WHERE id=?").run(provider.id);
+  const first=summary();
+  assert.equal(first.spentMicros,"9007199254740992");
+  assert.equal(first.confirmedMicros,"9007199254740992");
+  assert.equal(first.heldMicros,0);
+  assert.equal(first.connections[0]!.spentMicros,first.spentMicros);
+  const late=call();
+  late.settle({...late.body,costMicros:1});
+  assert.equal(summary().confirmedMicros,"9007199254740993");
+
+  // Also exceed SQLite's signed SUM accumulator, keeping individual lines valid.
+  const insert=store.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
+    context_sha256,status,charged_micros,details_json,created_at)
+    VALUES (?,'default',?,1,?,?,?,'failed_settled',?,'{}',?)`);
+  store.atomic(()=>{
+    for (let i=0;i<1025;i++) insert.run(randomUUID(),connection.id,provider.body.runId,randomUUID(),
+      digest(),max,"2026-01-01T00:00:00.000Z");
+  });
+  const result=summary();
+  const batch=BigInt(max)*1025n;
+  assert.equal(result.spentMicros,String(batch+BigInt(max)+2n));
+  assert.equal(result.confirmedMicros,result.spentMicros);
+  assert.equal(result.connections[0]?.spentMicros,result.spentMicros);
+  assert.equal(result.calls.find(c=>c.id===provider.id)?.runSpend.spentMicros,String(batch+2749n));
+  assert.equal(fitsModelBudget(store.db,"default",connection.id,provider.body.runId,1,max,max,max),false);
+  assert.doesNotThrow(()=>JSON.stringify(result));
 });

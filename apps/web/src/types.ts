@@ -1672,7 +1672,14 @@ export interface ModelConnection {
   recipient: string;
   reference: string; name: string; provider: string; model: string; enabled: boolean; local: boolean; revision: number;
 }
+export interface ModelSpend {
+  spentMicros: number|string;
+  confirmedMicros?: number|string;
+  heldMicros?: number|string;
+}
+
 export interface ModelCallSummary {
+  runSpend?: ModelSpend;
   id: string;
   connection_id: string;
   run_id: string;
@@ -1687,6 +1694,14 @@ export interface ModelCallSummary {
     skillId?: string;
     actualProvider?: string;
     requestId?: string;
+    reservation?: {kind:"local"|"fixed"; reservedMicros:number} | {
+      kind:"tokens"; reservedMicros:number; inputMicros:number; outputMicros:number;
+      inputLimit:number; outputLimit:number;
+    };
+    reconciliation?: {
+      source:"tokens"|"amount"; reservedMicros:number; recordedAt:string;
+      inputTokens?:number; outputTokens?:number; receiptSha256:string;
+    };
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
@@ -1694,12 +1709,14 @@ export interface ModelCallSummary {
     budget?: { contextWindow: number; maxTokens: number; estimatedInputTokens: number; requestBytes: number };
   };
 }
-export interface ModelRegistry {
+export interface ModelRegistry extends ModelSpend {
   calls: ModelCallSummary[];
+  callFilter?: "all"|"held";
+  nextBefore?: string|null;
   remotes: Array<{id:string;name:string;skill:string;skillId:string;tenant:string|null;endpoint:string;cardSha256:string}>;
-  endpoints: string[]; budgetMicros: number; runMicros: number; spentMicros: number;
-  connections: Array<ModelConnection & {
-    id: string; endpoint: string; hasKey: boolean; budgetMicros: number; spentMicros: number;
+  endpoints: string[]; budgetMicros: number; runMicros: number;
+  connections: Array<ModelConnection & ModelSpend & {
+    id: string; endpoint: string; hasKey: boolean; budgetMicros: number;
     skillId?: string; tenant?: string | null; priceMicros?: number;
     contextWindow?: number; maxTokens: number;
   }>;

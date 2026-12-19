@@ -38,3 +38,29 @@
   .connection-row .button { white-space: normal; height: auto; line-height: 1.35; }
   .connection-edit { padding: 12px; }
 }
+
+.model-spend { display: grid; grid-template-columns: minmax(0,1.4fr) repeat(2,minmax(0,1fr)); gap: 12px; margin: 16px 0;
+  padding: 16px; background: var(--surface-raised); border-radius: var(--radius); font-variant-numeric: tabular-nums; }
+/* The section baseline treats definition lists as small metadata. */
+.section-page .model-spend dt, .section-page .model-spend dd span {
+  color: var(--muted-strong); font-size: 13px !important; font-weight: 400;
+}
+.section-page .model-spend dd { margin: 4px 0 0; font-size: 18px !important; font-weight: 650; line-height: 1.4; }
+.connection-pages { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; padding-bottom: 12px; font-size: 13px; }
+.connection-pages label { display: inline-flex; gap: 8px; align-items: center; min-height: 44px; cursor: pointer; }
+.connection-pages input { margin: 0; width: 18px; height: 18px; accent-color: var(--lime-dark); }
+.connection-pages > span { color: var(--muted-strong); font-variant-numeric: tabular-nums; }
+.connection-pages .connection-actions { margin-inline-start: auto; }
+.connection-call .connection-call__run { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 14px;
+  font-size: 12px; color: var(--muted-strong); }
+.connection-call small.connection-call__failure { color: var(--danger); }
+@media(max-width: 720px) {
+  .model-spend { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .model-spend > div:first-child { grid-column: 1 / -1; }
+  .section-page .model-spend dd { font-size: 16px !important; }
+  .connection-pages .connection-actions { width: 100%; margin: 0; }
+  .connection-pages .button { flex: 1 1 auto; }
+}
+@media(max-width: 400px) {
+  .model-spend { grid-template-columns: 1fr; gap: 8px; }
+}
