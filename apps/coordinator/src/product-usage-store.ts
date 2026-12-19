@@ -7,6 +7,7 @@ import { PRODUCT_USAGE_LIMITS, PRODUCT_USAGE_SCHEMA, ProductUsageContractError, 
   productUsageFactKey, productUsageId, productUsageParticipantKey, type ProductUsageEvent } from "./product-usage.js";
 import { usageSavepoint } from "./product-usage-savepoint.js";
 import { reportProjectChanges } from "./report-project-changes.js";
+import { reportFactCounts, type ObservedDecision } from "./report-fact-metrics.js";
 import { reportOperations, type Submission } from "./report-operations.js";
 import { productUsageMetrics, usageWindow } from "./product-usage-metrics.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
@@ -319,10 +320,14 @@ export function readUsageMetrics(store: AgatStore, projectId: string, params: UR
         ORDER BY e.recorded_at, e.event_id LIMIT ?`).all(projectId, window.sample, window.cohortId ?? "", window.asOf,
           projectId, window.sample, window.cohortId ?? "", window.from, window.asOf, PRODUCT_USAGE_LIMITS.events + 1);
       const submissions: Submission[] = [];
+      const decisions: ObservedDecision[] = [];
       const metrics = productUsageMetrics(rows.map(row => JSON.parse(String(row.event_json))), window,
-        (submission, confirmedAt) => submissions.push({ ...submission, confirmedAt }));
+        (submission, confirmedAt) => submissions.push({ ...submission, confirmedAt }),
+        decision => decisions.push(decision));
+      const facts = reportFactCounts(store.db, projectId, metrics.packOutcomes.versions, decisions);
       const counts = reportOperations(store.db, projectId, window.asOf, submissions);
       for (const row of metrics.packOutcomes.versions) {
+        row.factChecks = facts.get(row.version);
         const result = counts.get(row.version);
         if (result) row.operations = result;
       }

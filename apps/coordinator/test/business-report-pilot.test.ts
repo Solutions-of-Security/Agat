@@ -292,6 +292,7 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.equal(outcomes.accepted, 2);
     assert.equal(outcomes.completionRate, 1);
     assert.equal(outcomes.cycleMs.count, 2);
+    assert.deepEqual(outcomes.factChecks, {noErrorFound:0,errorFound:0,inconclusive:0,unassessed:2,unknown:0});
     assert.deepEqual(outcomes.operations, {
       attempts: 3,
       checks: { validated: 3, reviewRequired: 0, fieldError: 0, calculationError: 0, evidenceError: 0, unknown: 0 },
@@ -310,6 +311,29 @@ for (const version of [2, 3, 4]) test(`local report pilot v${version} uses real 
     assert.ok(!JSON.stringify(events).includes(requestId));
     assert.ok(!JSON.stringify(events).includes(peer.subject));
     await assert.rejects(command("usage", "test", "-", params[1]!, end, "2999-01-01T00:00:00.000Z", "UTC"), status(400));
+    // Follow the observed revision, including when a later decision was not collected.
+    const recordCheck = (expectedRevision:number, factCheck:string) => db.recordBusinessReportDecision(
+      final.current.artifactId, {requestId:randomUUID(),expectedRevision,expectedSha256:final.current.sha256,
+        decision:"accepted",reason:"",factCheck});
+    const currentChecks = async () => {
+      const now = new Date().toISOString();
+      const data = await command<Usage>("usage","test","-",params[1]!,now,now,"UTC");
+      assert.equal(data.packOutcomes.versions[0]!.reviewed,2);
+      return data.packOutcomes.versions[0]!.factChecks;
+    };
+    recordCheck(1,"error_found");
+    assert.deepEqual(await currentChecks(),{noErrorFound:0,errorFound:1,inconclusive:0,unassessed:1,unknown:0});
+    recordCheck(2,"inconclusive");
+    const latest = {noErrorFound:0,errorFound:0,inconclusive:1,unassessed:1,unknown:0};
+    assert.deepEqual(await currentChecks(),latest);
+    delete process.env.AGAT_REPORT_USAGE_SAMPLE;
+    try { recordCheck(3,"no_error_found"); }
+    finally { process.env.AGAT_REPORT_USAGE_SAMPLE = "test"; }
+    assert.deepEqual(await currentChecks(),latest);
+    assert.deepEqual(await command("usage", "test", ...params), funnel);
+    const observed = db.db.prepare("SELECT event_json FROM product_usage_events WHERE name='outcome_recorded'").all();
+    assert.equal(observed.length,8);
+    assert.doesNotMatch(JSON.stringify(observed),/factCheck|error_found|inconclusive/);
     provider.revokeCredential(key.credential.id);
     await stop();
 

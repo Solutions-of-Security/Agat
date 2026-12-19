@@ -26,7 +26,10 @@ export interface ReportOperations {
   approvals: { approved: number; rejected: number; unknown: number };
 }
 
+export type ReportFactCounts = Counts<"noErrorFound" | "errorFound" | "inconclusive" | "unassessed" | "unknown">;
+
 export interface ReportVersionOutcomes {
+  factChecks?: ReportFactCounts;
   operations?: ReportOperations;
   version: number;
   started: number;
