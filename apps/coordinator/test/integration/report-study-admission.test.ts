@@ -43,6 +43,14 @@ test("all four profiles reach local inference with the fixed question and a shor
       const retrieval = s.searchKnowledge(node,lease.leaseId,
         {queries:[{embeddingModel,collectionIds:[id],vector:[1,0],topK:study.collection.topK}]});
       assert.equal(retrieval.hits.length,3);
+      // Upstream agents share the same table request and ranking but do
+      // not produce a structured business report.
+      if (role!=="reviewer" || !task.expected) assert.ok(!("tableCitations" in retrieval));
+      else {
+        assert.ok(retrieval.tableCitations);
+        assert.ok(retrieval.tableCitations.values.every(ref=>retrieval.tableCitations!.calculation.includes(ref)));
+        assert.ok(retrieval.tableCitations.calculation.every(ref=>retrieval.hits.some(hit=>hit.marker===ref)));
+      }
       probes.push({input,arm,lease,retrieval});
       s.completeLease(node,lease.leaseId,"x");
     }
