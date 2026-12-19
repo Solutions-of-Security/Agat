@@ -3,7 +3,7 @@ import { api } from "../lib/api";
 import { activeProjectId } from "../lib/auth";
 import { localDate, usageFilters, type UsageSummary } from "../reportUsage";
 import { matchesUsage } from "../reportVersionMetrics";
-import { ReportVersionMetrics } from "./ReportVersionMetrics";
+import { ReportProjectChanges, ReportVersionMetrics } from "./ReportVersionMetrics";
 import { pilotRate } from "../reportTasks";
 
 const samples = { test: "Тестовые задачи", demo: "Демонстрация", unclassified: "Без категории", real: "Участники пилота" };
@@ -54,6 +54,7 @@ function Totals({ data }: { data: UsageSummary }) {
       <div><dt>Пропуски за 7 дней</dt><dd>{coverage.incomplete7d} · {pilotRate(coverage.incomplete7dRate)}</dd></div>
     </dl>
     <small>Люди без личной записи учитываются только в числе задач. Открытие не подтверждает прочтение. Сверяйте пропуски с квитанциями отправки.</small>
+    <ReportProjectChanges changes={data.projectChanges} />
   </section>;
 }
 

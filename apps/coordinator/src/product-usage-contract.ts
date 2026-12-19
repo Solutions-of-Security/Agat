@@ -42,7 +42,13 @@ export interface ReportVersionOutcomes {
   cycleMs: Duration;
 }
 
+export interface ReportProjectChanges {
+  switches: { fromVersion: number; toVersion: number; count: number }[] | null;
+  withdrawals: { version: number; count: number }[] | null;
+}
+
 export interface UsageMetrics {
+  projectChanges?: ReportProjectChanges;
   packOutcomes: { unattributed: number; versions: ReportVersionOutcomes[] };
   window: UsageWindow;
   attempts: number;

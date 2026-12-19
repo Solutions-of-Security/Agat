@@ -142,8 +142,9 @@ export function RunsPage({
   const canStart = canCreateRuns && onReportRun;
   const canViewMetrics = roles.some(role => ["admin", "designer", "auditor"].includes(role));
   const pack = mode === "runs" && (canStart || canViewMetrics) ? overview.reportPack : null;
-  const canSetup = mode === "runs" && overview.reportPack === null && (access.canDesign || Boolean(canStart))
-    && overview.project?.id === projectId;
+  const canViewUsage = canViewMetrics && overview.reportExampleEventId !== undefined;
+  const canSetup = mode === "runs" && overview.reportPack === null && overview.project?.id === projectId
+    && (access.canDesign || Boolean(canStart) || canViewUsage);
   if (setup && (!canSetup || setup !== projectId)) setSetup(null);
   const mobile = useMobileLayout();
   const missingId = mode === "runs" && detailOpen && !selectedRun ? selectedRunId : null;
@@ -192,7 +193,7 @@ export function RunsPage({
           </> : <p role="status">Форма недоступна. Проверьте выбранный проект или запросите новую ссылку.</p>}
         </section>}
       {setup === projectId && canSetup && <Suspense fallback={<span role="status">Загружаем подсказки…</span>}>
-        <ReportSetupDialog allowExample={overview.reportExampleAllowed !== false} canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
+        <ReportSetupDialog key={projectId} canViewUsage={canViewUsage} allowExample={overview.reportExampleAllowed !== false} canDesign={access.canDesign} canStart={Boolean(canStart)} collections={overview.knowledge.collections}
           onlineNodes={overview.counts.onlineNodes} onClose={() => setSetup(null)} />
       </Suspense>}
       {report?.projectId === projectId && (canStart || canViewMetrics) && <Suspense fallback={<span role="status">Загружаем отчёты…</span>}>

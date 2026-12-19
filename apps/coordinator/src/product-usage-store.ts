@@ -5,6 +5,8 @@ import type { AgatStore } from "./database.js";
 import { getProcessPackReleases, isDocumentReportPack, type ProcessPackInstallation, type ProcessPackPreview } from "./process-packs.js";
 import { PRODUCT_USAGE_LIMITS, PRODUCT_USAGE_SCHEMA, ProductUsageContractError, normalizeProductUsageEvent,
   productUsageFactKey, productUsageId, productUsageParticipantKey, type ProductUsageEvent } from "./product-usage.js";
+import { usageSavepoint } from "./product-usage-savepoint.js";
+import { reportProjectChanges } from "./report-project-changes.js";
 import { reportOperations, type Submission } from "./report-operations.js";
 import { productUsageMetrics, usageWindow } from "./product-usage-metrics.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
@@ -185,15 +187,7 @@ export function observeReportStart(store: AgatStore, auth: Actor, raw: unknown) 
 // rolls back its events. A collector error never commits a partial operation.
 function optional<T>(store: AgatStore, work: () => T): T | null {
   if (!config()) return null;
-  return store.atomic(() => {
-    store.db.exec("SAVEPOINT agat_usage");
-    try {
-      return work();
-    } catch {
-      store.db.exec("ROLLBACK TO SAVEPOINT agat_usage");
-      return null;
-    } finally { store.db.exec("RELEASE SAVEPOINT agat_usage"); }
-  });
+  return store.atomic(() => usageSavepoint(store.db, work));
 }
 
 export function reportUsageStart(store: AgatStore, auth: Actor, requestId: string, version: number) {
@@ -332,7 +326,7 @@ export function readUsageMetrics(store: AgatStore, projectId: string, params: UR
         const result = counts.get(row.version);
         if (result) row.operations = result;
       }
-      return { source: "coordinator" as const, ...metrics };
+      return { source: "coordinator" as const, ...metrics, projectChanges: reportProjectChanges(store, window) };
     });
   } catch (error) {
     if (error instanceof ProductUsageContractError && error.code === "limit_exceeded") {

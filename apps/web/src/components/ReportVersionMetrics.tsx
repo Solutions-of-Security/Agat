@@ -102,3 +102,35 @@ export function ReportVersionMetrics({report, duration}: {report?: Outcomes; dur
     </>}
   </section>;
 }
+
+type Changes = NonNullable<UsageSummary["projectChanges"]>;
+
+export function ReportProjectChanges({changes}: {changes?: Changes}) {
+  if (!changes) return null;
+  const {switches, withdrawals} = changes;
+  function group(label: string, entries: {name:string; count:number}[] | undefined) {
+    const count = entries?.reduce((total, entry) => total + entry.count, 0);
+    return <div>
+      <dt>{label}</dt>
+      <dd>{count ?? "Нет данных"}</dd>
+      {!!entries?.length && <dd className="report-changes__versions">
+        {entries.map(item => <span key={item.name}>{item.name} · {item.count}</span>)}
+      </dd>}
+    </div>;
+  }
+  function moves(back: boolean) {
+    return switches?.filter(item => (item.fromVersion > item.toVersion) === back)
+      .map(item => ({name:"С v" + item.fromVersion + " на v" + item.toVersion, count:item.count}));
+  }
+  return <section className="report-changes" aria-label="Изменения пакета в проекте">
+    <h4>Изменения пакета в проекте</h4>
+    <small>За выбранные дни по всему проекту. Выборка и когорта на эти числа не влияют.</small>
+    <dl className="report-usage__rows">
+      {group("Возвраты на более раннюю версию", moves(true))}
+      {group("Обновления до новой версии", moves(false))}
+      {group("Отзывы публикаций", withdrawals?.map(item => ({name:"Версия " + item.version, count:item.count})))}
+    </dl>
+    <small>Отзыв снимает публикацию. Активная версия при этом сохраняется.</small>
+    {(switches === null || withdrawals === null) && <p role="status">Часть истории не удалось подтвердить. Проверьте журнал проекта.</p>}
+  </section>;
+}

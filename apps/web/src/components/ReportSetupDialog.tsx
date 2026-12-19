@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { ReportUsage } from "./ReportUsage";
 import { ReportHandoff } from "./ReportHandoff";
 import { reportSample, reportSetupProgress } from "../reportSetup";
 import type { KnowledgeCollection } from "../types";
@@ -6,6 +7,7 @@ import { Icon } from "./Icon";
 
 type Props = {
   canDesign: boolean;
+  canViewUsage: boolean;
   allowExample: boolean;
   canStart: boolean;
   collections: KnowledgeCollection[];
@@ -32,8 +34,9 @@ function TableExample() {
   </details>;
 }
 
-export function ReportSetupDialog({allowExample, canDesign, canStart, collections, onlineNodes, onClose}: Props) {
+export function ReportSetupDialog({allowExample, canViewUsage, canDesign, canStart, collections, onlineNodes, onClose}: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const showSetup = canDesign || canStart;
   const {indexed, description, note} = reportSetupProgress(collections, canDesign, canStart, onlineNodes);
   useEffect(() => {
     const element = dialog.current!;
@@ -43,10 +46,11 @@ export function ReportSetupDialog({allowExample, canDesign, canStart, collection
   return <dialog ref={dialog} className="run-dialog report-setup" aria-labelledby="report-setup-title" onCancel={onClose}>
     <div className="dialog-head">
       <div><h2 id="report-setup-title">Отчёты по документам</h2>
-        <p>Подготовка локального пакета</p></div>
+        <p>{showSetup ? "Подготовка локального пакета" : "Показатели проекта"}</p></div>
       <button type="button" className="icon-button" aria-label="Закрыть" onClick={onClose}><Icon name="close" /></button>
     </div>
-    <div className="report-setup__body">
+    {canViewUsage && <div className="report-setup__body"><ReportUsage /></div>}
+    {showSetup && <div className="report-setup__body">
       <ol aria-label="Подготовка первого отчёта">
         <li aria-current={!indexed ? "step" : undefined}>
           <span aria-hidden="true">{indexed ? <Icon name="check" size={16} /> : 1}</span>
@@ -71,6 +75,6 @@ export function ReportSetupDialog({allowExample, canDesign, canStart, collection
       </div>}
       {canDesign && (allowExample ? <TableExample /> : <p>Для учебной таблицы выберите отдельный проект вне пилота.</p>)}
       <ReportHandoff note={note} />
-    </div>
+    </div>}
   </dialog>;
 }

@@ -44,7 +44,8 @@ import { decisionFixture } from "./pack-decision-fixture.js";
 import { decidePackRelease, packDecisions, publishedPack } from "../src/process-pack-decisions.js";
 import { packOutcomeAvailable } from "../src/process-pack-outcome.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
-import { reportUsageStart } from "../src/product-usage-store.js";
+import { REPORT_SWITCH_QUERY } from "../src/report-project-changes.js";
+import { readUsageMetrics, reportUsageStart } from "../src/product-usage-store.js";
 import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
 import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
@@ -3932,6 +3933,32 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
 
       const selected = {version:1,manifestSha256:test.candidate.manifestSha256};
       second.activateProcessPack(next.id, {...selected,expectedActiveManifestSha256:target.manifestSha256}, project, context);
+      const changes = (store: AgatStore) => readUsageMetrics(store, project, new URLSearchParams({
+        sample:"test", cohortId:"", timeZone:"UTC", from:"2000-01-01T00:00:00.000Z", to:"now", asOf:"now",
+      })).projectChanges;
+      assert.deepEqual(changes(first), {
+        switches:[{fromVersion:1,toVersion:2,count:1},{fromVersion:2,toVersion:1,count:1}],
+        withdrawals:[{version:1,count:1}],
+      });
+      assert.deepEqual(changes(second),changes(first));
+      const prepare = first.db.prepare.bind(first.db);
+      try {
+        // A genuine SQL failure aborts a PostgreSQL transaction until it
+        // rolls back. The independent stream must still be readable.
+        for (const broken of ["switches","withdrawals"] as const) {
+          first.db.prepare = sql => {
+            if (broken === "switches" ? sql === REPORT_SWITCH_QUERY : sql.includes("ORDER BY id LIMIT 1 OFFSET ?")) {
+              prepare("SELECT 1/0 AS interrupted").get();
+            }
+            return prepare(sql);
+          };
+          assert.deepEqual(changes(first), {
+            switches:broken==="switches" ? null : [{fromVersion:1,toVersion:2,count:1},{fromVersion:2,toVersion:1,count:1}],
+            withdrawals:broken==="withdrawals" ? null : [{version:1,count:1}],
+          });
+        }
+      } finally { first.db.prepare = prepare; }
+      assert.deepEqual(changes(first),changes(second));
       const candidate = {...selected,candidateSha256:first.previewPackRelease(selected, project, context).candidateSha256!};
       test.decide({...test.action("draft"),candidate});
       const input = {...test.command,...candidate};

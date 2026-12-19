@@ -78,6 +78,32 @@ function validOutcomes(data: UsageSummary, limit: number) {
   return (partial || totals.submitted > 0) ? attempts + totals.submitted <= data.attempts : attempts === data.attempts;
 }
 
+function changesMatch(changes: UsageSummary["projectChanges"]) {
+  if (changes === undefined) return true;
+  if (!changes) return false;
+  const {switches, withdrawals} = changes;
+  const version = (n:number) => integer(n) && n >= 1 && n <= 4;
+  const seen = new Set<string>();
+  if (switches !== null) {
+    if (!Array.isArray(switches)) return false;
+    for (const item of switches) {
+      if (!item || !version(item.fromVersion) || !version(item.toVersion) || item.fromVersion === item.toVersion
+        || !integer(item.count) || !item.count) return false;
+      const key = item.fromVersion + "/" + item.toVersion;
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+    if (switches.reduce((sum, item) => sum+item.count, 0) > 10_000) return false;
+  }
+  if (withdrawals === null) return true;
+  if (!Array.isArray(withdrawals)) return false;
+  for (const item of withdrawals) {
+    if (!item || !version(item.version) || !integer(item.count) || !item.count || seen.has(String(item.version))) return false;
+    seen.add(String(item.version));
+  }
+  return withdrawals.reduce((sum, item) => sum+item.count, 0) <= 10_000;
+}
+
 export function matchesUsage(data: UsageSummary, project: string, filters: URLSearchParams) {
   const w = data?.window;
   if (data?.source !== "coordinator" || w?.projectId !== project || w.sample !== filters.get("sample")
@@ -112,7 +138,7 @@ export function matchesUsage(data: UsageSummary, project: string, filters: URLSe
     && [timing.firstAcceptedMs, timing.submittedToCompletedMs, timing.openedToDecisionMs].every(d => duration(d, limit))
     && timing.firstAcceptedMs.count === p.firstAccepted && timing.submittedToCompletedMs.count === f.completed
     && timing.openedToDecisionMs.count <= Math.min(f.opened, f.reviewed)
-    && validOutcomes(data, limit);
+    && validOutcomes(data, limit) && changesMatch(data.projectChanges);
 }
 
 // Kept only in the current view. A comparison is descriptive, never a release gate.

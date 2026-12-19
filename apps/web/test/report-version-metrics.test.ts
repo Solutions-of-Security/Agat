@@ -118,3 +118,21 @@ test("missing completion and work in progress require distinct unconfirmed submi
   assert.equal(accepts(1),false);
   assert.equal(accepts(0),false);
 });
+
+test("project histories have separate availability, bounded counts and unique versions",()=>{
+  const accepts=(projectChanges:unknown)=>matchesUsage({...data,projectChanges} as UsageSummary,"default",filters);
+  const move={fromVersion:3,toVersion:1,count:2};
+  const withdrawal={version:3,count:1};
+  assert.ok(accepts(undefined));
+  for (const switches of [null,[],[move,{...move,fromVersion:1,toVersion:3}]]) {
+    for (const withdrawals of [null,[],[withdrawal]]) assert.ok(accepts({switches,withdrawals}));
+  }
+  for (const switches of [undefined,{},[null],[move,move],[{...move,toVersion:3}],[{...move,toVersion:5}],
+    [{...move,count:-1}],[{...move,fromVersion:0}],[{...move,count:9999},{...move,toVersion:4}]]) {
+    assert.equal(accepts({switches,withdrawals:null}),false);
+  }
+  for (const withdrawals of [undefined,{},[null],[withdrawal,withdrawal],[{...withdrawal,count:0}],
+    [{...withdrawal,version:0}],[{...withdrawal,count:1.5}],[{...withdrawal,count:10001}]]) {
+    assert.equal(accepts({switches:[],withdrawals}),false);
+  }
+});
