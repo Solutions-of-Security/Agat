@@ -73,7 +73,7 @@ test("credential grants cannot exceed the principal; project-scoped admin has no
     assert.throws(() => provider.issueCredential(service.subject, input(service, Date.now(), { scopes: ["approve"] })), /human/);
     const observation = request({}, "POST");
     const paths = ["/api/v1/mcp/tool-calls/call-id/reconcile", "/api/v1/http-actions/stage-id/reconcile",
-      ...["review","approve","reject"].map(action => "/api/v1/process-packs/internal-report/release/decisions/" + action)];
+      ...["review","approve","reject","observe"].map(action => "/api/v1/process-packs/internal-report/release/decisions/" + action)];
     const robot = provider.verify(provider.issueCredential(service.subject, input(service)).token);
     for (const path of paths) {
       observation.url = path;

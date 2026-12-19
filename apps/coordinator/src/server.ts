@@ -30,7 +30,7 @@ import { BusinessReportOfficeError, normalizeOfficeOrigin } from "./business-rep
 import { holdReportLocks } from "./report-service-lock.js";
 import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
 import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportExampleAllowed, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
-import { decidePackRelease, decisionReaders, decisionRoles, packDecisions } from "./process-pack-decisions.js";
+import { decidePackRelease, decisionReaders, decisionRoles, packDecisions, publishedPack } from "./process-pack-decisions.js";
 import { releaseActions } from "./process-pack-journal.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
 import { BusinessReportEvalError } from "./business-report-eval.js";
@@ -2402,6 +2402,12 @@ export function createCoordinatorServer(
       }
 
       const releasePath = "/api/v1/process-packs/internal-report/release";
+      if (request.method === "GET" && pathname === releasePath + "/published") {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
+        const context = await scenarioContext(request, auth.projectId);
+        json(response, 200, publishedPack(store, auth, context));
+        return;
+      }
       if (request.method === "GET" && pathname === releasePath + "/decisions") {
         const auth = await authorize(request, config, identityProvider, decisionReaders, true);
         const context = await scenarioContext(request, auth.projectId);
@@ -2415,7 +2421,7 @@ export function createCoordinatorServer(
         if (!body || typeof body !== "object" || Array.isArray(body) || Object.hasOwn(body, "action")) {
           throw new BusinessReportDecisionError("pack_decision", "Проверьте состав решения о выпуске.");
         }
-        const context = releaseAction === "reject" ? undefined : await scenarioContext(request, auth.projectId);
+        const context = releaseAction === "reject" || releaseAction === "rollback" ? undefined : await scenarioContext(request, auth.projectId);
         json(response, 200, decidePackRelease(store, auth, {...body, action:releaseAction}, context));
         return;
       }

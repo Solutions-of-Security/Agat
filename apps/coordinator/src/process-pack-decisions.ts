@@ -1,21 +1,23 @@
 import { isDeepStrictEqual } from "node:util";
-import { APPROVE_ROLES, DESIGN_ROLES, hasAllowedRole } from "./access-policy.js";
+import { ADMIN_ROLES, APPROVE_ROLES, DESIGN_ROLES, READ_ROLES, hasAllowedRole } from "./access-policy.js";
 import { selectProject, type AuthContext } from "./auth.js";
 import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import type { AgatStore } from "./database.js";
 import {
   PACK_DECISION, describeJournal, digest, invalidJournal, journalData, readDecision, readJournal, receipt, transition,
-  type Actor, type Decision, type Proposal, type ReleaseAction,
+  type Actor, type Decision, type Health, type Proposal, type ReleaseAction,
 } from "./process-pack-journal.js";
 import { holdPackDefinition } from "./process-pack-definition.js";
 import { ProcessPackHistoryError } from "./process-pack-history.js";
+import { preparePackFile } from "./process-pack-outcome.js";
 import type { ReleasePreview } from "./process-pack-release.js";
 import type { ScenarioPreflightContext } from "./scenario-preflight.js";
 
 export type ReleaseActor = AuthContext & {projectId:string};
 export const decisionReaders = [...DESIGN_ROLES, ...APPROVE_ROLES, "auditor"] as const;
 export const decisionRoles = (action:ReleaseAction) =>
-  action === "draft" || action === "verify" ? DESIGN_ROLES : APPROVE_ROLES;
+  action === "draft" || action === "verify" ? DESIGN_ROLES :
+    action === "publish" || action === "rollback" ? ADMIN_ROLES : APPROVE_ROLES;
 const denied = () => new BusinessReportDecisionError("pack_role", "Недостаточно прав для согласования выпуска.", 403);
 const conflict = () => new BusinessReportDecisionError("pack_revision", "Согласование изменилось. Обновите историю выпуска.", 409);
 const outdated = () => new BusinessReportDecisionError("pack_stale", "Основания изменились. Проверьте версию, эксперименты и отчёт заново.", 409);
@@ -23,7 +25,7 @@ const outdated = () => new BusinessReportDecisionError("pack_stale", "Основ
 function identity(auth: ReleaseActor, action: ReleaseAction): Actor {
   const roles = decisionRoles(action);
   if (!hasAllowedRole(auth.roles, roles) || typeof auth.subject !== "string" || !auth.subject.trim()
-    || auth.principalKind === "service" || (auth.credentialId && auth.principalKind !== "user")) throw denied();
+    || auth.principalKind === "service" || ((!auth.local || auth.credentialId) && auth.principalKind !== "user")) throw denied();
   const identity = auth.local ? "local" as const : "oidc" as const;
   return {identity, key:digest(["report.author.v1", auth.projectId, identity, auth.subject])};
 }
@@ -34,7 +36,7 @@ export function packDecisions(store: AgatStore, auth: ReleaseActor, context?: Sc
   return store.packDecisionRead(() => {
     const journal = readJournal(store.db, project);
     const state = describeJournal(journal);
-    if (!journal.current || state.status === "rejected") return {state, review:null};
+    if (!journal.current || state.status === "rejected" || state.status === "rolled_back") return {state, review:null};
     try {
       const preview = checkProposal(store, project, journal.current, null, context);
       const outcome = preview.outcome;
@@ -107,7 +109,59 @@ function holdInstalledExample(store: AgatStore, project: string, current: Propos
   }
 }
 
-function record(store: AgatStore, project: string, command: Decision, actor: Actor, context?: ScenarioPreflightContext) {
+type Probe = {outcomeSha256:string; available:ReturnType<typeof preparePackFile>};
+
+function liveOutcome(store: AgatStore, project: string, proposal: Proposal, context?: ScenarioPreflightContext) {
+  try {
+    const {outcome} = checkProposal(store, project, proposal, null, context);
+    return outcome?.status === "recorded" ? outcome : null;
+  } catch (error) {
+    if (!(error instanceof BusinessReportDecisionError || error instanceof ProcessPackHistoryError)) throw error;
+    return null;
+  }
+}
+
+// Public within the project. Never return the last observation as a live
+// result. Recheck the publication, its evidence and its file after a cache fill.
+export function publishedPack(store: AgatStore, auth: ReleaseActor, context?: ScenarioPreflightContext) {
+  const project = selectProject(auth, auth.projectId);
+  if (!hasAllowedRole(auth.roles, READ_ROLES)) throw denied();
+  const unpublished = {status:"unpublished" as const, publication:null};
+  const changed = {status:"changed" as const, publication:null};
+  const before = store.packDecisionRead(() => {
+    const {current, publication} = readJournal(store.db, project);
+    if (!publication || !current) return null;
+    return {revision:publication.revision, outcome:liveOutcome(store, project, current, context)};
+  });
+  if (!before) return unpublished;
+  if (!before.outcome) return changed;
+  const available = preparePackFile(store, project, before.outcome);
+  return store.packDecisionRead(() => {
+    const {current, publication} = readJournal(store.db, project);
+    if (!publication || !current) return unpublished;
+    if (publication.revision !== before.revision ||
+      liveOutcome(store, project, current, context)?.outcomeSha256 !== before.outcome?.outcomeSha256) return changed;
+    if (!available?.()) return {status:"file_unavailable" as const, publication:null};
+    const {version, manifestSha256} = current.candidate;
+    const {revision, publishedAt} = publication;
+    return {status:"current" as const, publication:{version, manifestSha256, revision, publishedAt}};
+  });
+}
+
+function prepareProbe(store: AgatStore, project: string, command: Decision, actor: Actor, context?: ScenarioPreflightContext): Probe | null {
+  if (command.action !== "publish" && command.action !== "observe") return null;
+  const outcome = store.packDecisionRead(() => {
+    const journal = readJournal(store.db, project);
+    // Replay and request mismatch checks in record() precede all gates.
+    if (journal.requests.has(command.requestId)) return null;
+    if (command.expectedRevision !== (journal.latest?.revision ?? null)) throw conflict();
+    return liveOutcome(store, project, transition(journal.current, command, actor), context);
+  });
+  if (!outcome) return null;
+  return {outcomeSha256:outcome.outcomeSha256, available:preparePackFile(store, project, outcome)};
+}
+
+function record(store: AgatStore, project: string, command: Decision, actor: Actor, probe: Probe | null, context?: ScenarioPreflightContext) {
   const journal = readJournal(store.db, project);
   const earlier = journal.requests.get(command.requestId);
   if (earlier) {
@@ -125,8 +179,11 @@ function record(store: AgatStore, project: string, command: Decision, actor: Act
     const locked = store.db.prepare("UPDATE projects SET fleet_revision = fleet_revision WHERE id = ? RETURNING id").get(project);
     if (locked?.id !== project) throw denied();
   }
-  // Rejection must remain possible after a source is unavailable.
-  if (command.action !== "reject") {
+  // Withdrawal and a negative observation must remain possible after drift.
+  let health: Health | undefined;
+  if (command.action === "observe" && !liveOutcome(store, project, proposal, context)) {
+    health = "changed";
+  } else if (command.action !== "reject" && command.action !== "rollback") {
     holdInstalledExample(store, project, proposal);
     const {outcome} = checkProposal(store, project, proposal, actor, context);
     if (proposal.evidence && outcome?.status === "recorded" && store.db.dialect === "postgresql") {
@@ -135,8 +192,14 @@ function record(store: AgatStore, project: string, command: Decision, actor: Act
         .get(project, outcome.runId, outcome.artifactId, outcome.artifactSha256);
       if (!file) throw outdated();
     }
+    if (command.action === "publish" || command.action === "observe") {
+      if (!probe || probe.outcomeSha256 !== outcome?.outcomeSha256) throw outdated();
+      health = probe.available?.() ? "current" : "file_unavailable";
+      if (command.action === "publish" && health !== "current") throw new BusinessReportDecisionError(
+        "pack_file", "Файл учебного отчёта недоступен или изменился. Проверьте хранилище.", 503);
+    }
   }
-  const data = journalData(project, command, actor);
+  const data = journalData(project, command, actor, health, new Date().toISOString());
   const event = store.recordPlatformEvent(PACK_DECISION, "Обновлено согласование выпуска пакета", data);
   const updated = readJournal(store.db, project);
   if (updated.latest?.id !== event.id || updated.latest.revision !== data.revision) throw invalidJournal();
@@ -148,7 +211,8 @@ export function decidePackRelease(store: AgatStore, auth: ReleaseActor, raw: unk
   const project = selectProject(auth, auth.projectId);
   if (auth.projectId !== project) throw denied();
   const actor = identity(auth, command.action);
-  const write = () => store.packDecisionWrite(() => record(store, project, command, actor, context));
+  const probe = prepareProbe(store, project, command, actor, context);
+  const write = () => store.packDecisionWrite(() => record(store, project, command, actor, probe, context));
   // Retry only a definite serialization rollback. In particular, a lost
   // commit acknowledgement is not an invitation to resubmit a new action.
   for (let attempt = 0; ; attempt++) {
