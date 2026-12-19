@@ -171,6 +171,7 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
     const deadline = AbortSignal.timeout(attemptTimeoutMs);
     options.signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   }
+  checkContext?.();
   const response = await fetch(`${API_ROOT}${path}`, { ...options, credentials: "same-origin", headers });
   checkContext?.();
   if (response.status === 401 && localAuthEnabled()) expireLocalSession();
@@ -180,6 +181,57 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
     if (entered) return authorizedFetch(path, init, false, projectId);
   }
   return response;
+}
+
+function packReleaseSession(projectId:string, signal:AbortSignal) {
+  const local = localAuthEnabled(), oidc = oidcEnabled();
+  const token = () => local ? csrfToken() : oidc ? null : window.localStorage.getItem(TOKEN_KEY);
+  let initial = token();
+  let opening = true;
+  const checkContext = () => {
+    if (signal.aborted || projectId!==activeProjectId() || local!==localAuthEnabled() || oidc!==oidcEnabled()
+      || initial!==token() || (local && !initial)) throw new DOMException("Обновите данные проекта.","AbortError");
+  };
+  const send = async (suffix:string, input?:unknown):Promise<unknown> => {
+    checkContext();
+    try {
+      const path = suffix==="user" ? "/auth/me" : "/process-packs/internal-report/release/"+suffix;
+      const response = await authorizedFetch(path,{
+        signal,checkContext,method:input===undefined?"GET":"POST",cache:"no-store",redirect:"error",attemptTimeoutMs:20000,
+        headers:local && initial && suffix==="marker" ? {"x-agat-csrf-token":initial} : undefined,
+        body:input===undefined ? undefined : JSON.stringify(input),
+      },false,projectId);
+      // Loopback can read /auth/me without the configured admin token.
+      // Prompt once while opening. Never replay a decision across a login.
+      if (opening && !local && !oidc && input===undefined && response.status===401) {
+        opening=false;
+        void response.body?.cancel().catch(()=>{});
+        const entered = await requestAdminToken();
+        if (!entered || token()!==entered) throw new ApiError(401,"Нужен токен администратора");
+        initial=entered;
+        return send(suffix);
+      }
+      if (suffix!=="user") opening=false;
+      if (response.ok && (response.status!==200 || response.redirected || response.headers.has("content-range"))) {
+        throw new Error("Неполный ответ координатора");
+      }
+      return await parseResponse<unknown>(response);
+    } finally { checkContext(); }
+  };
+  return {
+    checkContext,
+    user:()=>send("user") as Promise<AuthUser>,
+    published:()=>send("published"),
+    confirmPublication:async (eventId:number)=>{
+      const marker = await send("marker") as {projectId?:unknown;eventId?:unknown};
+      return Number.isSafeInteger(eventId) && eventId>0 && marker?.projectId===projectId && marker.eventId===eventId;
+    },
+    decisions:()=>send("decisions"),
+    preview:(target:import("../packRelease").Target)=>send("preview",target) as Promise<import("../packRelease").Preview>,
+    evaluate:(input:import("../packRelease").Candidate & {experiments:Record<string,string>})=>
+      send("evaluate",input) as Promise<import("../packRelease").Evaluation>,
+    decide:(action:import("../packRelease").Action, input:unknown)=>send("decisions/"+action,input),
+  };
 }
 
 async function memoryRequest(target: MemoryTarget, suffix: string, init: RequestOptions, status: 200 | 204 = 200) {
@@ -300,6 +352,7 @@ function checkedActionReceipt(value: unknown, expected?: ActionReconciliation): 
 }
 
 export const api = {
+  packReleaseSession,
   chat: <T>(path: string, init?: RequestInit) => request<T>(`/chat/${path}`, init),
   localPrincipals: () => request<{ principals: LocalPrincipal[] }>("/auth/principals"),
   createLocalPrincipal: (input: CreateLocalPrincipal) => request<LocalPrincipal>("/auth/principals", { method: "POST", body: JSON.stringify(input) }),

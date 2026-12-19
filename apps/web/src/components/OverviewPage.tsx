@@ -2,6 +2,7 @@ import { useMemo } from "react";
 
 import type { Agent, ComputeNode, Overview, Run, RunStatus, ViewId } from "../types";
 import { Icon } from "./Icon";
+import { ReportPublication } from "./ReportPublication";
 
 const statusCopy: Record<RunStatus, string> = {
   queued: "В очереди",
@@ -95,6 +96,10 @@ export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun, can
         <article><span>Агенты готовы</span><strong>{overview.counts.readyAgents}<em>/{overview.counts.agents}</em></strong><small>есть совместимый online-узел</small></article>
         <article><span>Вычислительный контур</span><strong>{overview.counts.onlineNodes}<em>/{overview.counts.nodes}</em></strong><small>{overview.counts.models} моделей онлайн</small></article>
       </section>
+
+      {overview.project && overview.reportExampleEventId!==undefined && <ReportPublication
+        key={JSON.stringify([overview.project.id,overview.reportExampleEventId,overview.localAccess?.subject,overview.oidcAccess?.subject])}
+        projectId={overview.project.id} eventId={overview.reportExampleEventId} />}
 
       <div className="overview-board">
         <section className="overview-panel overview-panel--wide">

@@ -115,20 +115,32 @@ test("the HTTP overview remains available without report shortcuts when one rele
   const server = createCoordinatorServer(config, store);
   try {
     const { switchToNext, target } = setup(store);
-    store.activateProcessPack(id, switchToNext);
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     assert.ok(address && typeof address === "object");
     const get = (route: string) => fetch("http://127.0.0.1:" + address.port + "/api/v1/" + route, {
       headers: { "x-agat-admin-token": config.adminToken },
     });
-    const overview = async () => {
+    const overview = async (expectedEvent?:number) => {
       const response = await get("overview");
       assert.equal(response.status, 200);
-      const data = await response.json() as { reportPack: unknown; runs: unknown[] };
+      const data = await response.json() as { reportPack: unknown; reportExampleEventId?:number; runs: unknown[] };
+      assert.equal(data.reportExampleEventId,expectedEvent);
+      const marker = await get("process-packs/internal-report/release/marker");
+      assert.equal(marker.status,200);
+      assert.deepEqual(await marker.json(),{projectId:"default",eventId:expectedEvent ?? null});
       assert.ok(Array.isArray(data.runs));
       return data.reportPack;
     };
+    assert.equal(await overview(0),null);
+    const plan=store.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM events WHERE project_id=?
+      AND type IN ('process.pack.decision', 'process.pack.activated') ORDER BY id DESC LIMIT 1`).all("default");
+    assert.match(JSON.stringify(plan), /idx_pack_status_project/);
+    store.db.exec("DROP INDEX idx_pack_status_project");
+    store.createProject({id:"foreign",name:"Foreign"});
+    store.recordPlatformEvent("process.pack.decision","Synthetic other project",{projectId:"foreign"});
+    assert.equal(await overview(0),null);
+    store.activateProcessPack(id, switchToNext);
     assert.deepEqual(await overview(), target);
     store.db.prepare("UPDATE process_pack_history SET manifest_json='bad-json' WHERE version=1").run();
     assert.equal(await overview(), null);

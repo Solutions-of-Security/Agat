@@ -31,7 +31,7 @@ import { holdReportLocks } from "./report-service-lock.js";
 import { readReportMetrics, readReportReceipt, startReportTask } from "./business-report-pilot.js";
 import { observeReportOpen, observeReportStart, readUsageMetrics, reportBlocked, reportExampleAllowed, reportOpeningEnabled, reportPackUsage, reportUsageEnabled } from "./product-usage-store.js";
 import { decidePackRelease, decisionReaders, decisionRoles, packDecisions, publishedPack } from "./process-pack-decisions.js";
-import { releaseActions } from "./process-pack-journal.js";
+import { lastPackEventId, releaseActions } from "./process-pack-journal.js";
 import { BusinessReportDecisionError, normalizeDecisionHistoryCursor } from "./business-report-decisions.js";
 import { BusinessReportEvalError } from "./business-report-eval.js";
 
@@ -50,6 +50,7 @@ import {
 import {
   AuthenticationError,
   authenticateLegacyRequest,
+  tokenEquals,
   hasGlobalProjectAccess,
   hasInstallationAdminAccess,
   OidcVerifier,
@@ -365,6 +366,16 @@ async function authorize(
     });
   }
   return Object.assign(context, { projectId });
+}
+
+// A different tab may have replaced the shared cookie, even for the same
+// person. Sensitive reads must also prove they belong to the active tab.
+function requireMatchingSession(request: IncomingMessage, auth: AuthContext,
+  provider: OidcVerifier | LocalIdentityProvider | null, message: string) {
+  if (auth.identitySource !== "local-session") return;
+  const supplied = request.headers["x-agat-csrf-token"];
+  if (!(provider instanceof LocalIdentityProvider) || typeof supplied !== "string"
+    || !tokenEquals(supplied, provider.session(request).csrfToken)) throw new HttpError(403, message);
 }
 
 function requireWorker(
@@ -1440,6 +1451,7 @@ export function createCoordinatorServer(
             globalProjectAccess: hasGlobalProjectAccess(auth), projectIds: [...auth.projectIds],
           } } : {}),
           reportPack: isDocumentReportPack(reportPack) ? reportPack : null,
+          reportExampleEventId: reportPack?.version===1 ? lastPackEventId(store.db,auth.projectId) : undefined,
           reportUsageEnabled: reportUsageEnabled(auth),
           reportExampleAllowed: reportExampleAllowed(auth.projectId),
           reportOpeningEnabled: reportOpeningEnabled(auth.projectId),
@@ -2402,6 +2414,14 @@ export function createCoordinatorServer(
       }
 
       const releasePath = "/api/v1/process-packs/internal-report/release";
+      if (request.method === "GET" && pathname === releasePath + "/marker") {
+        const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
+        requireMatchingSession(request,auth,identityProvider,"Сессия изменилась. Откройте обзор заново.");
+        const pack = store.getProcessPackHint("internal-report", auth.projectId);
+        const eventId = pack?.version===1 ? lastPackEventId(store.db,auth.projectId) : null;
+        json(response, 200, {projectId:auth.projectId,eventId:eventId ?? null});
+        return;
+      }
       if (request.method === "GET" && pathname === releasePath + "/published") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, true);
         const context = await scenarioContext(request, auth.projectId);

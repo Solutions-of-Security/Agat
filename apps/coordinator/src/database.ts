@@ -2851,6 +2851,8 @@ export class AgatStore {
       WHERE type = 'approval.decision.recorded';
       CREATE INDEX IF NOT EXISTS idx_pack_decisions_project ON events(project_id, id)
       WHERE type = '${PACK_DECISION}';
+      CREATE INDEX IF NOT EXISTS idx_pack_status_project ON events(project_id, id)
+      WHERE type IN ('${PACK_DECISION}', 'process.pack.activated');
     `);
     const runColumns = this.db.prepare("PRAGMA table_info(runs)").all() as Row[];
     if (!runColumns.some((column) => column.name === "result_destination")) {

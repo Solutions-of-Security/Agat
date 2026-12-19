@@ -252,6 +252,7 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
           <button type="button" className="button button--primary" disabled={busy || !scenarioStartAllowed(preview?.preflight ?? null, startMode)} onClick={() => void startExample()}>{startMode === "queue" ? "Поставить пример в очередь" : "Запустить пример"}</button>
         </div>
       </section> : null}
+    {installation && pack.version === 1 ? <p><a href="#evals?release=internal-report" onClick={recover}>Согласование и публикация учебного пакета</a></p> : null}
     {history.length ? <details className="process-pack__history"><summary>История установок ({history.length})</summary><ul>{history.map(entry => <li key={entry.installation.version}>
       <strong>v{entry.installation.version} · {entry.manifest.name}</strong><p>{entry.installation.model} · {new Date(entry.installation.installedAt).toLocaleString("ru-RU")}</p>
       <small>Manifest SHA-256: <code>{entry.installation.manifestSha256}</code></small><p><a href={`#processes?processId=${encodeURIComponent(entry.installation.processId)}&tab=versions`} onClick={recover}>Версия процесса v{entry.installation.processVersion}</a></p>

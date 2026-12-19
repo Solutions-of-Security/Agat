@@ -999,6 +999,7 @@ export default function App() {
           {activeView === "evals" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем оценку качества</strong></div>}>
               <EvalsPage
+                key={JSON.stringify([currentProjectId,user?.subject,user?.authenticationMode,user?.roles,user?.scopes])}
                 projectId={currentProjectId}
                 agents={overview.agents}
                 models={overview.models}
