@@ -70,6 +70,7 @@ import { getInternalReportPack, internalReportGraph, validateProcessPackInput, p
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
@@ -2848,6 +2849,8 @@ export class AgatStore {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
       WHERE type = 'approval.decision.recorded';
+      CREATE INDEX IF NOT EXISTS idx_pack_decisions_project ON events(project_id, id)
+      WHERE type = '${PACK_DECISION}';
     `);
     const runColumns = this.db.prepare("PRAGMA table_info(runs)").all() as Row[];
     if (!runColumns.some((column) => column.name === "result_destination")) {
@@ -4321,7 +4324,17 @@ export class AgatStore {
           timestamp,
         );
       }
+      this.invalidatePackPolicySnapshots();
     });
+  }
+
+  // Tenants can read global settings but cannot lock their rows.
+  // Invalidate repeatable-read snapshots at the global writer instead.
+  // Only installed projects participate, without changing selection or revision.
+  private invalidatePackPolicySnapshots() {
+    if (this.db.dialect === "postgresql") this.db.prepare(
+      "UPDATE process_pack_installations SET installation_json=installation_json WHERE pack_id='internal-report'"
+    ).run();
   }
 
   getModelRouterPolicy(): ModelRouterPolicy {
@@ -4334,12 +4347,15 @@ export class AgatStore {
   updateModelRouterPolicy(input: Partial<ModelRouterPolicy>): ModelRouterPolicy {
     const policy = normalizeModelRouterPolicy({ ...this.getModelRouterPolicy(), ...input });
     const timestamp = nowIso();
-    this.db.prepare(`
-      INSERT INTO settings(key, value, updated_at) VALUES ('model_router_policy', ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `).run(JSON.stringify(policy), timestamp);
-    this.addEvent(null, null, null, "info", "model_router.policy.updated", "Политика Model Router обновлена", {
-      policy,
+    this.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO settings(key, value, updated_at) VALUES ('model_router_policy', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `).run(JSON.stringify(policy), timestamp);
+      this.invalidatePackPolicySnapshots();
+      this.addEvent(null, null, null, "info", "model_router.policy.updated", "Политика Model Router обновлена", {
+        policy,
+      });
     });
     return policy;
   }
@@ -18849,7 +18865,7 @@ export class AgatStore {
     lastOutput: string | null,
   ): boolean {
     const instance = this.db.prepare(`
-      SELECT id, run_id, status, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
+      SELECT id, run_id, process_id, status, graph_json, loop_counts_json, transition_count, replay_mode, replay_of_instance_id,
              sanitization_files_json IS NOT NULL AS has_prepared_files
       FROM process_instances WHERE id = ?
     `).get(instanceId) as Row | undefined;
@@ -18864,7 +18880,7 @@ export class AgatStore {
     const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
     const loopCounts = parseJson<Record<string, number>>(instance.loop_counts_json, {});
     const runId = String(instance.run_id);
-    const run = this.db.prepare("SELECT input, artifact_path, result_destination FROM runs WHERE id = ?").get(runId) as Row;
+    const run = this.db.prepare("SELECT input, artifact_path, result_destination, project_id FROM runs WHERE id = ?").get(runId) as Row;
     const problem = this.storedContractFailure(runId, graph, String(run.input));
     if (problem) {
       this.failProcessInstance(instanceId, runId, problem);
@@ -19175,6 +19191,18 @@ export class AgatStore {
             // stage. Attach it to the run, never synthesize a stage or
             // export untouched start-form input on an empty path.
             this.persistFinalResultArtifact({id: null, run_id: runId, artifact_path: run.artifact_path ?? ""}, lastOutput);
+          }
+        }
+        if (this.db.dialect === "postgresql") {
+          // A later completion supersedes the release receipt. Invalidate
+          // concurrent repeatable-read snapshots of the active example
+          // even when this run did not exist when their snapshot began.
+          const row = this.db.prepare("SELECT installation_json FROM process_pack_installations WHERE project_id=? AND pack_id='internal-report'")
+            .get(String(run.project_id));
+          const active = row && parseJson<ProcessPackInstallation | null>(row.installation_json, null);
+          if (active?.version === 1 && active.processId === instance.process_id) {
+            this.db.prepare(`UPDATE process_pack_installations SET installation_json=installation_json
+              WHERE project_id=? AND pack_id='internal-report' AND installation_json=?`).run(String(run.project_id), String(row!.installation_json));
           }
         }
         this.addEvent(runId, null, null, "info", "process.instance.completed", "Процесс завершён", {
@@ -20495,7 +20523,9 @@ export class AgatStore {
       level: String(row.level),
       type: String(row.type),
       message: String(row.message),
-      data: parseJson<Record<string, unknown> | null>(row.data_json, null),
+      // The general feed is also visible to viewers. Requests and actor
+      // bindings stay in the internal ledger read by the decision service.
+      data: row.type === PACK_DECISION ? null : parseJson<Record<string, unknown> | null>(row.data_json, null),
       createdAt: String(row.created_at),
     };
   }
@@ -20536,7 +20566,7 @@ export class AgatStore {
     const actor = identityAudit(currentLocalIdentity());
     const initiator = runId ? this.runIdentityGuard?.runAudit(runId) : undefined;
     if (actor || initiator) data = { ...data, ...(actor ? { identityActor: actor } : {}), ...(initiator ? { initiator } : {}) };
-    const createdAt = nowIso();
+    const createdAt = type === PACK_DECISION && typeof data?.decidedAt === "string" ? data.decidedAt : nowIso();
     let projectId = "global";
     if (runId) {
       if (typeof run?.project_id === "string") projectId = run.project_id;
@@ -20579,6 +20609,16 @@ export class AgatStore {
   // A caught failure inside an outer transaction must still roll back.
   packWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
+  packDecisionRead<T>(read: () => T): T { return this.readSnapshot("Pack decision", read); }
+
+  // A decision reads multiple mutable records (including human scores). A
+  // project row lock alone does not give those reads a consistent snapshot.
+  // Do not silently join a caller's older or weaker transaction.
+  packDecisionWrite<T>(callback: () => T): T {
+    if (this.transactionDepth) throw new Error("Решение о выпуске требует отдельной транзакции");
+    return this.transaction(callback, "repeatable_write");
+  }
+
   // On PostgreSQL the server keeps a stable snapshot without locking all
   // document rows while the coordinator is assembling a multi-query response.
   private readSnapshot<T>(label: string, read: () => T): T {
@@ -20604,7 +20644,7 @@ export class AgatStore {
     }
   }
 
-  private transaction<T>(callback: () => T, isolation: "default" | "read_committed" = "default"): T {
+  private transaction<T>(callback: () => T, isolation: "default" | "read_committed" | "repeatable_write" = "default"): T {
     const freshReads = isolation === "read_committed" && this.stateStoreDriver === "postgresql";
     if (this.transactionDepth > 0) {
       if (this.transactionFailure) throw this.transactionFailure;
@@ -20618,7 +20658,9 @@ export class AgatStore {
     // marker disappears on automatic rollback, before a nested write can run.
     const legacy = this.db instanceof DatabaseSync && typeof this.db.isTransaction !== "boolean";
     if (legacy) this.db.exec("CREATE TEMP TABLE IF NOT EXISTS agat_transaction_guard(active INTEGER); DELETE FROM agat_transaction_guard;");
-    this.db.exec(freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
+    const stableWrite = isolation === "repeatable_write" && this.stateStoreDriver === "postgresql";
+    this.db.exec(stableWrite ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE"
+      : freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
     this.transactionDepth = 1;
     this.transactionProcessSpans.clear();
     let committing = false;

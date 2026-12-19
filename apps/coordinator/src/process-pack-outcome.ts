@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { AgatStore } from "./database.js";
 import { reportRubric } from "./internal-report-rubric.js";
@@ -27,12 +28,34 @@ function parse(value: unknown) {
 // The download path validates the bytes against the stored size and digest.
 // It may fill a cache, so do this before taking a lock, then compare the
 // receipt again in the write transaction.
-export function packOutcomeAvailable(store: AgatStore, project: string, receipt: PackOutcome | null): boolean {
-  if (receipt?.status !== "recorded") return false;
+export function preparePackFile(store: AgatStore, project: string, receipt: PackOutcome | null) {
+  if (receipt?.status !== "recorded") return null;
   try {
     const download = store.getArtifactDownload(receipt.artifactId, project);
-    return download?.artifact.sha256 === receipt.artifactSha256 && download.artifact.runId === receipt.runId;
-  } catch { return false; }
+    if (!download || download.artifact.id !== receipt.artifactId || download.artifact.runId !== receipt.runId
+      || download.artifact.sha256 !== receipt.artifactSha256) return null;
+    const {filePath, artifact:{sizeBytes}} = download;
+    if (typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > 800_000) return null;
+    const path = fs.realpathSync(filePath);
+    return () => {
+      try {
+        // This second check cannot refill the cache or perform network I/O.
+        if (fs.realpathSync(filePath) !== path) return false;
+        const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile() || stat.size !== sizeBytes) return false;
+          const bytes = Buffer.alloc(sizeBytes + 1);
+          return fs.readSync(fd, bytes) === sizeBytes &&
+            createHash("sha256").update(bytes.subarray(0,sizeBytes)).digest("hex") === receipt.artifactSha256;
+        } finally { fs.closeSync(fd); }
+      } catch { return false; }
+    };
+  } catch { return null; }
+}
+
+export function packOutcomeAvailable(store: AgatStore, project: string, receipt: PackOutcome | null): boolean {
+  return preparePackFile(store, project, receipt)?.() ?? false;
 }
 
 function checkWorker(stage: Row, end: Row, routeEvents: Row[], project: string, entry: ProcessPackHistoryEntry) {

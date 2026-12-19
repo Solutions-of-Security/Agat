@@ -40,6 +40,8 @@ import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { startReportTask } from "../src/business-report-pilot.js";
 import type { AuthContext } from "../src/auth.js";
 import { sampleRun } from "./pack-golden-fixture.js";
+import { decisionFixture } from "./pack-decision-fixture.js";
+import { decidePackRelease, packDecisions, publishedPack } from "../src/process-pack-decisions.js";
 import { packOutcomeAvailable } from "../src/process-pack-outcome.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { reportUsageStart } from "../src/product-usage-store.js";
@@ -3782,6 +3784,168 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       async () => { released.push("database"); },
     ), (error: unknown) => error instanceof AggregateError && error.errors[0] === timeout);
     assert.deepEqual(released, ["worker", "server", "database"]);
+  });
+
+  for (const concurrent of ["scheduler","capacity","router","example"] as const) it("rechecks publication after a concurrent " + concurrent + " change", () => {
+    const project = "pack-publish-" + randomUUID().slice(0,8);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pack-publish-"));
+    const first = store(project + "-first", directory), second = store(project + "-second", directory);
+    const previous = first.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(first.getSetting("global_max_concurrency"));
+    const previousRouter = first.getModelRouterPolicy();
+    let node: string | undefined;
+    try {
+      first.createProject({id:project, name:project, homeRegion:cellRegion, allowedRegions:[cellRegion], residencyDomain:cellResidencyDomain});
+      const context = {runtime:{mode:"database" as const, connected:true}, mcpEnabled:false};
+      const test = decisionFixture(first, {project, model:project, region:cellRegion, residencyDomain:cellResidencyDomain}, context);
+      node = test.golden.node;
+      Object.assign(context, {fleet:first.scenarioFleetReadiness(project)});
+      const waiting = concurrent === "example" ? sampleRun(first,test.golden,{project,context,deferVote:true}) : null;
+      enterPostgresTenantScope(project);
+      const vote = waiting && second.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(waiting);
+      test.advance("draft","verify","review","approve");
+      const publish = test.action("publish");
+      const original = first.packDecisionWrite.bind(first);
+      let overlap = true;
+      first.packDecisionWrite = work => original(() => {
+        if (overlap) {
+          overlap = false;
+          assert.equal(first.db.prepare("SELECT id FROM projects WHERE id=?").get(project)?.id,project);
+          if (concurrent === "scheduler") {
+            runWithPostgresSystemScope(() => second.updateScheduler(previous === "auto" ? "parallel" : "auto",max));
+          } else if (concurrent === "capacity") {
+            runWithPostgresSystemScope(() => second.updateScheduler(previous,max === 1 ? 2 : 1));
+          } else if (concurrent === "router") {
+            runWithPostgresSystemScope(() => second.updateModelRouterPolicy({enabled:!previousRouter.enabled}));
+          } else {
+            assert.ok(vote && typeof vote.id === "string");
+            second.decideApproval(vote.id,true,project);
+          }
+        }
+        return work();
+      });
+      assert.throws(() => test.decide(publish),{status:409});
+      assert.equal(test.view().state.status,"approved");
+      assert.equal(test.view().review,null);
+      assert.equal(publishedPack(second,test.actor,context).status,"unpublished");
+      assert.equal(test.advance("reject").state.total,5);
+    } finally {
+      try {
+        runWithPostgresSystemScope(() => {
+          try {
+            if (concurrent === "scheduler" || concurrent === "capacity") first.updateScheduler(previous,max);
+            if (concurrent === "router") first.updateModelRouterPolicy(previousRouter);
+            if (node) first.db.prepare("UPDATE nodes SET status='offline' WHERE id=?").run(node);
+          } finally { first.close(); second.close(); }
+        });
+      } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+    }
+  });
+
+  it("serializes report decisions across concurrent snapshots and replays responses in the same project", () => {
+    const project = "pack-decisions-" + randomUUID().slice(0,8);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pack-decisions-"));
+    const first = store(project + "-first", directory), second = store(project + "-second", directory);
+    let node: string | undefined;
+    try {
+      first.createProject({id:project, name:project, homeRegion:cellRegion, allowedRegions:[cellRegion], residencyDomain:cellResidencyDomain});
+      const context = {runtime:{mode:"database" as const, connected:true}, mcpEnabled:false};
+      const test = decisionFixture(first, {project, model:project, region:cellRegion, residencyDomain:cellResidencyDomain}, context);
+      node = test.golden.node;
+      Object.assign(context, {fleet:first.scenarioFleetReadiness(project)});
+      enterPostgresTenantScope(project);
+      const winning = test.action("draft"), stale = test.action("draft");
+      const original = first.packDecisionWrite.bind(first);
+      let overlap = true;
+      // Start a real tenant transaction, commit a second coordinator's
+      // decision after the first snapshot, then continue the old writer.
+      first.packDecisionWrite = work => original(() => {
+        if (overlap) {
+          overlap = false;
+          assert.equal(first.db.prepare("SHOW transaction_isolation").get()?.transaction_isolation, "repeatable read");
+          assert.equal(first.db.prepare("SELECT id FROM projects WHERE id=?").get(project)?.id, project);
+          decidePackRelease(second, test.actor, winning, context);
+        }
+        return work();
+      });
+      assert.throws(() => test.decide(stale), {code:"pack_revision", status:409});
+      assert.equal(test.decide(winning).replayed, true);
+      const approved = test.advance("verify", "review", "approve");
+      assert.equal(approved.state.total, 4);
+      assert.equal(approved.state.status, "approved");
+      assert.deepEqual(packDecisions(second, test.actor, context), approved);
+      assert.equal(approved.review?.policySha256, test.preview.policySha256);
+      const publish = test.action("publish");
+      const event = test.decide(publish);
+      assert.equal(event.state.publication?.health,"current");
+      assert.equal(decidePackRelease(second, test.actor, publish, context).replayed,true);
+      const current = publishedPack(second,test.actor,context);
+      assert.equal(current.publication?.revision,event.receipt.revision);
+      const observe = test.action("observe"), rollback = test.action("rollback");
+      let withdraw = true;
+      first.packDecisionWrite = work => original(() => {
+        if (withdraw) {
+          withdraw = false;
+          assert.equal(first.db.prepare("SELECT id FROM projects WHERE id=?").get(project)?.id, project);
+          const retired = decidePackRelease(second,test.actor,rollback,context);
+          assert.equal(retired.state.status,"rolled_back");
+        }
+        return work();
+      });
+      assert.throws(() => test.decide(observe),{code:"pack_revision"});
+      assert.deepEqual(publishedPack(first,test.actor,context),{status:"unpublished",publication:null});
+      assert.equal(test.decide(publish).state.status,"rolled_back");
+      assert.equal(test.view().state.total,6);
+      test.advance("draft","verify","review");
+      const next = getInternalReportPack(2);
+      const target = {version:next.version, manifestSha256:next.manifestSha256};
+      second.installProcessPack(next.id, {...target,model:project,knowledgeCollectionIds:test.golden.installation.knowledgeCollectionIds}, project, context);
+      const approving = test.action("approve");
+      let switchVersion = true;
+      first.packDecisionWrite = work => original(() => {
+        if (switchVersion) {
+          switchVersion = false;
+          assert.equal(first.db.prepare("SELECT id FROM projects WHERE id=?").get(project)?.id, project);
+          second.activateProcessPack(next.id, {...target,expectedActiveManifestSha256:test.candidate.manifestSha256},project,context);
+        }
+        return work();
+      });
+      assert.throws(() => test.decide(approving), {status:409});
+      const pending = packDecisions(second, test.actor, context);
+      assert.equal(pending.state.status,"reviewed");
+      assert.equal(pending.review,null);
+      assert.equal(test.decide(test.action("reject")).state.status,"rejected");
+
+      const selected = {version:1,manifestSha256:test.candidate.manifestSha256};
+      second.activateProcessPack(next.id, {...selected,expectedActiveManifestSha256:target.manifestSha256}, project, context);
+      const candidate = {...selected,candidateSha256:first.previewPackRelease(selected, project, context).candidateSha256!};
+      test.decide({...test.action("draft"),candidate});
+      const input = {...test.command,...candidate};
+      const result = first.evaluatePackRelease(input,project,context);
+      const evidence = {...input,goldenSha256:result.goldenSha256,outcomeSha256:result.preview.outcome?.outcomeSha256};
+      test.decide({...test.action("verify"),evidence});
+      test.decide({...test.action("review"),policySha256:result.preview.policySha256});
+      const nextApproval = test.action("approve");
+      let changeScore = true;
+      first.packDecisionWrite = work => original(() => {
+        if (changeScore) {
+          changeScore = false;
+          assert.equal(first.db.prepare("SELECT id FROM projects WHERE id=?").get(project)?.id, project);
+          assert.ok(second.reviewEvalItem(test.golden.items.reviewer!,{overallScore:100,rationale:"New assessment"},project,"other"));
+        }
+        return work();
+      });
+      assert.throws(() => test.decide(nextApproval), {status:409});
+      assert.equal(test.view().state.status, "reviewed");
+      assert.equal(test.view().review, null);
+    } finally {
+      try {
+        runWithPostgresSystemScope(() => {
+          try { if (node) first.db.prepare("UPDATE nodes SET status='offline' WHERE id=?").run(node); }
+          finally { first.close(); second.close(); }
+        });
+      } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+    }
   });
 
   it("records the accepted example on both replicas and drops a mismatched file receipt", () => {
