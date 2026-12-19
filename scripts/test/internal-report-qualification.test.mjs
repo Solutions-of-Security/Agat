@@ -236,7 +236,11 @@ test("synthetic rubric rejects wrong numbers, percentage-point confusion and abs
   assert.equal(reportRubric(golden).passed, true);
   assert.equal(reportRubric(golden.replace("(−25%)", "(сократилось на 25%)")).passed, true);
   assert.equal(reportRubric(golden.replace("= 4 ч", "= 4.00 ч")).passed, true);
+  assert.equal(reportRubric(golden.replace("−3 п.п.", "−3 процентных пункта")).passed, true);
   for (const text of [golden.replace("= 4", "= 5"), golden.replace("−3 п.п.", "−3%"),
+    golden.replace("−3 п.п.", "−3 процентных балла"), golden.replace("−3 п.п.", "снижение на +3 п.п."),
+    golden.replace("100 заявок", "900 заявок").replace("120 (+20%)", "930 (+20%)"),
+    golden.replace("+20%", "рост на −20%"), golden.replace("−25%", "снижение на +25%"),
     golden.replace("= 4", "= 4.5"), golden.replace("+20%", "+200%"), golden.replace("+20%", "рост на 120%"),
     golden.replace("400 /", "1400 /"), golden.replace("8 / 100", "18 / 100"),
     golden.replace("−25%", "снижение на 125%"), golden.replace("−3 п.п.", "снижение на 13 п.п."),

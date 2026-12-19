@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import type { AgatStore } from "./database.js";
 import { getInternalReportPack, type ProcessPackHistoryEntry } from "./process-packs.js";
+import { reportEvaluationStamp } from "./process-pack-receipts.js";
 import { releaseTarget, type ReleasePreview, type ReleaseTarget } from "./process-pack-release.js";
 import { parseStrictJsonText } from "./strict-json.js";
 import type { DatabaseValue, SyncDatabase } from "./sync-database.js";
@@ -34,14 +35,6 @@ export function packGoldenInput(raw: unknown): PackGoldenInput {
   }
   if (Object.keys(raw.experiments).length !== roles.length || new Set(Object.values(experiments)).size !== roles.length) throw invalid();
   return { ...target, candidateSha256: raw.candidateSha256, experiments };
-}
-
-// Bind the terminal worker response to the exact attempt. Historic
-// experiments remain readable, but cannot certify a new release.
-export function reportEvaluationStamp(stage: State, outputSha256: string, metrics: string, model: unknown): string {
-  return digest(["report.completion.v1", stage.project_id, stage.run_id, stage.id, stage.lease_id,
-    stage.node_id, stage.attempt, stage.agent_id, stage.agent_snapshot_json, stage.routing_json,
-    stage.stage_input, outputSha256, metrics, model]);
 }
 
 function currentKnowledge(raw: unknown, ids: string[], fingerprint: unknown) {

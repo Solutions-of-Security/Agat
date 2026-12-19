@@ -51,3 +51,32 @@ export function goldenFixture(store: AgatStore, options: {
   assert.ok(preview.candidateSha256);
   return { installation, output, node, items, command: {...target, candidateSha256: preview.candidateSha256, experiments} };
 }
+
+export function sampleRun(store: AgatStore, { node, installation }: Pick<ReturnType<typeof goldenFixture>, "node" | "installation">,
+  options: {input?:string; answer?:string; skipSearch?:boolean; model?:string; calls?:number; citations?:string; reject?:boolean;
+    project?:string; context?:import("../src/scenario-preflight.js").ScenarioPreflightContext;
+    beforeLease?:(runId:string)=>void; afterLease?:(runId:string)=>void; deferVote?:boolean; saveOutputs?:boolean} = {}) {
+  const project = options.project ?? "default";
+  const task = store.startProcess(installation.processId, {input: options.input ?? pack.sample.input, startMode:"now",
+    version: installation.processVersion, ...(options.saveOutputs ? {resultDestination:"artifacts" as const, artifactPath:"reports"}
+      : {resultDestination:"history" as const})}, project, options.context);
+  assert.ok(task && typeof task.runId === "string");
+  const {runId} = task;
+  options.beforeLease?.(runId);
+  const summary = "Учебные данные за июль и август 2026. " + pack.sample.expected;
+  for (const role of pack.roles) {
+    const lease = store.leaseNext(node);
+    assert.ok(lease && lease.agent.id === installation.agentIds[role.id]);
+    if (role.id === "researcher") options.afterLease?.(runId);
+    if (!options.skipSearch) store.searchKnowledge(node, lease.leaseId, {queries:[{
+      embeddingModel:pack.defaults.embeddingModel, collectionIds:installation.knowledgeCollectionIds, vector:[1,0]
+    }]});
+    const response = role.id === "reviewer" ? (options.answer ?? summary) + " " + (options.citations ?? "[K5, K6]") :
+      role.responsibility + (role.id === "researcher" ? " [K1/K2]" : " [K3] [K4]");
+    store.completeLease(node, lease.leaseId, response, [], {model:options.model ?? installation.model, modelCalls:options.calls ?? 1});
+  }
+  const vote = store.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(runId);
+  assert.ok(vote && typeof vote.id === "string");
+  if (!options.deferVote) store.decideApproval(vote.id, !options.reject, project);
+  return runId;
+}
