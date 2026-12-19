@@ -2109,6 +2109,8 @@ export function createCoordinatorServer(
         if (url.searchParams.size) throw new HttpError(400,"Параметры политики берутся из текущего проекта");
         const policy = request.method === "GET" ? modelPolicy(store,auth.projectId)
           : setModelPolicy(store,auth.projectId,connectionActor(auth),await readJson<unknown>(request,1024,"unsigned-integer"));
+        response.setHeader("content-location",pathname);
+        response.setHeader("x-agat-project-id",auth.projectId);
         json(response,200,policy);
         return;
       }

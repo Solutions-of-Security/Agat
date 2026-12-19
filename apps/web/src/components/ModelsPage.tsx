@@ -7,6 +7,7 @@ import type {
   NodeModelProfile,
 } from "../types";
 import { ConnectionDirectoryButton } from "./ConnectionDirectory";
+import { ModelPermissionButton } from "./ModelTransferPermission";
 import { ModelConnectionsPanel } from "./ModelConnectionsPanel";
 import { ModelDataPolicies } from "./ModelDataPolicies";
 import { Icon } from "./Icon";
@@ -219,7 +220,7 @@ export function ModelsPage({ canReadConnections, canManageConnections, models, n
         ? <ModelConnectionsPanel onChanged={onChanged} canReadConnections={!!canReadConnections} />
         : canReadConnections && <section className="data-model-policies" aria-labelledby="connection-read-title">
           <div className="connection-bar"><h2 id="connection-read-title">Подключения проекта</h2>
-            <ConnectionDirectoryButton/>
+            <div className="directory-actions"><ConnectionDirectoryButton/><ModelPermissionButton/></div>
           </div>
         </section>}
       <div className="live-source live-source--models">
