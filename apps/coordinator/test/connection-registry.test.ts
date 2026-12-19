@@ -4,6 +4,7 @@ import test, { type TestContext } from "node:test";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
 import { AgatApiClient } from "../src/api-client.js";
+import { normalizeCatalogTools } from "../src/mcp.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
@@ -344,7 +345,10 @@ test("removal preserves even an unused disabled binding and rolls back with the 
   assert.throws(() => store.updateA2ARemote(id,{enabled:true,expectedUpdatedAt:original.updatedAt}), /изменились/);
   assert.equal(store.deleteA2ARemote(id),true);
   assert.deepEqual(read(),disabled);
-  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='a2a.remote.disabled' AND project_id='default'").all().length,1);
+  const events = store.db.prepare("SELECT data_json FROM events WHERE type='a2a.remote.disabled' AND project_id='default'").all();
+  assert.deepEqual(events.map(r=>JSON.parse(String(r.data_json))),[{
+    projectId:"default",remoteId:id,actor:"owner",enabled:false,updatedAt:disabled.updatedAt,
+  }]);
   assert.deepEqual(connectionUsage(store,"default",{kind:"a2a",id,section:"assignments"}),{
     items:[{kind:"model",id:binding.id,name:binding.name,enabled:false,revision:2}],next:null});
   store.updateA2ARemote(id,{enabled:true,expectedUpdatedAt:disabled.updatedAt});
@@ -482,7 +486,7 @@ test("only a project admin can archive an exact revision or restore a local mode
   const missing = await api(admin,"/model-connections/"+other.id+"?revision=1","DELETE");
   assert.equal(missing.status,404);
   assert.doesNotMatch(await missing.text(),/Same name/);
-  const ok = await remove("?revision=1");
+  const ok = await api(token("admin",{preferred_username:"   "}),path+"?revision=1","DELETE");
   assert.equal(ok.status,200);
   assert.deepEqual(await ok.json(),{id:model.id,revision:2,archived:true});
   const stale = await remove("?revision=1");
@@ -502,7 +506,7 @@ test("only a project admin can archive an exact revision or restore a local mode
   assert.equal((await api(admin,path,"PATCH",body)).status,200);
   assert.equal(registry.resolve("alpha",model.reference).revision,3);
   assert.equal(registry.resolve("beta",other.reference).revision,1);
-  assert.equal(registry.summary("alpha").audit.filter(row=>row.action==="retire").length,1);
+  assert.deepEqual(registry.summary("alpha").audit.filter(row=>row.action==="retire").map(row=>row.actor),["subject-admin"]);
 });
 
 test("a local connection with a key cannot fall back to anonymous access on restore", t => {
@@ -527,4 +531,128 @@ test("the directory keeps archive state even when a provider label must be withh
   assert.ok(row.kind==="model" && row.archived && !row.enabled && !row.channelEnabled);
   assert.equal(row.model,null);
   assert.doesNotMatch(JSON.stringify(page),/models:|team|requiresKey/);
+});
+
+test("registration changes roll back with the event, including credentials and settings revisions",t=>{
+  const {store,add,card}=fixture(t);
+  const {mcp,remote}=add("default");
+  const id=String(mcp.id), peer=String(remote.id);
+  store.saveMcpCatalog(id,normalizeCatalogTools("reports",[{name:"read",inputSchema:{type:"object"}}]),600_000,"private");
+  const before=()=>{
+    const select=(table:string)=>store.db.prepare("SELECT * FROM "+table+" WHERE project_id='default' ORDER BY id").all();
+    return {servers:select("mcp_servers"),peers:select("a2a_remotes"),events:select("events"),
+      policies:store.db.prepare("SELECT * FROM mcp_tool_policies WHERE server_id=?").all(id)};
+  };
+  const original=before();
+  store.db.exec(`CREATE TRIGGER connection_audit_failure BEFORE INSERT ON events
+    WHEN NEW.type LIKE 'mcp.server.%' OR NEW.type LIKE 'a2a.remote.%' OR NEW.type='mcp.policy.updated'
+    BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;`);
+  const attempts=[
+    ()=>store.createMcpServer({name:"Changes",namespace:"changes",endpoint:"https://tools.invalid"},"default","operator"),
+    ()=>store.updateMcpServer(id,{enabled:false},"default","operator"),
+    ()=>store.setMcpToolPolicy(id,"read","deny","default","operator"),
+    ()=>store.deleteMcpServer(id,"default",undefined,"operator"),
+    ()=>store.createA2ARemote({agentCardUrl:"https://other.invalid/card",auth:{mode:"none"}},
+      {...card,agentCardUrl:"https://other.invalid/card",interfaceUrl:"https://other.invalid/agent",name:"Other"},"default","operator"),
+    ()=>store.updateA2ARemote(peer,{enabled:false,auth:{mode:"bearer",bearerToken:"rotated-fixture-value"}},"default","operator"),
+    ()=>store.deleteA2ARemote(peer,"default","operator"),
+  ];
+  for(const attempt of attempts) {
+    assert.throws(attempt,/audit unavailable/);
+    assert.deepEqual(before(),original);
+    // Even an enclosing operation that catches the audit error cannot commit.
+    assert.throws(()=>store.atomic(()=>assert.throws(attempt,/audit unavailable/)),/audit unavailable/);
+    assert.deepEqual(before(),original);
+  }
+  store.db.exec("DROP TRIGGER connection_audit_failure");
+  assert.ok(store.getA2ARemoteConnection(peer,"default",true));
+  assert.equal(store.getMcpServerConnection(id,"default")?.enabled,true);
+});
+
+test("registration events identify the operator and the exact version, including deletion",t=>{
+  const {store,card}=fixture(t);
+  const operator="author-"+randomUUID();
+  const project="other";
+  const tools=store.createMcpServer({name:"Review",namespace:"audit",endpoint:"https://tools.invalid/internal"},project,operator);
+  const peer=store.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"bearer",bearerToken:"private-key-value"}},card,project,operator);
+  const id=String(tools.id), remote=String(peer.id);
+  const events=()=>store.db.prepare("SELECT type,data_json FROM events WHERE project_id=? AND (type LIKE 'mcp.server.%' OR type LIKE 'a2a.remote.%') ORDER BY id")
+    .all(project).map(row=>({type:row.type,...JSON.parse(String(row.data_json))}));
+  const editor="editor-"+randomUUID();
+  const changed=store.updateMcpServer(id,{enabled:false},project,editor)!;
+  const disabled=store.updateA2ARemote(remote,{enabled:false},project,editor)!;
+  assert.equal(store.deleteMcpServer(id,project,undefined,"remover"),true);
+  assert.equal(store.deleteA2ARemote(remote,project,"remover"),true);
+  const trail=events();
+  assert.deepEqual(trail.map(r=>[r.type,r.actor,r.serverId??r.remoteId,r.updatedAt,r.enabled,r.settingsRevision]),[
+    ["mcp.server.created",operator,id,tools.updatedAt,true,tools.settingsRevision],
+    ["a2a.remote.created",operator,remote,peer.updatedAt,true,undefined],
+    ["mcp.server.updated",editor,id,changed.updatedAt,false,changed.settingsRevision],
+    ["a2a.remote.updated",editor,remote,disabled.updatedAt,false,undefined],
+    ["mcp.server.deleted","remover",id,changed.updatedAt,undefined,changed.settingsRevision],
+    ["a2a.remote.deleted","remover",remote,disabled.updatedAt,undefined,undefined],
+  ]);
+  assert.notEqual(tools.settingsRevision,changed.settingsRevision);
+  assert.notEqual(peer.updatedAt,disabled.updatedAt);
+  assert.doesNotMatch(JSON.stringify(trail),/private-key|tools\.invalid|secret_blob|auth_blob/);
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE project_id='default' AND type LIKE 'mcp.server.%'").get(),undefined);
+});
+
+test("MCP registration, settings and tool-policy audit use the authenticated actor",async t=>{
+  const {store}=fixture(t);
+  const adminToken=randomUUID();
+  const server=createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port:0,authMode:"legacy",adminToken,
+    modelEndpoints:[],serveWeb:false,oidcEnabled:false,temporalEnabled:false,mcpEnabled:true,a2aEnabled:false,
+    a2aOutboundEnabled:false,sandboxEnabled:false,localWorkerLauncherEnabled:false},store);
+  const base=await listen(server);
+  t.after(()=>close(server));
+  const change=async(path:string,input:object)=>{
+    const result=await fetch(base+"/api/v1/mcp/servers"+path,{method:path?"PATCH":"POST",headers:{
+      "content-type":"application/json","x-agat-admin-token":adminToken,"x-agat-project-id":"default"},
+      body:JSON.stringify({...input,actor:"body-actor"})});
+    const text=await result.text();
+    assert.equal(result.status,path?200:201,text);
+    return JSON.parse(text);
+  };
+  // Keep the server disabled. Only the supplied local catalog is used.
+  const created=await change("",{name:"Reports",namespace:"reports",endpoint:"https://tools.invalid",enabled:false});
+  const updated=await change("/"+created.id,{name:"Daily",expectedSettingsRevision:created.settingsRevision});
+  store.saveMcpCatalog(created.id,normalizeCatalogTools("reports",[{name:"read",inputSchema:{type:"object"}}]),600_000,"private");
+  const changed=await change("/"+created.id+"/tools/read",{policy:"deny"});
+  const events=store.db.prepare(`SELECT type,data_json FROM events WHERE project_id='default'
+    AND type IN ('mcp.server.created','mcp.server.updated','mcp.policy.updated') ORDER BY id`).all();
+  assert.deepEqual(events.map(row=>{
+    const data=JSON.parse(String(row.data_json));
+    assert.equal(data.actor,"local-admin");
+    assert.equal(data.serverId,created.id);
+    return [row.type,data.settingsRevision,data.updatedAt];
+  }),[
+    ["mcp.server.created",created.settingsRevision,created.updatedAt],
+    ["mcp.server.updated",updated.settingsRevision,updated.updatedAt],
+    ["mcp.policy.updated",changed.settingsRevision,changed.updatedAt],
+  ]);
+});
+
+test("model settings and budgets also roll back on a caught audit error",t=>{
+  const {store,bind}=fixture(t);
+  const registry=store.modelConnections;
+  const c=bind("Kept"), owner="owner";
+  registry.limits("default",{budgetMicros:1000,runMicros:500},owner);
+  const snapshot=()=>({
+    rows:store.db.prepare("SELECT * FROM model_connections WHERE project_id='default'").all(),
+    limits:store.db.prepare("SELECT * FROM model_budgets WHERE project_id='default'").all(),
+    events:store.db.prepare("SELECT * FROM model_audit WHERE project_id='default'").all(),
+  });
+  const before=snapshot();
+  store.db.exec(`CREATE TRIGGER model_audit_failure BEFORE INSERT ON model_audit
+    BEGIN SELECT RAISE(ABORT,'model audit unavailable'); END;`);
+  for(const attempt of [
+    ()=>bind("Second"),
+    ()=>registry.limits("default",{budgetMicros:800,runMicros:500},owner),
+    ()=>registry.update("default",c.id,{revision:1,apiKey:"rotated-fixture"},owner),
+    ()=>registry.retire("default",c.id,1,owner),
+  ]) {
+    assert.throws(()=>store.atomic(()=>assert.throws(attempt,/model audit unavailable/)),/model audit unavailable/);
+    assert.deepEqual(snapshot(),before);
+  }
 });

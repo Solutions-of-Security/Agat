@@ -5939,8 +5939,22 @@ export class AgatStore {
     });
   }
 
-  createMcpServer(input: CreateMcpServerInput, projectId = "default"): Record<string, unknown> {
+  createMcpServer(input: CreateMcpServerInput, projectId = "default", actor = "system"): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.guardedWrite(() => {
+      const server = this.registerMcpServer(input,project);
+      const sandbox = server.sandbox as McpServerConnection["sandbox"];
+      this.addEvent(null,null,null,"info","mcp.server.created",`Добавлен MCP-сервер «${server.name}»`,{
+        projectId: project, serverId: server.id, actor: actor.slice(0,200),
+        namespace: server.namespace, transport: server.transport,
+        sandboxProfileSha256: sandbox?.profileSha256 ?? null, defaultPolicy: server.defaultPolicy,
+        settingsRevision: server.settingsRevision, enabled: server.enabled, updatedAt: server.updatedAt,
+      });
+      return server;
+    },"read_committed");
+  }
+
+  private registerMcpServer(input: CreateMcpServerInput, project: string): Record<string, unknown> {
     const normalized = normalizeMcpServerInput(input);
     if (normalized.credentialId) {
       this.assertMcpCredentialBinding(normalized.credentialId, normalized.namespace, project, normalized.transport !== "http");
@@ -5987,19 +6001,23 @@ export class AgatStore {
       }
       throw error;
     }
-    this.addEvent(null, null, null, "info", "mcp.server.created", `Добавлен MCP-сервер «${normalized.name}»`, {
-      projectId: project,
-      serverId: id,
-      namespace: normalized.namespace,
-      transport: normalized.transport,
-      sandboxProfileSha256: normalized.sandbox?.profileSha256 ?? null,
-      defaultPolicy: normalized.defaultPolicy,
-    });
     return this.listMcpServers(project).find((server) => server.id === id)!;
   }
 
-  updateMcpServer(id: string, input: UpdateMcpServerInput, projectId = "default"): Record<string, unknown> | null {
+  updateMcpServer(id: string, input: UpdateMcpServerInput, projectId = "default", actor = "system"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
+    // A standalone PATCH rechecks the previous timestamp after another writer
+    // commits. Nested callers retain the isolation of their outer transaction.
+    try {
+      return this.guardedWrite(() => this.editMcpServer(id,input,project,actor),
+        this.transactionDepth ? "default" : "read_committed");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "40001") throw new McpSettingsConflict();
+      throw error;
+    }
+  }
+
+  private editMcpServer(id: string, input: UpdateMcpServerInput, project: string, actor: string) {
     const current = this.getMcpServerConnection(id, project);
     if (!current) return null;
     if (input.expectedSettingsRevision !== undefined && input.expectedSettingsRevision !== current.settingsRevision) {
@@ -6075,14 +6093,17 @@ export class AgatStore {
       }
       throw error;
     }
+    const server = this.listMcpServers(project).find(candidate=>candidate.id===id)!;
     this.addEvent(null, null, null, "info", "mcp.server.updated", `Обновлён MCP-сервер «${normalized.name}»`, {
+      actor: actor.slice(0,200),
+      settingsRevision: server.settingsRevision, enabled: server.enabled, updatedAt: server.updatedAt,
       projectId: project,
       serverId: id,
       transport: normalized.transport,
       sandboxProfileSha256: normalized.sandbox?.profileSha256 ?? null,
       catalogReset: resetCatalog,
     });
-    return this.listMcpServers(project).find((server) => server.id === id) ?? null;
+    return server;
   }
 
   deleteMcpServer(id: string, projectId = "default", expectedRevision?: string, actor = "system"): boolean {
@@ -6104,13 +6125,18 @@ export class AgatStore {
       const audit = { projectId: project, serverId: id, actor: actor.slice(0, 200) };
       if (this.db.prepare(`SELECT id ${where} LIMIT 1`).get(project, id)) {
         if (Number(server.enabled)) {
+          const updatedAt = connectionRevisionTime(String(server.updated_at));
           this.db.prepare("UPDATE mcp_servers SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
-            .run(connectionRevisionTime(String(server.updated_at)), id, project);
-          this.addEvent(null, null, null, "warn", "mcp.server.disabled", "MCP-сервер отключён с сохранением истории вызовов", audit);
+            .run(updatedAt, id, project);
+          this.addEvent(null, null, null, "warn", "mcp.server.disabled", "MCP-сервер отключён с сохранением истории вызовов", {
+            ...audit, enabled: false, updatedAt, settingsRevision: mcpSettingsRevision({...server,enabled:0}),
+          });
         }
       } else {
         this.db.prepare("DELETE FROM mcp_servers WHERE id = ? AND project_id = ?").run(id, project);
-        this.addEvent(null, null, null, "warn", "mcp.server.deleted", "MCP-сервер удалён", audit);
+        this.addEvent(null, null, null, "warn", "mcp.server.deleted", "MCP-сервер удалён", {
+          ...audit, updatedAt: server.updated_at, settingsRevision: mcpSettingsRevision(server),
+        });
       }
       return true;
     }, "read_committed");
@@ -6121,9 +6147,10 @@ export class AgatStore {
     toolName: string,
     policy: McpToolPolicy,
     projectId = "default",
+    actor = "system",
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.guardedWrite(() => {
       const server = this.getMcpServerConnection(serverId, project);
       if (!server) return null;
       if (!server.catalog.some((tool) => tool.name === toolName)) throw new Error("MCP-инструмент не найден в каталоге");
@@ -6138,7 +6165,8 @@ export class AgatStore {
         ON CONFLICT(server_id, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at
       `).run(serverId, toolName, policy, timestamp);
       this.addEvent(null, null, null, "info", "mcp.policy.updated", `Policy ${server.namespace}.${toolName}: ${policy}`, {
-        projectId: project, serverId, toolName, policy,
+        projectId: project, serverId, toolName, policy, actor: actor.slice(0,200),
+        settingsRevision: server.settingsRevision, enabled: server.enabled, updatedAt: timestamp,
       });
       return this.listMcpServers(project).find((candidate) => candidate.id === serverId) ?? null;
     });
@@ -7885,24 +7913,16 @@ export class AgatStore {
 
   createA2ARemote(
     input: CreateA2ARemoteInput,
-    discovered: {
-      name: string;
-      description: string;
-      agentCardUrl: string;
-      interfaceUrl: string;
-      protocolVersion: string;
-      tenant: string | null;
-      skillId: string;
-      skillName: string;
-      inputModes: string[];
-      outputModes: string[];
-      capabilities: A2ARemoteConnection["capabilities"];
-      cardSha256: string;
-    },
+    discovered: import("./a2a-transport.js").DiscoveredA2ARemote,
     projectId = "default",
     actor = "system",
   ): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.guardedWrite(() => this.insertA2ARemote(input,discovered,project,actor));
+  }
+
+  private insertA2ARemote(input: CreateA2ARemoteInput, discovered: import("./a2a-transport.js").DiscoveredA2ARemote,
+    project: string, actor: string) {
     const auth = this.normalizeA2ARemoteAuth(input.auth);
     const id = randomUUID();
     const timestamp = nowIso();
@@ -7951,6 +7971,7 @@ export class AgatStore {
     this.addEvent(null, null, null, "info", "a2a.remote.created", `Добавлен outbound A2A peer «${name}»`, {
       projectId: project,
       remoteId: id,
+      updatedAt: timestamp, enabled: input.enabled !== false,
       agentCardOrigin: new URL(discovered.agentCardUrl).origin,
       interfaceOrigin: new URL(discovered.interfaceUrl).origin,
       skillId: discovered.skillId,
@@ -8006,6 +8027,7 @@ export class AgatStore {
     this.addEvent(null, null, null, "info", "a2a.remote.updated", `Обновлён outbound A2A peer «${current.name}»`, {
       projectId: project,
       remoteId: id,
+      updatedAt: timestamp, enabled: Boolean(input.enabled ?? current.enabled),
       authMode: auth.mode,
       tokenEndpointOrigin: auth.mode === "oauth2_token_exchange" ? new URL(auth.tokenUrl!).origin : null,
       oauthAudience: auth.mode === "oauth2_token_exchange" ? auth.audience ?? null : null,
@@ -8028,17 +8050,18 @@ export class AgatStore {
         .get(project, id);
       if (used || this.modelConnections.hasRemoteBinding(project, id)) {
         if (Number(remote.enabled)) {
+          const updatedAt = connectionRevisionTime(String(remote.updated_at));
           this.db.prepare("UPDATE a2a_remotes SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
-            .run(connectionRevisionTime(String(remote.updated_at)), id, project);
+            .run(updatedAt, id, project);
           this.addEvent(null, null, null, "warn", "a2a.remote.disabled", "Агент A2A отключён с сохранением связей и истории", {
-            projectId: project, remoteId: id, actor: actor.slice(0, 200),
+            projectId: project, remoteId: id, actor: actor.slice(0, 200), updatedAt, enabled: false,
           });
         }
         return true;
       }
       this.db.prepare("DELETE FROM a2a_remotes WHERE id = ? AND project_id = ?").run(id, project);
       this.addEvent(null, null, null, "warn", "a2a.remote.deleted", `Удалён outbound A2A peer «${remote.name}»`, {
-        projectId: project, remoteId: id, actor: actor.slice(0, 200),
+        projectId: project, remoteId: id, actor: actor.slice(0, 200), updatedAt: remote.updated_at,
       });
       return true;
     }, "read_committed");
@@ -20770,6 +20793,10 @@ export class AgatStore {
   }
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
+
+  // Registration and setting limits need an atomic audit, but do not depend
+  // on refreshing the snapshot after a lock. Preserve the caller's isolation.
+  modelSettingsWrite<T>(callback: () => T): T { return this.guardedWrite(callback); }
 
   // A budget lock may wait for another replica to commit its reservation.
   // Its next statement must read the newly committed total.

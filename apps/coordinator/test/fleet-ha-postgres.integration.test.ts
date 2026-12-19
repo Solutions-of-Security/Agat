@@ -22,7 +22,7 @@ import { unzipSync, zipSync } from "fflate";
 import { KNOWLEDGE_DOCX_MEDIA_TYPE, KNOWLEDGE_MAX_FILE_BYTES } from "../src/knowledge-files.js";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
 
-import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
+import { AgatStore, McpSettingsConflict, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
@@ -3055,6 +3055,76 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       await Promise.all(children.map(child => child.stop()));
       if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
       first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
+  it("audits connection settings in the same transaction across replicas", t => {
+    const project = "audit-" + randomUUID().slice(0,8), key = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-audit-"));
+    const first = new AgatStore(":postgresql:", {...storeOptions(project+"-a",dir),credentialsKey:key,modelEndpoints:["http://127.0.0.1:11434"]});
+    const second = new AgatStore(":postgresql:", {...storeOptions(project+"-b",dir),credentialsKey:key});
+    try {
+      first.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const events = () => second.db.prepare(`SELECT type,data_json FROM events WHERE project_id=?
+        AND type IN ('mcp.server.created','mcp.server.updated','a2a.remote.created','a2a.remote.updated') ORDER BY id`)
+        .all(project).map(row=>({type:row.type,...JSON.parse(String(row.data_json))}));
+      const snapshot = () => ({mcp:second.listMcpServers(project),a2a:second.listA2ARemotes(project),audit:events()});
+      const tool = () => first.createMcpServer({name:"Tool",namespace:"reports",endpoint:"https://tools.invalid"},project,"builder");
+      const card = {name:"Peer",description:"Audit",agentCardUrl:"https://peer.invalid/card",interfaceUrl:"https://peer.invalid/a2a",
+        protocolVersion:"1.0",tenant:null,skillId:"check",skillName:"Check",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"e".repeat(64)};
+      const remote = () => first.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"none"}},card,project,"builder");
+      const prepare = first.db.prepare.bind(first.db);
+      let rejectEvent = true;
+      // Fail just this writer. No triggers or other changes to a shared database.
+      const hook = t.mock.method(first.db,"prepare",(sql:string)=>{
+        if (rejectEvent && /INSERT INTO events\(/.test(sql)) throw new Error("event unavailable");
+        return prepare(sql);
+      });
+      const empty = snapshot();
+      for (const create of [tool,remote]) {
+        assert.throws(create,/event unavailable/);
+        assert.deepEqual(snapshot(),empty);
+      }
+      rejectEvent = false;
+      const server = tool(), peer = remote();
+      const before = snapshot();
+      const editTool = () => first.updateMcpServer(String(server.id),{enabled:false},project,"editor")!;
+      const editPeer = () => first.updateA2ARemote(String(peer.id),{enabled:false},project,"editor")!;
+      rejectEvent = true;
+      for (const update of [editTool,editPeer]) {
+        assert.throws(update,/event unavailable/);
+        assert.deepEqual(snapshot(),before);
+      }
+      hook.mock.restore();
+      // Registration and limits must also work inside a stronger snapshot.
+      first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{budgetMicros:1000,runMicros:100},"owner");
+        first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Local",model:"fixture"},"owner");
+      });
+      assert.equal(second.modelConnections.summary(project).audit.length,2);
+      const changed = editTool(), disabled = editPeer();
+      assert.deepEqual(events().map(e=>[e.actor,e.enabled,e.settingsRevision??e.updatedAt]),[
+        ["builder",true,server.settingsRevision],["builder",true,peer.updatedAt],
+        ["editor",false,changed.settingsRevision],["editor",false,disabled.updatedAt],
+      ]);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        const id=String(server.id);
+        const original=first.getMcpServerConnection(id,project)!;
+        const patch={expectedSettingsRevision:original.settingsRevision};
+        second.updateMcpServer(id,{...patch,name:"Accepted"},project,"accepted");
+        first.updateMcpServer(id,{...patch,name:"Outdated"},project,"outdated");
+      }),McpSettingsConflict);
+      assert.equal(second.getMcpServerConnection(String(server.id),project)?.name,"Accepted");
+      assert.deepEqual(events().slice(4).map(e=>e.actor),["accepted"]);
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope("default");
+        assert.deepEqual(events(),[]);
+      });
+    } finally {
+      first.close(); second.close();
+      fs.rmSync(dir,{recursive:true,force:true});
     }
   });
 

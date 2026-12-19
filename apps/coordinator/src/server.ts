@@ -433,6 +433,10 @@ function parseSchedulerMode(value: unknown): SchedulerMode {
   throw new HttpError(400, "Неизвестный режим планировщика");
 }
 
+function connectionActor(auth: AuthContext) {
+  return auth.username.trim() || auth.subject;
+}
+
 function routeParam(pathname: string, pattern: RegExp): string | null {
   const match = pattern.exec(pathname);
   return match?.[1] ? decodeURIComponent(match[1]) : null;
@@ -1564,7 +1568,7 @@ export function createCoordinatorServer(
           }
         }
         const discovered = await discoverA2ARemote(body.agentCardUrl, body.skillId, a2aOutboundPolicy);
-        json(response, 201, store.createA2ARemote(body, discovered, auth.projectId, auth.username));
+        json(response, 201, store.createA2ARemote(body, discovered, auth.projectId, connectionActor(auth)));
         return;
       }
 
@@ -1690,7 +1694,7 @@ export function createCoordinatorServer(
             await validateA2AOutboundTarget(body.auth.tokenUrl, a2aOutboundPolicy);
           }
         }
-        const updated = store.updateA2ARemote(manageA2ARemoteId, body, auth.projectId, auth.username);
+        const updated = store.updateA2ARemote(manageA2ARemoteId, body, auth.projectId, connectionActor(auth));
         if (!updated) throw new HttpError(404, "Outbound A2A peer не найден");
         json(response, 200, updated);
         return;
@@ -1699,7 +1703,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const revisions = url.searchParams.getAll("expectedUpdatedAt");
         if (revisions.length > 1) throw new HttpError(400, "Передайте одну версию регистрации A2A");
-        if (!store.deleteA2ARemote(manageA2ARemoteId, auth.projectId, auth.username, revisions[0])) {
+        if (!store.deleteA2ARemote(manageA2ARemoteId, auth.projectId, connectionActor(auth), revisions[0])) {
           throw new HttpError(404, "Outbound A2A peer не найден");
         }
         noContent(response);
@@ -1911,7 +1915,7 @@ export function createCoordinatorServer(
         if ((body.transport && body.transport !== "http") || body.sandbox) {
           if (!hasInstallationAdminAccess(auth)) throw new HttpError(403, "Изолированные MCP tools может настраивать только администратор установки");
         }
-        json(response, 201, await mcpGateway.createServer(body, auth.projectId));
+        json(response, 201, await mcpGateway.createServer(body, auth.projectId, connectionActor(auth)));
         return;
       }
 
@@ -1937,6 +1941,7 @@ export function createCoordinatorServer(
           decodeURIComponent(mcpToolPolicyMatch[2]),
           body.policy,
           auth.projectId,
+          connectionActor(auth),
         );
         if (!updated) throw new HttpError(404, "MCP-сервер не найден");
         json(response, 200, updated);
@@ -1953,7 +1958,7 @@ export function createCoordinatorServer(
           && !hasInstallationAdminAccess(auth)) {
           throw new HttpError(403, "Изолированные MCP tools может настраивать только администратор установки");
         }
-        const updated = mcpGateway.updateServer(mcpServerId, body, auth.projectId);
+        const updated = mcpGateway.updateServer(mcpServerId, body, auth.projectId, connectionActor(auth));
         if (!updated) throw new HttpError(404, "MCP-сервер не найден");
         json(response, 200, updated);
         return;
@@ -1969,7 +1974,7 @@ export function createCoordinatorServer(
         if (revisions.length > 1 || revisions.length === 1 && revisions[0] !== current.removalRevision) {
           throw new McpSettingsConflict();
         }
-        if (!mcpGateway.deleteServer(mcpServerId, auth.projectId, String(current.removalRevision), auth.username)) {
+        if (!mcpGateway.deleteServer(mcpServerId, auth.projectId, String(current.removalRevision), connectionActor(auth))) {
           throw new HttpError(404, "MCP-сервер не найден");
         }
         noContent(response);
@@ -2126,20 +2131,20 @@ export function createCoordinatorServer(
       if (pathname === "/api/v1/model-connections" && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
-        json(response, 201, store.modelConnections.create(auth.projectId,body,auth.username));
+        json(response, 201, store.modelConnections.create(auth.projectId,body,connectionActor(auth)));
         return;
       }
       const settlementCall = routeParam(pathname, /^\/api\/v1\/model-calls\/([^/]+)\/settlement$/);
       if (settlementCall && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<unknown>(request, 4096, "unsigned-integer");
-        json(response, 200, reconcileModelCall(store, auth.projectId, settlementCall, body, auth.username));
+        json(response, 200, reconcileModelCall(store, auth.projectId, settlementCall, body, connectionActor(auth)));
         return;
       }
       if (pathname === "/api/v1/model-budgets" && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
-        json(response, 200, store.modelConnections.limits(auth.projectId,body,auth.username));
+        json(response, 200, store.modelConnections.limits(auth.projectId,body,connectionActor(auth)));
         return;
       }
       const connectionId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)$/);
@@ -2149,7 +2154,7 @@ export function createCoordinatorServer(
         if (url.searchParams.size !== 1 || !raw || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
           throw new HttpError(400, "Укажите текущую версию подключения");
         }
-        const result = store.modelConnections.retire(auth.projectId,connectionId,Number(raw),auth.username);
+        const result = store.modelConnections.retire(auth.projectId,connectionId,Number(raw),connectionActor(auth));
         if (!result) throw new HttpError(404, "Подключение проекта не найдено");
         json(response, 200, result);
         return;
@@ -2158,7 +2163,7 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
         if (body?.restore && url.searchParams.size) throw new HttpError(400, "Восстановление не принимает параметры запроса");
-        json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,auth.username));
+        json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,connectionActor(auth)));
         return;
       }
       const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog$/);

@@ -165,7 +165,7 @@ export class ModelConnections {
   }
   limits(project: string, body: Fields, actor: string) {
     const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
-    this.store.atomic(()=>{
+    this.store.modelSettingsWrite(()=>{
       this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
         ON CONFLICT(project_id) DO UPDATE SET budget_micros=excluded.budget_micros, run_micros=excluded.run_micros`).run(project,budget,run);
       this.audit(project,actor,"limits",project,0);
@@ -202,7 +202,7 @@ export class ModelConnections {
       inputMicros: local || a2a ? 0 : integer(body.inputMicros,1,1000000),
       outputMicros: local || a2a ? 0 : integer(body.outputMicros,1,1000000) };
     const id = randomUUID();
-    return this.store.atomic(()=>{
+    return this.store.modelSettingsWrite(()=>{
       if (config.provider === "a2a") {
         this.lockRegistration(project,config.model);
         const remote = requireA2AAgent(this.store,project,config);
