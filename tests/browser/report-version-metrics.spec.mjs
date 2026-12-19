@@ -39,6 +39,10 @@ async function open(page,{store,base}) {
   const collection=store.createKnowledgeCollection({name:"Example",embeddingModel:pack.defaults.embeddingModel});
   store.installProcessPack(pack.id,{version:4,manifestSha256:pack.manifestSha256,model:pack.defaults.model,
     knowledgeCollectionIds:[collection.id]});
+  return showUsage(page,base);
+}
+
+async function showUsage(page,base) {
   await page.goto(base+"/#processes?packId=internal-report");
   const dialog=page.getByRole("dialog",{name:"Новый процесс"});
   await dialog.getByText("От начала до принятия",{exact:true}).click();
@@ -142,4 +146,89 @@ test("approval rejections use decisions as denominator and show missing outcomes
   await expect(four.getByRole("listitem").filter({hasText:"Нужны дополнительные данные"})).toHaveText("Нужны дополнительные данные 1");
   expect(await panel.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
   await four.locator(".report-operations__groups").screenshot({path:info.outputPath("checks-and-approvals.png")});
+});
+
+test("switching versions belongs to the project even in an empty sample",async ({page,recovery},info)=>{
+  const {store,base}=recovery;
+  const first=getInternalReportPack(1), second=getInternalReportPack(2);
+  const install={version:1,manifestSha256:first.manifestSha256};
+  const update={version:2,manifestSha256:second.manifestSha256};
+  const {installation}=store.installProcessPack(first.id,{...install,model:first.defaults.model});
+  store.installProcessPack(second.id,{...update,model:second.defaults.model,knowledgeCollectionIds:installation.knowledgeCollectionIds});
+  const third=getInternalReportPack(3);
+  const latest={version:3,manifestSha256:third.manifestSha256};
+  store.installProcessPack(first.id,{...latest,model:third.defaults.model,knowledgeCollectionIds:installation.knowledgeCollectionIds});
+  for (const [previous,target] of [[install,update],[update,latest],[latest,install]]) {
+    store.activateProcessPack(first.id,{...target,expectedActiveManifestSha256:previous.manifestSha256});
+  }
+  const {calculate,dialog}=await showUsage(page,base);
+  await calculate.click();
+  await expect(dialog).toContainText("нет начатых задач");
+  const section=dialog.getByRole("region",{name:"Изменения пакета в проекте"});
+  await expect(section).toContainText("по всему проекту");
+  await expect(section).toContainText("С v3 на v1 · 1");
+  await expect(section).toContainText("С v1 на v2 · 1");
+  await expect(section).toContainText("С v2 на v3 · 1");
+  const value=label=>section.getByText(label,{exact:true}).locator("..").locator("dd").first();
+  await expect(value("Отзывы публикаций")).toHaveText("0");
+  expect(await section.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await section.screenshot({path:info.outputPath("project-changes.png")});
+  await dialog.getByLabel("Выборка",{exact:true}).selectOption("demo");
+  await expect(section).toHaveCount(0);
+  await calculate.click();
+  await expect(value("Возвраты на более раннюю версию")).toHaveText("1");
+  await expect(value("Обновления до новой версии")).toHaveText("2");
+  store.db.prepare("UPDATE events SET data_json='{}' WHERE type='process.pack.activated'").run();
+  await calculate.click();
+  await expect(value("Возвраты на более раннюю версию")).toHaveText("Нет данных");
+  await expect(value("Отзывы публикаций")).toHaveText("0");
+  await expect(section).toContainText("Часть истории не удалось подтвердить");
+});
+
+test("the project block distinguishes a withdrawn publication from a version switch",async ({page,recovery})=>{
+  sample(recovery.store,4,10);
+  const {calculate,panel,dialog}=await open(page,recovery);
+  const section=dialog.getByRole("region",{name:"Изменения пакета в проекте"});
+  for (const scenario of ["withdrawn","invalid","legacy"]) {
+    await page.route(endpoint,async route=>{
+      const response=await route.fetch();
+      const json=await response.json();
+      if (scenario==="legacy") delete json.projectChanges;
+      else json.projectChanges={switches:[],withdrawals:[{version:1,count:scenario==="withdrawn"?2:-1}]};
+      await route.fulfill({json});
+    },{times:1});
+    await calculate.click();
+    if (scenario==="withdrawn") {
+      await expect(section).toContainText("Версия 1 · 2");
+      await expect(section.getByText("Возвраты на более раннюю версию").locator("..").locator("dd")).toHaveText("0");
+    } else if (scenario==="invalid") {
+      await expect(dialog).toContainText("Повторите расчёт.");
+      await expect(panel).toHaveCount(0);
+      await expect(section).toHaveCount(0);
+    } else {
+      await expect(panel).toBeVisible();
+      await expect(section).toHaveCount(0);
+    }
+  }
+});
+
+test("the v1 runs dialog keeps labels readable for tasks started on another version",async({page,recovery},info)=>{
+  const {store,base}=recovery;
+  const pack=getInternalReportPack(1);
+  store.installProcessPack(pack.id,{version:1,manifestSha256:pack.manifestSha256,model:pack.defaults.model});
+  sample(store,3,15);
+  await page.goto(base+"/#runs");
+  await page.getByRole("button",{name:"Отчёты",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Отчёты по документам"});
+  await dialog.getByText("От начала до принятия",{exact:true}).click();
+  await dialog.getByRole("button",{name:"Рассчитать показатели"}).click();
+  const totals=dialog.getByRole("region",{name:"Результаты наблюдения"});
+  const chart=totals.locator(".report-metrics__summary");
+  await expect(chart.getByText("Начато задач")).toBeVisible();
+  const widths=await chart.locator("dt").evaluateAll(items=>items.map(item=>item.getBoundingClientRect().width));
+  expect(widths).toHaveLength(6);
+  expect(Math.min(...widths)).toBeGreaterThan(90);
+  await expect(totals.getByRole("article",{name:"Версия 3"})).toBeVisible();
+  expect(await dialog.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await chart.screenshot({path:info.outputPath("runs-funnel.png")});
 });

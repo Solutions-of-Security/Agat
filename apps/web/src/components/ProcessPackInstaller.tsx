@@ -10,6 +10,7 @@ import { missingReportSettings, unavailableReportNote } from "../reportSetup";
 import { ReportHandoff, useReportRecovery } from "./ReportHandoff";
 import { useActionDialog } from "./ActionDialog";
 import { ReportMetrics } from "./ReportMetrics";
+import { ReportUsage } from "./ReportUsage";
 import { ReportTaskForm } from "./ReportTaskForm";
 import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
 
@@ -237,8 +238,9 @@ export function ProcessPackInstaller({ roles, canExecute, onClose, onInstalled, 
       </>}
     </div>
     {installation && ownDocuments && !canExecute ? <p>Для запуска отчёта нужен оператор с правом запуска задач.</p> : null}
-    {installation && ownDocuments && (canManage || roles.includes("auditor"))
-      ? <ReportMetrics key={installation.processId} processId={installation.processId} /> : null}
+    {installation && (canManage || roles.includes("auditor")) && (ownDocuments
+      ? <ReportMetrics key={installation.processId} processId={installation.processId} />
+      : <ReportUsage key={installation.processId} />)}
     {installation && canExecute ? ownDocuments
       ? <ReportTaskForm onDraftChange={setHasDraft} key={JSON.stringify([project, installation.processId, installation.manifestSha256])} installation={installation} tracked={selectedIsActive}
           onSubmitting={setSubmitting} onPackChanged={() => setAttempt(value => value + 1)}

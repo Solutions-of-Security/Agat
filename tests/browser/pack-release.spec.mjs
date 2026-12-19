@@ -86,6 +86,18 @@ test("a project reviews and publishes the real teaching example, observes file l
   expect(writes[1].evidence.experiments).toEqual(golden.command.experiments);
   expect(writes.map(row=>row.expectedRevision)).toEqual([null,...view().state.recent.slice(1).reverse().map(row=>row.revision)]);
   expect(writes.every(body=>!("action" in body || "actor" in body || "health" in body))).toBe(true);
+
+  // The teaching installation can be the project's only version.
+  await page.goto(recovery.base+"/#processes?packId=internal-report");
+  const installer=page.getByRole("dialog",{name:"Новый процесс"});
+  await installer.getByText("От начала до принятия",{exact:true}).click();
+  await click(installer,"Рассчитать показатели");
+  const changes=installer.getByRole("region",{name:"Изменения пакета в проекте"});
+  await expect(changes).toContainText("Версия 1 · 1");
+  for (const label of ["Возвраты на более раннюю версию","Обновления до новой версии"]) {
+    await expect(changes.getByText(label).locator("..").locator("dd")).toHaveText("0");
+  }
+  await fits(changes);
 });
 
 test("a lost acknowledgement requires a fresh ledger and a second click cannot submit another publication", async ({page,recovery}) => {
@@ -251,4 +263,37 @@ test("a stale positive publication cannot override the missing review or suppres
   await expect(box).toContainText("Не удалось подтвердить публикацию");
   await expect(box).not.toContainText("Версия и файл подтверждены");
   await expect(box.getByRole("button",{name:"Отозвать публикацию"})).toBeEnabled();
+});
+
+test("an auditor can read the history of v1 without gaining setup or run access",async({page},info)=>{
+  await withForms(page,async({login,store,users,origin,run})=>{
+    const config={...loadConfig(),authMode:"local",deploymentProfile:"lite",localAuthOrigin:origin,allowedOrigins:[origin],
+      adminToken:"",oidcEnabled:false,temporalEnabled:false,mcpEnabled:false,sandboxEnabled:false};
+    const runtime={mode:"database",connected:true};
+    withLocalIdentityScope(()=>{
+      enterLocalIdentity(users.verify(run));
+      decisionFixture(store,{}, {runtime,mcpEnabled:false,deployment:deploymentSnapshot(config,{
+        runtime,localIdentityAvailable:true,localIdentityInitialized:true,
+      })});
+    });
+    const actor=users.createPrincipal({username:"audit-reports",kind:"user",roles:["auditor"],projectIds:["default"]});
+    const key=users.issueCredential(actor.subject,{label:"Read",purpose:"personal",application:"browser",
+      roles:["auditor"],scopes:["read"],projectIds:["default"],expiresAt:new Date(Date.now()+3600000).toISOString()});
+    await page.goto(origin);
+    await login(key.token);
+    await click(page,"Отчёты");
+    const dialog=page.getByRole("dialog",{name:"Отчёты по документам"});
+    await dialog.getByText("От начала до принятия",{exact:true}).click();
+    await click(dialog,"Рассчитать показатели");
+    const changes=dialog.getByRole("region",{name:"Изменения пакета в проекте"});
+    await expect(changes).toBeVisible();
+    await expect(changes.getByText("Отзывы публикаций").locator("..").locator("dd")).toHaveText("0");
+    await expect(dialog.getByLabel("Подготовка первого отчёта")).toHaveCount(0);
+    await expect(dialog.getByRole("link")).toHaveCount(0);
+    await expect(page.getByRole("button",{name:"Новый запуск"})).toHaveCount(0);
+    await fits(dialog);
+    await changes.screenshot({path:info.outputPath("auditor-history.png")});
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+  });
 });

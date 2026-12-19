@@ -62,3 +62,19 @@
   font-size: 14px;
 }
 .report-operations p { font-size: 14px; margin: 3px 0 8px; }
+
+.report-changes { border-top: 1px solid var(--line); margin-top: 18px; font-variant-numeric: tabular-nums; }
+.report-changes .report-usage__rows > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+}
+.report-changes .report-usage__rows .report-changes__versions {
+  grid-column: 1/-1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--muted-strong);
+}
