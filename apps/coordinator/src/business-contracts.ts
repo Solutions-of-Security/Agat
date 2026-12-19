@@ -88,10 +88,16 @@ const receiptFields = new Set([fields, fields.claims.items.properties, fields.ca
   fields.artifactRefs.items.properties].flatMap(Object.keys));
 const receiptRules = new Set(["type", "required", "additionalProperties", "const", "enum", "pattern",
   "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "uniqueItems"]);
+export function validReportIssue(path: unknown, rule: unknown) {
+  return typeof rule === "string" && receiptRules.has(rule) && typeof path === "string" && path.length <= 64
+    && (path === "" || path.startsWith("/"))
+    && path.split("/").slice(1).every(key => receiptFields.has(key) || /^\d{1,2}$/.test(key));
+}
+
 function schemaIssue(error?: ErrorObject): BusinessValidationReceipt["schemaIssue"] {
-  if (!error || !receiptRules.has(error.keyword)) return;
+  if (!error) return;
   const path = error.keyword === "required" ? error.instancePath + "/" + error.params.missingProperty : error.instancePath;
-  if (path.length > 64 || path.split("/").slice(1).some(key => !receiptFields.has(key) && !/^\d{1,2}$/.test(key))) return;
+  if (!validReportIssue(path, error.keyword)) return;
   return { path, rule: error.keyword };
 }
 

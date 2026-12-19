@@ -7,6 +7,14 @@
     "checkJs": true
   },
   "include": [
+    "test/business-report-comparison-pilot.test.ts",
+    "test/business-report-comparison-summary.test.ts",
+    "test/business-report-comparison-workflow.test.ts",
+    "test/business-report-table-audit.test.ts",
+    "test/integration/report-pilot-ollama.test.ts",
+    "../../scripts/compare-report-runs.ts",
+    "../../scripts/run-report-comparison-n8n.ts",
+    "../../scripts/summarize-table-audit.ts",
     "test/business-report-comparison-cases.test.ts",
     "test/business-report-profile-study.test.ts",
     "test/business-report-study-meter.test.ts",
