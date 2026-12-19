@@ -74,7 +74,7 @@ export async function checkSelectedCells(first: AgatStore, second: AgatStore, fo
     assert.equal(lease.knowledge.inputFromLastTransform, true);
     assert.equal(lease.context.at(-1)?.output, lease.run.input);
     assert.equal(lease.run.id, instance.runId);
-    const { hits } = second.searchKnowledge(worker.id, lease.leaseId, {
+    const { hits, tableCitations } = second.searchKnowledge(worker.id, lease.leaseId, {
       queries: [{ embeddingModel, collectionIds: [collection], vector: [1, 0], topK: 3 }],
     });
     assert.equal(hits.length, 3);
@@ -91,6 +91,11 @@ export async function checkSelectedCells(first: AgatStore, second: AgatStore, fo
     assert.doesNotMatch(String(query.queries_json), /Бухгалтерия|Январь|Февраль/);
     const sourceRefs = hits.map(s => s.marker);
     const claims = hits.filter(s => /!C(?:125|370) /u.test(s.content)).map(s => s.marker);
+    assert.ok(tableCitations);
+    assert.deepEqual([...tableCitations.calculation].sort(), [...sourceRefs].sort());
+    assert.deepEqual([...tableCitations.values].sort(), [...claims].sort());
+    assert.equal(tableCitations.values.length, 2);
+    assert.deepEqual(Object.keys(tableCitations).sort(), ["calculation", "values"]);
     first.completeLease(worker.id, lease.leaseId, JSON.stringify({ schemaVersion: "business-report.v1",
       status: "ready", summary: "Рост на 25 %", claims: [{ id: "counts", text: "8 → 10", sourceRefs: claims }],
       calculations: [{ id: "growth", operation: "percent_change", operands: [8, 10], result: 25, sourceRefs }],

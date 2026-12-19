@@ -63,7 +63,18 @@ def check():
             assert client.complete(lease, model, knowledge_context=evidence) == "x"
             assert generate.call_count == len(answers)
             calls += generate.call_count
-            for request in generate.call_args_list:
+            for index, request in enumerate(generate.call_args_list):
+                messages = request.args[1]["messages"]
+                hint = "Маркеры найденных ячеек"
+                containing = [m for m in messages if hint in m["content"]]
+                specialist = item["arm"] == "team" and index == 1
+                expected = "tableCitations" in item["retrieval"] and not specialist
+                assert len(containing) == int(expected)
+                if expected:
+                    message = containing[0]
+                    assert message["role"] == "user"
+                    assert message["content"].index(hint) < message["content"].index("Локальная база знаний:")
+                    assert message["content"].endswith(str(evidence))
                 assert request.args[1]["max_tokens"] == study["maxOutputTokens"]
                 assert item["input"] in "\n".join(m["content"] for m in request.args[1]["messages"])
     print(f"{len(data['probes'])} searches, {calls} budget checks")

@@ -176,7 +176,8 @@ export function tableCellCandidates(table: TableComparison,
 
 /** Resolve citations first. The coordinator also supplies the complete
  * in-scope inventory. Offline trace checks can replay fragment checks only. */
-export function tableReportEvidence(table: TableComparison, sources: readonly KnowledgeSource[], inventory?: TableInventory): TableEvidence {
+export function tableReportEvidence(table: TableComparison,
+  sources: readonly Pick<KnowledgeSource, "marker" | "content" | "provenance">[], inventory?: TableInventory): TableEvidence {
   const sheets = new Map<string, Sheet>();
   for (const source of sources) {
     const p = source.provenance;

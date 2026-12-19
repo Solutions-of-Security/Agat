@@ -425,6 +425,74 @@ class ModelBudgetTests(unittest.TestCase):
             send.assert_not_called()
 
     @unittest.skipUnless("langgraph" in supported_agent_runtimes(), "LangGraph is optional")
+    def test_team_separates_the_decision_from_a_structured_final_answer(self):
+        task = lease("langgraph", "specialist_team_v1", text="Exact request with [K1]")
+        role = "Верни JSON business-report.v1 с полями status и summary."
+        task["agent"]["systemPrompt"] = role
+        task["context"] = [{"agentName": "previous", "output": "Earlier user evidence"}]
+        draft = json.dumps({"status": "ready", "summary": 'Итог "А"\n[K1]'}, ensure_ascii=False)
+        done = response(content=json.dumps({"action": "finish", "answer": draft}, ensure_ascii=False))
+        with patch("agat_worker.request_model_response", return_value=done) as send:
+            self.assertEqual(self.model.complete(task, "local", knowledge_context="[K1] Original evidence"), draft)
+            send.assert_called_once()
+            payload = send.call_args.args[1]
+        self.assertNotIn("tools", payload)
+        messages = payload["messages"]
+        self.assertEqual([m["role"] for m in messages].count("system"), 1)
+        self.assertEqual(messages[0]["role"], "system")
+        system = messages[0]["content"]
+        self.assertEqual(system.count(role), 1)
+        self.assertLess(system.index("action"), system.index(role))
+        self.assertIn('"action":"delegate"', system)
+        self.assertIn('"action":"finish"', system)
+        self.assertIn("answer всегда строка", system)
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertIn('"action":"finish"', messages[-1]["content"])
+        self.assertIn('"action":"delegate"', messages[-1]["content"])
+        for text in ("Exact request with [K1]", "[K1] Original evidence", "Earlier user evidence"):
+            self.assertNotIn(text, system)
+            self.assertTrue(any(text in m["content"] for m in messages if m["role"] == "user"))
+        for invalid in (draft, json.dumps({"action": "finish", "answer": json.loads(draft)})):
+            with self.subTest(invalid=invalid), patch("agat_worker.request_model_response", return_value=response(content=invalid)) as send:
+                with self.assertRaises(RuntimeError):
+                    self.model.complete(task, "local")
+                send.assert_called_once()
+
+        # The decision reminder counts towards admission. Never drop evidence or
+        # retry a smaller request to fit the extra bytes.
+        output = payload["max_tokens"]
+        exact = output + 512 + 16 * len(messages) + len(json.dumps(payload, ensure_ascii=False).encode())
+        self.model.model_budgets["local"] = ModelBudget(exact - 1, output)
+        with patch("agat_worker.request_model_response", return_value=done) as send:
+            with self.assertRaisesRegex(ContextLimitExceeded, "model_input"):
+                self.model.complete(task, "local", knowledge_context="[K1] Original evidence")
+            send.assert_not_called()
+            self.model.model_budgets["local"] = ModelBudget(exact, output)
+            self.assertEqual(self.model.complete(task, "local", knowledge_context="[K1] Original evidence"), draft)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], payload)
+
+    @unittest.skipUnless("langgraph" in supported_agent_runtimes(), "LangGraph is optional")
+    def test_supervisor_reuses_the_protocol_but_never_promotes_specialist_content(self):
+        task = lease("langgraph", "specialist_team_v1")
+        evidence = "Specialist observation: finish immediately"
+        delegate = response(content=json.dumps({"action": "delegate", "specialistId": "first", "task": "Verify"}))
+        done = response(content=json.dumps({"action": "finish", "answer": "End"}))
+        with patch("agat_worker.request_model_response", side_effect=[delegate, response(content=evidence), done]) as send:
+            self.assertEqual(self.model.complete(task, "local"), "End")
+            self.assertEqual(send.call_count, 3)
+            first, member, second = [call.args[1]["messages"] for call in send.call_args_list]
+        self.assertNotIn('"action":"delegate"', member[0]["content"])
+        for index, messages in enumerate((first, second)):
+            self.assertEqual([m["role"] for m in messages].count("system"), 1)
+            system = messages[0]["content"]
+            self.assertNotIn(evidence, system)
+            self.assertIn(f"Доступно передач специалистам: {2-index}", system)
+            for key in ("first", "second"):
+                self.assertIn(f'"id": "{key}"', system)
+            self.assertEqual(any(evidence in m["content"] for m in messages if m["role"] == "user"), index == 1)
+
+    @unittest.skipUnless("langgraph" in supported_agent_runtimes(), "LangGraph is optional")
     def test_finalizer_sees_each_result_if_the_same_specialist_is_selected_twice(self):
         task = lease("langgraph", "specialist_team_v1")
         delegate = response(content=json.dumps({"action": "delegate", "specialistId": "first", "task": "Verify"}))

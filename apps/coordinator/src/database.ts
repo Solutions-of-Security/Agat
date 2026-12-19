@@ -82,7 +82,7 @@ import { sourcesForAttempts } from "./knowledge-attempts.js";
 import { appendKnowledgeSources } from "./knowledge-citations.js";
 import { parseStrictJsonText } from "./strict-json.js";
 import { BusinessInputValidationError, businessOutputContractDescriptor, businessOutputSystemPrompt, normalizeBusinessInputContract,
-  normalizeBusinessOutputContract, reportEvidenceContext, tableSearchInput, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
+  BUSINESS_REPORT_CONTRACT, normalizeBusinessOutputContract, reportEvidenceContext, tableSearchInput, validateBusinessReportInput, validateBusinessReportOutput } from "./business-contracts.js";
 import { tableDocuments } from "./business-report-inventory.js";
 import { BusinessReportRenderingError, normalizeBusinessReportFormat, renderValidatedBusinessReport } from "./business-report-markdown.js";
 import { renderBusinessReportOffice } from "./business-report-office.js";
@@ -91,6 +91,7 @@ import { readDecisionBinding, BUSINESS_REPORT_DECISION_LIMIT, BUSINESS_REPORT_DE
 import { BUSINESS_REPORT_EVAL_PROFILE, BusinessReportEvalError, normalizeReportEvalRequest, type BusinessReportEvalCandidate } from "./business-report-eval.js";
 import { BUSINESS_REPORT_EVAL_IMPORT_PROFILE, normalizeReportEvalImport, reportEvalDatasetId, type BusinessReportEvalImportReceipt } from "./business-report-eval-import.js";
 import { rankKnowledgeCandidates } from "./knowledge-ranking.js";
+import { tableCitationHint } from "./knowledge-table-ranking.js";
 import { renderProcessTemplate } from "./process-expressions.js";
 import { type PreparedFormFiles, ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
@@ -188,6 +189,7 @@ import type {
   KnowledgeEmbeddingResult,
   KnowledgeSearchHit,
   KnowledgeSearchRequest,
+  KnowledgeSearchResult,
   McpCatalogTool,
   McpLeaseTool,
   McpPolicyDecision,
@@ -10622,13 +10624,13 @@ export class AgatStore {
     nodeId: string,
     leaseId: string,
     request: KnowledgeSearchRequest,
-  ): { hits: KnowledgeSearchHit[] } {
+  ): KnowledgeSearchResult {
     return this.transaction(() => this.searchKnowledgeLocked(nodeId, leaseId, request));
   }
 
-  private searchKnowledgeLocked(nodeId: string, leaseId: string, request: KnowledgeSearchRequest): { hits: KnowledgeSearchHit[] } {
+  private searchKnowledgeLocked(nodeId: string, leaseId: string, request: KnowledgeSearchRequest): KnowledgeSearchResult {
     const stage = this.db.prepare(`
-      SELECT s.id, s.run_id, s.agent_id, r.project_id, r.knowledge_collection_ids_json
+      SELECT s.id, s.run_id, s.agent_id, s.process_node_id, r.project_id, r.knowledge_collection_ids_json
       FROM stages s JOIN runs r ON r.id = s.run_id
       WHERE s.node_id = ? AND s.lease_id = ? AND s.status = 'running'
         AND s.lease_expires_at > ?
@@ -10653,8 +10655,11 @@ export class AgatStore {
     const process = this.db.prepare(`SELECT r.input, pi.graph_json FROM runs r
       JOIN process_instances pi ON pi.run_id = r.id WHERE r.id = ? AND r.project_id = ?`)
       .get(String(stage.run_id), project) as Row | undefined;
-    const contract = process && (JSON.parse(String(process.graph_json)) as ProcessGraph).nodes.find(node => node.type === "start")?.config.inputContract;
+    const graph = process && JSON.parse(String(process.graph_json)) as ProcessGraph;
+    const contract = graph?.nodes.find(node => node.type === "start")?.config.inputContract;
     const table = tableSearchInput(contract, String(process?.input ?? ""));
+    let allowCitations = !protectedRun && !!table && !!graph?.nodes.some(node => node.id === stage.process_node_id
+      && node.type === "agent" && node.config.outputContract === BUSINESS_REPORT_CONTRACT);
     const tableChunks = new Set<string>();
     const coveredDocuments = new Set<string>();
     const storedQueries: Array<Record<string, unknown>> = [];
@@ -10666,7 +10671,10 @@ export class AgatStore {
       if (collectionIds.length === 0 || collectionIds.some((id) => !allowedIds.has(id))) {
         throw new Error("Retrieval запросил коллекцию вне snapshot запуска");
       }
-      if (collectionIds.some(id => this.dataPolicies.collectionProtected(id)) && !this.dataPolicies.internal(nodeId, embeddingModel)) throw new Error("Защищённый retrieval требует внутреннего embedding-допуска");
+      if (collectionIds.some(id => this.dataPolicies.collectionProtected(id))) {
+        allowCitations = false;
+        if (!this.dataPolicies.internal(nodeId, embeddingModel)) throw new Error("Защищённый retrieval требует внутреннего embedding-допуска");
+      }
       const vector = normalizeEmbeddingVector(rawQuery.vector);
       const topK = clampInteger(rawQuery.topK, 1, 20, 6);
       const placeholders = collectionIds.map(() => "?").join(",");
@@ -10800,6 +10808,7 @@ export class AgatStore {
       // tie with an exact match and let ingestion order decide the winner.
       .map((hit, index): KnowledgeSearchHit => ({ marker: `K${lastMarker + index + 1}`, ...hit,
         score: Math.round(hit.score * 1_000_000) / 1_000_000 }));
+    const tableCitations = allowCitations && table && tableChunks.size ? tableCitationHint(table, hits) : undefined;
     const retrievalId = randomUUID();
     const stageAttempt = Number(currentStage.attempt);
     const storedHits = hits.map((hit) => ({
@@ -10844,7 +10853,7 @@ export class AgatStore {
     // INSERT waits. Recheck after the final write so expiry rolls back both the
     // retrieval and its event before this transaction can request COMMIT.
     if (leaseExpiresAt <= Date.now()) throw new Error("Активная stage-аренда не найдена");
-    return { hits };
+    return tableCitations ? { hits, tableCitations } : { hits };
   }
 
   getRunKnowledgeSources(runId: string, projectId = "default"): KnowledgeSource[] | null {

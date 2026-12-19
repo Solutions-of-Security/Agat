@@ -1,9 +1,11 @@
 import copy
+import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agat_worker import CoordinatorClient, LocalModelClient
-from model_budget import ContextLimitExceeded
+from model_budget import ContextLimitExceeded, ModelBudget
+from test_primary_http_cancellation import lease
 
 
 def table_hits(profile="csv-values.v1", count=3):
@@ -17,13 +19,15 @@ def table_hits(profile="csv-values.v1", count=3):
     }} for i in range(1, count + 1)]
 
 
-def retrieve(hits, **options):
+def retrieve(hits, *, metadata=None, raw=False, knowledge=None, **options):
     coordinator = Mock(spec=CoordinatorClient)
-    coordinator.knowledge_search.return_value = {"hits": hits}
+    coordinator.knowledge_search.return_value = {"hits": hits, **(metadata or {})}
     client = LocalModelClient("http://unused.invalid/v1", "", coordinator_client=coordinator)
-    return client.retrieve_knowledge({"leaseId": "fixture", "run": {"input": "Question"}, "stage": {},
-        "knowledge": {"groups": [{"embeddingModel": "fixture", "collectionIds": ["c"], "topK": len(hits)}]},
+    text = client.retrieve_knowledge({"leaseId": "fixture", "run": {"input": "Question"}, "stage": {},
+        "knowledge": {"groups": [{"embeddingModel": "fixture", "collectionIds": ["c"], "topK": len(hits)}],
+                      **(knowledge or {})},
         **options}, dry_run=True)
+    return text if raw else getattr(text, "with_citations", text)
 
 
 class ExtractionCoverageTests(unittest.TestCase):
@@ -76,6 +80,73 @@ class ExtractionCoverageTests(unittest.TestCase):
         self.assertEqual(retrieve(table_hits("pdf-text-layer.v1")).count("Ограничения источника:"), 3)
         self.assertEqual(retrieve(table_hits(), dataPolicy={"profile": "sensitive-v1"}).count("Ограничения источника:"), 3)
         self.assertNotIn("Все фрагменты", retrieve(table_hits(count=1)))
+
+    def test_citation_hint_lists_only_returned_markers_and_keeps_exact_evidence(self):
+        for profile in ("csv-values.v1", "xlsx-values.v1"):
+            hits = table_hits(profile)
+            hint = {"calculation": ["K3", "K2", "K1"], "values": ["K3", "K1"]}
+            original = retrieve(hits)
+            current = retrieve(hits, metadata={"tableCitations": hint})
+            self.assertIn('calculations[0].sourceRefs: ["K3","K2","K1"]', current)
+            self.assertIn('claims[].sourceRefs — только из ["K3","K1"]', current)
+            self.assertTrue(current.endswith(original))
+            self.assertEqual(current.count("Ограничения источника:"), 1)
+            protected = {"dataPolicy": {"profile": "sensitive-v1"}}
+            self.assertEqual(retrieve(hits, metadata={"tableCitations": hint}, **protected),
+                             retrieve(hits, **protected))
+            protected_query = {"embeddingProtection": {"models": []}}
+            self.assertEqual(retrieve(hits, metadata={"tableCitations": hint}, knowledge=protected_query), original)
+            hits[-1]["provenance"]["extraction"]["extractionRevision"] = "other"
+            self.assertEqual(retrieve(hits, metadata={"tableCitations": hint}), retrieve(hits))
+
+    def test_only_add_citation_markers_if_the_full_utf8_payload_still_fits(self):
+        hits = table_hits()
+        hint = {"calculation": ["K1", "K2", "K3"], "values": ["K2", "K3"]}
+        context = retrieve(hits, raw=True, metadata={"tableCitations": hint})
+        original = retrieve(hits)
+        self.assertEqual(str(context), original)
+        client = LocalModelClient("http://unused.invalid/v1", "")
+        answer = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}).encode()
+        task = lease(text="Проверь 📐")
+        output = 100
+
+        def call(window, evidence):
+            client.model_budgets["local"] = ModelBudget(window, output)
+            with patch("agat_worker.request_model_response", return_value=answer) as send:
+                self.assertEqual(client.complete(task, "local", knowledge_context=evidence), "ok")
+                send.assert_called_once()
+                return send.call_args.args[1]
+
+        def needed(payload):
+            return output + 512 + 16 * len(payload["messages"]) + len(json.dumps(payload, ensure_ascii=False).encode())
+
+        plain, full = call(16_384, original), call(16_384, context)
+        self.assertNotIn("sourceRefs", plain["messages"][-1]["content"])
+        self.assertIn('calculations[0].sourceRefs: ["K1","K2","K3"]', full["messages"][-1]["content"])
+        self.assertEqual(call(needed(full), context), full)
+        self.assertEqual(call(needed(full) - 1, context), plain)
+        self.assertEqual(call(needed(plain), context), plain)
+        client.model_budgets["local"] = ModelBudget(needed(plain) - 1, output)
+        with patch("agat_worker.request_model_response") as send:
+            with self.assertRaisesRegex(ContextLimitExceeded, "model_input"):
+                client.complete(task, "local", knowledge_context=context)
+            send.assert_not_called()
+
+    def test_a_malformed_or_stale_citation_hint_is_ignored_in_full(self):
+        hits = table_hits()
+        original = retrieve(hits)
+        valid = {"calculation": ["K2", "K1"], "values": ["K1"]}
+        for malformed in (None, 0, "K1", {}, [], {"calculation": ["K1", "K2"]}, {**valid, "extra": "text"},
+                          {**valid, "values": ["K3"]}, {**valid, "calculation": ["K1"]}):
+            self.assertEqual(retrieve(hits, metadata={"tableCitations": malformed}), original)
+        for key in valid:
+            for bad in (None, "K1", [], ["K1", "K1"], ["K1", "K9"], ["K1", "K2\ntext"],
+                        [1, 2], ["K1", {}], ["K1", ["K2"]]):
+                with self.subTest(key=key, value=bad):
+                    self.assertEqual(retrieve(hits, metadata={"tableCitations": {**valid, key: bad}}), original)
+        hits[0]["marker"] = "K123456789"
+        hint = {"calculation": ["K2", "K123456789"], "values": ["K2"]}
+        self.assertEqual(retrieve(hits, metadata={"tableCitations": hint}), retrieve(hits))
 
     def test_grouping_cannot_bypass_the_exact_original_evidence_limit(self):
         protected = {"dataPolicy": {"profile": "sensitive-v1"}}
