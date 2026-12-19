@@ -59,10 +59,10 @@ test("unreadable or mismatched receipts never assert an assessment", t => {
     assert.deepEqual(read({...event,definition:{...event.definition,...patch}}),missing);
   }
   const raw=String(db.prepare("SELECT binding_json FROM business_report_decisions").get()!.binding_json);
-  for (const damaged of ["{","{}",raw.replace(sha,"2".repeat(64)),raw+" ".repeat(4096),
-    ...[{stageId:" "},{processInstanceId:"x"},{stageId:randomUUID()},{processInstanceId:randomUUID()},{unexpected:true}]
+  for (const damaged of ["{","{}",raw+" ".repeat(4096),
+    ...[{sourceSha256:"2".repeat(64)},{stageId:" "},{processInstanceId:"x"},{stageId:randomUUID()},{processInstanceId:randomUUID()},{unexpected:true}]
       .map(patch => JSON.stringify({...JSON.parse(raw),...patch})),
-    raw.replace("{", '{"factCheck":"error_found",')]) {
+    '{"factCheck":"error_found",' + raw.slice(1)]) {
     db.prepare("UPDATE business_report_decisions SET binding_json=?").run(damaged);
     assert.deepEqual(read(),missing);
   }
