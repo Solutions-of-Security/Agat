@@ -42,7 +42,7 @@ describe("SQLite to PostgreSQL migration integration", {
     let packProcessId = "";
     const byProject: { project_id: string; process_id: string; credential_id: string; secret_blob: string }[] = [];
     let usageFact = "";
-    let mcpBinding = "", mcpRunId = "", checkpointStage = "", memoryId = "";
+    let mcpServerId = "", mcpBinding = "", mcpRunId = "", checkpointStage = "", memoryId = "";
     const checkpointState = JSON.stringify({output: "migration fixture"});
     const intentState = encryptCredential({value: "Согласованное уточнение"}, randomUUID());
     const checkpointSha = createHash("sha256").update(checkpointState).digest("hex");
@@ -112,6 +112,7 @@ describe("SQLite to PostgreSQL migration integration", {
       });
       const server = source.createMcpServer({ name: "Test MCP", namespace: "fixture", endpoint: "https://migration.invalid",
         defaultPolicy: "approval" });
+      mcpServerId = String(server.id);
       source.saveMcpCatalog(String(server.id), normalizeCatalogTools("fixture", [
         { name: "read", inputSchema: { type: "object" } },
       ]), 600_000, "private");
@@ -248,6 +249,9 @@ describe("SQLite to PostgreSQL migration integration", {
           FROM memory_entry_history h JOIN memory_entries m ON h.project_id=m.project_id
           AND h.successor_id=m.id AND h.id=m.lineage_id WHERE m.id=$1`, [memoryId]);
         assert.deepEqual(memory.rows, [{status: "superseded", entry_version: 2, agent_id: "collector", writer_ref: "internal"}]);
+        const changes = await client.query(`SELECT connection_target FROM events
+          WHERE project_id='default' AND type='mcp.server.created'`);
+        assert.deepEqual(changes.rows, [{connection_target: mcpServerId}]);
         const mcpStage = await client.query("SELECT mcp_lease_json FROM stages WHERE run_id = $1", [mcpRunId]);
         assert.equal(mcpStage.rows[0].mcp_lease_json, mcpBinding);
         const transferred = await client.query(`SELECT cmd.revision, cmd.mode, cmd.state_json FROM process_intent_commands cmd

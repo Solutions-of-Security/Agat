@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { connectionEventSql } from "../../src/connection-audit.js";
 import { connectionHistorySql, connectionUsage } from "../../src/connection-registry.js";
 import type { AgatStore } from "../../src/database.js";
 
@@ -24,6 +25,11 @@ export async function checkConnectionHistory(store: AgatStore, reader: AgatStore
     SELECT k,project,target,k,k,'TASK_STATE_COMPLETED','digest','request','response',k,'test','Test',at,at FROM rows`)
     .run(prefix,project,remote,at);
 
+  // The project has many setting changes, but only one for this server.
+  store.db.prepare(`${series} INSERT INTO events(type,project_id,level,message,data_json,created_at)
+    SELECT 'mcp.server.updated',project,'info','settings',
+      '{"projectId":"' || project || '","serverId":"' || k || '"}',at FROM rows`).run(prefix,project,mcp,at);
+
   const logs = [
     ["model",model,"idx_model_calls_history"],
     ["mcp",mcp,"idx_mcp_calls_history"],
@@ -40,6 +46,19 @@ export async function checkConnectionHistory(store: AgatStore, reader: AgatStore
     // Immediately after bulk loading the planner may still prefer a sort.
     for (const [kind,id] of logs) verifyPage(kind,id,key(1001));
     await analyzePostgres();
+  }
+  for (const after of [undefined,"9223372036854775807"]) {
+    const args=after ? [project,mcp,after,32] : [project,mcp,32];
+    const query=connectionEventSql(postgres,!!after);
+    const explain=postgres ? "EXPLAIN (COSTS OFF) " : "EXPLAIN QUERY PLAN ";
+    const plan=reader.db.prepare(explain+query).all(...args).map(row=>row.detail ?? row["QUERY PLAN"]).join("\n");
+    assert.match(plan,/idx_connection_setting_events/);
+    assert.match(plan,postgres ? /Index Cond:.*connection_target/ : /<expr>=\?/);
+    assert.doesNotMatch(plan,/TEMP B-TREE|\bSort\b/);
+    if (after) assert.match(plan,postgres ? /Index Cond:.*id </ : /id<\?/);
+    const selected=reader.db.prepare(query).all(...args);
+    assert.ok(selected.some(row=>row.type==="mcp.server.created"));
+    assert.ok(selected.every(row=>JSON.parse(String(row.data_json)).serverId===mcp));
   }
   for (const [kind,id,index] of logs) {
     for (const after of [undefined,key(1001)]) {

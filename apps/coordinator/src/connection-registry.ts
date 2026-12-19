@@ -1,3 +1,4 @@
+import { connectionChanges, eventCursor } from "./connection-audit.js";
 import { isA2ATaskState } from "./a2a.js";
 import type { CoordinatorConfig } from "./config.js";
 import { mcpSettingsRevision, type AgatStore } from "./database.js";
@@ -93,18 +94,18 @@ function listConnections(store: AgatStore, project: string, channels: Channels, 
   return { items: items.slice(0, pageSize), next };
 }
 
-type UsageQuery = { kind: Kind; id: string; section: "assignments" | "history"; after?: string };
+type UsageQuery = { kind: Kind; id: string; section: "assignments" | "history" | "changes"; after?: string };
 
 export function connectionUsageQuery(type: string, id: string, params: URLSearchParams): UsageQuery | null {
   const kind = kindOf(type);
   const section = params.get("section");
   const after = params.get("after") ?? undefined;
-  if (!kind || !identifier.test(id) || section !== "assignments" && section !== "history"
+  if (!kind || !identifier.test(id) || section !== "assignments" && section !== "history" && section !== "changes"
     || [...params.keys()].some(k => k !== "section" && k !== "after")
     || params.getAll("section").length !== 1 || params.getAll("after").length > 1) return null;
   // Built-in agents can have short textual ids.
   const cursor = section === "assignments" && kind === "model" ? /^[a-zA-Z0-9_-]{1,128}$/ : identifier;
-  if (after !== undefined && !cursor.test(after)) return null;
+  if (after !== undefined && !(section==="changes" && kind!=="model" ? eventCursor(after) : cursor.test(after))) return null;
   return { kind, id, section, after };
 }
 
@@ -157,7 +158,19 @@ export function connectionHistorySql(kind: Kind, continuation: boolean) {
 function readUsage(store: AgatStore, project: string, query: UsageQuery) {
   const { kind, id, section, after } = query;
   const { table, calls, field } = sources[kind];
-  if (!store.db.prepare(`SELECT id FROM ${table} WHERE project_id = ? AND id = ?`).get(project, id)) return null;
+  const exists = store.db.prepare(`SELECT id FROM ${table} WHERE project_id = ? AND id = ?`).get(project, id);
+  if (section==="changes") {
+    // A removed registration can still have a configuration trail in this project.
+    const changes = connectionChanges(store,project,kind,id,pageSize+1,after);
+    if (changes==="invalid-cursor") {
+      if (exists) return changes;
+      const prior = connectionChanges(store,project,kind,id,1);
+      return Array.isArray(prior) && prior.length ? changes : null;
+    }
+    if (!exists && !changes.length && !after) return null;
+    return page<typeof changes[number]>(changes);
+  }
+  if (!exists) return null;
   if (section === "assignments") return assignments(store, project, query);
 
   const args = [project, id];

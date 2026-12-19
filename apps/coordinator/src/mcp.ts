@@ -143,10 +143,10 @@ export type RecordMcpDecision = (call: StoredMcpCall, snapshot: Record<string, u
 export interface McpGatewayStore {
   getMcpPolicySnapshot(projectId: string): { emergencyDeny: { enabled: boolean } };
   listMcpServers(projectId: string): Array<Record<string, unknown>>;
-  createMcpServer(input: CreateMcpServerInput, projectId: string): Record<string, unknown>;
-  updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string): Record<string, unknown> | null;
+  createMcpServer(input: CreateMcpServerInput, projectId: string, actor?: string): Record<string, unknown>;
+  updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null;
   deleteMcpServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean;
-  setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string): Record<string, unknown> | null;
+  setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
@@ -642,25 +642,25 @@ export class McpGateway {
     return this.store.listMcpServers(projectId);
   }
 
-  async createServer(input: CreateMcpServerInput, projectId: string): Promise<Record<string, unknown>> {
+  async createServer(input: CreateMcpServerInput, projectId: string, actor?: string): Promise<Record<string, unknown>> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
-    const created = this.store.createMcpServer(input, projectId);
+    const created = this.store.createMcpServer(input, projectId, actor);
     await this.syncServer(String(created.id), projectId).catch(() => undefined);
     return this.store.listMcpServers(projectId).find((server) => server.id === created.id) ?? created;
   }
 
-  updateServer(id: string, input: UpdateMcpServerInput, projectId: string): Record<string, unknown> | null {
+  updateServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
-    return this.store.updateMcpServer(id, input, projectId);
+    return this.store.updateMcpServer(id, input, projectId, actor);
   }
 
   deleteServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean {
     return this.store.deleteMcpServer(id, projectId, expectedRevision, actor);
   }
 
-  setToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string): Record<string, unknown> | null {
+  setToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null {
     if (!(["allow", "approval", "deny"] as const).includes(policy)) throw new Error("Неизвестная policy инструмента");
-    return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId);
+    return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
   async syncServer(id: string, projectId?: string): Promise<Record<string, unknown> | null> {

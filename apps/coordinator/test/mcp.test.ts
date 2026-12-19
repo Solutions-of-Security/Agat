@@ -763,7 +763,10 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(gateway.deleteServer(id, "default"), true);
     assert.deepEqual(store.getMcpServerConnection(id), disabled);
     assert.deepEqual(readCall(), before);
-    assert.equal(store.db.prepare("SELECT id FROM events WHERE type='mcp.server.disabled' AND project_id='default'").all().length, 1);
+    const events = store.db.prepare("SELECT data_json FROM events WHERE type='mcp.server.disabled' AND project_id='default'").all();
+    assert.deepEqual(events.map(r=>JSON.parse(String(r.data_json))),[{
+      projectId:"default",serverId:id,actor:"tester",enabled:false,updatedAt:disabled.updatedAt,settingsRevision:disabled.settingsRevision,
+    }]);
     await assert.rejects(gateway.callLeaseTool({ ...request, clientCallId: "late" }), /не разрешён/);
     assert.equal(upstream.calls.length, 0);
     assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls WHERE server_id=?").all(id).length, 1);

@@ -22,7 +22,7 @@ import { unzipSync, zipSync } from "fflate";
 import { KNOWLEDGE_DOCX_MEDIA_TYPE, KNOWLEDGE_MAX_FILE_BYTES } from "../src/knowledge-files.js";
 import { decisionProfileJson } from "../../../tests/fixtures/decision-shadow-profile.mjs";
 
-import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
+import { AgatStore, McpSettingsConflict, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION, ScheduledStartCancelledError } from "../src/database.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
@@ -488,18 +488,53 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
   });
 
   it("restores the connection history indexes through the offline admission job", async () => {
-    const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
+    const changeSchema = async (sql: string) => {
+      const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
+      await migration.connect();
+      try { await migration.query(sql); } finally { await migration.end(); }
+    };
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-call-history-"));
     const open = () => store("call-history-" + randomUUID().slice(0,8),dir);
+    const project = "legacy-" + randomUUID().slice(0,8);
+    const records = [
+      {kind:"mcp", id:randomUUID(), type:"mcp.server.created", field:"serverId"},
+      {kind:"a2a", id:randomUUID(), type:"a2a.remote.created", field:"remoteId"},
+    ] as const;
+    const checkLegacy = (reader: AgatStore) => runWithPostgresSystemScope(() => {
+      enterPostgresTenantScope(project);
+      for (const {id,kind} of records) {
+        const page = connectionUsage(reader,project,{id,kind,section:"changes"});
+        assert.ok(page && page!=="invalid-cursor");
+        assert.equal(page.items.length,1);
+        const item = page.items[0]!;
+        assert.equal(item.kind,kind);
+        assert.ok("actor" in item && item.actor===null);
+      }
+    });
     try {
-      await migration.connect();
-      try {
-        await migration.query("DROP INDEX idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history");
-      } finally { await migration.end(); }
       let result;
+      const reader = open();
       try {
+        try {
+          await changeSchema("ALTER TABLE events ALTER COLUMN connection_target SET EXPRESSION AS (NULL::text)");
+          assert.throws(() => open().close(), /unexpected generation of events.connection_target/i);
+          await changeSchema("ALTER TABLE events ALTER COLUMN connection_target DROP EXPRESSION");
+          assert.throws(() => open().close(), /unexpected generation of events.connection_target/i);
+        } finally {
+          await changeSchema(`DROP INDEX idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history,
+            idx_connection_setting_events, idx_model_setting_changes;
+            ALTER TABLE events DROP COLUMN connection_target`);
+        }
         assert.throws(() => open().close(), /schema manifest drift/i);
+        // An already admitted reader can still read the pre-migration shape.
+        reader.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+        for (const {id,type,field} of records) {
+          reader.db.prepare(`INSERT INTO events(type,project_id,level,message,data_json,created_at)
+            VALUES (?,?,'info','legacy',?,'2026-05-02T00:00:00.000Z')`).run(type,project,JSON.stringify({projectId:project,[field]:id}));
+        }
+        checkLegacy(reader);
       } finally {
+        reader.close();
         result = await migratePostgresSchemaAndAdmit();
       }
       assert.equal(result.schemaVersion, POSTGRES_SCHEMA_VERSION);
@@ -507,8 +542,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const restored = open();
       try {
         const indexes = restored.db.prepare(`SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
-          AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_a2a_outbound_history')`).all();
-        assert.equal(indexes.length,3);
+          AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_a2a_outbound_history',
+            'idx_connection_setting_events','idx_model_setting_changes')`).all();
+        assert.equal(indexes.length,5);
+        checkLegacy(restored);
       } finally { restored.close(); }
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
   });
@@ -1709,7 +1746,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           assert.deepEqual(assignments, {items:item.kind==="model" ?
             [{kind:"agent",id:agent.id,name:agent.name}] : item.kind==="a2a" ?
             [{kind:"model",id:binding.id,name:binding.name,enabled:true,revision:1}] : [], next:null});
-          for (const section of ["assignments","history"] as const) {
+          for (const section of ["assignments","history","changes"] as const) {
             const remote = foreign[ids.indexOf(item.id)]!;
             assert.equal(connectionUsage(reader,other,{...query,id:remote,section}),null);
             assert.equal(connectionUsage(reader,project,{...query,id:remote,section}),null);
@@ -1733,7 +1770,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           const migration = new pg.Client({connectionString:migrationUrl,ssl:false});
           try {
             await migration.connect();
-            await migration.query("ANALYZE model_calls, mcp_tool_calls, a2a_outbound_tasks");
+            await migration.query("ANALYZE model_calls, mcp_tool_calls, a2a_outbound_tasks, events");
           } finally { await migration.end(); }
         });
       });
@@ -3055,6 +3092,127 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       await Promise.all(children.map(child => child.stop()));
       if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
       first.close(); fs.rmSync(artifacts, { recursive: true, force: true });
+    }
+  });
+
+  it("pages through the configuration audit on another PostgreSQL replica", () => {
+    const project="changes-"+randomUUID().slice(0,8), endpoint="http://127.0.0.1:11434";
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-changes-"));
+    const writer=new AgatStore(":postgresql:",{...storeOptions(project+"-a",dir),modelEndpoints:[endpoint]});
+    const reader=new AgatStore(":postgresql:",{...storeOptions(project+"-b",dir),modelEndpoints:[endpoint]});
+    try {
+      writer.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const model=writer.modelConnections.create(project,{name:"Local",provider:"ollama",model:"fixture",endpoint},"owner");
+      const mcp=writer.createMcpServer({name:"Reports",namespace:"weekly",endpoint:"https://tools.invalid"},project,"owner");
+      const input=writer.db.prepare(`INSERT INTO events(id,project_id,type,level,message,data_json,created_at)
+        VALUES (?,?,'mcp.server.updated','info','fixture',?,'2026-05-02T00:00:00.000Z')`);
+      const change=writer.db.prepare(`INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at)
+        VALUES (?,?,?,?,'update',?,'2026-05-02T00:00:00.000Z')`);
+      writer.atomic(()=>{
+        for(let i=2;i<=66;i++) {
+          const actor="editor-"+i;
+          change.run(randomUUID(),project,model.id,actor,i);
+          input.run(String(9007199254740992n+BigInt(i)),project,JSON.stringify({projectId:project,serverId:mcp.id,actor,private:"omitted"}));
+        }
+      });
+      const queries=[{kind:"model" as const,id:model.id},{kind:"mcp" as const,id:String(mcp.id)}];
+      for (const item of queries) {
+        const read=(after?:string)=>connectionUsage(reader,project,{...item,section:"changes",after});
+        const first=read();
+        assert.ok(first && first!=="invalid-cursor" && first.next);
+        runWithPostgresSystemScope(()=>{
+          enterPostgresTenantScope("default");
+          assert.equal(read(),null);
+          assert.equal(read(first.next!),null);
+        });
+        const next=read(first.next);
+        assert.ok(next && next!=="invalid-cursor" && next.next);
+        const last=read(next.next);
+        assert.ok(last && last!=="invalid-cursor" && !last.next);
+        const rows=[...first.items,...next.items,...last.items];
+        assert.equal(rows.length,66);
+        assert.equal(new Set(rows.map(row=>row.id)).size,66);
+        if (item.kind==="mcp") {
+          assert.equal(first.next,"9007199254741029");
+          assert.equal(next.next,"9007199254740999");
+        }
+        assert.deepEqual(rows.map(r=>"actor" in r?r.actor:null),
+          [...Array.from({length:65},(_,i)=>"editor-"+(66-i)),"owner"]);
+        assert.doesNotMatch(JSON.stringify(rows),/private|omitted|tools\.invalid/);
+      }
+    } finally {
+      try { writer.db.prepare("DELETE FROM events WHERE project_id=? AND id>9007199254740992").run(project); }
+      finally { writer.close(); reader.close(); fs.rmSync(dir,{recursive:true,force:true}); }
+    }
+  });
+
+  it("audits connection settings in the same transaction across replicas", t => {
+    const project = "audit-" + randomUUID().slice(0,8), key = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-audit-"));
+    const first = new AgatStore(":postgresql:", {...storeOptions(project+"-a",dir),credentialsKey:key,modelEndpoints:["http://127.0.0.1:11434"]});
+    const second = new AgatStore(":postgresql:", {...storeOptions(project+"-b",dir),credentialsKey:key});
+    try {
+      first.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const events = () => second.db.prepare(`SELECT type,data_json FROM events WHERE project_id=?
+        AND type IN ('mcp.server.created','mcp.server.updated','a2a.remote.created','a2a.remote.updated') ORDER BY id`)
+        .all(project).map(row=>({type:row.type,...JSON.parse(String(row.data_json))}));
+      const snapshot = () => ({mcp:second.listMcpServers(project),a2a:second.listA2ARemotes(project),audit:events()});
+      const tool = () => first.createMcpServer({name:"Tool",namespace:"reports",endpoint:"https://tools.invalid"},project,"builder");
+      const card = {name:"Peer",description:"Audit",agentCardUrl:"https://peer.invalid/card",interfaceUrl:"https://peer.invalid/a2a",
+        protocolVersion:"1.0",tenant:null,skillId:"check",skillName:"Check",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"e".repeat(64)};
+      const remote = () => first.createA2ARemote({agentCardUrl:card.agentCardUrl,auth:{mode:"none"}},card,project,"builder");
+      const prepare = first.db.prepare.bind(first.db);
+      let rejectEvent = true;
+      // Fail just this writer. No triggers or other changes to a shared database.
+      const hook = t.mock.method(first.db,"prepare",(sql:string)=>{
+        if (rejectEvent && /INSERT INTO events\(/.test(sql)) throw new Error("event unavailable");
+        return prepare(sql);
+      });
+      const empty = snapshot();
+      for (const create of [tool,remote]) {
+        assert.throws(create,/event unavailable/);
+        assert.deepEqual(snapshot(),empty);
+      }
+      rejectEvent = false;
+      const server = tool(), peer = remote();
+      const before = snapshot();
+      const editTool = () => first.updateMcpServer(String(server.id),{enabled:false},project,"editor")!;
+      const editPeer = () => first.updateA2ARemote(String(peer.id),{enabled:false},project,"editor")!;
+      rejectEvent = true;
+      for (const update of [editTool,editPeer]) {
+        assert.throws(update,/event unavailable/);
+        assert.deepEqual(snapshot(),before);
+      }
+      hook.mock.restore();
+      // Registration and limits must also work inside a stronger snapshot.
+      first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{budgetMicros:1000,runMicros:100},"owner");
+        first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Local",model:"fixture"},"owner");
+      });
+      assert.equal(second.modelConnections.summary(project).audit.length,2);
+      const changed = editTool(), disabled = editPeer();
+      assert.deepEqual(events().map(e=>[e.actor,e.enabled,e.settingsRevision??e.updatedAt]),[
+        ["builder",true,server.settingsRevision],["builder",true,peer.updatedAt],
+        ["editor",false,changed.settingsRevision],["editor",false,disabled.updatedAt],
+      ]);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        const id=String(server.id);
+        const original=first.getMcpServerConnection(id,project)!;
+        const patch={expectedSettingsRevision:original.settingsRevision};
+        second.updateMcpServer(id,{...patch,name:"Accepted"},project,"accepted");
+        first.updateMcpServer(id,{...patch,name:"Outdated"},project,"outdated");
+      }),McpSettingsConflict);
+      assert.equal(second.getMcpServerConnection(String(server.id),project)?.name,"Accepted");
+      assert.deepEqual(events().slice(4).map(e=>e.actor),["accepted"]);
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope("default");
+        assert.deepEqual(events(),[]);
+      });
+    } finally {
+      first.close(); second.close();
+      fs.rmSync(dir,{recursive:true,force:true});
     }
   });
 
