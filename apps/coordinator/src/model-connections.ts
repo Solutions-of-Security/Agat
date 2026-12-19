@@ -90,6 +90,20 @@ export const SERVER_REPORT_CONSTRAINT = "Серверная модель и вн
 export const isBinding = (model: unknown): model is string => typeof model === "string" && model.startsWith("connection:");
 export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 
+type DispatchGuard = { approval: string | null; peerRevision: string | null; context: string; amount: number };
+
+function approvedTargets(raw: unknown, recipient: string) {
+  if (typeof raw !== "string") return false;
+  let targets: unknown;
+  try { targets = JSON.parse(raw); } catch { return false; }
+  if (!Array.isArray(targets) || !targets.includes(recipient) || new Set(targets).size !== targets.length) return false;
+  return targets.every(value => {
+    if (typeof value !== "string") return false;
+    const match = /^connection:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9]\d*)$/.exec(value);
+    return match && Number.isSafeInteger(Number(match[1]));
+  });
+}
+
 export class ModelConnections {
   constructor(private readonly store: AgatStore, private readonly key: string, readonly allowlist: string[], private readonly a2aPolicy?: A2AOutboundPolicy) {}
   private get db() { return this.store.db; }
@@ -332,16 +346,37 @@ export class ModelConnections {
       throw new Error("Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.");
     this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)").run(project,runId,JSON.stringify(targets));
   }
-  private authorize(project: string, lease: LeasePayload, c: Connection) {
-    this.resolve(project,pinned(c));
-    const active = this.db.prepare(`SELECT s.id FROM stages s JOIN runs r ON r.id=s.run_id
-      WHERE r.project_id=? AND r.id=? AND s.lease_id=? AND s.node_id=? AND s.status='running' AND s.lease_expires_at > ?`)
-      .get(project,lease.run.id,lease.leaseId,EXECUTOR,new Date().toISOString());
+  private authorize(project: string, lease: LeasePayload, c: Connection, guard?: DispatchGuard) {
+    const recipient = pinned(c);
+    this.resolve(project,recipient);
+    // Read the lease, recipient approval and dispatch record in one snapshot.
+    const active = this.db.prepare(`SELECT s.agent_snapshot_json, s.lease_expires_at, COALESCE(s.stage_input,r.input) AS input,
+        a.targets_json, m.context_sha256, m.charged_micros, p.updated_at AS peer_revision
+      FROM stages s JOIN runs r ON r.id=s.run_id
+      JOIN model_connections c ON c.id=? AND c.project_id=r.project_id AND c.revision=? AND c.enabled=1
+      LEFT JOIN a2a_remotes p ON p.id=? AND p.project_id=r.project_id AND p.enabled=1
+      LEFT JOIN model_approvals a ON a.run_id=r.id AND a.project_id=r.project_id
+      LEFT JOIN model_calls m ON m.id=s.lease_id AND m.stage_id=s.id AND m.run_id=r.id AND m.project_id=r.project_id
+        AND m.connection_id=c.id AND m.revision=c.revision AND m.status='reserved'
+      WHERE r.project_id=? AND r.id=? AND s.id=? AND s.attempt=? AND s.lease_id=? AND s.node_id=?
+        AND s.status='running' AND s.lease_expires_at > ?`)
+      .get(c.id,c.revision,c.provider === "a2a" ? c.model : null,project,
+        lease.run.id,lease.stage.id,lease.stage.attempt,lease.leaseId,EXECUTOR,new Date().toISOString());
     if (!active) throw new Error("Запуск больше не активен");
-    if (!c.local) {
-      const row = this.db.prepare("SELECT targets_json FROM model_approvals WHERE project_id=? AND run_id=?").get(project,lease.run.id);
-      if (!row || !JSON.parse(String(row.targets_json)).includes(pinned(c))) throw new Error("Нет разрешения на внешнюю передачу");
-    }
+    let agent;
+    try { agent = JSON.parse(String(active.agent_snapshot_json)); }
+    catch { throw new Error("Контекст этапа изменился"); }
+    if (agent?.model !== recipient || agent.runtime !== "single" || agent.id !== lease.agent.id || agent.systemPrompt !== lease.agent.systemPrompt
+        || active.input !== lease.run.input) throw new Error("Контекст этапа изменился");
+    if (!c.local && !approvedTargets(active.targets_json, recipient)) throw new Error("Нет разрешения на внешнюю передачу");
+    const approval = c.local ? null : String(active.targets_json);
+    const peerRevision = typeof active.peer_revision === "string" ? active.peer_revision : null;
+    if (c.provider === "a2a" && (!peerRevision || guard && peerRevision !== guard.peerRevision))
+      throw new Error("Подключение A2A изменилось");
+    if (guard && (guard.approval !== approval || guard.context !== active.context_sha256
+        || guard.amount !== Number(active.charged_micros))) throw new Error("Нет действующего резерва на этот вызов");
+    if (!(Date.parse(String(active.lease_expires_at)) > Date.now())) throw new Error("Запуск больше не активен");
+    return { approval, peerRevision };
   }
   private reserve(project: string, lease: LeasePayload, c: Connection, messages: PreparedMessage[], budget?: GenerationBudget) {
     const reservation = modelReservation(c, budget);
@@ -350,7 +385,8 @@ export class ModelConnections {
       const limits = amount ? this.db.prepare("SELECT * FROM model_budgets WHERE project_id=?" +
         (this.db.dialect==="postgresql" ? " FOR UPDATE" : "")).get(project) : null;
       // Recheck the pinned connection and lease after waiting for the budget.
-      this.authorize(project,lease,c);
+      const authority = this.authorize(project,lease,c);
+      const context = contextSha256(messages);
       if (amount) {
         if (!limits || !fitsModelBudget(this.db,project,c.id,lease.run.id,amount,
           Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros)))
@@ -358,8 +394,8 @@ export class ModelConnections {
       }
       this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)
         VALUES(?,?,?,?,?,?,?,'reserved',?,?,?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,
-          contextSha256(messages),amount,JSON.stringify({ budget, reservation }),new Date().toISOString());
-      return reservation;
+          context,amount,JSON.stringify({ budget, reservation }),new Date().toISOString());
+      return { reservation, guard: { ...authority, context, amount } };
     });
   }
   private reserveDraft(project: string, lease: LeasePayload, c: Connection, reservation: ModelReservation, register: () => string) {
@@ -383,9 +419,10 @@ export class ModelConnections {
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, reservation, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
-    this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=COALESCE(?,charged_micros),details_json=?
-      WHERE project_id=? AND id=? AND status='reserved'`).run(status,
-        known,JSON.stringify(details),project,lease.leaseId);
+    this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=?,details_json=?
+      WHERE project_id=? AND id=? AND run_id=? AND stage_id=? AND connection_id=? AND revision=? AND status='reserved'`)
+      .run(status,known ?? reservation.reservedMicros,JSON.stringify(details),project,lease.leaseId,
+        lease.run.id,lease.stage.id,c.id,c.revision);
   }
   async execute(lease: LeasePayload, signal: AbortSignal) {
     // Older coordinators could already have queued a structured node, including
@@ -415,13 +452,14 @@ export class ModelConnections {
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
     const generation = c.provider === "a2a" ? null : prepareGeneration(c, messages);
     const draft = c.provider === "a2a" ? prepareA2ADraft(c.skillId, messages) : null;
-    const reservation = this.reserve(project,lease,c,messages,generation?.budget);
+    const { reservation, guard } = this.reserve(project,lease,c,messages,generation?.budget);
     let sent = false;
     let receipt: ModelReceipt | undefined;
     try {
       const beforeSend = () => {
         this.store.enforceRunIdentities();
-        this.authorize(project,lease,c);
+        this.authorize(project,lease,c,guard);
+        signal.throwIfAborted();
         if (c.provider !== "a2a") sent = true;
       };
       const capture = (usage: ModelReceipt) => {

@@ -947,3 +947,94 @@ for (const outcome of ["failed","cancelled"]) test("an interrupted draft holds i
     assert.equal(state.sends,1);
   } finally { recovered.close(); }
 });
+
+for (const change of ["consent","context","amount","input","prompt","attempt","other recipient","final check","peer revision"]) {
+  test("the paid draft checks approval and the exact reservation again: " + change, async t => {
+    const {state,store,submit,registry} = await paidDraft(t);
+    const {id} = submit("Public draft");
+    const reads = state.cardReads;
+    const withdraw = () => store.db.prepare("DELETE FROM model_approvals WHERE run_id=?").run(id);
+    const read = store.enforceRunIdentities.bind(store);
+    let checks = 0;
+    t.mock.method(store,"enforceRunIdentities",() => {
+      read();
+      const row = store.db.prepare("SELECT id FROM model_calls WHERE run_id=? AND status='reserved'").get(id);
+      if (!row) return;
+      assert.ok(typeof row.id === "string");
+      checks++;
+      if (change === "consent" && checks === 1) withdraw();
+      if (change === "final check" && store.listRecentA2AOutboundTasks().length) withdraw();
+      if (change === "peer revision" && store.listRecentA2AOutboundTasks().length) {
+        const remote = store.listRecentA2AOutboundTasks()[0]!;
+        store.updateA2ARemote(String(remote.remoteId),{name:"Renamed after reservation"});
+      }
+      if (checks !== 2) return;
+      if (change === "context") store.db.prepare("UPDATE model_calls SET context_sha256=? WHERE id=?").run("a".repeat(64),row.id);
+      if (change === "amount") store.db.prepare("UPDATE model_calls SET charged_micros=1 WHERE id=?").run(row.id);
+      if (change === "input") store.db.prepare("UPDATE stages SET stage_input='Another' WHERE run_id=?").run(id);
+      if (change === "prompt") store.db.prepare("UPDATE stages SET agent_snapshot_json=json_set(agent_snapshot_json,'$.systemPrompt','Changed') WHERE run_id=?").run(id);
+      if (change === "attempt") store.db.prepare("UPDATE stages SET attempt=attempt+1 WHERE run_id=?").run(id);
+      if (change === "other recipient") {
+        const before = store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(id)!;
+        const extra = "connection:2becfa70-e1c2-49c4-91f6-8e896382ecb4:1";
+        store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(JSON.stringify([...JSON.parse(String(before.targets_json)),extra]),id);
+      }
+    });
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    assert.equal(state.cardReads,reads+(change === "consent" ? 0 : 1));
+    assert.equal(state.sends,0);
+    assert.equal(state.polls,0);
+    assert.equal(store.listRecentA2AOutboundTasks().length,change === "final check" || change === "peer revision" ? 1 : 0);
+    const summary = registry.summary("default");
+    assert.equal(summary.calls[0]?.status,"blocked");
+    assert.equal(summary.spentMicros,0);
+    assert.equal(await runServerModel(store),null);
+  });
+}
+
+test("a lease expiring during the last credential read prevents the reserved POST", async t => {
+  const {store,submit,state,registry} = await paidDraft(t);
+  submit("Public draft");
+  const lease = store.leaseServerModel()!;
+  const until = Date.now() + 30_000;
+  store.db.prepare("UPDATE stages SET lease_expires_at=? WHERE lease_id=?").run(new Date(until).toISOString(),lease.leaseId);
+  const read = store.getA2ARemoteAuth.bind(store);
+  let delayed = false;
+  t.mock.method(store,"getA2ARemoteAuth",(...args: Parameters<typeof read>) => {
+    const auth = read(...args);
+    if (!delayed && store.listRecentA2AOutboundTasks().length) {
+      delayed = true;
+      // The delegation remains live but the authoritative stage lease has expired.
+      t.mock.method(Date,"now",() => until);
+    }
+    return auth;
+  });
+  await assert.rejects(registry.execute(lease,AbortSignal.timeout(3000)),/Запуск больше не активен/);
+  assert.ok(delayed);
+  assert.equal(state.sends,0);
+  assert.equal(state.polls,0);
+  assert.equal(registry.summary("default").calls[0]?.status,"blocked");
+  assert.equal(registry.summary("default").spentMicros,0);
+});
+
+for (const change of ["withdrawal","amount"]) {
+  test("a sent draft keeps its original charge after a late change: " + change, async t => {
+    const {store,submit,state,registry} = await paidDraft(t);
+    const {id} = submit("Public draft");
+    state.reply = contextId => {
+      if (change === "withdrawal") store.db.prepare("DELETE FROM model_approvals WHERE run_id=?").run(id);
+      else store.db.prepare("UPDATE model_calls SET charged_micros=1 WHERE run_id=?").run(id);
+      return JSON.stringify({task:{id:"pending",contextId,status:{state:"TASK_STATE_WORKING"}}});
+    };
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    assert.equal(await runServerModel(store),null);
+    assert.equal(state.sends,1);
+    assert.equal(state.polls,0);
+    const summary = registry.summary("default");
+    assert.deepEqual(summary.calls.map(call => call.status),["failed_unknown"]);
+    assert.deepEqual(summary.calls[0]?.details.reservation,{kind:"fixed",reservedMicros:50});
+    assert.equal(summary.heldMicros,50);
+    assert.equal(summary.spentMicros,50);
+    assert.equal(summary.confirmedMicros,0);
+  });
+}

@@ -410,6 +410,17 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
     assert.doesNotMatch(JSON.stringify(call),/private error text|synthetic-test-key/);
   }
   statusCode = 200;
+  const withdrawn = run();
+  const priorSends = sends;
+  const priorSpend = registry.summary("default").spentMicros;
+  onLookup = () => { store.db.prepare("DELETE FROM model_approvals WHERE run_id=?").run(withdrawn.id); };
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(sends,priorSends);
+  const denied = registry.summary("default");
+  assert.equal(denied.spentMicros,priorSpend);
+  const stopped = denied.calls.find(item=>item.run_id===withdrawn.id)!;
+  assert.equal(stopped.status,"blocked");
+  assert.equal(stopped.charged_micros,0);
   const last = run();
   const count = sends;
   const before = registry.summary("default").spentMicros;
