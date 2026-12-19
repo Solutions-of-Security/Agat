@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
+import { connectionStatus } from "../src/connection-status.js";
 import { AgatApiClient } from "../src/api-client.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
@@ -160,6 +161,17 @@ test("the directory accepts only authenticated project-scoped reads and strict f
       "?after=", "?after=mcp.invalid", "?after=bad&after=also-bad", "?after=other."+remote.id]) {
       assert.equal((await get(bad)).status,400,bad);
     }
+    const statusPath="/a2a/"+remote.id+"/status";
+    const status=await get(statusPath);
+    assert.equal(status.status,200);
+    assert.equal(status.location,"/api/v1/connections"+statusPath);
+    assert.equal(JSON.parse(status.text).code,"channel-disabled");
+    assert.doesNotMatch(status.text,/endpoint|peer.invalid|token|oauth|authMode|skillId|private/);
+    assert.equal((await get(statusPath,adminToken,"default")).status,404);
+    assert.ok([401,403].includes((await get(statusPath,"")).status));
+    for (const invalid of [statusPath+"?project=default",statusPath+"?force",statusPath.replace("a2a","unknown"),"/a2a/anything/status"]) {
+      assert.equal((await get(invalid)).status,400);
+    }
     const path="/a2a/"+remote.id+"/usage";
     const changes=await get(path+"?section=changes");
     assert.equal(changes.status,200);
@@ -205,6 +217,9 @@ test("the directory uses the same admin boundary as model settings", async t => 
     const r=await fixture.api(fixture.token(role),"/connections");
     assert.equal(r.status,403,role);
     assert.doesNotMatch(await r.text(),/Alpha tools|Second project/);
+    const status = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/status");
+    assert.equal(status.status,403,role);
+    assert.doesNotMatch(await status.text(),/Alpha tools|catalog-|checkedAt|revision/);
     const usage = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/usage?section=history");
     assert.equal(usage.status,403,role);
     const audit = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/usage?section=changes");
@@ -790,4 +805,147 @@ test("two changes with the same model revision and time can straddle a page boun
   assert.ok(pair.every(r=>"revision" in r && r.revision===2));
   assert.deepEqual(pair.map(r=>"action" in r?r.action:null).sort(),["rotate","tariff"]);
   assert.ok(pair[0]!.id>pair[1]!.id);
+});
+
+test("a local check scopes each registration to the project and never includes credentials or provider data", t=>{
+  const {store,add}=fixture(t);
+  const {model,remote,mcp}=add("default");
+  const read=(kind:"model"|"a2a"|"mcp",id:string,project="default",flags=channels)=>
+    connectionStatus(store,project,flags,{kind,id},null);
+  const snapshot=()=>store.db.prepare("SELECT COUNT(*) AS n FROM events").get();
+  const before=snapshot();
+  for (const [kind,id,revision,code] of [
+    ["model",model.id,model.revision,"configured"],
+    ["a2a",String(remote.id),remote.updatedAt,"configured"],
+    ["mcp",String(mcp.id),mcp.settingsRevision,"catalog-pending"],
+  ] as const) {
+    const result=read(kind,id);
+    assert.ok(result);
+    assert.equal(result.id,id);
+    assert.equal(result.kind,kind);
+    assert.equal(result.scope,"local");
+    assert.equal(result.code,code);
+    assert.equal(result.revision,revision);
+    assert.equal(new Date(result.checkedAt).toISOString(),result.checkedAt);
+    assert.doesNotMatch(JSON.stringify(result),/private|https:|invalid|secret|bearer|fixture|openrouter|description|reports/i);
+    assert.equal(read(kind,id,"other"),null);
+    assert.equal(read(kind,randomUUID()),null);
+    assert.equal(read(kind==="a2a"?"mcp":"a2a",id),null);
+  }
+  assert.deepEqual(snapshot(),before);
+  assert.equal(read("a2a",String(remote.id),"default",{...channels,a2aEnabled:false})?.code,"configured");
+  assert.equal(read("a2a",String(remote.id),"default",{...channels,a2aOutboundEnabled:false})?.code,"channel-disabled");
+  assert.equal(read("mcp",String(mcp.id),"default",{...channels,mcpEnabled:false})?.code,"channel-disabled");
+  const target = {kind:"a2a" as const,id:String(remote.id)};
+  store.db.prepare("UPDATE a2a_remotes SET interface_url=? WHERE id=?").run("http://localhost:8000/review",target.id);
+  assert.equal(read("a2a",target.id)?.code,"endpoint-blocked");
+  assert.equal(connectionStatus(store,"default",{...channels,a2aAllowLoopbackOutbound:true},target,null)?.code,"configured");
+  store.db.prepare("UPDATE a2a_remotes SET output_modes_json='damaged' WHERE id=?").run(target.id);
+  assert.equal(read("a2a",target.id)?.code,"invalid-settings");
+  store.modelConnections.allowlist.length=0;
+  assert.equal(read("model",model.id)?.code,"endpoint-blocked");
+  store.modelConnections.retire("default",model.id,1,"editor");
+  assert.equal(read("model",model.id)?.code,"archived");
+});
+
+test("local model status respects agent pinning, actual draft support and the stored key requirement", t=>{
+  const {store,add}=fixture(t);
+  const {model,remote}=add("default");
+  const binding=store.modelConnections.create("default",{name:"Bound",provider:"a2a",model:remote.id,endpoint,
+    upstream:"e".repeat(64),priceMicros:2,budgetMicros:500},"editor");
+  const read=(id:string,flags=channels)=>connectionStatus(store,"default",flags,{kind:"model",id},null)?.code;
+  assert.equal(read(binding.id),"configured");
+  assert.equal(read(binding.id,{...channels,a2aEnabled:false}),"channel-disabled");
+  store.db.prepare("UPDATE a2a_remotes SET card_sha256=? WHERE id=?").run("a".repeat(64),String(remote.id));
+  assert.equal(read(binding.id),"binding-unavailable");
+  store.db.prepare("UPDATE a2a_remotes SET card_sha256=? WHERE id=?").run("e".repeat(64),String(remote.id));
+  store.updateA2ARemote(String(remote.id),{enabled:false});
+  assert.equal(read(binding.id),"binding-unavailable");
+  assert.equal(connectionStatus(store,"default",channels,{kind:"a2a",id:String(remote.id)},null)?.code,"disabled");
+  store.db.prepare("UPDATE model_connections SET secret_blob='' WHERE id=?").run(model.id);
+  assert.equal(read(model.id),"key-missing");
+  store.db.prepare("UPDATE model_connections SET config_json='invalid' WHERE id=?").run(model.id);
+  assert.equal(read(model.id),"invalid-settings");
+});
+
+test("MCP status distinguishes pending, stale, failed and unreadable catalogs and checks sandbox policy", t=>{
+  const {store,add} = fixture(t);
+  const {mcp} = add("default"), id=String(mcp.id);
+  const read=(available=false,networkPolicyEnforced=false)=>
+    connectionStatus(store,"default",channels,{kind:"mcp",id},{enabled:available,available,networkPolicyEnforced});
+  const save=(empty=false)=>store.saveMcpCatalog(id,
+    empty ? [] : normalizeCatalogTools("reports",[{name:"restricted_tool",description:"private catalog",inputSchema:{type:"object"}}]),
+    60_000,"private");
+  const operator = {subject:"admin",display:"Admin"};
+  store.setMcpEmergencyDeny(true,"Operator pause",operator);
+  assert.equal(read()?.code,"emergency-deny");
+  assert.doesNotMatch(JSON.stringify(read()),/Operator pause|Admin/);
+  store.setMcpEmergencyDeny(false,"Done",operator);
+  const saved = store.getSetting("mcp_emergency_deny")!;
+  const set = store.db.prepare("UPDATE settings SET value=? WHERE key='mcp_emergency_deny'");
+  for (const bad of ["{}", "null", "broken", '{"enabled":true,"enabled":false}']) {
+    set.run(bad);
+    assert.equal(read()?.code,"policy-unknown");
+  }
+  set.run(JSON.stringify({enabled:true,reason:"x".repeat(499)+"\ud83d"}));
+  assert.equal(read()?.code,"emergency-deny");
+  set.run(saved);
+  save(true);
+  assert.equal(read()?.code,"catalog-empty");
+  save();
+  const current = read();
+  assert.ok(current && current.code==="configured" && "lastSyncAt" in current);
+  assert.ok(current.lastSyncAt && current.catalogExpiresAt && current.lastSyncAt < current.catalogExpiresAt);
+  assert.doesNotMatch(JSON.stringify(current),/restricted_tool|private|http:|https:|endpoint|inputSchema/);
+  store.db.prepare("UPDATE mcp_servers SET catalog_expires_at=? WHERE id=?").run("2025-01-01T00:00:00.000Z",id);
+  assert.equal(read()?.code,"catalog-expired");
+  store.saveMcpCatalogError(id,"private operator diagnostics");
+  assert.equal(read()?.code,"catalog-failed");
+  assert.doesNotMatch(JSON.stringify(read()),/private|diagnostics/);
+  save();
+  assert.equal(read()?.code,"configured");
+  store.db.prepare("UPDATE mcp_servers SET endpoint='bad' WHERE id=?").run(id);
+  assert.equal(read()?.code,"invalid-settings");
+  store.db.prepare("UPDATE mcp_servers SET endpoint='https://tools.invalid',catalog_json='damaged' WHERE id=?").run(id);
+  assert.equal(read()?.code,"catalog-invalid");
+  store.db.prepare("UPDATE mcp_servers SET transport='container' WHERE id=?").run(id);
+  assert.equal(read()?.code,"sandbox-unavailable");
+  assert.equal(read(true)?.code,"sandbox-unavailable");
+  assert.equal(read(true,true)?.code,"catalog-invalid");
+  store.db.prepare("UPDATE mcp_servers SET enabled=0 WHERE id=?").run(id);
+  assert.equal(read()?.code,"disabled");
+});
+
+test("a model status uses transport restrictions even for explicitly listed endpoints",t=>{
+  const {store}=fixture(t);
+  const blocked="https://10.0.0.1/v1",local="http://127.0.0.1:11434/v1";
+  store.modelConnections.allowlist.push(blocked,local);
+  for (const [endpoint,code] of [[blocked,"endpoint-blocked"],[local,"configured"]] as const) {
+    const model=store.modelConnections.create("default",{name:code,provider:"openai-compatible",model:"demo",
+      endpoint,...(endpoint===blocked ? {apiKey:"fixture-key",inputMicros:1,outputMicros:2} : {}),budgetMicros:1000},"admin");
+    assert.equal(connectionStatus(store,"default",channels,{kind:"model",id:model.id},null)?.code,code);
+  }
+});
+
+test("direct A2A status respects available message formats and the authenticated session without decrypting data", t=>{
+  const {store,add}=fixture(t);
+  const {model,remote}=add("default"), id=String(remote.id);
+  const read=(oidc=false)=>connectionStatus(store,"default",channels,{kind:"a2a",id},null,oidc);
+  const formats=store.db.prepare("UPDATE a2a_remotes SET input_modes_json=?,allow_file_artifacts=? WHERE id=?");
+  for (const [modes,files,expected] of [
+    [["application/pdf"],0,"input-unavailable"],
+    [["application/pdf"],1,"configured"],
+    [["application/json"],0,"configured"],
+    [["application/pdf","text/plain"],0,"configured"],
+  ] as const) {
+    formats.run(JSON.stringify(modes),files,id);
+    assert.equal(read()?.code,expected);
+  }
+  store.db.prepare("UPDATE a2a_remotes SET auth_mode='oauth2_token_exchange',auth_blob='unreadable' WHERE id=?").run(id);
+  assert.equal(read()?.code,"oidc-required");
+  assert.equal(read(true)?.code,"configured");
+  store.db.prepare("UPDATE model_connections SET secret_blob='unreadable' WHERE id=?").run(model.id);
+  const status=connectionStatus(store,"default",channels,{kind:"model",id:model.id},null);
+  assert.equal(status?.code,"configured");
+  assert.doesNotMatch(JSON.stringify([read(),read(true),status]),/unreadable|oauth2|token|https:|secret_blob/);
 });

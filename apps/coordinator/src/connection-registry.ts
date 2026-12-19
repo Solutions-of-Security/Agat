@@ -14,6 +14,11 @@ function kindOf(value: string) {
   return kinds.find(kind => kind === value);
 }
 
+export function connectionTarget(type: string, id: string) {
+  const kind = kindOf(type);
+  return kind && identifier.test(id) ? { kind, id } : null;
+}
+
 export function connectionQuery(params: URLSearchParams): Query | null {
   if ([...params.keys()].some(k => k !== "kind" && k !== "after")
     || params.getAll("kind").length > 1 || params.getAll("after").length > 1) return null;
@@ -36,7 +41,7 @@ const projections = {
     trust_annotations, allow_insecure_http, default_policy, catalog_ttl_ms FROM mcp_servers`,
 };
 
-function modelLabel(raw: unknown, channels: Channels, allowlist: string[]) {
+export function modelLabel(raw: unknown, channels: Channels, allowlist: string[]) {
   const archive: { archived?: true } = {};
   try {
     const c = JSON.parse(String(raw));
@@ -58,7 +63,7 @@ function modelLabel(raw: unknown, channels: Channels, allowlist: string[]) {
   return { provider: null, model: null, channelEnabled: false, ...archive };
 }
 
-type Channels = Pick<CoordinatorConfig, "mcpEnabled" | "a2aEnabled" | "a2aOutboundEnabled">;
+export type Channels = Pick<CoordinatorConfig, "mcpEnabled" | "a2aEnabled" | "a2aOutboundEnabled">;
 
 function readKind(store: AgatStore, project: string, channels: Channels, kind: Kind, after: string, limit: number) {
   const rows = store.db.prepare(projections[kind] + " WHERE project_id = ? AND id > ? ORDER BY id LIMIT ?")
@@ -97,10 +102,10 @@ function listConnections(store: AgatStore, project: string, channels: Channels, 
 type UsageQuery = { kind: Kind; id: string; section: "assignments" | "history" | "changes"; after?: string };
 
 export function connectionUsageQuery(type: string, id: string, params: URLSearchParams): UsageQuery | null {
-  const kind = kindOf(type);
+  const kind = connectionTarget(type,id)?.kind;
   const section = params.get("section");
   const after = params.get("after") ?? undefined;
-  if (!kind || !identifier.test(id) || section !== "assignments" && section !== "history" && section !== "changes"
+  if (!kind || section !== "assignments" && section !== "history" && section !== "changes"
     || [...params.keys()].some(k => k !== "section" && k !== "after")
     || params.getAll("section").length !== 1 || params.getAll("after").length > 1) return null;
   // Built-in agents can have short textual ids.

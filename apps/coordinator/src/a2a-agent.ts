@@ -20,7 +20,10 @@ interface DraftBinding {
 type DraftLease = { leaseId: string; run: { id: string }; stage: { id: string; attempt: number } };
 type Fields = Record<string, unknown>;
 
-export function supportsDraft(remote: A2ARemoteConnection): boolean {
+type DraftPeer = Pick<A2ARemoteConnection, "projectId"|"agentCardUrl"|"interfaceUrl"|"cardSha256"|"skillId"|
+  "tenant"|"protocolVersion"|"enabled"|"allowFileArtifacts"|"inputModes"|"outputModes"|"authMode">;
+
+export function supportsDraft(remote: DraftPeer): boolean {
   return remote.enabled && !remote.allowFileArtifacts && remote.tenant !== "." && remote.tenant !== ".." &&
     remote.protocolVersion === A2A_PROTOCOL_VERSION && /^[a-f0-9]{64}$/.test(remote.cardSha256) &&
     !!remote.skillId && remote.skillId.trim() === remote.skillId &&
@@ -30,12 +33,16 @@ export function supportsDraft(remote: A2ARemoteConnection): boolean {
     new URL(remote.agentCardUrl).origin === new URL(remote.interfaceUrl).origin;
 }
 
+export function matchesDraft(remote: DraftPeer, project: string, c: DraftBinding): boolean {
+  return supportsDraft(remote) && remote.projectId === project && remote.interfaceUrl === c.endpoint &&
+    remote.cardSha256 === c.upstream && (c.skillId === undefined || remote.skillId === c.skillId) &&
+    (c.tenant === undefined || remote.tenant === c.tenant) &&
+    Number.isSafeInteger(c.priceMicros) && c.priceMicros > 0;
+}
+
 export function requireA2AAgent(store: AgatStore, project: string, c: DraftBinding): A2ARemoteConnection {
   const remote = store.getA2ARemoteConnection(c.model, project, true);
-  if (!remote || !supportsDraft(remote) || remote.projectId !== project || remote.interfaceUrl !== c.endpoint ||
-      remote.cardSha256 !== c.upstream || (c.skillId !== undefined && remote.skillId !== c.skillId) ||
-      (c.tenant !== undefined && remote.tenant !== c.tenant) ||
-      !Number.isSafeInteger(c.priceMicros) || c.priceMicros <= 0) {
+  if (!remote || !matchesDraft(remote,project,c)) {
     throw new Error("Подключение A2A требует активный текстовый skill, закреплённую Agent Card и договорную цену");
   }
   return remote;

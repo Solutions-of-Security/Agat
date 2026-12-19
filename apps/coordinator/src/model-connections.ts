@@ -93,6 +93,7 @@ export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 export class ModelConnections {
   constructor(private readonly store: AgatStore, private readonly key: string, readonly allowlist: string[], private readonly a2aPolicy?: A2AOutboundPolicy) {}
   private get db() { return this.store.db; }
+  get draftLoopbackPolicy() { return this.a2aPolicy?.allowLoopback; }
   // Only read configuration metadata. Historical overrides still refer
   // to this registration when a model is disabled or its channel is closed.
   *remoteBindings(project: string, remoteId: string, after = "") {

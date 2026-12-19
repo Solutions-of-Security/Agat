@@ -83,7 +83,8 @@ import { ModelRevisionConflict } from "./model-connections.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { A2AOutboundConflict } from "./database.js";
-import { connectionPage, connectionQuery, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
+import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
+import { connectionStatus } from "./connection-status.js";
 import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
 import { runServerModel } from "./model-executor.js";
 import { McpGateway } from "./mcp.js";
@@ -2107,6 +2108,18 @@ export function createCoordinatorServer(
         const query = connectionQuery(url.searchParams);
         if (!query) throw new HttpError(400, "Проверьте вид подключения и указатель страницы");
         json(response, 200, connectionPage(store, auth.projectId, config, query));
+        return;
+      }
+      const status = /^\/api\/v1\/connections\/([^/]+)\/([^/]+)\/status$/.exec(pathname);
+      if (status && request.method === "GET") {
+        const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        const target = connectionTarget(status[1]!, status[2]!);
+        if (!target || url.searchParams.size) throw new HttpError(400, "Проверьте вид и идентификатор подключения");
+        const result = connectionStatus(store,auth.projectId,config,target,
+          target.kind==="mcp" ? mcpGateway.sandboxSnapshot() : null,!auth.local);
+        if (!result) throw new HttpError(404, "Подключение не найдено");
+        response.setHeader("content-location", pathname);
+        json(response, 200, result);
         return;
       }
       const usage = /^\/api\/v1\/connections\/([^/]+)\/([^/]+)\/usage$/.exec(pathname);
