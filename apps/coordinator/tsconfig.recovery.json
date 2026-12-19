@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/process-pack-release.test.ts",
     "test/process-pack-switch.test.ts",
     "test/process-pack-definition.test.ts",
     "test/process-pack-history.test.ts",

@@ -3979,6 +3979,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.getProcessPackInstallation(pack.id, project)!.version, 2, "install does not switch the active version");
       const older = await oldResponse.json() as ProcessPackPreview;
       const target = older.installation!;
+      const selected = {version: 1, manifestSha256: legacy.manifestSha256};
+      const reviewResponse = await post(0, "release/preview", selected);
+      assert.equal(reviewResponse.status, 200);
+      const report = await reviewResponse.json() as {candidateSha256:string; policy:{scope:string}; blockers:string[]};
+      assert.equal(report.policy.scope, "example");
+      assert.ok(report.blockers.includes("selection"));
+      assert.match(report.candidateSha256, /^[0-9a-f]{64}$/);
+      assert.deepEqual(await (await post(1, "release/preview", selected)).json(), report);
+      const unavailable = await post(1, "release/preview", selected, foreign);
+      assert.equal(unavailable.status, 404);
+      await unavailable.arrayBuffer();
       const rollbackRequest = { version: 1, manifestSha256: legacy.manifestSha256, expectedActiveManifestSha256: installed.manifestSha256,
         expectedDefinitionSha256: older.installedDefinition!.definitionSha256, expectedActiveRevision: older.activeRevision };
       const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });

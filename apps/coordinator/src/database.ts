@@ -68,6 +68,7 @@ import { fileInputSha256, fileSanitizationNode, fileSettingsSha256, type Prepare
 import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioBlocker, type ScenarioPreflight, type ScenarioPreflightInput, type ScenarioPreflightContext } from "./scenario-preflight.js";
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
+import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
@@ -11806,6 +11807,13 @@ export class AgatStore {
       throw new BusinessReportDecisionError("report_example_changed",
         "Учебная таблица изменилась или недоступна. Проверьте готовность ещё раз.", 409);
     }
+  }
+
+  previewPackRelease(input: unknown, projectId = "default", context?: ScenarioPreflightContext): ReleasePreview {
+    const target = releaseTarget(input);
+    const read = () => inspectPackRelease(this, this.requireProject(projectId), target,
+      { region: this.region, residencyDomain: this.residencyDomain }, context);
+    return this.transactionDepth ? read() : this.readSnapshot("Pack release preview", read);
   }
 
   preflightProcessPack(packId: string, input: ProcessPackInput, projectId = "default", context?: ScenarioPreflightContext): ProcessPackPreview {
