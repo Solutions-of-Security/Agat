@@ -1671,6 +1671,7 @@ export interface CreateEvalExperimentRequest {
 
 export interface ModelConnection {
   recipient: string;
+  consentReference?: string;
   reference: string; name: string; provider: string; model: string; enabled: boolean; local: boolean; revision: number;
 }
 export interface ModelSpend {

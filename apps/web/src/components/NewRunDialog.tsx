@@ -95,7 +95,7 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
   const agentModel = (agent:Agent) => connections.find(c=>c.reference===agent.model)?.name ?? agent.model ?? "Автовыбор модели";
   const selectedConnections = connections.filter(c=>selectedAgentRecords.some(agent=>agent.model===c.reference));
   const external = selectedConnections.filter(c=>!c.local);
-  const recipients = external.map(c => c.reference + ":" + c.revision);
+  const recipients = external.map(c => c.consentReference ?? c.reference + ":" + c.revision);
   const consentKey = JSON.stringify([input, selectedAgents, recipients]);
   const canLaunch = (!external.length || consent === consentKey) && !selectedConnections.some(c=>!c.enabled)
     && !(selectedConnections.length && selectedCollections.length) && Boolean(name.trim() && input.trim() && agentDefinitionsReady && knowledgeReady);

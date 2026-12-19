@@ -20,6 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
+import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -3147,6 +3148,12 @@ export class AgatStore {
     }
     if (!projectColumns.some((column) => column.name === "max_running_tasks")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN max_running_tasks INTEGER NOT NULL DEFAULT 8;");
+    }
+    if (!projectColumns.some((column) => column.name === "external_models_enabled")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN external_models_enabled INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!projectColumns.some((column) => column.name === "external_models_revision")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN external_models_revision INTEGER NOT NULL DEFAULT 0;");
     }
     if (!projectColumns.some((column) => column.name === "fleet_revision")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN fleet_revision INTEGER NOT NULL DEFAULT 1;");
@@ -12279,6 +12286,7 @@ export class AgatStore {
     const recipients = new Map<string, NonNullable<ScenarioPreflight["externalModels"]>[number]>();
     const httpCredentials: unknown[] = [];
     const projectRow = this.db.prepare("SELECT * FROM projects WHERE id = ?").get(project) as Row;
+    let transfer: ReturnType<typeof decodeModelPolicy> | undefined;
     const schedulerMode = this.getSetting("scheduler_mode") ?? "sequential";
     const verifiedNodeIds = context.fleet ? new Set(context.fleet.eligibleWorkerIds) : undefined;
     const nodes = this.availableRoutingNodes(verifiedNodeIds).filter((node) => String(node.row.credential_state ?? "active") === "active"
@@ -12349,7 +12357,13 @@ export class AgatStore {
                 "Для внешней передачи запустите этот процесс вручную и подтвердите получателей.", "processes", stepTarget, "Проверить запуск");
             }
             const { name, provider, recipient } = connection;
-            recipients.set(snapshot.model, { name, provider, recipient, reference: snapshot.model });
+            const policy = transfer ??= decodeModelPolicy(projectRow);
+            if (!policy.enabled) {
+              add(`external_policy:${owner}:${node.id}`, "model", "queue",
+                "Проект запрещает передачу данных внешним моделям.", "models", {}, "Проверить разрешение");
+            } else {
+              recipients.set(snapshot.model, { name, provider, recipient, reference: approvedReference(policy,snapshot.model) });
+            }
           }
           if (candidate.dataPolicy || ids.length || candidate.requiredTools?.length || snapshot.runtime !== "single")
             add(`server_model:${owner}:${node.id}`, "model", "queue", "Серверное подключение требует текстовый шаг без RAG, инструментов и sensitive-v1.", "models", {}, "Проверить подключение");
@@ -16138,8 +16152,7 @@ export class AgatStore {
 
     return {
       generatedAt: nowIso(),
-      modelConnections: this.modelConnections.list(project).map(({reference,name,provider,model,enabled,local,revision,recipient}) =>
-        ({reference,name,provider,model,enabled,local,revision,recipient})),
+      modelConnections: this.modelConnections.runOptions(project),
       project: this.listProjects().find((candidate) => candidate.id === project) ?? null,
       scheduler: {
         mode: schedulerMode,

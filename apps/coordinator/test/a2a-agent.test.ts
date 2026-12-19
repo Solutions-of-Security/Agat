@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1038,3 +1039,43 @@ for (const change of ["withdrawal","amount"]) {
     assert.equal(summary.confirmedMicros,0);
   });
 }
+
+test("a project policy change after granting an A2A draft blocks the POST even after re-enabling", async t => {
+  const {store,state,registry,submit} = await paidDraft(t);
+  submit("Public draft");
+  const read = store.enforceRunIdentities.bind(store);
+  let changed = false;
+  t.mock.method(store,"enforceRunIdentities",() => {
+    read();
+    if (!changed && store.listRecentA2AOutboundTasks().length) {
+      changed = true;
+      setModelPolicy(store,"default","admin",{enabled:false,revision:0});
+      setModelPolicy(store,"default","admin",{enabled:true,revision:1});
+    }
+  });
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.ok(changed);
+  assert.equal(state.sends,0);
+  assert.equal(registry.summary("default").spentMicros,0);
+  assert.equal(registry.summary("default").calls[0]?.status,"blocked");
+  const option = registry.runOptions("default").find(item=>item.provider==="a2a")!;
+  const writer = store.listAgents("default").find(agent=>agent.model===option.reference)!;
+  store.createRun({name:"New approval",agentIds:[String(writer.id)],input:"Public draft",approvalRequired:false,
+    publicModelContext:[option.consentReference!]});
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,1);
+  assert.equal(registry.summary("default").spentMicros,50);
+});
+
+test("a queued draft explains an active project refusal before discovery or reservation",async t=>{
+  const {store,state,registry,submit} = await paidDraft(t);
+  const run = submit("Public text");
+  const reads = state.cardReads;
+  setModelPolicy(store,"default","admin",{enabled:false,revision:0});
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(state.cardReads,reads);
+  assert.equal(state.sends,0);
+  assert.equal(registry.summary("default").calls.length,0);
+  const failure = store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run.id);
+  assert.match(String(failure?.message),/Передача данных внешним моделям запрещена/);
+});
