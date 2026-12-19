@@ -39,6 +39,8 @@ import { buildPreservedFileStart } from "../src/preserved-file-output.js";
 import { getProcessTemplateCatalog } from "../src/process-catalog.js";
 import { startReportTask } from "../src/business-report-pilot.js";
 import type { AuthContext } from "../src/auth.js";
+import { sampleRun } from "./pack-golden-fixture.js";
+import { packOutcomeAvailable } from "../src/process-pack-outcome.js";
 import { getInternalReportPack, type ProcessPackPreview } from "../src/process-packs.js";
 import { reportUsageStart } from "../src/product-usage-store.js";
 import { docxFile, pdfFile, fixtureExtractionReview } from "./knowledge-file-fixtures.js";
@@ -3780,6 +3782,88 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       async () => { released.push("database"); },
     ), (error: unknown) => error instanceof AggregateError && error.errors[0] === timeout);
     assert.deepEqual(released, ["worker", "server", "database"]);
+  });
+
+  it("records the accepted example on both replicas and drops a mismatched file receipt", () => {
+    const project = "pack-outcome-" + randomUUID().slice(0,8);
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pack-outcome-"));
+    const first = store(project + "-first", directory), second = store(project + "-second", directory);
+    const manifest = getInternalReportPack(1), model = project + "-worker";
+    const target = {version:manifest.version, manifestSha256:manifest.manifestSha256};
+    let node: string | undefined;
+    try {
+      first.createProject({id:project, name:project, homeRegion:cellRegion, allowedRegions:[cellRegion], residencyDomain:cellResidencyDomain});
+      const installation = first.installProcessPack(manifest.id, {...target, model}, project).installation!;
+      node = first.registerNode({name:project, platform:"test", enrollmentToken:"test", models:[model],
+        embeddingModels:[manifest.defaults.embeddingModel], region:cellRegion, residencyDomain:cellResidencyDomain}).id;
+      for (let job = first.leaseKnowledgeEmbedding(node); job; job = first.leaseKnowledgeEmbedding(node)) {
+        first.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk => ({chunkId:chunk.id, embedding:[1,0]})));
+      }
+      const context = {fleet:first.scenarioFleetReadiness(project), runtime:{mode:"database" as const, connected:true}, mcpEnabled:false};
+      const id = sampleRun(first, {node, installation}, {project, context});
+      enterPostgresTenantScope(project);
+      const preview = first.previewPackRelease(target, project, context);
+      assert.equal(preview.outcome?.status, "recorded", JSON.stringify(preview.blockers));
+      assert.deepEqual(second.previewPackRelease(target, project, context), preview);
+      assert.ok(packOutcomeAvailable(second, project, preview.outcome));
+      first.db.prepare("UPDATE artifacts SET size_bytes=size_bytes+1 WHERE project_id=? AND run_id=?").run(project,id);
+      assert.equal(second.previewPackRelease(target, project, context).outcome?.status, "artifact");
+    } finally {
+      try {
+        runWithPostgresSystemScope(() => {
+          try { if (node) first.db.prepare("UPDATE nodes SET status='offline' WHERE id=?").run(node); }
+          finally { first.close(); second.close(); }
+        });
+      } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+    }
+  });
+
+  it("checks the report role experiment against the same sources on both coordinators", () => {
+    const suffix = randomUUID().slice(0,8), project = "pack-golden-" + suffix;
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pack-golden-"));
+    const first = store(project + "-first", directory), second = store(project + "-second", directory);
+    const model = project + "-agent", embeddingModel = project + "-embedding";
+    let node: string | undefined;
+    try {
+      first.createProject({id:project, name:project});
+      const p = getInternalReportPack(3);
+      const target = { version:p.version, manifestSha256:p.manifestSha256 };
+      const source = String(first.createKnowledgeCollection({name:"Example", embeddingModel}, project).id);
+      first.ingestKnowledgeDocument(source, {name:"Sample", content:"Example text"}, project);
+      node = first.registerNode({name:project, platform:"test", enrollmentToken:"test", models:[model], embeddingModels:[embeddingModel],
+        region:cellRegion, residencyDomain:cellResidencyDomain}).id;
+      const job = first.leaseKnowledgeEmbedding(node)!;
+      first.completeKnowledgeEmbedding(node, job.leaseId, job.chunks.map(chunk => ({chunkId:chunk.id, embedding:[1,0]})));
+      const installed = first.installProcessPack(p.id, {...target, model, knowledgeCollectionIds:[source]}, project).installation!;
+      const agentId = installed.agentIds.reviewer!;
+      const promptId = String(first.listPromptRegistry(project).find(row => row.agentId === agentId)!.id);
+      const dataset = first.createEvalDataset({name:project, examples:[{input:p.sample.input, referenceOutput:p.sample.expected,
+        requiredTerms:["example"], knowledgeCollectionIds:[source]}]}, project);
+      const experimentId = String(first.createEvalExperiment({name:project, datasetId:String(dataset.id), datasetVersion:1,
+        agentId, promptId, promptVersion:1, model, minQualityScore:100}, project).id);
+      const lease = first.leaseNext(node)!;
+      assert.equal(lease.agent.id, agentId);
+      first.completeLease(node, lease.leaseId, "An example", [], {model, modelCalls:1});
+      first.getEvalExperiment(experimentId, project);
+      const context = {fleet:first.scenarioFleetReadiness(project), runtime:{mode:"database" as const, connected:true}, mcpEnabled:false};
+      const preview = first.previewPackRelease(target, project, context);
+      const input = { ...target, candidateSha256:preview.candidateSha256, experiments:{reviewer:experimentId} };
+      enterPostgresTenantScope(project);
+      const result = second.evaluatePackRelease(input, project, context);
+      assert.deepEqual(first.evaluatePackRelease(input, project, context), result);
+      assert.equal(result.roles[0]!.status, "passed");
+      assert.match(result.goldenSha256!, /^[a-f0-9]{64}$/);
+      assert.ok(result.preview.blockers.includes("profile_unqualified"));
+      runWithPostgresSystemScope(() => first.ingestKnowledgeDocument(source, {name:"Additional", content:"New text"}, project));
+      assert.throws(() => second.evaluatePackRelease(input, project, context), {code:"pack_changed", status:409});
+    } finally {
+      try {
+        runWithPostgresSystemScope(() => {
+          try { if (node) first.db.prepare("UPDATE nodes SET status='offline' WHERE id=?").run(node); }
+          finally { first.close(); second.close(); }
+        });
+      } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+    }
   });
 
   it("installs agents under the pack transaction with repeatable read as tenant default",()=>{

@@ -69,6 +69,8 @@ import { recoveryLink, scheduleEvidence, scenarioTrigger, ScenarioPreflightError
 import { getInternalReportPack, internalReportGraph, validateProcessPackInput, processPackChanges, type ProcessPackInput, type ProcessPackInstallation, type ProcessPackPreview, type ProcessPackActivation, type ProcessPackHistoryEntry } from "./process-packs.js";
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
+import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
@@ -8895,6 +8897,7 @@ export class AgatStore {
           insertStage.run(randomUUID(), runId, String(input.agentId), JSON.stringify(snapshot), timestamp, timestamp);
           insertItem.run(randomUUID(), experimentId, String(example.id), runId, timestamp, timestamp);
           this.addEvent(runId, null, null, "info", "eval.candidate.queued", "Golden eval пример добавлен в batch", {
+            reportCaseSha256: reportCaseStamp(experimentId, runId, minQualityScore, example),
             experimentId,
             datasetId: input.datasetId,
             datasetVersion,
@@ -11809,6 +11812,16 @@ export class AgatStore {
     }
   }
 
+  evaluatePackRelease(input: unknown, projectId = "default", context?: ScenarioPreflightContext): PackGoldenResult {
+    const checked = packGoldenInput(input);
+    const read = () => {
+      const project = this.requireProject(projectId);
+      const preview = this.previewPackRelease({ version: checked.version, manifestSha256: checked.manifestSha256 }, project, context);
+      return checkPackGolden(this, project, checked, preview, experiment => this.evalExperimentState(experiment, true));
+    };
+    return this.transactionDepth ? read() : this.readSnapshot("Pack release experiments", read);
+  }
+
   previewPackRelease(input: unknown, projectId = "default", context?: ScenarioPreflightContext): ReleasePreview {
     const target = releaseTarget(input);
     const read = () => inspectPackRelease(this, this.requireProject(projectId), target,
@@ -12232,9 +12245,10 @@ export class AgatStore {
       AND pi.process_version = ? AND pi.runtime = ? AND pi.status = 'completed'
       AND (pi.runtime = 'database' OR EXISTS (
         SELECT 1 FROM events observed WHERE observed.run_id = pi.run_id AND observed.type = 'process.scenario.temporal_observed'
-      )) ORDER BY pi.completed_at DESC`)
+      )) ORDER BY COALESCE((SELECT MAX(done.id) FROM events done
+        WHERE done.run_id = pi.run_id AND done.project_id = r.project_id AND done.type IN ('process.instance.completed', 'run.completed')), e.id) DESC, e.id DESC`)
       .all(project, processId, version, runtime) as Row[])
-      .find((row) => eligible.has(parseJson<{ fingerprint?: string }>(row.data_json, {}).fingerprint ?? "")
+      .find((row) => eligible.has(parseJson<{ fingerprint?: string } | null>(row.data_json, null)?.fingerprint ?? "")
         && this.matchesScenarioSteps(String(row.id), project, definitions, offers)) : undefined;
     const verification = evidence ? { runtime, instanceId: String(evidence.id), runId: String(evidence.run_id), completedAt: String(evidence.completed_at), href: `#runs/${encodeURIComponent(String(evidence.run_id))}` } : null;
     if (hasShadow) notices.push("Доступность модели и точное совпадение профиля проверяются при вызове. Успешный основной сценарий не подтверждает качество локальных проверок.");
@@ -15485,6 +15499,10 @@ export class AgatStore {
         characters: output.length,
         storedArtifacts,
         metrics,
+        ...(snapshot?.source === "evaluation" || snapshot?.source === "model_judge" ||
+          (snapshot?.source === "process_queue" && ["researcher", "analyst", "reviewer"].includes(String(stage.process_node_id))) ? {
+          reportEvaluationSha256: reportEvaluationStamp(stage, sha256Text(output), JSON.stringify(metrics), executionMetrics?.model),
+        } : {}),
       });
 
       if (stage.stage_kind === "compensation") {
@@ -15737,6 +15755,7 @@ export class AgatStore {
           this.addEvent(String(stage.run_id), stageId, null, "info", "approval.approved", "Действие разрешено оператором", {
             processNodeId: stage.process_node_id,
             stageKind: "approval",
+            ...(stage.process_node_id === "approval" && typeof output === "string" ? { approvedOutputSha256: sha256Text(output) } : {}),
             ...(activity.form ? { formData: values } : {}),
           });
           if (!processInstance || typeof stage.process_node_id !== "string") {

@@ -5,6 +5,7 @@ import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import type { AgatStore } from "./database.js";
 import { normalizeKnowledgeDocumentInput } from "./knowledge.js";
 import { getInternalReportPack, type ProcessPackHistoryEntry } from "./process-packs.js";
+import { inspectPackOutcome } from "./process-pack-outcome.js";
 import type { ScenarioPreflightContext } from "./scenario-preflight.js";
 import type { SyncDatabase } from "./sync-database.js";
 
@@ -88,7 +89,7 @@ function protectionConsistent(db: SyncDatabase, project: string, unprotected: Se
 }
 
 export type ReleaseBlocker = "definition" | "selection" | "queue" | "protected" | "policy" | "example_changed"
-  | "profile_unqualified" | "scenario_unverified";
+  | "profile_unqualified" | "scenario_unverified" | "example_outcome";
 
 // Called in one repeatable read snapshot or inside a serialized pack operation.
 export function inspectPackRelease(store: AgatStore, project: string, target: ReleaseTarget, cell: PackCell,
@@ -155,7 +156,11 @@ export function inspectPackRelease(store: AgatStore, project: string, target: Re
     "report.candidate.v1", project, manifest.id, manifest.version, manifest.manifestSha256,
     definition, activeRevision, preflight.fingerprint, policySha256,
   ])) : null;
+  const outcome = candidateSha256 && example && preflight?.verification && !blockers.length
+    ? inspectPackOutcome(store.db, project, {manifest, installation}, preflight, candidateSha256) : null;
+  if (outcome && !outcome.outcomeSha256) blockers.push("example_outcome");
   return {
+    outcome,
     version: manifest.version, manifestSha256: manifest.manifestSha256,
     activeVersion: activeInstallation?.version ?? null, activeRevision,
     candidateSha256, policySha256, policy, definitionSha256: definition, scenarioSha256: preflight?.fingerprint ?? null,
