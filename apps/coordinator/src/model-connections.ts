@@ -45,7 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_model_calls_history ON model_calls(project_id, co
 CREATE TABLE IF NOT EXISTS model_audit (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), target TEXT NOT NULL,
   actor TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL
-);`;
+);
+CREATE INDEX IF NOT EXISTS idx_model_setting_changes ON model_audit(project_id, target, revision DESC, created_at DESC, id DESC);`;
 
 type Fields = Record<string,unknown>;
 type ModelConfig = (ProviderConfig | (Omit<ProviderConfig,"provider"> & {provider:"a2a";skillId?:string;tenant?:string|null})) & {

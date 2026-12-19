@@ -70,6 +70,7 @@ import { getInternalReportPack, internalReportGraph, validateProcessPackInput, p
 import { activePackRevision, processPackState, ProcessPackHistoryError, type ProcessPackState } from "./process-pack-history.js";
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { connectionChangeTypes, connectionEventTarget } from "./connection-audit.js";
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
@@ -2868,7 +2869,16 @@ export class AgatStore {
         )
       `);
     }
+    // PostgreSQL may not use a JSON expression below a row security policy.
+    // Compute the target on write so a tenant can seek with column equality.
+    const postgresEvents = this.db.dialect==="postgresql";
+    if (postgresEvents && !eventColumns.some(column=>column.name==="connection_target")) {
+      this.db.exec(`ALTER TABLE events ADD COLUMN connection_target TEXT GENERATED ALWAYS AS
+        (${connectionEventTarget(true)}) STORED`);
+    }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_connection_setting_events ON events(project_id, ${postgresEvents ? "connection_target" : connectionEventTarget(false)}, id DESC)
+      WHERE type IN (${connectionChangeTypes});
       CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
       WHERE type = 'approval.decision.recorded';
       CREATE INDEX IF NOT EXISTS idx_pack_decisions_project ON events(project_id, id)
@@ -3611,6 +3621,14 @@ export class AgatStore {
 
   private postgresSchemaManifestSha256(): string {
     if (this.stateStoreDriver !== "postgresql") throw new Error("PostgreSQL schema manifest доступен только для PostgreSQL");
+    // An older admission may have no projection. Check the expression
+    // separately so both runtimes compute the same manifest during rollout.
+    const target = this.db.prepare(`SELECT is_generated, data_type, generation_expression FROM information_schema.columns
+      WHERE table_schema=current_schema() AND table_name='events' AND column_name='connection_target'`).get();
+    if (target && (target.is_generated !== "ALWAYS" || target.data_type !== "text" ||
+        String(target.generation_expression).trim() !== connectionEventTarget(true))) {
+      throw new Error("PostgreSQL schema manifest drift: unexpected generation of events.connection_target");
+    }
     const rows = this.db.prepare(`
       SELECT kind, object_name, definition FROM (
         SELECT

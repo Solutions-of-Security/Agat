@@ -161,6 +161,19 @@ test("the directory accepts only authenticated project-scoped reads and strict f
       assert.equal((await get(bad)).status,400,bad);
     }
     const path="/a2a/"+remote.id+"/usage";
+    const changes=await get(path+"?section=changes");
+    assert.equal(changes.status,200);
+    assert.equal(changes.location,"/api/v1/connections"+path+"?section=changes");
+    const created=JSON.parse(changes.text).items[0];
+    assert.equal(created.revision,remote.updatedAt);
+    assert.equal(created.actor,"system");
+    assert.doesNotMatch(changes.text,/endpoint|peer.invalid|token|oauth|authMode|skillId|private/);
+    for (const cursor of ["0","01","1.2","-1","9223372036854775808",randomUUID(),"",created.id+"&after=2"]) {
+      assert.equal((await get(path+"?section=changes&after="+cursor)).status,400);
+    }
+    assert.equal((await get(path+"?section=changes",adminToken,"default")).status,404);
+    assert.equal((await get(path+"?section=changes&project=other")).status,400);
+    assert.deepEqual(JSON.parse((await get(path+"?section=changes&after="+created.id)).text),{items:[],next:null});
     for (const bad of ["", "?section=", "?section=other", "?section=history&section=history",
       "?section=history&after=", "?section=history&project=other", "?section=history&after="+randomUUID(),
       "?section=assignments&after=invalid", "?section=history&after="+remote.id+"&after="+remote.id]) {
@@ -194,6 +207,9 @@ test("the directory uses the same admin boundary as model settings", async t => 
     assert.doesNotMatch(await r.text(),/Alpha tools|Second project/);
     const usage = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/usage?section=history");
     assert.equal(usage.status,403,role);
+    const audit = await fixture.api(fixture.token(role),"/connections/mcp/"+local.id+"/usage?section=changes");
+    assert.equal(audit.status,403,role);
+    assert.doesNotMatch(await audit.text(),/system|private|settingsRevision/);
   }
   const r=await fixture.api(fixture.token("admin"),"/connections");
   assert.equal(r.status,200);
@@ -655,4 +671,123 @@ test("model settings and budgets also roll back on a caught audit error",t=>{
     assert.throws(()=>store.atomic(()=>assert.throws(attempt,/model audit unavailable/)),/model audit unavailable/);
     assert.deepEqual(snapshot(),before);
   }
+});
+
+test("the audit follows each model revision with a verified cursor and no receipt or budget entries",t=>{
+  const {store,bind}=fixture(t);
+  const c=bind("Audit"), other=bind("Other");
+  const registry=store.modelConnections;
+  const history=(after?:string)=>connectionUsage(store,"default",{kind:"model",id:c.id,section:"changes",after});
+  for(let revision=1;revision<=34;revision++) {
+    registry.update("default",c.id,{revision,maxTokens:128+revision},"operator");
+  }
+  const last=registry.retire("default",c.id,35,"remover")!;
+  const at="2026-04-10T10:00:00.000Z";
+  store.db.prepare("UPDATE model_audit SET created_at=? WHERE target=?").run(at,c.id);
+  for (const action of ["unknown","limits","reconcile"]) {
+    store.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
+      .run(randomUUID(),"default",c.id,"private",action,999,at);
+  }
+  const first=history();
+  assert.ok(first && first!=="invalid-cursor" && first.next);
+  const rows=first.items;
+  assert.equal(rows.length,30);
+  assert.deepEqual(rows[0],{kind:"model",id:rows[0]!.id,action:"retire",actor:"remover",revision:last.revision,createdAt:at});
+  assert.equal(first.next,rows[29]!.id);
+  const second=history(first.next);
+  assert.ok(second && second!=="invalid-cursor" && !second.next);
+  const all=[...rows,...second.items];
+  assert.equal(new Set(all.map(r=>r.id)).size,36);
+  assert.deepEqual(all.map(r=>"revision" in r ? r.revision : null),Array.from({length:36},(_,i)=>36-i));
+  assert.doesNotMatch(JSON.stringify(all),/private|test-only|token|endpoint/);
+  const different=store.db.prepare("SELECT id FROM model_audit WHERE target=?").get(other.id)!;
+  assert.equal(history(String(different.id)),"invalid-cursor");
+  assert.equal(history(randomUUID()),"invalid-cursor");
+  assert.equal(connectionUsage(store,"other",{kind:"model",id:c.id,section:"changes"}),null);
+});
+
+test("project event pages ignore unrelated fields, keep old entries and survive physical removal",t=>{
+  const {store,add}=fixture(t);
+  const {remote,mcp}=add("default");
+  const other=add("other");
+  const id=String(remote.id), server=String(mcp.id);
+  const history=(after?:string)=>connectionUsage(store,"default",{kind:"a2a",id,section:"changes",after});
+  const insert=store.db.prepare(`INSERT INTO events(type,project_id,level,message,data_json,created_at)
+    VALUES (?,?,'info','unrelated text',?,'2026-03-13T16:00:00.000Z')`);
+  const old={remoteId:id,projectId:"default",token:"old-secret",oauthAudience:"private"};
+  insert.run("a2a.remote.updated","default",JSON.stringify(old));
+  for(let i=0;i<32;i++) {
+    store.updateA2ARemote(id,{name:"Saved "+i},"default","admin "+i);
+  }
+  // Deliberate false matches must not terminate a page or qualify as cursors.
+  for(let i=0;i<40;i++) insert.run("a2a.remote.created","default",JSON.stringify({...old,remoteId:randomUUID(),name:id}));
+  insert.run("a2a.remote.updated","default","private-invalid-"+id);
+  insert.run("a2a.remote.deleted","other",JSON.stringify({...old,actor:"private"}));
+  insert.run("other","default",JSON.stringify({...old,actor:"private"}));
+  insert.run("a2a.remote.created","default",JSON.stringify({...old,projectId:"other",actor:"private"}));
+  const invalid=String(store.db.prepare("SELECT MAX(id) AS id FROM events").get()!.id);
+  assert.equal(history(invalid),"invalid-cursor");
+  assert.ok(store.deleteA2ARemote(id,"default","removed"));
+  const first=history();
+  assert.ok(first && first!=="invalid-cursor" && first.next);
+  const second=history(first.next);
+  assert.ok(second && second!=="invalid-cursor" && !second.next);
+  const all=[...first.items,...second.items];
+  assert.equal(all.length,35);
+  assert.equal(new Set(all.map(r=>r.id)).size,35);
+  assert.ok(all.every((r,i)=>i===0 || BigInt(r.id)<BigInt(all[i-1]!.id)));
+  const latest=all[0]!, legacy=all.at(-2)!;
+  assert.ok("action" in latest && latest.action==="delete" && latest.actor==="removed");
+  assert.deepEqual(legacy,{id:legacy.id,kind:"a2a",action:"update",actor:null,revision:null,enabled:null,
+    createdAt:"2026-03-13T16:00:00.000Z"});
+  assert.doesNotMatch(JSON.stringify(all),/private|unrelated|secret|oauth|peer.invalid|agentCard|Saved/);
+  assert.equal(connectionUsage(store,"other",{kind:"a2a",id,section:"changes"}),null);
+  assert.equal(connectionUsage(store,"default",{kind:"a2a",id:String(other.remote.id),section:"changes"}),null);
+  assert.equal(connectionUsage(store,"default",{kind:"mcp",id:server,section:"changes",after:first.next}),"invalid-cursor");
+  const mcpAudit=connectionUsage(store,"default",{kind:"mcp",id:server,section:"changes"});
+  assert.ok(mcpAudit && mcpAudit!=="invalid-cursor");
+  const row=mcpAudit.items[0]!;
+  assert.ok("action" in row && row.action==="create" && row.actor==="system" && row.revision===mcp.settingsRevision);
+  assert.equal(history(row.id),"invalid-cursor");
+});
+
+test("event cursors preserve the full integer above the JavaScript precision boundary",t=>{
+  const {store,add}=fixture(t);
+  const {mcp}=add("default");
+  const id=String(mcp.id);
+  const insert=store.db.prepare(`INSERT INTO events(id,project_id,type,level,message,data_json,created_at)
+    VALUES (?,'default','mcp.server.updated','info','event',?,'2026-01-01T00:00:00.000Z')`);
+  for (let i=0n;i<31n;i++) insert.run(String(9007199254740992n+i),JSON.stringify({projectId:"default",serverId:id}));
+  const query={kind:"mcp" as const,id,section:"changes" as const};
+  const first=connectionUsage(store,"default",query);
+  assert.ok(first && first!=="invalid-cursor" && first.next);
+  assert.equal(first.next,"9007199254740993");
+  const page=connectionUsage(store,"default",{...query,after:first.next});
+  assert.ok(page && page!=="invalid-cursor");
+  assert.equal(page.items.length,2);
+  assert.equal(page.items[0]!.id,"9007199254740992");
+});
+
+test("two changes with the same model revision and time can straddle a page boundary",t=>{
+  const {store,bind}=fixture(t);
+  const c=bind("Two actions");
+  store.modelConnections.update("default",c.id,{
+    revision:1,apiKey:"replacement-fixture",inputMicros:2,outputMicros:3,
+  },"operator");
+  for(let revision=2;revision<=30;revision++) {
+    store.modelConnections.update("default",c.id,{revision,maxTokens:100+revision},"operator");
+  }
+  store.db.prepare("UPDATE model_audit SET created_at=? WHERE target=?").run("2026-04-10T10:00:00.000Z",c.id);
+  const query={kind:"model" as const,id:c.id,section:"changes" as const};
+  const first=connectionUsage(store,"default",query);
+  assert.ok(first && first!=="invalid-cursor" && first.next);
+  const next=connectionUsage(store,"default",{...query,after:first.next});
+  assert.ok(next && next!=="invalid-cursor" && !next.next);
+  const rows=[...first.items,...next.items];
+  assert.equal(rows.length,32);
+  assert.equal(new Set(rows.map(r=>r.id)).size,32);
+  const pair=rows.slice(29,31);
+  assert.ok(pair.every(r=>"revision" in r && r.revision===2));
+  assert.deepEqual(pair.map(r=>"action" in r?r.action:null).sort(),["rotate","tariff"]);
+  assert.ok(pair[0]!.id>pair[1]!.id);
 });
