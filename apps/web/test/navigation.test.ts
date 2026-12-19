@@ -43,6 +43,10 @@ test("local project and global credentials expose only the applicable operations
   assert.equal(global.canManageScheduler, true);
   const narrowed = workspaceCapabilities({ ...principal, globalProjectAccess: true, projectIds: ["*"], scopes: ["read"] });
   assert.equal(narrowed.canReadWorkerPools, true);
+  assert.equal(narrowed.canReadConnections, true);
+  assert.equal(narrowed.canManageProject, false);
+  assert.equal(workspaceCapabilities({...principal, roles:["designer"]}).canReadConnections, false);
+  assert.equal(workspaceCapabilities({...principal, scopes:["admin"]}).canReadConnections, false);
   assert.equal(narrowed.canDecideApprovals || narrowed.canCreateRuns || narrowed.canManageProject || narrowed.canManageGlobal, false);
   assert.equal(workspaceCapabilities({ ...principal, roles: ["operator"], principalKind: "service" }).canDecideApprovals, false);
   assert.equal(workspaceCapabilities({ ...principal, roles: ["auditor"], globalProjectAccess: true }).canReadWorkerPools, false);

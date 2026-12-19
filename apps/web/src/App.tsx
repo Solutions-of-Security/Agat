@@ -1040,8 +1040,9 @@ export default function App() {
           {activeView === "models" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем Model Router</strong></div>}>
               <ModelsPage
-                key={currentProjectId}
+                key={JSON.stringify([currentProjectId,user?.subject,user?.authenticationMode])}
                 canManageConnections={canManageProject}
+                canReadConnections={access.canReadConnections}
                 models={overview.models}
                 nodes={overview.nodes}
                 agents={overview.agents}

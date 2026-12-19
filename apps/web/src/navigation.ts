@@ -119,6 +119,7 @@ export function workspaceCapabilities(user: AuthUser | null) {
   const canManageGlobal = canManageProject && (!scoped || !!user?.globalProjectAccess);
   return {
     canManageProject,
+    canReadConnections: roles.includes("admin") && allowed("read"),
     canManageCredentials: base.canDesign && allowed("credentials"),
     canPreviewPolicy: base.canDesign && allowed("read"),
     canManageGlobal,

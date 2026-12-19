@@ -5,6 +5,7 @@ import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../r
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
+import { connectionContext, type ConnectionFilter, type DirectoryPage } from "./connectionDirectory";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -269,6 +270,13 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
     throw new ApiError(response.status, "Не удалось получить полный результат сверки");
   }
   return parseResponse<T>(response);
+}
+
+async function connectionRead<T>(path: string, signal: AbortSignal) {
+  const checkContext = connectionContext(signal);
+  const page = await requestAction<T>(path, {signal, checkContext, attemptTimeoutMs:15_000}, false);
+  checkContext();
+  return page;
 }
 
 async function processIntentResponse(target: IntentTarget, suffix: string, signal: AbortSignal,
@@ -633,6 +641,12 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
+  connectionDirectory: (filter: ConnectionFilter, after: string | undefined, signal: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (filter !== "all") params.set("kind", filter);
+    if (after) params.set("after", after);
+    return connectionRead<DirectoryPage>("/connections" + (params.size ? "?" + params : ""), signal);
+  },
   modelRegistry: (signal?: AbortSignal, held = false, before?: string) => {
     const params = new URLSearchParams();
     if (held) params.set("calls", "held");

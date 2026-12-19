@@ -6,6 +6,7 @@ import type {
   ModelRouterPolicy,
   NodeModelProfile,
 } from "../types";
+import { ConnectionDirectoryButton } from "./ConnectionDirectory";
 import { ModelConnectionsPanel } from "./ModelConnectionsPanel";
 import { ModelDataPolicies } from "./ModelDataPolicies";
 import { Icon } from "./Icon";
@@ -32,6 +33,7 @@ interface ModelInventory {
 
 interface ModelsPageProps {
   canManageConnections?: boolean;
+  canReadConnections?: boolean;
   canManageDataPolicy: boolean;
   onChanged: () => Promise<void>;
   models: string[];
@@ -172,7 +174,7 @@ function ModelRouterPolicyCard({
   );
 }
 
-export function ModelsPage({ canManageConnections, models, nodes, agents, modelRouter, busy, onSavePolicy, canManageDataPolicy, onChanged }: ModelsPageProps) {
+export function ModelsPage({ canReadConnections, canManageConnections, models, nodes, agents, modelRouter, busy, onSavePolicy, canManageDataPolicy, onChanged }: ModelsPageProps) {
   const recovery = useRecoveryTarget();
   useRecoveryFocus(recovery.get("model") ? `model-${recovery.get("model")}` : recovery.get("section") === "policy" ? "model-router-policy" : null, nodes);
   const recoveryNode = nodes.find((node) => node.id === recovery.get("nodeId"));
@@ -213,7 +215,13 @@ export function ModelsPage({ canManageConnections, models, nodes, agents, modelR
         <div><h1>Модели</h1><p>Подключайте провайдеров и выбирайте правила распределения задач между узлами.</p></div>
       </div>
 
-      {canManageConnections && <ModelConnectionsPanel onChanged={onChanged} />}
+      {canManageConnections
+        ? <ModelConnectionsPanel onChanged={onChanged} canReadConnections={!!canReadConnections} />
+        : canReadConnections && <section className="data-model-policies" aria-labelledby="connection-read-title">
+          <div className="connection-bar"><h2 id="connection-read-title">Подключения проекта</h2>
+            <ConnectionDirectoryButton/>
+          </div>
+        </section>}
       <div className="live-source live-source--models">
         <span><i />ROUTER</span>
         <p>Узлы сообщают о доступных моделях. Скорость измеряется по выполненным задачам.</p>
