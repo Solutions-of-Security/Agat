@@ -2166,6 +2166,7 @@ export interface SaveA2ARemoteRequest {
 }
 
 export interface UpdateA2ARemoteRequest {
+  expectedUpdatedAt?: string;
   name?: string;
   enabled?: boolean;
   allowFileArtifacts?: boolean;

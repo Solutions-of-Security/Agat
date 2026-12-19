@@ -1060,6 +1060,7 @@ export interface CreateA2ARemoteInput {
 }
 
 export interface UpdateA2ARemoteInput extends Partial<Omit<CreateA2ARemoteInput, "agentCardUrl">> {
+  expectedUpdatedAt?: string;
   auth?: CreateA2ARemoteInput["auth"];
 }
 

@@ -329,7 +329,7 @@ function A2ARegistry({
 
   async function toggleRemote(remote: A2ARemote) {
     try {
-      await mutate(`remote-toggle:${remote.id}`, () => api.updateA2ARemote(remote.id, { enabled: !remote.enabled }));
+      await mutate(`remote-toggle:${remote.id}`, () => api.updateA2ARemote(remote.id, { enabled: !remote.enabled, expectedUpdatedAt: remote.updatedAt }));
     } catch {
       // Ошибка показана на странице.
     }
@@ -337,18 +337,18 @@ function A2ARegistry({
 
   async function removeRemote(remote: A2ARemote) {
     const decision = await requestAction({
-      title: "Удалить outbound peer?",
+      title: "Удалить подключение A2A?",
       description: "АГАТ больше не сможет отправлять новые задачи этому внешнему агенту.",
       subject: remote.name,
-      subjectLabel: "Outbound peer",
-      impact: "Настройки подключения и task mirrors будут удалены. Audit events останутся доступными.",
-      recovery: "Добавьте peer заново и повторно настройте endpoint, skill и credentials.",
-      confirmLabel: "Удалить peer",
+      subjectLabel: "Удалённый агент",
+      impact: "Если есть отправки или привязки к моделям, агент отключится. История и настройки сохранятся. Подключение без связей и отправок будет удалено.",
+      recovery: "Отключённого агента можно включить снова. Удалённое подключение придётся создать заново.",
+      confirmLabel: "Подтвердить удаление",
       tone: "danger",
     });
     if (!decision.confirmed) return;
     try {
-      await mutate(`remote-delete:${remote.id}`, () => api.deleteA2ARemote(remote.id));
+      await mutate(`remote-delete:${remote.id}`, () => api.deleteA2ARemote(remote.id, remote.updatedAt));
     } catch {
       // Ошибка показана на странице.
     }
@@ -540,7 +540,7 @@ function A2ARegistry({
               <div className="a2a-endpoint__actions">
                 {canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate) ? <button className="button button--secondary" type="button" disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => { setInvokeResult(null); setInvokeRemote({ remote, input: "" }); }}><Icon name="publish" size={14} />Invoke</button> : null}
                 {canDesign ? <button className="icon-button" type="button" aria-label={remote.enabled ? "Выключить peer" : "Включить peer"} onClick={() => void toggleRemote(remote)}><Icon name={remote.enabled ? "close" : "play"} size={15} /></button> : null}
-                {canDesign ? <button className="icon-button" type="button" aria-label="Удалить outbound peer" onClick={() => void removeRemote(remote)}><Icon name="trash" size={15} /></button> : null}
+                {canDesign ? <button className="icon-button" type="button" aria-label="Удалить подключение A2A" onClick={() => void removeRemote(remote)}><Icon name="trash" size={15} /></button> : null}
               </div>
             </article>
           ))}

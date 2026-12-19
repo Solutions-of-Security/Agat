@@ -435,8 +435,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  deleteA2ARemote: (remoteId: string) =>
-    request<void>(`/a2a/remotes/${encodeURIComponent(remoteId)}`, { method: "DELETE" }),
+  deleteA2ARemote: (remoteId: string, updatedAt?: string) => {
+    const query = updatedAt === undefined ? "" : "?expectedUpdatedAt=" + encodeURIComponent(updatedAt);
+    return request<void>(`/a2a/remotes/${encodeURIComponent(remoteId)}${query}`, { method: "DELETE" });
+  },
   invokeA2ARemote: (remoteId: string, payload: InvokeA2ARemoteRequest) =>
     request<A2AOutboundInvocationResponse>(`/a2a/remotes/${encodeURIComponent(remoteId)}/message:send`, {
       method: "POST",

@@ -90,6 +90,22 @@ export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 export class ModelConnections {
   constructor(private readonly store: AgatStore, private readonly key: string, readonly allowlist: string[], private readonly a2aPolicy?: A2AOutboundPolicy) {}
   private get db() { return this.store.db; }
+  // Only read configuration metadata. Historical overrides still refer
+  // to this registration when a model is disabled or its channel is closed.
+  *remoteBindings(project: string, remoteId: string, after = "") {
+    const statement = this.db.prepare(`SELECT id, name, config_json, revision, enabled FROM model_connections
+      WHERE project_id = ? AND id > ? AND config_json LIKE ? ORDER BY id`);
+    for (const row of statement.iterate(project, after, "%" + remoteId + "%")) {
+      let config;
+      try { config = JSON.parse(String(row.config_json)); } catch { continue; }
+      if (config?.provider !== "a2a" || config.model !== remoteId) continue;
+      yield { id: String(row.id), name: String(row.name), revision: Number(row.revision), enabled: Number(row.enabled) === 1 };
+    }
+  }
+  hasRemoteBinding(project: string, id: string): boolean {
+    for (const binding of this.remoteBindings(project, id)) if (binding) return true;
+    return false;
+  }
   private row(project: string, id: string) {
     const row = this.db.prepare("SELECT * FROM model_connections WHERE id = ? AND project_id = ?").get(id, project);
     if (!row) throw new Error("Подключение проекта не найдено");
@@ -179,6 +195,12 @@ export class ModelConnections {
     const id = randomUUID();
     return this.store.atomic(()=>{
       if (config.provider === "a2a") {
+        // Serialize registration removal with the first binding. The
+        // provider-specific checks below must also observe the locked row.
+        if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM a2a_remotes
+          WHERE id = ? AND project_id = ? AND enabled = 1 FOR SHARE`).get(config.model, project)) {
+          throw new Error("Регистрация A2A отключена или удалена");
+        }
         const remote = requireA2AAgent(this.store,project,config);
         if ((body.skillId !== undefined && body.skillId !== remote.skillId) ||
             (body.tenant !== undefined && body.tenant !== remote.tenant)) {

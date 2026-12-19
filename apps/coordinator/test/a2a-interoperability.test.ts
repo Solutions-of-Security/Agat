@@ -433,7 +433,15 @@ describe("A2A 1.4 interoperability", () => {
     store.updateA2ARemote(live.id, { name: "Changed" });
     assert.throws(() => store.reserveDirectA2A(live, {message:{messageId:"late"}}, {subject:"tester",display:"Test"}, false),
       /изменились/);
-    assert.equal((await fetch(url, {method:"DELETE"})).status, 409);
+    const stale = "?expectedUpdatedAt=" + encodeURIComponent(live.updatedAt);
+    assert.equal((await fetch(url + stale, {method:"DELETE"})).status, 409);
+    assert.equal((await fetch(url + stale + "&expectedUpdatedAt=again", {method:"DELETE"})).status, 400);
+    assert.equal((await fetch(url, {method:"PATCH",headers:{"content-type":"application/json"},
+      body:JSON.stringify({enabled:false,expectedUpdatedAt:live.updatedAt})})).status, 409);
+    assert.equal(store.getA2ARemoteConnection(live.id)?.enabled, true);
+    assert.equal((await fetch(url, {method:"DELETE"})).status, 204);
+    assert.equal((await send("another")).status, 404);
+    assert.equal(observed.length, 4);
     assert.equal(store.getA2AOutboundTask(String(earlier.id))?.state, "AGAT_OUTCOME_UNKNOWN");
   });
 

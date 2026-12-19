@@ -1681,7 +1681,9 @@ export function createCoordinatorServer(
       }
       if (request.method === "DELETE" && manageA2ARemoteId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        if (!store.deleteA2ARemote(manageA2ARemoteId, auth.projectId, auth.username)) {
+        const revisions = url.searchParams.getAll("expectedUpdatedAt");
+        if (revisions.length > 1) throw new HttpError(400, "Передайте одну версию регистрации A2A");
+        if (!store.deleteA2ARemote(manageA2ARemoteId, auth.projectId, auth.username, revisions[0])) {
           throw new HttpError(404, "Outbound A2A peer не найден");
         }
         noContent(response);

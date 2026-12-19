@@ -7960,10 +7960,19 @@ export class AgatStore {
     actor = "system",
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const current = this.getA2ARemoteConnection(id, project);
-    if (!current) return null;
-    const currentAuth = this.getA2ARemoteAuth(id, project)!;
-    const auth = input.auth ? this.normalizeA2ARemoteAuth(input.auth) : currentAuth;
+    return this.guardedWrite(() => this.editA2ARemote(id, input, project, actor), "read_committed");
+  }
+
+  private editA2ARemote(id: string, input: UpdateA2ARemoteInput, project: string, actor: string) {
+    const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
+    const row = this.db.prepare("SELECT * FROM a2a_remotes WHERE id = ? AND project_id = ?" + lock).get(id, project) as Row | undefined;
+    if (!row) return null;
+    const current = this.a2aRemoteConnection(row);
+    if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== current.updatedAt) {
+      throw new A2AOutboundConflict("Настройки A2A изменились. Обновите страницу.");
+    }
+    const auth = input.auth ? this.normalizeA2ARemoteAuth(input.auth)
+      : decryptJson(row.auth_blob, this.credentialsKey) as A2ARemoteAuthMaterial;
     const authSecret = auth.mode === "bearer" ? auth.bearerToken! : auth.mode === "oauth2_token_exchange" ? auth.clientSecret! : "";
     const timestamp = connectionRevisionTime(current.updatedAt);
     const changed = this.db.prepare(`
@@ -7996,14 +8005,26 @@ export class AgatStore {
     return this.listA2ARemotes(project).find((remote) => remote.id === id) ?? null;
   }
 
-  deleteA2ARemote(id: string, projectId = "default", actor = "system"): boolean {
+  deleteA2ARemote(id: string, projectId = "default", actor = "system", expectedUpdatedAt?: string): boolean {
     const project = this.requireProject(projectId);
     return this.guardedWrite(() => {
       const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
-      const remote = this.db.prepare("SELECT name FROM a2a_remotes WHERE id = ? AND project_id = ?" + lock).get(id, project);
+      const remote = this.db.prepare("SELECT name, enabled, updated_at FROM a2a_remotes WHERE id = ? AND project_id = ?" + lock).get(id, project);
       if (!remote) return false;
-      if (this.db.prepare("SELECT id FROM a2a_outbound_tasks WHERE project_id = ? AND remote_id = ? LIMIT 1").get(project, id)) {
-        throw new A2AOutboundConflict("История отправок A2A сохраняется вместе с подключением. Отключите агента вместо удаления");
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== remote.updated_at) {
+        throw new A2AOutboundConflict("Настройки A2A изменились. Обновите страницу.");
+      }
+      const used = this.db.prepare("SELECT id FROM a2a_outbound_tasks WHERE project_id = ? AND remote_id = ? LIMIT 1")
+        .get(project, id);
+      if (used || this.modelConnections.hasRemoteBinding(project, id)) {
+        if (Number(remote.enabled)) {
+          this.db.prepare("UPDATE a2a_remotes SET enabled = 0, updated_at = ? WHERE id = ? AND project_id = ?")
+            .run(connectionRevisionTime(String(remote.updated_at)), id, project);
+          this.addEvent(null, null, null, "warn", "a2a.remote.disabled", "Агент A2A отключён с сохранением связей и истории", {
+            projectId: project, remoteId: id, actor: actor.slice(0, 200),
+          });
+        }
+        return true;
       }
       this.db.prepare("DELETE FROM a2a_remotes WHERE id = ? AND project_id = ?").run(id, project);
       this.addEvent(null, null, null, "warn", "a2a.remote.deleted", `Удалён outbound A2A peer «${remote.name}»`, {

@@ -134,11 +134,15 @@ test("A2A draft reserves one send, binds task to stage and accepts one completed
   assert.equal("taskSha256" in sent.metadata, false);
   assert.throws(() => store.updateA2AOutboundTask(connection.model, "work-1", { id: "work-1", contextId: task?.contextId,
     status: { state: "TASK_STATE_WORKING" } }, "default", answer.requestId!), /конечное состояние/);
-  assert.throws(() => store.deleteA2ARemote(connection.model), /История/);
   assert.equal(store.getA2AOutboundTask(answer.requestId!, "other"), null);
   assert.equal(store.listRecentA2AOutboundTasks("default").length, 1);
   assert.throws(() => requireA2AAgent(store, "other", connection));
   await assert.rejects(invoke(), /уже зарегистрирован/);
+  const original = store.getA2AOutboundTask(answer.requestId!)!;
+  assert.equal(store.deleteA2ARemote(connection.model), true);
+  assert.equal(store.getA2ARemoteConnection(connection.model)?.enabled, false);
+  assert.deepEqual(store.getA2AOutboundTask(answer.requestId!), original);
+  await assert.rejects(invoke());
   assert.equal(state.sends, 1);
   assert.equal(state.polls, 1);
 });

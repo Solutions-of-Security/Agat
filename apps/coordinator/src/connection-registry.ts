@@ -122,16 +122,8 @@ function assignments(store: AgatStore, project: string, { kind, id, after = "" }
   }
   const matches: { kind: "model"; id: string; name: string; revision: number; enabled: boolean }[] = [];
   if (kind === "a2a") {
-    // The remote id is stored inside a binding. Check the exact fields even
-    // when a different provider or another JSON property mentions this id.
-    const statement = store.db.prepare(`SELECT id, name, config_json, revision, enabled FROM model_connections
-      WHERE project_id = ? AND id > ? AND config_json LIKE ? ORDER BY id`);
-    for (const row of statement.iterate(project, after, "%" + id + "%")) {
-      let config;
-      try { config = JSON.parse(String(row.config_json)); } catch { continue; }
-      if (config?.provider !== "a2a" || config.model !== id) continue;
-      matches.push({ kind: "model", id: String(row.id), name: String(row.name),
-        revision: Number(row.revision), enabled: Number(row.enabled) === 1 });
+    for (const binding of store.modelConnections.remoteBindings(project, id, after)) {
+      matches.push({ kind: "model", ...binding });
       if (matches.length > pageSize) break;
     }
   }

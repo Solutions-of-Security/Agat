@@ -305,3 +305,37 @@ test("history uses creation time and a stable tie break, omits foreign runs and 
   assert.equal(history("a2a",other.remote.id), null);
   assert.equal(history("mcp",other.mcp.id), null);
 });
+
+test("removal preserves even an unused disabled binding and rolls back with the audit event", t => {
+  const { store, add, card } = fixture(t);
+  const { remote } = add("default");
+  const other = add("other");
+  const id = String(remote.id);
+  const input = { provider: "a2a", model:id, name:"Draft", endpoint, upstream:card.cardSha256,
+    priceMicros:10,budgetMicros:500 };
+  const binding = store.modelConnections.create("default",input,"owner");
+  store.modelConnections.update("default",binding.id,{revision:1,enabled:false},"owner");
+  const read = () => store.getA2ARemoteConnection(id,"default")!;
+  const original = read();
+  assert.equal(store.deleteA2ARemote(id,"other"),false);
+  store.db.exec(`CREATE TRIGGER failed_audit BEFORE INSERT ON events WHEN NEW.type = 'a2a.remote.disabled'
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  assert.throws(() => store.deleteA2ARemote(id), /audit unavailable/);
+  assert.deepEqual(read(),original);
+  store.db.exec("DROP TRIGGER failed_audit");
+  assert.equal(store.deleteA2ARemote(id,"default","owner",original.updatedAt),true);
+  const disabled = read();
+  assert.equal(disabled.enabled,false);
+  assert.ok(disabled.updatedAt > original.updatedAt);
+  assert.throws(() => store.modelConnections.create("default",{...input,name:"Second"},"owner"));
+  assert.throws(() => store.updateA2ARemote(id,{enabled:true,expectedUpdatedAt:original.updatedAt}), /изменились/);
+  assert.equal(store.deleteA2ARemote(id),true);
+  assert.deepEqual(read(),disabled);
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='a2a.remote.disabled' AND project_id='default'").all().length,1);
+  assert.deepEqual(connectionUsage(store,"default",{kind:"a2a",id,section:"assignments"}),{
+    items:[{kind:"model",id:binding.id,name:binding.name,enabled:false,revision:2}],next:null});
+  store.updateA2ARemote(id,{enabled:true,expectedUpdatedAt:disabled.updatedAt});
+  assert.equal(read().enabled,true);
+  assert.equal(store.deleteA2ARemote(String(other.remote.id),"other"),true);
+  assert.equal(store.getA2ARemoteConnection(String(other.remote.id),"other"),null);
+});
