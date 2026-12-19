@@ -145,7 +145,7 @@ export interface McpGatewayStore {
   listMcpServers(projectId: string): Array<Record<string, unknown>>;
   createMcpServer(input: CreateMcpServerInput, projectId: string): Record<string, unknown>;
   updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string): Record<string, unknown> | null;
-  deleteMcpServer(id: string, projectId: string): boolean;
+  deleteMcpServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean;
   setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string): Record<string, unknown> | null;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
@@ -654,8 +654,8 @@ export class McpGateway {
     return this.store.updateMcpServer(id, input, projectId);
   }
 
-  deleteServer(id: string, projectId: string): boolean {
-    return this.store.deleteMcpServer(id, projectId);
+  deleteServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean {
+    return this.store.deleteMcpServer(id, projectId, expectedRevision, actor);
   }
 
   setToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string): Record<string, unknown> | null {

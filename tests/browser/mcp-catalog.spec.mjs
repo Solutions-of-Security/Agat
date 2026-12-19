@@ -192,3 +192,38 @@ test("HTTP failure blocks existing tools and a second editor cannot overwrite a 
     }
   }, { upstream });
 });
+
+test("removing a used server preserves the journal and refuses a stale confirmation", async ({ page }, info) => {
+  await withCatalog(async ({ store, origin }) => {
+    const { id } = store.createMcpServer({ name: "Справочник", namespace: "catalog", endpoint: "https://tools.invalid" });
+    const tools = normalizeCatalogTools("catalog", [{ name: "read", inputSchema: { type: "object" } }]);
+    store.saveMcpCatalog(id, tools, 60_000, "private");
+    const now = new Date().toISOString();
+    store.db.prepare(`INSERT INTO mcp_tool_calls(id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
+      server_id, server_name, tool_name, public_name, risk, policy, status, arguments_blob, expires_at, created_at, updated_at)
+      VALUES ('used', 'default', 'run', 'stage', 'lease', 'node', 'client', ?, 'Catalog', 'read', 'catalog__read', 'low',
+        'approval', 'completed', 'unreadable', ?, ?, ?)`).run(id, now, now, now);
+    const open = async () => {
+      await page.getByRole("button", { name: "Удалить сервер", exact: true }).click();
+      const dialog = page.getByRole("dialog", { name: "Удалить MCP-сервер?" });
+      await expect(dialog).toContainText("Настройки и история сохранятся");
+      return dialog;
+    };
+    const confirm = async (dialog, status) => {
+      const response = page.waitForResponse(r => r.request().method() === "DELETE" && r.url().includes("/mcp/servers/" + id));
+      await dialog.getByRole("button", { name: "Удалить сервер" }).click();
+      expect((await response).status()).toBe(status);
+    };
+    await page.goto(origin + "/#tools");
+    const stale = await open();
+    await stale.screenshot({ path: info.outputPath("remove-server.png"), scale: "css" });
+    store.setMcpToolPolicy(id, "read", "deny");
+    await confirm(stale, 409);
+    expect(store.getMcpServerConnection(id).enabled).toBe(true);
+    await page.reload();
+    await confirm(await open(), 204);
+    await expect(page.locator(".mcp-health")).toHaveText("выключен");
+    expect(store.getMcpServerConnection(id).enabled).toBe(false);
+    expect(store.db.prepare("SELECT status FROM mcp_tool_calls WHERE server_id=?").get(id).status).toBe("completed");
+  });
+});

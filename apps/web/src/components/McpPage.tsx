@@ -432,17 +432,17 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   async function remove(server: McpServer) {
     const decision = await requestAction({
       title: "Удалить MCP-сервер?",
-      description: "Tools этого сервера исчезнут из каталога и перестанут выдаваться новым lease.",
+      description: "Агенты больше не смогут вызывать инструменты сервера. Завершите активные вызовы и согласования перед удалением.",
       subject: server.name,
       subjectLabel: "MCP-сервер",
-      impact: "Подключение, catalog cache и tool policy сервера будут удалены. История вызовов останется в audit.",
-      recovery: "Добавьте сервер заново, привяжите credential и повторно проверьте tool policy.",
+      impact: "Если уже были вызовы, сервер отключится. Настройки и история сохранятся. Сервер без вызовов будет удалён вместе с каталогом и правилами.",
+      recovery: "Отключённый сервер можно включить снова. Удалённый придётся настроить заново.",
       confirmLabel: "Удалить сервер",
       tone: "danger",
     });
     if (!decision.confirmed) return;
     try {
-      await run(`delete:${server.id}`, () => api.deleteMcpServer(server.id));
+      await run(`delete:${server.id}`, () => api.deleteMcpServer(server.id, server.removalRevision));
     } catch {
       // Page-level error is already set.
     }

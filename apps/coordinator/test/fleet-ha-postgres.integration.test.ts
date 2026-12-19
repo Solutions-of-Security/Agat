@@ -3225,8 +3225,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       workerId = worker.id;
       runId = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
       const lease = owner.leaseNext(worker.id)!;
-      const invoke = async (index: number, publicName: string, clientCallId: string, args: unknown) => {
-        const response = await fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/leases/${lease.leaseId}/mcp/tools/call`, {
+      const invoke = async (index: number, publicName: string, clientCallId: string, args: unknown, leaseId = lease.leaseId) => {
+        const response = await fetch(`http://127.0.0.1:${children[index]!.port}/api/v1/leases/${leaseId}/mcp/tools/call`, {
           method: "POST", signal: AbortSignal.timeout(15_000),
           headers: { "content-type": "application/json", authorization: `Bearer ${worker.token}` },
           body: JSON.stringify({ publicName, clientCallId, arguments: args }),
@@ -3292,10 +3292,56 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(retried.data.expiresAt, pending.expiresAt);
       assert.equal(owner.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'mcp.approval.requested'").all(project).length, 1);
       assert.equal(owner.db.prepare("SELECT id FROM events WHERE project_id = ? AND type = 'mcp.call.started'").all(project).length, 1);
+      assert.throws(()=>owner.deleteMcpServer(String(server.id), project), /активными/);
       owner.cancelMcpToolCallForLease(worker.id, lease.leaseId, pending.callId);
+      // Hold the server update across the last admission check. A call
+      // chosen from the old catalog must not reach INSERT or the tool.
+      const waitForServerLock = async () => {
+        await eventually(async () => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const blocked = await locker.query(`SELECT pid FROM pg_stat_activity
+            WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)) AND application_name=ANY($1::text[])
+            AND query LIKE '%FROM mcp_servers%' AND query LIKE '%FOR SHARE%'`, [applications]);
+          return blocked.rows.length === 1;
+        }, "Admission did not wait for the server edit");
+      };
+      await locker.query(begin);
+      await locker.query("UPDATE mcp_servers SET enabled=0 WHERE project_id=$1 AND id=$2", [project,server.id]);
+      const stale = invoke(0, read, "stale-server", args);
+      try {
+        await waitForServerLock();
+      } finally { await locker.query("COMMIT"); }
+      assert.equal((await stale).status, 400);
+      assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE lease_id = ?").all(lease.leaseId).length, 2);
+      assert.equal(received.length, 1);
+      owner.updateMcpServer(String(server.id), {enabled:true}, project);
+      assert.equal(owner.deleteMcpServer(String(server.id), project), true);
+      assert.equal(owner.getMcpServerConnection(String(server.id), project)?.enabled, false);
+      assert.equal((await invoke(1, read, "after-delete", args)).status, 400);
+      owner.updateMcpServer(String(server.id), {enabled:true}, project);
       const late = await Promise.all(await compete(read, "late", [args, args], true));
       assert.deepEqual(late.map(reply => reply.status), [400, 400]);
       assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE lease_id = ?").all(lease.leaseId).length, 2);
+      assert.equal(received.length, 1);
+
+      // Use a fresh run. Maintenance can clear an expired lease as soon
+      // as the waiting transaction releases the stage lock.
+      assert.ok(owner.cancelRun(runId, project));
+      runId = owner.createRun({ name: project + "-wait", input: "Fixture", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
+      const waiting = owner.leaseNext(worker.id)!;
+      assert.equal(waiting.run.id, runId);
+      const deadline = Date.now() + 3000;
+      assert.equal(Number(owner.db.prepare("UPDATE stages SET lease_expires_at=? WHERE lease_id=?")
+        .run(new Date(deadline).toISOString(), waiting.leaseId).changes), 1);
+      await locker.query(begin);
+      await locker.query("SELECT id FROM mcp_servers WHERE project_id=$1 AND id=$2 FOR UPDATE", [project,server.id]);
+      const expired = invoke(0, write, "expired-during-lock", args, waiting.leaseId);
+      try {
+        await waitForServerLock();
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now() + 30)));
+      } finally { await locker.query("ROLLBACK"); }
+      assert.equal((await expired).status, 400);
+      assert.deepEqual(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE lease_id = ?").all(waiting.leaseId), []);
       assert.equal(received.length, 1);
     } finally {
       finish();
