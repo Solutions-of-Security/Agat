@@ -1,4 +1,6 @@
-import { useId } from "react";
+import { useId, useState } from "react";
+import { canSettle } from "./model-settlement";
+import { ModelSettlementForm } from "./ModelSettlementForm";
 import { outboundTaskRoute } from "../navigation";
 import type { ModelRegistry } from "../types";
 import { microsAsInteger, splitSpend, usd } from "./model-cost";
@@ -29,10 +31,12 @@ const callStatus = {
   failed_settled: "Ошибка, расход учтён", failed_unknown: "Ошибка, стоимость неизвестна", blocked: "Отправка отменена",
 };
 
-export function ModelCallHistory({registry, page, go, busy, outdated}:{
+export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
+  submit:(action:()=>Promise<string>)=>void;
   registry: ModelRegistry; page: JournalPage; go: (page:JournalPage)=>void; busy:boolean; outdated:boolean;
 }) {
   const connections = new Map(registry.connections.map(c => [c.id, c]));
+  const [editor,setEditor]=useState<{registry:ModelRegistry;id:string}|null>(null);
   const {held,cursors} = page;
   const {nextBefore} = registry;
   const note = useId();
@@ -66,6 +70,8 @@ export function ModelCallHistory({registry, page, go, busy, outdated}:{
       const difference = original == null ? null : call.charged_micros - original;
       const status = local ? call.status === "reserved" ? "Ожидание ответа"
         : call.status === "settled" ? "Выполнено" : call.status.startsWith("failed") ? "Ошибка" : null : null;
+      const editing = editor?.registry===registry && editor.id===call.id;
+      const payable = !local && canSettle(call);
       const run = call.runSpend;
       const tokensIn = info.reconciliation?.inputTokens ?? info.inputTokens;
       const tokensOut = info.reconciliation?.outputTokens ?? info.outputTokens;
@@ -105,11 +111,16 @@ export function ModelCallHistory({registry, page, go, busy, outdated}:{
           {info.provider === "a2a" && info.requestId &&
             <a href={outboundTaskRoute(info.requestId)} aria-label={"Сверить вызов " + info.requestId}>Сверить вызов</a>}
           <a href={"#runs/" + encodeURIComponent(call.run_id)} aria-label={"К запуску " + call.run_id}>К запуску</a>
+          {payable && <button type="button" className="button button--secondary"
+            disabled={busy || outdated} aria-expanded={editing} aria-label={"Сверить расход " + call.id}
+            onClick={()=>setEditor(editing ? null : {registry,id:call.id})}>Сверить расход</button>}
         </div>
         {run && (!local || (microsAsInteger(run.spentMicros) ?? 0n) > 0n) && <div className="connection-call__run">
           <span>Весь запуск · {usd(run.spentMicros)} из {usd(registry.runMicros)}</span>
           {splitSpend(run) && <small>{splitSpend(run)}</small>}
         </div>}
+        {payable && editing && <ModelSettlementForm call={call} busy={busy} outdated={outdated}
+          submit={submit} close={()=>setEditor(null)}/>}
       </article>;
     })}
   </details>;

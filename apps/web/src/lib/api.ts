@@ -94,6 +94,8 @@ import { acceptLocalSession, accessToken, activeProjectId, csrfToken, expireLoca
 import type { ScenarioPreflight, ScenarioPreflightInput } from "../scenarioPreflight";
 import type { CreateLocalPrincipal, IssueLocalCredential, LocalPrincipal, LocalCredential } from "../../../coordinator/src/local-identity-contract";
 
+import { checkedSettlement, type ModelSettlement } from "../components/model-settlement";
+
 const API_ROOT = "/api/v1";
 const TOKEN_KEY = "agat.admin-token.v1";
 type AdminTokenListener = (required: boolean, supplied?: boolean) => void;
@@ -634,6 +636,14 @@ export const api = {
   },
   saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
     request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
+  settleModelCall: async (expected:ModelSettlement,checkContext:()=>void) => {
+    checkContext();
+    const data=await requestAction<unknown>("/model-calls/"+encodeURIComponent(expected.callId)+"/settlement",{
+      method:"PUT",body:JSON.stringify(expected.body),checkContext,attemptTimeoutMs:15_000,
+    },false);
+    checkContext();
+    return checkedSettlement(data,expected);
+  },
   reviseModelTariff: async (id: string, patch: {revision:number} & Record<string,number>, checkContext:()=>void) => {
     checkContext();
     const current = await requestAction<Record<string,unknown>>("/model-connections/" + encodeURIComponent(id), {

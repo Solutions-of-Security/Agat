@@ -259,7 +259,7 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       </form>}
     </div>)}
     {registry && <ModelCallHistory registry={registry} busy={busy} page={page} outdated={outdated}
-      go={target => void perform(undefined,target)} />}
+      go={target => void perform(undefined,target)} submit={action=>void perform(action,page,true)} />}
     {registry && <details><summary>Лимиты расходов проекта</summary><form className="connection-form" key={registry.runMicros+"-"+registry.budgetMicros}
       onSubmit={event=>{event.preventDefault();const data=new FormData(event.currentTarget);
         void perform(async()=>{await api.modelLimits(micros(data,"project"),micros(data,"run"));return "Лимиты обновлены.";});}}>
