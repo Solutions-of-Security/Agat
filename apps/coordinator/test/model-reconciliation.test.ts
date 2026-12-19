@@ -82,6 +82,10 @@ test("late amount requires an exact call and a terminal unknown charge, and comm
   }
   // Older rows have no tariff. Only a confirmed statement amount can settle one.
   assert.throws(()=>a.settle({...a.body,inputTokens:1,outputTokens:2}),{status:409});
+  assert.throws(()=>a.settle({...body,interrupted:true}),{status:409});
+  const orphan=call("reserved");
+  store.db.prepare("UPDATE model_calls SET created_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z",orphan.id);
+  assert.throws(()=>orphan.settle({...orphan.body,inputTokens:1,outputTokens:2,interrupted:true}),{status:409});
   store.db.exec("CREATE TEMP TRIGGER failure BEFORE UPDATE ON model_calls BEGIN SELECT RAISE(ABORT,'write failed'); END;");
   assert.throws(()=>a.settle(body),/write failed/);
   store.db.exec("DROP TRIGGER failure");

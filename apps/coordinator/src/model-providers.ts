@@ -1,7 +1,7 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
 import {
-  checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, tokenUsage,
+  checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, reportedCostMicros, reportedCount, tokenUsage,
 } from "./model-context.js";
 
 export type Provider = "ollama" | "openai-compatible" | "openrouter" | "anthropic";
@@ -75,24 +75,11 @@ function parseAnswer(
   return { receipt, parse };
 }
 
-// Shift the decimal representation before rounding. Binary multiplication
-// changes 0.000123 into 123.00000000000001 micros, charging an extra unit.
-function costMicros(cost: unknown): number | undefined {
-  if (cost == null) return undefined;
-  if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) incomplete();
-  const [decimal, exponent = "0"] = String(cost).split("e");
-  const [whole, fraction = ""] = decimal!.split(".");
-  const digits = BigInt(whole! + fraction);
-  const shift = 6 + Number(exponent) - fraction.length;
-  const factor = 10n ** BigInt(Math.abs(shift));
-  return checkedCount(Number(shift >= 0 ? digits * factor : (digits + factor - 1n) / factor));
-}
-
 function compatibleUsage(body: ObjectMap): ModelReceipt {
   const usage = usageFields(body);
   return {
-    ...tokenUsage(checkedCount(usage.prompt_tokens, usage.input_tokens),
-      checkedCount(usage.completion_tokens, usage.output_tokens), checkedCount(usage.total_tokens)),
+    ...tokenUsage(reportedCount(usage, "prompt_tokens", "input_tokens"),
+      reportedCount(usage, "completion_tokens", "output_tokens"), reportedCount(usage, "total_tokens")),
     model: label(body.model), provider: label(body.provider), requestId: label(body.id),
   };
 }
@@ -128,7 +115,7 @@ export const adapters: Record<Provider, Adapter> = {
     request: (c, messages) => ({ ...compatible.request(c, messages),
       provider: { only: [c.upstream], order: [c.upstream], data_collection: "deny", allow_fallbacks: false, require_parameters: true } }),
     ...parseAnswer(body => {
-      return { ...compatibleUsage(body), costMicros: costMicros(obj(body.usage).cost) };
+      return { ...compatibleUsage(body), costMicros: reportedCostMicros(obj(body.usage)) };
     }, compatibleText),
   },
   ollama: {
@@ -136,7 +123,7 @@ export const adapters: Record<Provider, Adapter> = {
     request: (c, messages) => ({ model: c.model, messages, stream: false,
       options: { num_ctx: c.contextWindow ?? DEFAULT_SERVER_WINDOW, num_predict: c.maxTokens } }),
     ...parseAnswer(body => ({
-      inputTokens: checkedCount(body.prompt_eval_count), outputTokens: checkedCount(body.eval_count), model: label(body.model),
+      inputTokens: reportedCount(body, "prompt_eval_count"), outputTokens: reportedCount(body, "eval_count"), model: label(body.model),
     }), body => {
       if (body.done !== true) incomplete();
       requireStop(body.done_reason, "stop");
@@ -151,12 +138,12 @@ export const adapters: Record<Provider, Adapter> = {
     request: (c, messages) => ({ model: c.model, system: messages[0]!.content, messages: messages.slice(1), max_tokens: c.maxTokens }),
     ...parseAnswer(body => {
       const usage = usageFields(body);
-      const input = checkedCount(usage.input_tokens);
-      const created = checkedCount(usage.cache_creation_input_tokens) ?? 0;
-      const cached = checkedCount(usage.cache_read_input_tokens) ?? 0;
+      const input = reportedCount(usage, "input_tokens");
+      const created = reportedCount(usage, "cache_creation_input_tokens") ?? 0;
+      const cached = reportedCount(usage, "cache_read_input_tokens") ?? 0;
       if (input === undefined && (cached > 0 || created > 0)) incomplete();
       return { inputTokens: input === undefined ? undefined : checkedCount(input + created + cached),
-        outputTokens: checkedCount(usage.output_tokens), requestId: label(body.id), model: label(body.model) };
+        outputTokens: reportedCount(usage, "output_tokens"), requestId: label(body.id), model: label(body.model) };
     }, body => {
       if (!Array.isArray(body.content)) incomplete();
       requireStop(body.stop_reason, "end_turn");
@@ -214,7 +201,7 @@ export async function providerRequest(c: ProviderConfig, key: string, body: stri
   let data: ObjectMap;
   try {
     if (isPartialResponse(response)) incomplete();
-    data = obj(parseModelJson(response.body));
+    data = obj(parseModelJson(response.body,body!==null));
   }
   catch (error) {
     if (body) throw error;

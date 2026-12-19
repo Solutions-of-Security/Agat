@@ -13,6 +13,7 @@ import { test, type TestContext } from "node:test";
 import { dispatchA2A, prepareA2ADraft, requireA2AAgent } from "../src/a2a-agent.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { AgatStore } from "../src/database.js";
+import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { runServerModel } from "../src/model-executor.js";
 
 const policy = { allowLoopback: true, timeoutMs: 2000, maxResponseBytes: 200000 };
@@ -843,4 +844,102 @@ test("cancelling a sent draft retains its unconfirmed charge without a second di
   assert.equal(summary.spentMicros,50);
   assert.deepEqual(summary.calls.map(call=>call.status),["failed_unknown"]);
   assert.ok(summary.calls[0]?.details.requestId);
+});
+
+for (const outcome of ["failed","cancelled"]) test("an interrupted draft holds its cost through restart and "+outcome, async t=>{
+  const {store,submit,state}=await paidDraft(t);
+  const dir=mkdtempSync(join(tmpdir(),"agat-reserved-")), path=join(dir,"snapshot.sqlite");
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const run=submit("Public");
+  // Capture exactly what a replacement coordinator would see if the sender
+  // died after the POST reached the peer, before processing its response.
+  state.reply=contextId=>{
+    store.db.prepare("VACUUM INTO ?").run(path);
+    return JSON.stringify({message:{messageId:"reply",contextId,role:"ROLE_AGENT",parts:[{text:"Draft"}]}});
+  };
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const recovered=new AgatStore(path,{seedDemo:false,credentialsKey:"a2a-test-key-for-the-local-fixture",
+    modelEndpoints:[store.modelConnections.summary("default").connections[0]!.endpoint],modelA2APolicy:policy});
+  try {
+    const summary=()=>recovered.modelConnections.summary("default");
+    const call=summary().calls[0]!;
+    assert.equal(call.status,"reserved");
+    assert.ok(call.details.requestId);
+    const body={connectionId:call.connection_id,runId:run.id,revision:1,reservedMicros:50,
+      receiptSha256:"c".repeat(64),costMicros:60};
+    const settle=(args:object={...body,interrupted:true})=>reconcileModelCall(recovered,"default",String(call.id),args,"admin");
+    const locked=()=>{
+      assert.equal(summary().calls[0]?.interrupted,undefined);
+      assert.throws(()=>settle(),{status:409});
+      assert.equal(summary().heldMicros,50);
+      assert.equal(summary().audit.some(row=>row.action==="reconcile"),false);
+    };
+    const old=new Date(Date.now()-180_000).toISOString();
+    recovered.db.prepare("UPDATE model_calls SET created_at=? WHERE id=?").run(old,String(call.id));
+    recovered.db.prepare("UPDATE stages SET updated_at=? WHERE run_id=?").run(old,run.id);
+    locked();
+    if (outcome==="cancelled") assert.equal(recovered.cancelRun(run.id),true);
+    else {
+      recovered.db.prepare("UPDATE stages SET lease_expires_at=? WHERE run_id=?").run(old,run.id);
+      locked();
+      recovered.maintenanceTick();
+    }
+    assert.equal(recovered.getRun(run.id)?.status,outcome);
+    locked();
+    const time=(stamp:string)=>recovered.db.prepare("UPDATE stages SET updated_at=? WHERE run_id=?").run(stamp,run.id);
+    time("2000-01-01");
+    locked();
+    const now=Date.now();
+    t.mock.timers.enable({apis:["Date"],now});
+    const recent=new Date(now-119_999).toISOString();
+    const boundary=new Date(now-120_000).toISOString();
+    time(recent);
+    locked();
+    time(old);
+    const setCreated=recovered.db.prepare("UPDATE model_calls SET created_at=? WHERE id=?");
+    setCreated.run(recent,String(call.id));
+    locked();
+    setCreated.run(old,String(call.id));
+    const stageId=recovered.db.prepare("SELECT id FROM stages WHERE run_id=?").get(run.id)!.id;
+    const unrelated=recovered.db.prepare("SELECT id FROM stages WHERE run_id<>? LIMIT 1").get(run.id)!.id;
+    const setStage=recovered.db.prepare("UPDATE model_calls SET stage_id=? WHERE id=?");
+    recovered.db.prepare("UPDATE stages SET updated_at=? WHERE id=?").run(old,String(unrelated));
+    setStage.run(String(unrelated),String(call.id));
+    locked();
+    setStage.run(String(stageId),String(call.id));
+    recovered.createProject({id:"unrelated",name:"Other"});
+    const setProject=recovered.db.prepare("UPDATE runs SET project_id=? WHERE id=?");
+    setProject.run("unrelated",run.id);
+    locked();
+    setProject.run("default",run.id);
+    const setLease=recovered.db.prepare("UPDATE stages SET lease_id=? WHERE id=?");
+    setLease.run(String(call.id),String(stageId));
+    locked();
+    setLease.run(null,String(stageId));
+    time(boundary);
+    setCreated.run(boundary,String(call.id));
+    assert.equal(summary().calls[0]?.interrupted,true);
+    assert.throws(()=>settle(body),{status:409});
+    assert.throws(()=>settle({...body,interrupted:false}),{status:400});
+    assert.throws(()=>settle({...body,interrupted:true,extra:true}),{status:400});
+    // A stale page must not authorize a write after a new stage update.
+    time(new Date().toISOString());
+    locked();
+    time(boundary);
+    const result=settle();
+    assert.equal(result.status,"failed_settled");
+    assert.deepEqual(settle(),{...result,replayed:true});
+    assert.throws(()=>settle(body),{status:409});
+    const after=summary();
+    assert.equal(after.calls[0]?.interrupted,undefined);
+    assert.equal(after.calls[0]?.details.reconciliation.priorStatus,"reserved");
+    assert.equal(after.calls[0]?.details.requestId,call.details.requestId);
+    assert.equal(after.confirmedMicros,60);
+    assert.equal(after.heldMicros,0);
+    assert.equal(after.audit.filter(row=>row.action==="reconcile").length,1);
+    recovered.maintenanceTick();
+    assert.equal(await runServerModel(recovered),null);
+    assert.equal(recovered.getRun(run.id)?.status,outcome);
+    assert.equal(state.sends,1);
+  } finally { recovered.close(); }
 });

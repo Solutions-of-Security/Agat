@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgatStore } from "./database.js";
 import { modelCharge, validReservation, type ModelReservation } from "./model-billing.js";
+import { interruptedModelCalls } from "./model-journal.js";
 import { parseStrictJsonText } from "./strict-json.js";
 
 export class ModelReconciliationError extends Error {
@@ -20,9 +21,11 @@ function request(raw: unknown) {
   if (!uuid(r.connectionId) || !uuid(r.runId) || !count(r.revision) || !r.revision
     || !count(r.reservedMicros) || !r.reservedMicros || typeof r.receiptSha256 !== "string"
     || !/^[0-9a-f]{64}$/.test(r.receiptSha256)) throw invalid();
+  const interrupted = Object.hasOwn(r,"interrupted");
+  if (interrupted && r.interrupted !== true) throw invalid();
   const base = {connectionId:r.connectionId, runId:r.runId, revision:r.revision,
-    reservedMicros:r.reservedMicros, receiptSha256:r.receiptSha256};
-  const keys = Object.keys(r).length;
+    reservedMicros:r.reservedMicros, receiptSha256:r.receiptSha256, ...(interrupted && {interrupted:true})};
+  const keys = Object.keys(r).length - (interrupted ? 1 : 0);
   if (keys === 6 && count(r.costMicros)) return {...base, costMicros:r.costMicros};
   if (keys === 7 && count(r.inputTokens) && count(r.outputTokens)) {
     return {...base,inputTokens:r.inputTokens,outputTokens:r.outputTokens};
@@ -62,8 +65,12 @@ export function reconcileModelCall(store: AgatStore, project: string, id: string
     if (!details || typeof details !== "object" || Array.isArray(details)) throw conflict();
     const previous = details.reconciliation as {fingerprint?:string; recordedAt?:string} | undefined;
     if (previous && previous.fingerprint !== fingerprint) throw conflict();
-    if (!previous && ((row.status !== "unknown" && row.status !== "failed_unknown")
-      || Number(row.charged_micros) !== input.reservedMicros)) throw conflict();
+    if (!previous) {
+      if (Number(row.charged_micros) !== input.reservedMicros) throw conflict();
+      if (input.interrupted) {
+        if (row.status !== "reserved" || !interruptedModelCalls(db,project,[id],true).has(id)) throw conflict();
+      } else if (row.status !== "unknown" && row.status !== "failed_unknown") throw conflict();
+    }
     if (Object.hasOwn(details,"reservation") && !validReservation(details.reservation,details.budget,input.reservedMicros)) throw conflict();
     const cost = "costMicros" in input ? input.costMicros : tokenAmount(input,details);
     if (previous) {

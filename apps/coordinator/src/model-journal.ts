@@ -1,3 +1,4 @@
+import { MODEL_CALL_TIMEOUT_MS } from "./model-context.js";
 import type { AgatStore } from "./database.js";
 import type { ModelJournalQuery } from "./model-journal-query.js";
 
@@ -41,6 +42,32 @@ export function fitsModelBudget(db: AgatStore["db"], project: string, connection
     && amount(totals,"connection")+extra <= connectionLimit && amount(totals,"run")+extra <= runLimit;
 }
 
+// A dead coordinator may leave a durable hold. Waiting longer than the
+// executor timeout avoids treating an ordinary cancellation as a lost reply.
+// The stage, not the age of the charge, proves the lease has ended.
+export function interruptedModelCalls(db: AgatStore["db"], project: string, ids: string[], lock = false) {
+  const found = new Set<string>();
+  if (!ids.length) return found;
+  const rows = db.prepare(`SELECT m.id, m.created_at AS reserved_at, s.updated_at AS stopped_at
+    FROM model_calls m JOIN stages s ON s.id=m.stage_id AND s.run_id=m.run_id
+    JOIN runs r ON r.id=s.run_id AND r.project_id=m.project_id
+    WHERE m.project_id=? AND m.id IN (${ids.map(()=>"?").join(",")})
+      AND m.status='reserved' AND m.charged_micros>0 AND s.stage_kind='agent'
+      AND s.status IN ('failed','cancelled')
+      AND s.node_id IS NULL AND s.lease_id IS NULL AND s.lease_expires_at IS NULL
+    ${lock && db.dialect==="postgresql" ? "FOR UPDATE OF s" : ""}`).all(project,...ids);
+  const cutoff = Date.now() - MODEL_CALL_TIMEOUT_MS - 30_000;
+  const passed = (stamp:unknown) => {
+    if (typeof stamp !== "string") return false;
+    const time = Date.parse(stamp);
+    return time<=cutoff && new Date(time).toISOString()===stamp;
+  };
+  for (const row of rows) {
+    if (passed(row.reserved_at) && passed(row.stopped_at)) found.add(String(row.id));
+  }
+  return found;
+}
+
 export class ModelJournalCursorError extends Error {}
 
 export function modelCallPage(db: AgatStore["db"], project: string, query: ModelJournalQuery) {
@@ -62,10 +89,13 @@ export function modelCallPage(db: AgatStore["db"], project: string, query: Model
   const runs = new Map(ids.length ? db.prepare(`SELECT run_id, ${costColumns}
     FROM model_calls WHERE project_id=? AND run_id IN (${ids.map(()=>"?").join(",")})
     GROUP BY run_id`).all(project,...ids).map(row=>[String(row.run_id),modelSpend(row)] as const) : []);
+  const interrupted = interruptedModelCalls(db, project,
+    shown.filter(row=>row.status==="reserved" && Number(row.charged_micros)>0).map(row=>String(row.id)));
   const calls = shown.map(({details_json,...row}) => {
     const runSpend = runs.get(String(row.run_id));
     if (!runSpend) throw new Error("Не удалось проверить сумму по запуску");
-    return Object.assign(row, {charged_micros:Number(row.charged_micros), runSpend, details:JSON.parse(String(details_json))});
+    return Object.assign(row, {charged_micros:Number(row.charged_micros), runSpend, details:JSON.parse(String(details_json)),
+      ...(interrupted.has(String(row.id)) && {interrupted:true})});
   });
   return {calls, callFilter:query.calls, nextBefore:rows.length>pageSize ? String(shown.at(-1)!.id) : null};
 }

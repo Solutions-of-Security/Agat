@@ -83,6 +83,61 @@ test("text adapters require one complete answer with no mixed action or refusal"
   } }).inputTokens, 9);
 });
 
+test("provider receipts round original decimal cost upward and require whole token counts",()=>{
+  const raw=(usage:string,extra="")=>parseModelJson(Buffer.from(`{"usage":{${usage}}${extra}}`)) as Record<string,unknown>;
+  const amount=(cost:string)=>adapters.openrouter.receipt(raw('"cost":'+cost)).costMicros;
+  for (const [text,expected] of [
+    ["0.0e+500",0],["1e-400",1],["9E-999999999999999999999",1],["123e-6",123],
+    ["0.00012300000000000000001",124],["0.00012299999999999999999",123],
+    ["9007199254.740991",Number.MAX_SAFE_INTEGER],["9007199254740990.1E-6",Number.MAX_SAFE_INTEGER],
+    ["1."+"0".repeat(5000)+"1",1000001],
+  ] as const) assert.equal(amount(text),expected,text);
+  for (const cost of ["-0","-1e-400","9007199254.74099101","1e400","1e999999999999999999"]) {
+    assert.throws(()=>amount(cost),limits("incomplete_output"),cost);
+  }
+  for (const count of ["1.00000000000000001","2.99999999999999999","1e-400","-1e-400","-0","9007199254740992"]) {
+    for (const key of ["input_tokens","output_tokens","prompt_tokens","completion_tokens","total_tokens"]) {
+      assert.throws(()=>adapters["openai-compatible"].receipt(raw(JSON.stringify(key)+":"+count)),limits("incomplete_output"));
+    }
+    for (const key of ["input_tokens","output_tokens","cache_creation_input_tokens","cache_read_input_tokens"]) {
+      assert.throws(()=>adapters.anthropic.receipt(raw((key==="input_tokens"?"":'"input_tokens":3,')+'"'+key+'":'+count)),limits("incomplete_output"));
+    }
+    for (const key of ["prompt_eval_count","eval_count"]) {
+      assert.throws(()=>adapters.ollama.receipt(raw("",',"'+key+'":'+count)),limits("incomplete_output"));
+    }
+  }
+  const claude=adapters.anthropic.receipt(raw('"input_tokens":1.0,"cache_creation_input_tokens":10e-1,"cache_read_input_tokens":1.0,"output_tokens":10e-1'));
+  assert.equal(claude.inputTokens,3);
+  assert.equal(claude.outputTokens,1);
+  const local=adapters.ollama.receipt(raw("",',"prompt_eval_count":10e-1,"eval_count":1.0'));
+  assert.equal(local.inputTokens,1);
+  assert.equal(local.outputTokens,1);
+  const usage=raw('"cost":1e-400').usage as Record<string,unknown>;
+  assert.equal(adapters.openrouter.receipt({usage:{...usage}}).costMicros,1);
+  usage.cost=1;
+  assert.equal(adapters.openrouter.receipt({usage}).costMicros,1_000_000);
+  assert.throws(()=>adapters.openrouter.receipt({usage:{cost:{source:"1e-400"}}}),limits("incomplete_output"));
+  const result=adapters.openrouter.receipt(raw('"prompt_tokens":1.0,"input_tokens":10e-1,"output_tokens":5e0,"total_tokens":0.6E1,'
+    +'"\\u0063ost":0.0000010000000000000001',',"metadata":{"cost":-1,"total_tokens":1.1}'));
+  assert.equal(result.inputTokens,1);
+  assert.equal(result.outputTokens,5);
+  assert.equal(result.totalTokens,6);
+  assert.equal(result.costMicros,2);
+  assert.throws(()=>adapters.openrouter.receipt(raw('"input_tokens":1,"prompt_tokens":1.0000000000000001')),limits("incomplete_output"));
+  assert.throws(()=>adapters.openrouter.receipt(raw('"cost":0,"\\u0063ost":0.1')),limits("incomplete_output"));
+});
+
+test("receipt numbers are scoped to the root and usage, without walking unrelated arrays recursively",()=>{
+  const parse=(text:string)=>parseModelJson(Buffer.from(text)) as Record<string,unknown>;
+  const nested="[".repeat(5_000)+'{"cost":0,"eval_count":2}'+"]".repeat(5_000);
+  const body=parse(`{"cost":7,"meta":${nested},"\\u0075sage":{"cost" : \n 1e-400 , "extra":{"cost":0}},
+    "more":[{"cost":9}],"other":{"cost":3},"eval_count":5.00000000000000001}`);
+  assert.equal(adapters.openrouter.receipt(body).costMicros,1);
+  assert.throws(()=>adapters.ollama.receipt(body),limits("incomplete_output"));
+  const catalogue=parseModelJson(Buffer.from(`{"models":[],"metadata":${nested}}`),false) as Record<string,unknown>;
+  assert.deepEqual(catalogue.models,[]);
+});
+
 test("reported counts must agree with one another and fit both limits, missing counts remain unknown", () => {
   const budget = generationBudget("{}", 2, 80, 1024);
   const parse = (usage: unknown) => adapters.openrouter.parse({ ...reply, usage });
@@ -306,6 +361,30 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
       assert.equal(call!.details.inputTokens, 10);
     }
     assert.doesNotMatch(JSON.stringify(call), /synthetic-test-key|example|result/);
+  }
+  for (const [http,usage,expected,charged] of [
+    [200,'"cost":1e-400',"settled",1],
+    [200,'"cost":0.00012300000000000000001',"settled",124],
+    [200,'"prompt_tokens":1.00000000000000001,"completion_tokens":1',"failed_unknown",expectedReserve],
+    [200,'"cost":-1e-400,"prompt_tokens":1,"completion_tokens":1',"failed_unknown",expectedReserve],
+    [429,'"cost":0.00012300000000000000001',"failed_settled",124],
+    [429,'"cost":-1e-400',"failed_unknown",expectedReserve],
+    [200,'"cost":0.00001,"input_tokens":1.00000000000000001',"failed_unknown",expectedReserve],
+    [429,'"cost":0.00001,"output_tokens":1e-400',"failed_unknown",expectedReserve],
+  ] as const) {
+    statusCode=http;
+    receipt=`{"choices":[{"finish_reason":"stop","message":{"content":"result"}}],"usage":{${usage}}}`;
+    const count=sends, before=registry.summary("default").spentMicros;
+    assert.ok(typeof before==="number");
+    const started=run();
+    assert.equal((await runServerModel(store))?.reason,expected==="settled"?"lease.completed":"lease.failed");
+    assert.equal(await runServerModel(store),null);
+    const summary=registry.summary("default");
+    const call=summary.calls.find(item=>item.run_id===started.id)!;
+    assert.equal(call.status,expected);
+    assert.equal(call.charged_micros,charged);
+    assert.equal(summary.spentMicros,before+charged);
+    assert.equal(sends,count+1);
   }
   statusCode = 400;
   const rejection = {id:"billable",error:{message:"private error text"},usage:{cost:0.006}};

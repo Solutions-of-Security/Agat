@@ -91,3 +91,21 @@ test("settlement sends a single PUT and does not accept a partial, stale or unau
   await assert.rejects(api.settleModelCall(expected,check),/Проект или сеанс/);
   assert.equal(calls,3);
 });
+
+test("only a server-confirmed interruption opens a reservation and binds both receipt formats",()=>{
+  const pending={...row,status:"reserved" as const};
+  const stopped={...pending,interrupted:true as const};
+  assert.equal(previewSettlement(pending,fields),null);
+  assert.equal(canSettle({...row,interrupted:true}),false);
+  assert.equal(canSettle({...stopped,charged_micros:0}),false);
+  assert.equal(canSettle({...stopped,interrupted:"true"} as unknown as ModelCallSummary),false);
+  assert.equal(canSettle({...stopped,status:"failed_settled"}),false);
+  const amount=previewSettlement(stopped,fields)!;
+  const tokens=previewSettlement(stopped,{...fields,mode:"tokens"})!;
+  assert.equal(amount.body.interrupted,true);
+  assert.equal(amount.costMicros,123);
+  assert.equal(tokens.body.interrupted,true);
+  assert.equal(tokens.costMicros,55);
+  assert.equal(previewSettlement({...stopped,details:{}},fields)?.body.interrupted,true);
+  assert.equal(previewSettlement({...stopped,details:{}},{...fields,mode:"tokens"}),null);
+});

@@ -1,6 +1,7 @@
 import { parseStrictJson } from "./strict-json.js";
 import { contextLimitHints } from "./context-limits.js";
 
+export const MODEL_CALL_TIMEOUT_MS = 90_000;
 export const DEFAULT_SERVER_WINDOW = 16_384;
 export const MAX_SERVER_WINDOW = 2_000_000;
 
@@ -67,9 +68,55 @@ export function checkGenerationUsage(budget: GenerationBudget, usage: {
   }
 }
 
-export function parseModelJson(body: Uint8Array): unknown {
+// Keep a lossy literal with its field, so copying a receipt or replacing a
+// value cannot separate the number from its source. Only the adapter reads
+// these internal fields. A JSON string or object cannot stand in for a number.
+class ReceiptDecimal {
+  constructor(readonly source:string) {}
+}
+const receiptNames = new Set(["cost","prompt_tokens","input_tokens","completion_tokens","output_tokens","total_tokens",
+  "cache_creation_input_tokens","cache_read_input_tokens","prompt_eval_count","eval_count"]);
+function rememberNumber(parent:Record<string,unknown>, key:string, value:number, source:string) {
+  if (receiptNames.has(key) && source!==String(value)) parent[key]=Object.freeze(new ReceiptDecimal(source));
+}
+
+// Move the decimal point on the original JSON digits. Convert at most
+// 16 significant integer digits, even for a very large exponent. A charge
+// rounds up to micros; token counts must already be whole.
+function receiptUnits(fields:Record<string,unknown>, key:string, scale:0|6) {
+  const value=fields[key];
+  if (value==null) return undefined;
+  if (typeof value==="number") {
+    if (!Number.isFinite(value) || value<0 || Object.is(value,-0)) incomplete();
+    if (scale===0) return checkedCount(value);
+  } else if (!(value instanceof ReceiptDecimal)) incomplete();
+  const source=typeof value==="number" ? String(value) : value.source;
+  if (source.startsWith("-")) incomplete();
+  const [mantissa, exponent="0"]=source.split(/[eE]/);
+  const [whole,fraction=""]=mantissa!.split(".");
+  const digits=whole!+fraction;
+  const first=digits.search(/[1-9]/);
+  if (first<0) return 0;
+  const point=whole!.length+Number(exponent)+scale;
+  if (point<=first) return scale===6 ? 1 : incomplete();
+  if (point-first>16) incomplete();
+  const remainder=/[1-9]/.test(digits.slice(point));
+  if (remainder && scale===0) incomplete();
+  const amount=Number(digits.slice(first,point).padEnd(point-first,"0"));
+  return checkedCount(amount+Number(remainder));
+}
+
+export function reportedCount(fields:Record<string,unknown>, ...keys:string[]) {
+  return checkedCount(...keys.map(key=>receiptUnits(fields,key,0)));
+}
+
+export function reportedCostMicros(usage:Record<string,unknown>) {
+  return receiptUnits(usage,"cost",6);
+}
+
+export function parseModelJson(body: Uint8Array, receipt=true): unknown {
   try {
-    return parseStrictJson(body);
+    return parseStrictJson(body,receipt ? {child:"usage",record:rememberNumber} : undefined);
   } catch {
     return incomplete();
   }

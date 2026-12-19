@@ -7,7 +7,9 @@ export type SettlementFields = {mode:"amount"|"tokens"; amount:string; input:str
 export type ReceiptLine = {method:"id"|"hash"; value:string};
 
 export function canSettle(call:Row) {
-  return (call.status==="failed_unknown" || call.status==="unknown")
+  const eligible=call.status==="reserved" ? call.interrupted===true
+    : call.interrupted===undefined && (call.status==="failed_unknown" || call.status==="unknown");
+  return eligible
     && Number.isSafeInteger(call.charged_micros) && call.charged_micros>0
     && [call.id,call.connection_id,call.run_id].every(id=>typeof id==="string" && uuid.test(id))
     && Number.isSafeInteger(call.revision) && call.revision>0 && !call.details.reconciliation
@@ -36,7 +38,8 @@ function counter(raw:string) {
 
 export function previewSettlement(call:Row, fields:SettlementFields) {
   if (!canSettle(call)) return null;
-  const base={connectionId:call.connection_id,runId:call.run_id,revision:call.revision,reservedMicros:call.charged_micros};
+  const base={connectionId:call.connection_id,runId:call.run_id,revision:call.revision,reservedMicros:call.charged_micros,
+    ...(call.interrupted && {interrupted:true as const})};
   if (fields.mode==="amount") {
     const parts=/^(\d{1,10})(?:[.,](\d{1,6}))?$/.exec(fields.amount);
     if (!parts) return null;

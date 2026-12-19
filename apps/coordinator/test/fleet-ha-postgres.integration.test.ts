@@ -134,7 +134,7 @@ async function startCoordinatorProcess(env: NodeJS.ProcessEnv) {
       });
     });
     assert.ok(port > 0);
-    return { port, pid: child.pid, stop, closed, signal: () => child.kill("SIGTERM"),
+    return { port, pid: child.pid, stop, closed, signal: () => child.kill("SIGTERM"), crash: () => child.kill("SIGKILL"),
       diagnostic: () => diagnostic.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "<redacted>") };
   } catch (error) { await stop(); throw error; }
 }
@@ -3841,7 +3841,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     const suffix=randomUUID().slice(0,8), project="charge-"+suffix, admin=randomUUID(), key=randomUUID();
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-charge-"));
     const policy={allowLoopback:true,timeoutMs:5000,maxResponseBytes:65536};
-    let base="", sends=0;
+    let base="", sends=0, holdResponse=false;
     const peer=http.createServer((req,res)=>{
       res.setHeader("content-type","application/json");
       if (req.url==="/card") {
@@ -3852,6 +3852,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       if (req.method==="POST" && req.url==="/a2a/message:send") {
         req.resume();
         sends++;
+        if (holdResponse) return;
         // The call was sent but the peer cannot confirm the outcome.
         return res.writeHead(503).end("{}");
       }
@@ -3898,10 +3899,11 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const writer=observer.createAgent({name:"Writer",role:"Editor",systemPrompt:"Draft",model:connection.reference},project);
         return {writer,connection};
       });
-      for (const i of [0,1]) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
+      const startReplica=(i:number)=>startCoordinatorProcess(coordinatorProcessEnvironment(
         project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,
           AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true",
-          AGAT_MODEL_ENDPOINTS:base+"/a2a"})));
+          AGAT_MODEL_ENDPOINTS:base+"/a2a"}));
+      for (const i of [0,1]) children.push(await startReplica(i));
       const block=async()=>{
         await locker.query("BEGIN");
         const result=await locker.query("SELECT project_id FROM model_budgets WHERE project_id=$1 FOR UPDATE",[project]);
@@ -3968,6 +3970,79 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(final.spentMicros,40+winner);
       assert.equal(final.audit.filter(row=>row.action==="reconcile").length,1);
       assert.equal(sends,1);
+      // Leave one sender, then stop its test process while the peer has
+      // the request. The replacement reads the persisted reservation.
+      await children.pop()!.stop();
+      observer.modelConnections.limits(project,{budgetMicros:500,runMicros:100},"admin");
+      holdResponse=true;
+      const lost=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        return observer.createRun({name:"Interrupted",agentIds:[String(writer.id)],input:"Public",
+          approvalRequired:false,publicModelContext:[connection.reference+":1"]},project);
+      });
+      await eventually(async()=>sends===2,"The peer should receive the second paid request");
+      const sender=children[0]!;
+      const old=new Date(Date.now()-180_000).toISOString();
+      const senderStatus=()=>observer.db.prepare("SELECT status FROM coordinator_replicas WHERE instance_id=?")
+        .get(project+"-0")?.status;
+      let interrupted:typeof call;
+      assert.ok(sender.crash());
+      const exit=await within(sender.closed,5000,"The sender did not exit");
+      try {
+        assert.equal(exit.signal,"SIGKILL");
+        interrupted=summary().calls.find(c=>c.run_id===lost.id)!;
+        assert.equal(interrupted.status,"reserved");
+        assert.ok(interrupted.details.requestId);
+        assert.equal(summary().heldMicros,100);
+        observer.db.prepare("UPDATE stages SET lease_expires_at=? WHERE run_id=?").run(old,lost.id);
+        assert.equal(senderStatus(),"ready");
+      } finally {
+        // SIGKILL leaves the heartbeat ready for three minutes. Restart the
+        // exited instance even on assertion failure so teardown can retire
+        // its row normally before the next test exercises migration.
+        children.push(await startReplica(0));
+      }
+      await eventually(async()=>observer.getRun(lost.id,project)?.status==="failed","The lease should expire without a retry");
+      const api="http://127.0.0.1:"+children[1]!.port+"/api/v1";
+      const headers={"content-type":"application/json","x-agat-admin-token":admin,"x-agat-project-id":project};
+      const recover=async()=>{
+        const reply=await fetch(api+"/model-calls/"+interrupted.id+"/settlement",{method:"PUT",headers,
+          body:JSON.stringify({connectionId:connection.id,revision:1,reservedMicros:100,runId:lost.id,
+            receiptSha256:"c".repeat(64),interrupted:true,costMicros:0}),signal:AbortSignal.timeout(30_000)});
+        return {status:reply.status,data:await reply.json() as {replayed:boolean;status:string}};
+      };
+      assert.equal((await recover()).status,409);
+      observer.db.prepare("UPDATE stages SET updated_at=? WHERE run_id=?").run(old,lost.id);
+      observer.db.prepare("UPDATE model_calls SET created_at=? WHERE id=?").run(old,String(interrupted.id));
+      const pending=await fetch(api+"/model-connections?calls=held",{headers,signal:AbortSignal.timeout(30_000)});
+      assert.equal(pending.status,200);
+      const view=await pending.json() as ReturnType<typeof summary>;
+      assert.equal(view.calls[0]?.id,interrupted.id);
+      assert.equal(view.calls[0]?.interrupted,true);
+      // A stale journal page cannot commit against a stage concurrently
+      // modified by another transaction, even after reading the call row.
+      await locker.query("BEGIN");
+      await locker.query("UPDATE stages SET updated_at=$1 WHERE run_id=$2",[new Date().toISOString(),lost.id]);
+      const [stale]=await Promise.all([recover(),eventually(async()=>{
+        const result=await monitor.query(`SELECT 1 FROM pg_stat_activity
+          WHERE application_name=$1 AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid))
+            AND query LIKE '%FOR UPDATE OF s%'`,["agat-"+project+"-0-tenant",blocker]);
+        return result.rowCount===1;
+      },"Recovery must recheck the locked stage").finally(()=>locker.query("COMMIT"))]);
+      assert.equal(stale.status,409);
+      assert.equal(summary().heldMicros,100);
+      observer.db.prepare("UPDATE stages SET updated_at=? WHERE run_id=?").run(old,lost.id);
+      const recorded=await recover();
+      assert.equal(recorded.status,200);
+      assert.equal(recorded.data.status,"failed_settled");
+      assert.equal(recorded.data.replayed,false);
+      assert.deepEqual((await recover()).data,{...recorded.data,replayed:true});
+      assert.equal(summary().heldMicros,0);
+      assert.equal(summary().audit.filter(row=>row.action==="reconcile").length,2);
+      assert.equal(observer.getRun(lost.id,project)?.status,"failed");
+      assert.equal(sends,2);
+      assert.deepEqual(await children.pop()!.stop(),{code:0,signal:null});
+      assert.equal(senderStatus(),"stopped");
       const max=Number.MAX_SAFE_INTEGER;
       observer.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
         context_sha256,status,charged_micros,details_json,created_at)
