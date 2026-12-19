@@ -12,16 +12,47 @@ export interface AuthConfig {
 const PROJECT_KEY = "agat.project-id.v1";
 let config: AuthConfig = { enabled: false, url: "", realm: "", clientId: "agat-web" };
 let keycloak: Keycloak | null = null;
+let oidcSession: ReturnType<typeof trackOidcSession> | null = null;
+
+// A refreshed access token normally belongs to the same browser session.
+// Losing that session must invalidate pending reads, even after signing
+// back in under the same subject.
+export function trackOidcSession(client: Keycloak, changed: () => void) {
+  function identity() {
+    return client.authenticated && client.subject && client.token
+      ? JSON.stringify([client.subject, client.sessionId ?? client.tokenParsed?.sid ?? null]) : null;
+  }
+  let current = identity();
+  const update = () => {
+    const next = identity();
+    if (next !== current) { current = next; changed(); }
+  };
+  const end = () => { current = null; changed(); };
+  client.onAuthSuccess = update;
+  client.onAuthRefreshSuccess = update;
+  client.onAuthLogout = end;
+  return {
+    active() {
+      if (!current || current !== identity()) return false;
+      try { return !client.isTokenExpired(0); } catch { return false; }
+    },
+    end, update,
+  };
+}
+export function oidcSessionAuthenticated() { return config.enabled && oidcSession?.active() === true; }
 let localAuthenticated = false;
+let sessionRevision = 0;
+export function localSessionRevision() { return sessionRevision; }
 let localCsrf: string | null = null;
 const sessionListeners = new Set<() => void>();
 export function localAuthEnabled(): boolean { return config.mode === "local"; }
 export function localSessionAuthenticated(): boolean { return localAuthenticated; }
 export function csrfToken(): string | null { return localCsrf; }
 export function subscribeLocalSession(listener: () => void): () => void { sessionListeners.add(listener); return () => sessionListeners.delete(listener); }
-export function expireLocalSession(): void { localAuthenticated = false; localCsrf = null; for (const listener of sessionListeners) listener(); }
+export function expireLocalSession(): void { sessionRevision++; localAuthenticated = false; localCsrf = null; for (const listener of sessionListeners) listener(); }
 export function acceptLocalSession(value: { csrfToken: string }): void {
   if (typeof value.csrfToken !== "string" || !value.csrfToken) throw new Error("Некорректная сессия входа");
+  sessionRevision++;
   localCsrf = value.csrfToken;
   localAuthenticated = true;
   for (const listener of sessionListeners) listener();
@@ -57,6 +88,12 @@ export async function initializeAuth(): Promise<void> {
     checkLoginIframe: false,
   });
   if (!authenticated) await keycloak.login();
+  oidcSession = trackOidcSession(keycloak, () => {
+    sessionRevision++;
+    for (const listener of sessionListeners) listener();
+  });
+  sessionRevision++;
+  for (const listener of sessionListeners) listener();
   keycloak.onTokenExpired = () => {
     void keycloak?.updateToken(30).catch(() => keycloak?.login());
   };
@@ -80,6 +117,8 @@ export async function accessToken(): Promise<string | null> {
 // localStorage is shared across tabs. Use its last selection only to seed
 // a new tab, then keep reads and writes bound to that tab's own selection.
 let selectedProject: string | undefined;
+let projectRevision = 0;
+export function activeProjectRevision() { return projectRevision; }
 export function activeProjectId(): string {
   if (selectedProject) return selectedProject;
   try {
@@ -92,6 +131,7 @@ export function activeProjectId(): string {
 }
 
 export function setActiveProjectId(projectId: string): void {
+  if (activeProjectId() !== projectId) projectRevision++;
   selectedProject = projectId;
   try {
     window.sessionStorage.setItem(PROJECT_KEY, projectId);
@@ -109,7 +149,9 @@ export async function logout(): Promise<void> {
     return;
   }
   if (keycloak) {
-    await keycloak.logout({ redirectUri: window.location.origin });
+    oidcSession?.end();
+    try { await keycloak.logout({ redirectUri: window.location.origin }); }
+    catch (error) { oidcSession?.update(); throw error; }
     return;
   }
   window.location.reload();

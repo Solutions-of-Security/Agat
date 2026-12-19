@@ -16,7 +16,7 @@ function validBound(value: number, limit: number) {
 // All amounts are integer microdollars. Token prices are contractual ceilings.
 // Never use a tokenizer estimate as a billing limit. Allow the full input
 // window and the complete output limit even if the provider shares the window.
-export function modelReservation(price: Price, budget?: GenerationBudget): ModelReservation {
+export function modelReservation(price: Price, budget?: GenerationBudget | Pick<GenerationBudget,"contextWindow"|"maxTokens">): ModelReservation {
   if (price.provider === "a2a") {
     if (!price.local && validBound(price.priceMicros, 2_000_000_000)) {
       return { kind: "fixed", reservedMicros: price.priceMicros };

@@ -64,3 +64,15 @@
 @media(max-width: 400px) {
   .model-spend { grid-template-columns: 1fr; gap: 8px; }
 }
+
+.connection-confirm { display: flex; grid-column: 1 / -1; gap: 10px; align-items: center; min-height: 44px; cursor: pointer; }
+.connection-confirm input[type=checkbox] { margin: 0; flex: none; width: 18px; height: 18px; accent-color: var(--lime-dark); }
+
+.connection-settlement { grid-column: 1 / -1; }
+.connection-receipt-line { display: grid; grid-column: 1 / -1; min-width: 0; gap: 16px;
+  grid-template-columns: minmax(200px,1fr) minmax(0,2fr); align-items: end; }
+.connection-settlement > p { overflow-wrap: anywhere; }
+@media(max-width: 720px) {
+  .connection-receipt-line { grid-template-columns: minmax(0,1fr); }
+  .connection-settlement .connection-actions .button { flex: 1 1 auto; }
+}

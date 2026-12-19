@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { createHash } from "node:crypto";
 
 test("project admin adds a provider, verifies the catalog and runs an agent without a model worker",async ({page,request},testInfo)=>{
   const errors=[];
@@ -446,4 +447,161 @@ test("a project admin can find older holds without losing the full run and proje
   await expect(total).toContainText(/9\s007\s199\s254,740993/);
   await expect(region).toContainText(/Лимит проекта превышен на 9\s007\s199\s245,465993/);
   expect(await region.evaluate(el=>el.scrollWidth <= el.clientWidth+1)).toBe(true);
+});
+
+test("a project admin previews the reservation and confirms the exact tariff revision",async ({page,request},info)=>{
+  const path="/api/v1/model-connections", name="Условия "+info.project.name;
+  const created=await request.post(path,{data:{name,provider:"openai-compatible",model:"draft",
+    endpoint:"https://provider.invalid/v1",apiKey:"synthetic-rate-fixture",inputMicros:1,outputMicros:2,
+    contextWindow:4096,maxTokens:256,budgetMicros:200000}});
+  expect(created.ok(),await created.text()).toBe(true);
+  const model=await created.json();
+  const url=path+"/"+model.id;
+  const changes=[];
+  page.on("request",req=>{
+    if (req.method()==="PATCH" && req.url().endsWith(url)) changes.push(req.postDataJSON());
+  });
+  await page.goto("/#models");
+  const region=page.getByRole("region",{name:"Подключения проекта"});
+  const row=region.locator(".connection-row").filter({has:page.getByText(name,{exact:true})});
+  await row.getByRole("button",{name:"Тариф и бюджет"}).click();
+  const form=row.getByRole("form",{name:"Тариф и бюджет "+name});
+  const input=form.getByLabel("Вход,");
+  const output=form.getByLabel("Ответ,");
+  const budget=form.getByLabel("Лимит подключения");
+  const confirm=form.getByRole("checkbox");
+  const save=form.getByRole("button",{name:"Сохранить условия"});
+  await expect(form).toContainText("Резерв на один вызов 0,004608");
+  await expect(confirm).toBeDisabled();
+  await input.fill("2.5");
+  await expect(confirm).toBeDisabled();
+  await input.fill("3");
+  await expect(form).toContainText("Резерв на один вызов 0,0128");
+  await confirm.check();
+  await budget.fill("0,000001");
+  await expect(form).toContainText("недостаточно лимита");
+  await expect(confirm).not.toBeChecked();
+  await expect(save).toBeDisabled();
+  await budget.fill("2.00");
+  await confirm.check();
+  const changed=await request.patch(url,{data:{revision:1,inputMicros:10,outputMicros:15}});
+  expect(changed.status()).toBe(200);
+  await save.click();
+  await expect(form).toContainText("Сейчас действует версия 2");
+  await expect(input).toHaveValue("3");
+  await expect(input).toBeDisabled();
+  await expect(save).toHaveCount(0);
+  await form.getByRole("button",{name:"Загрузить версию 2"}).click();
+  await expect(confirm).not.toBeChecked();
+  await expect(input).toHaveValue("10");
+  await expect(output).toHaveValue("15");
+  await expect(budget).toHaveValue("0,2");
+  await output.fill("25");
+  await budget.fill("1,200001");
+  await expect(form).toContainText("Резерв на один вызов 0,04736");
+  await expect(form).toContainText("Предыдущие вызовы сохранят исходный тариф");
+  await confirm.check();
+  await form.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+  await form.screenshot({path:info.outputPath("model-tariff.png"),scale:"css"});
+  await save.click();
+  await expect(form).toHaveCount(0);
+  await expect(row).toContainText("версия 3");
+  await expect(row).toContainText("вход 10 $ · ответ 25 $");
+  expect(changes).toEqual([{revision:1,inputMicros:3,outputMicros:2,budgetMicros:2000000},
+    {revision:2,inputMicros:10,outputMicros:25,budgetMicros:1200001}]);
+  const registry=await (await request.get(path)).json();
+  expect(registry.connections.find(c=>c.id===model.id)).toMatchObject({
+    inputMicros:10,outputMicros:25,budgetMicros:1200001,hasKey:true,revision:3});
+  expect(registry.audit.filter(entry=>entry.target===model.id && entry.action==="tariff")).toHaveLength(2);
+  // Commit the edit, then deliberately lose the response before the browser sees it.
+  await row.getByRole("button",{name:"Тариф и бюджет"}).click();
+  await output.fill("30");
+  await confirm.check();
+  await page.route("**"+url,async route=>{
+    const result=await route.fetch();
+    expect(result.status()).toBe(200);
+    await route.fulfill({status:503,json:{error:"Ответ потерян"}});
+  },{times:1});
+  await save.click();
+  await expect(region).toContainText("Не удалось подтвердить изменение");
+  await expect(save).toBeDisabled();
+  await expect(confirm).toHaveCount(0);
+  await region.getByRole("button",{name:"Повторить загрузку"}).click();
+  await expect(form).toContainText("Сейчас действует версия 4");
+  await form.getByRole("button",{name:"Загрузить версию 4"}).click();
+  await expect(output).toHaveValue("30");
+  await expect(confirm).not.toBeChecked();
+  expect(changes).toHaveLength(3);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+});
+
+test("a late token statement uses the original tariff and never resubmits a failed generation",async ({page},info)=>{
+  const path="/api/v1/model-connections";
+  const call={id:"93ee39f9-b92e-4100-b6ad-b8fc90d59ccc",run_id:"6aef5de2-c7d4-4ef8-94d3-f1457b72faaf",
+    connection_id:"d824cb55-7b48-40af-a8f8-068284505a43",revision:3,status:"failed_unknown",charged_micros:2748,
+    created_at:"2026-12-01T00:00:00.000Z",details:{inputTokens:10,totalTokens:15,requestId:"old-call",
+      budget:{contextWindow:1024,maxTokens:100,estimatedInputTokens:700,requestBytes:156},
+      reservation:{kind:"tokens",inputMicros:2,outputMicros:7,inputLimit:1024,outputLimit:100,reservedMicros:2748}}};
+  const writes=[];
+  let paid=false;
+  const identifier="Local reference for the first attempt";
+  const digest=createHash("sha256").update(identifier,"utf8").digest("hex"),recordedAt="2026-12-18T12:00:00.000Z";
+  await page.route("**"+path+"*",route=>{
+    const totals=paid?{confirmedMicros:55,heldMicros:0,spentMicros:55}:{confirmedMicros:0,heldMicros:2748,spentMicros:2748};
+    const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,
+      enabled:false,local:false,contextWindow:1024,maxTokens:100,inputMicros:100,outputMicros:200,budgetMicros:500000,...totals};
+    const result=paid ? {...call,status:"failed_settled",charged_micros:55,details:{...call.details,
+      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,source:"tokens",inputTokens:10,outputTokens:5}}}:call;
+    return route.fulfill({json:{...totals,budgetMicros:1000000,runMicros:300000,connections:[connection],endpoints:[],
+      remotes:[],calls:[{...result,runSpend:totals}],callFilter:"all",nextBefore:null}});
+  });
+  await page.route("**/api/v1/model-calls/"+call.id+"/settlement",route=>{
+    expect(route.request().method()).toBe("PUT");
+    writes.push(route.request().postDataJSON());
+    if (writes.length===1) return route.fulfill({status:503,json:{error:"Сверьте журнал"}});
+    paid=true;
+    return route.fulfill({json:{id:call.id,chargedMicros:55,status:"failed_settled",recordedAt,replayed:false}});
+  });
+  await page.goto("/#models");
+  const history=page.locator(".connection-history");
+  await history.locator("summary").click();
+  const edit=history.getByRole("button",{name:"Сверить расход "+call.id});
+  await edit.click();
+  const form=history.getByRole("form",{name:"Сверка расхода "+call.id});
+  const line=form.getByLabel("Идентификатор строки счёта");
+  await line.fill(identifier);
+  await form.getByLabel("Подтверждённый расход").fill("0,000055");
+  await form.getByRole("checkbox").check();
+  await form.getByRole("button",{name:"Подтвердить расход"}).click();
+  await expect(history).toContainText("Данные могли измениться");
+  await expect(line).toBeDisabled();
+  await expect(line).toHaveValue("");
+  await expect(form.getByRole("button",{name:"Подтвердить расход"})).toBeDisabled();
+  expect(writes).toHaveLength(1);
+  expect(JSON.stringify(writes)).not.toContain(identifier);
+  expect(writes[0].receiptSha256).toBe(digest);
+  await history.getByRole("button",{name:"Обновить журнал"}).click();
+  await expect(form).toHaveCount(0);
+  await edit.click();
+  await form.getByLabel("Данные строки счёта").selectOption("hash");
+  await form.getByLabel("SHA-256 строки счёта").fill(digest);
+  await form.getByLabel("Способ сверки").selectOption("tokens");
+  await expect(form.getByLabel("Входных токенов")).toHaveValue("10");
+  await expect(form.getByLabel("Входных токенов")).not.toBeEditable();
+  const output=form.getByLabel("Токенов ответа");
+  await output.fill("6");
+  await expect(form.getByRole("checkbox")).toBeDisabled();
+  await output.fill("5");
+  await expect(form).toContainText("вход 2 $ · ответ 7 $");
+  await expect(form).toContainText("заменится на 0,000055");
+  await form.getByRole("checkbox").check();
+  await form.getByRole("button",{name:"Подтвердить расход"}).click();
+  await expect(form).toHaveCount(0);
+  await expect(edit).toHaveCount(0);
+  await expect(history).toContainText(/Ошибка, расход учтён.*0,000055.*по токенам.*Вход 10 · ответ 5/);
+  expect(writes).toHaveLength(2);
+  expect(writes.slice(1)).toEqual([{revision:3,connectionId:call.connection_id,runId:call.run_id,reservedMicros:2748,
+    inputTokens:10,outputTokens:5,receiptSha256:digest}]);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+  await history.screenshot({path:info.outputPath("model-token-receipt.png"),scale:"css"});
 });

@@ -2,6 +2,7 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
 import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
 import { splitSpend, usd } from "./model-cost";
+import { ModelTariffEditor } from "./ModelTariffEditor";
 import type { ModelRegistry } from "../types";
 import "./model-connections.css";
 
@@ -17,7 +18,7 @@ function addresses(registry: ModelRegistry | undefined, provider: string) {
     && (fixed[provider] ? url === fixed[provider] : !Object.values(fixed).includes(url)));
 }
 
-type Editor = { id: string; revision: number; mode: "limits" | "key" };
+type Editor = { id: string; revision: number; mode: "limits" | "key" | "tariff" };
 const number = new Intl.NumberFormat("ru-RU");
 
 function TokenLimits({ connection }: { connection?: Connection }) {
@@ -101,7 +102,7 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       return false;
     }
   }
-  async function perform(action?:()=>Promise<string>,target = page) {
+  async function perform(action?:()=>Promise<string>,target = page, costChange = false) {
     if (busy || (action && outdated)) return;
     setBusy(true);setNotice("");setError("");
     try {
@@ -113,6 +114,10 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       setError(failure(e));
       if (e instanceof ApiError && e.code === "MODEL_REVISION_CONFLICT") {
         if (!await reloadRegistry()) setError("Настройки изменились. Не удалось получить текущую версию. Повторите загрузку и сверьте значения.");
+      } else if (costChange) {
+        // A timeout or broken response can follow a successful commit.
+        setOutdated(true);
+        setError("Не удалось подтвердить изменение. Обновите журнал перед следующей попыткой. " + failure(e));
       }
     }
     finally {setBusy(false);}
@@ -193,6 +198,8 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
         {c.provider !== "a2a" && <small>Окно {number.format(c.contextWindow ?? 16384)} · лимит ответа {number.format(c.maxTokens)} токенов</small>}
         {c.provider !== "a2a" && c.maxTokens >= (c.contextWindow ?? 16384) &&
           <small className="connection-call__failure">Ответ занимает всё окно. Исправьте лимиты до запуска.</small>}
+        {!c.local && c.provider!=="a2a" && c.inputMicros!=null && c.outputMicros!=null &&
+          <small>За миллион токенов · вход {number.format(c.inputMicros)} $ · ответ {number.format(c.outputMicros)} $</small>}
         {!c.local && <small>Занято {usd(c.spentMicros)} из {usd(c.budgetMicros)}</small>}
         {!c.local && splitSpend(c) && <small>{splitSpend(c)}</small>}</div>
       <div className="connection-actions">
@@ -209,11 +216,21 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
           </button>;
         })}
         </>}
+        {!c.local && <button type="button" className="button button--secondary" disabled={locked}
+          aria-expanded={editor?.id===c.id && editor.mode==="tariff"}
+          onClick={()=>editor?.id===c.id && editor.mode==="tariff" ? setEditor(null) : edit(c,"tariff")}>Тариф и бюджет</button>}
         <button className="button button--secondary" disabled={locked} onClick={()=>void perform(async()=>{
           await api.saveModelConnection({revision:c.revision,enabled:!c.enabled},c.id);return c.enabled?"Подключение отключено.":"Подключение включено.";
         })}>{c.enabled?"Отключить":"Включить"}</button>
       </div>
-      {editor?.id === c.id && <form key={editor.mode + editor.revision} className="connection-form connection-edit"
+      {editor?.id===c.id && editor.mode==="tariff" && !c.local &&
+        <ModelTariffEditor key={editor.mode+editor.revision} current={c} registry={registry} busy={busy} outdated={outdated}
+          reload={()=>edit(c,"tariff")} close={()=>setEditor(null)} save={(patch,check)=>void perform(async()=>{
+            await api.reviseModelTariff(c.id,patch,check);
+            setEditor(null);
+            return "Условия обновлены. Для следующих отправок потребуется новое согласие.";
+          },page,true)}/>}
+      {editor?.id === c.id && editor.mode !== "tariff" && <form key={editor.mode + editor.revision} className="connection-form connection-edit"
         aria-label={editor.mode === "limits" ? "Лимиты модели " + c.name : "Смена ключа " + c.name} onSubmit={event => {
           event.preventDefault();
           if (editor.revision !== c.revision || locked) return;
@@ -242,7 +259,7 @@ export function ModelConnectionsPanel({onChanged}:{onChanged:()=>Promise<void>})
       </form>}
     </div>)}
     {registry && <ModelCallHistory registry={registry} busy={busy} page={page} outdated={outdated}
-      go={target => void perform(undefined,target)} />}
+      go={target => void perform(undefined,target)} submit={action=>void perform(action,page,true)} />}
     {registry && <details><summary>Лимиты расходов проекта</summary><form className="connection-form" key={registry.runMicros+"-"+registry.budgetMicros}
       onSubmit={event=>{event.preventDefault();const data=new FormData(event.currentTarget);
         void perform(async()=>{await api.modelLimits(micros(data,"project"),micros(data,"run"));return "Лимиты обновлены.";});}}>

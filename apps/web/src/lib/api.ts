@@ -94,6 +94,8 @@ import { acceptLocalSession, accessToken, activeProjectId, csrfToken, expireLoca
 import type { ScenarioPreflight, ScenarioPreflightInput } from "../scenarioPreflight";
 import type { CreateLocalPrincipal, IssueLocalCredential, LocalPrincipal, LocalCredential } from "../../../coordinator/src/local-identity-contract";
 
+import { checkedSettlement, type ModelSettlement } from "../components/model-settlement";
+
 const API_ROOT = "/api/v1";
 const TOKEN_KEY = "agat.admin-token.v1";
 type AdminTokenListener = (required: boolean, supplied?: boolean) => void;
@@ -630,10 +632,29 @@ export const api = {
     const params = new URLSearchParams();
     if (held) params.set("calls", "held");
     if (before) params.set("before", before);
-    return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""), {signal});
+    return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""), {signal,attemptTimeoutMs:15_000});
   },
   saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
     request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
+  settleModelCall: async (expected:ModelSettlement,checkContext:()=>void) => {
+    checkContext();
+    const data=await requestAction<unknown>("/model-calls/"+encodeURIComponent(expected.callId)+"/settlement",{
+      method:"PUT",body:JSON.stringify(expected.body),checkContext,attemptTimeoutMs:15_000,
+    },false);
+    checkContext();
+    return checkedSettlement(data,expected);
+  },
+  reviseModelTariff: async (id: string, patch: {revision:number} & Record<string,number>, checkContext:()=>void) => {
+    checkContext();
+    const current = await requestAction<Record<string,unknown>>("/model-connections/" + encodeURIComponent(id), {
+      method:"PATCH", body:JSON.stringify(patch), checkContext, attemptTimeoutMs:15_000,
+    }, false);
+    checkContext();
+    if (!current || current.id!==id || current.revision!==patch.revision+1
+        || Object.entries(patch).some(([key,value])=>key!=="revision" && current[key]!==value)) {
+      throw new Error("Изменение тарифа не подтверждено. Обновите журнал и сверьте версию.");
+    }
+  },
   catalogModels: (id:string) => request<Array<{id:string}>>("/model-connections/" + encodeURIComponent(id) + "/catalog", {method:"POST"}),
   modelLimits: (budgetMicros:number,runMicros:number) =>
     request("/model-budgets", {method:"PUT",body:JSON.stringify({budgetMicros,runMicros})}),
