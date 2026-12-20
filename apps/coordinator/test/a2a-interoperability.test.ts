@@ -15,6 +15,7 @@ import {
 } from "../src/a2a.js";
 import {
   discoverA2ARemote,
+  sendA2APush,
   invokeA2ARemote,
   outboundAuthorization,
   validateA2AOutboundTarget,
@@ -22,7 +23,7 @@ import {
 } from "../src/a2a-transport.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
-import { setProjectPolicy } from "../src/project-transfer-policy.js";
+import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { runServerModel } from "../src/model-executor.js";
 import { createCoordinatorServer } from "../src/server.js";
 import type { A2ARemoteConnection } from "../src/types.js";
@@ -265,6 +266,136 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(binary?.parts[0]?.raw, outputBytes.toString("base64"));
     assert.equal(binary?.metadata?.sha256, createHash("sha256").update(outputBytes).digest("hex"));
     assert.equal(binary?.metadata?.bytes, outputBytes.length);
+  });
+
+  it("revokes claimed and queued push deliveries, including a change after DNS, without reviving old callbacks", async () => {
+    const store = createStore();
+    let sends = 0;
+    const receiver = http.createServer((req,res) => { sends++; req.resume(); res.writeHead(204).end(); });
+    servers.push(receiver);
+    const url = "http://127.0.0.1:" + await listen(receiver) + "/receiver";
+    const created = store.createA2AEndpoint({agentId:"collector",pushNotificationsEnabled:true});
+    const endpoint = store.getA2AEndpointConnection(String(created.endpoint.id),"default")!;
+    const message = normalizeA2ASendMessageRequest({
+      message:{messageId:"with-notice",role:"ROLE_USER",parts:[{text:"Status only"}]},
+      configuration:{returnImmediately:true,taskPushNotificationConfig:{id:"first",url}},
+    },endpoint);
+    const submit = (revision: number) => String(store.createA2ATask(endpoint,message,null,revision).id);
+    const count = (table: string) => store.db.prepare("SELECT COUNT(*) AS n FROM " + table).get()?.n;
+    store.db.exec("CREATE TRIGGER refuse_notice BEFORE INSERT ON events WHEN NEW.type='a2a.push.configured' BEGIN SELECT RAISE(ABORT,'no event'); END;");
+    const runs = count("runs");
+    assert.throws(()=>submit(0),/no event/);
+    assert.deepEqual([count("runs"),count("a2a_tasks"),count("a2a_push_configs")],[runs,0,0]);
+    store.db.exec("DROP TRIGGER refuse_notice");
+    const task = submit(0);
+    const add = (id:string, destination=url) => store.createA2APushConfig(endpoint.id,task,
+      normalizeA2APushNotificationConfig({id,url:destination}));
+    add("first");
+    assert.throws(()=>add("first",url+"/other"),/идентификатор/);
+    add("second");
+    const [claimed] = store.claimA2APushDeliveries(1);
+    assert.ok(claimed);
+    assert.equal(count("a2a_push_deliveries"),2);
+    const change = (enabled:boolean,revision:number) => setProjectPolicy(store,"default","push","owner",{enabled,revision});
+    let checks = 0;
+    await assert.rejects(sendA2APush(claimed.url,claimed.authorization,claimed.payload,loopbackPolicy,{
+      check: () => { checks++; claimed.check(); },
+      dispatch: send => { checks++; change(false,0); claimed.dispatch(send); },
+    }),/запрещены/);
+    assert.equal(checks,2);
+    assert.equal(sends,0);
+    assert.throws(()=>add("third"),/запрещены/);
+    assert.throws(()=>submit(0),/запрещены/);
+    assert.deepEqual(store.claimA2APushDeliveries(),[]);
+    change(true,1);
+    assert.throws(claimed.check,/изменилось/);
+    assert.throws(()=>submit(0),/изменилось/);
+    store.completeA2APushDelivery(claimed.deliveryId,"not sent");
+    store.db.exec("UPDATE a2a_push_deliveries SET next_attempt_at='2000-01-01T00:00:00.000Z'");
+    assert.equal(submit(2),task);
+    assert.throws(()=>add("first"),/идентификатор/);
+    assert.deepEqual(store.claimA2APushDeliveries(),[]);
+    add("third");
+    const [fresh] = store.claimA2APushDeliveries(1);
+    assert.ok(fresh);
+    await sendA2APush(fresh.url,fresh.authorization,fresh.payload,loopbackPolicy,fresh);
+    assert.equal(sends,1);
+    store.completeA2APushDelivery(fresh.deliveryId,null);
+    assert.throws(fresh.check,/изменилась/);
+    assert.equal(store.deleteA2APushConfig(endpoint.id,task,"first"),true);
+    assert.equal(submit(2),task);
+    assert.equal(store.getA2APushConfig(endpoint.id,task,"first"),null);
+    add("damaged");
+    add("healthy");
+    store.db.exec("UPDATE a2a_push_configs SET callback_blob='broken' WHERE id='damaged'");
+    const batch = store.claimA2APushDeliveries();
+    assert.equal(batch.length,1);
+    assert.equal(store.db.prepare("SELECT attempts FROM a2a_push_deliveries WHERE config_id='damaged'").get()?.attempts,1);
+    store.deleteA2APushConfig(endpoint.id,task,"healthy");
+    assert.throws(batch[0]!.check,/изменилась/);
+  });
+
+  it("advertises effective push support and keeps ordinary tasks and subscription cleanup available", async () => {
+    const store = createStore();
+    const created = store.createA2AEndpoint({agentId:"collector",streamingEnabled:true,pushNotificationsEnabled:true});
+    const server = createCoordinatorServer({...loadConfig(),serveWeb:false,mcpEnabled:false,
+      a2aEnabled:true,a2aOutboundEnabled:true,a2aAllowLoopbackOutbound:true,a2aPublicBaseUrl:"https://example.test"},store);
+    servers.push(server);
+    const base = "http://127.0.0.1:" + await listen(server) + "/a2a/v1/endpoints/" + created.endpoint.id;
+    const headers = {"a2a-version":"1.0","content-type":"application/a2a+json",authorization:"Bearer "+created.accessToken};
+    const post = (path:string,body:unknown) => fetch(base+path,{headers,method:"POST",body:JSON.stringify(body)});
+    const card = async (allowed:boolean) => {
+      const reply = await fetch(base+"/agent-card.json");
+      assert.equal(reply.headers.get("cache-control"),"no-store");
+      assert.equal((await reply.json() as {capabilities:{pushNotifications:boolean}}).capabilities.pushNotifications,allowed);
+    };
+    const push = {id:"status",url:"http://127.0.0.1:1/notify"};
+    const send = (operation:string,id:string,notify=true) => post("/message:"+operation,{
+      message:{messageId:id,role:"ROLE_USER",parts:[{text:"Notify"}]},
+      configuration:{returnImmediately:true,...(notify && {taskPushNotificationConfig:push})},
+    });
+    await card(true);
+    const first = await send("send","original");
+    assert.equal(first.status,200);
+    const task = (await first.json() as {task:{id:string}}).task;
+    const retry = async () => {
+      const response = await send("send","original");
+      assert.equal(response.status,200);
+      assert.equal((await response.json() as {task:{id:string}}).task.id,task.id);
+    };
+    await retry();
+    for (const change of [{contextId:"different"},{parts:[{text:"Changed"}]}]) {
+      const conflict = await post("/message:send",{
+        message:{messageId:"original",role:"ROLE_USER",parts:[{text:"Notify"}],...change},
+        configuration:{returnImmediately:true,taskPushNotificationConfig:push},
+      });
+      assert.equal(conflict.status,409);
+      assert.match(await conflict.text(),/MESSAGE_ID_CONFLICT/);
+    }
+    const configs = "/tasks/"+task.id+"/pushNotificationConfigs";
+    setProjectPolicy(store,"default","push","admin",{enabled:false,revision:0});
+    await card(false);
+    for (const response of [await send("send","denied"),await send("stream","denied-stream"),
+      await post(configs,{...push,id:"other",taskId:task.id})]) {
+      assert.equal(response.status,400);
+      assert.match(await response.text(),/PUSH_NOTIFICATION_NOT_SUPPORTED/);
+    }
+    assert.equal(store.listRecentA2ATasks().length,1);
+    assert.equal((await send("send","plain",false)).status,200);
+    const original = store.createA2ATask;
+    store.createA2ATask = () => { throw new TransferPolicyError("model",403,"Запрещено моделью"); };
+    try {
+      const response = await send("send","restricted",false);
+      assert.equal(response.status,400);
+      assert.doesNotMatch(await response.text(),/PUSH_NOTIFICATION_NOT_SUPPORTED/);
+    } finally { store.createA2ATask = original; }
+    assert.equal((await fetch(base+configs+"/status",{headers})).status,200);
+    assert.equal((await fetch(base+configs+"/status",{headers,method:"DELETE"})).status,200);
+    setProjectPolicy(store,"default","push","admin",{enabled:true,revision:1});
+    await card(true);
+    await retry();
+    assert.equal(store.getA2APushConfig(String(created.endpoint.id),task.id,push.id),null);
+    assert.deepEqual(store.claimA2APushDeliveries(),[]);
   });
 
   it("keeps push credentials encrypted and advances a durable retry outbox by task state", () => {

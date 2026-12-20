@@ -8,6 +8,11 @@ const channels = {
     denied: "Передача данных внешним моделям запрещена в этом проекте",
     input: "Укажите разрешение на внешние модели и текущую версию",
   },
+  push: {
+    columns: "a2a_push", target: "a2a-push", code: "A2A_PUSH_POLICY",
+    denied: "Уведомления A2A запрещены в этом проекте",
+    input: "Укажите разрешение на уведомления A2A и текущую версию",
+  },
   agent: {
     columns: "direct_agents", target: "direct-agents", code: "AGENT_TRANSFER_POLICY",
     denied: "Прямые обращения к агентам A2A запрещены в этом проекте",
@@ -54,7 +59,7 @@ export function projectPolicy(store: AgatStore, project: string, channel: Channe
 }
 
 export function requireTransfer(store: AgatStore, project: string, channel: Channel, expected?: number,
-  lock: "" | " FOR SHARE" = "") {
+  lock: "" | " FOR SHARE" | " FOR NO KEY UPDATE" = "") {
   return checkTransfer(projectPolicy(store,project,channel,lock),channel,expected);
 }
 

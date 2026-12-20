@@ -589,8 +589,10 @@ export function normalizeA2ASendMessageRequest(
     ...(extensions.length ? { extensions } : {}),
     ...(referenceTaskIds.length ? { referenceTaskIds } : {}),
   };
-  const requestSha256 = createHash("sha256").update(canonicalJson({
-    message,
+  // The first acceptance may generate contextId. Compare a retry against
+  // the original context without changing the stored hash format.
+  const hashWithStoredContext = (id: string) => createHash("sha256").update(canonicalJson({
+    message: { ...message, contextId: id },
     acceptedOutputModes: acceptedModes,
     taskPushNotificationConfig: request.configuration?.taskPushNotificationConfig,
   })).digest("hex");
@@ -609,7 +611,8 @@ export function normalizeA2ASendMessageRequest(
     contextId,
     historyLength: requestInteger(request.configuration?.historyLength, "historyLength", 0, 100, 1),
     returnImmediately: request.configuration?.returnImmediately ?? false,
-    requestSha256,
+    requestSha256: hashWithStoredContext(contextId),
+    ...(request.message.contextId === undefined && { hashWithStoredContext }),
     files,
     pushNotificationConfig,
   };

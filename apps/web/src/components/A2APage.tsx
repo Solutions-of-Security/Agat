@@ -232,6 +232,57 @@ export function A2APage(props: A2APageProps) {
     <A2AReceipt key={props.outboundTaskId ?? "invalid"} id={props.outboundTaskId} canViewModels={props.canViewModels} />;
 }
 
+function usePermissionStatus() {
+  const [snapshot,setSnapshot] = useState<A2ASnapshot | null>(null);
+  const minimumSeen = useRef(0);
+  const [access,setAccess] = useState<{minimum: number; enabled?: boolean}>({minimum:0});
+  const observe = useCallback((policy: TransferPermission | undefined, minimum: number) => {
+    minimumSeen.current = Math.max(minimumSeen.current,minimum);
+    setAccess(previous => {
+      const floor = Math.max(previous.minimum,minimum);
+      if (policy && policy.revision < floor) return previous;
+      return {minimum:floor,enabled:policy?.enabled};
+    });
+  },[]);
+  const receive = useCallback((next: A2ASnapshot, raw?: A2ASnapshot["directAccess"]) => {
+    let policy: TransferPermission | undefined;
+    if (raw) {
+      try { policy = checkedPermission({enabled:raw.enabled,revision:raw.revision,configurable:true}); }
+      catch { /* Keep an unverified permission distinct from a refusal. */ }
+    }
+    if (policy && policy.revision < minimumSeen.current) return;
+    observe(policy,policy?.revision ?? 0);
+    // The two channels share the HTTP response but have separate versions.
+    // Advance each list with the matching permission only.
+    if (policy || !minimumSeen.current) setSnapshot(next);
+  },[observe]);
+  const invalidate = useCallback(() => observe(undefined,0),[observe]);
+  const reset = useCallback(() => {
+    minimumSeen.current = 0;
+    setSnapshot(null);
+    setAccess({minimum:0});
+  },[]);
+  return {snapshot,access,observe,receive,reset,invalidate};
+}
+
+function pushEditorHelp(snapshot: A2ASnapshot | null, allowed?: boolean) {
+  if (snapshot?.ingress === "local") return "В профиле local уведомления недоступны. Настройка точки сохраняется отдельно.";
+  if (snapshot?.ingress !== "active" || !snapshot.enabled) return "Приём задач недоступен или ещё не подтверждён. Настройка точки сохраняется отдельно.";
+  if (allowed === false) return "Запрещены в проекте. Настройка точки сохранится и будет действовать после разрешения.";
+  if (allowed !== true) return "Разрешение проекта не подтверждено. Настройка точки сохраняется отдельно.";
+  return "Отправлять статус входящей задачи по подписке";
+}
+
+function pushStatus(snapshot: A2ASnapshot, enabled: boolean, allowed?: boolean) {
+  if (snapshot.ingress === "local") return "В профиле local приём задач и уведомления недоступны";
+  if (allowed === false) return "Уведомления запрещены в проекте";
+  if (allowed !== true) return "Разрешение на уведомления не подтверждено";
+  if (!snapshot.enabled || snapshot.ingress === "disabled") return "Уведомления приостановлены вместе с адаптером";
+  if (snapshot.ingress !== "active") return "Доступность уведомлений не подтверждена";
+  if (!enabled) return "Уведомления приостановлены вместе с точкой";
+  return "Уведомления разрешены для новых подписок";
+}
+
 function A2ARegistry({
   projectId,
   agents,
@@ -247,7 +298,7 @@ function A2ARegistry({
   onOpenRun,
 }: A2APageProps) {
   const requestAction = useActionDialog();
-  const [snapshot, setSnapshot] = useState<A2ASnapshot | null>(null);
+  const session = useRef(0);
   const [editor, setEditor] = useState<{ endpointId: string | null; form: EndpointForm } | null>(null);
   const [remoteEditor, setRemoteEditor] = useState<RemoteForm | null>(null);
   const [invokeRemote, setInvokeRemote] = useState<A2ARemote | null>(null);
@@ -255,17 +306,9 @@ function A2ARegistry({
   const registration = useRef<AbortController | null>(null);
   const [registering,setRegistering] = useState(false);
   const [registrationError,setRegistrationError] = useState("");
-  const minimumSeen = useRef(0);
-  const [access,setAccess] = useState<{minimum: number; enabled?: boolean}>({minimum:0});
-  const observe = useCallback((policy: TransferPermission | undefined, minimum: number) => {
-    minimumSeen.current = Math.max(minimumSeen.current,minimum);
-    setAccess(previous => {
-      const floor = Math.max(previous.minimum,minimum);
-      if (policy && policy.revision < floor) return previous;
-      return {minimum:floor,enabled:policy?.enabled};
-    });
-  },[]);
-  const direct = !!snapshot?.outboundEnabled && access.enabled === true;
+  const {snapshot:outbound,access,observe,receive,reset,invalidate} = usePermissionStatus();
+  const {snapshot,access:pushAccess,observe:observePush,receive:receivePush,reset:resetPush,invalidate:invalidatePush} = usePermissionStatus();
+  const direct = !!outbound?.outboundEnabled && access.enabled === true;
   const [formRevision,setFormRevision] = useState<number | null>(null);
   const currentForm = direct && formRevision === access.minimum;
   function openInvocation(remote: A2ARemote) {
@@ -274,11 +317,29 @@ function A2ARegistry({
   }
   const mayInvoke = (remote: A2ARemote) => canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate);
   const canSend = (remote: A2ARemote) => mayInvoke(remote) && direct &&
-    snapshot.remotes.some(current => current.id === remote.id && current.enabled && current.updatedAt === remote.updatedAt);
+    outbound.remotes.some(current => current.id === remote.id && current.enabled && current.updatedAt === remote.updatedAt);
   const [secret, setSecret] = useState<A2AEndpointSecret | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
+
+  const clearSession = useCallback(() => {
+    session.current++;
+    reset();
+    resetPush();
+    registration.current?.abort();
+    registration.current = null;
+    setRegistering(false);
+    setRegistrationError("");
+    setSecret(null);
+    setEditor(null);
+    setBusyKey(null);
+    setError(null);
+    setRemoteEditor(null);
+    setInvokeRemote(null);
+    setFormRevision(null);
+    previousMessages.current.clear();
+  },[reset,resetPush]);
 
   const reading = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
@@ -288,51 +349,44 @@ function A2ARegistry({
     try {
       const next = await api.a2a(controller.signal);
       if (controller.signal.aborted) return;
-      if (next.directAccess?.projectId !== projectId) {
-        setSnapshot(null);
+      if (next.directAccess?.projectId !== projectId ||
+          next.pushAccess !== undefined && next.pushAccess?.projectId !== projectId) {
+        clearSession();
         throw new Error("Не удалось подтвердить проект A2A");
       }
-      const {enabled,revision} = next.directAccess;
-      const effective = checkedPermission({enabled,revision,configurable:true});
-      if (effective.revision < minimumSeen.current) return;
-      observe(effective,effective.revision);
-      setSnapshot(next);
+      receive(next,next.directAccess);
+      receivePush(next,next.pushAccess);
       setError(null);
     } catch (requestError) {
       if (controller.signal.aborted || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
-      observe(undefined,0);
-      if (requestError instanceof ApiError && [401, 403, 404].includes(requestError.status)) setSnapshot(null);
+      const clear = requestError instanceof ApiError && [401,403,404].includes(requestError.status);
+      if (clear) clearSession();
+      else {
+        invalidate();
+        invalidatePush();
+      }
       setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить A2A adapter");
     } finally {
       if (reading.current === controller) reading.current = null;
     }
-  }, [projectId,observe]);
+  }, [projectId,receive,receivePush,invalidate,invalidatePush,clearSession]);
 
   useEffect(() => {
     void load();
     const interval = window.setInterval(() => { if (!reading.current) void load(); }, 10_000);
     const unsubscribe = subscribeLocalSession(() => {
-      minimumSeen.current = 0;
-      registration.current?.abort();
-      registration.current = null;
-      setRegistering(false);
-      setRegistrationError("");
-      setAccess({minimum:0});
-      setSnapshot(null);
-      setRemoteEditor(null);
-      setInvokeRemote(null);
-      setFormRevision(null);
-      previousMessages.current.clear();
+      clearSession();
       void load();
     });
     return () => {
+      session.current++;
       unsubscribe();
       registration.current?.abort();
       registration.current = null;
       reading.current?.abort();
       window.clearInterval(interval);
     };
-  }, [load]);
+  }, [load,clearSession]);
 
   const seenCreateRequest = useRef(0);
   useEffect(() => {
@@ -342,16 +396,20 @@ function A2ARegistry({
   }, [agents, canDesign, createRequest]);
 
   async function mutate(key: string, action: () => Promise<unknown>) {
+    const epoch = session.current;
     setBusyKey(key);
     setError(null);
     try {
       await action();
+      if (session.current !== epoch) throw new DOMException("Сессия изменилась","AbortError");
       await Promise.all([load(), onChanged()]);
+      if (session.current !== epoch) throw new DOMException("Сессия изменилась","AbortError");
     } catch (requestError) {
+      if (session.current !== epoch) throw requestError;
       setError(requestError instanceof Error ? requestError.message : "Операция A2A завершилась ошибкой");
       throw requestError;
     } finally {
-      setBusyKey(null);
+      if (session.current === epoch) setBusyKey(null);
     }
   }
 
@@ -518,8 +576,10 @@ function A2ARegistry({
           <p>Приём задач и вызовы внешних агентов по протоколу A2A 1.0</p>
         </div>
         <div className="a2a-page__actions">
-          {canReadConnections && <TransferPermissionButton channel="agent" minimumRevision={access.minimum}
+          {canReadConnections && outbound && <TransferPermissionButton channel="agent" minimumRevision={access.minimum}
             onChanged={canManageConnections ? load : undefined} onObserved={observe}/>}
+          {canReadConnections && snapshot && <TransferPermissionButton channel="push" minimumRevision={pushAccess.minimum}
+            onChanged={canManageConnections ? load : undefined} onObserved={observePush}/>}
           <button className="button button--secondary" type="button" disabled={!canDesign || !direct}
             onClick={() => { setFormRevision(access.minimum); setRemoteEditor(emptyRemoteForm()); }}>
             <Icon name="network" size={16} />Outbound peer
@@ -534,12 +594,19 @@ function A2ARegistry({
         <div><strong>{counts?.enabledEndpoints ?? 0}/{counts?.endpoints ?? 0}</strong><span>endpoint включены</span></div>
         <div><strong>{counts?.activeTasks ?? 0}</strong><span>активных tasks</span></div>
         <div><strong>{counts?.completedTasks ?? 0}</strong><span>завершено</span></div>
-        <div><strong>{counts?.enabledRemotes ?? 0}/{counts?.remotes ?? 0}</strong><span>outbound peers</span></div>
+        <div><strong>{outbound?.counts.enabledRemotes ?? 0}/{outbound?.counts.remotes ?? 0}</strong><span>outbound peers</span></div>
       </section>
 
-      {!snapshot?.enabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Adapter отключён через AGAT_A2A_ENABLED. Конфигурация сохранена, но внешние маршруты недоступны.</p> : null}
-      {!snapshot?.outboundEnabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Outbound client выключен через AGAT_A2A_OUTBOUND_ENABLED; inbound endpoints продолжают работать.</p> : null}
-      {snapshot?.outboundEnabled && !direct && <p className="a2a-banner a2a-banner--warning" role="status">
+      {snapshot?.ingress === "local" ? <p className="a2a-banner a2a-banner--warning">
+        <Icon name="warning" size={18}/>В профиле local внешние отправители не могут создавать задачи и подписываться на уведомления. Настройки точек можно сохранить.
+      </p> : snapshot && !snapshot.enabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Adapter отключён через AGAT_A2A_ENABLED. Конфигурация сохранена, но внешние маршруты недоступны.</p> : null}
+      {outbound && !outbound.outboundEnabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Прямые обращения к агентам отключены настройкой AGAT_A2A_OUTBOUND_ENABLED.</p> : null}
+      {snapshot && pushAccess.enabled !== true && <p className="a2a-banner a2a-banner--warning" role="status">
+        <Icon name="shield" size={18}/>{pushAccess.enabled === false
+          ? "Приём подписок и отправка уведомлений A2A запрещены в проекте. Запрет не затрагивает задачи без подписки."
+          : "Не удалось подтвердить разрешение на уведомления A2A. Проверьте настройку проекта."}
+      </p>}
+      {outbound?.outboundEnabled && !direct && <p className="a2a-banner a2a-banner--warning" role="status">
         <Icon name="shield" size={18}/>{access.enabled === false
           ? "В проекте запрещены прямые обращения к агентам A2A. Записи вызовов доступны."
           : "Пока разрешение проекта не подтверждено, регистрация и отправка недоступны."}
@@ -566,7 +633,9 @@ function A2ARegistry({
                   <h2>{endpoint.name}<code>{endpoint.skillId}</code></h2>
                   <p>{endpoint.description}</p>
                 </div>
-                <span className={`a2a-live${endpoint.enabled ? " is-online" : ""}`}><i />{endpoint.enabled ? "published" : "disabled"}</span>
+                <span className={`a2a-live${endpoint.enabled && snapshot.ingress === "active" ? " is-online" : ""}`}><i />
+                  {!endpoint.enabled ? "выключена" : snapshot.ingress === "active" ? "доступна" : "настроена"}
+                </span>
                 <div className="a2a-endpoint__actions">
                   <button className="button button--secondary" type="button" onClick={() => void copyValue(`card:${endpoint.id}`, endpoint.agentCardUrl ?? "")} disabled={!endpoint.agentCardUrl}><Icon name={copied === `card:${endpoint.id}` ? "check" : "publish"} size={14} />{copied === `card:${endpoint.id}` ? "Скопировано" : "Agent Card"}</button>
                   {canDesign ? <button className="icon-button" type="button" aria-label="Настроить endpoint" title="Настроить" onClick={() => setEditor({ endpointId: endpoint.id, form: endpointForm(endpoint) })}><Icon name="menu" size={16} /></button> : null}
@@ -577,11 +646,16 @@ function A2ARegistry({
                 <div><dt>Агент</dt><dd>{endpoint.agentName}</dd></div>
                 <div><dt>Input</dt><dd>{endpoint.inputModes.join(" · ")}</dd></div>
                 <div><dt>Output</dt><dd>{endpoint.outputModes.join(" · ")}</dd></div>
-                <div><dt>Capabilities</dt><dd>{endpoint.streamingEnabled ? "SSE" : "poll"}{endpoint.pushNotificationsEnabled ? " · push" : ""}{endpoint.fileArtifactsEnabled ? " · files" : ""}</dd></div>
+                <div><dt>Capabilities</dt><dd>{endpoint.streamingEnabled ? "SSE" : "poll"}{endpoint.fileArtifactsEnabled ? " · files" : ""}</dd></div>
                 <div><dt>Policy</dt><dd>{endpoint.approvalRequired ? "operator approval" : `priority ${endpoint.priority}`}</dd></div>
                 <div><dt>Tasks</dt><dd>{endpoint.activeTasks} active · {endpoint.totalTasks} total</dd></div>
                 <div><dt>Token</dt><dd>••••••{endpoint.tokenSuffix} · {shortDate(endpoint.tokenRotatedAt)}</dd></div>
               </dl>
+              <p className="a2a-endpoint__notice">
+                <Icon name="shield" size={15}/>{endpoint.pushNotificationsEnabled
+                  ? pushStatus(snapshot,endpoint.enabled,pushAccess.enabled)
+                  : "Уведомления выключены в настройках точки"}
+              </p>
               <footer>
                 <code title={endpoint.interfaceUrl}>{endpoint.interfaceUrl}</code>
                 <span>max {endpoint.maxInputCharacters.toLocaleString("ru-RU")} chars · {endpoint.maxActiveTasks} tasks{endpoint.fileArtifactsEnabled ? ` · ${endpoint.maxFiles}×${Math.round(endpoint.maxFileBytes / 1_000)} KB` : ""}</span>
@@ -595,10 +669,10 @@ function A2ARegistry({
       <section className="a2a-remotes" aria-label="Outbound A2A peers">
         <header>
           <div><span>Client boundary</span><h2>Outbound peers</h2></div>
-          <small>{snapshot?.remotes.length ?? 0} peers · {snapshot?.outboundTasks.length ?? 0} task mirrors</small>
+          <small>{outbound?.remotes.length ?? 0} peers · {outbound?.outboundTasks.length ?? 0} task mirrors</small>
         </header>
-        {snapshot?.remotes.length ? <div className="a2a-remote-list">
-          {snapshot.remotes.map((remote) => (
+        {outbound?.remotes.length ? <div className="a2a-remote-list">
+          {outbound.remotes.map((remote) => (
             <article className={remote.enabled ? "" : "is-disabled"} key={remote.id}>
               <span className="a2a-endpoint__icon"><Icon name="network" size={19} /></span>
               <div>
@@ -639,10 +713,10 @@ function A2ARegistry({
       </section>
 
       <section className="a2a-tasks a2a-outbound" aria-label="Последние исходящие вызовы A2A">
-        <header><div><span>A2A</span><h2>Исходящие вызовы</h2></div>{snapshot && <small>{snapshot.outboundTasks.length} из последних 100</small>}</header>
-        {!snapshot ? <p className="a2a-tasks__empty" role="status">{error ? "Список вызовов недоступен." : "Загружаем вызовы…"}</p>
-        : snapshot.outboundTasks.length ? <div className="a2a-task-list">
-          {snapshot.outboundTasks.map((task) => (
+        <header><div><span>A2A</span><h2>Исходящие вызовы</h2></div>{outbound && <small>{outbound.outboundTasks.length} из последних 100</small>}</header>
+        {!outbound ? <p className="a2a-tasks__empty" role="status">{error ? "Список вызовов недоступен." : "Загружаем вызовы…"}</p>
+        : outbound.outboundTasks.length ? <div className="a2a-task-list">
+          {outbound.outboundTasks.map((task) => (
             <article key={task.id}>
               <time>{shortDate(task.updatedAt)}</time>
               <div><strong>{task.remoteName}</strong><small>{shortId(task.clientMessageId)} · {task.actor}</small></div>
@@ -676,7 +750,14 @@ function A2ARegistry({
               <div className="a2a-collections"><span>Knowledge collections</span>{collections.length ? collections.map((collection) => <label key={collection.id}><input type="checkbox" checked={editor.form.knowledgeCollectionIds.includes(collection.id)} onChange={(event) => updateCollection(collection.id, event.target.checked)} /><span><strong>{collection.name}</strong><small>{collection.readyDocuments}/{collection.documentCount} docs ready</small></span></label>) : <small>Коллекций в проекте нет</small>}</div>
             </section>
             <div className="a2a-policy-grid"><label className="field"><span>Priority</span><input type="number" min={0} max={100} value={editor.form.priority} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, priority: Number(event.target.value) } })} /></label><label className="field"><span>Max input chars</span><input type="number" min={1_000} max={100_000} value={editor.form.maxInputCharacters} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxInputCharacters: Number(event.target.value) } })} /></label><label className="field"><span>Max active tasks</span><input type="number" min={1} max={100} value={editor.form.maxActiveTasks} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxActiveTasks: Number(event.target.value) } })} /></label><label className="field"><span>Max file bytes</span><input type="number" min={1_024} max={2_000_000} disabled={!editor.form.fileArtifactsEnabled} value={editor.form.maxFileBytes} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxFileBytes: Number(event.target.value) } })} /></label><label className="field"><span>Max files</span><input type="number" min={1} max={8} disabled={!editor.form.fileArtifactsEnabled} value={editor.form.maxFiles} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxFiles: Number(event.target.value) } })} /></label></div>
-            <div className="a2a-checks"><label><input type="checkbox" checked={editor.form.streamingEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, streamingEnabled: event.target.checked } })} /><span><strong>SSE streaming</strong><small>message:stream и task subscribe</small></span></label><label><input type="checkbox" checked={editor.form.pushNotificationsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, pushNotificationsEnabled: event.target.checked } })} /><span><strong>Push notifications</strong><small>Persistent callback outbox с retries</small></span></label><label><input type="checkbox" checked={editor.form.fileArtifactsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, fileArtifactsEnabled: event.target.checked } })} /><span><strong>Inline file artifacts</strong><small>Raw base64; URL parts запрещены</small></span></label><label><input type="checkbox" checked={editor.form.approvalRequired} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, approvalRequired: event.target.checked } })} /><span><strong>Operator approval</strong><small>Task вернётся как AUTH_REQUIRED</small></span></label><label><input type="checkbox" checked={editor.form.enabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, enabled: event.target.checked } })} /><span><strong>Endpoint enabled</strong><small>Agent Card и interface доступны</small></span></label></div>
+            <div className="a2a-checks">
+              <label><input type="checkbox" checked={editor.form.streamingEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, streamingEnabled: event.target.checked } })} /><span><strong>SSE streaming</strong><small>message:stream и task subscribe</small></span></label>
+              <label><input type="checkbox" checked={editor.form.pushNotificationsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, pushNotificationsEnabled: event.target.checked } })} /><span><strong>Уведомления о статусе</strong>
+                <small>{pushEditorHelp(snapshot,pushAccess.enabled)}</small></span></label>
+              <label><input type="checkbox" checked={editor.form.fileArtifactsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, fileArtifactsEnabled: event.target.checked } })} /><span><strong>Inline file artifacts</strong><small>Raw base64; URL parts запрещены</small></span></label>
+              <label><input type="checkbox" checked={editor.form.approvalRequired} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, approvalRequired: event.target.checked } })} /><span><strong>Operator approval</strong><small>Task вернётся как AUTH_REQUIRED</small></span></label>
+              <label><input type="checkbox" checked={editor.form.enabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, enabled: event.target.checked } })} /><span><strong>Endpoint enabled</strong><small>{snapshot?.ingress === "active" ? "Публиковать карточку и принимать задачи" : "Приём задач недоступен. Настройка сохранится."}</small></span></label>
+            </div>
             {error ? <p className="form-error" role="alert">{error}</p> : null}
             <div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busyKey === "save" || !editor.form.agentId}>{busyKey === "save" ? "Сохраняем…" : editor.endpointId ? "Сохранить" : "Создать и выдать token"}</button></div>
           </form>

@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import pg from "pg";
 
 import { AgatStore } from "../src/database.js";
+import { normalizeA2ASendMessageRequest } from "../src/a2a.js";
 import { setProjectPolicy } from "../src/project-transfer-policy.js";
 import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { encryptCredential } from "../src/credentials.js";
@@ -73,6 +74,16 @@ describe("SQLite to PostgreSQL migration integration", {
         if (project_id === "names-b") setProjectPolicy(source,project_id,"agent","owner",{enabled:false,revision:0});
         if (project_id === "names-a") setModelPolicy(source,project_id,"operator",{enabled:false,revision:0});
       }
+      const owner = source.createAgent({name:"Notices",role:"Status",systemPrompt:"Test"},"names-a");
+      const listener = source.createA2AEndpoint({agentId:String(owner.id),pushNotificationsEnabled:true},"names-a");
+      const noticeEndpoint = source.getA2AEndpointConnection(String(listener.endpoint.id),"names-a")!;
+      const notice = normalizeA2ASendMessageRequest({
+        message:{messageId:"migration",role:"ROLE_USER",parts:[{text:"Notice"}]},
+        configuration:{returnImmediately:true,taskPushNotificationConfig:{id:"old-notice",url:"https://example.test/notify"}},
+      },noticeEndpoint);
+      const noticeTask = source.createA2ATask(noticeEndpoint,notice,null,0);
+      assert.equal(source.cancelA2ATask(noticeEndpoint.id,String(noticeTask.id)).kind,"cancelled");
+      setProjectPolicy(source,"names-a","push","admin",{enabled:false,revision:0});
       const release = getInternalReportPack();
       const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
       try {
@@ -286,12 +297,16 @@ describe("SQLite to PostgreSQL migration integration", {
           WHERE p.name = 'Same process' AND c.name = 'Same credentials' ORDER BY p.project_id
         `);
         assert.deepEqual(names.rows, byProject);
-        const permissions = await client.query(`SELECT id,external_models_enabled,external_models_revision,direct_agents_enabled,direct_agents_revision FROM projects
+        const permissions = await client.query(`SELECT id,external_models_enabled,external_models_revision,direct_agents_enabled,direct_agents_revision,a2a_push_enabled,a2a_push_revision FROM projects
           WHERE id IN ('names-a','names-b') ORDER BY id`);
         assert.deepEqual(permissions.rows,[
-          {id:"names-a",external_models_enabled:0,external_models_revision:1,direct_agents_enabled:1,direct_agents_revision:0},
-          {id:"names-b",external_models_enabled:1,external_models_revision:0,direct_agents_enabled:0,direct_agents_revision:1},
+          {id:"names-a",external_models_enabled:0,external_models_revision:1,direct_agents_enabled:1,direct_agents_revision:0,a2a_push_enabled:0,a2a_push_revision:1},
+          {id:"names-b",external_models_enabled:1,external_models_revision:0,direct_agents_enabled:0,direct_agents_revision:1,a2a_push_enabled:1,a2a_push_revision:0},
         ]);
+        const notice = await client.query("SELECT project_id,policy_revision FROM a2a_push_configs WHERE id='old-notice'");
+        assert.deepEqual(notice.rows,[{project_id:"names-a",policy_revision:0}]);
+        const push = await client.query("SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:a2a-push'");
+        assert.deepEqual(push.rows,[{project_id:"names-a",actor:"admin",action:"deny-a2a-push",revision:1}]);
         const direct = await client.query("SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:direct-agents'");
         assert.deepEqual(direct.rows,[{project_id:"names-b",actor:"owner",action:"deny-direct-agents",revision:1}]);
         const decisions = await client.query(`SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:external-models'`);

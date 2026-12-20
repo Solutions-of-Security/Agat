@@ -275,10 +275,16 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
   return parseResponse<T>(response);
 }
 
+function sessionReadHeaders(): Record<string,string> {
+  const token = localAuthEnabled() && csrfToken();
+  return token ? {"x-agat-csrf-token":token} : {};
+}
+
 async function transferPermission(channel: PermissionChannel, signal: AbortSignal, project: string, previous?: TransferPermission) {
   const checkContext = connectionContext(signal);
   const path = "/connections/" + channel + "-policy";
   const response = await authorizedFetch(path, {
+    headers:sessionReadHeaders(),
     ...(previous && {method:"PUT",body:JSON.stringify({enabled:!previous.enabled,revision:previous.revision})}),
     signal, checkContext, attemptTimeoutMs:15_000, redirect:"error", cache:"no-store",
   }, false, project);
@@ -448,6 +454,7 @@ export const api = {
     request<Overview>(instanceId ? "/overview?instanceId=" + encodeURIComponent(instanceId) : "/overview", { signal }, false),
   a2a: (signal: AbortSignal) => requestAction<A2ASnapshot>("/a2a", {
     signal, checkContext:connectionContext(signal), attemptTimeoutMs:15_000,
+    headers:sessionReadHeaders(), redirect:"error", cache:"no-store",
   }),
   localOutboundTask: async (id: string, signal: AbortSignal): Promise<A2AOutboundTaskSummary> => {
     const response = await authorizedFetch("/a2a/outbound-tasks/" + encodeURIComponent(id),

@@ -2054,6 +2054,8 @@ export interface A2ATaskSummary {
 
 export interface A2ASnapshot {
   directAccess: { projectId: string; enabled: boolean; revision: number };
+  pushAccess?: { projectId: string; enabled: boolean; revision: number };
+  ingress?: "active" | "local" | "disabled";
   enabled: boolean;
   outboundEnabled: boolean;
   loopbackOutboundAllowed: boolean;

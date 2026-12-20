@@ -25,7 +25,7 @@ function publish(store, name, project = "default") {
   return {id, graph};
 }
 
-export async function withForms(page, work) {
+export async function withForms(page, work, {a2aEnabled = false} = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-published-forms-"));
   const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
   const origin = "http://127.0.0.1:" + port;
@@ -52,7 +52,7 @@ export async function withForms(page, work) {
     server = createCoordinatorServer({...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
       localAuthOrigin: origin, allowedOrigins: [origin], adminToken: "", oidcEnabled: false, temporalEnabled: false,
       serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)),
-      mcpEnabled: false, a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false,
+      mcpEnabled: false, a2aEnabled, sandboxEnabled: false, localWorkerLauncherEnabled: false,
     }, store, undefined, undefined, undefined, undefined, undefined, stop.signal);
     await new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
     async function login(token) {

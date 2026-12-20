@@ -52,6 +52,8 @@ import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionUsage } from "../src/connection-registry.js";
+import { normalizeA2APushNotificationConfig, normalizeA2ASendMessageRequest } from "../src/a2a.js";
+import { setProjectPolicy } from "../src/project-transfer-policy.js";
 import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { connectionStatus } from "../src/connection-status.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
@@ -4052,6 +4054,59 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally {
       await Promise.all(children.map(child=>child.stop()));
       owner.close();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  });
+
+  it("revokes push notifications across replicas without invalidating the task", async () => {
+    const project = "notify-" + randomUUID().slice(0,8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-push-"));
+    const credentialsKey = randomUUID();
+    const open = (side:string) => new AgatStore(":postgresql:",{...storeOptions(side+project,dir),credentialsKey});
+    const first = open("subscriber-"), second = open("admin-");
+    try {
+      first.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const agent = first.createAgent({name:"Notifier",role:"Test",systemPrompt:"Test"},project);
+      const listener = first.createA2AEndpoint({agentId:String(agent.id),pushNotificationsEnabled:true},project);
+      const endpoint = first.getA2AEndpointConnection(String(listener.endpoint.id),project)!;
+      const url = "https://example.test/notify";
+      const old = {id:project+"-old",url};
+      const request = normalizeA2ASendMessageRequest({
+        message:{messageId:"notify",role:"ROLE_USER",parts:[{text:"Status"}]},
+        configuration:{returnImmediately:true,taskPushNotificationConfig:old},
+      },endpoint);
+      const task = String(first.createA2ATask(endpoint,request,null,0).id);
+      const [claimed] = first.claimA2APushDeliveries();
+      assert.ok(claimed);
+      assert.equal(claimed.taskId,task);
+      claimed.check();
+      const tryWrite = () => second.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE NOWAIT").get(project);
+      claimed.dispatch(() => assert.throws(tryWrite,(error:unknown)=>(error as {code?:string}).code==="55P03"));
+      assert.equal(tryWrite()?.id,project);
+      setProjectPolicy(second,project,"push","admin",{enabled:false,revision:0});
+      assert.throws(claimed.check,/запрещены/);
+      assert.throws(()=>claimed.dispatch(()=>assert.fail("revoked")),/запрещены/);
+      assert.throws(()=>first.createA2ATask(endpoint,request,null,0),/запрещены/);
+      setProjectPolicy(second,project,"push","admin",{enabled:true,revision:1});
+      assert.throws(claimed.check,/изменилось/);
+      assert.equal(first.createA2ATask(endpoint,request,null,2).id,task);
+      const add = (id:string) => first.createA2APushConfig(endpoint.id,task,normalizeA2APushNotificationConfig({id,url}));
+      assert.throws(()=>add(old.id),/идентификатор/);
+      first.completeA2APushDelivery(claimed.deliveryId,"revoked");
+      add(project+"-new");
+      const [fresh] = second.claimA2APushDeliveries();
+      assert.ok(fresh);
+      assert.equal(fresh.taskId,task);
+      fresh.check();
+      assert.deepEqual(first.claimA2APushDeliveries(),[]);
+      first.deleteA2APushConfig(endpoint.id,task,project+"-new");
+      assert.throws(fresh.check,/изменилась/);
+      assert.ok(second.getA2ATask(endpoint.id,task));
+      assert.equal(second.cancelA2ATask(endpoint.id,task).kind,"cancelled");
+      first.deleteA2APushConfig(endpoint.id,task,old.id);
+    } finally {
+      second.close();
+      first.close();
       fs.rmSync(dir,{recursive:true,force:true});
     }
   });

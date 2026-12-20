@@ -146,9 +146,17 @@ test("a response for another channel or project cannot enable direct operations"
     await expect(page.getByText("Не удалось подтвердить проект A2A")).toBeVisible();
     await expect(button(page,"Outbound peer")).toBeDisabled();
     await expect(button(page,"Invoke")).toHaveCount(0);
+    await expect(button(page,title)).toHaveCount(0);
+
+    // Check a mismatched channel only after the registry itself is trusted.
+    await page.unroute(origin+"/api/v1/a2a");
+    await page.reload();
+    await expect(button(page,"Invoke")).toBeEnabled();
     const box=await open(page);
     await expect(box).toContainText("Не удалось проверить разрешение");
     await expect(button(box,"Запретить передачу")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(button(page,"Invoke")).toBeDisabled();
   });
 });
 
