@@ -1,7 +1,10 @@
+import { createRequire } from "node:module";
+import { createParser } from "eventsource-parser";
 import { Ajv } from "ajv";
 import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import type { McpCatalogTool, McpSandboxSummary } from "./types.js";
+import { parseStrictJsonText } from "./strict-json.js";
+import type { McpCatalogTool, McpIsolatedToolDefinition, McpSandboxSummary } from "./types.js";
 
 const descriptionLimit = 8_000;
 const format = "complete.v1";
@@ -26,19 +29,35 @@ const draft7 = new Ajv({ validateFormats: false });
 const draft2019 = new Ajv2019({ validateFormats: false });
 const draft2020 = new Ajv2020({ validateFormats: false });
 
+// The gateway accepts the four dialects of the pinned MCP client. Map
+// aliases for local meta-validation only. Do not let Ajv select a fallback
+// for an empty or unknown URI and never rewrite the catalog or its digest.
+draft7.addMetaSchema(createRequire(import.meta.url)("ajv/dist/refs/json-schema-draft-06.json"));
+const dialects = [
+  ["https://json-schema.org/draft/2020-12/schema", draft2020],
+  ["https://json-schema.org/draft/2019-09/schema", draft2019],
+  ["http://json-schema.org/draft-07/schema", draft7],
+  ["http://json-schema.org/draft-06/schema", draft7],
+] as const;
+
 function validSchema(schema: Record<string, unknown>): boolean {
   try {
-    const dialect = typeof schema.$schema === "string" ? schema.$schema.replace(/#$/, "") : schema.$schema;
-    const validator = dialect === undefined || dialect === "https://json-schema.org/draft/2020-12/schema"
-      ? draft2020 : dialect === "https://json-schema.org/draft/2019-09/schema" ? draft2019 : draft7;
-    const normalized = dialect === "https://json-schema.org/draft-07/schema" ? "http://json-schema.org/draft-07/schema" : dialect;
-    return validator.validateSchema(normalized === schema.$schema ? schema : { ...schema, $schema: normalized }) === true;
+    if (schema.$schema === undefined) return draft2020.validateSchema(schema) === true;
+    if (typeof schema.$schema !== "string") return false;
+    const declared = schema.$schema.replace(/#$/, "").replace(/^http:/, "https:");
+    for (const [uri, validator] of dialects) {
+      if (declared === uri.replace(/^http:/, "https:")) {
+        return validator.validateSchema({ ...schema, $schema: uri }) === true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 export function assertCatalogText(value: unknown): void {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Некорректное число в описании инструмента MCP");
   if (typeof value === "string" && /[\uD800-\uDFFF]/u.test(value)) {
     throw new Error("Определение инструмента MCP содержит повреждённые символы");
   }
@@ -67,12 +86,45 @@ export function toolInputSchema(value: unknown): Record<string, unknown> {
   return schema;
 }
 
+function catalogObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// The MCP SDK also accepts output schemas with a non-object root.
+// Validate the declaration against its meta-schema, not a generated result.
+export function toolOutputSchema(value: unknown): Record<string, unknown> {
+  if (!catalogObject(value) || !validSchema(value)) throw new Error("Некорректная выходная схема MCP");
+  assertCatalogText(value);
+  return value;
+}
+
+export function toolAnnotations(value: unknown): Record<string, unknown> {
+  if (!catalogObject(value)
+      || (value.title !== undefined && typeof value.title !== "string")
+      || ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"].some(
+        key => value[key] !== undefined && typeof value[key] !== "boolean")) {
+    throw new Error("Некорректные аннотации инструмента MCP");
+  }
+  assertCatalogText(value);
+  return value;
+}
+
+function checkStoredTool(tool: McpIsolatedToolDefinition): void {
+  assertToolName(tool.name);
+  if (tool.title != null && (typeof tool.title !== "string" || tool.title.length > 200)) {
+    throw new Error("Некорректный заголовок инструмента MCP");
+  }
+  assertCatalogText(tool.title);
+  toolDescription(tool.description);
+  toolInputSchema(tool.inputSchema);
+  if (tool.outputSchema != null) toolOutputSchema(tool.outputSchema);
+  if (tool.annotations != null) toolAnnotations(tool.annotations);
+}
+
 // Keep the array readable by older coordinators. Never expose storage metadata to models.
 export function encodeMcpCatalog(tools: readonly McpCatalogTool[]): string {
   return JSON.stringify(tools.map((tool) => {
-    assertToolName(tool.name);
-    toolDescription(tool.description);
-    toolInputSchema(tool.inputSchema);
+    checkStoredTool(tool);
     return { catalogFormat: format, ...tool };
   }));
 }
@@ -80,24 +132,53 @@ export function encodeMcpCatalog(tools: readonly McpCatalogTool[]): string {
 export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSandboxSummary | null): { tools: McpCatalogTool[]; issue?: string } {
   const http = transport === "http";
   const issue = http
-    ? "Для проверки полноты описаний и схем обновите каталог MCP."
-    : "Укажите полное описание и входную схему изолированного инструмента заново.";
+    ? "Чтобы проверить описания, схемы и аннотации инструментов, обновите каталог MCP."
+    : "Проверьте описание, входную и выходную схемы, аннотации. Задайте определение изолированного инструмента заново.";
   try {
     if (!http && (!profile || (profile.tool.description?.length === descriptionLimit && !profile.verifiedFullDescription))) {
       return { tools: [], issue };
     }
-    const entries: Array<McpCatalogTool & { catalogFormat?: string }> = JSON.parse(String(raw));
+    if (!http && profile) checkStoredTool(profile.tool);
+    const entries = parseStrictJsonText(String(raw)) as Array<McpCatalogTool & { catalogFormat?: string }>;
     if (!Array.isArray(entries)) return { tools: [], issue };
     const tools: McpCatalogTool[] = [];
     for (const { catalogFormat, ...tool } of entries) {
-      assertToolName(tool.name);
       if (catalogFormat !== format && (http || tool.description.length >= descriptionLimit)) return { tools: [], issue };
-      toolDescription(tool.description);
-      toolInputSchema(tool.inputSchema);
+      checkStoredTool(tool);
       tools.push(tool);
     }
     return { tools };
   } catch {
     return { tools: [], issue };
   }
+}
+
+// Observe the same SSE frames as the SDK before it can collapse duplicate
+// JSON keys. Keep streaming notifications and priming events intact.
+export function checkMcpCatalogStream(contentType: string | null, abort: AbortController) {
+  const media = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const events = media === "text/event-stream" ? createParser({
+    onEvent({ event, data }) {
+      if ((!event || event === "message") && data) parseStrictJsonText(data);
+    },
+  }) : null;
+  let json = "";
+  return (chunk?: Uint8Array) => {
+    try {
+      const text = decoder.decode(chunk, { stream: chunk !== undefined });
+      if (events) {
+        if (text) events.feed(text);
+      } else if (media === "application/json") {
+        json += text;
+        if (chunk === undefined) parseStrictJsonText(json);
+      }
+    } catch {
+      // A broken SSE response must not be resumed after a priming event.
+      // Keep all upstream data and JSON parser excerpts out of diagnostics.
+      const error = new Error("Некорректный UTF-8 или JSON каталога MCP");
+      abort.abort(error);
+      throw error;
+    }
+  };
 }

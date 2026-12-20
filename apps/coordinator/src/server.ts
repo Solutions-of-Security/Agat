@@ -2036,7 +2036,7 @@ export function createCoordinatorServer(
 
       if (request.method === "POST" && pathname === "/api/v1/mcp/servers") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<CreateMcpServerInput>(request);
+        const body = await readJson<CreateMcpServerInput>(request, JSON_LIMIT_BYTES, true);
         if ((body.transport && body.transport !== "http") || body.sandbox) {
           if (!hasInstallationAdminAccess(auth)) throw new HttpError(403, "Изолированные MCP tools может настраивать только администратор установки");
         }
@@ -2091,7 +2091,7 @@ export function createCoordinatorServer(
       const mcpServerId = routeParam(pathname, /^\/api\/v1\/mcp\/servers\/([^/]+)$/);
       if (request.method === "PATCH" && mcpServerId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<UpdateMcpServerInput>(request);
+        const body = await readJson<UpdateMcpServerInput>(request, JSON_LIMIT_BYTES, true);
         const current = mcpGateway.listServers(auth.projectId).find((item) => item.id === mcpServerId);
         if (!current) throw new HttpError(404, "MCP-сервер не найден");
         if ((current.transport !== "http" || (body.transport && body.transport !== "http") || body.sandbox !== undefined)

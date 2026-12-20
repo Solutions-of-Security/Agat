@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { assertCatalogText, assertToolName, toolDescription, toolInputSchema } from "./mcp-catalog.js";
+import { assertCatalogText, assertToolName, checkMcpCatalogStream, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -357,12 +357,6 @@ export function publicMcpToolName(namespace: string, upstreamName: string): stri
   return `${prefix}${safe.slice(0, room)}_${shortHash(upstreamName)}`;
 }
 
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 export function normalizeCatalogTools(namespace: string, tools: readonly Tool[]): McpCatalogTool[] {
   const seenNames = new Set<string>();
   const seenPublicNames = new Set<string>();
@@ -374,8 +368,6 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
       throw new Error("Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16");
     }
-    if (raw.annotations !== undefined && !asObject(raw.annotations)) throw new Error("Некорректные аннотации инструмента MCP");
-    if (raw.outputSchema !== undefined && !asObject(raw.outputSchema)) throw new Error("Некорректная выходная схема MCP");
     const publicName = publicMcpToolName(namespace, raw.name);
     if (seenPublicNames.has(publicName)) throw new Error(`Коллизия public tool name для ${raw.name}`);
     seenNames.add(raw.name);
@@ -386,8 +378,8 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
       title: raw.title ?? null,
       description: toolDescription(raw.description),
       inputSchema: toolInputSchema(raw.inputSchema),
-      outputSchema: asObject(raw.outputSchema),
-      annotations: asObject(raw.annotations),
+      outputSchema: raw.outputSchema === undefined ? null : toolOutputSchema(raw.outputSchema),
+      annotations: raw.annotations === undefined ? null : toolAnnotations(raw.annotations),
     });
   }
   return normalized.sort((left, right) => left.publicName.localeCompare(right.publicName));
@@ -470,9 +462,14 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
   return RESERVED_MCP_HEADERS.has(name.toLowerCase());
 }
 
-function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: HttpDispatch): FetchLike {
-  let catalogBytes = 0;
+function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: HttpDispatch,
+  inspection?: AbortController): FetchLike {
+  // Discovery and tools/list have separate byte limits. The SDK may
+  // resume either response with GET, without a new mcp-method header.
+  const pages = { bytes: 0 };
+  let phase = { bytes: 0 };
   return async (url, init) => {
+    inspection?.signal.throwIfAborted();
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = init?.signal
       ? AbortSignal.any([init.signal, timeoutSignal])
@@ -484,27 +481,36 @@ function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: Ht
       if (dispatch) dispatch(start);
       else start();
     });
-    const catalog = new Headers(init?.headers).get("mcp-method") === "tools/list";
+    // A resumption GET is parsed as SSE by the SDK for every successful
+    // status, including 202, regardless of the response Content-Type.
+    const resume = !!inspection && init?.method === "GET";
+    if (new Headers(init?.headers).get("mcp-method") === "tools/list") phase = pages;
+    const counter = inspection ? phase : { bytes: 0 };
+    const oversized = () => {
+      const error = new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
+      inspection?.abort(error);
+      return error;
+    };
     const contentLength = Number.parseInt(response.headers.get("content-length") ?? "", 10);
     if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
-      await response.body?.cancel();
-      throw new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
+      const error = oversized();
+      await response.body?.cancel().catch(() => undefined);
+      throw error;
     }
     if (!response.body) return response;
-    let received = catalog ? catalogBytes : 0;
-    const utf8 = catalog ? new TextDecoder("utf-8", { fatal: true }) : null;
+    // Even when the SDK consumes an HTTP error as plain text, keep the
+    // fatal UTF-8 check. Only parse payloads that it will treat as JSON/SSE.
+    const contentType = !response.ok || (!resume && response.status === 202) ? null
+      : resume ? "text/event-stream" : response.headers.get("content-type");
+    const inspect = inspection ? checkMcpCatalogStream(contentType, inspection) : null;
     const boundedBody = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        received += chunk.byteLength;
-        if (catalog) catalogBytes = received;
-        if (received > maxResponseBytes) {
-          controller.error(new Error(`MCP response превышает лимит ${maxResponseBytes} байт`));
-          return;
-        }
-        utf8?.decode(chunk, { stream: true });
+        counter.bytes += chunk.byteLength;
+        if (counter.bytes > maxResponseBytes) throw oversized();
+        inspect?.(chunk);
         controller.enqueue(chunk);
       },
-      flush() { utf8?.decode(); },
+      flush() { inspect?.(); },
     }));
     return new Response(boundedBody, {
       status: response.status,
@@ -525,16 +531,18 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     credentialOperation: "catalog" | "tool",
     tool: McpCatalogTool | undefined,
     dispatch: HttpDispatch | undefined,
-    operation: (client: Client, verifyList: (count: number) => Pick<McpCatalogResult, "cacheScope" | "ttlMs">) => Promise<T>,
+    operation: (client: Client, verifyList: (count: number) => Pick<McpCatalogResult, "cacheScope" | "ttlMs">,
+      signal?: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const client = new Client({ name: "agat-mcp-gateway", version: MCP_CLIENT_VERSION }, {
       versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } },
       inputRequired: { autoFulfill: false },
       enforceStrictCapabilities: true,
     });
+    const inspection = credentialOperation === "catalog" ? new AbortController() : undefined;
     const transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
-      fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes,dispatch),
+      fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes, dispatch, inspection),
     });
     // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
     // header declarations. Reject partial results instead of publishing them.
@@ -553,13 +561,26 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         privateCatalog ||= message.result.cacheScope !== "public";
       };
     }
+    // During discovery the pinned SDK awaits transport.onclose and has
+    // not yet installed the regular request cancellation handler.
+    const closeProbe = () => { void transport.close().catch(() => undefined); };
+    inspection?.signal.addEventListener("abort", closeProbe, { once: true });
     try {
-      await client.connect(transport);
+      try {
+        await client.connect(transport, inspection ? { timeout: this.options.requestTimeoutSeconds * 1_000 } : undefined);
+      } finally {
+        inspection?.signal.removeEventListener("abort", closeProbe);
+      }
+      inspection?.signal.throwIfAborted();
       return await operation(client, (count) => {
+        inspection?.signal.throwIfAborted();
         if (invalidated) throw new Error("Каталог MCP изменился во время синхронизации");
         if (!complete || count !== entries) throw new Error("SDK вернул неполный каталог MCP");
         return { ttlMs, cacheScope: privateCatalog ? "private" : "public" };
-      });
+      }, inspection?.signal);
+    } catch (error) {
+      inspection?.signal.throwIfAborted();
+      throw error;
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -579,8 +600,8 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       if (!server.sandbox || server.catalog.length !== 1) throw new Error("Каталог isolated MCP tool повреждён");
       return { tools: server.catalog, ttlMs: 86_400_000, cacheScope: "private" };
     }
-    return this.useClient(server, "catalog", undefined, dispatch, async (client, verifyList) => {
-      const result = await client.listTools(undefined, { cacheMode: "refresh" });
+    return this.useClient(server, "catalog", undefined, dispatch, async (client, verifyList, signal) => {
+      const result = await client.listTools(undefined, { cacheMode: "refresh", signal });
       return {
         ...verifyList(result.tools.length),
         tools: normalizeCatalogTools(server.namespace, result.tools),
