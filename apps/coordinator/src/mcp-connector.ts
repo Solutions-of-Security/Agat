@@ -15,7 +15,12 @@ function shortHash(value: string): string {
 }
 
 export function publicMcpToolName(namespace: string, upstreamName: string): string {
-  const safe = upstreamName.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "tool";
+  const normalized = upstreamName.replace(/[^A-Za-z0-9_-]+/g, "_");
+  // Scan each edge once. Internal underscores are part of the public name.
+  let start = 0, end = normalized.length;
+  while (start < end && normalized[start] === "_") start++;
+  while (end > start && normalized[end - 1] === "_") end--;
+  const safe = normalized.slice(start, end) || "tool";
   const prefix = `${namespace}__`;
   const unchanged = safe === upstreamName;
   if (unchanged && prefix.length + safe.length <= 64) return `${prefix}${safe}`;

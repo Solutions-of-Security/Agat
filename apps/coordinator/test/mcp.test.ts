@@ -11,6 +11,7 @@ import { AgatStore, McpCallConflict, POSTGRES_SCHEMA_VERSION } from "../src/data
 import {
   McpGateway,
   normalizeCatalogTools,
+  publicMcpToolName,
   SdkMcpUpstreamClient,
   type McpCatalogResult,
   type McpServerConnection,
@@ -102,6 +103,21 @@ function readTool(name = "find_customer"): Tool {
 }
 
 describe("MCP gateway and risk policy", () => {
+  it("preserves published MCP identifiers across normalization and length boundaries", () => {
+    for (const [name, expected] of [
+      ["report_1", "report_1"],
+      ["--", "--"],
+      ["_get__user_", "get__user_1823fea4"],
+      ["__one.. two__three__", "one_two__three_d36a765a"],
+      ["__", "tool_9911f4d2"],
+      ["запись", "tool_7422f459"],
+      ["a".repeat(59), "a".repeat(59)],
+      ["a".repeat(60), "a".repeat(49) + "_11ee3912"],
+    ] as const) {
+      assert.equal(publicMcpToolName("crm", name), "crm__" + expected);
+    }
+  });
+
   it("checks the whole adapter binding on install, publication, lease issuance and reuse", async () => {
     const { store, gateway, upstream } = setup();
     const input = { name: "Test", namespace: "inventory", endpoint: "https://tools.invalid", defaultPolicy: "auto" as const,
