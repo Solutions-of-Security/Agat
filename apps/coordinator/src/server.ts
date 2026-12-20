@@ -83,6 +83,7 @@ import { ModelRevisionConflict } from "./model-connections.js";
 import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
+import { McpStartLimitExceeded } from "./mcp-start-limit.js";
 import { A2AOutboundConflict, CredentialRevisionConflict } from "./database.js";
 import { DirectMessageError, reviewDirectMessage } from "./a2a-message-review.js";
 import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
@@ -4094,6 +4095,11 @@ export function createCoordinatorServer(
         json(response, 409, { error: error.message, code: error.code, outboundTaskId: error.outboundTaskId });
         return;
       }
+      if (error instanceof McpStartLimitExceeded) {
+        response.setHeader("Retry-After", String(error.retryAfterSeconds));
+        json(response, 429, { error: error.message, code: "MCP_START_LIMIT", retryAfterSeconds: error.retryAfterSeconds });
+        return;
+      }
       if (error instanceof McpCallConflict) {
         json(response, 409, { error: safeMessage(error), code: "MCP_CALL_CONFLICT" });
         return;
@@ -4238,6 +4244,7 @@ async function main(): Promise<void> {
     knowledgeSearchMaxCandidates: config.knowledgeSearchMaxCandidates,
     artifactsDir: config.artifactsDir,
     credentialsKey: config.credentialsKey,
+    mcpToolStartsPerMinute: config.mcpToolStartsPerMinute,
     // The legacy credentials fallback can equal the admin token. Never use it to protect provider keys.
     modelCredentialsKey: providerCredentialsKey(config.credentialsKey, config.adminToken),
     modelEndpoints: config.modelEndpoints,

@@ -42,6 +42,7 @@ import { ProcessIntentInspector } from "./process-intent-inspector.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
 import type { TeamTerms } from "./team-delegation.js";
 import type { SyncDatabase } from "./sync-database.js";
+import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit, mcpStartWindow } from "./mcp-start-limit.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
   unavailableDecision, validateDecisionShadowResult, type DecisionShadowLease,
@@ -1562,6 +1563,7 @@ export interface StoreOptions {
   knowledgeSearchMaxCandidates?: number;
   artifactsDir?: string;
   credentialsKey?: string;
+  mcpToolStartsPerMinute?: number;
   modelCredentialsKey?: string;
   modelEndpoints?: string[];
   modelA2APolicy?: import("./a2a-transport.js").A2AOutboundPolicy;
@@ -1679,6 +1681,7 @@ export class AgatStore {
   private readonly intents: ProcessIntentJournal;
   private readonly checkpoints: StageCheckpoints;
   private readonly credentialsKey: string;
+  private readonly mcpToolStartsPerMinute: number;
   private readonly temporalProcesses: boolean;
   private readonly edgeChallengeTtlSeconds: number;
   private readonly telemetry: CoordinatorTelemetry;
@@ -1725,6 +1728,7 @@ export class AgatStore {
 
   constructor(dbPath: string, options: StoreOptions = {}) {
     this.knowledgeSearchMaxCandidates = normalizeKnowledgeSearchMaxCandidates(options.knowledgeSearchMaxCandidates);
+    this.mcpToolStartsPerMinute = mcpStartLimit(options.mcpToolStartsPerMinute);
     this.stateStoreDriver = options.stateStoreDriver ?? "sqlite";
     if (this.stateStoreDriver === "postgresql" && (!options.postgres?.systemUrl || !options.postgres.tenantUrl)) {
       throw new Error("PostgreSQL state store требует system и tenant URL");
@@ -6111,7 +6115,9 @@ export class AgatStore {
         trustAnnotations,
         allowInsecureHttp: Number(row.allow_insecure_http) === 1,
         protocolVersion: row.protocol_version,
-        connector,
+        connector: connector ? { ...connector, rateLimit: {
+          scope: "project-server", windowSeconds: 60, starts: this.mcpToolStartsPerMinute,
+        } } : null,
         defaultPolicy,
         catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
         catalogScope: row.catalog_scope,
@@ -6761,11 +6767,21 @@ export class AgatStore {
     return null;
   }
 
+  private lockMcpServerForCall(resolved: ResolvedMcpLeaseTool, start: boolean): boolean {
+    if (this.db.dialect !== "postgresql") return true;
+    // A waiting request must not reserve a start. Serialize actual admissions
+    // only, then read the committed timestamps in the next statement.
+    const lock = start ? " FOR NO KEY UPDATE" : " FOR SHARE";
+    return !!this.db.prepare(`SELECT id FROM mcp_servers
+      WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ?` + lock)
+      .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "");
+  }
+
   beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
     executionTtlSeconds: number;
   }): McpApprovalResult | null {
-    return this.transaction(() => {
+    return this.guardedWrite(() => {
       // Serialize retries for this lease across replicas. The lock is released
       // before contacting the tool. Only the transaction inserting a call can claim it.
       const stage = this.activeMcpStage(input.nodeId, input.leaseId, true);
@@ -6797,26 +6813,32 @@ export class AgatStore {
       const { resolved } = candidate;
       // Serialize the first use with deletion across replicas. If deletion
       // won, a lease that saw the old catalog must not create an orphan call.
-      if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM mcp_servers
-        WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ? FOR SHARE`)
-        .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "")) return null;
+      const direct = resolved.decision.effect === "allow";
+      if (!this.lockMcpServerForCall(resolved, direct)) return null;
       if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
       // Inspect before any arguments, previews or approval events are persisted.
       requireMcpHttpArguments(resolved.server, input.arguments);
-      const status = resolved.decision.effect === "deny" ? "rejected"
+      const window = direct
+        ? mcpStartWindow(this.db, resolved.projectId, resolved.server.id, this.mcpToolStartsPerMinute) : null;
+      if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
+      const status = resolved.decision.effect === "deny" || window?.retryAfterSeconds ? "rejected"
         : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
       const traceparent = input.traceparent ?? resolved.traceparent;
       const call = this.insertMcpToolCall({
-        resolved, status, traceparent, clientCallId: input.clientCallId, arguments: input.arguments,
+        resolved, status, traceparent, window, clientCallId: input.clientCallId, arguments: input.arguments,
         ttlSeconds: status === "waiting_approval" ? input.approvalTtlSeconds : input.executionTtlSeconds,
       });
+      // The INSERT or its event can wait on another writer. An expired
+      // lease must leave neither an apparent execution nor a spent slot.
+      assertUnexpiredStageLease(stage);
       const execution = status === "executing"
         ? { ...resolved, callId: call.callId, arguments: input.arguments, traceparent } : null;
       return { call, execution };
-    });
+    }, "read_committed");
   }
 
   private insertMcpToolCall(input: {
+    window: ReturnType<typeof mcpStartWindow> | null;
     resolved: ResolvedMcpLeaseTool;
     clientCallId: string;
     arguments: Record<string, unknown>;
@@ -6828,7 +6850,13 @@ export class AgatStore {
     const timestamp = nowIso();
     const expiresAt = futureIso(input.ttlSeconds);
     const decision = input.resolved.decision;
-    const deniedError = input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
+    const retryAfterSeconds = input.window?.retryAfterSeconds ?? 0;
+    const limited = retryAfterSeconds > 0;
+    const startedAt = limited ? null : input.window?.startedAt ?? null;
+    if ((input.status === "executing") !== (startedAt !== null)) {
+      throw new Error("Состояние вызова MCP не соответствует допуску к запуску");
+    }
+    const deniedError = limited ? MCP_START_DENIED : input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
     this.db.prepare(`
       INSERT INTO mcp_tool_calls(
         id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
@@ -6870,7 +6898,7 @@ export class AgatStore {
       deniedError,
       expiresAt,
       timestamp,
-      input.status === "executing" ? timestamp : null,
+      startedAt,
       input.status === "rejected" ? timestamp : null,
       timestamp,
     );
@@ -6881,14 +6909,15 @@ export class AgatStore {
       input.resolved.stageId,
       input.resolved.nodeId,
       isDenied ? "error" : isApproval ? "warn" : "info",
-      isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
-      isDenied
+      limited ? "mcp.call.rate_limited" : isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
+      limited ? MCP_START_DENIED : isDenied
         ? `MCP-инструмент ${input.resolved.publicName} запрещён policy`
         : isApproval
         ? `MCP-инструмент ${input.resolved.publicName} ожидает подтверждения`
         : `MCP-инструмент ${input.resolved.publicName} запущен`,
       {
         callId,
+        ...(limited ? { limit: this.mcpToolStartsPerMinute, retryAfterSeconds } : {}),
         ...(isApproval ? { expiresAt } : {}),
         serverId: input.resolved.server.id,
         transport: input.resolved.server.transport,
@@ -7034,7 +7063,7 @@ export class AgatStore {
     const actor = typeof actorInput === "string"
       ? { subject: actorInput, display: actorInput }
       : actorInput;
-    return this.transaction(() => {
+    return this.guardedWrite(() => {
       const row = this.pendingMcpApproval(callId, project);
       if (!row) return null;
       const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
@@ -7134,11 +7163,17 @@ export class AgatStore {
         const pending = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
         return { call: this.finishMcpVote(row, pending, recordDecision), execution: null };
       }
+      if (!this.lockMcpServerForCall(resolved, true)) throw new ApprovalConflict("Настройки сервера MCP изменились");
+      const window = mcpStartWindow(this.db, project, resolved.server.id, this.mcpToolStartsPerMinute);
+      if (!this.mcpWindowsValidAt(row, nowIso())) throw new ApprovalConflict("Срок согласования или аренды MCP-вызова истёк");
+      // Roll back this last vote, including its audit. Earlier votes remain
+      // valid and the approver can decide again during the original window.
+      if (window.retryAfterSeconds) throw new McpStartLimitExceeded(window.retryAfterSeconds);
       const executionExpiresAt = futureIso(Math.max(1, Math.min(330, Math.trunc(executionTtlSeconds))));
       const claimed = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'executing', decision_actor = ?, decision_at = ?,
           started_at = ?, expires_at = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'
-      `).run(actor.display.slice(0, 200), timestamp, timestamp, executionExpiresAt, timestamp, callId);
+      `).run(actor.display.slice(0, 200), timestamp, window.startedAt, executionExpiresAt, nowIso(), callId);
       if (Number(claimed.changes) !== 1) throw new ApprovalConflict("Состояние MCP-вызова изменилось");
       this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "info", "mcp.approval.approved", `Разрешён вызов ${resolved.publicName}`, {
         callId,
@@ -7156,7 +7191,7 @@ export class AgatStore {
         traceparent: typeof row.traceparent === "string" ? row.traceparent : resolved.traceparent,
       };
       return { call: this.finishMcpVote(row, executing, recordDecision), execution };
-    });
+    }, "read_committed");
   }
 
   rejectMcpToolCall(

@@ -18,6 +18,7 @@ import {
   type McpUpstreamClient,
 } from "../src/mcp.js";
 import { encryptCredential } from "../src/credentials.js";
+import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit } from "../src/mcp-start-limit.js";
 import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
@@ -61,8 +62,8 @@ class FakeMcpUpstream implements McpUpstreamClient {
   }
 }
 
-function setup() {
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "mcp-test-key" });
+function setup(mcpToolStartsPerMinute?: number) {
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "mcp-test-key", mcpToolStartsPerMinute });
   stores.push(store);
   const upstream = new FakeMcpUpstream();
   const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
@@ -103,6 +104,107 @@ function readTool(name = "find_customer"): Tool {
 }
 
 describe("MCP gateway and risk policy", () => {
+  it("validates the MCP start budget without accepting fractional, missing or unlimited values", () => {
+    assert.equal(mcpStartLimit(), 60);
+    assert.equal(mcpStartLimit(" 002 "), 2);
+    assert.equal(mcpStartLimit(2_147_483_647), 2_147_483_647);
+    for (const input of ["", " ", "1.5", "1e2", "0", "-3", null, 0, -1, 0.5, NaN, Infinity, 2_147_483_648]) {
+      assert.throws(() => mcpStartLimit(input), /AGAT_MCP_TOOL_STARTS_PER_MINUTE/);
+    }
+  });
+
+  it("shares start slots across tools and final votes, preserving replays and the original approval window", async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store, upstream, gateway } = setup(1);
+    upstream.tools = [readTool(), readTool("more"), {
+      name: "delete_customer", inputSchema: {type: "object"}, annotations: {destructiveHint: true},
+    }];
+    for (const namespace of ["crm", "other"]) {
+      const server = await gateway.createServer({
+        name: namespace, namespace, endpoint: "https://" + namespace + ".invalid/mcp",
+        defaultPolicy: "auto", trustAnnotations: true,
+      }, "default");
+      store.saveMcpCatalog(String(server.id), normalizeCatalogTools(namespace, upstream.tools), 600_000, "private");
+    }
+    const { nodeId, lease } = addWorkerAndLease(store);
+    store.db.prepare("UPDATE stages SET lease_expires_at=? WHERE lease_id=?")
+      .run(new Date(now + 600_000).toISOString(), lease.leaseId);
+    const invoke = (clientCallId: string, publicName = "crm__find_customer", id = "S") =>
+      gateway.callLeaseTool({nodeId, leaseId: lease.leaseId, publicName, clientCallId, arguments: {id}});
+    const ask = await invoke("ask", "crm__delete_customer");
+    assert.equal(ask.status, "waiting_approval");
+    const vote = (name: string, record?: () => void) => gateway.decideCall(ask.callId, "approve", "default", name, record);
+    assert.equal((await vote("one")).approvalCount, 1);
+    const first = await invoke("first");
+    assert.equal(first.status, "completed");
+    assert.deepEqual((await invoke("first")).result, first.result);
+    await assert.rejects(invoke("first", "crm__find_customer", "other"), McpCallConflict);
+    const limited = await invoke("second", "crm__more");
+    assert.equal(limited.status, "rejected");
+    assert.equal(limited.error, MCP_START_DENIED);
+    assert.equal(store.db.prepare("SELECT started_at FROM mcp_tool_calls WHERE id = ?").get(limited.callId)?.started_at, null);
+    assert.equal(store.db.prepare("SELECT id FROM events WHERE type = 'mcp.call.rate_limited'").all().length, 1);
+    assert.equal((await invoke("third", "other__find_customer")).status, "completed");
+    let recorded = 0;
+    const finish = () => vote("two", () => { recorded++; });
+    for (const wait of [60, 1]) {
+      if (wait === 1) t.mock.timers.tick(59_999);
+      await assert.rejects(finish(), (e: unknown) => e instanceof McpStartLimitExceeded && e.retryAfterSeconds === wait);
+      const pending = gateway.getLeaseCall(nodeId, lease.leaseId, ask.callId)!;
+      assert.equal(pending.status, "waiting_approval");
+      assert.equal(pending.expiresAt, ask.expiresAt);
+      assert.deepEqual(pending.approvers, ["one"]);
+      assert.equal(recorded, 0);
+      assert.equal(upstream.calls.length, 2);
+    }
+    t.mock.timers.tick(1);
+    assert.equal((await invoke("second", "crm__more")).callId, limited.callId);
+    assert.equal((await invoke("second", "crm__more")).error, MCP_START_DENIED);
+    assert.equal((await finish()).status, "completed");
+    assert.equal(recorded, 1);
+    assert.equal((await invoke("after")).error, MCP_START_DENIED);
+    assert.deepEqual(upstream.calls.map(call => call.tool), ["find_customer", "find_customer", "delete_customer"]);
+  });
+
+  it("retains failed starts after a restart and uses the newest timestamps when the limit falls", async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const path = "/tmp/agat-mcp-starts-" + crypto.randomUUID() + ".db";
+    temporaryFiles.push(path);
+    const open = (mcpToolStartsPerMinute: number) => {
+      const db = new AgatStore(path, { seedDemo: false, credentialsKey: "test", mcpToolStartsPerMinute });
+      stores.push(db);
+      return db;
+    };
+    const store = open(3);
+    const server = store.createMcpServer({
+      namespace: "crm", name: "CRM", endpoint: "https://crm.invalid/mcp", trustAnnotations: true, defaultPolicy: "auto",
+    }, "default");
+    store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [readTool()]), 600_000, "private");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    store.db.prepare("UPDATE stages SET lease_expires_at=? WHERE lease_id=?")
+      .run(new Date(now + 600_000).toISOString(), lease.leaseId);
+    const start = (db: AgatStore) => db.beginMcpToolCall({
+      nodeId, leaseId: lease.leaseId, publicName: "crm__find_customer", clientCallId: crypto.randomUUID(),
+      arguments: { id: "fixture" }, approvalTtlSeconds: 300, executionTtlSeconds: 120,
+    })!;
+    for (let i = 0; i < 3; i++) {
+      const result = start(store);
+      assert.ok(result.execution);
+      store.failMcpToolCall(result.call.callId, "failed");
+      t.mock.timers.tick(10_000);
+    }
+    stores.pop()!.close();
+    const reopened = open(2);
+    assert.equal(start(reopened).call.error, MCP_START_DENIED);
+    t.mock.timers.tick(39_999);
+    assert.equal(start(reopened).call.error, MCP_START_DENIED);
+    t.mock.timers.tick(1);
+    assert.ok(start(reopened).execution);
+    assert.equal(start(reopened).call.error, MCP_START_DENIED);
+  });
+
   it("preserves published MCP identifiers across normalization and length boundaries", () => {
     for (const [name, expected] of [
       ["report_1", "report_1"],
@@ -128,6 +230,7 @@ describe("MCP gateway and risk policy", () => {
     const server = await gateway.createServer(input, "default");
     const id = String(server.id);
     assert.deepEqual(server.connector, {
+      rateLimit: { scope: "project-server", windowSeconds: 60, starts: 60 },
       version: "agat.mcp.v1", adapter: "http", protocol: "2026-07-28", healthCheck: "tools-list",
       invocation: "direct", idempotency: "lease-and-client-call-id", scopes: "project-and-tool-policy",
       cancelPendingApproval: true, timeoutOutcome: "unknown", automaticCallRetry: false,
