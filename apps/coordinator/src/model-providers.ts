@@ -1,5 +1,6 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
 import { disabledOpenRouterPlugins, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
+import { openRouterOutput, outputParameters, type OpenRouterFormat, type OpenRouterOutput } from "./openrouter-output.js";
 import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
@@ -40,10 +41,10 @@ function requireStop(reason: unknown, expected: string) {
   if (reason === "model_context_window_exceeded") throw new ModelContextError("model_input");
   if (reason !== expected) incomplete();
 }
-function checkAssistant(message: ObjectMap) {
+function checkAssistant(message: ObjectMap, expectTool = false) {
   if (message.error != null || (message.role !== undefined && message.role !== "assistant") ||
       (message.refusal != null && message.refusal !== "") || message.function_call != null ||
-      (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) incomplete();
+      (!expectTool && message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) incomplete();
 }
 function label(x: unknown) {
   return typeof x === "string" && /^[a-z0-9./_:@+ -]{1,200}$/i.test(x) ? x : undefined;
@@ -91,10 +92,11 @@ function compatibleUsage(body: ObjectMap): ModelReceipt {
   };
 }
 
-function compatibleText(body: ObjectMap) {
+function compatibleText(body: ObjectMap, format?:OpenRouterFormat) {
+  const tool = format==="answer_tool";
   if (!Array.isArray(body.choices) || body.choices.length !== 1) incomplete();
   const first = obj(body.choices[0]);
-  requireStop(first.finish_reason, "stop");
+  requireStop(first.finish_reason, tool ? "tool_calls" : "stop");
   if (first.delta != null || first.error != null) incomplete();
   if (first.native_finish_reason != null) {
     if (typeof first.native_finish_reason !== "string") incomplete();
@@ -103,11 +105,14 @@ function compatibleText(body: ObjectMap) {
       throw new ModelContextError("model_output");
     }
     if (native === "model_context_window_exceeded") throw new ModelContextError("model_input");
-    if (["error", "content_filter", "safety", "refusal", "tool_calls", "function_call", "tool_use", "pause_turn"].includes(native)) incomplete();
+    if (format) {
+      const expected=tool ? ["tool_calls","tool_use","stop"] : ["stop","end_turn","stop_sequence","eos","eos_token"];
+      if (!expected.includes(native)) incomplete();
+    } else if (["error", "content_filter", "safety", "refusal", "tool_calls", "function_call", "tool_use", "pause_turn"].includes(native)) incomplete();
   }
   const message = obj(first.message);
-  checkAssistant(message);
-  return text(message.content);
+  checkAssistant(message, tool);
+  return text(format ? openRouterOutput(format,message) : message.content);
 }
 
 const compatible: Adapter = {
@@ -189,9 +194,16 @@ export function approvedEndpoint(provider: Provider, value: string, allowlist: s
   if (!isLocal(endpoint) && new URL(endpoint).protocol !== "https:") throw new Error("Для внешнего адреса требуется HTTPS");
   return endpoint;
 }
-export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]) {
-  const body = JSON.stringify(adapters[c.provider].request(c, messages));
-  return { body, budget: generationBudget(body, messages.length, c.maxTokens, c.contextWindow) };
+export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[], output?: OpenRouterOutput) {
+  const adapter=adapters[c.provider];
+  const request=adapter.request(c,messages);
+  const parameters=output===undefined ? {} : outputParameters(c,output);
+  const body=JSON.stringify({...request,...parameters});
+  // Bind the decoder to the exact output format included in the budgeted body.
+  const format=output?.format;
+  const parse=format===undefined ? adapter.parse
+    : parseAnswer(adapter.receipt, data=>compatibleText(data,format)).parse;
+  return { body, budget:generationBudget(body,messages.length,c.maxTokens,c.contextWindow), parse };
 }
 
 export type CatalogRequest = null | {catalog:"endpoints"};

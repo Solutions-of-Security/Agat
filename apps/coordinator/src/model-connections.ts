@@ -14,7 +14,7 @@ import { encryptCredential, decryptCredential, providerCredentialsKey } from "./
 import type { AgatStore } from "./database.js";
 import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpoints } from "./openrouter-endpoints.js";
-import { type CatalogRequest, approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
+import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
 import type { LeasePayload, ProcessGraph } from "./types.js";
 import {
@@ -680,7 +680,7 @@ export class ModelConnections {
             receipt = { provider:"a2a", requestId };
             return requestId;
           },sending,handoff)
-        : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
+        : generation!.parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
       this.settle(project,lease,c,generation?.budget,reservation,answer,"completed");
