@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, McpVoteLimited } from "../lib/api";
 import type { CheckedModelReview } from "../lib/modelReview";
 import { ModelReviewPanel } from "./ModelReviewPanel";
 
 import { formatApprovalDeadline, formatApprovalWait, previousAgentAnswers, type ApprovalInboxItem } from "../approvalInbox";
 import { approvalRequestRoute } from "../navigation";
-import { CopyProjectLink } from "./CopyProjectLink";
+import { CopyProjectLink, useActiveRequest } from "./CopyProjectLink";
 import { ReportDraft } from "./ReportDraft";
 import type { AgatEvent, ApprovalDecisionInput, ApprovalDecisionResult, KnowledgeSource, ProcessFormData, Run } from "../types";
 import { prepareProcessFormData } from "../processForms";
@@ -45,6 +45,8 @@ const statusCopy = {
 export function ApprovalPanel({ item, projectId, missingTarget, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
+  const pauseId = useId();
+  const pauseRef = useRef<HTMLParagraphElement>(null);
   const resolutionRef = useRef<HTMLDivElement>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const decisionRef = useRef<HTMLFormElement>(null);
@@ -69,6 +71,32 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
   const [rejecting, setRejecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [review, setReview] = useState<CheckedModelReview | null>(null);
+  const [pause, setPause] = useState<{
+    projectId: string;
+    callId: string;
+    message: string;
+    retryAt: string | null;
+    clockOffset: number | null;
+  } | null>(null);
+  const voteLimit = item?.status === "pending" && item.approval.kind === "mcp_tool"
+    && pause?.projectId === projectId && pause.callId === item.approval.callId ? pause : null;
+  const offset = voteLimit?.clockOffset ?? 0;
+  const now = Date.now() + offset;
+  const expiresAt = item?.expiresAt;
+  const localDeadline = expiresAt && offset && Number.isFinite(Date.parse(expiresAt))
+    ? new Date(Date.parse(expiresAt) - offset).toISOString() : expiresAt;
+  // Clock changes and tab resumption can affect both deadlines. Neither
+  // timer submits a decision.
+  const expired = !useActiveRequest(voteLimit ? localDeadline : null);
+  const beforeRetry = useActiveRequest(voteLimit?.retryAt);
+  const deadline = Date.parse(localDeadline ?? "");
+  const tooLate = !!voteLimit?.retryAt && Date.parse(voteLimit.retryAt) >= deadline;
+  const waitForSlot = !!voteLimit?.retryAt && (beforeRetry || tooLate);
+  useLayoutEffect(() => {
+    if (!voteLimit || !pauseRef.current || (document.activeElement && document.activeElement !== document.body)) return;
+    pauseRef.current.focus({preventScroll: true});
+    pauseRef.current.scrollIntoView({block: "center", behavior: "instant"});
+  }, [voteLimit]);
   const [checking, setChecking] = useState(false);
   const reviewRequest = useRef<AbortController | null>(null);
   const needsReview = item?.approval.kind === "stage" && item.approval.modelReviewRequired === true;
@@ -101,6 +129,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
     setReason("");
     setRejecting(false);
     setError(null);
+    setPause(null);
     setFormValues({});
     setFieldErrors({});
   }, [projectId, item?.id, item?.status]);
@@ -138,6 +167,8 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
 
   async function submit(decision: "approve" | "reject", confirm = false) {
     if (!item || busy || checking || submitting.current || submittedDecision?.id === item.id || !canDecide || resolved) return;
+    if (voteLimit && (expired || Date.now() >= deadline)) return;
+    if (decision === "approve" && waitForSlot) return;
     if (confirm && (!review || !needsReview || rejecting)) return;
     if (decision === "reject" && !reason.trim()) {
       setError("Укажите причину отклонения");
@@ -175,6 +206,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
       }
       return;
     }
+    if (decision === "approve") setPause(null);
     submitting.current = true;
     try {
       const result = await onDecision(item, {
@@ -186,7 +218,14 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
       });
       setSubmittedDecision({id: item.id, status: result !== "recorded" ? result : decision === "reject" ? "rejected" : "approved"});
     } catch (requestError) {
-      if (confirm) {
+      if (decision === "approve" && item.approval.kind === "mcp_tool" && requestError instanceof McpVoteLimited) {
+        const seconds = requestError.retryAfterSeconds;
+        setPause({
+          projectId, callId: item.approval.callId, message: requestError.message,
+          retryAt: seconds ? new Date(requestError.receivedAt + seconds * 1000).toISOString() : null,
+          clockOffset: requestError.clockOffset,
+        });
+      } else if (confirm) {
         clearReview();
         setError(requestError instanceof ApiError && requestError.status === 409 ? requestError.message
           : "Подтверждение не получено. Сверьте состояние этапа в очереди решений.");
@@ -216,15 +255,15 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
       </header>
 
       {shareable && (
-        <CopyProjectLink kind="approval" expiresAt={item.expiresAt} path={approvalRequestRoute({projectId, runId: approval.runId, requestId: item.id})} />
+        <CopyProjectLink kind="approval" expiresAt={localDeadline} path={approvalRequestRoute({projectId, runId: approval.runId, requestId: item.id})} />
       )}
       {variant === "full" ? (
         <dl className="approval-context" aria-label="Контекст согласования">
           <div><dt>Запросил</dt><dd>{item.requester}</dd></div>
           <div><dt>Затронет</dt><dd>{item.target}</dd></div>
           <div><dt>Риск</dt><dd>{item.riskLabel}</dd></div>
-          <div><dt>Ожидает</dt><dd>{formatApprovalWait(item.requestedAt)}</dd></div>
-          <div><dt>Срок</dt><dd>{formatApprovalDeadline(item.expiresAt)}</dd></div>
+          <div><dt>Ожидает</dt><dd>{formatApprovalWait(item.requestedAt, now)}</dd></div>
+          <div><dt>Срок</dt><dd>{formatApprovalDeadline(item.expiresAt, now)}</dd></div>
         </dl>
       ) : null}
 
@@ -296,6 +335,8 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
               ? "Ваш голос учтён. Ожидается решение другого оператора."
               : "Решение сохранено. Обновляем карточку…"}
         </div>
+      ) : expired ? (
+        <p className="approval-decision" role="status">Срок согласования истёк. Голос не сохранён.</p>
       ) : canDecide ? (
         <form ref={decisionRef} className={`approval-decision${rejecting ? " is-rejecting" : ""}`} noValidate onSubmit={(event) => { event.preventDefault(); if (!review) void submit(rejecting ? "reject" : "approve"); }}>
           {approval.kind === "stage" && approval.form ? <ProcessFormFields form={approval.form} values={formValues} errors={fieldErrors} disabled={busy || rejecting || checking || !!review} onChange={(values) => { setFormValues(values); setFieldErrors({}); setError(null); }} /> : null}
@@ -327,6 +368,15 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
               />
             </div>
           ) : null}
+          {voteLimit && !rejecting ? (
+            <p className="approval-decision__limit" role="status" ref={pauseRef} tabIndex={-1} id={pauseId}>
+              <strong>{voteLimit.message}</strong>{" "}
+              {tooLate ? "К моменту повтора срок согласования истечёт."
+                : !voteLimit.retryAt ? "Проверьте срок и повторите попытку позже."
+                : !beforeRetry ? "Проверьте запрос и подтвердите решение ещё раз."
+                : `Можно повторить вручную после ${new Date(voteLimit.retryAt).toLocaleTimeString("ru-RU")}.`}
+            </p>
+          ) : null}
           {error ? <p className="approval-decision__error" id={`${reasonId}-error`} role="alert">{error}</p> : null}
           <div className="approval-decision__actions">
             {rejecting ? (
@@ -348,7 +398,8 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
                   : <button key="preview" className="button button--primary" type="submit" disabled={busy || checking}>
                       {checking ? "Проверяем…" : "Проверить передачу"}
                     </button>
-                  : <button className="button button--primary" type="submit" disabled={busy}>
+                  : <button className="button button--primary" type="submit" disabled={busy || waitForSlot}
+                      aria-describedby={voteLimit ? pauseId : undefined}>
                   {busy ? "Сохраняем…" : approval.kind === "mcp_tool" ? "Разрешить вызов" : approval.mode === "input" ? "Передать данные и продолжить" : "Разрешить продолжение"}
                 </button>}
               </>

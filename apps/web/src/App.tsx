@@ -27,7 +27,7 @@ import { RunsPage } from "./components/RunsPage";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { connectionIsCurrent } from "./lib/connectionDirectory";
-import { api, ApiError, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
+import { api, ApiError, McpVoteLimited, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
 import { activeProjectId, activeProjectRevision, expireLocalSession, localSessionAuthenticated, localSessionRevision, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
@@ -745,6 +745,8 @@ export default function App() {
       if (current()) await refresh(AbortSignal.timeout(15_000));
       return result;
     } catch (requestError) {
+      // The decision panel keeps a local, time-bound retry notice.
+      if (approval.kind === "mcp_tool" && decision.decision === "approve" && requestError instanceof McpVoteLimited) throw requestError;
       if (current() && decision.modelConfirmation) await refresh(AbortSignal.timeout(15_000));
       else if (current()) setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
       throw requestError;

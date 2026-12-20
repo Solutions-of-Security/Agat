@@ -3109,6 +3109,11 @@ export class AgatStore {
     // Archives predating server bindings have no connection to index.
     if (mcpCallColumns.some(column => column.name === "server_id")) {
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_mcp_calls_history ON mcp_tool_calls(project_id, server_id, created_at DESC, id DESC);");
+      if (mcpCallColumns.some(column => column.name === "started_at")) {
+        this.db.exec(`CREATE INDEX IF NOT EXISTS idx_mcp_calls_starts
+          ON mcp_tool_calls(project_id, server_id, started_at DESC)
+          WHERE started_at IS NOT NULL;`);
+      }
     }
     // Older call archives can lack the run association. This is a query accelerator, not a read prerequisite.
     if (["run_id", "started_at"].every(name => mcpCallColumns.some(column => column.name === name))) {

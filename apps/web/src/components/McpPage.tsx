@@ -449,6 +449,18 @@ interface McpPageProps {
   canEmergencyDeny: boolean;
 }
 
+function McpStartLimit({server}: {server: McpServer}) {
+  const limit = server.connector?.rateLimit;
+  if (limit?.scope !== "project-server" || limit.windowSeconds !== 60 || !Number.isSafeInteger(limit.starts)
+      || limit.starts < 1 || limit.starts > 2_147_483_647) return null;
+  return (
+    <p className="mcp-server__limit">
+      <strong>Лимит запусков за 60 с — <span>{limit.starts.toLocaleString("ru-RU")}</span></strong>
+      <span>Общий для всех инструментов этого сервера в проекте</span>
+    </p>
+  );
+}
+
 export function McpPage(props: McpPageProps) {
   const [previousSession,setPreviousSession] = useState<McpOverview>();
   useLayoutEffect(() => subscribeLocalSession(() => setPreviousSession(props.mcp)),[props.mcp]);
@@ -770,6 +782,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
                 <div><dt>Annotations</dt><dd>{server.trustAnnotations ? "trusted" : "untrusted"}</dd></div>
                 <div><dt>{server.transport === "http" ? "Каталог" : "Profile SHA-256"}</dt><dd>{server.transport === "http" ? shortDate(server.lastSyncAt) : server.sandbox?.profileSha256?.slice(0, 16)}</dd></div>
               </dl>
+              <McpStartLimit server={server} />
               {server.lastError != null ? (
                 <p className="mcp-server__error" role="alert"><Icon name="warning" size={15} />{server.lastError}
                   {server.enabled && server.tools.length > 0 ? " Инструменты приостановлены до успешной синхронизации." : ""}

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mcpStartWindowSql } from "../../src/mcp-start-limit.js";
 import { connectionEventSql } from "../../src/connection-audit.js";
 import { connectionHistorySql, connectionUsage } from "../../src/connection-registry.js";
 import type { AgatStore } from "../../src/database.js";
@@ -20,6 +21,17 @@ export async function checkConnectionHistory(store: AgatStore, reader: AgatStore
     server_id,server_name,tool_name,public_name,risk,policy,status,arguments_blob,expires_at,created_at,updated_at)
     SELECT k,project,'missing','stage','lease','node',k,target,'tools','tool','label','low',
       'approval','completed','fixture',at,at,at FROM rows`).run(prefix,project,mcp,at);
+  // 7,000 older and 500 recent admissions, followed by 2,500 rows that
+  // never started. The history cursor and admission order are independent.
+  const earlier = "2025-12-31T23:59:59.000Z";
+  store.db.prepare(`UPDATE mcp_tool_calls SET started_at = CASE WHEN id < ? THEN ? ELSE ? END
+    WHERE project_id = ? AND server_id = ? AND id < ?`).run(key(7001),earlier,at,project,mcp,key(7501));
+  const other = randomUUID(), later = "2026-01-02T00:00:00.000Z";
+  store.db.prepare(`INSERT INTO mcp_tool_calls(id,project_id,run_id,stage_id,lease_id,node_id,client_call_id,
+    server_id,server_name,tool_name,public_name,risk,policy,status,arguments_blob,expires_at,created_at,updated_at,started_at)
+    SELECT ?,project_id,run_id,stage_id,lease_id,node_id,?,?,
+      server_name,tool_name,public_name,risk,policy,status,arguments_blob,expires_at,created_at,updated_at,?
+    FROM mcp_tool_calls WHERE id=?`).run(key(10001),key(10001),other,later,key(1));
   store.db.prepare(`${series} INSERT INTO a2a_outbound_tasks(id,project_id,remote_id,context_id,client_message_id,
     state,request_sha256,request_blob,response_blob,trace_id,actor_subject,actor_display,created_at,updated_at)
     SELECT k,project,target,k,k,'TASK_STATE_COMPLETED','digest','request','response',k,'test','Test',at,at FROM rows`)
@@ -47,6 +59,19 @@ export async function checkConnectionHistory(store: AgatStore, reader: AgatStore
     for (const [kind,id] of logs) verifyPage(kind,id,key(1001));
     await analyzePostgres();
   }
+  const windowSql = mcpStartWindowSql(reader.db.dialect);
+  for (const [offset, boundary] of [[0,at], [59,at], [499,at], [500,earlier], [7499,earlier], [7500,null]] as const) {
+    assert.equal(reader.db.prepare(windowSql).get(project,mcp,offset)?.boundary,boundary);
+  }
+  assert.equal(reader.db.prepare(windowSql).get(project,other,0)?.boundary,later);
+  assert.equal(reader.db.prepare(windowSql).get(project,other,1)?.boundary,null);
+  assert.equal(reader.db.prepare(windowSql).get("absent-"+project,mcp,0)?.boundary,null);
+  const explainWindow = postgres ? "EXPLAIN (COSTS OFF) " : "EXPLAIN QUERY PLAN ";
+  const windowPlan = reader.db.prepare(explainWindow+windowSql).all(project,mcp,59)
+    .map(row => row.detail ?? row["QUERY PLAN"]).join("\n");
+  assert.match(windowPlan,/idx_mcp_calls_starts/,windowPlan);
+  assert.match(windowPlan, postgres ? /Index Cond:.*project_id.*server_id/ : /SEARCH .*project_id=\? AND server_id=\?/);
+  assert.doesNotMatch(windowPlan,/TEMP B-TREE|SCAN mcp_tool_calls\b|\bSort\b/i);
   for (const after of [undefined,"9223372036854775807"]) {
     const args=after ? [project,mcp,after,32] : [project,mcp,32];
     const query=connectionEventSql(postgres,!!after);

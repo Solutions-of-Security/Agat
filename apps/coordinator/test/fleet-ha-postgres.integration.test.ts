@@ -520,6 +520,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       let result;
       const reader = open();
       try {
+        // Isolate the admission check for the window index before changing
+        // the generated column or any of the older history indexes.
+        await changeSchema("DROP INDEX idx_mcp_calls_starts");
+        assert.throws(() => open().close(), /schema manifest drift/i);
         try {
           await changeSchema("ALTER TABLE events ALTER COLUMN connection_target SET EXPRESSION AS (NULL::text)");
           assert.throws(() => open().close(), /unexpected generation of events.connection_target/i);
@@ -547,9 +551,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const restored = open();
       try {
         const indexes = restored.db.prepare(`SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
-          AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_a2a_outbound_history',
+          AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_mcp_calls_starts','idx_a2a_outbound_history',
             'idx_connection_setting_events','idx_model_setting_changes')`).all();
-        assert.equal(indexes.length,5);
+        assert.equal(indexes.length,6);
         checkLegacy(restored);
       } finally { restored.close(); }
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }

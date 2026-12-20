@@ -125,12 +125,40 @@ export class ApiError extends Error {
   }
 }
 
+export class McpVoteLimited extends ApiError {
+  readonly clockOffset: number | null;
+
+  constructor(readonly retryAfterSeconds: number | null, serverDate: string | null, readonly receivedAt: number) {
+    super(429, "Голос не сохранён. Достигнут лимит запусков сервера MCP.", null, "MCP_START_LIMIT");
+    const server = Date.parse(serverDate ?? "");
+    // HTTP Date omits milliseconds. Use the end of that second so
+    // rounding will not extend an approval past its deadline.
+    this.clockOffset = Number.isFinite(server) && new Date(server).toUTCString() === serverDate
+      ? server + 999 - receivedAt : null;
+  }
+}
+
+function mcpWait(body: unknown, header: string | null): number | null {
+  const seconds = typeof body === "number" ? body : NaN;
+  const delay = header && /^\d+$/.test(header) ? Number(header) : NaN;
+  // Support a missing header behind a proxy. Never let an invalid response
+  // create an unbounded timer or trigger a write.
+  const valid = [seconds, delay].filter(n => Number.isSafeInteger(n) && n >= 1 && n <= 86_400);
+  return valid.length ? Math.max(...valid) : null;
+}
+
 async function parseResponse<T>(response: Response): Promise<T> {
   if (response.ok) {
     if (response.status === 204) return undefined as T;
     return (await response.json()) as T;
   }
-  const body = (await response.json().catch(() => ({ error: response.statusText }))) as { error?: string; preflight?: ScenarioPreflight; code?: unknown };
+  const receivedAt = Date.now();
+  const body = (await response.json().catch(() => ({ error: response.statusText }))) as {
+    error?: string; preflight?: ScenarioPreflight; code?: unknown; retryAfterSeconds?: unknown;
+  };
+  if (response.status === 429 && body?.code === "MCP_START_LIMIT") {
+    throw new McpVoteLimited(mcpWait(body.retryAfterSeconds, response.headers.get("Retry-After")), response.headers.get("Date"), receivedAt);
+  }
   throw new ApiError(response.status, body.error ?? "Ошибка запроса", body.preflight ?? null, typeof body.code === "string" ? body.code : null);
 }
 

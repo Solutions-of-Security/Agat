@@ -19,13 +19,17 @@ export const MCP_START_DENIED = "Достигнут минутный лимит 
 // The caller holds the server write lock until started_at commits. Use a
 // fresh statement and a shared clock after any wait, including after a
 // failover. A lowered limit may leave more than a full window of starts.
-export function mcpStartWindow(db: SyncDatabase, project: string, serverId: string, limit: number) {
-  const clock = db.dialect === "postgresql" ? "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint" : "NULL";
-  const row = db.prepare(`SELECT (
+export function mcpStartWindowSql(dialect: SyncDatabase["dialect"]) {
+  const clock = dialect === "postgresql" ? "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint" : "NULL";
+  return `SELECT (
     SELECT started_at FROM mcp_tool_calls
     WHERE project_id = ? AND server_id = ? AND started_at IS NOT NULL
     ORDER BY started_at DESC LIMIT 1 OFFSET ?
-  ) AS boundary, ${clock} AS now_ms`).get(project, serverId, limit - 1);
+  ) AS boundary, ${clock} AS now_ms`;
+}
+
+export function mcpStartWindow(db: SyncDatabase, project: string, serverId: string, limit: number) {
+  const row = db.prepare(mcpStartWindowSql(db.dialect)).get(project, serverId, limit - 1);
   const now = db.dialect === "postgresql" ? Number(row?.now_ms) : Date.now();
   const boundary = row?.boundary === null ? null : Date.parse(String(row?.boundary));
   if (!Number.isSafeInteger(now) || (boundary !== null && !Number.isFinite(boundary))) {
