@@ -4168,6 +4168,54 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("locks the direct A2A recipient and permission only for HTTP handoff",async () => {
+    const project="agentgate-"+randomUUID().slice(0,8), credentialsKey=randomUUID();
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-agent-gate-"));
+    const open=(side:string)=>new AgatStore(":postgresql:",{...storeOptions(project+side,dir),credentialsKey});
+    const first=open("-a"), second=open("-b");
+    try {
+      first.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const origin="https://peer.invalid";
+      const id=String(first.createA2ARemote({agentCardUrl:origin+"/card",auth:{mode:"none"}},{
+        name:"Peer",description:"Direct send",agentCardUrl:origin+"/card",interfaceUrl:origin+"/agent",
+        protocolVersion:"1.0",tenant:null,skillId:"read",skillName:"Read",inputModes:["text/plain"],outputModes:["text/plain"],
+        capabilities:{streaming:false,pushNotifications:false},cardSha256:"a".repeat(64),
+      },project).id);
+      const original=first.getA2ARemoteConnection(id,project,true)!;
+      const update=(table:string,key:string)=>second.db.prepare(
+        "SELECT id FROM "+table+" WHERE id=? FOR NO KEY UPDATE NOWAIT").get(key);
+      const locked=(table:string,key:string)=>assert.throws(()=>update(table,key),
+        (error:unknown)=>(error as {code?:string}).code==="55P03",table);
+      let sent=0;
+      first.withA2AHttp(project,"agent",0,()=>{
+        locked("projects",project);
+        assert.equal(update("a2a_remotes",id)?.id,id);
+      });
+      const send=(revision:number,channel:"agent"|"model"="agent")=>first.withA2AHttp(project,channel,revision,()=>{
+        locked("projects",project);
+        locked("a2a_remotes",id);
+        sent++;
+      },original);
+      send(0);
+      assert.equal(update("a2a_remotes",id)?.id,id);
+      assert.equal(update("projects",project)?.id,project);
+      setProjectPolicy(second,project,"agent","admin",{enabled:false,revision:0});
+      assert.throws(()=>send(0),/запрещен|запрещён/);
+      send(0,"model");
+      setProjectPolicy(second,project,"agent","admin",{enabled:true,revision:1});
+      assert.throws(()=>send(0),/изменилось/);
+      send(2);
+      second.updateA2ARemote(id,{name:"Changed"},project);
+      assert.throws(()=>send(2),/изменились/);
+      assert.throws(()=>send(0,"model"),/изменились/);
+      assert.equal(sent,3);
+    } finally {
+      second.close();
+      first.close();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  });
+
   it("records one direct agent send across replicas before the external reply", async () => {
     const suffix = randomUUID().slice(0,8), project = "receipt-" + suffix, token = randomUUID();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-receipt-"));
@@ -4415,7 +4463,27 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const event = a.db.prepare("SELECT data_json FROM events WHERE type='stage.failed' AND run_id=?").get(oversized.id);
       assert.equal(JSON.parse(String(event?.data_json)).contextLimit,"a2a_input");
       const run = submit("Public text");
-      assert.equal((await runServerModel(a))?.reason,"lease.completed");
+      const dispatch=a.withModelHttp.bind(a);
+      let lockedHandoffs=0;
+      try {
+        a.withModelHttp=(active,binding,lease,send)=>dispatch(active,binding,lease,()=>{
+          assert.equal(active,project);
+          assert.ok(lease);
+          const rows=[
+            ["projects","id",project],["a2a_remotes","id",binding.model],["model_connections","id",binding.id],
+            ["stages","id",lease.stage.id],["runs","id",lease.run.id],
+            ["model_approvals","run_id",run.id],["model_calls","id",lease.leaseId],
+          ] as const;
+          for (const [table,column,key] of rows) {
+            assert.throws(()=>b.db.prepare("SELECT "+column+" FROM "+table+" WHERE "+column+"=? FOR NO KEY UPDATE NOWAIT").get(key),
+              (error:unknown)=>(error as {code?:string}).code==="55P03",table);
+          }
+          lockedHandoffs++;
+          send();
+        });
+        assert.equal((await runServerModel(a))?.reason,"lease.completed");
+        assert.equal(lockedHandoffs,3);
+      } finally { a.withModelHttp=dispatch; }
       assert.equal(await runServerModel(b),null);
       assert.equal(cardReads,2);
       assert.deepEqual(sends,[{skill:"article",tenant:"editor",price:100}]);

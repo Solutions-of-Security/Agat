@@ -486,3 +486,41 @@ test("a project prohibition survives prompts and invalidates earlier consent aft
   assert.ok(store.startProcess(processId,{input:"Public",publicModelContext:[next.consentReference]}));
   assert.ok(launch(store,[writer],"Public",[next.consentReference]));
 });
+
+for (const operation of ["catalog","generate","timeout","header"] as const) test("a model can stop at the last HTTP handoff: "+operation, async t=>{
+  let requests=0;
+  const server=http.createServer((req,res)=>{requests++;req.resume();res.writeHead(500).end();});
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  t.after(()=>server.close());
+  const endpoint="http://127.0.0.1:"+(server.address() as {port:number}).port;
+  const store=new AgatStore(":memory:",{...options,modelEndpoints:[endpoint]});
+  t.after(()=>store.close());
+  const registry=store.modelConnections;
+  const c=registry.create("default",{provider:"ollama",endpoint,name:"A",model:"alpha"},"admin");
+  let constructors=0;
+  if (operation==="header") t.mock.method(http,"request",()=>{
+    constructors++;
+    throw new TypeError("invalid request header");
+  });
+  const dispatch=store.withModelHttp.bind(store);
+  let arrived=false;
+  t.mock.method(store,"withModelHttp",(...args:Parameters<typeof dispatch>)=>{
+    arrived=true;
+    if (operation==="timeout") {
+      const timestamp=Date.now()+16000;
+      t.mock.method(Date,"now",()=>timestamp);
+    } else if (operation!=="header") registry.update("default",c.id,{revision:c.revision,enabled:false},"admin");
+    dispatch(...args);
+  });
+  if (operation==="catalog" || operation==="timeout") {
+    await assert.rejects(registry.catalog("default",c.id),operation==="timeout" ? /Таймаут/ : /отключено|изменилась/);
+  } else {
+    launch(store,[create(store,c.reference)]);
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    assert.equal(registry.summary("default").calls[0]?.status,"blocked");
+  }
+  assert.equal(arrived,true);
+  assert.equal(constructors,operation==="header" ? 1 : 0);
+  assert.equal(requests,0);
+});

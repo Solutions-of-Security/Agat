@@ -556,6 +556,32 @@ describe("A2A 1.4 interoperability", () => {
       "default","owner",0),/изменилось/);
     assert.equal(store.listA2ARemotes("default").length,1);
     assert.equal(store.getA2ARemoteConnection(id)?.updatedAt,remote.updatedAt);
+    store.reserveDirectA2A = reserve;
+    // The peer changes after the durable receipt and before HTTP handoff.
+    const handoff=store.withA2AHttp.bind(store);
+    let attempts=0;
+    store.withA2AHttp=(...args)=>{
+      attempts++;
+      store.updateA2ARemote(id,{name:"New registration"});
+      handoff(...args);
+    };
+    const secondId="d46f02e3-b1f2-4c5d-85be-94b308f5d9d6";
+    const second=await fetch(url+"/message:send",{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({expectedPolicyRevision:2,expectedUpdatedAt:remote.updatedAt,
+        message:{messageId:secondId,role:"ROLE_USER",parts:[{text:"example"}]}})});
+    assert.equal(second.status,409);
+    assert.equal((await second.json() as {code:string}).code,"A2A_REGISTRATION_CHANGED");
+    const result=await fetch(url+"/outbound-messages/"+secondId);
+    const blocked=await result.json() as {id:string;state:string};
+    assert.equal(blocked.state,"AGAT_NOT_SENT");
+    assert.ok(blocked.id);
+    const duplicate=await fetch(url+"/message:send",{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify({expectedPolicyRevision:2,expectedUpdatedAt:store.getA2ARemoteConnection(id)!.updatedAt,
+        message:{messageId:secondId,role:"ROLE_USER",parts:[{text:"example"}]}})});
+    assert.equal(duplicate.status,409);
+    assert.equal((await duplicate.json() as {outboundTaskId:string}).outboundTaskId,blocked.id);
+    assert.equal(store.listRecentA2AOutboundTasks().length,2);
+    assert.equal(attempts,1);
     assert.equal(requests,0);
   });
 
@@ -724,7 +750,13 @@ describe("A2A 1.4 interoperability", () => {
     servers.push(peer);
     port = await listen(peer);
 
-    const discovered = await discoverA2ARemote(`http://127.0.0.1:${port}/agent-card.json`, "echo", loopbackPolicy);
+    const cardUrl=`http://127.0.0.1:${port}/agent-card.json`;
+    const refused=()=>{ throw new Error("permission changed"); };
+    await assert.rejects(discoverA2ARemote(cardUrl,"echo",loopbackPolicy,{dispatch:refused}),/permission changed/);
+    let handoffs=0;
+    const dispatch=(start:()=>void)=>{handoffs++;start();};
+    const discovered = await discoverA2ARemote(cardUrl,"echo",loopbackPolicy,{dispatch});
+    assert.equal(handoffs,1);
     assert.equal(discovered.interfaceUrl, `http://127.0.0.1:${port}/a2a`);
     assert.equal(discovered.tenant, "tenant-one");
     assert.deepEqual(discovered.inputModes, ["text/plain"]);
@@ -750,11 +782,19 @@ describe("A2A 1.4 interoperability", () => {
       clientId: "agat",
       clientSecret: "client-secret",
     };
+    const submit=(guard:typeof dispatch)=>invokeA2ARemote(remote,auth,"user-access-token","message:send",
+      {message:{messageId:"review"}},loopbackPolicy,{dispatch:guard});
+    await assert.rejects(submit(refused),/permission changed/);
+    assert.equal(tokenExchangeBody,"");
+    await assert.rejects(submit(start=>tokenExchangeBody ? refused() : start()),/permission changed/);
+    assert.ok(tokenExchangeBody);
+    assert.equal(outboundAuthorizationHeader,"");
     assert.equal(await outboundAuthorization(auth, "user-access-token", loopbackPolicy), "Bearer delegated-peer-token");
     const upstream = await invokeA2ARemote(remote, auth, "user-access-token", "message:send", {
       tenant: "caller-must-not-override-card",
       message: { messageId: "delegated-message", role: "ROLE_USER", parts: [{ text: "hello" }] },
-    }, loopbackPolicy);
+    }, loopbackPolicy,{dispatch});
+    assert.equal(handoffs,3);
     validateA2AOutboundResponse(upstream, remote);
     assert.match(tokenExchangeBody, /subject_token=user-access-token/);
     assert.equal(outboundAuthorizationHeader, "Bearer delegated-peer-token");

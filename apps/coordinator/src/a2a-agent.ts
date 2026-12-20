@@ -132,6 +132,7 @@ export async function dispatchA2A(
   beforeSend: () => void, signal: AbortSignal, policy: A2AOutboundPolicy,
   reserveDraft: (register: () => string) => string,
   sending?: () => void,
+  handoff: (start: () => void) => void = start => start(),
 ): Promise<Answer> {
   const remote = requireA2AAgent(store, project, c);
   if (draft.skillId !== remote.skillId) throw new Error("Подключение A2A изменило навык");
@@ -162,7 +163,12 @@ export async function dispatchA2A(
     signal.throwIfAborted();
     if (Date.now() >= assignment.deadlineMs) invalidDraft();
   };
-  const card = await discoverA2ARemote(remote.agentCardUrl, remote.skillId, policy, { beforeSend: check, signal });
+  const dispatch = (start: () => void) => handoff(() => {
+    signal.throwIfAborted();
+    if (Date.now() >= assignment.deadlineMs) invalidDraft();
+    start();
+  });
+  const card = await discoverA2ARemote(remote.agentCardUrl, remote.skillId, policy, { beforeSend: check, signal, dispatch });
   if (card.cardSha256 !== c.upstream || card.skillId !== remote.skillId || card.interfaceUrl !== c.endpoint ||
       !card.inputModes.includes("text/plain") || !card.outputModes.includes("text/plain") ||
       card.tenant !== remote.tenant) throw new Error("Подключение A2A изменило Agent Card или skill");
@@ -184,9 +190,10 @@ export async function dispatchA2A(
     // The reservation can wait behind another transaction. Check live
     // authority and the wall clock again just before handing off to HTTP.
     check();
-    sending?.();
   };
-  let response = await invokeA2ARemote(remote, auth, null, "message:send", request, policy, { beforeSend: reserve, signal });
+  let response = await invokeA2ARemote(remote, auth, null, "message:send", request, policy, {
+    beforeSend: reserve, signal, dispatch, onRequestCreated:sending,
+  });
   let taskId: string | null = null;
   let previous = "AGAT_OUTCOME_UNKNOWN";
   for (let attempt = 0; ; attempt++) {
@@ -214,6 +221,6 @@ export async function dispatchA2A(
     previous = state;
     await wait(Math.min(2000, 200 * (2 ** attempt)), undefined, { signal });
     response = { task: await invokeA2ARemote(remote, auth, null, `tasks/${encodeURIComponent(taskId)}`, null, policy,
-      { beforeSend: check, signal, omitTaskHistory: true }) };
+      { beforeSend: check, signal, dispatch, omitTaskHistory: true }) };
   }
 }

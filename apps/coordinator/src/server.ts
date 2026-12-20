@@ -1586,7 +1586,7 @@ export function createCoordinatorServer(
         }
         check();
         const discovered = await discoverA2ARemote(body.agentCardUrl, body.skillId, a2aOutboundPolicy,
-          { beforeSend: check, beforeInterfaceLookup: check });
+          { beforeInterfaceLookup:check, dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,start) });
         json(response, 201, store.createA2ARemote(body, discovered, auth.projectId, connectionActor(auth),revision));
         return;
       }
@@ -1625,6 +1625,7 @@ export function createCoordinatorServer(
         };
         const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
         let localId: string | undefined;
+        let handedOff = false;
         try {
           const check = () => store.checkA2ATransfer(remote,"agent",revision);
           check();
@@ -1632,22 +1633,22 @@ export function createCoordinatorServer(
             a2aOutboundPolicy, {
               beforeExchange: check, afterExchange: check,
               beforeSend: () => {
-                const id = store.reserveDirectA2A(remote, outboundRequest, { subject: auth.subject, display: auth.username },
-                  remoteAuth.mode === "oauth2_token_exchange", revision);
-                try {
-                  check();
-                } catch (error) {
-                  store.markDirectA2ANotSent(remote,id);
-                  throw error;
-                }
-                localId = id;
+                localId = store.reserveDirectA2A(remote,outboundRequest,{subject:auth.subject,display:auth.username},
+                  remoteAuth.mode === "oauth2_token_exchange",revision);
               },
+              dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,start,remote),
+              // The OAuth exchange has a distinct HTTP request.
+              onRequestCreated:()=>{ handedOff = true; },
             });
           if (!localId) throw new Error("Нет записи об отправке A2A");
           const outboundTask = store.saveDirectA2AResult(remote, localId, upstream);
           json(response, 200, { outboundTask, response: upstream });
         } catch (error) {
           if (!localId) throw error;
+          if (!handedOff) {
+            store.markDirectA2ANotSent(remote,localId);
+            throw error;
+          }
           json(response, 502, { code: "A2A_OUTCOME_UNKNOWN", outboundTaskId: localId,
             error: "Не удалось подтвердить результат отправки. Перед повтором проверьте историю A2A. Номер записи " + localId });
         }
@@ -1697,7 +1698,8 @@ export function createCoordinatorServer(
           cancelling ? `tasks/${remoteTaskId}:cancel` : `tasks/${remoteTaskId}`,
           cancelling ? {} : null,
           a2aOutboundPolicy,
-          { omitTaskHistory: draft, beforeExchange: check, afterExchange: check, beforeSend: check },
+          { omitTaskHistory:draft,beforeExchange:check,afterExchange:check,beforeSend:check,
+            dispatch:start=>store.withA2AHttp(auth.projectId,channel,revision,start,remote) },
         );
         // Task cancellation has no historyLength. Peers including Agat can
         // return the input message here. Never mirror it to a draft reader.

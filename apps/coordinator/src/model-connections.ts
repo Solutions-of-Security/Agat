@@ -348,10 +348,16 @@ export class ModelConnections {
     const reference = pinned(c);
     const permission = () => c.local ? reference : approvedReference(this.transferPolicy(project),reference);
     const initial = permission();
-    const body = await providerRequest(c,this.keyFor(project,c),null,()=>{
+    const deadline=Date.now()+15000;
+    const signal=AbortSignal.timeout(15000);
+    const verify=()=>{
       this.resolve(project,reference);
       if (permission() !== initial) throw new ModelRevisionConflict();
-    },AbortSignal.timeout(15000));
+      signal.throwIfAborted();
+      if (Date.now()>=deadline) throw new Error("Таймаут запроса каталога модели");
+    };
+    const body = await providerRequest(c,this.keyFor(project,c),null,verify,signal,undefined,
+      start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
     return modelCatalog(c,body);
   }
   approve(project: string, runId: string, refs: string[], consent: unknown) {
@@ -484,8 +490,16 @@ export class ModelConnections {
         this.store.enforceRunIdentities();
         this.authorize(project,lease,c,guard);
         signal.throwIfAborted();
-        if (c.provider !== "a2a") sent = true;
       };
+      const handoff = (start: () => void) => {
+        this.store.withModelHttp(project,c,lease,()=>{
+          // A waiter may have lost its lease, approval or priced reservation.
+          this.authorize(project,lease,c,guard);
+          signal.throwIfAborted();
+          start();
+        });
+      };
+      const sending = () => { sent = true; };
       const capture = (usage: ModelReceipt) => {
         if (key && JSON.stringify(usage).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
         receipt = usage;
@@ -495,8 +509,8 @@ export class ModelConnections {
             const requestId = this.reserveDraft(project,lease,c,reservation,register);
             receipt = { provider:"a2a", requestId };
             return requestId;
-          }, () => { sent = true; })
-        : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture), capture);
+          },sending,handoff)
+        : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
       this.settle(project,lease,c,generation?.budget,reservation,answer,"completed");

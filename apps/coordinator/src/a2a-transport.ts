@@ -176,6 +176,8 @@ export async function validateA2AOutboundTarget(
   await pinnedAddress(url, policy);
 }
 
+type HttpDispatch = (start: () => void) => void;
+
 export async function a2aHttpRequest(
   rawUrl: string,
   input: {
@@ -185,7 +187,8 @@ export async function a2aHttpRequest(
     allowQuery?: boolean;
     omitTaskHistory?: boolean;
     beforeSend?: () => void;
-    dispatch?: (send: () => void) => void;
+    dispatch?: HttpDispatch;
+    onRequestCreated?: () => void;
     signal?: AbortSignal;
   },
   policy: A2AOutboundPolicy,
@@ -247,6 +250,9 @@ export async function a2aHttpRequest(
       request.on("error", (error) => reject(error instanceof A2ATransportError
         ? error
         : new A2ATransportError(`Transport outbound A2A недоступен: ${error.message}`)));
+      // Header validation in the Node constructor may throw synchronously.
+      // From the first write onwards the outcome may be unknown.
+      input.onRequestCreated?.();
       if (body) request.write(body);
       request.end();
     };
@@ -296,14 +302,14 @@ export async function discoverA2ARemote(
   agentCardUrl: string,
   skillId: string | undefined,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; beforeInterfaceLookup?: () => void; signal?: AbortSignal } = {},
+  controls: { beforeSend?: () => void; beforeInterfaceLookup?: () => void; signal?: AbortSignal; dispatch?: HttpDispatch } = {},
 ): Promise<DiscoveredA2ARemote> {
   if (skillId !== undefined && (typeof skillId !== "string" || !skillId || skillId !== skillId.trim() || skillId.length > 200)) {
     throw new A2ATransportError("Укажите непустой идентификатор навыка A2A без пробелов по краям", 400);
   }
   const normalizedCardUrl = normalizedExternalUrl(agentCardUrl, "Agent Card URL", false).toString();
   const response = await a2aHttpRequest(normalizedCardUrl, {
-    signal: controls.signal, beforeSend: controls.beforeSend,
+    signal: controls.signal, beforeSend: controls.beforeSend, dispatch: controls.dispatch,
     method: "GET",
     headers: { accept: "application/json, application/a2a+json" },
   }, policy);
@@ -376,6 +382,7 @@ export async function outboundAuthorization(
   subjectToken: string | null,
   policy: A2AOutboundPolicy,
   beforeExchange?: () => void,
+  dispatch?: HttpDispatch,
 ): Promise<string | null> {
   if (auth.mode === "none") return null;
   if (auth.mode === "bearer") {
@@ -402,7 +409,7 @@ export async function outboundAuthorization(
       authorization: `Basic ${clientCredential}`,
       "content-type": "application/x-www-form-urlencoded",
     },
-    beforeSend: beforeExchange,
+    beforeSend: beforeExchange, dispatch,
     body: parameters.toString(),
   }, { ...policy, maxResponseBytes: Math.min(policy.maxResponseBytes, 262_144) });
   const token = parseJsonObject(response, "OAuth token exchange");
@@ -422,17 +429,18 @@ export async function invokeA2ARemote(
   operation: "message:send" | `tasks/${string}` | `tasks/${string}:cancel`,
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; beforeExchange?: () => void; afterExchange?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
+  controls: { beforeSend?: () => void; beforeExchange?: () => void; afterExchange?: () => void;
+    signal?: AbortSignal; omitTaskHistory?: boolean; dispatch?: HttpDispatch; onRequestCreated?: () => void } = {},
 ): Promise<Record<string, unknown>> {
-  const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange);
+  const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange, controls.dispatch);
   if (auth.mode === "oauth2_token_exchange") controls.afterExchange?.();
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
   const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
   const poll = operation.startsWith("tasks/") && !operation.endsWith(":cancel");
   const response = await a2aHttpRequest(`${remote.interfaceUrl}/${tenantPrefix}${operation}`, {
     omitTaskHistory: poll && controls.omitTaskHistory,
-    signal: controls.signal, beforeSend: controls.beforeSend,
-    method: poll ? "GET" : "POST",
+    signal: controls.signal, beforeSend: controls.beforeSend, dispatch: controls.dispatch,
+    method: poll ? "GET" : "POST", onRequestCreated:controls.onRequestCreated,
     headers: {
       "a2a-version": A2A_PROTOCOL_VERSION,
       ...(effectiveBody ? { "content-type": A2A_MEDIA_TYPE } : {}),

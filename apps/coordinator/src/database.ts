@@ -8296,6 +8296,24 @@ export class AgatStore {
     checkTransfer(decodePolicy(row,channel),channel,revision);
   }
 
+  // Hold the project permission and, for an existing peer, its registration
+  // only while handing a request to the HTTP client. DNS, the reply and the
+  // durable reservation of an outgoing message are outside this transaction.
+  withA2AHttp(project: string, channel: "agent" | "model", revision: number,
+    start: () => void, remote?: A2ARemoteConnection) {
+    this.guardedWrite(() => {
+      requireTransfer(this,project,channel,revision," FOR SHARE");
+      if (remote) {
+        const lock = this.db.dialect === "postgresql" ? " FOR SHARE" : "";
+        const row = this.db.prepare(`SELECT id FROM a2a_remotes
+          WHERE project_id=? AND id=? AND enabled=1 AND updated_at=? AND auth_mode=? AND interface_url=?` + lock)
+          .get(project,remote.id,remote.updatedAt,remote.authMode,remote.interfaceUrl);
+        if (!row || remote.projectId !== project) throw A2AOutboundConflict.registrationChanged();
+      }
+      start();
+    },"read_committed");
+  }
+
   reserveDirectA2A(
     remote: A2ARemoteConnection, request: Record<string, unknown>,
     actor: { subject: string; display: string }, delegated: boolean, policyRevision: number,
@@ -21060,6 +21078,32 @@ export class AgatStore {
   // A budget lock may wait for another replica to commit its reservation.
   // Its next statement must read the newly committed total.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
+
+  // Take these locks only after DNS and any durable reservations. The caller
+  // verifies current versions and starts the request inside this transaction.
+  withModelHttp(project: string, binding: {id:string;local:boolean;provider:string;model:string},
+    lease: LeasePayload | null, verifyAndStart: () => void) {
+    this.guardedWrite(() => {
+      if (this.db.dialect === "postgresql") {
+        const lock = (sql: string,...values: string[]) => {
+          if (!this.db.prepare(sql+" FOR SHARE").get(...values)) throw new Error("Не удалось подтвердить условия вызова модели");
+        };
+        lock("SELECT id FROM projects WHERE id=?",project);
+        // A registration is locked before the model binding, as on restore.
+        if (binding.provider === "a2a") lock("SELECT id FROM a2a_remotes WHERE project_id=? AND id=?",project,binding.model);
+        lock("SELECT id FROM model_connections WHERE project_id=? AND id=?",project,binding.id);
+        if (lease) {
+          const {stage,run,leaseId} = lease;
+          lock("SELECT id FROM stages WHERE id=? AND run_id=?",stage.id,run.id);
+          lock("SELECT id FROM runs WHERE project_id=? AND id=?",project,run.id);
+          if (!binding.local) lock("SELECT run_id FROM model_approvals WHERE project_id=? AND run_id=?",project,run.id);
+          lock("SELECT id FROM model_calls WHERE project_id=? AND id=?",project,leaseId);
+        }
+      }
+      if (lease) this.runIdentityGuard?.assertRunAllowed(lease.run.id,project);
+      verifyAndStart();
+    },"read_committed");
+  }
 
   // Keep the three directory projections or a connection and its links consistent.
   connectionRead<T>(read: () => T): T { return this.readSnapshot("Connection directory", read); }
