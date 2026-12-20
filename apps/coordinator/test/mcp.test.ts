@@ -196,6 +196,38 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
   });
 
+  it("continues refreshing after a full page of unavailable credentials without sending anonymous requests", async () => {
+    const { store, upstream, gateway } = setup();
+    const brokenScope = String(store.createCredential({ name: "A", type: "api_key", data: { apiKey: "fixture" } }).id);
+    const brokenKey = String(store.createCredential({ name: "B", type: "api_key", data: { apiKey: "fixture" } }).id);
+    const entries = Array.from({ length: 11 }, (_, i) => String(store.createMcpServer({
+      name: "Remote" + i, namespace: "remote" + i, endpoint: "https://service.invalid",
+    }).id));
+    const stale = store.dueMcpServerIds(10);
+    const healthy = entries.find(id => !stale.includes(id))!;
+    for (const [index, id] of stale.entries()) {
+      store.db.prepare("UPDATE mcp_servers SET credential_id = ? WHERE id = ?").run(index % 2 ? brokenScope : brokenKey, id);
+    }
+    store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?").run('{"kind":"project","kind":"project"}', brokenScope);
+    store.db.prepare("UPDATE credentials SET secret_blob = ? WHERE id = ?").run("invalid-envelope", brokenKey);
+    const requests: string[] = [];
+    const list = upstream.listTools.bind(upstream);
+    upstream.tools = [readTool()];
+    upstream.listTools = async server => {
+      requests.push(server.id);
+      return list(server);
+    };
+    await gateway.refreshDueServers();
+    assert.deepEqual(requests, []);
+    assert.equal(store.dueMcpServerIds()[0], healthy);
+    for (const id of stale) {
+      assert.match(String(store.db.prepare("SELECT last_error FROM mcp_servers WHERE id = ?").get(id)!.last_error), /Реквизиты MCP недоступны/);
+    }
+    await gateway.refreshDueServers();
+    assert.deepEqual(requests, [healthy]);
+    assert.equal(store.getMcpServerConnection(healthy)!.catalog.length, 1);
+  });
+
   it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
     for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
       const { store, gateway, upstream } = setup();
@@ -651,7 +683,11 @@ describe("MCP gateway and risk policy", () => {
       namespace: "sdk",
       endpoint: "http://mcp-sdk.test/mcp",
       credentialId: "sdk-credential",
-      credential: { type: "api_key", data: { apiKey: "sdk-secret" } },
+      transport: "http",
+      sandbox: null,
+      credential: { type: "api_key", data: { apiKey: "sdk-secret" },
+        scope: { kind: "project", serverNamespaces: [], toolPatterns: [],
+          risks: ["read", "write", "destructive", "unknown"], allowCatalog: true, expiresAt: null } },
       enabled: true,
       trustAnnotations: true,
       allowInsecureHttp: true,
@@ -1126,6 +1162,108 @@ describe("MCP gateway and risk policy", () => {
       clientCallId: "delayed", arguments: { id: "42" } });
     assert.match(refused.error ?? "", /Истекло время/);
     assert.deepEqual(methods, []);
+  });
+
+  for (const [allowCatalog, final] of [[true, false], [false, false], [true, true], [false, true]] as const) {
+    it(`rechecks the MCP credential at each catalog handoff (authenticated: ${allowCatalog}, final: ${final})`, async t => {
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const { store } = setup();
+      const credential = store.createCredential({ name: "Clock", type: "api_key", data: { apiKey: "local-clock" },
+        scope: { kind: "mcp", serverNamespaces: ["clock"], allowCatalog,
+          expiresAt: new Date(now + 100).toISOString() } });
+      const id = String(store.createMcpServer({ name: "Clock", namespace: "clock", endpoint: "https://service.invalid",
+        credentialId: String(credential.id), trustAnnotations: true }).id);
+      const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+      const gateway = new McpGateway(store,
+        new CoordinatorTelemetry({ enabled: false, serviceName: "clock", exporterEndpoint: "" }),
+        { enabled: true, requestTimeoutSeconds: 2, maxResponseBytes: 65_536, approvalTtlSeconds: 60 }, sdk);
+      const original = globalThis.fetch;
+      restoreFetch = () => { globalThis.fetch = original; };
+      const sent: string[] = [];
+      globalThis.fetch = async (_url, init) => {
+        const { id, method } = JSON.parse(String(init?.body));
+        sent.push(method);
+        assert.equal(new Headers(init?.headers).has("authorization"), allowCatalog);
+        const result = method === "server/discover"
+          ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+            _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } } }
+          : { tools: [readTool("page")], ...(!final && { nextCursor: "next" }) };
+        if (method === "tools/list") t.mock.timers.tick(100);
+        return Response.json({ jsonrpc: "2.0", id, result: {
+          resultType: "complete", ttlMs: 60_000, cacheScope: "private", ...result,
+        } });
+      };
+      await assert.rejects(gateway.syncServer(id), /Scope credentials MCP истёк/);
+      assert.deepEqual(sent, ["server/discover", "tools/list"]);
+      const entry = store.listMcpServers()[0]!;
+      assert.deepEqual(entry.tools, []);
+      assert.match(String(entry.lastError), /Scope credentials MCP истёк/);
+      assert.doesNotMatch(JSON.stringify(store.listEvents()), /local-clock/);
+      await assert.rejects(gateway.syncServer(id), /Scope credentials MCP истёк/);
+      assert.equal(sent.length, 2);
+    });
+  }
+
+  it("checks the key after a delayed dispatch and before an SSE resumption GET", { timeout: 10_000 }, async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store } = setup();
+    const credential = store.createCredential({ name: "Read", type: "api_key", data: { apiKey: "local-read" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], risks: ["read", "write"],
+        expiresAt: new Date(now + 1_000).toISOString() } });
+    const id = String(store.createMcpServer({ name: "Lookup", namespace: "lookup", endpoint: "https://service.invalid",
+      credentialId: String(credential.id), trustAnnotations: true, defaultPolicy: "approval" }).id);
+    const connection = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("lookup", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const methods: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method === "GET") {
+        methods.push("GET");
+        throw new Error("unexpected resume");
+      }
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      if (method === "server/discover") return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } },
+      } });
+      t.mock.timers.tick(1_000);
+      return new Response("retry: 2\nid: first\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
+    };
+    await assert.rejects(sdk.callTool(connection, tool!, { id: "1" }, undefined, undefined, start => {
+      t.mock.timers.tick(1_000);
+      start();
+    }), /Scope credentials MCP истёк/);
+    assert.deepEqual(methods, []);
+    t.mock.timers.setTime(now);
+    await assert.rejects(sdk.callTool(connection, tool!, { id: "1" }), /Scope credentials MCP истёк/);
+    assert.deepEqual(methods, ["server/discover", "tools/call"]);
+
+    // The approved write has left the gateway before access expires. No
+    // reconnect, second submission or automatic stage retry is safe.
+    t.mock.timers.setTime(now);
+    methods.length = 0;
+    store.saveMcpCatalog(id, normalizeCatalogTools("lookup", [{
+      name: "write", inputSchema: { type: "object" }, annotations: { idempotentHint: true },
+    }]), 60_000, "private");
+    const gateway = new McpGateway(store,
+      new CoordinatorTelemetry({ enabled: false, serviceName: "clock", exporterEndpoint: "" }),
+      { enabled: true, requestTimeoutSeconds: 2, maxResponseBytes: 65_536, approvalTtlSeconds: 60 }, sdk);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const request = { nodeId, leaseId: lease.leaseId, publicName: "lookup__write", clientCallId: "one", arguments: {} };
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal(pending.status, "waiting_approval");
+    const outcome = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.result, undefined);
+    assert.equal((await gateway.callLeaseTool(request)).status, "failed");
+    assert.deepEqual(methods, ["server/discover", "tools/call"]);
+    assert.equal(store.listRunMcpActions(lease.run.id, "default")!.actions[0]!.outcome, "unknown");
+    assert.equal(store.failLease(nodeId, lease.leaseId, "Lost observation").retrying, false);
   });
 
   it("stops after a local denial during discovery or resumption without retrying", { timeout: 5_000 }, async () => {
@@ -2768,20 +2906,82 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(allowed.status, "completed");
     assert.equal(upstream.calls.length, 1);
 
-    const server = gateway.listServers("default")[0] as { id: string };
-    gateway.setToolPolicy(server.id, "delete_customer", "allow", "default");
-    const destructive = await gateway.callLeaseTool({
+    const server = gateway.listServers("default")[0]!;
+    gateway.setToolPolicy(String(server.id), "delete_customer", "allow", "default");
+    const tools = gateway.listServers("default")[0]!.tools as { name: string; policy: string; requiredApprovals: number }[];
+    const denied = tools.find(t => t.name === "delete_customer")!;
+    assert.equal(denied.policy, "deny");
+    assert.equal(denied.requiredApprovals, 0);
+    assert.doesNotMatch(JSON.stringify(tools), /scoped-secret|find_\*/);
+    assert.deepEqual(lease.mcpTools.map(tool => tool.publicName), ["scopedcrm__find_customer"]);
+    await assert.rejects(gateway.callLeaseTool({
       nodeId,
       leaseId: lease.leaseId,
       publicName: "scopedcrm__delete_customer",
       clientCallId: "scoped-delete",
       arguments: {},
-    });
-    await gateway.decideCall(destructive.callId, "approve", "default", { subject: "a", display: "a" });
-    const deniedByScope = await gateway.decideCall(destructive.callId, "approve", "default", { subject: "b", display: "b" });
-    assert.equal(deniedByScope.status, "failed");
-    assert.match(deniedByScope.error ?? "", /Scope credentials/);
+    }), /не разрешён/);
+    assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls WHERE client_call_id = 'scoped-delete'").get(), undefined);
     assert.equal(upstream.calls.length, 1);
+  });
+
+  it("checks the tool pattern, current trust and scope expiry before offering a call", async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool("get.x"), readTool("get_x"), readTool("get.xy"),
+      { name: "get.y", inputSchema: { type: "object" }, annotations: { destructiveHint: true } }];
+    const credential = store.createCredential({
+      name: "Restricted", type: "api_key", data: { apiKey: "local-credential" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], toolPatterns: ["g**t.?"], risks: ["read"],
+        allowCatalog: false, expiresAt: new Date(now + 1_000).toISOString() },
+    });
+    const input = { name: "Lookup", namespace: "lookup", endpoint: "https://lookup.invalid",
+      credentialId: String(credential.id), defaultPolicy: "approval" as const, trustAnnotations: true };
+    const server = await gateway.createServer(input, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    assert.deepEqual(lease.mcpTools.map(tool => tool.name), ["get.x"]);
+    const publicName = lease.mcpTools[0]!.publicName;
+    const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName,
+      clientCallId: "pending", arguments: { id: "1" } });
+    assert.equal(pending.status, "waiting_approval");
+    const policies = () => (store.listMcpServers()[0]!.tools as { name: string; policy: string }[])
+      .filter(tool => tool.policy !== "deny").map(tool => tool.name);
+    store.db.prepare("UPDATE mcp_servers SET trust_annotations = 0 WHERE id = ?").run(String(server.id));
+    assert.deepEqual(policies(), []);
+    store.db.prepare("UPDATE mcp_servers SET trust_annotations = 1 WHERE id = ?").run(String(server.id));
+    t.mock.timers.tick(999);
+    assert.deepEqual(policies(), ["get.x"]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(policies(), []);
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "rejected");
+    assert.equal(upstream.calls.length, 0);
+    assert.equal(store.cancelRun(lease.run.id), true);
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools, []);
+  });
+
+  it("does not broaden a damaged credential scope or decrypt a secret to construct the offer", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const id = String(store.createCredential({ name: "Restricted", type: "api_key", data: { apiKey: "example" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], risks: ["read"], toolPatterns: ["find*"] } }).id);
+    await gateway.createServer({ name: "Lookup", namespace: "lookup", endpoint: "https://lookup.invalid",
+      trustAnnotations: true, defaultPolicy: "auto", credentialId: id }, "default");
+    const sql = store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?");
+    const scope = String(store.db.prepare("SELECT scope_json FROM credentials WHERE id = ?").get(id)!.scope_json);
+    for (const raw of ["{", "null", "{}", '{"kind":"mcp"}', scope.replace('"find*"', '"other"'),
+      scope.replace('"lookup"', '"different"'), scope.replace('"risks":["read"]', '"risks":null'),
+      scope.replace('"kind"', '"kind":"project","kind"')]) {
+      sql.run(raw, id);
+      const { lease } = addWorkerAndLease(store);
+      assert.deepEqual(lease.mcpTools, [], raw);
+      assert.equal(store.cancelRun(lease.run.id), true);
+    }
+    sql.run(scope, id);
+    store.db.prepare("UPDATE credentials SET secret_blob = ? WHERE id = ?").run("not-an-envelope", id);
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools.map(tool => tool.name), ["find_customer"]);
+    assert.equal(upstream.calls.length, 0);
   });
 
   it("routes an encrypted WASI profile through the same critical four-eyes policy boundary", async () => {

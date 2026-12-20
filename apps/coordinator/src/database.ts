@@ -124,11 +124,13 @@ import {
   mcpToolRisk,
   normalizeMcpServerInput,
   normalizeMcpServerPatch,
+  mcpScopeRestriction,
   scopedMcpServerCredential,
   type McpApprovalExecution,
   type McpApprovalResult,
   type McpCallRequest,
   type McpDecisionActor,
+  type McpHttpAction,
   type RecordMcpDecision,
   type McpServerConnection,
   type ResolvedMcpLeaseTool,
@@ -1432,6 +1434,19 @@ function normalizeCredentialScope(
     allowCatalog: value.allowCatalog !== false,
     expiresAt,
   };
+}
+
+// Scope defaults apply only to new input. Stored credentials always have
+// the complete, normalized shape, including those backfilled by migration.
+function storedCredentialScope(raw: unknown): CredentialScope | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const value = parseStrictJsonText(raw) as CreateCredentialInput["scope"];
+    const normalized = normalizeCredentialScope(value, undefined, true);
+    return isDeepStrictEqual(value, normalized) ? normalized : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeCredentialInput(input: CreateCredentialInput, currentScope?: CredentialScope): {
@@ -5611,11 +5626,19 @@ export class AgatStore {
       ? this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
       : this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ?").get(id) as Row | undefined;
     if (!row) return null;
+    const scope = storedCredentialScope(row.scope_json);
+    if (!scope || !row.updated_at) throw new McpDiagnosticError("credentialUnavailable");
+    let data: Record<string, string>;
+    try {
+      data = decryptCredential(String(row.secret_blob), this.credentialsKey);
+    } catch {
+      throw new McpDiagnosticError("credentialUnavailable");
+    }
     return {
       type: String(row.type),
       updatedAt: String(row.updated_at),
-      data: decryptCredential(String(row.secret_blob), this.credentialsKey),
-      scope: normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(row.scope_json, { kind: "project" }), undefined, true),
+      data,
+      scope,
     };
   }
 
@@ -5901,6 +5924,7 @@ export class AgatStore {
     const servers = (this.db.prepare(`
       SELECT s.*,
         (SELECT c.updated_at FROM credentials c WHERE c.id = s.credential_id AND c.project_id = s.project_id) AS credential_revision,
+        (SELECT c.scope_json FROM credentials c WHERE c.id = s.credential_id AND c.project_id = s.project_id) AS credential_scope,
         (SELECT COUNT(*) FROM mcp_tool_calls c WHERE c.server_id = s.id) AS total_calls,
         (SELECT COUNT(*) FROM mcp_tool_calls c WHERE c.server_id = s.id AND c.status = 'waiting_approval') AS waiting_calls
       FROM mcp_servers s WHERE s.project_id = ?
@@ -5914,11 +5938,12 @@ export class AgatStore {
       const managedStdio = isManagedStdio(sandbox);
       // A probe made by an older bridge does not attest to this profile.
       const needsProbe = managedStdio && !catalog.length;
+      const scope = row.credential_id == null ? null : storedCredentialScope(row.credential_scope);
       const tools = catalog.map((tool) => {
         const risk = mcpToolRisk(tool.annotations, trustAnnotations);
         const override = policyMap.get(`${String(row.id)}\0${tool.name}`) ?? null;
         const legacyPolicy = effectiveMcpPolicy(defaultPolicy, override, risk);
-        const decision = this.mcpPolicyDecision({
+        let decision = this.mcpPolicyDecision({
           projectId: project,
           namespace: String(row.namespace),
           toolName: tool.name,
@@ -5927,8 +5952,18 @@ export class AgatStore {
           policy: activePolicy,
           emergencyDeny,
         });
+        const credentialIssue = row.credential_id == null ? null
+          : !scope || !row.credential_id || !row.credential_revision || (row.transport !== "http" && scope.kind !== "mcp")
+            ? "credentialUnavailable"
+            : mcpScopeRestriction(scope, String(row.namespace), { name: tool.name, risk });
+        const policyDenied = decision.effect === "deny";
+        if (credentialIssue && !policyDenied) {
+          decision = { ...decision, effect: "deny", approvals: 0,
+            reason: "Проверьте срок и область действия реквизитов MCP для этого инструмента." };
+        }
         return {
           ...tool,
+          ...(credentialIssue && { credentialBlocked: true, credentialIssue, policyDenied }),
           effect: connectorEffect(risk),
           risk,
           legacyPolicy,
@@ -6352,6 +6387,15 @@ export class AgatStore {
     const transport = String(row.transport ?? "http") as McpServerConnection["transport"];
     const { profile: sandbox, consistent } = this.storedMcpProfile(row);
     const catalog = readConnector(row, sandbox, consistent);
+    let credential: McpServerConnection["credential"] = null;
+    if (credentialId) {
+      try { credential = this.credentialData(credentialId, project); }
+      catch (error) {
+        // Preserve the binding and revision for a guarded refresh failure.
+        // Database errors must still propagate.
+        if (!(error instanceof McpDiagnosticError)) throw error;
+      }
+    }
     return {
       id: String(row.id),
       projectId: project,
@@ -6361,7 +6405,8 @@ export class AgatStore {
       endpoint: String(row.endpoint),
       sandbox,
       credentialId,
-      credential: credentialId ? this.credentialData(credentialId, project) : null,
+      credential,
+      ...(row.credential_id != null && !credential && { credentialUnavailable: true }),
       enabled: Number(row.enabled) === 1,
       trustAnnotations: Number(row.trust_annotations) === 1,
       allowInsecureHttp: Number(row.allow_insecure_http) === 1,
@@ -6378,7 +6423,7 @@ export class AgatStore {
 
   // Serialise the handoff of each HTTP request with administrative changes.
   // Handlers may start the request, but must never wait for its response here.
-  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number {
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, action: McpHttpAction, callId?: string): number {
     return this.guardedWrite(() => {
       const revision = requireTransfer(this,server.projectId,"mcp",expected," FOR SHARE");
       this.lockMcpEmergency("read");
@@ -6387,9 +6432,10 @@ export class AgatStore {
       const pg = this.db.dialect === "postgresql";
       // Credentials precede the server, matching key rotation.
       if (server.credentialId) {
-        const credential = this.db.prepare("SELECT updated_at FROM credentials WHERE id=? AND project_id=?" +
+        const credential = this.db.prepare("SELECT updated_at, scope_json FROM credentials WHERE id=? AND project_id=?" +
           (pg ? " FOR SHARE" : "")).get(server.credentialId,server.projectId);
-        if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt) {
+        if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt
+          || !isDeepStrictEqual(storedCredentialScope(credential.scope_json), server.credential.scope)) {
           throw new McpDiagnosticError("rotated");
         }
       }
@@ -6403,7 +6449,19 @@ export class AgatStore {
       // Catalog writes require the exact snapshot. A tool call may span a
       // refresh as long as its pinned contract and approvals are still valid.
       if (callId) this.assertMcpToolCallExecutable(callId);
-      start();
+      if (action === "prepare") return revision;
+      if (typeof action === "function") {
+        // Take the time after the last database wait. The original server
+        // retains its scope even when the catalog is fetched anonymously.
+        if (server.credential) {
+          const issue = mcpScopeRestriction(server.credential.scope, server.namespace);
+          if (issue) throw new McpDiagnosticError(issue);
+        }
+        action();
+      } else {
+        if (callId) throw new McpDiagnosticError("call");
+        this.saveMcpCatalogError(server.id, action.catalogError, server);
+      }
       return revision;
     },"read_committed");
   }
@@ -6557,11 +6615,12 @@ export class AgatStore {
       }>)
         .find((candidate) => candidate.publicName === publicName);
       if (!tool) continue;
-      const server = this.getMcpServerConnection(String(serverDto.id), project);
-      if (!server?.enabled || server.catalogIssue || server.catalogFailed || server.updatedAt !== serverDto.updatedAt) return null;
-      if (server.credentialId && (!server.credential || server.credential.updatedAt !== serverDto.credentialUpdatedAt)) return null;
       const lease = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
       const grant = lease?.leaseId === leaseId ? lease.contracts?.[publicName] : undefined;
+      if (!grant && tool.policy === "deny") return null;
+      const server = this.getMcpServerConnection(String(serverDto.id), project);
+      if (!server?.enabled || server.credentialUnavailable || server.catalogIssue || server.catalogFailed || server.updatedAt !== serverDto.updatedAt) return null;
+      if (server.credentialId && (!server.credential || server.credential.updatedAt !== serverDto.credentialUpdatedAt)) return null;
       const replayBlocked = !allowedReplayTool(stage, tool);
       const permission = server.transport === "http" ? this.mcpHttpPermission(project) : null;
       const pinned = (permission === null || permission?.enabled === true) && !!grant && !replayBlocked && [0, 1, 2].includes(grant.requiredApprovals) &&
@@ -12482,7 +12541,10 @@ export class AgatStore {
     if (!required.length) return { blockers, signatures, notices, blockedTools };
     const servers = this.listMcpServers(project);
     const http = this.mcpHttpPermission(project);
-    type CatalogEntry = McpCatalogTool & { effect: string; nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
+    type CatalogEntry = McpCatalogTool & {
+      effect: string; nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string;
+      credentialIssue?: NonNullable<ReturnType<typeof mcpScopeRestriction>> | "credentialUnavailable"; policyDenied?: boolean;
+    };
     const names = new Set(required);
     const entries = new Map<string, { server: Record<string, unknown>; tool: CatalogEntry }>();
     const connections = new Map<string, McpServerConnection | null>();
@@ -12524,11 +12586,13 @@ export class AgatStore {
         else if (server.transport === "container" && !sandbox.networkPolicyEnforced) add("tool_network_policy", "tools", "для container sandbox не подтверждено применение NetworkPolicy.", "run");
       }
       if (tool.nameConflict) add("tool_ambiguous", "tools", "публичное имя совпадает у нескольких серверов. Измените namespace.");
-      else if (tool.policy === "deny") add("tool_denied", "tools", "действующая policy запрещает вызов.");
+      else if (tool.policyDenied ?? (tool.policy === "deny")) add("tool_denied", "tools", "действующая policy запрещает вызов.");
       if (server.lastError == null && server.transport === "http" && (!server.catalogExpiresAt || String(server.catalogExpiresAt) <= nowIso())) add("tool_catalog", "tools", "обновите недоступный или устаревший каталог.", "run");
       if (tool.policy === "approval") notices.push(`${publicName}: перед действием потребуется согласование (${tool.requiredApprovals}).`);
       try {
-        // Cache only inside this preflight. Even an unreadable connection fails closed for every tool.
+        if (tool.credentialIssue) throw new McpDiagnosticError(tool.credentialIssue);
+        // Only preflight a permitted connection. Unreadable credentials
+        // must still prevent a process from requiring this tool.
         const key = String(server.id);
         if (!connections.has(key)) {
           connections.set(key, null);

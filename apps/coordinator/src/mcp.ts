@@ -4,6 +4,7 @@ import { httpToolDiagnostic, McpDiagnosticError } from "./mcp-diagnostics.js";
 import { assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
+import { globMatches } from "./mcp-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, hasStdioProbe, isManagedStdio, STDIO_PROTOCOL, validateBridge } from "./managed-stdio.js";
 
@@ -41,6 +42,10 @@ import type {
 export { MCP_PROTOCOL_VERSION, publicMcpToolName };
 const MCP_CLIENT_VERSION = "1.7.0";
 
+// Preparation and failure recording may run after credentials expire.
+// Neither can invoke a network callback.
+export type McpHttpAction = "prepare" | { catalogError: string } | (() => void);
+
 export interface McpGatewayOptions {
   enabled: boolean;
   requestTimeoutSeconds: number;
@@ -71,6 +76,7 @@ export interface McpServerConnection {
   catalog: McpCatalogTool[];
   catalogIssue?: string;
   invalidBinding?: boolean;
+  credentialUnavailable?: boolean;
   settingsRevision?: string;
   updatedAt?: string;
   catalogFailed?: boolean;
@@ -154,7 +160,7 @@ export interface McpGatewayStore {
   updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null;
   deleteMcpServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean;
   setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null;
-  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number;
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, action: McpHttpAction, callId?: string): number;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
@@ -376,40 +382,36 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
   return normalized.sort((left, right) => left.publicName.localeCompare(right.publicName));
 }
 
+// Catalog offers must apply the same restrictions as the eventual dispatch.
+// This check only needs scope metadata, never a decrypted credential.
+export function mcpScopeRestriction(
+  scope: CredentialScope,
+  namespace: string,
+  tool?: { name: string; risk: McpToolRisk },
+): "scope" | "namespace" | "riskScope" | "toolScope" | null {
+  if (scope.kind === "project") return null;
+  if (scope.kind !== "mcp" || (scope.expiresAt !== null && !(Date.parse(scope.expiresAt) > Date.now()))) return "scope";
+  if (!scope.serverNamespaces.includes(namespace)) return "namespace";
+  if (tool && !scope.risks.includes(tool.risk)) return "riskScope";
+  if (tool && !scope.toolPatterns.some(pattern => globMatches(pattern, tool.name))) return "toolScope";
+  return null;
+}
+
 export function scopedMcpServerCredential(
   server: McpServerConnection,
   operation: "catalog" | "tool",
   tool?: McpCatalogTool,
 ): McpServerConnection {
+  if (server.credentialUnavailable) throw new McpDiagnosticError("credentialUnavailable");
   if (!server.credential) return server;
-  const scope = server.credential.scope ?? {
-    kind: "project" as const,
-    serverNamespaces: [],
-    toolPatterns: [],
-    risks: ["read", "write", "destructive", "unknown"] as McpToolRisk[],
-    allowCatalog: true,
-    expiresAt: null,
-  };
-  if (scope.kind === "mcp") {
-    if (scope.expiresAt && scope.expiresAt <= new Date().toISOString()) {
-      throw new McpDiagnosticError("scope");
-    }
-    if (!scope.serverNamespaces.includes(server.namespace)) {
-      throw new McpDiagnosticError("namespace");
-    }
-    if (operation === "catalog" && !scope.allowCatalog) return { ...server, credential: null };
-    if (operation === "tool") {
-      if (!tool) throw new Error("Для проверки scope отсутствует MCP tool");
-      const risk = mcpToolRisk(tool.annotations, server.trustAnnotations);
-      if (!scope.risks.includes(risk)) throw new McpDiagnosticError("riskScope");
-      if (!scope.toolPatterns.some((pattern) => {
-        const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-        return new RegExp(`^${escaped}$`).test(tool.name);
-      })) {
-        throw new McpDiagnosticError("toolScope");
-      }
-    }
-  }
+  const scope = server.credential.scope;
+  if (!scope || server.transport !== "http" && scope.kind !== "mcp") throw new McpDiagnosticError("credentials");
+  if (operation === "tool" && !tool) throw new Error("Для проверки scope отсутствует MCP tool");
+  const issue = mcpScopeRestriction(scope, server.namespace, operation === "tool" && tool
+    ? { name: tool.name, risk: mcpToolRisk(tool.annotations, server.trustAnnotations) }
+    : undefined);
+  if (issue) throw new McpDiagnosticError(issue);
+  if (operation === "catalog" && scope.kind === "mcp" && !scope.allowCatalog) return { ...server, credential: null };
   return server;
 }
 
@@ -454,7 +456,7 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
 }
 
 function boundedFetch(maxResponseBytes: number, dispatch: HttpDispatch | undefined,
-  stop: AbortController, checkDeadline: () => void, catalog: boolean): FetchLike {
+  stop: AbortController, checkDeadline: () => void, checkCredential: () => void, catalog: boolean): FetchLike {
   // Discovery has its own byte limit. The following operation shares one
   // limit across all pages and resumption GETs, including overlapping reads.
   const operation = { bytes: 0 };
@@ -470,13 +472,14 @@ function boundedFetch(maxResponseBytes: number, dispatch: HttpDispatch | undefin
     const response = await new Promise<Response>((resolve,reject) => {
       const start = () => {
         // The permission check may have waited for a concurrent edit.
+        checkCredential();
         checkDeadline();
         signal.throwIfAborted();
         void fetch(url,{ ...init,signal,redirect:"error" }).then(resolve,reject);
       };
-      if (!dispatch) return start();
       try {
-        dispatch(start);
+        if (dispatch) dispatch(start);
+        else start();
       } catch (error) {
         // A local denial also ends SSE resumption. Otherwise the SDK
         // retries the GET until the deadline and hides the original cause.
@@ -555,7 +558,8 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     };
     const transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
-      fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline, catalog),
+      fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline,
+        () => scopedMcpServerCredential(server, credentialOperation, tool), catalog),
     });
     // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
     // header declarations. Reject partial results instead of publishing them.
@@ -735,12 +739,13 @@ export class McpGateway {
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
-  private httpDispatch(server: McpServerConnection, startedAt: number, callId?: string, expected?: number): HttpDispatch | undefined {
+  private httpDispatch(server: McpServerConnection, startedAt: number, callId?: string, expected?: number) {
     if (server.transport !== "http") return undefined;
-    const revision = this.store.withMcpHttp(server,expected,() => {},callId);
-    return Object.assign((start: () => void) => {
-      this.store.withMcpHttp(server,revision,start,callId);
+    const revision = this.store.withMcpHttp(server, expected, "prepare", callId);
+    const dispatch: HttpDispatch = Object.assign((start: () => void) => {
+      this.store.withMcpHttp(server, revision, start, callId);
     }, { startedAt });
+    return { revision, dispatch };
   }
 
   async syncServer(id: string, projectId?: string, expected?: {
@@ -759,14 +764,15 @@ export class McpGateway {
         (expected.expectedTransport === "stdio" && (server.transport === "http" || !isManagedStdio(server.sandbox))))) {
       throw new TransferPolicyError("mcp",409,"Настройки MCP изменились. Проверьте адрес сервера заново.");
     }
-    if (server.transport === "http" && server.invalidBinding) {
+    if (server.transport === "http" && (server.invalidBinding || server.credentialUnavailable)) {
       // Record a local failure so a full page of bad settings cannot
       // monopolize refreshDueServers. Never contact this destination.
-      const error = new McpDiagnosticError("connector");
+      const error = new McpDiagnosticError(server.credentialUnavailable ? "credentialUnavailable" : "connector");
       this.store.saveMcpCatalogError(id, error.message, server);
       throw error;
     }
-    const dispatch = this.httpDispatch(server,startedAt,undefined,expected?.expectedPolicyRevision);
+    const http = this.httpDispatch(server, startedAt, undefined, expected?.expectedPolicyRevision);
+    const dispatch = http?.dispatch;
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {
@@ -788,9 +794,9 @@ export class McpGateway {
         ? cause : new McpDiagnosticError("sync");
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
-        const fail = () => this.store.saveMcpCatalogError(id,error instanceof Error ? error.message : "Ошибка синхронизации MCP",server);
-        if (dispatch) dispatch(fail);
-        else fail();
+        const catalogError = error instanceof Error ? error.message : "Ошибка синхронизации MCP";
+        if (http) this.store.withMcpHttp(server, http.revision, { catalogError });
+        else this.store.saveMcpCatalogError(id, catalogError, server);
       }
       throw error;
     }
@@ -854,7 +860,7 @@ export class McpGateway {
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
       requireMcpHttpArguments(execution.server, execution.arguments);
-      const dispatch = this.httpDispatch(execution.server,startedAt,execution.callId);
+      const dispatch = this.httpDispatch(execution.server, startedAt, execution.callId)?.dispatch;
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
       const isolated = execution.server.transport === "wasi" || execution.server.transport === "container";
       // Older sandbox implementations do not identify their checkpoint.

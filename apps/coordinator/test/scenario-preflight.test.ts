@@ -258,7 +258,18 @@ test("required tool catalog, gateway, policies and credential scopes are checked
   const recovery = check(store, id).blockers.find(item => item.code === "tool_catalog:crm__read");
   assert.ok(recovery?.recovery.href.includes("serverId=" + server.id));
   store.saveMcpCatalog(String(server.id), normalizeCatalogTools("crm", [{ name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }]), 60_000, "private");
+  const connection = store.getMcpServerConnection.bind(store);
+  let reads = 0;
+  store.getMcpServerConnection = (...args) => { reads++; return connection(...args); };
+  store.setMcpEmergencyDeny(true, "Test pause", { subject: "admin", display: "Admin" });
+  const both = check(store, id);
+  assert.ok(both.blockers.some(item => item.code === "tool_scope:crm__read"));
+  assert.ok(both.blockers.some(item => item.code === "tool_denied:crm__read"));
+  store.setMcpEmergencyDeny(false, "Test resume", { subject: "admin", display: "Admin" });
   const scope = check(store, id);
+  assert.equal(reads, 0, "scope denial must not open the credential");
+  assert.ok(!scope.blockers.some(item => item.code === "tool_denied:crm__read"));
+  store.getMcpServerConnection = connection;
   assert.ok(scope.blockers.some((item) => item.category === "scopes" && item.recovery.href.includes(`credentials=${credential.id}`)));
   assert.equal(JSON.stringify(scope).includes("never-return-this-secret"), false);
   store.updateCredential(String(credential.id), { name: "CRM", type: "api_key", data: { apiKey: "never-return-this-secret" }, scope: { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["read"], risks: ["read"], allowCatalog: true, expiresAt: null } });

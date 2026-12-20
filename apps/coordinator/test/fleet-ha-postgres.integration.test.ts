@@ -3358,6 +3358,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.getMcpServerConnection(id, project)!.catalogFailed, true);
       first.saveMcpCatalog(id, tools, 60_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.getMcpServerConnection(id, project)!.catalogFailed, false);
+      const liveTool = () => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const [tool] = second.listMcpServers(project)[0]!.tools as { policy: string; credentialBlocked?: boolean }[];
+        assert.ok(tool);
+        return tool;
+      });
+      const scoped = { kind: "mcp" as const, serverNamespaces: ["remote"], toolPatterns: ["read"] };
+      assert.equal(liveTool().policy, "approval");
+      first.updateCredential(credentialId, { ...credential, scope: { ...scoped, risks: ["read"] } }, project);
+      assert.equal(liveTool().policy, "deny");
+      assert.equal(liveTool().credentialBlocked, true);
+      assert.doesNotMatch(JSON.stringify(liveTool()), /toolPatterns|serverNamespaces|fixture/);
+      // This tool has no trusted read annotation, whatever its name says.
+      first.updateCredential(credentialId, { ...credential, scope: { ...scoped, risks: ["unknown"] } }, project);
+      assert.equal(liveTool().policy, "approval");
+      assert.equal(liveTool().credentialBlocked, undefined);
       const beforeRotation = first.getMcpServerConnection(id, project)!;
       assert.deepEqual(beforeRotation.catalog, tools);
       second.updateCredential(credentialId, { ...credential, data: { apiKey: "replacement" } }, project);
@@ -4555,7 +4571,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { close(); }
   });
 
-  it("locks the HTTP MCP permission and destination during handoff on another replica",async () => {
+  it("locks the HTTP MCP permission and destination during handoff on another replica",async t => {
     const project = "mcpgate-" + randomUUID().slice(0,8), credentialsKey = randomUUID();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-mcp-gate-"));
     const open = (side:string) => new AgatStore(":postgresql:",{...storeOptions(project+side,dir),credentialsKey});
@@ -4601,7 +4617,31 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(send(2),2);
       second.updateCredential(credentialId,{...key,data:{apiKey:"rotated"}},project);
       assert.throws(()=>send(2),/изменён/);
+      const until = Date.now() + 60_000;
+      second.updateCredential(credentialId, { ...key, scope: { kind: "mcp", serverNamespaces: ["contacts"],
+        allowCatalog: true, expiresAt: new Date(until).toISOString() } }, project);
       const changed = first.getMcpServerConnection(id,project)!;
+      // Change only the metadata, as in a damaged or restored row carrying
+      // its former revision. A stale credential snapshot must not be used.
+      const scope = String(second.db.prepare("SELECT scope_json FROM credentials WHERE id = ?").get(credentialId)!.scope_json);
+      const setScope = (text: string) => second.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?").run(text, credentialId);
+      setScope(scope.replace('"allowCatalog":true', '"allowCatalog":false'));
+      assert.throws(() => first.withMcpHttp(changed, 2, () => { sent++; }), /изменён/);
+      setScope(scope);
+      let instant = until - 1;
+      const clock = t.mock.method(Date, "now", () => instant);
+      try {
+        assert.equal(first.withMcpHttp(changed, 2, "prepare"), 2);
+        first.db.prepare = sql => {
+          if (sql.includes("FROM mcp_servers") && sql.includes("FOR NO KEY UPDATE")) instant = until;
+          return prepare(sql);
+        };
+        assert.throws(() => first.withMcpHttp(changed, 2, () => { sent++; }), /Scope credentials MCP истёк/);
+        assert.equal(instant, until);
+      } finally {
+        first.db.prepare = prepare;
+        clock.mock.restore();
+      }
       second.updateMcpServer(id,{enabled:false},project);
       assert.throws(()=>first.withMcpHttp(changed,2,()=>{sent++;}),/изменён/);
       assert.equal(sent,2);
