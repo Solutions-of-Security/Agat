@@ -272,6 +272,7 @@ export interface TelegramWebhookInfo {
   pendingUpdateCount: number;
   lastErrorAt: number | null;
   lastSynchronizationErrorAt: number | null;
+  webhookVersion?: string;
 }
 
 function optionalUnixSeconds(value: unknown) {
@@ -294,7 +295,7 @@ function validWebhookFields(info: ObjectRecord) {
 }
 
 export async function checkWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
-  post = postJson, dispatch?: ChatDispatch): Promise<TelegramWebhookInfo> {
+  post = postJson, dispatch?: ChatDispatch, controlVersion?: string): Promise<TelegramWebhookInfo> {
   const expected = webhookUrl(origin);
   try {
     const response = await post(`https://api.telegram.org/bot${bot.token}/getWebhookInfo`, "{}", {}, beforeSend, dispatch);
@@ -310,6 +311,13 @@ export async function checkWebhook(bot: TelegramBot, origin: string, beforeSend:
           : settings ? "matches" : "other-settings",
         pendingUpdateCount: pending, lastErrorAt: optionalUnixSeconds(info.last_error_date),
         lastSynchronizationErrorAt: optionalUnixSeconds(info.last_synchronization_error_date),
+        // Delivery counters, errors and the resolved IP may change independently.
+        // Bind the local review to the actual destination and settings, including
+        // changes within the same "other-settings" category.
+        ...(controlVersion && { webhookVersion: createHmac("sha256", bot.secret).update(JSON.stringify([
+          "agat.telegram-webhook.v1", controlVersion, info.url, info.has_custom_certificate,
+          info.max_connections, info.allowed_updates,
+        ])).digest("hex") }),
       };
     }
   } catch { /* The response, including URLs, error messages and IPs, stays private. */ }

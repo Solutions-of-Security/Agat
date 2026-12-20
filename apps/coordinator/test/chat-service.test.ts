@@ -2539,7 +2539,7 @@ test("webhook administration accepts only the installation administrator and fix
         assert.equal((await post(action, undefined, input)).status, 400);
       }
     }
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     for (const action of ["register", "check"]) {
       const result = await post(action);
       assert.equal(result.status, 200);
@@ -2566,6 +2566,25 @@ test("webhook administration accepts only the installation administrator and fix
     assert.equal((await post("enable", undefined, { controlVersion: paused.controlVersion })).status, 200);
     assert.equal((await send()).status, 200);
     assert.deepEqual(calls, ["/bot" + token + "/setWebhook", "/bot" + token + "/getWebhookInfo"]);
+    calls.length = 0;
+    const { controlVersion } = await (await post("control")).json();
+    const other = key(["*"], ["admin", "read"]);
+    assert.equal((await post("check", other, { controlVersion })).status, 409);
+    const reviewed = await post("check", undefined, { controlVersion });
+    assert.equal(reviewed.status, 200);
+    assert.equal(reviewed.headers.get("cache-control"), "no-store");
+    const info = await reviewed.json();
+    const { webhookVersion } = info;
+    assert.match(webhookVersion, /^[0-9a-f]{64}$/);
+    const binding = { installationId: "123456", controlVersion, webhookVersion };
+    assert.deepEqual(info, { ...expectedInfo, ...binding });
+    const request = { controlVersion, webhookVersion };
+    assert.equal((await post("register", other, request)).status, 409);
+    const registered = await post("register", undefined, request);
+    assert.equal(registered.status, 200);
+    assert.deepEqual(await registered.json(), { registered: true, ...binding });
+    assert.equal((await post("register", undefined, request)).status, 409);
+    assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo", "setWebhook"]);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
@@ -3083,5 +3102,126 @@ for (const failure of ["ignored", "commit"] as const) {
     const after = await control.read();
     assert.equal(after.enabled, false);
     assert.equal("webhookBusy" in after, false);
+  });
+}
+
+async function webhookReview(control: ReturnType<typeof localBot>) {
+  const { controlVersion } = await control.read();
+  const result = await control.post("check", { controlVersion }) as {
+    controlVersion: string; installationId: string; configuration: string; webhookVersion: string;
+  };
+  assert.equal(result.controlVersion, controlVersion);
+  assert.equal(result.installationId, "123456");
+  assert.match(result.webhookVersion, /^[0-9a-f]{64}$/);
+  const receipt = { controlVersion, webhookVersion: result.webhookVersion, installationId: "123456" };
+  return { data: { controlVersion, webhookVersion: result.webhookVersion }, receipt, result };
+}
+
+for (const op of ["register", "unregister"]) {
+  for (const initial of ["matches", "other-settings", "absent"] as const) {
+    test("a reviewed webhook " + op + " checks destination and keeps pending updates from " + initial, async t => {
+      const f = fixture(t);
+      const control = localBot(f);
+      if (op === "unregister") await control.disable();
+      const info = { ...hookInfo, max_connections: initial === "other-settings" ? 5 : 1,
+        url: initial === "absent" ? "" : hookInfo.url };
+      const calls = telegramStub(t, route => ({ ok: true, result: route.endsWith("getWebhookInfo") ? { ...info } : true }));
+      const { data, receipt, result } = await webhookReview(control);
+      assert.equal(result.configuration, initial);
+      info.pending_update_count++;
+      info.last_error_date++;
+      info.ip_address = "192.0.2.49";
+      const remove = op === "unregister";
+      const request = { ...data, ...(remove && { confirmRemove: true }) };
+      const response = await control.post(op, request);
+      assert.deepEqual(response, { ...receipt, registered: !remove, ...(remove && { removed: initial !== "absent" }) });
+      assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo",
+        ...(remove ? initial === "absent" ? [] : ["deleteWebhook"] : ["setWebhook"])]);
+      await assert.rejects(control.post(op, request), { status: 409 });
+    });
+  }
+
+  for (const change of ["destination", "connections", "certificate", "updates", "foreign", "tampered", "disappeared", "error"]) {
+    test("a reviewed webhook " + op + " stops before changing registration after " + change, async t => {
+      const f = fixture(t);
+      const control = localBot(f);
+      if (op === "unregister") await control.disable();
+      const info = { ...hookInfo, max_connections: 3,
+        url: change === "foreign" ? "https://another.invalid/" + secret : hookInfo.url };
+      let failed = false;
+      const calls = telegramStub(t, () => failed ? { ok: false, description: secret } : { ok: true, result: { ...info } });
+      const { data, result } = await webhookReview(control);
+      assert.equal(result.configuration, change === "foreign" ? "other-address" : "other-settings");
+      assert.ok(!JSON.stringify(result).includes(secret));
+      if (change === "destination") info.url = "https://new.invalid";
+      if (change === "disappeared") info.url = "";
+      if (change === "connections") info.max_connections++;
+      if (change === "certificate") info.has_custom_certificate = true;
+      if (change === "updates") info.allowed_updates = ["message", "poll"];
+      if (change === "tampered") data.webhookVersion = "0".repeat(64);
+      if (change === "error") failed = true;
+      await assert.rejects(control.post(op, { ...data, ...(op === "unregister" && { confirmRemove: true }) }),
+        (error: ChatError) => error.status === (failed ? 502 : 409) && !error.message.includes(secret));
+      assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo"]);
+      assert.equal((await control.read()).enabled, op === "register");
+    });
+  }
+}
+
+test("a webhook review requires matching local and remote versions, a fixed address and a live snapshot", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: hookInfo }));
+  const { data } = await webhookReview(control);
+  for (const bad of [{ webhookVersion: data.webhookVersion }, { ...data, webhookVersion: "" },
+    { ...data, webhookVersion: null }, { ...data, webhookVersion: data.webhookVersion + "0" },
+    { ...data, url: "https://other.invalid" }, { ...data, confirmRemove: true }]) {
+    await assert.rejects(control.post("register", bad), { status: 400 });
+  }
+  await assert.rejects(control.post("check", data), { status: 400 });
+  await assert.rejects(control.post("unregister", data), { status: 400 });
+  await assert.rejects(control.post("unregister", { ...data, confirmRemove: true }), { status: 409 });
+  f.advance(900_000);
+  await assert.rejects(control.post("check", { controlVersion: data.controlVersion }), { status: 409 });
+  await assert.rejects(control.post("register", data), { status: 409 });
+  assert.equal(calls.length, 1);
+});
+
+test("a reviewed webhook version cannot be paired with another valid local preview", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: hookInfo }));
+  const { data } = await webhookReview(control);
+  f.advance(500);
+  const fresh = await control.read();
+  assert.notEqual(data.controlVersion, fresh.controlVersion);
+  await assert.rejects(control.post("register", { ...data, controlVersion: fresh.controlVersion }), { status: 409 });
+  assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo"]);
+});
+
+for (const phase of ["check-receipt", "register-preflight", "register-dispatch"]) {
+  test("a changed local conversation set stops the reviewed webhook at " + phase, async t => {
+    const f = fixture(t);
+    await f.create({ bindingId: f.binding.id });
+    const control = localBot(f);
+    const close = () => f.store.db.prepare("UPDATE chat_sessions SET closed=1 WHERE binding=?").run(f.binding.id);
+    let replies = 0;
+    let lookups = 0;
+    const calls = telegramStub(t, () => {
+      replies++;
+      if ((phase === "check-receipt" && replies === 1) || (phase === "register-preflight" && replies === 2)) close();
+      return { ok: true, result: hookInfo };
+    }, () => {
+      lookups++;
+      if (phase === "register-dispatch" && lookups === 3) close();
+    });
+    if (phase === "check-receipt") {
+      await assert.rejects(webhookReview(control), { status: 409 });
+    } else {
+      const { data } = await webhookReview(control);
+      await assert.rejects(control.post("register", data), { status: 409 });
+    }
+    assert.equal((await control.read()).openConversations, 0);
+    assert.ok(calls.every(call => call.endsWith("/getWebhookInfo")));
   });
 }
