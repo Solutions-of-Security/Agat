@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import type { Tool } from "@modelcontextprotocol/client";
 
+import { AuthenticationError } from "../src/auth.js";
 import { AgatStore, McpCallConflict, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 import {
   McpGateway,
@@ -19,7 +20,8 @@ import { encryptCredential } from "../src/credentials.js";
 import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
-import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
+import { KubernetesSandboxExecutor, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
+import type { KubernetesTransport } from "../src/local-workers.js";
 
 const stores: AgatStore[] = [];
 const temporaryFiles: string[] = [];
@@ -2294,6 +2296,115 @@ describe("MCP gateway and risk policy", () => {
     const blocked = store.listEvents().find(e => e.type === "mcp.call.execution_blocked" && e.data?.callId === pending.callId);
     assert.match(String(blocked?.data?.reason), /повторе доступны только инструменты MCP для чтения/);
   });
+
+  for (const transport of ["wasi", "container"] as const) {
+    for (const when of ["before", "submitted", "log", "cleanup"] as const) {
+      it(`tracks uncertain ${transport} writes only after submission (revocation point: ${when})`, async () => {
+        const { store } = setup();
+        const tool = { name: "persist", inputSchema: { type: "object" }, annotations: { idempotentHint: true } };
+        const sandbox = { tool, ...(transport === "container" ? {
+          image: "example.invalid/app@sha256:" + "a".repeat(64), command: ["/opt/tool"],
+        } : { moduleBase64: "AGFzbQEAAAA=" }) };
+        const id = String(store.createMcpServer({ name: "Local", namespace: "local", transport, sandbox, defaultPolicy: "approval" }).id);
+        const requests: string[] = [];
+        const revoke = () => store.updateMcpServer(id, { enabled: false });
+        const api: KubernetesTransport = {
+          async request<T>(method: string, path: string): Promise<T> {
+            requests.push(method + " " + path);
+            if (method === "POST" && path.endsWith("/networkpolicies") && when === "before") revoke();
+            if (method === "POST" && path.endsWith("/jobs") && when === "submitted") revoke();
+            if (method === "GET" && path.includes("/jobs/")) return { status: { succeeded: 1 } } as T;
+            if (method === "GET" && path.includes("/pods?")) return { items: requests.some(r => r.startsWith("DELETE"))
+              ? [] : [{ metadata: { name: "task" } }] } as T;
+            if (method === "GET" && path.includes("/log?")) {
+              if (when === "log") revoke();
+              return { content: [{ type: "text", text: "private late reply" }] } as T;
+            }
+            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") revoke();
+            return {} as T;
+          },
+        };
+        const executor = new KubernetesSandboxExecutor({ enabled: true, namespace: "isolated", wasiImage: "test",
+          runtimeClass: "gvisor", networkPolicyEnforced: true }, api, async () => undefined);
+        const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+        const gateway = new McpGateway(store, telemetry, {
+          enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100000, approvalTtlSeconds: 300,
+        }, undefined, executor);
+        const { nodeId, lease } = addWorkerAndLease(store);
+        const request = { nodeId, leaseId: lease.leaseId, publicName: "local__persist", clientCallId: "one", arguments: {} };
+        const pending = await gateway.callLeaseTool(request);
+        assert.equal(pending.status, "waiting_approval");
+        const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        const sent = when !== "before";
+        assert.equal(requests.filter(r => r.startsWith("POST") && r.endsWith("/jobs")).length, sent ? 1 : 0);
+        assert.equal(requests.filter(r => r.startsWith("DELETE")).length, sent ? 3 : 2);
+        assert.equal(result.status, sent ? "failed" : "rejected");
+        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, result.status);
+        assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId)!.result_blob, null);
+        const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
+        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply/);
+        assert.equal(events.filter(e => e.type === "mcp.call.failed").length, sent ? 1 : 0);
+        assert.equal(events.filter(e => e.type === "mcp.call.execution_blocked").length, sent ? 0 : 1);
+        const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
+        assert.deepEqual(actions.map(action => [action.callId, action.outcome]), sent ? [[pending.callId, "unknown"]] : []);
+        if (sent) {
+          assert.match(result.error ?? "", /неизвестен/);
+          assert.equal(store.failLease(nodeId, lease.leaseId, "worker stopped").retrying, false);
+        }
+      });
+    }
+  }
+
+  for (const mode of ["legacy", "regress", "before", "after"] as const) {
+    it(`preserves the dispatch boundary for isolated execution checks (${mode})`, async () => {
+      const { store } = setup();
+      const id = String(store.createMcpServer({
+        name: "Local", namespace: "local", transport: "wasi", defaultPolicy: "approval",
+        sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name: "store", inputSchema: { type: "object" } } },
+      }).id);
+      let rejectedDuringRequest = false;
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      telemetry.withMcpRequest = async (_input, execute) => {
+        try { return await execute(); }
+        catch (error) {
+          rejectedDuringRequest = true;
+          throw error;
+        }
+      };
+      const sandbox: SandboxExecutor = {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "test",
+          wasiImage: "fixture", runtimeClass: "gvisor", networkPolicyEnforced: true }),
+        async execute(input) {
+          if (mode === "regress") input.assertAllowed("submitted");
+          if (mode === "legacy" || mode === "regress") {
+            store.updateMcpServer(id, { enabled: false });
+            if (mode === "legacy") input.assertAllowed();
+            else input.assertAllowed("before-submit");
+          } else {
+            store.setRunIdentityGuard({
+              bindRun() {}, runAudit() { return undefined; },
+              assertRunAllowed() { throw new AuthenticationError(403, "private identity details"); },
+            });
+            if (mode === "before") input.assertAllowed("before-submit");
+          }
+          return { content: [{ type: "text", text: "late reply" }] };
+        },
+      };
+      const gateway = new McpGateway(store, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100000, approvalTtlSeconds: 300,
+      }, undefined, sandbox);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "local__store",
+        clientCallId: "guard", arguments: {} });
+      const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+      store.setRunIdentityGuard(undefined);
+      assert.equal(rejectedDuringRequest, true);
+      assert.equal(result.status, mode === "before" ? "rejected" : "failed");
+      assert.doesNotMatch(JSON.stringify([result, store.listEvents()]), /private identity details|late reply/);
+      const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
+      assert.deepEqual(actions.map(a => a.outcome), mode === "before" ? [] : ["unknown"]);
+    });
+  }
 
   it("disables stage retry after a non-read MCP call with an uncertain side effect", async () => {
     const { store, upstream, gateway } = setup();

@@ -19,6 +19,8 @@ import type { CoordinatorTelemetry } from "./telemetry.js";
 import {
   normalizeSandboxProfile,
   sandboxCatalogTool,
+  type McpExecutionCheck,
+  type McpExecutionPhase,
   type SandboxExecutor,
   type SandboxSnapshot,
 } from "./sandbox.js";
@@ -178,7 +180,7 @@ export interface McpGatewayStore {
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
   completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
   failMcpToolCall(callId: string, message: string): void;
-  assertMcpToolCallExecutable(callId: string): void;
+  assertMcpToolCallExecutable(callId: string, phase?: McpExecutionPhase): void;
 }
 
 export interface McpCatalogResult {
@@ -195,7 +197,7 @@ export interface McpUpstreamClient {
     server: McpServerConnection,
     tool: McpCatalogTool,
     argumentsValue: Record<string, unknown>,
-    assertAllowed?: () => void,
+    assertAllowed?: McpExecutionCheck,
     callId?: string,
     dispatch?: HttpDispatch,
   ): Promise<unknown>;
@@ -639,7 +641,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     server: McpServerConnection,
     tool: McpCatalogTool,
     argumentsValue: Record<string, unknown>,
-    assertAllowed?: () => void,
+    assertAllowed?: McpExecutionCheck,
     callId?: string,
     dispatch?: HttpDispatch,
   ): Promise<CallToolResult> {
@@ -854,6 +856,14 @@ export class McpGateway {
       requireMcpHttpArguments(execution.server, execution.arguments);
       const dispatch = this.httpDispatch(execution.server,startedAt,execution.callId);
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
+      const isolated = execution.server.transport === "wasi" || execution.server.transport === "container";
+      // Older sandbox implementations do not identify their checkpoint.
+      // Treat a check from inside such an executor as possibly dispatched.
+      let submitted = false;
+      const check: McpExecutionCheck = (phase = isolated ? "submitted" : "before-submit") => {
+        submitted ||= phase === "submitted";
+        this.store.assertMcpToolCallExecutable(execution.callId, submitted ? "submitted" : "before-submit");
+      };
       const result = await this.telemetry.withMcpRequest({
         serverName: execution.server.name,
         toolName: execution.publicName,
@@ -868,10 +878,14 @@ export class McpGateway {
         traceparent: execution.traceparent,
       }, async () => {
         try {
-          return await this.upstream.callTool(
+          const response = await this.upstream.callTool(
             scopedServer, execution.tool, execution.arguments,
-            () => this.store.assertMcpToolCallExecutable(execution.callId), execution.callId, dispatch,
+            check, execution.callId, dispatch,
           );
+          // Reading logs and cleanup may outlive the last poll. Include
+          // this check in the reported outcome of the adapter request.
+          if (isolated) check("submitted");
+          return response;
         } catch (error) {
           if ((execution.server.transport ?? "http") !== "http") throw error;
           // Telemetry observes both the name and the message. Never forward

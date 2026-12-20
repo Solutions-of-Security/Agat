@@ -4362,6 +4362,68 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  function isolatedMcpLease() {
+    const project = "mcp-job-" + randomUUID().slice(0, 8);
+    const credentialsKey = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-mcp-job-"));
+    const open = (side: string) => new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+    const first = open("-a"), second = open("-b");
+    let workerId: string | undefined;
+    const close = () => {
+      if (workerId) first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      second.close();
+      first.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    };
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const id = String(first.createMcpServer({ name: "Storage", namespace: "storage",
+        transport: "container", defaultPolicy: "approval", sandbox: {
+          image: "example.invalid/tool@sha256:" + "a".repeat(64), command: ["/opt/tool"],
+          tool: { name: "store", inputSchema: { type: "object" }, annotations: { idempotentHint: true } },
+        } }, project).id);
+      const agent = first.createAgent({ name: "Storage", role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      first.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+      const lease = first.leaseNext(worker.id)!;
+      const begin = () => {
+        const { call } = first.beginMcpToolCall({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "storage__store",
+          clientCallId: randomUUID(), arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60 })!;
+        assert.equal(call.status, "waiting_approval");
+        assert.ok(second.approveMcpToolCall(call.callId, project, "reviewer", 60)!.execution);
+        return call.callId;
+      };
+      return { first, second, project, id, nodeId: worker.id, lease, begin, close };
+    } catch (error) {
+      close();
+      throw error;
+    }
+  }
+
+  it("preserves uncertain MCP outcomes across revocation and cancellation on separate replicas", () => {
+    const { first, second, project, id, nodeId, lease, begin, close } = isolatedMcpLease();
+    try {
+      const cancelled = begin(), sent = begin(), unsent = begin();
+      second.updateMcpServer(id, { enabled: false }, project);
+      assert.equal(second.cancelMcpToolCallForLease(nodeId, lease.leaseId, cancelled)?.status, "expired");
+      for (const call of [cancelled, sent]) assert.throws(() => first.assertMcpToolCallExecutable(call, "submitted"));
+      assert.throws(() => first.assertMcpToolCallExecutable(unsent, "before-submit"));
+      // A later cleanup failure or cancellation must not replace the first terminal state.
+      first.failMcpToolCall(cancelled, "cleanup");
+      assert.equal(second.cancelMcpToolCallForLease(nodeId, lease.leaseId, sent)?.status, "failed");
+      assert.equal(second.getMcpToolCallForLease(nodeId, lease.leaseId, cancelled)?.status, "expired");
+      assert.equal(second.getMcpToolCallForLease(nodeId, lease.leaseId, unsent)?.status, "rejected");
+      const actions = second.listRunMcpActions(lease.run.id, project)!.actions;
+      assert.equal(actions.length, 2);
+      assert.deepEqual(new Set(actions.map(action => action.callId)), new Set([cancelled, sent]));
+      assert.ok(actions.every(action => action.outcome === "unknown"));
+      assert.equal(first.failLease(nodeId, lease.leaseId, "worker stopped").retrying, false);
+    } finally { close(); }
+  });
+
   it("locks the HTTP MCP permission and destination during handoff on another replica",async () => {
     const project = "mcpgate-" + randomUUID().slice(0,8), credentialsKey = randomUUID();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-mcp-gate-"));

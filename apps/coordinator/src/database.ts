@@ -134,7 +134,7 @@ import {
   type ResolvedMcpLeaseTool,
   type StoredMcpCall,
 } from "./mcp.js";
-import { sandboxSummary } from "./sandbox.js";
+import { type McpExecutionPhase, sandboxSummary } from "./sandbox.js";
 import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier, STDIO_PROTOCOL } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
@@ -7117,11 +7117,19 @@ export class AgatStore {
     });
   }
 
-  assertMcpToolCallExecutable(callId: string): void {
+  assertMcpToolCallExecutable(callId: string, phase: McpExecutionPhase = "before-submit"): void {
     const row = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
       .get(callId) as Row | undefined;
     if (!row) throw new Error("MCP-вызов больше не разрешён к выполнению");
-    const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    let current: ReturnType<AgatStore["currentMcpLeaseTool"]>;
+    try {
+      current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    } catch (error) {
+      // An initiator's local authorization can expire during preparation.
+      // Apply the same dispatch boundary without recording identity details.
+      if ((row.transport !== "wasi" && row.transport !== "container") || !(error instanceof AuthenticationError)) throw error;
+      current = null;
+    }
     const resolved = current?.pinned ? current.resolved : null;
     const approvalCount = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM mcp_tool_call_approvals WHERE call_id = ? AND decision = 'approve'
@@ -7155,6 +7163,13 @@ export class AgatStore {
       throw new Error("Окно исполнения или аренда MCP-вызова истекли");
     }
     if (!reason) return;
+    if (phase === "submitted") {
+      // A failed observation of an already submitted job must stay in
+      // reconciliation and block automatic retries of possible writes.
+      const message = "После отправки задания MCP доступ отозван. Результат выполнения неизвестен.";
+      this.failMcpToolCall(callId, message);
+      throw new Error(message);
+    }
     this.transaction(() => {
       const timestamp = nowIso();
       const changed = this.db.prepare(`

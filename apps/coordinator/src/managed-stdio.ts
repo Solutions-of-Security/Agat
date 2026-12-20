@@ -1,7 +1,7 @@
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
-import type { SandboxExecutor } from "./sandbox.js";
+import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
 
 // This is an explicit, pinned OCI entrypoint. The coordinator never spawns
 // a host process or forwards a caller-selected command to the bridge.
@@ -64,12 +64,12 @@ export async function executeBridge(
   profile: McpSandboxProfile,
   callId: string,
   operation: BridgeOperation,
-  assertAllowed: () => void,
+  assertAllowed: McpExecutionCheck,
   maxResponseBytes: number,
 ): Promise<unknown> {
   const state = sandbox.snapshot();
   if (!state.available || !state.networkPolicyEnforced) throw new Error("MCP STDIO требует доступный OCI executor и проверенный NetworkPolicy");
-  assertAllowed();
+  assertAllowed("before-submit");
   const validate = validateBridge(profile, null);
   if (operation.mode === "call" && !validate(operation.args)) throw new Error("Аргументы MCP STDIO не соответствуют схеме");
   const result = await sandbox.execute({
@@ -79,7 +79,7 @@ export async function executeBridge(
       timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args } : {}),
     },
   });
-  assertAllowed();
+  assertAllowed("submitted");
   if (!result || typeof result !== "object") throw new Error("Нет результата MCP STDIO");
   const record = result as Record<string, unknown>;
   if (operation.mode === "catalog") {

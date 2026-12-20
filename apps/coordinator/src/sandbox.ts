@@ -54,6 +54,11 @@ export interface SandboxSnapshot {
   networkPolicyEnforced: boolean;
 }
 
+// Once a Job has been handed off, a new denial can stop observation
+// but can no longer prove the tool did not run.
+export type McpExecutionPhase = "before-submit" | "submitted";
+export type McpExecutionCheck = (phase?: McpExecutionPhase) => void;
+
 export interface SandboxExecution {
   callId: string;
   transport: Exclude<McpTransport, "http">;
@@ -61,7 +66,7 @@ export interface SandboxExecution {
   arguments: Record<string, unknown>;
   credential: null | { type: string; data: Record<string, string> };
   maxResponseBytes: number;
-  assertAllowed: () => void;
+  assertAllowed: McpExecutionCheck;
 }
 
 export interface SandboxExecutor {
@@ -413,7 +418,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     if (input.transport === "container" && !this.options.networkPolicyEnforced) {
       throw new Error("Container sandbox заблокирован: CNI enforcement NetworkPolicy не подтверждён оператором");
     }
-    input.assertAllowed();
+    input.assertAllowed("before-submit");
     const name = resourceName(input.callId);
     const namespace = encodeURIComponent(this.options.namespace);
     const secretPath = `/api/v1/namespaces/${namespace}/secrets`;
@@ -430,14 +435,14 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       const networkPolicy = buildSandboxNetworkPolicy(input, this.options.namespace);
       policyMayExist = true;
       await this.transport.request("POST", networkPolicyPath, networkPolicy);
-      input.assertAllowed();
+      input.assertAllowed("before-submit");
       const jobSpec = buildSandboxJob(input, this.options);
       jobMayExist = true;
       await this.transport.request("POST", jobPath, jobSpec);
       const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
       let succeeded = false;
       while (Date.now() < deadline) {
-        input.assertAllowed();
+        input.assertAllowed("submitted");
         const job = await this.transport.request<JobStatus>("GET", `${jobPath}/${encodeURIComponent(name)}`);
         if ((job.status?.succeeded ?? 0) > 0) {
           jobTerminal = true;
@@ -452,7 +457,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
         await this.wait(200);
       }
       if (!succeeded) throw new Error("Sandbox Job не завершился в установленный срок");
-      input.assertAllowed();
+      input.assertAllowed("submitted");
       const pods = await this.transport.request<PodList>(
         "GET",
         `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`,
