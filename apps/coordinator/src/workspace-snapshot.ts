@@ -42,6 +42,8 @@ const limits = {
   maxFiles: 128, maxEdits: 8, maxEditCharacters: 65536,
 };
 
+export { limits as workspaceLimits, pathAllowed as workspacePathAllowed };
+
 const pathSchema = { type: "string", pattern: "^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$" };
 const editsSchema = {
   type: "array", minItems: 1, maxItems: limits.maxEdits, items: {

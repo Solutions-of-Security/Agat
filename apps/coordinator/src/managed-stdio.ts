@@ -3,6 +3,7 @@ import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
 import { matchesEditedSize, validWorkspaceSnapshot, workspaceProfileKey } from "./workspace-snapshot.js";
+import { matchesWorkspacePatch } from "./workspace-patch.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
 import type { McpExecutionCheck, SandboxExecution, SandboxExecutor } from "./sandbox.js";
 
@@ -127,7 +128,7 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
       && Object.hasOwn(changes, edit.path) && typeof edit.beforeSha256 === "string" && /^[a-f0-9]{64}$/.test(edit.beforeSha256)
       && changes[edit.path]?.beforeSha256 === edit.beforeSha256
       && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))
-    || !matchesEditedSize(data, edits)) {
+    || !matchesEditedSize(data, edits) || !matchesWorkspacePatch(data, edits)) {
     throw new Error(isolatedCallText.edits);
   }
   return data;

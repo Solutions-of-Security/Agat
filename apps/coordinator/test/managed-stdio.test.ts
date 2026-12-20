@@ -538,6 +538,86 @@ const sizedSnapshot = {
 const sizedEvidence = { ...evidence, snapshot: sizedSnapshot, snapshotSha256: sizedVersion, invalidUtf8: false, workspaceBytes: 22 };
 const sizedArgs = { ...args, snapshotSha256: sizedVersion };
 
+test("recomputing the patch hash cannot substitute paths, ranges, bytes or file contents", () => {
+  for (const changed of [
+    patch.replace("a/demo.py", "a/other.py"), patch.replace("b/demo.py", "b/other.py"),
+    patch.replace("-a\n", "-z\n"), patch.replace("+b\n", "+z\n"),
+    patch.replace("-1 ", "-2 "), patch.replace("+1 ", "+2 "), patch.replace("-1 ", "-0 "),
+    patch.replace("+1 ", "+1,1 "), patch.replace("-1 ", "-1,2 "), patch.replace("+1 ", "+1,2 "),
+    patch.slice(0, -1), patch.replaceAll("\n", "\r\n"), patch + "\n", patch + patch,
+    patch.slice(0, patch.indexOf("@@")), patch + "@@ -2 +2 @@\n-z\n+z\n",
+    patch.replace("-a\n+b\n", " b\n"), patch.replace("+b\n", "+b\0\n"),
+  ]) {
+    const fields = { patch: changed, patchSha256: sha(changed) };
+    for (const [report, request] of [[evidence, args], [versionedEvidence, versionedArgs], [sizedEvidence, sizedArgs]] as const) {
+      assert.throws(() => checkedWorkspaceEvidence(textResult({ ...report, ...fields }), request), /патч/);
+    }
+    const failed = { ...sizedEvidence, ...fields, passed: false, exitCode: 1 };
+    assert.throws(() => checkedWorkspaceEvidence(textResult(failed, true), sizedArgs), /патч/);
+  }
+});
+
+test("Python splits hunks after six common lines and emits removals before additions", () => {
+  const check = (count: number, reversed = false) => {
+    const original = "a\n" + "x\n".repeat(count) + "c\n";
+    const text = "b\n" + "x\n".repeat(count) + "d\n";
+    const patch = "--- a/demo.py\n+++ b/demo.py\n@@ -1," + (count + 2) + " +1," + (count + 2) + " @@\n"
+      + (reversed ? "+b\n-a\n" : "-a\n+b\n") + " x\n".repeat(count) + "-c\n+d\n";
+    const beforeSha256 = sha(original);
+    const changes = { "demo.py": { beforeSha256, afterSha256: sha(text) } };
+    return checkedWorkspaceEvidence(textResult({ ...evidence, patch, patchSha256: sha(patch), changes }),
+      { baseCommit: commit, edits: [{ path: "demo.py", beforeSha256, text }] });
+  };
+  assert.ok(check(6));
+  assert.throws(() => check(6, true), /патч/);
+  assert.throws(() => check(7), /патч/);
+});
+
+test("patch reconstruction preserves LF, numeric path order and offsets after insertions", () => {
+  const original = "-- a/2\n1\n2\n3\n4\n5\n6\n7\n🌍\u2028Z\n";
+  const text = "++ b/2\n\n1\n2\n3\n4\n5\n6\n7\nя\n";
+  const first = "--- a/10\n+++ b/10\n@@ -1,4 +1,5 @@\n--- a/2\n+++ b/2\n+\n 1\n 2\n 3\n"
+    + "@@ -6,4 +7,4 @@\n 5\n 6\n 7\n-🌍\u2028Z\n+я\n";
+  const second = "--- a/2\n+++ b/2\n@@ -1 +1 @@\n-a\n+b\n";
+  const edits = [{ path: "2", beforeSha256: sha("a\n"), text: "b\n" }, { path: "10", beforeSha256: sha(original), text }];
+  const changes = { "10": { beforeSha256: sha(original), afterSha256: sha(text) }, "2": evidence.changes["demo.py"] };
+  const check = (patch: string) => checkedWorkspaceEvidence(textResult({ ...evidence, patch, patchSha256: sha(patch), changes }),
+    { baseCommit: commit, edits });
+  assert.ok(check(first + second));
+  assert.deepEqual(edits.map(edit => edit.path), ["2", "10"]);
+  assert.throws(() => check(second + first), /патч/);
+  assert.throws(() => check(first.replace(" 5\n", " X\n") + second), /патч/);
+  assert.throws(() => check(first.replace("-6,4", "-5,4") + second), /патч/);
+  assert.throws(() => check(first.replace("+7,4", "+6,4") + second), /патч/);
+  assert.throws(() => check(first.replace("-1,4 +1,5", "-1,3 +1,4").replace(" 3\n", "") + second), /патч/);
+});
+
+test("a mismatched patch is rejected at the gateway and when reading a previously sealed receipt", async t => {
+  let changed = false;
+  const bad = patch.replace("+b\n", "+other\n");
+  const substituted = textResult({ ...sizedEvidence, patch: bad, patchSha256: sha(bad) });
+  const { gateway, store, lease } = fixture(t, () => changed ? substituted : textResult(sizedEvidence));
+  await gateway.createServer(versionedProfile("verify", sizedVersion), "default");
+  const request = { ...lease(), arguments: sizedArgs };
+  const pending = await gateway.callLeaseTool(request);
+  const approved = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(approved.status, "completed");
+  const read = () => store.developerWorkspaceEvidence(pending.callId, "default");
+  const receipt = read();
+  assert.ok(receipt);
+  const payload = JSON.stringify(substituted);
+  const blob = encryptCredential({ payload, workspaceCallId: pending.callId, workspaceProfile: receipt.profileSha256 }, "test-only");
+  store.db.prepare("UPDATE mcp_tool_calls SET result_blob = ?, result_sha256 = ? WHERE id = ?")
+    .run(blob, sha(payload), pending.callId);
+  assert.throws(read, /патч/);
+
+  changed = true;
+  const next = await gateway.callLeaseTool({ ...request, clientCallId: "verify-2" });
+  const rejected = await gateway.decideCall(next.callId, "approve", "default", "operator");
+  assert.equal(rejected.status, "failed");
+  assert.equal(store.developerWorkspaceEvidence(next.callId, "default"), null);
+});
+
 test("the coordinator rechecks the final UTF-8 size and both output limits for the new runner", () => {
   const check = (data: object) => checkedWorkspaceEvidence(textResult({ ...sizedEvidence, ...data }), sizedArgs);
   assert.ok(check({ stdout: "я".repeat(4096), stderr: "x".repeat(8192) }));
