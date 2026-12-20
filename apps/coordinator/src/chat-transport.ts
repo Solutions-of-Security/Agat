@@ -121,12 +121,15 @@ export interface Delivery {
   telegram?: { recipient: string; text: string };
 }
 export type Outcome = { status: "delivered" | "dead-letter" | "unknown" | "retry"; delaySeconds?: number };
-export type ChatSender = (delivery: Delivery, beforeSend: () => void) => Promise<Outcome>;
+type ChatDispatch = (start: () => void) => void;
+export type ChatSender = (delivery: Delivery, beforeSend: () => void, dispatch?: ChatDispatch) => Promise<Outcome>;
 
 const policy = { allowLoopback: false, maxResponseBytes: 64 * 1024, timeoutMs: 10_000 };
-type PostJson = (url: string, body: string, headers: Record<string, string>, beforeSend: () => void) => ReturnType<typeof a2aHttpRequest>;
-const postJson: PostJson = (url, body, headers, beforeSend) => a2aHttpRequest(url, {
-  method: "POST", signal: AbortSignal.timeout(12_000), headers: { accept: "application/json", "content-type": "application/json", ...headers }, body, beforeSend,
+type PostJson = (url: string, body: string, headers: Record<string, string>, beforeSend: () => void,
+  dispatch?: ChatDispatch) => ReturnType<typeof a2aHttpRequest>;
+const postJson: PostJson = (url, body, headers, beforeSend, dispatch) => a2aHttpRequest(url, {
+  method: "POST", signal: AbortSignal.timeout(12_000), headers: { accept: "application/json", "content-type": "application/json", ...headers }, body,
+  beforeSend, dispatch,
 }, policy);
 
 function telegramResponse(response: A2ATransportResponse): ObjectRecord | undefined {
@@ -201,13 +204,13 @@ function retryOutcome(response: A2ATransportResponse, telegram?: unknown): Outco
 }
 
 export function createChatSender(config: ChatConfig, post = postJson): ChatSender {
-  return async ({ event, telegram }, beforeSend) => {
+  return async ({ event, telegram }, beforeSend, dispatch) => {
     if (telegram) {
       const bot = config.telegram;
       if (!bot || bot.project !== event.projectId) return { status: "dead-letter" };
       const response = await post(`https://api.telegram.org/bot${bot.token}/sendMessage`, JSON.stringify({
         chat_id: telegram.recipient, text: telegram.text, protect_content: true, link_preview_options: { is_disabled: true },
-      }), {}, beforeSend);
+      }), {}, beforeSend, dispatch);
       const payload = telegramResponse(response);
       if (!payload || response.status === 408 || response.status >= 500) return { status: "unknown" };
       if (payload.ok) {
@@ -235,7 +238,7 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
     const signature = createHmac("sha256", callback.secret).update(timestamp + "." + body).digest("hex");
     const response = await post(callback.url, body, {
       "x-agat-timestamp": timestamp, "x-agat-signature": "sha256=" + signature, "idempotency-key": event.eventId,
-    }, beforeSend);
+    }, beforeSend, dispatch);
     if (isPartialResponse(response)) return { status: "unknown" };
     if (response.status >= 200 && response.status < 300) return { status: "delivered" };
     if (response.status >= 500 || response.status === 429 || response.status === 408) return retryOutcome(response);

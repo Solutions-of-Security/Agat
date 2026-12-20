@@ -693,6 +693,184 @@ test("Telegram reset invalidates earlier delete requests and does not block life
   assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_outbox").get()?.n,0);
 });
 
+test("a skipped write during a chat lifecycle command rolls back cancellation, turns and the entire queue", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  f.receive(2, "/help");
+  const { db } = f.store;
+  const before = await f.read(url);
+  const first = before.turns[0]!;
+  const lease = f.store.leaseNext(f.worker.id);
+  assert.ok(lease);
+  const prior = await f.read(url);
+  const invoke = (action: string) => f.chat.request(f.actor, action ? "POST" : "DELETE", url + action, { turnId: first.id });
+  for (const [operation, action] of [
+    ["UPDATE OF status ON stages WHEN NEW.status = 'cancelled'", "/cancel"],
+    ["UPDATE OF status ON runs WHEN NEW.status = 'cancelled'", "/reset"],
+    ["DELETE ON chat_turns", "/reset"],
+    ["DELETE ON chat_outbox WHEN OLD.seq = (SELECT MAX(seq) FROM chat_outbox)", "/reset"],
+    ["UPDATE OF closed ON chat_sessions", "/close"],
+    ["UPDATE OF status ON chat_outbox WHEN NEW.status = 'dead-letter'", "/close"],
+    ["DELETE ON chat_sessions", ""],
+  ] as const) {
+    db.exec(`CREATE TRIGGER skip_cleanup BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    try {
+      await assert.rejects(invoke(action), (error: unknown) => error instanceof ChatError && error.status === 503, operation);
+    } finally { db.exec("DROP TRIGGER skip_cleanup"); }
+    assert.deepEqual(await f.read(url), prior);
+    assert.equal(f.store.getRun(first.runId, "alpha")?.status, "running");
+    assert.equal(db.prepare("SELECT lease_id FROM stages WHERE run_id = ?").get(first.runId)!.lease_id, lease.leaseId);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM events WHERE type = 'run.cancelled'").get()!.n, 0);
+  }
+  assert.deepEqual(await invoke("/close"), { closed: true });
+  const closed = await f.read(url);
+  assert.equal(closed.turns[0]!.status, "cancelled");
+  assert.equal(closed.deliveries.length, 3);
+  assert.ok(closed.deliveries.every(row => row.status === "dead-letter"));
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(await invoke(""), { deleted: true });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox").get()!.n, 0);
+  assert.equal(f.count(), 0);
+});
+
+test("a rejected Telegram reset does not consume the command or release a partial queue", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  const { db } = f.store;
+  f.advance(29 * 86_400_000);
+  const old = await f.read(url);
+  for (const operation of ["DELETE ON chat_outbox", "UPDATE OF deadline ON chat_sessions"]) {
+    db.exec(`CREATE TRIGGER skip_reset BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    assert.throws(() => f.receive(2, "/new"), ChatError);
+    assert.deepEqual(await f.read(url), old);
+    assert.equal(db.prepare("SELECT update_id FROM chat_telegram_positions").get()!.update_id, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM chat_inbox").get()!.n, 1);
+    db.exec("DROP TRIGGER skip_reset");
+  }
+  f.receive(2, "/new");
+  f.receive(2, "/new");
+  f.advance(2 * 86_400_000);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(entry => entry.event.type), ["reset"]);
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.getRun(old.turns[0]!.runId, "alpha")?.status, "cancelled");
+});
+
+test("one failed conversation expiry does not hold the rest of cleanup or live deliveries", async t => {
+  const f = fixture(t);
+  const old = await f.create();
+  const other = await f.create();
+  await f.chat.request(f.actor, "POST", old + "/turns", { eventId: "first", text: "old" });
+  await f.chat.request(f.actor, "POST", other + "/turns", { eventId: "second", text: "other" });
+  const first = (await f.read(old)).turns[0]!;
+  const second = (await f.read(other)).turns[0]!;
+  const { db } = f.store;
+  db.exec("UPDATE chat_sessions SET deadline = 0");
+  await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  db.prepare("UPDATE chat_sessions SET deadline = 1 WHERE id = ?").run(old.split("/").at(-1)!);
+  db.exec(`CREATE TRIGGER blocked BEFORE DELETE ON chat_sessions
+    WHEN OLD.deadline = 1 BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.deepEqual(f.sent.map(row => row.event.type), ["help"]);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "queued");
+  assert.equal(f.store.getRun(second.runId, "alpha")?.status, "cancelled");
+  assert.equal(f.count(), 1);
+  db.exec("DROP TRIGGER blocked");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "cancelled");
+  assert.equal(f.sent.length, 1);
+});
+
+for (const result of ["retry", "delivered", "unknown"] as const) {
+  test(`late ${result} after closing a chat cannot restore a scheduled delivery`, async t => {
+    let url = "";
+    const f = fixture(t, async () => {
+      await f.chat.request(f.actor, "POST", url + "/close", {});
+      return { status: result, delaySeconds: 90 };
+    });
+    url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    await f.chat.pump();
+    assert.equal((await f.read(url)).deliveries[0]!.status, result === "retry" ? "dead-letter" : result);
+    f.advance(100_000);
+    await f.chat.pump();
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test("an expired Telegram backlog with blocked cleanup uses no claim slots or settlement work", async t => {
+  const f = fixture(t);
+  const old = await f.create({ bindingId: f.binding.id });
+  for (let i = 1; i <= 12; i++) f.receive(i, "/help");
+  f.receive(13, "old");
+  f.finish("expired answer");
+  const db = f.store.db;
+  db.exec(`UPDATE chat_sessions SET deadline = 0;
+    CREATE TRIGGER blocked_delete BEFORE DELETE ON chat_sessions WHEN OLD.deadline = 0 BEGIN SELECT RAISE(ABORT, 'busy'); END;
+    CREATE TRIGGER blocked_update BEFORE UPDATE OF status ON chat_outbox
+      WHEN OLD.session IN (SELECT id FROM chat_sessions WHERE deadline = 0) BEGIN SELECT RAISE(ABORT, 'busy'); END`);
+  const live = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", live + "/turns", { eventId: "live", text: "live" });
+  f.finish("current answer");
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.deepEqual(f.sent.map(item => item.event.conversationId), [live.split("/").at(-1)]);
+  assert.equal(db.prepare("SELECT status FROM chat_turns WHERE session = ?").get(old.split("/").at(-1)!)!.status, "active");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox WHERE status = 'pending'").get()!.n, 13);
+  db.exec("DROP TRIGGER blocked_update; DROP TRIGGER blocked_delete");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.count(), 1);
+});
+
+for (const fault of ["IGNORE", "ABORT, 'deferred'"] as const) {
+  test(`recovery reports a skipped transition to unknown and continues other conversations on ${fault}`, async t => {
+    const f = fixture(t);
+    const stalled = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    f.receive(2, "/status");
+    const db = f.store.db;
+    db.exec(`UPDATE chat_outbox SET status = 'sending', due = 0 WHERE seq = (SELECT MIN(seq) FROM chat_outbox);
+      CREATE TRIGGER block_timeout BEFORE UPDATE OF status ON chat_outbox
+      WHEN NEW.status = 'unknown' BEGIN SELECT RAISE(${fault}); END`);
+    const live = await f.create({ callback: true });
+    await f.chat.request(f.actor, "POST", live + "/turns", { eventId: "live", text: "live" });
+    f.finish("live answer");
+    await assert.rejects(f.chat.pump(), (error: unknown) => error instanceof ChatError && error.status === 503);
+    assert.deepEqual(f.sent.map(row => row.event.type), ["completed"]);
+    assert.deepEqual((await f.read(stalled)).deliveries.map(row => row.status), ["pending", "sending"]);
+    db.exec("DROP TRIGGER block_timeout");
+    await f.chat.pump();
+    assert.deepEqual(f.sent.map(row => row.event.type), ["completed", "status"]);
+    assert.deepEqual((await f.read(stalled)).deliveries.map(row => row.status), ["delivered", "unknown"]);
+  });
+}
+
+test("expiry proceeds past one hundred failed deletes and wraps around after repair", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 101; i++) await f.create();
+  const { db } = f.store;
+  db.exec(`UPDATE chat_sessions SET deadline = CASE WHEN id = (SELECT MAX(id) FROM chat_sessions) THEN 1 ELSE 0 END;
+    CREATE TRIGGER blocked BEFORE DELETE ON chat_sessions WHEN OLD.deadline = 0 BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
+  const count = () => db.prepare("SELECT count(*) AS n FROM chat_sessions").get()!.n;
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.equal(count(), 101);
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(count(), 100);
+  assert.equal(db.prepare("SELECT MAX(deadline) AS d FROM chat_sessions").get()!.d, 0);
+  db.exec("DROP TRIGGER blocked");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(count(), 0);
+});
+
 test("a web reset rejects delayed Telegram messages through the reset second and keeps the last update ID", async t => {
   const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
   const opened = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened) + 1;
@@ -1786,6 +1964,198 @@ test("an interrupted delivery is visible as unknown on reopen and is never sent 
   assert.throws(() => disabled.receiveTelegram(secret, update(2, "/status")), ChatError);
   assert.equal((await disabled.request(f.actor, "GET", url) as { id: string }).id, url.split("/").at(-1));
 });
+
+for (const channel of ["telegram", "callback"] as const) {
+  test(`chat ${channel} holds SQLite admission through HTTP handoff, never through the response`, async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    peer.db.exec("PRAGMA busy_timeout = 0");
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); peer.close(); });
+    const writable = () => {
+      try { peer.db.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if (error instanceof Error && /locked|busy/i.test(error.message)) return false;
+        throw error;
+      }
+      peer.db.exec("ROLLBACK");
+      return true;
+    };
+    const trace: [string, boolean][] = [];
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const service = new ChatService(f.store, f.ids, config, undefined, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    let signalSent!: () => void;
+    const sent = new Promise<void>(resolve => { signalSent = resolve; });
+    let reply: (() => void) | undefined;
+    t.mock.method(dns, "lookup", async () => {
+      trace.push(["dns", writable()]);
+      return [{ address: "2001:4860:abcd::1", family: 6 }];
+    });
+    t.mock.method(https, "request", (_options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
+      trace.push(["open", writable()]);
+      let body = "";
+      return Object.assign(new EventEmitter(), {
+        setTimeout() {},
+        write(bytes: Buffer) { trace.push(["write", writable()]); body += bytes.toString(); },
+        end() {
+          trace.push(["end", writable()]);
+          reply = () => {
+            const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { "content-type": "application/json" } });
+            receive(response);
+            response.emit("data", Buffer.from(JSON.stringify({ ok: true, result: {
+              message_id: 8, date: 1, chat: { id: 23456, type: "private" }, from: { id: 123456, is_bot: true }, text: JSON.parse(body).text,
+            } })));
+            response.emit("end");
+          };
+          signalSent();
+        },
+      });
+    });
+    syncBuiltinESMExports();
+    const work = service.pump();
+    await Promise.race([work, sent]);
+    assert.ok(reply);
+    trace.push(["awaiting", writable()]);
+    reply();
+    await work;
+    assert.deepEqual(trace, [["dns", true], ["open", false], ["write", false], ["end", false], ["awaiting", true]]);
+    assert.equal((await f.read(url)).deliveries[0]?.status, "delivered");
+  });
+
+  test(`chat ${channel} discards the prepared request if the destination or key changes during DNS`, async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); peer.close(); });
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const current = structuredClone(config);
+    const service = new ChatService(f.store, f.ids, current, undefined, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    let changed = false, opened = false;
+    t.mock.method(dns, "lookup", async () => {
+      if (channel === "telegram") {
+        changed = peer.db.prepare("UPDATE local_channel_bindings SET external_user_id = '67890' WHERE id = ?").run(f.binding.id).changes === 1;
+      } else {
+        current.callback!.secret = "rotated".repeat(8);
+        changed = true;
+      }
+      return [{ address: "2001:4860:abcd::1", family: 6 }];
+    });
+    t.mock.method(https, "request", () => { opened = true; throw new Error("Unexpected HTTP handoff"); });
+    syncBuiltinESMExports();
+    await service.pump();
+    assert.equal(changed, true);
+    assert.equal(opened, false);
+    assert.equal((await f.read(url)).deliveries[0]?.status, "dead-letter");
+  });
+}
+
+for (const channel of ["telegram", "callback"] as const) {
+  test(`a manually replayed ${channel} notification uses the rotated key and the original event`, async t => {
+    const f = fixture(t);
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const current = structuredClone(config);
+    const newToken = "123456:" + "B".repeat(32);
+    const newKey = "t".repeat(48);
+    const prepared: { url: string; body: string; headers: Record<string, string> }[] = [];
+    const starts: number[] = [];
+    const send = createChatSender(current, async (url, body, headers, before, dispatch) => {
+      const index = prepared.push({ url, body, headers });
+      before();
+      if (index === 1) {
+        if (channel === "telegram") current.telegram!.token = newToken;
+        else current.callback!.secret = newKey;
+      }
+      dispatch!(() => starts.push(index));
+      return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({
+        ok: true, result: { message_id: 10, date: 1, chat: { id: 23456, type: "private" },
+          from: { id: 123456, is_bot: true }, text: JSON.parse(body).text },
+      })) };
+    });
+    const service = new ChatService(f.store, f.ids, current, send, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    await service.pump();
+    const first = (await f.read(url)).deliveries[0]!;
+    assert.equal(first.status, "dead-letter");
+    assert.deepEqual([...starts], []);
+    await service.request(f.actor, "POST", url + "/replay", { eventId: first.eventId, deliveryVersion: first.deliveryVersion });
+    await service.pump();
+    const last = (await f.read(url)).deliveries[0]!;
+    assert.equal(last.status, "delivered");
+    assert.equal(last.eventId, first.eventId);
+    assert.equal(last.replays, 1);
+    assert.equal(prepared.length, 2);
+    assert.deepEqual(starts, [2]);
+    const [old, sent] = prepared;
+    assert.equal(old!.body, sent!.body);
+    if (channel === "telegram") {
+      assert.equal(old!.url, "https://api.telegram.org/bot" + token + "/sendMessage");
+      assert.equal(sent!.url, "https://api.telegram.org/bot" + newToken + "/sendMessage");
+    } else {
+      assert.equal(sent!.headers["idempotency-key"], first.eventId);
+      const signed = sent!.headers["x-agat-timestamp"] + "." + sent!.body;
+      const signature = (key: string) => "sha256=" + createHmac("sha256", key).update(signed).digest("hex");
+      assert.equal(sent!.headers["x-agat-signature"], signature(newKey));
+      assert.notEqual(sent!.headers["x-agat-signature"], signature(callbackKey));
+    }
+  });
+}
+
+for (const change of ["revoke", "expire", "credential", "conversation", "stop", "replace", "double", "after-start", "finish"] as const) {
+  test(`a chat send revalidates at dispatch and cannot reuse its handoff after ${change}`, async t => {
+    const f = fixture(t);
+    const url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    const peer = f.newStore();
+    t.after(() => peer.close());
+    let now = Date.now() + 5000, starts = 0;
+    let later: (() => void) | undefined;
+    const sender: ChatSender = async (_, beforeSend, dispatch) => {
+      beforeSend();
+      if (!dispatch) throw new Error("Missing dispatch guard");
+      const start = () => dispatch(() => { starts++; });
+      later = start;
+      if (change === "revoke") peer.db.prepare("DELETE FROM local_channel_bindings WHERE id = ?").run(f.binding.id);
+      if (change === "expire") now += 60_000;
+      if (change === "credential") peer.db.prepare("UPDATE local_identity_credentials SET expires_at = 0 WHERE id = ?")
+        .run(f.principal.credential.id);
+      if (change === "conversation") peer.db.prepare("UPDATE chat_sessions SET deadline = ?").run(now);
+      if (change === "stop") service.stop();
+      if (change === "replace") peer.db.exec("UPDATE chat_outbox SET attempt_id = 'other-attempt'");
+      if (change === "finish") return { status: "unknown" };
+      start();
+      if (change === "double") start();
+      if (change === "after-start") throw new ChatError(409, "Lost confirmation");
+      return { status: "delivered" };
+    };
+    const service = new ChatService(f.store, f.ids, config, sender, () => now);
+    t.after(() => service.stop());
+    await service.pump();
+    assert.ok(later);
+    assert.throws(later, ChatError);
+    const started = change === "double" || change === "after-start";
+    assert.equal(starts, started ? 1 : 0);
+    const status = change === "stop" || change === "replace" ? "sending"
+      : started || change === "finish" ? "unknown" : "dead-letter";
+    assert.equal((await f.read(url)).deliveries[0]!.status, status);
+    await service.pump();
+    assert.equal(starts, started ? 1 : 0);
+  });
+}
 
 test("outbound admission rechecks authorization even when credentials change during DNS", async t => {
   let effect = false;

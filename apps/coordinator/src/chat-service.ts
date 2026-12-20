@@ -103,6 +103,8 @@ export class ChatService {
   private processing = false;
   private lastCleanup = 0;
   private afterSession = "";
+  private afterExpiry = "";
+  private afterTimeout?: QueuePosition;
   private afterClaimError?: QueuePosition;
 
   constructor(private readonly store: AgatStore, private readonly auth: LocalIdentityProvider,
@@ -289,16 +291,35 @@ export class ChatService {
     return last;
   }
 
+  private cancelActive(session: Session, turn: Turn | undefined) {
+    if (turn?.status !== "active") return;
+    // An ignored stage write can otherwise leave a live lease behind a
+    // cancelled run. Keep the command and all cancellation writes atomic.
+    if (!this.store.cancelRun(turn.run, session.project) || !this.db.prepare(`
+      SELECT 1 FROM runs r WHERE id = ? AND project_id = ? AND status IN ('completed','cancelled','failed')
+        AND NOT EXISTS (SELECT 1 FROM stages WHERE run_id = r.id AND status IN ('pending','queued','running','waiting_approval'))
+        AND NOT EXISTS (SELECT 1 FROM mcp_tool_calls WHERE run_id = r.id AND status = 'waiting_approval')
+    `).get(turn.run, session.project)) throw new ChatError(503, "Не удалось завершить запуск диалога");
+  }
+
   private eraseHistory(session: Session) {
-    const turn = this.latest(session);
-    if (turn?.status === "active") this.store.cancelRun(turn.run, session.project);
+    this.cancelActive(session, this.latest(session));
     this.db.prepare("DELETE FROM chat_turns WHERE session = ?").run(session.id);
     this.db.prepare("DELETE FROM chat_outbox WHERE session = ?").run(session.id);
+    if (this.latest(session) || this.db.prepare("SELECT 1 FROM chat_outbox WHERE session = ? LIMIT 1").get(session.id)) {
+      throw new ChatError(503, "Не удалось очистить историю диалога");
+    }
     // A reset must invalidate drafts and external consent even when a
     // conversation looks empty again. The epoch contains no message content.
     const renewed = this.db.prepare("UPDATE chat_sessions SET history_epoch = ? WHERE id = ?")
       .run(randomUUID(), session.id);
     if (Number(renewed.changes) !== 1) throw new ChatError(409, "Не удалось обновить историю диалога");
+  }
+
+  private removeSession(session: Session) {
+    this.eraseHistory(session);
+    const deleted = this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+    if (Number(deleted.changes) !== 1) throw new ChatError(503, "Не удалось удалить диалог");
   }
 
   private advanceTelegram(session: Session, input: TelegramInput): boolean {
@@ -368,7 +389,8 @@ export class ChatService {
         : "Сообщение пришло с опозданием и пропущено. Проверьте состояние командой /status.");
       return { late: true };
     }
-    this.db.prepare("UPDATE chat_sessions SET deadline = ? WHERE id = ?").run(this.clock() + RETENTION, session.id);
+    const renewed = this.db.prepare("UPDATE chat_sessions SET deadline = ? WHERE id = ?").run(this.clock() + RETENTION, session.id);
+    if (Number(renewed.changes) !== 1) throw new ChatError(503, "Не удалось продлить срок диалога");
     this.settle(session);
     const last = this.latest(session);
     if (recipient && (text === "/start" || text === "/help")) {
@@ -381,7 +403,7 @@ export class ChatService {
       return { reset: true };
     }
     if (recipient && text === "/cancel") {
-      if (last?.status === "active") { this.store.cancelRun(last.run, session.project); this.settle(session); }
+      if (last?.status === "active") { this.cancelActive(session, last); this.settle(session); }
       else this.enqueue(session, "status", "Нет активного запуска.");
       return { cancelled: last?.status === "active" };
     }
@@ -587,8 +609,7 @@ export class ChatService {
       }
       if (method === "DELETE" && !match[2]) {
         this.confirmedLastTurn(session, data.turnId);
-        this.eraseHistory(session);
-        this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+        this.removeSession(session);
         return { deleted: true };
       }
       if (method !== "POST") throw new ChatError(405, "Метод диалога не поддерживается");
@@ -613,7 +634,7 @@ export class ChatService {
         case "cancel": {
           const last = this.latest(session);
           if (!last || last.id !== required(data.turnId)) throw new ChatError(409, "Запуск диалога изменился");
-          if (last.status === "active") this.store.cancelRun(last.run, session.project);
+          this.cancelActive(session, last);
           this.settle(session);
           return { status: this.latest(session)?.status };
         }
@@ -631,10 +652,13 @@ export class ChatService {
             }
             return { reset: true };
           }
-          if (last?.status === "active") this.store.cancelRun(last.run, session.project);
+          this.cancelActive(session, last);
           this.settle(session);
-          this.db.prepare("UPDATE chat_sessions SET closed = 1 WHERE id = ?").run(session.id);
           this.db.prepare("UPDATE chat_outbox SET status = 'dead-letter' WHERE session = ? AND status IN ('pending','retry')").run(session.id);
+          const closed = this.db.prepare(`UPDATE chat_sessions SET closed = 1 WHERE id = ? AND closed = 0
+            AND NOT EXISTS (SELECT 1 FROM chat_outbox WHERE session = chat_sessions.id AND status IN ('pending','retry'))`)
+            .run(session.id);
+          if (Number(closed.changes) !== 1) throw new ChatError(503, "Не удалось закрыть диалог и остановить очередь");
           return { closed: true };
         }
         case "replay": {
@@ -689,19 +713,62 @@ export class ChatService {
     return recipient;
   }
 
+  private expireSessions(now: number) {
+    // Recheck each deadline under its own write lock. A single failed
+    // deletion must neither exhaust every batch nor block other deliveries.
+    const limit = 100;
+    const expired = this.db.prepare(`SELECT id FROM chat_sessions WHERE deadline <= ? AND id > ?
+      ORDER BY id LIMIT ?`).all(now, this.afterExpiry, limit) as { id: string }[];
+    this.afterExpiry = expired.length === limit ? expired.at(-1)!.id : "";
+    let failed = false;
+    for (const { id } of expired) {
+      try {
+        this.store.atomic(() => {
+          const session = this.db.prepare("SELECT * FROM chat_sessions WHERE id = ? AND deadline <= ?")
+            .get(id, now) as Session | undefined;
+          if (session) this.removeSession(session);
+        });
+      } catch { failed = true; }
+    }
+    try {
+      this.store.atomic(() => {
+        this.db.prepare("DELETE FROM chat_inbox WHERE deadline <= ?").run(now);
+        if (this.db.prepare("SELECT 1 FROM chat_inbox WHERE deadline <= ? LIMIT 1").get(now)) failed = true;
+      });
+    } catch { failed = true; }
+    return !failed;
+  }
+
+  private recoverAttempts(now: number) {
+    // A late result cannot confirm a replacement attempt. Skip a broken
+    // row for this pass without resending it or blocking other sessions.
+    const limit = 100;
+    const rows = this.db.prepare(`SELECT o.id, o.due, o.seq, o.attempt_id AS attemptId FROM chat_outbox o
+      JOIN chat_sessions s ON s.id = o.session
+      WHERE o.status = 'sending' AND o.due <= ? AND s.deadline > ? AND (o.due, o.seq) > (?, ?)
+      ORDER BY o.due, o.seq LIMIT ?`).all(now, now, this.afterTimeout?.due ?? Number.MIN_SAFE_INTEGER,
+        this.afterTimeout?.seq ?? 0, limit) as (QueuePosition & { id: string; attemptId: string | null })[];
+    this.afterTimeout = rows.length === limit ? rows.at(-1) : undefined;
+    let failed = false;
+    for (const row of rows) {
+      try {
+        this.store.atomic(() => {
+          const result = this.db.prepare(`UPDATE chat_outbox SET status = 'unknown'
+            WHERE id = ? AND status = 'sending' AND attempt_id IS ? AND due <= ?`).run(row.id, row.attemptId, now);
+          if (Number(result.changes) !== 1 && this.db.prepare(`SELECT 1 FROM chat_outbox
+            WHERE id = ? AND status = 'sending' AND attempt_id IS ? AND due <= ?`).get(row.id, row.attemptId, now)) {
+            failed = true;
+          }
+        });
+      } catch { failed = true; }
+    }
+    return !failed;
+  }
+
   private recover(now: number) {
     const cleanup = this.lastCleanup === 0 || now - this.lastCleanup >= 60_000;
-    this.store.atomic(() => {
-      if (cleanup) {
-        for (const session of this.db.prepare("SELECT * FROM chat_sessions WHERE deadline <= ? LIMIT 100").all(now) as Session[]) {
-          this.eraseHistory(session);
-          this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
-        }
-        this.db.prepare("DELETE FROM chat_inbox WHERE deadline <= ?").run(now);
-      }
-      // No blind retransmission after a crash between remote effect and local confirmation.
-      this.db.prepare("UPDATE chat_outbox SET status = 'unknown' WHERE status = 'sending' AND due <= ?").run(now);
-    });
+    let failed = cleanup && !this.expireSessions(now);
+    if (!this.recoverAttempts(now)) failed = true;
     if (cleanup) this.lastCleanup = now;
 
     // Page past a persistent failure, even if it affects a whole batch. Only
@@ -710,14 +777,15 @@ export class ChatService {
     const pending = this.db.prepare(`SELECT t.session, t.id FROM chat_turns t JOIN chat_sessions s ON s.id = t.session
       JOIN runs r ON t.run = r.id AND s.project = r.project_id
       WHERE t.status = 'active' AND r.status IN ('completed','cancelled','failed') AND t.session > ?
-      ORDER BY t.session LIMIT ?`).all(this.afterSession, limit) as { session: string; id: string }[];
+        AND s.closed = 0 AND s.deadline > ?
+      ORDER BY t.session LIMIT ?`).all(this.afterSession, now, limit) as { session: string; id: string }[];
     this.afterSession = pending.length === limit ? pending.at(-1)!.session : "";
-    let failed = false;
     for (const turn of pending) {
       try {
         this.store.atomic(() => {
           const session = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_turns t ON s.id = t.session
-            WHERE t.session = ? AND t.id = ? AND t.status = 'active'`).get(turn.session, turn.id) as Session | undefined;
+            WHERE t.session = ? AND t.id = ? AND t.status = 'active' AND s.closed = 0 AND s.deadline > ?`)
+            .get(turn.session, turn.id, this.clock()) as Session | undefined;
           if (session) this.settle(session);
         });
       } catch {
@@ -732,10 +800,11 @@ export class ChatService {
     const now = this.clock();
     const next = this.db.prepare(`
       SELECT o.* FROM chat_outbox o WHERE o.status IN ('pending','retry') AND o.due <= ?
+        AND EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id = o.session AND s.closed = 0 AND s.deadline > ?)
         AND (o.due, o.seq) > (?, ?)
         AND NOT EXISTS (SELECT 1 FROM chat_outbox p WHERE p.session = o.session AND p.seq < o.seq
           AND p.status IN ('pending','retry','sending'))
-      ORDER BY o.due, o.seq LIMIT 1`).get(now, this.afterClaimError?.due ?? Number.MIN_SAFE_INTEGER,
+      ORDER BY o.due, o.seq LIMIT 1`).get(now, now, this.afterClaimError?.due ?? Number.MIN_SAFE_INTEGER,
         this.afterClaimError?.seq ?? 0) as (Outgoing & QueuePosition) | undefined;
     if (!next) return;
     // A manual replay keeps the event ID but restarts the retry budget.
@@ -762,21 +831,41 @@ export class ChatService {
       if (!session) throw new ChatError(409, "Событие уже отозвано");
       const event = storedEvent(session, row.id, row.seq, row.body, row.text);
       if (!event) throw new ChatError(409, "Содержимое уведомления не подтверждено");
-      return { recipient: this.validateTarget(session), event };
+      return { session, recipient: this.validateTarget(session), event };
     };
+    let active = true, started = false;
     try {
-      const { recipient, event } = check();
-      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, check);
+      const { session, recipient, event } = check();
+      const token = recipient ? this.config.telegram?.token : this.config.callback?.secret;
+      const verify = () => {
+        if (!active || started) throw new ChatError(409, "Попытка отправки завершена");
+        const current = check();
+        const currentToken = recipient ? this.config.telegram?.token : this.config.callback?.secret;
+        if (current.recipient !== recipient || currentToken !== token || current.session.subject !== session.subject ||
+            current.session.credential !== session.credential || current.session.binding !== session.binding ||
+            current.session.callback !== session.callback) throw new ChatError(409, "Получатель или подключение изменились");
+      };
+      // DNS and waiting for the response stay outside the SQLite write lock.
+      // A second connection cannot revoke the grant between this check and end().
+      const dispatch = (start: () => void) => this.store.atomic(() => {
+        verify();
+        started = true;
+        start();
+      });
+      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, verify, dispatch);
     } catch (error) {
-      outcome = { status: error instanceof AuthenticationError || error instanceof ChatError ? "dead-letter" : "unknown" };
-    }
+      outcome = { status: !started && (error instanceof AuthenticationError || error instanceof ChatError) ? "dead-letter" : "unknown" };
+    } finally { active = false; }
     if (this.stopped) return;
     const retry = Math.max(2 ** row.attempts, outcome.delaySeconds ?? 0);
     const status = outcome.status === "retry" && (row.attempts >= MAX_ATTEMPTS || retry > RETENTION / 1000)
       ? "dead-letter" : outcome.status;
-    const saved = this.db.prepare(`UPDATE chat_outbox SET status = ?, due = ?
+    const now = this.clock();
+    const saved = this.db.prepare(`UPDATE chat_outbox SET status = CASE WHEN ? = 'retry' AND NOT EXISTS
+        (SELECT 1 FROM chat_sessions WHERE id = chat_outbox.session AND closed = 0 AND deadline > ?)
+        THEN 'dead-letter' ELSE ? END, due = ?
       WHERE id = ? AND status = 'sending' AND attempt_id = ?`)
-      .run(status, this.clock() + (status === "retry" ? retry * 1000 : 0), row.id, row.attemptId);
+      .run(status, now, status, now + (status === "retry" ? retry * 1000 : 0), row.id, row.attemptId);
     if (Number(saved.changes) !== 1 && this.db.prepare(`SELECT 1 FROM chat_outbox
       WHERE id = ? AND status = 'sending' AND attempt_id = ?`).get(row.id, row.attemptId)) {
       throw new ChatError(503, "Не удалось сохранить результат доставки");
