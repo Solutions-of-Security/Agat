@@ -12,8 +12,9 @@ import { EXECUTOR } from "../src/model-connections.js";
 import { runServerModel } from "../src/model-executor.js";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { a2aHttpRequest } from "../src/a2a-transport.js";
 import { ChatService, ChatError } from "../src/chat-service.js";
-import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery } from "../src/chat-transport.js";
+import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
@@ -67,7 +68,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
   };
   t.after(() => { chat.stop(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return {
-    create, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
+    create, start, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
     receive: (id: number, text: string) => {
       const body = update(id, text);
       body.message.date = Math.floor(now / 1000);
@@ -910,6 +911,205 @@ test("callback events are metadata only, have a finite retry budget, and cannot 
   assert.equal(f.count(), 0);
 });
 
+test("Telegram confirms plain text only for the expected bot and private chat", async () => {
+  const event = { version: 1 as const, eventId: "event", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const telegram = { recipient: "23456", text: "Answer\n**plain**" };
+  const result = { message_id: 6789, date: 1700000000, text: telegram.text, from: { is_bot: true, id: 123456 },
+    chat: { type: "private", id: 23456 } };
+  const json = { "content-type": "application/json; charset=utf-8" };
+  const send = (payload: unknown, status = 200, headers: Record<string, string> = json) => createChatSender(config,
+    async () => ({ status, headers, body: Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload)) })
+  )({ event, telegram }, () => {});
+  assert.deepEqual(await send({ ok: true, result }), { status: "delivered" });
+  assert.deepEqual(await send({ ok: true, result: { ...result, text: "Answer\r\n**plain** " } }),
+    { status: "delivered" });
+  for (const changes of [
+    { message_id: 0 }, { message_id: "6789" }, { message_id: Number.MAX_SAFE_INTEGER + 1 }, { date: 0 },
+    { text: undefined }, { text: "different answer" }, { chat: undefined }, { chat: { type: "private", id: 23457 } },
+    { chat: { type: "group", id: 23456 } }, { chat: { type: "private", id: "23456" } },
+    { from: undefined }, { from: { is_bot: true, id: 654321 } }, { from: { is_bot: false, id: 123456 } },
+    { business_connection_id: "other" }, { sender_business_bot: result.from }, { sender_chat: result.chat },
+    { message_thread_id: 1 }, { is_topic_message: true }, { direct_messages_topic: { topic_id: 1 } },
+  ]) {
+    assert.deepEqual(await send({ ok: true, result: { ...result, ...changes } }), { status: "unknown" });
+  }
+  const valid = { ok: true, result };
+  const invalidHeaders: Record<string, string>[] = [{}, { "content-type": "text/html" }, { ...json, "content-range": "bytes 0-10/12" }];
+  for (const headers of invalidHeaders) {
+    assert.deepEqual(await send(valid, 200, headers), { status: "unknown" });
+  }
+  for (const status of [202, 206, 302, 400, 408, 429, 500]) {
+    assert.deepEqual(await send(valid, status), { status: "unknown" });
+  }
+  const fields = JSON.stringify(result);
+  for (const body of [
+    Buffer.from(`{"ok":false,"ok":true,"result":${fields}}`),
+    Buffer.from(`{"ok":true,"result":null,"resu\\u006ct":${fields}}`),
+    Buffer.from(`{"ok":true,"result":{${fields.slice(1, -1)},"chat":{"id":23456,"type":"private"}}}`),
+    Buffer.from(`{"ok":true,"result":{${fields.slice(1, -1)},"unused":1.00000000000000001}}`),
+    Buffer.concat([Buffer.from('{"extra":"'), Buffer.of(0xff), Buffer.from(`","ok":true,"result":${fields}}`)]),
+    { ok: true, result, error_code: 429 }, { ok: false, result, error_code: 429 },
+  ]) assert.deepEqual(await send(body), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: "429" }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 429 }), { status: "retry", delaySeconds: undefined });
+  assert.deepEqual(await send({ ok: false, error_code: 500 }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 403 }, 403), { status: "dead-letter" });
+  assert.deepEqual(await send({ ok: false, error_code: 429, parameters: { retry_after: 9 } }, 429),
+    { status: "retry", delaySeconds: 9 });
+  assert.deepEqual(await send({ ok: false, error_code: 429 }, 429, { ...json, "content-range": "bytes 1-5/16" }),
+    { status: "unknown" });
+  assert.deepEqual(await send(Buffer.from('{"ok":true,"ok":false,"error_code":429}'), 429), { status: "unknown" });
+  for (const parameters of ["12", null, [{ retry_after: 4 }]]) {
+    assert.deepEqual(await send({ ok: false, error_code: 429, parameters }, 429), { status: "dead-letter" });
+  }
+  assert.deepEqual(await send({ ok: false, error_code: 429 }, 502), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 403 }, 429), { status: "unknown" });
+});
+
+test("a contradictory Telegram success and throttle stays unknown across a restart", async t => {
+  let calls = 0;
+  const f = fixture(t, createChatSender(config, async (_, raw, __, check) => {
+    check();
+    calls++;
+    const { chat_id, text } = JSON.parse(raw);
+    return { status: 429, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({
+      ok: true, result: { message_id: 1, date: 1700000000, from: { id: 123456, is_bot: true },
+        chat: { id: Number(chat_id), type: "private" }, text },
+    })) };
+  }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "test");
+  await f.chat.pump();
+  assert.equal((await f.read(url)).deliveries[0]!.status, "unknown");
+  f.restart();
+  f.advance(600_000);
+  await f.chat.pump();
+  assert.equal(calls, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal((await f.read(url)).deliveries[0]!.status, "unknown");
+});
+
+test("a partial, ambiguous or contradictory webhook receipt cannot confirm registration", async () => {
+  for (const response of [
+    { body: '{"ok":true,"result":false,"result":true}' },
+    { body: '{"ok":true,"result":true,"error_code":429}' },
+    { body: '{"ok":true,"result":true}', part: true },
+  ]) {
+    await assert.rejects(registerWebhook(config.telegram!, origin, () => {}, async () => ({
+      status: 200, headers: { "content-type": "application/json", ...(response.part && { "content-range": "bytes 0-1/20" }) },
+      body: Buffer.from(response.body),
+    })), /не подтвердил регистрацию/);
+  }
+});
+
+test("delivery honors the longest Telegram and HTTP retry instruction and stops on malformed delays", async t => {
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0, 250);
+  t.mock.method(Date, "now", () => now);
+  const event = { version: 1 as const, eventId: "event", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const retry = (header?: string, seconds?: unknown, date?: string, callback = false) =>
+    createChatSender(config, async () => ({
+      status: 429,
+      headers: { "content-type": "application/json", ...(header !== undefined && { "retry-after": header }),
+        ...(date !== undefined && { date }) },
+      body: Buffer.from(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: seconds } })),
+    }))({ event, ...(!callback && { telegram: { recipient: "23456", text: "test" } }) }, () => {});
+  assert.deepEqual(await retry("18", 4), { status: "retry", delaySeconds: 18 });
+  assert.deepEqual(await retry("7", 23), { status: "retry", delaySeconds: 23 });
+  assert.deepEqual(await retry("18", 0), { status: "retry", delaySeconds: 18 });
+  assert.deepEqual(await retry("0"), { status: "retry", delaySeconds: 0 });
+  const date = "Sun, 06 Nov 1994 08:49:37 GMT";
+  for (const callback of [true, false]) {
+    assert.deepEqual(await retry(new Date(now + 12_000).toUTCString(), undefined, undefined, callback),
+      { status: "retry", delaySeconds: 12 });
+    for (const after of ["Sun, 06 Nov 1994 08:50:02 GMT", "Sunday, 06-Nov-94 08:50:02 GMT", "Sun Nov  6 08:50:02 1994", "Sun Nov 06 08:50:02 1994"]) {
+      assert.deepEqual(await retry(after, 3, date, callback), { status: "retry", delaySeconds: 25 });
+    }
+    assert.deepEqual(await retry("Sun, 06 Nov 1994 08:49:01 GMT", undefined, date, callback),
+      { status: "retry", delaySeconds: 0 });
+    assert.deepEqual(await retry(" 0018 ", undefined, undefined, callback), { status: "retry", delaySeconds: 18 });
+    for (const invalid of ["", "-1", "1.5", "0x20", "1e2", "12, 40", "0".repeat(3) + "9".repeat(400),
+      "Mon, 06 Nov 1994 08:50:02 GMT", "Sun, 31 Feb 1994 08:50:02 GMT", "1994-11-06T08:50:02Z"]) {
+      assert.deepEqual(await retry(invalid, undefined, date, callback), { status: "dead-letter" });
+    }
+    assert.deepEqual(await retry(date, undefined, "bad date", callback), { status: "dead-letter" });
+  }
+  for (const invalid of [-1, 1.2, true, "7", null, [12], Number.MAX_SAFE_INTEGER + 1]) {
+    assert.deepEqual(await retry("3", invalid), { status: "dead-letter" });
+  }
+});
+
+test("separate HTTP fields cannot silently shorten a retry or confirm a Telegram receipt", async () => {
+  const event = { version: 1 as const, eventId: "evt", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const telegram = { recipient: "23456", text: "hello" };
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === "/message") {
+      res.writeHead(200, ["Content-Type", "application/json", "content-type", "text/plain"]);
+      res.end(JSON.stringify({ ok: true, result: { date: 1700000000, message_id: 1, text: telegram.text,
+        from: { id: 123456, is_bot: true }, chat: { type: "private", id: 23456 } } }));
+    } else {
+      res.writeHead(429, ["Content-Type", "application/json", "Retry-After", "2", "retry-after", "120"]);
+      res.end('{"ok":false,"error_code":429}');
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address(); assert.ok(address && typeof address !== "string");
+    const send = (path: string) => createChatSender(config, async (_, body, headers, beforeSend) =>
+      a2aHttpRequest(`http://127.0.0.1:${address.port}/${path}`, { method: "POST", body, headers, beforeSend },
+        { allowLoopback: true, maxResponseBytes: 4096, timeoutMs: 2000 }));
+    assert.deepEqual(await send("limit")({ event }, () => {}), { status: "dead-letter" });
+    assert.deepEqual(await send("limit")({ event, telegram }, () => {}), { status: "dead-letter" });
+    assert.deepEqual(await send("message")({ event, telegram }, () => {}), { status: "unknown" });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("a Telegram rate limit survives restart and a partial callback cannot acknowledge delivery", async t => {
+  let calls = 0;
+  const f = fixture(t, createChatSender(config, async (url, _, __, check) => {
+    check();
+    calls++;
+    if (!url.includes("sendMessage")) {
+      return { status: 200, headers: { "content-range": "bytes 0-1/50" }, body: Buffer.alloc(0) };
+    }
+    return { status: 429, headers: { "content-type": "application/json", "retry-after": calls === 1 ? "13" : "2592001" },
+      body: Buffer.from('{"ok":false,"error_code":429,"parameters":{"retry_after":4}}') };
+  }));
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await f.chat.pump();
+  const pending = (await f.read(bot)).deliveries[0]!;
+  assert.equal(pending.status, "retry");
+  f.restart();
+  f.advance(12_999);
+  await f.chat.pump();
+  assert.equal(calls, 1);
+  f.advance(1);
+  await f.chat.pump();
+  assert.equal(calls, 2);
+  assert.deepEqual(f.sent.map(entry => entry.event.eventId), [pending.eventId, pending.eventId]);
+  assert.equal((await f.read(bot)).deliveries[0]!.status, "dead-letter");
+  const url = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "once", text: "test" });
+  f.finish("completed");
+  await f.chat.pump();
+  const result = await f.read(url);
+  assert.equal(result.deliveries[0]!.status, "unknown");
+  assert.equal(result.turns[0]!.status, "completed");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(calls, 3);
+});
+
 test("Telegram transport and HTTPS subscription use separate credentials, exact HMAC, no formatting or unsafe URLs", async () => {
   const parts = splitTelegram("a".repeat(4095) + "😊" + "z".repeat(4095));
   assert.deepEqual(parts.map(p => p.length), [4095, 4096, 1]);
@@ -922,20 +1122,25 @@ test("Telegram transport and HTTPS subscription use separate credentials, exact 
     if (url.includes("sendMessage")) {
       assert.equal(JSON.parse(body).parse_mode, undefined);
       assert.equal(JSON.parse(body).text, "**fmt**");
-      return { status: 429, headers: {}, body: Buffer.from('{"ok":false,"parameters":{"retry_after":77}}') };
+      return { status: 429, headers: { "content-type": "application/json" },
+        body: Buffer.from('{"ok":false,"parameters":{"retry_after":77}}') };
     }
     assert.equal(url, "https://example.org/agat");
     assert.equal(headers["x-agat-signature"], "sha256=" + createHmac("sha256", callbackKey).update(headers["x-agat-timestamp"] + "." + body).digest("hex"));
     assert.equal(headers["idempotency-key"], event.eventId);
     return { status: 204, headers: {}, body: Buffer.alloc(0) };
   });
+  for (const status of [206, 408, 429, 503]) {
+    const sendCallback = createChatSender(config, async () => ({ status, headers: {}, body: Buffer.alloc(0) }));
+    assert.deepEqual(await sendCallback({ event }, verify), status === 206 ? { status: "unknown" } : { status: "retry", delaySeconds: undefined });
+  }
   assert.deepEqual(await send({ event }, verify), { status: "delivered" });
   assert.deepEqual(await send({ event, telegram: { recipient: "1234", text: "**fmt**" } }, verify), { status: "retry", delaySeconds: 77 });
   await registerWebhook(config.telegram!, origin, verify, async (url, body, _, beforeSend) => {
     beforeSend();
     assert.equal(url, "https://api.telegram.org/bot" + token + "/setWebhook");
     assert.equal(JSON.parse(body).secret_token, secret);
-    return { status: 200, headers: {}, body: Buffer.from('{"ok":true,"result":true}') };
+    return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from('{"ok":true,"result":true}') };
   });
   assert.equal(probes, 3);
   const blocked = createChatSender({ ...config, callback: { ...config.callback!, url: "https://127.0.0.1/" } });
@@ -1085,15 +1290,139 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   assert.equal(registry.summary("alpha").calls.length, 0);
 });
 
+test("a late sender cannot use or acknowledge the next manual attempt at the same event", async t => {
+  const pending: { check: () => void; resolve: (value: Outcome) => void }[] = [];
+  const f = fixture(t, (_, check) => new Promise(resolve => pending.push({ check, resolve })));
+  const peer = f.start();
+  t.after(() => peer.stop());
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "question");
+  const first = f.chat.pump();
+  assert.equal(pending.length, 1);
+  const eventId = f.sent[0]!.event.eventId;
+  f.advance(60_000);
+  await peer.pump();
+  const state = async () => (await f.read(url)).deliveries[0]!;
+  assert.equal((await state()).status, "unknown");
+  await peer.request(f.actor, "POST", url + "/replay", { eventId, confirmNotDelivered: true });
+  const second = peer.pump();
+  assert.equal(pending.length, 2);
+  assert.deepEqual(f.sent[1], f.sent[0]);
+  assert.equal((await state()).attempts, 1);
+  assert.doesNotThrow(pending[1]!.check);
+  assert.throws(pending[0]!.check, ChatError);
+  pending[0]!.resolve({ status: "delivered" });
+  await first;
+  assert.equal((await state()).status, "sending");
+  assert.doesNotThrow(pending[1]!.check);
+  pending[1]!.resolve({ status: "unknown" });
+  await second;
+  assert.equal((await state()).status, "unknown");
+  f.advance(600_000);
+  await peer.pump();
+  assert.equal(f.sent.length, 2);
+});
+
+test("a persistently blocked claim skips that conversation without reordering its events", async t => {
+  const f = fixture(t);
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "first");
+  f.receive(2, "/help");
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER blocked BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' AND NEW.seq = (SELECT MIN(seq) FROM chat_outbox WHERE text IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'claim blocked'); END`);
+  for (let i = 0; i < 2; i++) {
+    const url = await f.create({ callback: true });
+    const { runId } = await f.chat.request(f.actor, "POST", url + "/turns",
+      { eventId: "once", text: "request" }) as { runId: string };
+    f.store.cancelRun(runId, "alpha");
+    await assert.rejects(f.chat.pump(), /начать доставку/);
+    assert.equal(f.sent.length, i + 1);
+    assert.equal(f.sent[i]!.event.runId, runId);
+    assert.equal(f.sent[i]!.event.type, "cancelled");
+  }
+  assert.deepEqual((await f.read(bot)).deliveries.map(x => [x.status, x.attempts]), [["pending", 0], ["pending", 0]]);
+  db.exec("DROP TRIGGER blocked");
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.type), ["cancelled", "cancelled", "accepted", "help"]);
+});
+
+test("the queue resumes past ten skipped claims and returns to skipped events after repair", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 10; i++) {
+    const url = await f.create({ callback: true });
+    const { runId } = await f.chat.request(f.actor, "POST", url + "/turns",
+      { eventId: "once", text: "request" }) as { runId: string };
+    f.store.cancelRun(runId, "alpha");
+    await f.read(url);
+  }
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER skipped BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' AND NEW.text IS NULL BEGIN SELECT RAISE(IGNORE); END`);
+  await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 0);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.type), ["help"]);
+  // A full failed page with no eligible row after it should wrap as soon as repaired.
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 1);
+  db.exec("DROP TRIGGER skipped");
+  await f.chat.pump();
+  assert.equal(f.sent.length, 11);
+  assert.equal(new Set(f.sent.map(item => item.event.eventId)).size, 11);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox WHERE attempts = 1 AND status = 'delivered'").get()!.n, 11);
+});
+
+test("a missed claim never sends and a missed acknowledgement never retries automatically", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "question");
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER no_claim BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 0);
+  const ready = (await f.read(url)).deliveries[0]!;
+  assert.equal(ready.attempts, 0);
+  assert.equal(ready.status, "pending");
+  db.exec(`DROP TRIGGER no_claim;
+    CREATE TRIGGER no_ack BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), /сохранить результат доставки/);
+  assert.equal((await f.read(url)).deliveries[0]!.status, "sending");
+  db.exec("DROP TRIGGER no_ack");
+  f.restart();
+  f.advance(60_000);
+  await f.chat.pump();
+  const current = (await f.read(url)).deliveries[0]!;
+  assert.equal(current.eventId, ready.eventId);
+  assert.equal(current.status, "unknown");
+  assert.equal(current.attempts, 1);
+  assert.deepEqual(f.sent.map(entry => entry.event.eventId), [ready.eventId]);
+});
+
 test("an interrupted delivery is visible as unknown on reopen and is never sent automatically", async t => {
   const f = fixture(t);
   const url = await f.create({ bindingId: f.binding.id });
   f.receive(1, "Delivery");
-  f.store.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = 1, due = 0").run();
+  f.store.db.exec("ALTER TABLE chat_outbox DROP COLUMN attempt_id");
+  f.store.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = 1, due = created + 60000").run();
   f.restart();
+  f.advance(59_999);
+  await f.chat.pump();
+  assert.equal((await f.read(url)).deliveries[0]?.status, "sending");
+  f.advance(1);
   await f.chat.pump();
   assert.equal(f.sent.length, 0);
-  assert.equal((await f.read(url)).deliveries[0]?.status, "unknown");
+  const delivery = (await f.read(url)).deliveries[0]!;
+  assert.equal(delivery.status, "unknown");
+  await f.chat.request(f.actor, "POST", url + "/replay", { eventId: delivery.eventId, confirmNotDelivered: true });
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.eventId), [delivery.eventId]);
+  assert.equal((await f.read(url)).deliveries[0]?.status, "delivered");
   const disabled = new ChatService(f.store, f.ids, { enabled: false });
   assert.throws(() => disabled.receiveTelegram(secret, update(2, "/status")), ChatError);
   assert.equal((await disabled.request(f.actor, "GET", url) as { id: string }).id, url.split("/").at(-1));

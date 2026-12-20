@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
-import { a2aHttpRequest } from "./a2a-transport.js";
+import { a2aHttpRequest, isPartialResponse, type A2ATransportResponse } from "./a2a-transport.js";
+import { parseStrictJson } from "./strict-json.js";
 
 export interface ChatConfig {
   enabled: boolean;
@@ -95,13 +96,75 @@ const postJson: PostJson = (url, body, headers, beforeSend) => a2aHttpRequest(ur
   method: "POST", signal: AbortSignal.timeout(12_000), headers: { accept: "application/json", "content-type": "application/json", ...headers }, body, beforeSend,
 }, policy);
 
-function parseBody(body: Buffer): ObjectRecord {
-  try { return record(JSON.parse(body.toString("utf8"))); } catch { return {}; }
+function telegramResponse(response: A2ATransportResponse): ObjectRecord | undefined {
+  if (isPartialResponse(response) || response.duplicateHeaders?.includes("content-type") ||
+    response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return;
+  }
+  try {
+    const payload = record(parseStrictJson(response.body, "round-trip"));
+    if (typeof payload.ok === "boolean") return payload;
+  } catch { /* A malformed receipt cannot confirm a send or authorize another. */ }
 }
 
-function retryDelay(value: unknown): number | undefined {
-  const seconds = Number(value);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
+function matchesMessage(payload: ObjectRecord, bot: NonNullable<ChatConfig["telegram"]>, telegram: NonNullable<Delivery["telegram"]>) {
+  const message = record(payload.result);
+  const chat = record(message.chat);
+  const from = record(message.from);
+  const plain = (text: string) => text.replaceAll("\r\n", "\n").trim();
+  return payload.error_code === undefined && payload.parameters === undefined &&
+    positiveId(message.message_id) && positiveId(message.date) &&
+    message.business_connection_id === undefined && message.sender_business_bot === undefined && message.sender_chat === undefined &&
+    message.message_thread_id === undefined && message.is_topic_message === undefined && message.direct_messages_topic === undefined &&
+    chat.type === "private" && positiveId(chat.id) && String(chat.id) === telegram.recipient &&
+    from.is_bot === true && positiveId(from.id) && String(from.id) === bot.installation &&
+    typeof message.text === "string" && plain(message.text) !== "" && plain(message.text) === plain(telegram.text);
+}
+
+// Accept all three HTTP-date forms. Date.parse alone also accepts strings
+// like "-1" and interprets asctime in the local time zone.
+function httpDate(value: string, now: number): number | undefined {
+  let canonical = value;
+  const short = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ( [1-9]|\d\d) (\d\d:\d\d:\d\d) (\d{4})$/.exec(value);
+  const old = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-([A-Z][a-z]{2})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(value);
+  if (short) {
+    canonical = `${short[1]}, ${short[3]!.trim().padStart(2, "0")} ${short[2]} ${short[5]} ${short[4]} GMT`;
+  } else if (old) {
+    const limit = new Date(now);
+    limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+    const year = limit.getUTCFullYear() - ((limit.getUTCFullYear() - Number(old[4])) % 100);
+    const format = (y: number) => `${old[1]!.slice(0, 3)}, ${old[2]} ${old[3]} ${y} ${old[5]} GMT`;
+    canonical = format(year);
+    if (Date.parse(canonical) > limit.getTime()) canonical = format(year - 100);
+  } else if (!/^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT$/.test(value)) return;
+  const time = Date.parse(canonical);
+  if (Number.isFinite(time) && new Date(time).toUTCString() === canonical) return time;
+}
+
+function retryOutcome(response: A2ATransportResponse, telegram?: unknown): Outcome {
+  if (telegram !== undefined && (typeof telegram !== "number" || !Number.isSafeInteger(telegram) || telegram < 0)) {
+    return { status: "dead-letter" };
+  }
+  if (response.duplicateHeaders?.includes("retry-after")) return { status: "dead-letter" };
+  const header = response.headers["retry-after"]?.trim();
+  let delaySeconds = typeof telegram === "number" ? telegram : undefined;
+  if (header !== undefined) {
+    let wait: number;
+    if (/^\d+$/.test(header)) {
+      wait = Number(header);
+      if (!Number.isSafeInteger(wait)) return { status: "dead-letter" };
+    } else {
+      const now = Date.now();
+      const after = httpDate(header, now);
+      if (response.duplicateHeaders?.includes("date")) return { status: "dead-letter" };
+      const date = response.headers.date;
+      const start = date === undefined ? now : httpDate(date.trim(), now);
+      if (after === undefined || start === undefined) return { status: "dead-letter" };
+      wait = Math.ceil((after - start) / 1000);
+    }
+    delaySeconds = Math.max(delaySeconds ?? 0, wait);
+  }
+  return { status: "retry", delaySeconds };
 }
 
 export function createChatSender(config: ChatConfig, post = postJson): ChatSender {
@@ -112,12 +175,24 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
       const response = await post(`https://api.telegram.org/bot${bot.token}/sendMessage`, JSON.stringify({
         chat_id: telegram.recipient, text: telegram.text, protect_content: true, link_preview_options: { is_disabled: true },
       }), {}, beforeSend);
-      const payload = parseBody(response.body);
-      if (response.status === 429 || payload.error_code === 429) {
-        return { status: "retry", delaySeconds: retryDelay(record(payload.parameters).retry_after ?? response.headers["retry-after"]) };
+      const payload = telegramResponse(response);
+      if (!payload || response.status === 408 || response.status >= 500) return { status: "unknown" };
+      if (payload.ok) {
+        return { status: response.status === 200 && matchesMessage(payload, bot, telegram) ? "delivered" : "unknown" };
       }
-      if (response.status === 200 && payload.ok === true && positiveId(record(payload.result).message_id)) return { status: "delivered" };
-      if (response.status >= 500 || response.status === 408 || response.status === 200 && payload.ok !== false) return { status: "unknown" };
+      // A conflicting success/result must never trigger an automatic resend.
+      const code = response.status === 200 ? payload.error_code : response.status;
+      if (payload.result !== undefined || typeof code !== "number" || !Number.isInteger(code) ||
+        code < 400 || code >= 500 || code === 408 || (payload.error_code !== undefined && payload.error_code !== code)) {
+        return { status: "unknown" };
+      }
+      if (code === 429) {
+        const parameters = payload.parameters;
+        if (parameters !== undefined && (!parameters || typeof parameters !== "object" || Array.isArray(parameters))) {
+          return { status: "dead-letter" };
+        }
+        return retryOutcome(response, record(parameters).retry_after);
+      }
       return { status: "dead-letter" };
     }
     const callback = config.callback;
@@ -128,11 +203,9 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
     const response = await post(callback.url, body, {
       "x-agat-timestamp": timestamp, "x-agat-signature": "sha256=" + signature, "idempotency-key": event.eventId,
     }, beforeSend);
+    if (isPartialResponse(response)) return { status: "unknown" };
     if (response.status >= 200 && response.status < 300) return { status: "delivered" };
-    if (response.status >= 500 || response.status === 429 || response.status === 408) {
-      const header = response.headers["retry-after"];
-      return { status: "retry", delaySeconds: retryDelay(header) ?? (header ? retryDelay((Date.parse(header) - Date.now()) / 1000) : undefined) };
-    }
+    if (response.status >= 500 || response.status === 429 || response.status === 408) return retryOutcome(response);
     return { status: "dead-letter" };
   };
 }
@@ -145,8 +218,9 @@ export async function registerWebhook(bot: NonNullable<ChatConfig["telegram"]>, 
     const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
       url: url.href, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
     }), {}, beforeSend);
-    const payload = parseBody(response.body);
-    if (response.status === 200 && payload.ok === true && payload.result === true) return;
+    const payload = telegramResponse(response);
+    if (response.status === 200 && payload?.ok === true && payload.result === true &&
+      payload.error_code === undefined && payload.parameters === undefined) return;
   } catch { /* No upstream URL, token or response in the API error. */ }
   throw new Error("Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
 }
