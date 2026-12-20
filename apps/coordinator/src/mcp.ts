@@ -4,6 +4,7 @@ import { httpToolDiagnostic, McpDiagnosticError } from "./mcp-diagnostics.js";
 import { assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
+import { globMatches } from "./mcp-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, hasStdioProbe, isManagedStdio, STDIO_PROTOCOL, validateBridge } from "./managed-stdio.js";
 
@@ -71,6 +72,7 @@ export interface McpServerConnection {
   catalog: McpCatalogTool[];
   catalogIssue?: string;
   invalidBinding?: boolean;
+  credentialUnavailable?: boolean;
   settingsRevision?: string;
   updatedAt?: string;
   catalogFailed?: boolean;
@@ -376,40 +378,36 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
   return normalized.sort((left, right) => left.publicName.localeCompare(right.publicName));
 }
 
+// Catalog offers must apply the same restrictions as the eventual dispatch.
+// This check only needs scope metadata, never a decrypted credential.
+export function mcpScopeRestriction(
+  scope: CredentialScope,
+  namespace: string,
+  tool?: { name: string; risk: McpToolRisk },
+): "scope" | "namespace" | "riskScope" | "toolScope" | null {
+  if (scope.kind === "project") return null;
+  if (scope.kind !== "mcp" || (scope.expiresAt !== null && !(Date.parse(scope.expiresAt) > Date.now()))) return "scope";
+  if (!scope.serverNamespaces.includes(namespace)) return "namespace";
+  if (tool && !scope.risks.includes(tool.risk)) return "riskScope";
+  if (tool && !scope.toolPatterns.some(pattern => globMatches(pattern, tool.name))) return "toolScope";
+  return null;
+}
+
 export function scopedMcpServerCredential(
   server: McpServerConnection,
   operation: "catalog" | "tool",
   tool?: McpCatalogTool,
 ): McpServerConnection {
+  if (server.credentialUnavailable) throw new McpDiagnosticError("credentialUnavailable");
   if (!server.credential) return server;
-  const scope = server.credential.scope ?? {
-    kind: "project" as const,
-    serverNamespaces: [],
-    toolPatterns: [],
-    risks: ["read", "write", "destructive", "unknown"] as McpToolRisk[],
-    allowCatalog: true,
-    expiresAt: null,
-  };
-  if (scope.kind === "mcp") {
-    if (scope.expiresAt && scope.expiresAt <= new Date().toISOString()) {
-      throw new McpDiagnosticError("scope");
-    }
-    if (!scope.serverNamespaces.includes(server.namespace)) {
-      throw new McpDiagnosticError("namespace");
-    }
-    if (operation === "catalog" && !scope.allowCatalog) return { ...server, credential: null };
-    if (operation === "tool") {
-      if (!tool) throw new Error("Для проверки scope отсутствует MCP tool");
-      const risk = mcpToolRisk(tool.annotations, server.trustAnnotations);
-      if (!scope.risks.includes(risk)) throw new McpDiagnosticError("riskScope");
-      if (!scope.toolPatterns.some((pattern) => {
-        const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-        return new RegExp(`^${escaped}$`).test(tool.name);
-      })) {
-        throw new McpDiagnosticError("toolScope");
-      }
-    }
-  }
+  const scope = server.credential.scope;
+  if (!scope || server.transport !== "http" && scope.kind !== "mcp") throw new McpDiagnosticError("credentials");
+  if (operation === "tool" && !tool) throw new Error("Для проверки scope отсутствует MCP tool");
+  const issue = mcpScopeRestriction(scope, server.namespace, operation === "tool" && tool
+    ? { name: tool.name, risk: mcpToolRisk(tool.annotations, server.trustAnnotations) }
+    : undefined);
+  if (issue) throw new McpDiagnosticError(issue);
+  if (operation === "catalog" && scope.kind === "mcp" && !scope.allowCatalog) return { ...server, credential: null };
   return server;
 }
 
@@ -759,10 +757,10 @@ export class McpGateway {
         (expected.expectedTransport === "stdio" && (server.transport === "http" || !isManagedStdio(server.sandbox))))) {
       throw new TransferPolicyError("mcp",409,"Настройки MCP изменились. Проверьте адрес сервера заново.");
     }
-    if (server.transport === "http" && server.invalidBinding) {
+    if (server.transport === "http" && (server.invalidBinding || server.credentialUnavailable)) {
       // Record a local failure so a full page of bad settings cannot
       // monopolize refreshDueServers. Never contact this destination.
-      const error = new McpDiagnosticError("connector");
+      const error = new McpDiagnosticError(server.credentialUnavailable ? "credentialUnavailable" : "connector");
       this.store.saveMcpCatalogError(id, error.message, server);
       throw error;
     }

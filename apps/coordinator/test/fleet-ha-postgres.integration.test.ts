@@ -3358,6 +3358,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.getMcpServerConnection(id, project)!.catalogFailed, true);
       first.saveMcpCatalog(id, tools, 60_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.getMcpServerConnection(id, project)!.catalogFailed, false);
+      const liveTool = () => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const [tool] = second.listMcpServers(project)[0]!.tools as { policy: string; credentialBlocked?: boolean }[];
+        assert.ok(tool);
+        return tool;
+      });
+      const scoped = { kind: "mcp" as const, serverNamespaces: ["remote"], toolPatterns: ["read"] };
+      assert.equal(liveTool().policy, "approval");
+      first.updateCredential(credentialId, { ...credential, scope: { ...scoped, risks: ["read"] } }, project);
+      assert.equal(liveTool().policy, "deny");
+      assert.equal(liveTool().credentialBlocked, true);
+      assert.doesNotMatch(JSON.stringify(liveTool()), /toolPatterns|serverNamespaces|fixture/);
+      // This tool has no trusted read annotation, whatever its name says.
+      first.updateCredential(credentialId, { ...credential, scope: { ...scoped, risks: ["unknown"] } }, project);
+      assert.equal(liveTool().policy, "approval");
+      assert.equal(liveTool().credentialBlocked, undefined);
       const beforeRotation = first.getMcpServerConnection(id, project)!;
       assert.deepEqual(beforeRotation.catalog, tools);
       second.updateCredential(credentialId, { ...credential, data: { apiKey: "replacement" } }, project);

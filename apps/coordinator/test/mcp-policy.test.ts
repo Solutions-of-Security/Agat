@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_MCP_POLICY,
   evaluateMcpPolicy,
+  globMatches,
   mcpArgumentsPreviewDiff,
   mcpPolicySha256,
   normalizeMcpPolicyDocument,
@@ -12,6 +13,16 @@ import {
 const hash = mcpPolicySha256(DEFAULT_MCP_POLICY);
 
 describe("MCP policy as code", () => {
+  it("matches the same literal and wildcard patterns in policy and credential scopes", () => {
+    for (const [pattern, name, matches] of [
+      ["read", "read", true], ["read", "Read", false],
+      ["read.*", "read.", true], ["read.*", "read_more", false],
+      ["r**d.?", "read.X", true], ["*data*get", "data_set_data_get", true],
+      ["get?", "get🧰", false], ["get??", "get🧰", true],
+      ["*", "line\u2028break", false], ["a*b*", "ac", false],
+    ] as const) assert.equal(globMatches(pattern, name), matches);
+  });
+
   it("maps risk labels to tiers and enforces four-eyes despite a legacy allow", () => {
     const read = evaluateMcpPolicy({
       document: DEFAULT_MCP_POLICY,

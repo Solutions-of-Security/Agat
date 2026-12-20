@@ -47,6 +47,7 @@ const diagnostics = {
   key: "API key MCP-сервера отсутствует",
   header: "HTTP header credentials MCP-сервера неполны",
   reserved: "Этот HTTP-заголовок управляется MCP gateway и не может быть credentials",
+  credentialUnavailable: "Реквизиты MCP недоступны. Проверьте настройки подключения.",
   credentials: "Тип credentials MCP-сервера не поддерживается",
 } as const;
 

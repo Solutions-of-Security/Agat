@@ -196,6 +196,38 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
   });
 
+  it("continues refreshing after a full page of unavailable credentials without sending anonymous requests", async () => {
+    const { store, upstream, gateway } = setup();
+    const brokenScope = String(store.createCredential({ name: "A", type: "api_key", data: { apiKey: "fixture" } }).id);
+    const brokenKey = String(store.createCredential({ name: "B", type: "api_key", data: { apiKey: "fixture" } }).id);
+    const entries = Array.from({ length: 11 }, (_, i) => String(store.createMcpServer({
+      name: "Remote" + i, namespace: "remote" + i, endpoint: "https://service.invalid",
+    }).id));
+    const stale = store.dueMcpServerIds(10);
+    const healthy = entries.find(id => !stale.includes(id))!;
+    for (const [index, id] of stale.entries()) {
+      store.db.prepare("UPDATE mcp_servers SET credential_id = ? WHERE id = ?").run(index % 2 ? brokenScope : brokenKey, id);
+    }
+    store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?").run('{"kind":"project","kind":"project"}', brokenScope);
+    store.db.prepare("UPDATE credentials SET secret_blob = ? WHERE id = ?").run("invalid-envelope", brokenKey);
+    const requests: string[] = [];
+    const list = upstream.listTools.bind(upstream);
+    upstream.tools = [readTool()];
+    upstream.listTools = async server => {
+      requests.push(server.id);
+      return list(server);
+    };
+    await gateway.refreshDueServers();
+    assert.deepEqual(requests, []);
+    assert.equal(store.dueMcpServerIds()[0], healthy);
+    for (const id of stale) {
+      assert.match(String(store.db.prepare("SELECT last_error FROM mcp_servers WHERE id = ?").get(id)!.last_error), /Реквизиты MCP недоступны/);
+    }
+    await gateway.refreshDueServers();
+    assert.deepEqual(requests, [healthy]);
+    assert.equal(store.getMcpServerConnection(healthy)!.catalog.length, 1);
+  });
+
   it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
     for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
       const { store, gateway, upstream } = setup();
@@ -651,7 +683,11 @@ describe("MCP gateway and risk policy", () => {
       namespace: "sdk",
       endpoint: "http://mcp-sdk.test/mcp",
       credentialId: "sdk-credential",
-      credential: { type: "api_key", data: { apiKey: "sdk-secret" } },
+      transport: "http",
+      sandbox: null,
+      credential: { type: "api_key", data: { apiKey: "sdk-secret" },
+        scope: { kind: "project", serverNamespaces: [], toolPatterns: [],
+          risks: ["read", "write", "destructive", "unknown"], allowCatalog: true, expiresAt: null } },
       enabled: true,
       trustAnnotations: true,
       allowInsecureHttp: true,
@@ -2768,20 +2804,82 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(allowed.status, "completed");
     assert.equal(upstream.calls.length, 1);
 
-    const server = gateway.listServers("default")[0] as { id: string };
-    gateway.setToolPolicy(server.id, "delete_customer", "allow", "default");
-    const destructive = await gateway.callLeaseTool({
+    const server = gateway.listServers("default")[0]!;
+    gateway.setToolPolicy(String(server.id), "delete_customer", "allow", "default");
+    const tools = gateway.listServers("default")[0]!.tools as { name: string; policy: string; requiredApprovals: number }[];
+    const denied = tools.find(t => t.name === "delete_customer")!;
+    assert.equal(denied.policy, "deny");
+    assert.equal(denied.requiredApprovals, 0);
+    assert.doesNotMatch(JSON.stringify(tools), /scoped-secret|find_\*/);
+    assert.deepEqual(lease.mcpTools.map(tool => tool.publicName), ["scopedcrm__find_customer"]);
+    await assert.rejects(gateway.callLeaseTool({
       nodeId,
       leaseId: lease.leaseId,
       publicName: "scopedcrm__delete_customer",
       clientCallId: "scoped-delete",
       arguments: {},
-    });
-    await gateway.decideCall(destructive.callId, "approve", "default", { subject: "a", display: "a" });
-    const deniedByScope = await gateway.decideCall(destructive.callId, "approve", "default", { subject: "b", display: "b" });
-    assert.equal(deniedByScope.status, "failed");
-    assert.match(deniedByScope.error ?? "", /Scope credentials/);
+    }), /не разрешён/);
+    assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls WHERE client_call_id = 'scoped-delete'").get(), undefined);
     assert.equal(upstream.calls.length, 1);
+  });
+
+  it("checks the tool pattern, current trust and scope expiry before offering a call", async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool("get.x"), readTool("get_x"), readTool("get.xy"),
+      { name: "get.y", inputSchema: { type: "object" }, annotations: { destructiveHint: true } }];
+    const credential = store.createCredential({
+      name: "Restricted", type: "api_key", data: { apiKey: "local-credential" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], toolPatterns: ["g**t.?"], risks: ["read"],
+        allowCatalog: false, expiresAt: new Date(now + 1_000).toISOString() },
+    });
+    const input = { name: "Lookup", namespace: "lookup", endpoint: "https://lookup.invalid",
+      credentialId: String(credential.id), defaultPolicy: "approval" as const, trustAnnotations: true };
+    const server = await gateway.createServer(input, "default");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    assert.deepEqual(lease.mcpTools.map(tool => tool.name), ["get.x"]);
+    const publicName = lease.mcpTools[0]!.publicName;
+    const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName,
+      clientCallId: "pending", arguments: { id: "1" } });
+    assert.equal(pending.status, "waiting_approval");
+    const policies = () => (store.listMcpServers()[0]!.tools as { name: string; policy: string }[])
+      .filter(tool => tool.policy !== "deny").map(tool => tool.name);
+    store.db.prepare("UPDATE mcp_servers SET trust_annotations = 0 WHERE id = ?").run(String(server.id));
+    assert.deepEqual(policies(), []);
+    store.db.prepare("UPDATE mcp_servers SET trust_annotations = 1 WHERE id = ?").run(String(server.id));
+    t.mock.timers.tick(999);
+    assert.deepEqual(policies(), ["get.x"]);
+    t.mock.timers.tick(1);
+    assert.deepEqual(policies(), []);
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "rejected");
+    assert.equal(upstream.calls.length, 0);
+    assert.equal(store.cancelRun(lease.run.id), true);
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools, []);
+  });
+
+  it("does not broaden a damaged credential scope or decrypt a secret to construct the offer", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const id = String(store.createCredential({ name: "Restricted", type: "api_key", data: { apiKey: "example" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], risks: ["read"], toolPatterns: ["find*"] } }).id);
+    await gateway.createServer({ name: "Lookup", namespace: "lookup", endpoint: "https://lookup.invalid",
+      trustAnnotations: true, defaultPolicy: "auto", credentialId: id }, "default");
+    const sql = store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?");
+    const scope = String(store.db.prepare("SELECT scope_json FROM credentials WHERE id = ?").get(id)!.scope_json);
+    for (const raw of ["{", "null", "{}", '{"kind":"mcp"}', scope.replace('"find*"', '"other"'),
+      scope.replace('"lookup"', '"different"'), scope.replace('"risks":["read"]', '"risks":null'),
+      scope.replace('"kind"', '"kind":"project","kind"')]) {
+      sql.run(raw, id);
+      const { lease } = addWorkerAndLease(store);
+      assert.deepEqual(lease.mcpTools, [], raw);
+      assert.equal(store.cancelRun(lease.run.id), true);
+    }
+    sql.run(scope, id);
+    store.db.prepare("UPDATE credentials SET secret_blob = ? WHERE id = ?").run("not-an-envelope", id);
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools.map(tool => tool.name), ["find_customer"]);
+    assert.equal(upstream.calls.length, 0);
   });
 
   it("routes an encrypted WASI profile through the same critical four-eyes policy boundary", async () => {

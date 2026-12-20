@@ -165,9 +165,28 @@ export function mcpPolicySha256(document: McpPolicyDocument): string {
   return createHash("sha256").update(serializeMcpPolicy(document)).digest("hex");
 }
 
-function globMatches(pattern: string, value: string): boolean {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-  return new RegExp(`^${escaped}$`).test(value);
+// The admitted patterns contain literal characters, '*' and '?' only.
+// Match UTF-16 code units as before. A wildcard cannot cross a line break.
+// Retain just the latest star rather than expanding the pattern into a regex.
+export function globMatches(pattern: string, value: string): boolean {
+  if (/[\r\n\u2028\u2029]/.test(value)) return false;
+  let p = 0, position = 0, star = -1, resume = 0;
+  while (position < value.length) {
+    if (pattern[p] === "*") {
+      star = p++;
+      resume = position;
+    } else if (pattern[p] === "?" || pattern[p] === value[position]) {
+      p++;
+      position++;
+    } else if (star >= 0) {
+      p = star + 1;
+      position = ++resume;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[p] === "*") p++;
+  return p === pattern.length;
 }
 
 function matchingRule(
