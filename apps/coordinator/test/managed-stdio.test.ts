@@ -24,6 +24,16 @@ const args = { baseCommit: commit, edits: [{ path: "demo.py", beforeSha256: sha(
 const textResult = (data: object, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(data) }], isError });
 const image = "registry.example/fixture@sha256:" + "a".repeat(64);
 
+const pathSchema = { type: "string", pattern: "^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$" };
+const editsSchema = {
+  type: "array", minItems: 1, maxItems: 8, items: {
+    type: "object", additionalProperties: false,
+    properties: { path: pathSchema, beforeSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      text: { type: "string", minLength: 1, maxLength: 65536 } },
+    required: ["path", "beforeSha256", "text"],
+  },
+};
+
 function profile(name = "verify"): CreateMcpServerInput {
   return {
     name: "git " + name, namespace: "dev_" + name, transport: "container", defaultPolicy: "approval",
@@ -32,8 +42,9 @@ function profile(name = "verify"): CreateMcpServerInput {
       tool: {
         name, annotations: name === "inspect" ? { readOnlyHint: true } : {},
         inputSchema: {
-          type: "object", additionalProperties: false, required: ["baseCommit"],
-          properties: { baseCommit: { type: "string", const: commit }, edits: { type: "array" } },
+          type: "object", additionalProperties: false, required: name === "inspect" ? ["baseCommit"] : ["baseCommit", "edits"],
+          properties: { baseCommit: { type: "string", const: commit },
+            ...(name === "inspect" ? { path: pathSchema } : { edits: editsSchema }) },
         },
       },
     },
@@ -328,12 +339,12 @@ test("snapshot verification rejects drift of runner, files, edits and receipt me
   ]) assert.equal(workspaceEvidence(textResult({ ...versionedEvidence, ...update })), null);
 });
 
-function versionedProfile() {
-  const input = profile();
+function versionedProfile(name = "verify", version = snapshotSha256, base = commit) {
+  const input = profile(name);
   input.sandbox!.tool.inputSchema = {
-    type: "object", additionalProperties: false, required: ["baseCommit", "edits", "snapshotSha256"],
-    properties: { baseCommit: { type: "string", const: commit }, snapshotSha256: { type: "string", const: snapshotSha256 },
-      edits: { type: "array" } },
+    type: "object", additionalProperties: false, required: name === "inspect" ? ["baseCommit"] : ["baseCommit", "snapshotSha256", "edits"],
+    properties: { baseCommit: { type: "string", const: base }, snapshotSha256: { type: "string", const: version },
+      ...(name === "inspect" ? { path: pathSchema } : { edits: editsSchema }) },
   };
   return input;
 }
@@ -472,4 +483,64 @@ test("the edited workspace may use exactly four MiB in either edit order, but ne
     assert.equal(verify("aaaa\n", reverse)?.workspaceBytes, cap);
     assert.throws(() => verify("aaaя\n", reverse));
   }
+});
+
+test("Git readiness cannot combine probes for different checkouts or edit schemas", async t => {
+  const { gateway } = fixture(t);
+  const ready = () => managedTools(gateway.listServers("default"));
+  const unavailable = { stdio: true, workspace: false };
+  await gateway.createServer(versionedProfile("inspect"), "default");
+  await gateway.createServer(versionedProfile("diff"), "default");
+  const other = await gateway.createServer(versionedProfile("verify", "a".repeat(64)), "default");
+  assert.deepEqual(ready(), unavailable);
+  async function add(prefix: string, input: CreateMcpServerInput) {
+    return gateway.createServer({ ...input, name: prefix + " git", namespace: prefix + "_git" }, "default");
+  }
+  await add("old", profile("verify"));
+  await add("commit", versionedProfile("verify", snapshotSha256, "b".repeat(40)));
+  await add("short", versionedProfile("verify", snapshotSha256, commit.slice(1)));
+  await add("partial", versionedProfile("verify", snapshotSha256.slice(1)));
+  const otherImage = versionedProfile();
+  otherImage.sandbox!.image = image.replace(/a{64}$/, "b".repeat(64));
+  await add("image", otherImage);
+  const incompatible = versionedProfile();
+  const properties = incompatible.sandbox!.tool.inputSchema.properties as Record<string, unknown>;
+  properties.edits = { type: "array", maxItems: 3 };
+  await add("limited", incompatible);
+  const optional = versionedProfile();
+  optional.sandbox!.tool.inputSchema.required = ["baseCommit", "edits"];
+  await add("optional", optional);
+  assert.deepEqual(ready(), unavailable);
+
+  const settings = await add("compatible", versionedProfile());
+  assert.deepEqual(ready(), { stdio: true, workspace: true });
+  const servers = gateway.listServers("default");
+  const match = servers.find(item => item.id === settings.id)!;
+  const probe = (match.tools as Record<string, unknown>[])[0]!;
+  for (const invalid of [
+    { tools: [{ ...probe, verifiedStdioProfile: "0".repeat(64) }] },
+    { tools: [] }, { requiresToolReview: true }, { enabled: false }, { lastError: "offline" },
+  ]) assert.deepEqual(managedTools(servers.map(row => row === match ? { ...row, ...invalid } : row)), unavailable);
+  gateway.setToolPolicy(String(settings.id), "verify", "deny", "default");
+  assert.deepEqual(ready(), unavailable);
+  // A second complete set stays usable regardless of the first one's policy.
+  await add("anotherread", versionedProfile("inspect", "a".repeat(64)));
+  await add("anotherdiff", versionedProfile("diff", "a".repeat(64)));
+  assert.deepEqual(ready(), { stdio: true, workspace: true });
+  gateway.updateServer(String(other.id), { enabled: false }, "default");
+  assert.deepEqual(ready(), unavailable);
+});
+
+test("matching arrays that cannot accept a file replacement are not a Git workspace", async t => {
+  const { gateway } = fixture(t);
+  await gateway.createServer(versionedProfile("inspect"), "default");
+  for (const name of ["diff", "verify"]) {
+    const input = versionedProfile(name);
+    const properties = input.sandbox!.tool.inputSchema.properties as Record<string, unknown>;
+    properties.edits = { type: "array", maxItems: 0 };
+    const server = await gateway.createServer(input, "default");
+    assert.equal(server.lastError, null);
+    assert.equal((server.tools as unknown[]).length, 1);
+  }
+  assert.deepEqual(managedTools(gateway.listServers("default")), { stdio: true, workspace: false });
 });

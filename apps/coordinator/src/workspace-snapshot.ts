@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 type Fields = Record<string, unknown>;
 
@@ -32,7 +33,7 @@ function pathAllowed(path: string, files: Fields): boolean {
   return true;
 }
 
-function matchesCommand(value: unknown, expected: string[]): boolean {
+function matchesStrings(value: unknown, expected: string[]): boolean {
   return Array.isArray(value) && value.length === expected.length && value.every((part, index) => part === expected[index]);
 }
 
@@ -40,6 +41,36 @@ const limits = {
   maxSnapshotBytes: 4 * 1024 * 1024, maxFileBytes: 128 * 1024, maxPatchBytes: 128 * 1024,
   maxFiles: 128, maxEdits: 8, maxEditCharacters: 65536,
 };
+
+const pathSchema = { type: "string", pattern: "^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$" };
+const editsSchema = {
+  type: "array", minItems: 1, maxItems: limits.maxEdits, items: {
+    type: "object", additionalProperties: false,
+    properties: { path: pathSchema, beforeSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      text: { type: "string", minLength: 1, maxLength: limits.maxEditCharacters } },
+    required: ["path", "beforeSha256", "text"],
+  },
+};
+
+// Deployment readiness is a property of one pinned checkout. The legacy
+// runner has no snapshot field and must never complete a versioned trio.
+export function workspaceProfileKey(image: string, name: string, schema: Fields) {
+  const read = name === "inspect";
+  if (!read && name !== "diff" && name !== "verify") return null;
+  const { properties, required } = schema;
+  if (!shape(schema, ["type", "additionalProperties", "properties", "required"]) || schema.type !== "object"
+    || schema.additionalProperties !== false || !object(properties) || !Array.isArray(required)) return null;
+  const { baseCommit, snapshotSha256, path, edits } = properties;
+  const pinned = Object.hasOwn(properties, "snapshotSha256");
+  if (!shape(baseCommit, ["type", "const"]) || baseCommit.type !== "string" || typeof baseCommit.const !== "string"
+    || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit.const)) return null;
+  if (pinned && (!shape(snapshotSha256, ["type", "const"]) || snapshotSha256.type !== "string" || !digest(snapshotSha256.const))) return null;
+  const expected = ["baseCommit", ...(read ? [] : ["edits", ...(pinned ? ["snapshotSha256"] : [])])];
+  if (required.some(key => typeof key !== "string") || !matchesStrings([...required].sort(), expected)
+    || !shape(properties, ["baseCommit", read ? "path" : "edits", ...(pinned ? ["snapshotSha256"] : [])])) return null;
+  if (read ? !isDeepStrictEqual(path, pathSchema) : !isDeepStrictEqual(edits, editsSchema)) return null;
+  return canonical([image, baseCommit.const, snapshotSha256 ?? null]);
+}
 
 function validSizes(snapshot: Fields, paths: string[], data: Fields): boolean {
   const { fileBytes, limits: declared } = snapshot;
@@ -105,7 +136,7 @@ export function validWorkspaceSnapshot(data: Fields): boolean {
   const test = runner.command[4];
   if (typeof test !== "string" || !test.endsWith(".py") || !Object.hasOwn(files, test) || editable.includes(test)) return false;
   const command = ["/usr/local/bin/python", "-B", "-s", "-S", test];
-  if (!matchesCommand(runner.command, command) || !matchesCommand(data.command, command)) return false;
+  if (!matchesStrings(runner.command, command) || !matchesStrings(data.command, command)) return false;
 
   if (!object(data.changes)) return false;
   const changes = Object.entries(data.changes);

@@ -69,7 +69,7 @@ export function deploymentSnapshot(config: CoordinatorConfig, dependencies: Depl
     dependencies.sandbox?.available ? "network_policy_unverified" : "sandbox_unavailable", "Нужны sandbox executor и подтверждённое исполнение NetworkPolicy.");
   const isolated = config.mcpEnabled && dependencies.sandbox?.available === true && dependencies.sandbox.networkPolicyEnforced;
   capability("workspace", "Проверка патчей Git", isolated && dependencies.managedTools?.workspace === true, "workspace_unavailable",
-    "Нужны изолированный OCI executor и синхронизированные inspect, diff, verify из одного образа проекта.");
+    "Нужны изолированный OCI executor и разрешённые inspect, diff, verify для одного образа и снимка Git. Синхронизируйте все три профиля в проекте.");
   capability("stdio", "MCP STDIO", isolated && dependencies.managedTools?.stdio === true, "stdio_unavailable",
     "Нужны OCI executor с проверенной NetworkPolicy и разрешённый профиль MCP STDIO после синхронизации.");
   const chatAvailable = Boolean(config.chat?.enabled && mode === "local" && identityReady && config.stateStoreDriver === "sqlite");

@@ -1,7 +1,7 @@
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
-import { matchesEditedSize, validWorkspaceSnapshot } from "./workspace-snapshot.js";
+import { matchesEditedSize, validWorkspaceSnapshot, workspaceProfileKey } from "./workspace-snapshot.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
 import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
 
@@ -43,20 +43,22 @@ export function validateBridge(profile: McpSandboxProfile, credentialId: string 
 
 export function managedTools(servers: Array<Record<string, unknown>>) {
   let stdio = false;
-  const images = new Map<string, Set<string>>();
+  const sources = new Map<string, Set<string>>();
   for (const server of servers) {
     const profile = server.sandbox as McpSandboxProfile | null;
-    if (server.transport !== "container" || !server.enabled || server.lastError || !profile?.image || !isManagedStdio(profile)) continue;
-    const permitted = (server.tools as Array<{name: string; policy: string}>)
-      .some((tool) => tool.name === profile.tool.name && (tool.policy === "approval" || tool.policy === "allow"));
-    if (!permitted) continue;
+    if (server.transport !== "container" || server.enabled !== true || server.lastError || server.requiresToolReview
+      || !profile?.image || !isManagedStdio(profile) || !Array.isArray(server.tools) || server.tools.length !== 1) continue;
+    const tool = server.tools[0] as McpCatalogTool & { policy: unknown };
+    if (!tool || (tool.policy !== "approval" && tool.policy !== "allow") || !hasStdioProbe(profile, tool)) continue;
     stdio = true;
     if (!workspace(profile)) continue;
-    const names = images.get(profile.image) ?? new Set<string>();
+    const key = workspaceProfileKey(profile.image, profile.tool.name, profile.tool.inputSchema);
+    if (!key) continue;
+    const names = sources.get(key) ?? new Set<string>();
     names.add(profile.tool.name);
-    images.set(profile.image, names);
+    sources.set(key, names);
   }
-  return { stdio, workspace: [...images.values()].some((names) => ["inspect", "diff", "verify"].every((name) => names.has(name))) };
+  return { stdio, workspace: [...sources.values()].some(names => ["inspect", "diff", "verify"].every(name => names.has(name))) };
 }
 
 type BridgeOperation = { mode: "catalog" } | { mode: "call"; args: Record<string, unknown> };
