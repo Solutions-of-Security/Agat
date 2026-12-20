@@ -175,11 +175,16 @@ export class ChatService {
     for (const part of messages) {
       const id = randomUUID();
       const now = this.clock();
-      const seq = this.db.prepare("INSERT INTO chat_outbox (id,session,body,text,status,created,due) VALUES(?,?,'',?,'pending',?,?)")
-        .run(id, session.id, part, now, now).lastInsertRowid;
-      const event: ChatEvent = { version: 1, eventId: id, type, sequence: Number(seq), projectId: session.project,
+      const seq = this.db.prepare(`INSERT INTO chat_outbox (id,session,body,text,status,created,due)
+        VALUES(?,?,'',?,'pending',?,?) RETURNING seq`).get(id, session.id, part, now, now)?.seq;
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
+        throw new ChatError(503, "Не удалось сохранить уведомление диалога");
+      }
+      const event: ChatEvent = { version: 1, eventId: id, type, sequence: seq, projectId: session.project,
         conversationId: session.id, turnId: turn?.id ?? null, runId: turn?.run ?? null };
-      this.db.prepare("UPDATE chat_outbox SET body = ? WHERE id = ?").run(JSON.stringify(event), id);
+      const saved = this.db.prepare("UPDATE chat_outbox SET body = ? WHERE id = ? AND seq = ?")
+        .run(JSON.stringify(event), id, seq);
+      if (Number(saved.changes) !== 1) throw new ChatError(503, "Не удалось сохранить уведомление диалога");
     }
   }
 
@@ -205,8 +210,9 @@ export class ChatService {
     const status = String(run?.status);
     if (!terminal.has(status)) return;
     const answer = status === "completed" && typeof run?.output === "string" ? run.output : null;
-    this.db.prepare("UPDATE chat_turns SET status = ?, answer = ? WHERE id = ?").run(
-      status, answer && answer.length > MAX_RESULT ? null : answer, turn.id);
+    const settled = this.db.prepare("UPDATE chat_turns SET status = ?, answer = ? WHERE id = ? AND status = 'active'")
+      .run(status, answer && answer.length > MAX_RESULT ? null : answer, turn.id);
+    if (Number(settled.changes) !== 1) throw new ChatError(503, "Не удалось сохранить ответ диалога");
     const message = status === "cancelled" ? "Запуск отменён." : status === "failed" ? "Ошибка выполнения. Проверьте журнал запуска."
       : !answer ? "Запуск завершён без текста." : answer.length > MAX_RESULT ? "Ответ слишком длинный для чата. Откройте запуск." : answer;
     this.enqueue(session, status, message + "\n" + this.link(turn), turn);
@@ -365,8 +371,9 @@ export class ChatService {
         publicModelContext: current.recipient ? [current.recipient] : undefined }, session.project);
     });
     const turn: Turn = { id: randomUUID(), run: run.id, status: "active", prompt: text, answer: null };
-    this.db.prepare("INSERT INTO chat_turns(id, session, run, prompt, status) VALUES(?,?,?,?,?)")
+    const inserted = this.db.prepare("INSERT INTO chat_turns(id, session, run, prompt, status) VALUES(?,?,?,?,?)")
       .run(turn.id, session.id, run.id, text, turn.status);
+    if (Number(inserted.changes) !== 1) throw new ChatError(503, "Не удалось сохранить реплику диалога");
     const linked = this.db.prepare("UPDATE chat_inbox SET turn_id = ?, receipt_sha256 = ? WHERE event_hash = ?")
       .run(turn.id, recipient ? null : receiptHash(session, eventKey, payloadHash, turn.id, turn.run), eventKey);
     if (Number(linked.changes) !== 1) throw new ChatError(409, "Не удалось привязать событие к запуску диалога");

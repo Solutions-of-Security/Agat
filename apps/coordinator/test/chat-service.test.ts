@@ -749,6 +749,61 @@ test("a retried reset or stale close cannot cancel a newer turn or erase its pen
   assert.deepEqual(await post("close"), { closed: true });
 });
 
+test("a skipped turn or acceptance event rolls back the entire Telegram admission", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  const { db } = f.store;
+  for (const operation of ["INSERT ON chat_turns", "INSERT ON chat_outbox", "UPDATE OF body ON chat_outbox"]) {
+    db.exec(`CREATE TRIGGER skip_write BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    assert.throws(() => f.receive(1, "once"), /сохранить/);
+    db.exec("DROP TRIGGER skip_write");
+    for (const table of ["runs", "chat_turns", "chat_inbox", "chat_outbox"]) {
+      assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n, 0, table);
+    }
+  }
+  f.receive(1, "once");
+  f.receive(1, "once");
+  await f.chat.pump();
+  const { turns, deliveries } = await f.read(url);
+  assert.equal(turns.length, 1);
+  assert.equal(deliveries.length, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]!.event.turnId, turns[0]!.id);
+  assert.equal(f.sent[0]!.event.runId, turns[0]!.runId);
+  assert.equal(f.sent[0]!.event.type, "accepted");
+});
+
+test("terminal update and all Telegram parts commit together even when SQLite skips a write", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "long answer");
+  await f.chat.pump();
+  const accepted = f.sent[0]!.event;
+  const answer = "а".repeat(5000);
+  f.finish(answer);
+  const { db } = f.store;
+  for (const operation of [
+    "UPDATE OF status ON chat_turns",
+    "INSERT ON chat_outbox WHEN length(NEW.text) < 4096",
+    "UPDATE OF body ON chat_outbox WHEN length(NEW.text) < 4096",
+  ]) {
+    db.exec(`CREATE TRIGGER skip_write BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    await assert.rejects(f.read(url), /сохранить/);
+    db.exec("DROP TRIGGER skip_write");
+    assert.equal(db.prepare("SELECT status FROM runs WHERE id = ?").get(accepted.runId)!.status, "completed");
+    assert.equal(db.prepare("SELECT status FROM chat_turns").get()!.status, "active");
+    assert.equal(db.prepare("SELECT answer FROM chat_turns").get()!.answer, null);
+    assert.deepEqual(db.prepare("SELECT id FROM chat_outbox").all().map(row => row.id), [accepted.eventId]);
+  }
+  f.restart();
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.equal((await f.read(url)).turns[0]!.answer, answer);
+  assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "completed", "completed"]);
+  assert.equal(new Set(f.sent.map(item => item.event.eventId)).size, 3);
+  assert.equal(f.sent.slice(1).map(item => item.telegram!.text).join(""), answer + "\n" + origin + "/#runs/" + accepted.runId);
+});
+
 test("Telegram retries explicit throttling only. A lost confirmation stays unknown until reconciliation", async t => {
   let n = 0;
   const f = fixture(t, async () => {
