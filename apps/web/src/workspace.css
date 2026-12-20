@@ -1008,8 +1008,10 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   border-block: 1px solid var(--line);
   padding-block: 16px;
 }
+.approval-detail--empty > div { min-width: 0; }
+.approval-detail--empty .run-link-project { margin-block: 16px; }
 .run-link-project .field, .run-link-project select { min-width: 0; width: 100%; }
-.run-link-project .button { white-space: normal; height: auto; min-height: 44px; }
+.run-link-project .button { white-space: normal; height: auto; min-height: 44px; padding-block: 10px; line-height: 1.35; }
 
 .report-setup { background: var(--surface); }
 .report-setup > .dialog-head {

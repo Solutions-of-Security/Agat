@@ -18,6 +18,7 @@ import { Icon } from "./Icon";
 interface ApprovalsPageProps {
   projectId: string;
   historyOpen: boolean;
+  projectPicker?: React.ReactNode;
   canDecideApprovals: boolean;
   overview: Overview;
   selectedApprovalId: string | null;
@@ -51,6 +52,7 @@ function statusLabel(item: ApprovalInboxItem) {
 export function ApprovalsPage({
   projectId,
   historyOpen,
+  projectPicker,
   canDecideApprovals,
   overview,
   selectedApprovalId,
@@ -68,7 +70,7 @@ export function ApprovalsPage({
     // Move focus on navigation only. Background refreshes must not interrupt typing.
     const root = main.current;
     if (!root || historyOpen) return;
-    const back = root.querySelector<HTMLButtonElement>(".approval-detail__back, .approval-detail--empty button, .approval-choose button");
+    const back = root.querySelector<HTMLElement>(".approval-detail__back, .approval-detail--empty select:enabled, .approval-detail--empty > div > button, .approval-choose button");
     if (detailOpen) {
       openedFrom.current = selectedApprovalId ?? "";
       const target = back?.getClientRects().length ? back : root.querySelector<HTMLElement>("#approval-detail-title");
@@ -265,7 +267,7 @@ export function ApprovalsPage({
             <h2 id="approval-choose-title">Выберите согласование запуска</h2>
             {choices.map(item => (
               <button type="button" key={item.id} onClick={() => onSelect(item)}>
-                <strong>{item.action}</strong>
+                <strong>Открыть запрос «{item.action}»</strong>
                 <span>{item.status === "pending" ? "Ожидает решения" : statusLabel(item)} · {item.id}</span>
               </button>
             ))}
@@ -274,6 +276,7 @@ export function ApprovalsPage({
           key={selected?.id}
           item={selected}
           missingTarget={(detailOpen || !!decisionTarget) && !selected}
+          projectPicker={legacyRunId && !targetId && !overview.runs.some(run => run.id === legacyRunId) ? projectPicker : null}
           run={overview.runs.find(run => run.id === selected?.approval.runId)}
           events={overview.events}
           busy={busy}

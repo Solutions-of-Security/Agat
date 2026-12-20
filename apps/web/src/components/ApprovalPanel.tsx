@@ -16,6 +16,7 @@ interface ApprovalPanelProps {
   item: ApprovalInboxItem | null;
   projectId: string;
   missingTarget?: boolean;
+  projectPicker?: React.ReactNode;
   run?: Run;
   sources?: KnowledgeSource[];
   events?: AgatEvent[];
@@ -42,7 +43,7 @@ const statusCopy = {
   rejected: "Отклонено",
 } as const;
 
-export function ApprovalPanel({ item, projectId, missingTarget, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
+export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
   const pauseId = useId();
@@ -148,6 +149,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
           <div>
             <h2>Согласование недоступно</h2>
             <p>В текущем проекте нет этого запроса в списке последних согласований. Проверьте журнал решений.</p>
+            {projectPicker}
             <button className="button button--secondary" type="button" onClick={onBack}>Все согласования</button>
           </div>
         ) : (

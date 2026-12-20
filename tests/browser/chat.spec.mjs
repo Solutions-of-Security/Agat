@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { mock } from "node:test";
+import { normalizeCatalogTools } from "../../apps/coordinator/dist/mcp.js";
 import { ChatService } from "../../apps/coordinator/dist/chat-service.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,12 +29,13 @@ async function withChat(page, scenario, expectedError, external = false, channel
   store.leaseServerModel = () => null;
   const identities = new LocalIdentityProvider(store.db, origin);
   const owner = identities.bootstrap("chat-owner");
-  if (channel === "telegram") store.createProject({ id: "other", name: "Другой проект" });
+  const useTelegram = channel === "telegram" || channel === "telegram-vote";
+  if (useTelegram) store.createProject({ id: "other", name: "Другой проект" });
   const login = scopes ? identities.issueCredential(owner.principal.subject, {
     label: "Chat test", application: "agat-web", purpose: "personal", roles: ["admin"], projectIds: ["*"],
     scopes, expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   }) : owner;
-  const telegram = channel === "telegram" ? {
+  const telegram = useTelegram ? {
     project: "default", installation: "123456", token: "fixture", secret: "synthetic-in-process-only",
   } : undefined;
   const binding = telegram && identities.createBinding({
@@ -52,7 +54,7 @@ async function withChat(page, scenario, expectedError, external = false, channel
       ...((channel === "https" || channel === "run-notice") && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
   };
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
-    localAuthOrigin: origin, chat, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
+    localAuthOrigin: origin, chat, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: channel === "telegram-vote",
     a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin],
     serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)) },
   store, undefined, undefined, undefined, undefined, undefined, shutdown.signal);
@@ -1449,4 +1451,115 @@ test("a Telegram run link opens only in the project explicitly chosen by an auth
       expect([...new Set(lookups)]).toEqual([original, remaining]);
     } finally { await context.close(); }
   }, /server responded with a status of (403|404)/, false, "telegram");
+});
+
+test("a Telegram approval link survives login and checks the chosen project without deciding a neighbouring tool call", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, identities, store, worker, telegram, owner, pump }) => {
+    await expect(box.getByText("Пишите боту", { exact: false })).toBeVisible();
+    const server = store.createMcpServer({ name: "Учебный", namespace: "chat", endpoint: "http://127.0.0.1:1/mcp",
+      allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "approval" }, "default");
+    const tools = ["first", "second"].map(name => ({ name, inputSchema: { type: "object" },
+      annotations: { destructiveHint: true } }));
+    store.saveMcpCatalog(server.id, normalizeCatalogTools("chat", tools), 600_000, "private");
+    const messages = [];
+    const local = new ChatService(store, identities, { enabled: true, telegram }, async (entry, verify) => {
+      verify();
+      messages.push(entry);
+      return { status: "delivered" };
+    });
+    const receive = (id, text) => local.receiveTelegram(telegram.secret, { update_id: id, message: {
+      date: Math.floor(Date.now() / 1000) + 2, message_id: 800 + id, text,
+      from: { id: 23456, is_bot: false }, chat: { type: "private", id: 23456 },
+    } });
+    let lease;
+    const ask = name => store.beginMcpToolCall({ nodeId: worker.id, leaseId: lease.leaseId,
+      publicName: "chat__" + name, clientCallId: randomUUID(), arguments: {},
+      approvalTtlSeconds: 300, executionTtlSeconds: 60 }).call;
+    let first;
+    try {
+      receive(1, "Подготовить данные");
+      lease = store.leaseNext(worker.id, "test", true);
+      expect(lease).toBeTruthy();
+      first = ask("first");
+      expect(first.status).toBe("waiting_approval");
+      receive(2, "/approve");
+      receive(3, "/status");
+      await pump.call(local);
+    } finally { local.stop(); }
+    expect(messages.map(item => item.event.type)).toEqual(["accepted", "blocked", "status"]);
+    const runId = messages[0].event.runId;
+    const link = messages.at(-1).telegram.text.split("\n").at(-1);
+    const origin = new URL(page.url()).origin;
+    expect(link).toBe(origin + "/#approvals/" + runId);
+    const writes = [];
+    page.on("request", req => {
+      if (req.method() === "POST" && /\/mcp\/tool-calls\/[^/]+\/decision$/.test(req.url())) {
+        writes.push([req.headers()["x-agat-project-id"], new URL(req.url()).pathname, req.postDataJSON().decision]);
+      }
+    });
+    const access = page.getByLabel("Активный проект");
+    await access.selectOption("other", { force: true });
+    await expect(box).toHaveCount(0);
+    await expect(access).toHaveValue("other");
+    await page.goto("about:blank");
+    await page.context().clearCookies();
+    await page.goto(link);
+    await page.getByLabel("Персональный ключ", { exact: true }).fill(owner.token);
+    await page.getByRole("button", { name: "Войти", exact: true }).click();
+    const detail = page.locator(".approval-detail");
+    const choose = detail.getByLabel("Проверить ссылку в другом проекте");
+    await expect(choose).toHaveValue("");
+    await expect(detail).toContainText("Согласование недоступно");
+    await expect(choose).toBeFocused();
+    await expect(page.locator("body")).not.toContainText("chat__first");
+    await expect(access).toHaveValue("other");
+    await expect(page).toHaveURL(link);
+    await choose.selectOption("default");
+    const open = detail.getByRole("button", { name: "Сменить проект и открыть согласования" });
+    await open.scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("telegram-approval-link.png"), animations: "disabled" });
+    // Even a fresh cookie for the same account cannot reuse the old selection.
+    const renewed = await page.context().request.post(origin + "/api/v1/auth/local/login",
+      { data: { token: owner.token }, headers: { origin } });
+    expect(renewed.status()).toBe(200);
+    await open.click();
+    await expect(detail.getByRole("alert")).toContainText("Сеанс изменился");
+    await expect(choose).toHaveValue("");
+    await expect(access).toHaveValue("other");
+    await expect(page).toHaveURL(link);
+    await page.reload();
+    await expect(choose).toHaveValue("");
+    await choose.selectOption("default");
+    await open.click();
+    await expect(access).toHaveValue("default");
+    await expect(page).toHaveURL(link);
+    await expect(detail).toContainText("chat__first");
+    await expect(choose).toHaveCount(0);
+    const second = ask("second");
+    await expect(page.locator(".approval-queue__item").filter({ hasText: "chat__second" })).toHaveCount(1, { timeout: 20_000 });
+    await expect(detail).toContainText("chat__first");
+    expect(writes).toEqual([]);
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_call_approvals").get().n).toBe(0);
+    await detail.getByRole("button", { name: "Отклонить", exact: true }).click();
+    await detail.getByLabel(/Причина отклонения/).fill("Учебная проверка");
+    expect(writes).toEqual([]);
+    await detail.getByRole("button", { name: "Подтвердить отклонение" }).click();
+    await expect(detail.locator(".approval-resolution--rejected")).toBeVisible();
+    expect(writes).toEqual([["default", "/api/v1/mcp/tool-calls/" + first.callId + "/decision", "reject"]]);
+    const state = id => store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(id).status;
+    expect(state(first.callId)).toBe("rejected");
+    expect(state(second.callId)).toBe("waiting_approval");
+    await page.goto(origin + "/#approvals/" + randomUUID());
+    await expect(detail).toContainText("Согласование недоступно");
+    await expect(detail.locator("form.approval-decision")).toHaveCount(0);
+    await page.goto(link);
+    await expect(detail.getByRole("heading", { name: "Выберите согласование запуска" })).toBeVisible();
+    await expect(detail.locator("form.approval-decision")).toHaveCount(0);
+    await detail.getByRole("button", { name: /Открыть запрос.*chat__second/ }).click();
+    await expect(detail.locator("form.approval-decision")).toBeVisible();
+    await expect(page).toHaveURL(link + "/mcp%3A" + second.callId);
+    expect(writes).toHaveLength(1);
+    expect(state(second.callId)).toBe("waiting_approval");
+  }, undefined, false, "telegram-vote");
 });
