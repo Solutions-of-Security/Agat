@@ -464,3 +464,92 @@ test("the model registry verifies the local session even when the same admin sig
   assert.equal((await read(second)).status,200);
   assert.equal((await f.api("/model-connections",f.owner.token,"default")).status,200);
 }));
+
+test("agent model checks require design rights and cannot create agents, spend money or disclose credentials",async()=>fixture(async f=>{
+  const project="alpha", path="/agents/model-check";
+  const registry=f.store.modelConnections;
+  const model=registry.create(project,{name:"Draft provider",provider:"openai-compatible",
+    endpoint:"https://provider.invalid/v1",model:"draft",apiKey:"synthetic-check-key",
+    inputMicros:1,outputMicros:2,budgetMicros:100000},"admin");
+  const agent={name:"Potential editor",role:"Editor",systemPrompt:"Verify supplied statements",model:model.reference,
+    runtime:"single",runtimeConfig:{profile:"tool_loop_v1",maxIterations:6}};
+  const input={agent,revision:1,sample:"Review a public example"};
+  const principal=f.identities.createPrincipal({username:"check-designer",kind:"user",roles:["designer"],projectIds:[project]});
+  const user=f.issue(principal,{scopes:["design","read"]});
+  assert.equal((await f.api(path,f.issue(principal,{scopes:["design"]}).token,project,"POST",input)).status,403);
+  const admin=f.keys[0]!.token;
+  const check=(body:unknown)=>f.api(path,user.token,project,"POST",body);
+  assert.equal((await f.api(path,undefined,project,"POST",input)).status,401);
+  assert.equal((await f.api(path,f.issue(f.principals[0]!,{scopes:["read"]}).token,project,"POST",input)).status,403);
+  assert.equal((await f.api(path,f.keys[1]!.token,project,"POST",input)).status,403);
+  assert.equal((await f.api(path,f.keys[1]!.token,"beta","POST",input)).status,400);
+  assert.equal((await check(input)).status,400); // no project budget
+  registry.limits(project,{budgetMicros:100000,runMicros:50000},"admin");
+  const snapshot=()=>({agents:f.store.listAgents(project),calls:registry.summary(project),
+    runs:f.store.db.prepare("SELECT id FROM runs WHERE project_id=?").all(project)});
+  const initial=snapshot();
+  const ok=await check(input);
+  assert.equal(ok.status,200);
+  assert.equal(ok.headers.get("cache-control"),"no-store");
+  const result=await ok.json();
+  assert.equal(result.reference,model.reference);
+  assert.equal(result.projectId,project);
+  assert.equal(result.revision,1);
+  assert.equal(result.local,false);
+  assert.equal(result.provider,"openai-compatible");
+  assert.equal(result.model,"draft");
+  assert.ok(result.budget.estimatedInputTokens>result.budget.requestBytes);
+  assert.match(result.requestSha256,/^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(result),/synthetic-check-key|Verify supplied statements|public example|provider\.invalid|budgetMicros/);
+  for (const bad of [null,{},[],{...input,sample:" "},{...input,sample:"x".repeat(4001)},{...input,revision:"1"},
+    {...input,project:"beta"},{...input,agent:{...agent,tools:["unexpected"]}},{...input,agent:{...agent,name:"Agent alpha"}},
+    {...input,agent:{...agent,model:"test-model"}},{...input,agent:{...agent,runtime:"langgraph"}},
+    {...input,agent:{...agent,systemPrompt:""}},{...input,agent:{...agent,systemPrompt:"x".repeat(17000)}}]) {
+    assert.equal((await check(bad)).status,400);
+  }
+  const stale=await check({...input,revision:2});
+  assert.equal(stale.status,409);
+  assert.equal((await stale.json()).code,"MODEL_REVISION_CONFLICT");
+  const login=await f.api("/auth/local/login",undefined,project,"POST",{token:admin},{origin});
+  const cookie=login.headers.get("set-cookie")!.split(";")[0]!;
+  assert.equal((await f.api(path,undefined,project,"POST",input,{origin,cookie})).status,403);
+  const csrf=(await login.json()).csrfToken;
+  assert.equal((await f.api(path,undefined,project,"POST",input,{origin,cookie,"x-agat-csrf-token":csrf})).status,200);
+  assert.equal(result.budgetRevision,1);
+  assert.equal(result.peerRevision,null);
+  assert.match(result.checkSha256,/^[a-f0-9]{64}$/);
+  const savePath="/agents/checked";
+  const checked={draft:input,checkSha256:result.checkSha256};
+  const save=(body:unknown)=>f.api(savePath,user.token,project,"POST",body);
+  assert.equal((await f.api(savePath,undefined,project,"POST",checked,{origin,cookie})).status,403);
+  for (const scopes of [["read"],["design"]] as const) {
+    assert.equal((await f.api(savePath,f.issue(principal,{scopes:[...scopes]}).token,project,"POST",checked)).status,403);
+  }
+  assert.equal((await f.api(savePath,user.token,"beta","POST",checked)).status,403);
+  for (const bad of [null,{},input,{draft:input},{...checked,checkSha256:""},{...checked,extra:true},
+    {...checked,draft:{...input,agent:{...agent,tools:[]}}}]) {
+    assert.equal((await save(bad)).status,400);
+  }
+  for (const draft of [{...input,sample:"Another public text"},{...input,agent:{...agent,role:"Author"}},
+    {...input,agent:{...agent,systemPrompt:"Write a summary"}}]) {
+    assert.equal((await save({...checked,draft})).status,409);
+  }
+  assert.equal((await save({...checked,checkSha256:"0".repeat(64)})).status,409);
+  assert.deepEqual(snapshot(),initial);
+  registry.limits(project,{budgetMicros:200000,runMicros:50000,revision:1},"admin");
+  assert.equal((await save(checked)).status,409);
+  const current=await (await check(input)).json();
+  assert.notEqual(current.checkSha256,result.checkSha256);
+  const created=await save({draft:input,checkSha256:current.checkSha256});
+  assert.equal(created.status,201);
+  assert.equal(created.headers.get("cache-control"),"no-store");
+  const saved=await created.json();
+  assert.equal(saved.name,agent.name);
+  assert.equal(saved.model,agent.model);
+  assert.doesNotMatch(JSON.stringify(saved),/public example|checkSha256|synthetic-check-key/);
+  assert.equal(snapshot().agents.length,initial.agents.length+1);
+  assert.deepEqual(snapshot().runs,initial.runs);
+  assert.deepEqual(snapshot().calls.calls,initial.calls.calls);
+  assert.equal((await check(input)).status,400);
+  assert.equal((await f.api("/agents",user.token,project,"POST",{...agent,name:"Ordinary editor"})).status,201);
+}));

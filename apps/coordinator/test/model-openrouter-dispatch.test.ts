@@ -541,3 +541,36 @@ for (const outcome of ["success","timeout","rejection"] as const) test("a proces
   assert.equal(store.getProcessInstance(String(instance.id))?.status,outcome==="success"?"completed":"failed");
   checkHistory();
 });
+
+for (const format of formats) test("agent model preview measures "+format+" locally without authorizing a call",async t=>{
+  const {store,registry,connection,requests,submit}=fixture(t,format);
+  const agent={name:"Draft preview",role:"Editor",systemPrompt:"Reply concisely",model:connection.reference};
+  const input={agent,sample:"Prepared input",revision:1};
+  const before=registry.summary("default");
+  const preview=store.checkAgentModel(input);
+  assert.equal(preview.answerFormat,format);
+  assert.equal(preview.model,options.model);
+  assert.equal(preview.requestSha256,createHash("sha256").update(JSON.stringify(input)).digest("hex"));
+  assert.ok(preview.budget);
+  assert.doesNotMatch(JSON.stringify(preview),/synthetic-format-key|Reply concisely|Prepared input/);
+  assert.throws(()=>store.checkAgentModel({...input,agent:{...agent,systemPrompt:"alice@example.org"}}),/защищённые данные/);
+  assert.throws(()=>store.checkAgentModel({...input,sample:"alice@example.org"}),/защищённые данные/);
+  assert.equal(requests.length,0);
+  assert.deepEqual(registry.summary("default"),before);
+  assert.throws(()=>store.createRun({name:"No grant",input:input.sample,approvalRequired:false,
+    agentIds:[String(store.createCheckedAgent({draft:input,checkSha256:preview.checkSha256}).id)]}),/подтвердите публичность/);
+  assert.equal(requests.length,0);
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed",failure(store,run.id));
+  assert.deepEqual(requests.map(r=>r.method),["GET","POST"]);
+  assert.equal(preview.budget.requestBytes,Buffer.byteLength(requests[1]!.body));
+  assert.deepEqual(registry.summary("default").calls[0]!.details.budget,preview.budget);
+  const draft={...input,agent:{...agent,name:"Blocked"}};
+  const checked={draft,checkSha256:store.checkAgentModel(draft).checkSha256};
+  setModelPolicy(store,"default","owner",{enabled:false,revision:0});
+  assert.throws(()=>store.checkAgentModel(draft),/внешним моделям запрещена/);
+  assert.throws(()=>store.createCheckedAgent(checked),/внешним моделям запрещена/);
+  setModelPolicy(store,"default","owner",{enabled:true,revision:1});
+  assert.throws(()=>store.createCheckedAgent(checked),/условия проверки/);
+  assert.equal(requests.length,2);
+});

@@ -29,6 +29,12 @@ export function outputParameters(c:ProviderConfig, output:OpenRouterOutput) {
     || routes.coverage?.[key]!=="all" || openRouterCoverage(routes)[key]!=="all") {
     throw new Error("Провайдер не подтвердил параметры формата ответа для всех маршрутов");
   }
+  return answerParameters(format);
+}
+
+// The wire layout is also used to size a local preview. Dispatch must first
+// validate the current provider capabilities in outputParameters above.
+export function answerParameters(format:OpenRouterFormat) {
   const schema={type:"object",properties:{answer:{type:"string"}},required:["answer"],additionalProperties:false};
   if (format==="json_schema") {
     return {response_format:{type:"json_schema",json_schema:{name:"agat_answer",strict:true,schema}}};

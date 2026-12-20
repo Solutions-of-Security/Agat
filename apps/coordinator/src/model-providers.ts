@@ -2,7 +2,7 @@ import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-tran
 import { disabledOpenRouterPlugins, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterPriceLimit } from "./model-billing.js";
 import { ModelProviderError } from "./model-provider-error.js";
-import { openRouterOutput, outputParameters, type OpenRouterFormat, type OpenRouterOutput } from "./openrouter-output.js";
+import { answerParameters, openRouterOutput, outputParameters, type OpenRouterFormat, type OpenRouterOutput } from "./openrouter-output.js";
 import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
@@ -200,21 +200,30 @@ export function approvedEndpoint(provider: Provider, value: string, allowlist: s
   if (!isLocal(endpoint) && new URL(endpoint).protocol !== "https:") throw new Error("Для внешнего адреса требуется HTTPS");
   return endpoint;
 }
+function generationPayload(c: ProviderConfig, messages: PreparedMessage[], parameters: ObjectMap) {
+  const payload: ObjectMap={...adapters[c.provider].request(c,messages),...parameters};
+  const body=JSON.stringify(payload);
+  const budget=generationBudget(body,messages.length,c.maxTokens,c.contextWindow);
+  return {body,budget,route:c.provider==="openrouter" ? payload.provider : undefined};
+}
+
+// A preview has no decoder, payload, headers or authority to send a request.
+export function previewGenerationBudget(c: ProviderConfig, messages: PreparedMessage[]) {
+  return generationPayload(c,messages,c.answerFormat ? answerParameters(c.answerFormat) : {}).budget;
+}
+
 export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[], output?: OpenRouterOutput) {
   if (c.answerFormat!==undefined && c.answerFormat!==output?.format) {
     throw new Error("Не подтверждён формат ответа подключения");
   }
   const adapter=adapters[c.provider];
-  const request=adapter.request(c,messages);
   const parameters=output===undefined ? {} : outputParameters(c,output);
-  const payload:ObjectMap={...request,...parameters};
-  const body=JSON.stringify(payload);
+  const payload=generationPayload(c,messages,parameters);
   // Bind the decoder to the exact output format included in the budgeted body.
   const format=output?.format;
   const parse=format===undefined ? adapter.parse
     : parseAnswer(adapter.receipt, data=>compatibleText(data,format)).parse;
-  return { body, budget:generationBudget(body,messages.length,c.maxTokens,c.contextWindow), parse,
-    route:c.provider==="openrouter" ? payload.provider : undefined };
+  return { ...payload, parse };
 }
 
 export type CatalogRequest = null | {catalog:"endpoints"};

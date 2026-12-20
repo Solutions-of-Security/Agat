@@ -1214,6 +1214,8 @@ function normalizeEmbeddingModels(value: unknown): string[] {
   return [...new Set(models)];
 }
 
+type AgentModelDraft = {agent: CreateAgentInput; revision: number; sample: string};
+
 function normalizeAgentInput(input: CreateAgentInput): {
   name: string;
   role: string;
@@ -8153,7 +8155,7 @@ export class AgatStore {
     };
   }
 
-  getA2ARemoteConnection(id: string, projectId?: string, enabledOnly = false): A2ARemoteConnection | null {
+  getA2ARemoteConnection(id: string, projectId?: string, enabledOnly = false, purpose: "all" | "draft" = "all"): A2ARemoteConnection | null {
     const conditions = ["id = ?"];
     const params: SqlScalar[] = [id];
     if (projectId !== undefined) {
@@ -8161,6 +8163,8 @@ export class AgatStore {
       params.push(normalizeProjectId(projectId));
     }
     if (enabledOnly) conditions.push("enabled = 1");
+    // An incompatible OAuth registration must be rejected before reading its token endpoint.
+    if (purpose === "draft") conditions.push("auth_mode IN ('none','bearer')");
     const row = this.db.prepare(`SELECT * FROM a2a_remotes WHERE ${conditions.join(" AND ")}`)
       .get(...params) as Row | undefined;
     return row ? this.a2aRemoteConnection(row) : null;
@@ -8780,23 +8784,74 @@ export class AgatStore {
     }));
   }
 
-  private validateAgentModel(project: string, model: string | null, runtime: AgentRuntime): void {
+  private validateAgentModel(project: string, model: string | null, runtime: AgentRuntime) {
     if (!isBinding(model)) return;
     const connection = this.modelConnections.resolve(project, model);
     if (model !== connection.reference || runtime !== "single") {
       throw new Error("Подключение требует single и текущую модель проекта");
     }
+    return connection;
   }
 
-  createAgent(input: CreateAgentInput, projectId = "default"): Record<string, unknown> {
-    const project = this.requireProject(projectId);
+  private prepareNewAgent(input: CreateAgentInput, project: string) {
     const agent = normalizeAgentInput(input);
-    this.validateAgentModel(project, agent.model, agent.runtime);
+    const connection = this.validateAgentModel(project, agent.model, agent.runtime);
     this.validateSpecialistTeamConfig(agent.runtimeConfig, project);
     const duplicate = this.db
       .prepare("SELECT id FROM agents WHERE name = ? COLLATE NOCASE AND (project_id = ? OR is_builtin = 1)")
       .get(agent.name, project) as Row | undefined;
     if (duplicate) throw new Error("Агент с таким именем уже существует");
+    return {agent,connection};
+  }
+
+  checkAgentModel(input: AgentModelDraft, projectId = "default") {
+    const project = this.requireProject(projectId);
+    return this.modelCostRead(() => this.previewAgent(input,project,false));
+  }
+
+  createCheckedAgent(input: {draft: AgentModelDraft; checkSha256: string}, projectId = "default") {
+    if (!input?.draft || typeof input.checkSha256 !== "string" || !/^[a-f0-9]{64}$/.test(input.checkSha256) ||
+        Object.keys(input).some(key => !["draft","checkSha256"].includes(key))) {
+      throw new Error("Сначала проверьте настройки агента");
+    }
+    const project = this.requireProject(projectId);
+    return this.modelCostWrite(() => {
+      if (this.db.dialect === "postgresql" &&
+          !this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(project)) {
+        throw new ApprovalConflict("Конфигурация проекта занята или недоступна. Повторите проверку агента.");
+      }
+      // A digest detects stale previews. It grants no rights or consent.
+      const preview = this.previewAgent(input.draft,project,true);
+      if (preview.checkSha256 !== input.checkSha256) {
+        throw new ApprovalConflict("Настройки или условия проверки изменились. Повторите проверку агента.");
+      }
+      return this.createAgent(input.draft.agent,project);
+    });
+  }
+
+  private previewAgent(input: AgentModelDraft, project: string, saving: boolean) {
+    const draft = input?.agent;
+    if (!draft || typeof draft !== "object" || Array.isArray(draft) ||
+        !Number.isSafeInteger(input.revision) || input.revision < 1 ||
+        Object.keys(input).some(key => !["agent","revision","sample"].includes(key)) ||
+        Object.keys(draft).some(key => !["name","role","systemPrompt","model","runtime","runtimeConfig"].includes(key)) ||
+        (draft.runtimeConfig && Object.keys(draft.runtimeConfig).some(key => !["profile","maxIterations"].includes(key)))) {
+      throw new Error("Проверьте настройки текстового агента и версию подключения");
+    }
+    const sample = requiredAgentText(input.sample, "Пример задания", 4000);
+    const {agent,connection} = this.prepareNewAgent(draft,project);
+    if (!connection) throw new Error("Выберите серверное подключение модели");
+    // A new agent has no private memory or report lineage. Select the
+    // applicable shared entries in this snapshot without expiring any rows.
+    const memory = this.readLeaseMemory(project,null,null);
+    const result = this.modelConnections.checkAgent(project,connection,input.revision,agent.systemPrompt,sample,memory,saving);
+    const details = {...result,requestSha256:sha256Text(JSON.stringify(input))};
+    return {...details,checkSha256:sha256Text(JSON.stringify(["agent-model-check-v1",details]))};
+  }
+
+  createAgent(input: CreateAgentInput, projectId = "default"): Record<string, unknown> {
+    const project = this.requireProject(projectId);
+    const {agent} = this.prepareNewAgent(input,project);
 
     const id = randomUUID();
     const timestamp = nowIso();
@@ -10658,10 +10713,20 @@ export class AgatStore {
     });
   }
 
+  // Manual writers can proceed together, but a checked agent must see
+  // a stable set of shared entries through the end of its transaction.
+  private lockMemoryProject(project: string) {
+    if (this.db.dialect === "postgresql" &&
+        !this.db.prepare("SELECT id FROM projects WHERE id=? FOR SHARE").get(project)) {
+      throw new Error("Проект недоступен");
+    }
+  }
+
   saveMemory(input: SaveMemoryInput, projectId = "default", writer: MemoryWriter = "internal"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const memory = normalizeMemoryInput(input);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
         throw new Error("Агент для memory entry не найден в проекте");
       }
@@ -10687,6 +10752,7 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     const change = parseMemoryChange(raw);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       const head = lockMemory(this.db, project, memoryId, change.action);
       if (!head) throw new MemoryConflict();
       const now = new Date();
@@ -10708,6 +10774,7 @@ export class AgatStore {
   deleteMemory(memoryId: string, projectId = "default", writer: MemoryWriter = "internal"): boolean {
     const project = this.requireProject(projectId);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       if (discardClosedCopy(this.db, project, memoryId)) return true;
       const head = lockMemory(this.db, project, memoryId, "delete");
       if (!head) return false;
@@ -11407,8 +11474,12 @@ export class AgatStore {
       groupsByModel.set(model, group);
     }
     this.cleanupExpiredMemory(projectId);
-    const memoryRows = this.db.prepare(`
-      SELECT m.* FROM memory_entries m
+    return {groups:[...groupsByModel.values()],...this.readLeaseMemory(projectId,agentId,reportRunId)};
+  }
+
+  private readLeaseMemory(projectId:string,agentId:string|null,reportRunId:string|null):Pick<LeasePayload["knowledge"],"memory"|"memoryLimited"> {
+    const memoryRows = this.snapshotRows(`
+      SELECT m.id,m.kind,m.agent_id,m.content,m.created_at,m.expires_at FROM memory_entries m
       WHERE m.project_id = ? AND (m.agent_id IS NULL OR m.agent_id = ?)
         AND (m.expires_at IS NULL OR m.expires_at > ?) AND ${validMemory(this.db)} AND ${REPORT_MEMORY_VALID}
         AND (m.id NOT LIKE 'rf-%' OR EXISTS (
@@ -11417,7 +11488,7 @@ export class AgatStore {
           WHERE s.memory_id=m.id AND s.project_id=m.project_id AND pi.run_id=?))
       ORDER BY CASE m.kind WHEN 'episodic' THEN 0 ELSE 1 END, m.created_at DESC, m.id
       LIMIT 41
-    `).all(projectId, agentId, nowIso(), reportRunId) as Row[];
+    `,[projectId, agentId, nowIso(), reportRunId],8);
     let memoryCharacters = 0;
     const memory = memoryRows.slice(0, 40).flatMap((row) => {
       const content = String(row.content);
@@ -11432,7 +11503,7 @@ export class AgatStore {
         createdAt: String(row.created_at),
       }];
     });
-    return { groups: [...groupsByModel.values()], memory, ...(memory.length < memoryRows.length ? { memoryLimited: true } : {}) };
+    return { memory, ...(memory.length < memoryRows.length ? { memoryLimited: true } : {}) };
   }
 
   private cleanupExpiredKnowledgeLeases(): void {

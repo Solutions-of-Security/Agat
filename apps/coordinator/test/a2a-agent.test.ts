@@ -1382,3 +1382,33 @@ test("an A2A launch preview performs no I/O and binds the exact registration", a
   assert.equal(state.sends,0);
   assert.equal(registry.summary("default").calls.length,0);
 });
+
+test("agent model preview checks a draft peer fixed price without sending or renewing its card",async t=>{
+  const {store,state,connection,lease}=await fixture(t);
+  store.cancelRun(lease.run.id);
+  const registry=store.modelConnections;
+  const model=registry.create("default",{...connection,provider:"a2a",name:"Draft peer",budgetMicros:50},"admin");
+  const input={agent:{model:model.reference,name:"Draft author",role:"Writer",systemPrompt:"Draft a summary."},
+    revision:1,sample:"Check the draft."};
+  const initial=[state.cardReads,state.sends];
+  registry.limits("default",{budgetMicros:100,runMicros:1},"admin");
+  assert.throws(()=>store.checkAgentModel(input),/Недостаточный бюджет/);
+  registry.limits("default",{revision:1,budgetMicros:100,runMicros:50},"admin");
+  const result=store.checkAgentModel(input);
+  assert.equal(result.provider,"a2a");
+  assert.equal(result.budget,null);
+  assert.equal(result.local,false);
+  assert.ok(result.peerRevision);
+  store.updateA2ARemote(connection.model,{name:"Updated peer label"});
+  assert.throws(()=>store.createCheckedAgent({draft:input,checkSha256:result.checkSha256}),/условия проверки/);
+  assert.notEqual(store.checkAgentModel(input).peerRevision,result.peerRevision);
+  store.saveMemory({kind:"episodic",content:"Shared context"});
+  assert.throws(()=>store.checkAgentModel(input),/память/);
+  assert.deepEqual(registry.summary("default").calls,[]);
+  store.updateA2ARemote(connection.model,{auth:{mode:"oauth2_token_exchange",tokenUrl:"https://id.example/token",
+    clientId:"preview",clientSecret:"test"}});
+  // An incompatible authentication mode must be rejected without decrypting its configuration.
+  store.db.prepare("UPDATE a2a_remotes SET auth_blob='invalid' WHERE id=?").run(connection.model);
+  assert.throws(()=>store.checkAgentModel(input),/Подключение A2A требует/);
+  assert.deepEqual([state.cardReads,state.sends],initial);
+});

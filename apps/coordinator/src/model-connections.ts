@@ -17,7 +17,7 @@ import { openRouterEndpoints, openRouterEndpointsPath } from "./openrouter-endpo
 import { ModelProviderError } from "./model-provider-error.js";
 import { modelRequestProfile } from "./model-manifest.js";
 import { configuredFormat } from "./openrouter-output.js";
-import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
+import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, previewGenerationBudget, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
 import type { LeasePayload, ProcessGraph } from "./types.js";
 import {
@@ -116,6 +116,20 @@ function destination(c: Connection, peerRevision: string | null) {
   return [c.provider,c.endpoint,c.model,c.upstream ?? null,
     c.provider === "a2a" ? c.skillId ?? null : null,c.provider === "a2a" ? c.tenant ?? null : null,peerRevision,
     ...(c.answerFormat!==undefined ? [c.answerFormat] : [])];
+}
+
+type ModelMemory = Pick<LeasePayload["knowledge"],"memory"|"memoryLimited">;
+
+function agentMessages(local:boolean, prompt:string, input:string, history:ModelHistory, memory:ModelMemory) {
+  const messages: PreparedMessage[] = local ? [
+    { role:"system",content:prompt },
+    { role:"user",content:[...(memory.memoryLimited ? ["Передана только часть доступной памяти. Не делай выводов об остальных записях."] : []),
+      ...memory.memory.map(entry=>"Память: "+entry.content),
+      ...history.map(entry=>entry.agentName+": "+entry.output),input].join("\n\n") }
+  ] : externalMessages(prompt,input,history);
+  if (!local && (memory.memoryLimited || memory.memory.length || detectDataCategories(messages).length))
+    throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
+  return messages;
 }
 
 export class ModelConnections {
@@ -410,6 +424,33 @@ export class ModelConnections {
     }
     approvedEndpoint(c.provider==="a2a" ? "openai-compatible" : c.provider,c.endpoint,this.allowlist);
     return c;
+  }
+  // A read-only check for one standalone text step, with no prior run history.
+  // Do not decrypt keys, discover peers, consult a provider or take a reservation.
+  checkAgent(project: string, c: Connection, revision: number, prompt: string, sample: string, memory: ModelMemory, saving = false) {
+    if (c.revision !== revision) throw new ModelRevisionConflict();
+    if (saving) this.lockLaunchBindings(project,[c]);
+    const peerRevision=c.provider==="a2a" ? requireA2AAgent(this.store,project,c).updatedAt : null;
+    const policy=c.local ? null : this.transferPolicy(project);
+    if (policy) approvedReference(policy,pinned(c));
+    const messages=agentMessages(c.local,prompt,sample,[],memory);
+    const budget=c.provider==="a2a" ? null : previewGenerationBudget(c,messages);
+    if (c.provider==="a2a") prepareA2ADraft(c.skillId,messages);
+    const {reservedMicros}=modelReservation(c,budget ?? undefined);
+    if (reservedMicros) {
+      const lock=saving && this.db.dialect==="postgresql" ? " FOR SHARE SKIP LOCKED" : "";
+      const limits=this.db.prepare("SELECT budget_micros,run_micros FROM model_budgets WHERE project_id=?"+lock).get(project);
+      if (!limits && lock) throw new ModelRevisionConflict("budget");
+      // A new run has no spend yet. Project and connection totals include holds.
+      if (!limits || !fitsModelBudget(this.db,project,c.id,"",reservedMicros,
+        Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros))) {
+        throw new Error("Недостаточный бюджет проекта, запуска или подключения");
+      }
+    }
+    return {projectId:project,reference:c.reference,revision:c.revision,provider:c.provider,model:c.model,
+      local:c.local,policyRevision:policy?.revision ?? null,answerFormat:c.answerFormat ?? "text",budget,
+      peerRevision,budgetRevision:reservedMicros ? this.budgetRevision(project) : null,
+      memory:memory.memoryLimited ? "partial" : memory.memory.length ? "included" : "none"};
   }
   private keyFor(project: string, c: Connection) {
     const blob = this.row(project,c.id).secret_blob;
@@ -712,14 +753,7 @@ export class ModelConnections {
     const c = this.resolve(project,lease.agent.model!);
     if (pinned(c)!==lease.agent.model || lease.agent.runtime!=="single" || lease.knowledge.groups.length || lease.mcpTools.length || lease.dataPolicy)
       throw new Error("Серверная модель поддерживает только закреплённый текстовый шаг без RAG и инструментов");
-    const messages: PreparedMessage[] = c.local ? [
-      { role:"system",content:lease.agent.systemPrompt },
-      { role:"user",content:[...(lease.knowledge.memoryLimited ? ["Передана только часть доступной памяти. Не делай выводов об остальных записях."] : []),
-        ...lease.knowledge.memory.map(entry=>"Память: "+entry.content),
-        ...lease.context.map(entry=>entry.agentName+": "+entry.output),lease.run.input].join("\n\n") }
-    ] : externalMessages(lease.agent.systemPrompt,lease.run.input,lease.context);
-    if (!c.local && (lease.knowledge.memoryLimited || lease.knowledge.memory.length || detectDataCategories(messages).length))
-      throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
+    const messages=agentMessages(c.local,lease.agent.systemPrompt,lease.run.input,lease.context,lease.knowledge);
     const key = this.keyFor(project,c);
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
     // Only a model identifier is used in the catalog path. Never take a
