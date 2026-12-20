@@ -34,6 +34,13 @@ type DeliveryState = {
 };
 const deliveryFields = "id AS eventId, status, attempts, replays, due, attempt_id AS attemptId, seq, body, text";
 
+const telegramRunStates = new Map([
+  ["queued", "в очереди"], ["running", "выполняется"], ["waiting_approval", "ожидает согласования"],
+  ["waiting_external", "ожидает внешнего события"], ["compensating", "выполняется откат"],
+  ["completed", "завершён"], ["cancelled", "отменён"], ["failed", "ошибка выполнения"],
+]);
+const unsupportedCommand = "Команда не выполнена. Для согласования войдите в Агат. /status — ссылка на запуск, /help — команды. Чтобы отправить текст, начните с пояснения.";
+
 function mayApprove(actor: AuthContext) {
   return actor.scopes?.has("approve") === true && hasAllowedRole(actor.roles, APPROVE_ROLES);
 }
@@ -54,7 +61,7 @@ function deliveryVersion(sessionId: string, row: DeliveryState) {
 // Queue metadata and the message text are persisted separately. Never
 // present a part label, authorize a replay or send a mismatched pair.
 function storedEvent(session: Session, id: string, seq: number, body: string, text: string | null,
-  current?: { db: SyncDatabase; now: number }): ChatEvent | undefined {
+  current?: { db: SyncDatabase; now: number }): (ChatEvent & { statusApproval?: number }) | undefined {
   if (typeof body !== "string" || (text !== null && typeof text !== "string")) return;
   let raw;
   try { raw = record(parseStrictJson(Buffer.from(body), "unsigned-integer")); }
@@ -78,6 +85,10 @@ function storedEvent(session: Session, id: string, seq: number, body: string, te
         raw.partHash !== digest(text) || !text.startsWith(telegramHeading(id, { index, total }))) return;
     event.telegramPart = { index, total };
   }
+  if (type === "status" && session.binding && deliveryId(runId) && deliveryId(turnId) && !event.telegramPart &&
+      typeof raw.statusApproval === "number" && Number.isSafeInteger(raw.statusApproval) && raw.statusApproval > 0) {
+    return { ...event, statusApproval: raw.statusApproval };
+  }
   return event;
 }
 
@@ -91,6 +102,8 @@ const route = "/api/v1/chat/";
 export class ChatError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
+
+class StatusLinkWithdrawn extends ChatError {}
 
 type QueuePosition = { due: number; seq: number };
 
@@ -268,7 +281,16 @@ export class ChatService {
     return this.db.prepare("SELECT * FROM chat_turns WHERE session = ? ORDER BY seq DESC LIMIT 1").get(session.id) as Turn | undefined;
   }
 
-  private enqueue(session: Session, type: string, text: string, turn?: Turn) {
+  private approvalCursor(session: Session, actor: AuthContext, runId: string) {
+    if (!mayApprove(actor)) return;
+    const owner = { project: session.project, subject: session.subject, runId };
+    const action = readRunDeliverySource(this.db, owner, 0, this.clock(), true)?.next;
+    if (action?.notification.type === "mcp-approval-requested" || action?.notification.type === "approval-requested") {
+      return action.cursor ?? undefined;
+    }
+  }
+
+  private enqueue(session: Session, type: string, text: string, turn?: Turn, statusApproval?: number) {
     if (!session.binding && !(session.callback && turn && terminal.has(type))) return;
     const messages = session.binding ? telegramParts(text, turn ? this.link(turn) : undefined) : [null];
     for (const [offset, chunk] of messages.entries()) {
@@ -279,7 +301,7 @@ export class ChatService {
       this.persistEvent(session.id, id, part, seq => {
         const event: ChatEvent = { version: 1, eventId: id, type, sequence: seq, projectId: session.project,
           conversationId: session.id, turnId: turn?.id ?? null, runId: turn?.run ?? null, telegramPart };
-        return telegramPart && part ? { ...event, partHash: digest(part) } : event;
+        return telegramPart && part ? { ...event, partHash: digest(part) } : statusApproval ? { ...event, statusApproval } : event;
       });
     }
   }
@@ -486,7 +508,7 @@ export class ChatService {
     this.settle(session);
     const last = this.latest(session);
     if (recipient && (text === "/start" || text === "/help")) {
-      this.enqueue(session, "help", "Пришлите текст. /status — состояние, /cancel — отмена, /new — очистить историю и начать заново.");
+      this.enqueue(session, "help", "Пришлите текст. /status — состояние, /cancel — отмена, /new — очистить историю и начать заново. Согласование доступно только в Агате. Знак / в начале сообщения зарезервирован для команд.");
       return { help: true };
     }
     if (recipient && text === "/new") {
@@ -501,8 +523,20 @@ export class ChatService {
     }
     if (recipient && text === "/status") {
       const status = last && this.db.prepare("SELECT status FROM runs WHERE id = ? AND project_id = ?").get(last.run, session.project)?.status;
-      this.enqueue(session, "status", last ? `Состояние запуска — ${status}\n${this.link(last)}` : "Нет запусков.", last);
+      const state = typeof status === "string" ? telegramRunStates.get(status) : undefined;
+      const approval = last && (status === "running" || status === "waiting_approval")
+        ? this.approvalCursor(session, actor, last.run) : undefined;
+      const message = last
+        ? `Запуск на момент запроса — ${state ?? "состояние недоступно"}.\n${this.link(last)}`
+        : "Нет запусков.";
+      this.enqueue(session, "status", message, last, approval);
       return { status };
+    }
+    // Reserve leading slashes for commands. Never turn an unknown command,
+    // an attempted vote or stale external consent into a new model prompt.
+    if (recipient && text.startsWith("/") && !(session.external && text.startsWith("/public "))) {
+      this.enqueue(session, "blocked", unsupportedCommand);
+      return { blocked: true };
     }
     if (last?.status === "active") {
       if (!recipient) throw new ChatError(409, "Дождитесь ответа или отмените запуск");
@@ -531,6 +565,7 @@ export class ChatService {
           return reject(`Получатель — ${session.external}. Для передачи публичного запроса и истории повторите его в формате «${prefix}текст запроса».`);
         }
         text = text.slice(prefix.length).trim();
+        if (text.startsWith("/")) return reject(unsupportedCommand);
       } else if (consent !== consentCode) {
         return reject("Подтвердите публичность сообщения и истории для выбранной внешней модели.");
       }
@@ -1133,9 +1168,10 @@ export class ChatService {
   private validateTarget(session: Session, event?: ChatEvent) {
     this.enabled();
     if (session.closed || session.deadline <= this.clock()) throw new ChatError(409, "Диалог закрыт");
+    let actor: AuthContext;
     try {
-      const recipient = this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
-      if (approvalNotice(event) && !mayApprove(recipient)) throw new AuthenticationError(403, "Нет прав на согласование");
+      actor = this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+      if (approvalNotice(event) && !mayApprove(actor)) throw new AuthenticationError(403, "Нет прав на согласование");
       if (session.watch_run != null) this.auth.assertRunAllowed(session.watch_run, session.project);
     } catch (error) {
       // The delegation may be revoked independently of a valid browser login.
@@ -1145,7 +1181,7 @@ export class ChatService {
     const recipient = this.recipient(session);
     if (!recipient && (!this.config.callback || this.config.callback.project !== session.project ||
         digest(this.config.callback.url) !== session.callback)) throw new AuthenticationError(403, "Подписка изменена");
-    return recipient;
+    return { recipient, actor };
   }
 
   private expireSessions(now: number) {
@@ -1277,13 +1313,22 @@ export class ChatService {
           AND o.session = ? AND o.seq = ? AND o.body = ? AND o.text IS ?`)
         .get(row.id, row.attemptId, this.clock(), row.session, row.seq, row.body, row.text) as Session | undefined;
       if (!session) throw new ChatError(409, "Событие уже отозвано");
-      const event = this.currentNotice(session, row);
-      if (!event) throw new ChatError(409, "Содержимое уведомления не подтверждено");
-      return { session, recipient: this.validateTarget(session, event), event };
+      const saved = this.currentNotice(session, row);
+      if (!saved) throw new ChatError(409, "Содержимое уведомления не подтверждено");
+      const { statusApproval, ...event } = saved;
+      const { recipient, actor } = this.validateTarget(session, event);
+      // A queued status can outlive a vote or permission. Never substitute a
+      // different action, and keep the internal event cursor out of the message.
+      let text = row.text;
+      if (recipient && text && statusApproval && event.runId && statusApproval === this.approvalCursor(session, actor, event.runId)) {
+        const link = `\nПроверить согласования после входа в проект диалога\n${this.auth.origin}/#approvals/${event.runId}`;
+        if (text.length + link.length <= 4096) text += link;
+      }
+      return { session, recipient, event, text };
     };
     let active = true, started = false;
     try {
-      const { session, recipient, event } = this.store.chatRead(check);
+      const { session, recipient, event, text } = this.store.chatRead(check);
       const token = recipient ? this.config.telegram?.token : this.config.callback?.secret;
       const verify = () => {
         if (!active || started) throw new ChatError(409, "Попытка отправки завершена");
@@ -1292,6 +1337,11 @@ export class ChatService {
         if (current.recipient !== recipient || currentToken !== token || current.session.subject !== session.subject ||
             current.session.credential !== session.credential || current.session.binding !== session.binding ||
             current.session.callback !== session.callback) throw new ChatError(409, "Получатель или подключение изменились");
+        // The HTTP body is already prepared. Only a withheld suffix, with
+        // the same target and no handoff, allows a fresh delivery attempt.
+        if (text !== row.text && current.text === row.text) {
+          throw new StatusLinkWithdrawn(409, "Согласование уже недоступно");
+        }
       };
       // DNS and waiting for the response stay outside the SQLite write lock.
       // A second connection cannot revoke the grant between this check and end().
@@ -1300,9 +1350,10 @@ export class ChatService {
         started = true;
         start();
       });
-      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, verify, dispatch);
+      outcome = await this.send({ event, telegram: recipient ? { recipient, text: text! } : undefined }, verify, dispatch);
     } catch (error) {
-      outcome = { status: !started && (error instanceof AuthenticationError || error instanceof ChatError) ? "dead-letter" : "unknown" };
+      if (!started && error instanceof StatusLinkWithdrawn) outcome = { status: "retry" };
+      else outcome = { status: !started && (error instanceof AuthenticationError || error instanceof ChatError) ? "dead-letter" : "unknown" };
     } finally { active = false; }
     if (this.stopped) return;
     const retry = Math.max(2 ** row.attempts, outcome.delaySeconds ?? 0);
