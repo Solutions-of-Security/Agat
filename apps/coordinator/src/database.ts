@@ -533,6 +533,12 @@ const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.ru
   pi.status, pi.current_node_id, pi.loop_counts_json, pi.transition_count, pi.error, pi.runtime, pi.workflow_id,
   pi.replay_of_instance_id, pi.replay_mode, pi.compensation_error, pi.created_at, pi.updated_at, pi.started_at, pi.completed_at`;
 
+// Keep admission and installation in agreement even for an already
+// admitted cell on the same schema version, before the offline upgrade.
+const ARTIFACT_HOLD_DENIED = "Artifact legal hold prevents deletion";
+const ARTIFACT_DELETE_GUARD = `IF OLD.storage_backend = 's3' AND OLD.legal_hold IS DISTINCT FROM 0 THEN
+            RAISE EXCEPTION '${ARTIFACT_HOLD_DENIED}' USING ERRCODE = '23514';
+          END IF;`;
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
 const ARTIFACT_METADATA_SELECT = ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ");
@@ -3714,6 +3720,7 @@ export class AgatStore {
         LANGUAGE plpgsql SECURITY DEFINER
         SET search_path = pg_catalog, public AS $$
         BEGIN
+          ${ARTIFACT_DELETE_GUARD}
           IF OLD.storage_backend = 's3' AND OLD.object_bucket IS NOT NULL AND OLD.object_key IS NOT NULL THEN
             INSERT INTO artifact_storage_outbox(
               id, dedupe_key, artifact_id, project_id, operation,
@@ -3903,6 +3910,12 @@ export class AgatStore {
       ORDER BY kind, object_name, definition
     `).all() as Row[];
     if (rows.length === 0) throw new Error("PostgreSQL schema manifest пуст");
+    const guarded = rows.some(row => row.kind === "function" && row.object_name === "agat_enqueue_artifact_delete()"
+      && String(row.definition).replaceAll("\r\n", "\n").includes(ARTIFACT_DELETE_GUARD));
+    if (!guarded && (this.artifactStoreDriver === "s3"
+      || this.db.prepare("SELECT 1 FROM artifacts WHERE storage_backend = 's3' LIMIT 1").get())) {
+      throw new Error("PostgreSQL schema manifest drift: для защиты S3 от удаления требуется migration Job");
+    }
     return sha256Text(canonicalJson(rows));
   }
 
@@ -4528,19 +4541,41 @@ export class AgatStore {
       .filter(Number.isFinite);
 
     this.transaction(() => {
+      let retained = false;
       if (createdTimes.length > 0) {
-        const candidates = this.db
-          .prepare("SELECT id, name, input, created_at FROM runs")
-          .all() as Row[];
+        const matches = fixtureRuns.map(() => "(name = ? AND input = ?)").join(" OR ");
+        const fixtures = this.db.prepare(`SELECT id, created_at FROM runs
+          WHERE project_id = 'default' AND (${matches})`);
+        const candidates = this.stateStoreDriver === "postgresql"
+          ? fixtures.iterate(...fixtureRuns.flat()) : fixtures.all(...fixtureRuns.flat());
         const deleteRun = this.db.prepare("DELETE FROM runs WHERE id = ?");
         for (const run of candidates) {
-          const matchesFixture = fixtureRuns.some(([name, input]) => run.name === name && run.input === input);
           const createdAt = new Date(String(run.created_at)).getTime();
           const createdWithFixtures = createdTimes.some((nodeCreatedAt) => Math.abs(nodeCreatedAt - createdAt) <= 10_000);
-          if (matchesFixture && createdWithFixtures) deleteRun.run(String(run.id));
+          if (!createdWithFixtures) continue;
+          if (this.stateStoreDriver !== "postgresql") {
+            deleteRun.run(String(run.id));
+            continue;
+          }
+          this.db.exec("SAVEPOINT agat_demo_cleanup");
+          try {
+            deleteRun.run(String(run.id));
+          } catch (error) {
+            if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== "23514"
+              || error.message !== ARTIFACT_HOLD_DENIED) throw error;
+            this.db.exec("ROLLBACK TO SAVEPOINT agat_demo_cleanup");
+            retained = true;
+          }
+          this.db.exec("RELEASE SAVEPOINT agat_demo_cleanup");
         }
       }
-      this.db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      // Retain the original timestamps and stage references for the next
+      // startup, but keep the synthetic workers out of the scheduler.
+      if (retained) {
+        this.db.prepare(`UPDATE nodes SET status = 'offline', credential_state = 'revoked' WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      } else {
+        this.db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      }
     });
   }
 

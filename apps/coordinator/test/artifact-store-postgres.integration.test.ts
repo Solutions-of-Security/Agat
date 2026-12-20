@@ -78,9 +78,10 @@ function database(instanceId: string, artifactsDir: string, artifactStoreDriver:
   });
 }
 
-function createArtifact(store: AgatStore, suffix: string, content = `content-${suffix}-${randomUUID()}`): { projectId: string; runId: string; artifactId: string; content: string } {
-  const projectId = `artifact-${suffix}`;
-  store.createProject({
+function createArtifact(
+  store: AgatStore, suffix: string, content = `content-${suffix}-${randomUUID()}`, projectId = `artifact-${suffix}`,
+): { projectId: string; runId: string; artifactId: string; content: string } {
+  if (projectId !== "default") store.createProject({
     id: projectId,
     name: `Artifact ${suffix}`,
     homeRegion: "local",
@@ -459,6 +460,70 @@ async function checkDeleteCommitFailure(first: AgatStore, second: AgatStore, s3:
   assert.deepEqual(events.map(event => JSON.parse(String(event.data_json)).outboxId).sort(), rows.map(row => row.id).sort());
 }
 
+async function checkHeldCascade(first: AgatStore, second: AgatStore, s3: S3Client) {
+  // This bucket has versioning but no provider Object Lock. The local hold
+  // must survive both explicit deletion and a tenant deleting its parent.
+  const file = createArtifact(first, randomUUID().slice(0, 8));
+  const future = new Date(Date.now() + 86_400_000).toISOString();
+  const before = first.db.prepare("SELECT id FROM artifacts WHERE run_id = ? ORDER BY id").all(file.runId);
+  assert.ok(before.length > 1);
+  const object = first.db.prepare("SELECT object_key, object_version_id FROM artifacts WHERE id = ?").get(file.artifactId)!;
+  const head = () => s3.send(new HeadObjectCommand({
+    Bucket: bucket, Key: String(object.object_key), VersionId: String(object.object_version_id),
+  }));
+  const remove = () => runWithPostgresSystemScope(() => {
+    enterPostgresTenantScope(file.projectId);
+    return second.db.prepare("DELETE FROM runs WHERE id = ?").run(file.runId);
+  });
+  first.setArtifactRetention(file.artifactId, file.projectId, future, true, "integration-test");
+  assert.throws(remove, /artifact legal hold/i);
+  assert.throws(() => first.db.prepare("DELETE FROM artifacts WHERE id = ?").run(file.artifactId), /artifact legal hold/i);
+  assert.ok(second.db.prepare("SELECT id FROM runs WHERE id = ?").get(file.runId));
+  assert.deepEqual(second.db.prepare("SELECT id FROM artifacts WHERE run_id = ? ORDER BY id").all(file.runId), before);
+  assert.equal(Number(second.db.prepare("SELECT legal_hold FROM artifacts WHERE id = ?").get(file.artifactId)!.legal_hold), 1);
+  assert.equal(second.db.prepare("SELECT id FROM artifact_storage_outbox WHERE project_id = ?").get(file.projectId), undefined);
+  assert.deepEqual(first.runArtifactLifecycle(10), { staged: 0, delivered: 0, retried: 0, dead: 0 });
+  assert.equal((await head()).VersionId, object.object_version_id);
+
+  first.setArtifactRetention(file.artifactId, file.projectId, future, false, "integration-test");
+  assert.equal(remove().changes, 1);
+  assert.equal(first.runArtifactLifecycle(10).delivered, before.length);
+  await assert.rejects(head(), /not.?found|specified key|specified version/i);
+}
+
+function checkHeldDemo(first: AgatStore, root: string) {
+  const file = createArtifact(first, randomUUID().slice(0, 8), "demo", "default");
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  first.setArtifactRetention(file.artifactId, file.projectId, until, true, "integration-test");
+  const db = first.db;
+  db.prepare(`UPDATE runs SET name = 'Сводка инцидентов',
+    input = 'Собрать внутреннюю сводку по инцидентам за последние сутки.' WHERE id = ?`).run(file.runId);
+  db.prepare(`INSERT INTO nodes(id, name, platform, token_hash, status, last_seen, created_at, updated_at)
+    SELECT 'demo-studio', 'demo-test', 'Linux', ?, 'online', created_at, created_at, created_at FROM runs WHERE id = ?`)
+    .run(randomUUID(), file.runId);
+  db.prepare("UPDATE stages SET node_id = 'demo-studio' WHERE run_id = ?").run(file.runId);
+  const sibling = randomUUID(), large = randomUUID();
+  const extra = db.prepare(`INSERT INTO runs(id, name, input, status, created_at, updated_at, project_id)
+    SELECT ?, ?, ?, 'completed', created_at, created_at, 'default' FROM runs WHERE id = ?`);
+  extra.run(sibling, "Проверка релиза", "Проверить release notes, тесты и известные риски перед выкладкой.", file.runId);
+  extra.run(large, "Пользовательский запуск", "x".repeat(1_100_000), file.runId);
+  const restart = () => database("clean-" + randomUUID().slice(0, 8), root, "postgresql").close();
+  restart();
+  assert.equal(db.prepare("SELECT id FROM runs WHERE id = ?").get(sibling), undefined);
+  assert.ok(db.prepare("SELECT id FROM runs WHERE id = ?").get(large));
+  assert.equal(db.prepare("SELECT credential_state FROM nodes WHERE id = 'demo-studio'").get()?.credential_state, "revoked");
+  first.heartbeatNode("demo-studio", {});
+  assert.equal(db.prepare("SELECT status FROM nodes WHERE id = 'demo-studio'").get()?.status, "offline");
+  restart();
+  assert.ok(db.prepare("SELECT id FROM runs WHERE id = ?").get(file.runId));
+  assert.equal(db.prepare("SELECT id FROM artifact_storage_outbox WHERE project_id = ?").get(file.projectId), undefined);
+  first.setArtifactRetention(file.artifactId, file.projectId, until, false, "integration-test");
+  restart();
+  assert.equal(db.prepare("SELECT id FROM nodes WHERE id = 'demo-studio'").get(), undefined);
+  assert.equal(db.prepare("SELECT id FROM runs WHERE id = ?").get(file.runId), undefined);
+  assert.ok(first.runArtifactLifecycle(10).delivered > 0);
+}
+
 describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
   it("migrates BYTEA, verifies cross-replica cache, isolates outbox, deletes by version and survives restart", async () => {
     const s3 = new S3Client({
@@ -678,6 +743,8 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
       await assert.rejects(s3.send(new HeadObjectCommand(cascade)), /not.?found|specified key|specified version/i);
       await runWithPostgresSystemScope(() => checkDeletionDelivery(first, second, s3));
       await runWithPostgresSystemScope(() => checkDeleteCommitFailure(first, second, s3));
+      await runWithPostgresSystemScope(() => checkHeldCascade(first, second, s3));
+      runWithPostgresSystemScope(() => checkHeldDemo(first, path.join(root, "demo")));
 
       const restartContainer = process.env.AGAT_TEST_S3_RESTART_CONTAINER;
       if (restartContainer) {
