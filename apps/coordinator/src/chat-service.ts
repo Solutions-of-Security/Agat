@@ -13,7 +13,7 @@ import { approvedReference } from "./model-transfer-policy.js";
 import { parseStrictJson } from "./strict-json.js";
 import { tokensEqual } from "./security.js";
 import {
-  createChatSender, digest, record, registerWebhook, telegramHeading, telegramInput, telegramParts,
+  checkWebhook, createChatSender, digest, record, registerWebhook, telegramHeading, telegramInput, telegramParts,
   type ChatConfig, type ChatEvent, type ChatSender, type Outcome, type TelegramInput,
 } from "./chat-transport.js";
 
@@ -628,7 +628,60 @@ export class ChatService {
     return { counts, automaticRetries, manualReplays, oldestQueueAgeSeconds, oldestIssueAgeSeconds };
   }
 
-  async request(actor: Actor, method: string, pathname: string, input?: unknown): Promise<unknown> {
+  private async manageWebhook(actor: Actor, action: "telegram/check" | "telegram/register",
+    input: unknown, reauthorize?: () => void) {
+    this.enabled();
+    const bot = this.config.telegram && { ...this.config.telegram };
+    const origin = this.auth.origin;
+    if (!bot || !origin || bot.project !== actor.projectId || !hasInstallationAdminAccess(actor)) {
+      throw new AuthenticationError(403, "Требуется администратор установки Telegram");
+    }
+    const data = record(input);
+    if (input !== undefined && (data !== input || Object.keys(data).length)) {
+      throw new ChatError(400, "Для управления webhook передайте пустой объект");
+    }
+    const verify = () => {
+      this.enabled();
+      if (actor.identitySource === "local-session" && !reauthorize) throw new AuthenticationError(401, "Проверьте сеанс");
+      reauthorize?.();
+      const current = this.auth.assertCurrent(actor, actor.projectId, "admin");
+      if (!hasInstallationAdminAccess(current)) throw new AuthenticationError(403, "Полномочия отозваны");
+      if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(bot.project)) {
+        throw new ChatError(409, "Не найден проект установки Telegram");
+      }
+      const live = this.config.telegram;
+      if (!live || live.project !== bot.project || live.installation !== bot.installation ||
+          live.token !== bot.token || live.secret !== bot.secret || this.auth.origin !== origin) {
+        throw new ChatError(409, "Настройки Telegram изменились. Проверьте состояние webhook");
+      }
+    };
+    verify();
+    let started = false;
+    const dispatch = (start: () => void) => this.store.atomic(() => {
+      verify();
+      started = true;
+      start();
+    });
+    // DNS and the acknowledgement stay outside the write lock. A change
+    // after handoff cannot recall a registration, so never retry it here.
+    let result;
+    try {
+      if (action === "telegram/check") result = await checkWebhook(bot, origin, verify, undefined, dispatch);
+      else {
+        await registerWebhook(bot, origin, verify, undefined, dispatch);
+        result = { registered: true };
+      }
+    } catch {
+      if (!started) verify();
+      throw new ChatError(502, action === "telegram/check"
+        ? "Не удалось проверить webhook Telegram. Проверьте конфигурацию"
+        : "Регистрация webhook Telegram не подтверждена. Проверьте состояние перед повтором");
+    }
+    verify();
+    return result;
+  }
+
+  async request(actor: Actor, method: string, pathname: string, input?: unknown, reauthorize?: () => void): Promise<unknown> {
     if (actor.principalKind !== "user") throw new AuthenticationError(403, "Диалоги доступны только пользователям");
     const action = pathname.slice(route.length);
     const data = record(input);
@@ -641,16 +694,8 @@ export class ChatService {
             b.installationId === bot.installation && b.subject === actor.subject).map(b => ({ id: b.id, externalUserId: b.externalUserId })),
         } : null };
     }
-    if (method === "POST" && action === "telegram/register") {
-      this.enabled();
-      const bot = this.config.telegram;
-      if (!bot || bot.project !== actor.projectId || !hasInstallationAdminAccess(actor)) throw new AuthenticationError(403, "Требуется администратор установки Telegram");
-      await registerWebhook(bot, this.auth.origin!, () => {
-        this.enabled();
-        const current = this.auth.assertCurrent(actor, actor.projectId, "admin");
-        if (!hasInstallationAdminAccess(current)) throw new AuthenticationError(403, "Полномочия отозваны");
-      });
-      return { registered: true };
+    if (method === "POST" && (action === "telegram/register" || action === "telegram/check")) {
+      return this.manageWebhook(actor, action, input, reauthorize);
     }
     if (method === "GET" && action === "delivery-metrics") {
       return this.store.chatRead(() => this.deliveryMetrics(actor));

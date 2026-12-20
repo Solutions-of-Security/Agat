@@ -255,14 +255,75 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
   };
 }
 
-/** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
-export async function registerWebhook(bot: NonNullable<ChatConfig["telegram"]>, origin: string, beforeSend: () => void, post = postJson): Promise<void> {
+type TelegramBot = NonNullable<ChatConfig["telegram"]>;
+
+function webhookUrl(origin: string) {
   const url = new URL("/api/v1/chat/telegram/webhook", origin);
-  if (url.protocol !== "https:") throw new Error("Для Telegram требуется публичный HTTPS origin");
+  if (url.protocol !== "https:" || url.username || url.password || !["", "80", "88", "8443"].includes(url.port)) {
+    throw new Error("Для Telegram требуется публичный HTTPS origin на порту 443, 80, 88 или 8443");
+  }
+  return url.href;
+}
+
+// The webhook secret is write-only. Even a matching configuration does not
+// confirm the secret, a working endpoint, or the delivery of any update.
+export interface TelegramWebhookInfo {
+  configuration: "absent" | "other-address" | "other-settings" | "matches";
+  pendingUpdateCount: number;
+  lastErrorAt: number | null;
+  lastSynchronizationErrorAt: number | null;
+}
+
+function optionalUnixSeconds(value: unknown) {
+  if (value === undefined) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 253402300799) {
+    throw new Error("Некорректное время события");
+  }
+  return value;
+}
+
+function validWebhookFields(info: ObjectRecord) {
+  const count = info.max_connections;
+  const updates = info.allowed_updates;
+  return typeof info.url === "string" && (info.url === "" || URL.canParse(info.url)) &&
+    typeof info.has_custom_certificate === "boolean" &&
+    (count === undefined || (typeof count === "number" && Number.isSafeInteger(count) && count > 0 && count <= 100)) &&
+    (updates === undefined || (Array.isArray(updates) && updates.every(name => typeof name === "string" && name !== ""))) &&
+    (info.ip_address === undefined || typeof info.ip_address === "string") &&
+    (info.last_error_message === undefined || typeof info.last_error_message === "string");
+}
+
+export async function checkWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
+  post = postJson, dispatch?: ChatDispatch): Promise<TelegramWebhookInfo> {
+  const expected = webhookUrl(origin);
+  try {
+    const response = await post(`https://api.telegram.org/bot${bot.token}/getWebhookInfo`, "{}", {}, beforeSend, dispatch);
+    const payload = telegramResponse(response);
+    const info = record(payload?.result);
+    const pending = info.pending_update_count;
+    if (response.status === 200 && payload?.ok === true && payload.error_code === undefined && payload.parameters === undefined &&
+        validWebhookFields(info) && typeof pending === "number" && Number.isSafeInteger(pending) && pending >= 0) {
+      const settings = !info.has_custom_certificate && info.max_connections === 1 &&
+        Array.isArray(info.allowed_updates) && info.allowed_updates.length === 1 && info.allowed_updates[0] === "message";
+      return {
+        configuration: info.url === "" ? "absent" : info.url !== expected ? "other-address"
+          : settings ? "matches" : "other-settings",
+        pendingUpdateCount: pending, lastErrorAt: optionalUnixSeconds(info.last_error_date),
+        lastSynchronizationErrorAt: optionalUnixSeconds(info.last_synchronization_error_date),
+      };
+    }
+  } catch { /* The response, including URLs, error messages and IPs, stays private. */ }
+  throw new Error("Telegram не подтвердил состояние webhook");
+}
+
+/** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
+export async function registerWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
+  post = postJson, dispatch?: ChatDispatch): Promise<void> {
+  const url = webhookUrl(origin);
   try {
     const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
-      url: url.href, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
-    }), {}, beforeSend);
+      url, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
+    }), {}, beforeSend, dispatch);
     const payload = telegramResponse(response);
     if (response.status === 200 && payload?.ok === true && payload.result === true &&
       payload.error_code === undefined && payload.parameters === undefined) return;

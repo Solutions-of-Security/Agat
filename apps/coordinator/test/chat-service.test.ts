@@ -14,7 +14,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { a2aHttpRequest } from "../src/a2a-transport.js";
 import { ChatService, ChatError } from "../src/chat-service.js";
-import { chatConfig, createChatSender, registerWebhook, splitTelegram, telegramHeading, telegramParts, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
+import { chatConfig, checkWebhook, createChatSender, registerWebhook, splitTelegram, telegramHeading, telegramParts, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
@@ -2343,3 +2343,254 @@ for (const budget of ["project","connection"] as const) test(
     assert.equal(summary().spentMicros,shared);
     assert.equal(summary().heldMicros,reserve);
   });
+
+const hookInfo = {
+  url: origin + base + "telegram/webhook", has_custom_certificate: false, pending_update_count: 3,
+  last_error_date: 1700000000, last_error_message: secret, last_synchronization_error_date: 1700000001,
+  ip_address: "192.0.2.42", max_connections: 1, allowed_updates: ["message"],
+};
+const expectedInfo = { configuration: "matches", pendingUpdateCount: 3, lastErrorAt: 1700000000,
+  lastSynchronizationErrorAt: 1700000001 };
+
+test("the Telegram webhook check projects only configuration, queue length and timestamps", async () => {
+  for (const [patch, configuration] of [
+    [{}, "matches"], [{ url: "" }, "absent"], [{ url: "https://elsewhere.invalid/" + token }, "other-address"],
+    [{ url: hookInfo.url + "?secret=" + secret }, "other-address"],
+    [{ max_connections: 2 }, "other-settings"], [{ has_custom_certificate: true }, "other-settings"],
+    [{ allowed_updates: ["message", "poll"] }, "other-settings"], [{ allowed_updates: undefined }, "other-settings"],
+  ] as const) {
+    const result = await checkWebhook(config.telegram!, origin, () => {}, async (url, body) => {
+      assert.equal(url, "https://api.telegram.org/bot" + token + "/getWebhookInfo");
+      assert.equal(body, "{}");
+      return { status: 200, headers: { "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ ok: true, result: { ...hookInfo, ...patch }, description: token })) };
+    });
+    assert.deepEqual(result, { ...expectedInfo, configuration });
+  }
+});
+
+test("the Telegram webhook check rejects incomplete or contradictory responses without exposing details", async () => {
+  for (const raw of [
+    '{"ok":true,"ok":false}', '{"ok":true,"result":true}', token,
+    JSON.stringify({ ok: true, result: hookInfo, error_code: 409 }),
+    JSON.stringify({ ok: true, result: hookInfo, parameters: {} }),
+    ...[null, -1, 1.2, "3", Number.MAX_SAFE_INTEGER + 1].map(pending_update_count =>
+      JSON.stringify({ ok: true, result: { ...hookInfo, pending_update_count } })),
+    ...[{ url: null }, { url: "invalid" }, { has_custom_certificate: "yes" }, { last_error_date: null },
+      { max_connections: "1" }, { max_connections: 101 }, { allowed_updates: [null] }, { allowed_updates: {} },
+      { ip_address: false }, { last_error_message: {} },
+      { last_synchronization_error_date: -1 }].map(patch => JSON.stringify({ ok: true, result: { ...hookInfo, ...patch } })),
+  ]) {
+    await assert.rejects(checkWebhook(config.telegram!, origin, () => {}, async () => ({
+      status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(raw),
+    })), { message: "Telegram не подтвердил состояние webhook" });
+  }
+  for (const status of [200, 206, 302, 503]) {
+    await assert.rejects(checkWebhook(config.telegram!, origin, () => {}, async () => ({
+      status, headers: { "content-type": "application/json" }, duplicateHeaders: status === 200 ? ["content-type"] : [],
+      body: Buffer.from(JSON.stringify({ ok: true, result: hookInfo })),
+    })), { message: "Telegram не подтвердил состояние webhook" });
+  }
+  for (const manage of [registerWebhook, checkWebhook]) {
+    for (const invalid of ["http://127.0.0.1", "https://agat.example:3000"]) {
+      let posted = false;
+      await assert.rejects(manage(config.telegram!, invalid, () => {}, async () => {
+        posted = true;
+        throw new Error(token + secret);
+      }), /HTTPS origin/);
+      assert.equal(posted, false);
+    }
+  }
+});
+
+function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup = () => {},
+  trace: (phase: string) => void = () => {}) {
+  const calls: string[] = [];
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(dns, "lookup", async () => {
+    trace("dns");
+    lookup();
+    return [{ address: "2001:4860:abcd::1", family: 6 }];
+  });
+  t.mock.method(https, "request", (options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
+    trace("open");
+    const path = String(options.path);
+    calls.push(path);
+    let body = "";
+    return Object.assign(new EventEmitter(), {
+      setTimeout() {},
+      write(bytes: Buffer) { trace("write"); body += bytes.toString(); },
+      end() {
+        trace("end");
+        queueMicrotask(() => {
+          trace("ack");
+          const reply = Object.assign(new EventEmitter(), { statusCode: 200, headers: { "content-type": "application/json" } });
+          receive(reply);
+          reply.emit("data", Buffer.from(JSON.stringify(response(path, body))));
+          reply.emit("end");
+        });
+      },
+    });
+  });
+  syncBuiltinESMExports();
+  return calls;
+}
+
+for (const operation of ["register", "check"] as const) {
+  const path = base + "telegram/" + operation;
+  const route = "/bot" + token + (operation === "register" ? "/setWebhook" : "/getWebhookInfo");
+
+  test("Telegram " + operation + " locks only through request.end and rechecks the configuration", async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    peer.db.exec("PRAGMA busy_timeout = 0");
+    t.after(() => peer.close());
+    const trace: [string, boolean][] = [];
+    let payload: unknown;
+    const calls = telegramStub(t, (_path, body) => {
+      payload = JSON.parse(body);
+      return { ok: true, result: operation === "register" ? true : hookInfo };
+    }, undefined, phase => {
+      try { peer.db.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if (!(error instanceof Error) || !/locked|busy/i.test(error.message)) throw error;
+        trace.push([phase, false]);
+        return;
+      }
+      peer.db.exec("ROLLBACK");
+      trace.push([phase, true]);
+    });
+    const result = await f.chat.request(f.actor, "POST", path, {});
+    assert.deepEqual(calls, [route]);
+    assert.deepEqual(result, operation === "register" ? { registered: true } : expectedInfo);
+    assert.deepEqual(payload, operation === "register"
+      ? { url: hookInfo.url, secret_token: secret, allowed_updates: ["message"], max_connections: 1 } : {});
+    assert.deepEqual(trace, [["dns", true], ["open", false], ["write", false], ["end", false], ["ack", true]]);
+  });
+
+  for (const change of ["revoke", "scope", "project", "rotate", "stop", "late", "uncertain"] as const) {
+    test("Telegram " + operation + " handles " + change + " without retry or upstream details", async t => {
+      const f = fixture(t);
+      const peer = f.newStore();
+      const current = structuredClone(config);
+      const service = new ChatService(f.store, f.ids, current);
+      t.after(() => { service.stop(); peer.close(); });
+      const revoke = () => peer.db.prepare("UPDATE local_identity_credentials SET expires_at = 0 WHERE id = ?")
+        .run(f.principal.credential.id);
+      const calls = telegramStub(t, () => {
+        if (change === "late") revoke();
+        return change === "uncertain" ? { ok: false, description: secret + token }
+          : { ok: true, result: operation === "register" ? true : hookInfo };
+      }, () => {
+        if (change === "revoke") revoke();
+        if (change === "scope") peer.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+          .run('["read","run"]', f.principal.credential.id);
+        if (change === "project") current.telegram!.project = "other";
+        if (change === "rotate") current.telegram!.secret += "_";
+        if (change === "stop") service.stop();
+      });
+      const status = { revoke: 401, scope: 403, project: 409, rotate: 409, stop: 503, late: 401, uncertain: 502 }[change];
+      await assert.rejects(service.request(f.actor, "POST", path, {}), (error: Error & { status?: number }) => {
+        assert.equal(error.status, status);
+        assert.ok(!error.message.includes(secret) && !error.message.includes(token));
+        return true;
+      });
+      assert.deepEqual(calls, change === "late" || change === "uncertain" ? [route] : []);
+    });
+  }
+}
+
+test("webhook administration accepts only the installation administrator and fixed settings over HTTP", async t => {
+  const f = fixture(t);
+  const calls = telegramStub(t, path => ({ ok: true, result: path.endsWith("getWebhookInfo") ? hookInfo : true }));
+  const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+    deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const key = (projects: string[], scopes: ("admin" | "read" | "run")[]) => f.ids.issueCredential(f.actor.subject, {
+      roles: ["admin"], projectIds: projects, purpose: "personal", label: "test", application: "test", scopes,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }).token;
+    const projectKey = key(["alpha"], ["admin", "read", "run"]);
+    const limited = key(["*"], ["read", "run"]);
+    const post = (action: string, token: string | null = f.principal.token, input: unknown = {}, project = "alpha") =>
+      fetch(`http://127.0.0.1:${address.port}${base}telegram/${action}`, { method: "POST",
+        headers: { "x-agat-project-id": project, "content-type": "application/json",
+          ...(token && { authorization: "Bearer " + token }) }, body: JSON.stringify(input) });
+    for (const action of ["register", "check"]) {
+      assert.equal((await post(action, null)).status, 401);
+      assert.equal((await post(action, projectKey)).status, 403);
+      assert.equal((await post(action, limited)).status, 403);
+      assert.equal((await post(action, undefined, {}, "default")).status, 403);
+      assert.equal((await post(action + "?url=redirect")).status, 400);
+      for (const input of [[], null, "url", { url: "https://elsewhere.invalid" }, { secret_token: "other" }]) {
+        assert.equal((await post(action, undefined, input)).status, 400);
+      }
+    }
+    assert.deepEqual(calls, []);
+    for (const action of ["register", "check"]) {
+      const result = await post(action);
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await result.json(), action === "register" ? { registered: true } : expectedInfo);
+    }
+    assert.deepEqual(calls, ["/bot" + token + "/setWebhook", "/bot" + token + "/getWebhookInfo"]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+for (const operation of ["register", "check"]) {
+  for (const phase of ["dns", "ack"]) {
+    test("webhook administration rechecks the UI session at " + phase + " for " + operation, async t => {
+      const f = fixture(t);
+      const peer = f.newStore();
+      t.after(() => peer.close());
+      let changed = 0;
+      const calls = telegramStub(t, () => ({ ok: true, result: operation === "register" ? true : hookInfo }),
+        undefined, current => {
+          if (current === phase) changed += Number(peer.db.prepare("DELETE FROM local_identity_sessions WHERE credential_id = ?")
+            .run(f.principal.credential.id).changes);
+        });
+      const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+        deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+      try {
+        const address = server.address();
+        assert.ok(address && typeof address !== "string");
+        const host = "http://127.0.0.1:" + address.port;
+        const headers = { origin, "content-type": "application/json", "x-agat-project-id": "alpha" };
+        const login = await fetch(host + "/api/v1/auth/local/login", { method: "POST", headers,
+          body: JSON.stringify({ token: f.principal.token }) });
+        assert.equal(login.status, 200);
+        const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+        const { csrfToken } = await login.json();
+        const result = await fetch(host + base + "telegram/" + operation, { method: "POST", body: "{}",
+          headers: { ...headers, cookie, "x-agat-csrf-token": csrfToken } });
+        assert.equal(changed, 1);
+        assert.equal(f.ids.verify(f.principal.token).subject, f.actor.subject);
+        assert.equal(result.status, 401);
+        assert.doesNotMatch(await result.text(), /pendingUpdateCount|configuration|registered/);
+        assert.equal(calls.length, phase === "dns" ? 0 : 1);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  }
+}
+
+test("webhook administration requires an existing project even with a global administrator", async t => {
+  const f = fixture(t);
+  const calls = telegramStub(t, () => ({ ok: true, result: true }));
+  const current = structuredClone(config);
+  current.telegram!.project = "absent";
+  const chat = new ChatService(f.store, f.ids, current);
+  t.after(() => chat.stop());
+  for (const operation of ["register", "check"]) {
+    const actor = { ...f.actor, projectId: "absent" };
+    await assert.rejects(chat.request(actor, "POST", base + "telegram/" + operation, {}), { status: 409 });
+  }
+  assert.deepEqual(calls, []);
+});

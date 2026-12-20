@@ -1388,7 +1388,9 @@ export function createCoordinatorServer(
             !(request.method === "GET" && pathname.endsWith("/deliveries"))) {
           throw new HttpError(400, "Параметры запроса подписки не поддерживаются");
         }
-        const adminRoute = pathname === "/api/v1/chat/telegram/register" || pathname === "/api/v1/chat/delivery-metrics";
+        const telegramAdmin = pathname === "/api/v1/chat/telegram/register" || pathname === "/api/v1/chat/telegram/check";
+        if (telegramAdmin && url.search) throw new HttpError(400, "Параметры запроса для webhook не поддерживаются");
+        const adminRoute = telegramAdmin || pathname === "/api/v1/chat/delivery-metrics";
         const roles = adminRoute ? ADMIN_ROLES : request.method === "GET" ? READ_ROLES : EXECUTE_ROLES;
         const auth = await authorize(request, config, identityProvider, roles, true);
         let input: unknown;
@@ -1414,7 +1416,8 @@ export function createCoordinatorServer(
             request.headers["x-agat-csrf-token"] !== undefined) {
           requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте уведомления заново.");
         }
-        json(response, 200, await chat.request(auth, request.method ?? "", pathname, input));
+        json(response, 200, await chat.request(auth, request.method ?? "", pathname, input,
+          telegramAdmin ? requestAuthorizationGuards.get(request) : undefined));
         return;
       }
 
