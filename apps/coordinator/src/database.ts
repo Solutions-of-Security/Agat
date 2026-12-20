@@ -8296,6 +8296,24 @@ export class AgatStore {
     checkTransfer(decodePolicy(row,channel),channel,revision);
   }
 
+  // Hold the project permission and, for an existing peer, its registration
+  // only while handing a request to the HTTP client. DNS, the reply and the
+  // durable reservation of an outgoing message are outside this transaction.
+  withA2AHttp(project: string, channel: "agent" | "model", revision: number,
+    start: () => void, remote?: A2ARemoteConnection) {
+    this.guardedWrite(() => {
+      requireTransfer(this,project,channel,revision," FOR SHARE");
+      if (remote) {
+        const lock = this.db.dialect === "postgresql" ? " FOR SHARE" : "";
+        const row = this.db.prepare(`SELECT id FROM a2a_remotes
+          WHERE project_id=? AND id=? AND enabled=1 AND updated_at=? AND auth_mode=? AND interface_url=?` + lock)
+          .get(project,remote.id,remote.updatedAt,remote.authMode,remote.interfaceUrl);
+        if (!row || remote.projectId !== project) throw A2AOutboundConflict.registrationChanged();
+      }
+      start();
+    },"read_committed");
+  }
+
   reserveDirectA2A(
     remote: A2ARemoteConnection, request: Record<string, unknown>,
     actor: { subject: string; display: string }, delegated: boolean, policyRevision: number,
