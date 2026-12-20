@@ -6,7 +6,8 @@ import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHis
 import { splitSpend, usd } from "./model-cost";
 import { useModelEditContext } from "./model-edit-context";
 import { ModelTariffEditor } from "./ModelTariffEditor";
-import type { ModelArchiveChange, ModelRegistry, OpenRouterFormat } from "../types";
+import { ModelBudgetEditor, confirmsLimits, projectLimits } from "./ModelBudgetEditor";
+import type { ModelArchiveChange, ModelBudget, ModelRegistry, OpenRouterFormat } from "../types";
 import { answerFormatLabel } from "../lib/connectionLabels";
 import { ArchiveButton, RestoreModel } from "./ModelArchive";
 import { connectionIsCurrent } from "../lib/connectionDirectory";
@@ -105,10 +106,14 @@ function checkedPage(data:ModelRegistry, page:JournalPage) {
 
 export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged:()=>Promise<void>; canReadConnections:boolean}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
+  const limits=registry && projectLimits(registry);
+  const savedLimits=useRef<ModelBudget|null>(null);
+  const rejectedBudget=useRef(-1);
+  const [budgetForm,setBudgetForm]=useState(0);
   const [catalog,setCatalog] = useState<CatalogCheck>();
   const [needsReload,setNeedsReload] = useState(false);
   const [currentSession] = useState(connectionIsCurrent);
-  const checkCreation=useModelEditContext();
+  const checkEdit=useModelEditContext();
   const pendingFormat=useRef<FormatConfirmation|null>(null);
   const catalogRequest = useRef<AbortController | null>(null);
   const minimumRevisions = useRef(new Map<string,KnownRevision>());
@@ -153,6 +158,13 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       const next = await api.modelRegistry(signal,target.held,target.cursors.at(-1),signal ? check : undefined);
       check?.();
       checkedPage(next,target);
+      const floor=savedLimits.current ?? limits;
+      if ((floor && !confirmsLimits(projectLimits(next),floor)) ||
+          (rejectedBudget.current>=0 && (next.budgetRevision ?? -1)<=rejectedBudget.current)) {
+        setOutdated(true);
+        setError("Список не подтверждает текущие лимиты проекта. Повторите загрузку и сверьте значения.");
+        return false;
+      }
       // A lagging read must not unlock an older version even on manual refresh.
       if (minimumRevisions.current.size) {
         const byId = new Map(next.connections.map(item=>[item.id,item]));
@@ -166,6 +178,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
           if (current.revision>minimum.revision) minimumRevisions.current.set(id,{revision:current.revision});
         }
       }
+      savedLimits.current=projectLimits(next);
       setRegistry(next);
       setPage(target);
       if (endpoint) {
@@ -201,7 +214,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       if (typeof result==="string") setNotice(result);
       if (result && typeof result==="object") pendingFormat.current=result;
       const expected=pendingFormat.current;
-      const updated=expected ? await reloadRegistry(target,checkCreation,AbortSignal.timeout(15000)) : await reloadRegistry(target);
+      const updated=expected ? await reloadRegistry(target,checkEdit,AbortSignal.timeout(15000)) : await reloadRegistry(target);
       if (updated && expected) {
         pendingFormat.current=null;
         const matches=updated.connections.filter(c=>c.id===expected.id);
@@ -266,6 +279,46 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         if (!controller.signal.aborted) setBusy(false);
       }
     }
+  }
+  async function changeLimits(draft:ModelBudget) {
+    if (locked || !limits || limits.budgetRevision!==draft.budgetRevision) return;
+    setBusy(true);
+    setCatalog(undefined);
+    setError("");
+    setNotice("");
+    try {
+      let conflict=false;
+      try {
+        await api.modelLimits(draft,checkEdit);
+        savedLimits.current={...draft,budgetRevision:draft.budgetRevision+1};
+      } catch (error) {
+        checkEdit();
+        if (error instanceof ApiError && [401,403].includes(error.status)) {
+          catalogAccessLost();
+          return;
+        }
+        if (!(error instanceof ApiError && error.status===409 && error.code==="MODEL_REVISION_CONFLICT")) {
+          // After an uncertain write the next read may return the same
+          // revision. Discard the pending values before allowing another edit.
+          setBudgetForm(n=>n+1);
+          setOutdated(true);
+          setError("Не удалось подтвердить изменение лимитов. Повторите загрузку и сверьте значения перед новой попыткой.");
+          return;
+        }
+        conflict=true;
+        rejectedBudget.current=draft.budgetRevision;
+      }
+      const updated=await reloadRegistry(page,checkEdit,AbortSignal.timeout(15_000));
+      if (!updated) return;
+      if (conflict || updated.budgetRevision!==draft.budgetRevision+1) {
+        setError("Лимиты проекта изменились. Сверьте значения и подтвердите заново.");
+      } else setNotice("Лимиты обновлены.");
+      await onChanged();
+    } catch {
+      if (!currentSession()) {catalogAccessLost();return;}
+      setOutdated(true);
+      setError("Не удалось обновить данные проекта. Повторите загрузку и сверьте лимиты.");
+    } finally {setBusy(false);}
   }
   async function changeArchive(c: Connection, change: ModelArchiveChange, check: () => void) {
     if (locked) return;
@@ -348,7 +401,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         contextWindow:a2a?undefined:Number(data.get("contextWindow")),
         maxTokens:a2a?undefined:Number(data.get("maxTokens")),priceMicros:micros(data,"price"),
         inputMicros:Number(data.get("input")),outputMicros:Number(data.get("output")),budgetMicros:micros(data,"budget")};
-      const result=provider==="openrouter" ? await api.createOpenRouterConnection(payload,checkCreation)
+      const result=provider==="openrouter" ? await api.createOpenRouterConnection(payload,checkEdit)
         : await api.saveModelConnection(payload);
       form.reset();setOpen(false);
       return provider==="openrouter" ? confirmation(result,data,answerFormat || undefined,registry)
@@ -502,12 +555,11 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     </div>)}
     {registry && <ModelCallHistory registry={registry} busy={busy} page={page} outdated={outdated}
       go={target => void perform(undefined,target)} submit={action=>void perform(action,page,true)} />}
-    {registry && <details><summary>Лимиты расходов проекта</summary><form className="connection-form" key={registry.runMicros+"-"+registry.budgetMicros}
-      onSubmit={event=>{event.preventDefault();const data=new FormData(event.currentTarget);
-        void perform(async()=>{await api.modelLimits(micros(data,"project"),micros(data,"run"));return "Лимиты обновлены.";});}}>
-      <label className="field"><span>Всего на проект, $</span><input name="project" type="number" min={0} step="0.000001" defaultValue={registry.budgetMicros/1e6} required/></label>
-      <label className="field"><span>На один запуск, $</span><input name="run" type="number" min={0} step="0.000001" defaultValue={registry.runMicros/1e6} required/></label>
-      <button className="button button--primary" disabled={locked}>Сохранить лимиты</button>
-    </form></details>}
+    {registry && <details><summary>Лимиты расходов проекта</summary>
+      {limits && limits.budgetRevision<2_000_000_000
+        ? <ModelBudgetEditor key={limits.budgetRevision+"-"+budgetForm} limits={limits} spent={registry.spentMicros}
+            locked={locked} save={draft=>void changeLimits(draft)}/>
+        : <p className="form-error">Нет действующей версии лимитов для изменения. Проверьте данные и версию сервера.</p>}
+    </details>}
   </section>;
 }

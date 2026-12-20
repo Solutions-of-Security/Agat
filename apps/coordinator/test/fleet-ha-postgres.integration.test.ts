@@ -4859,7 +4859,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     opened=observer;
     const children:Array<Awaited<ReturnType<typeof startCoordinatorProcess>>>=[];
     const locker=new pg.Client({connectionString:systemUrl,statement_timeout:15_000});
-    const monitor=new pg.Client({connectionString:tenantUrl,statement_timeout:15_000});
+    const repeatable=new URL(tenantUrl);
+    repeatable.searchParams.set("options","-cdefault_transaction_isolation=repeatable\\ read");
+    const monitor=new pg.Client({connectionString:repeatable.href,statement_timeout:15_000});
     const previous=observer.getSetting("scheduler_mode") as "auto"|"parallel"|"sequential";
     const max=Number(observer.getSetting("global_max_concurrency"));
     const executor="__agat_server_models__";
@@ -4867,6 +4869,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     try {
       await locker.connect();
       await monitor.connect();
+      assert.equal((await monitor.query("SHOW default_transaction_isolation")).rows[0].default_transaction_isolation,"repeatable read");
       // Allow two concurrent leases on the shared virtual node for this test only.
       observer.updateScheduler("parallel",2);
       const stamp=new Date().toISOString();
@@ -4885,7 +4888,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return {writer,connection};
       });
       const startReplica=(i:number)=>startCoordinatorProcess(coordinatorProcessEnvironment(
-        project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,
+        project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,AGAT_POSTGRES_TENANT_URL:repeatable.href,
           AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true",
           AGAT_MODEL_ENDPOINTS:base+"/a2a"}));
       for (const i of [0,1]) children.push(await startReplica(i));
@@ -4955,10 +4958,27 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(final.spentMicros,40+winner);
       assert.equal(final.audit.filter(row=>row.action==="reconcile").length,1);
       assert.equal(sends,1);
+      // Hold the existing row until both HTTP requests reach the lock. The
+      // loser must observe the winner's revision even for identical limits.
+      const editBudget=async(i:number)=>{
+        const response=await fetch("http://127.0.0.1:"+children[i]!.port+"/api/v1/model-budgets",{
+          method:"PUT",headers:{"content-type":"application/json","x-agat-admin-token":admin,"x-agat-project-id":project},
+          body:JSON.stringify({revision:1,budgetMicros:100,runMicros:100}),signal:AbortSignal.timeout(30_000)});
+        return {status:response.status,data:await response.json() as {budgetRevision?:number;code?:string}};
+      };
+      assert.equal(final.budgetRevision,1);
+      await block();
+      const [edits]=await Promise.all([Promise.all([editBudget(0),editBudget(1)]),
+        waitForBoth(monitor,"tenant").finally(()=>locker.query("COMMIT"))]);
+      assert.deepEqual(edits.map(r=>r.status).sort(),[200,409]);
+      assert.equal(edits.find(r=>r.status===200)?.data.budgetRevision,2);
+      assert.equal(edits.find(r=>r.status===409)?.data.code,"MODEL_REVISION_CONFLICT");
+      assert.equal(summary().budgetRevision,2);
+      assert.equal(summary().audit.filter(row=>row.action==="limits").length,2);
       // Leave one sender, then stop its test process while the peer has
       // the request. The replacement reads the persisted reservation.
       await children.pop()!.stop();
-      observer.modelConnections.limits(project,{budgetMicros:500,runMicros:100},"admin");
+      observer.modelConnections.limits(project,{revision:2,budgetMicros:500,runMicros:100},"admin");
       holdResponse=true;
       const lost=runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope(project);

@@ -21314,12 +21314,11 @@ export class AgatStore {
 
   atomic<T>(callback: () => T): T { return this.transaction(callback); }
 
-  // Registration and setting limits need an atomic audit, but do not depend
-  // on refreshing the snapshot after a lock. Preserve the caller's isolation.
+  // Registration needs an atomic audit without changing the caller's isolation.
   modelSettingsWrite<T>(callback: () => T): T { return this.guardedWrite(callback); }
 
-  // A budget lock may wait for another replica to commit its reservation.
-  // Its next statement must read the newly committed total.
+  // A budget lock may wait for another replica to commit its reservation or
+  // limits. The next statement must read the new total or audit revision.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
   // Take these locks only after DNS and any durable reservations. The caller

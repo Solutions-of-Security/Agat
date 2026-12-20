@@ -147,7 +147,7 @@ for (const point of ["dns","catalog","rotate","policy","before-send","rate-limit
     if (point==="policy") state.afterLookup=()=>{setModelPolicy(store,"default","owner",{enabled:false,revision:0});};
     if (point==="before-send") state.afterLookup=()=>{state.lookup=revoke;};
     if (point==="rate-limit") state.code=429;
-    if (point==="budget") state.afterLookup=()=>{registry.limits("default",{budgetMicros:1,runMicros:1},"admin");};
+    if (point==="budget") state.afterLookup=()=>{registry.limits("default",{revision:1,budgetMicros:1,runMicros:1},"admin");};
     if (point==="slow-review") {
       const now=performance.now.bind(performance);
       const resolve=registry.resolve.bind(registry);

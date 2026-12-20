@@ -1722,13 +1722,15 @@ export interface ModelCallSummary {
   };
 }
 export type ModelArchiveChange = { restore: false } | { restore: true; apiKey?: string };
+export type ModelBudget = {budgetRevision:number; budgetMicros:number; runMicros:number};
+
 export interface ModelRegistry extends ModelSpend {
   openRouterFormats?: OpenRouterFormat[];
   calls: ModelCallSummary[];
   callFilter?: "all"|"held";
   nextBefore?: string|null;
   remotes: Array<{id:string;name:string;skill:string;skillId:string;tenant:string|null;endpoint:string;cardSha256:string}>;
-  endpoints: string[]; budgetMicros: number; runMicros: number;
+  endpoints: string[]; budgetMicros: number; runMicros: number; budgetRevision?: number;
   connections: Array<ModelConnection & ModelSpend & {
     id: string; endpoint: string; upstream?: string; hasKey: boolean; budgetMicros: number;
     answerFormat?: OpenRouterFormat;

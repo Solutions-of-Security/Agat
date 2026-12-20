@@ -24,8 +24,9 @@ import {
 } from "./model-context.js";
 
 export class ModelRevisionConflict extends Error {
-  constructor() {
-    super("Проверьте версию подключения. Другой сеанс изменил настройки.");
+  constructor(scope:"connection"|"budget"="connection") {
+    super(scope==="budget" ? "Лимиты проекта изменились. Сверьте значения и подтвердите заново."
+      : "Проверьте версию подключения. Другой сеанс изменил настройки.");
   }
 }
 
@@ -142,8 +143,9 @@ export class ModelConnections {
     return row;
   }
   private audit(project: string, actor: string, action: string, target: string, revision: number) {
-    this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
+    const result=this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(randomUUID(),project,target,actor,action,revision,new Date().toISOString());
+    if (Number(result.changes)!==1) throw new Error("Не удалось сохранить запись об изменении настроек");
   }
   // Legacy rows carry the immutable peer id and card hash. Enrich a transient
   // view for consent and settings without changing config_json or its revision.
@@ -198,19 +200,47 @@ export class ModelConnections {
         endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
     return { connections, remotes, openRouterFormats:["json_schema","answer_tool"] as const,
+      budgetRevision: budget ? this.budgetRevision(project) : 0,
       budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
       ...modelSpend(this.db.prepare(`SELECT ${costColumns} FROM model_calls WHERE project_id=?`).get(project)!),
       audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC,id DESC LIMIT 30").all(project),
       ...modelCallPage(this.db,project,query) };
   }
+  // Budget changes and their append-only audit entry share a transaction.
+  // Existing installations recorded revision zero. Treat an existing row
+  // as at least version one, even when the original audit is unavailable.
+  private budgetRevision(project:string) {
+    const last=this.db.prepare(`SELECT revision FROM model_audit
+      WHERE project_id=? AND target=? AND action='limits' ORDER BY revision DESC LIMIT 1`).get(project,project);
+    return Math.max(1,integer(Number(last?.revision ?? 0)));
+  }
   limits(project: string, body: Fields, actor: string) {
+    if (!body || typeof body!=="object" || Array.isArray(body)
+        || Object.keys(body).some(k=>!["budgetMicros","runMicros","revision"].includes(k))) {
+      throw new Error("Проверьте параметры лимитов проекта");
+    }
     const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
-    this.store.modelSettingsWrite(()=>{
-      this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
-        ON CONFLICT(project_id) DO UPDATE SET budget_micros=excluded.budget_micros, run_micros=excluded.run_micros`).run(project,budget,run);
-      this.audit(project,actor,"limits",project,0);
+    // A legacy request may initialize an empty project but never replace limits.
+    const expected=body.revision===undefined ? 0 : integer(body.revision,0,1_999_999_999);
+    return this.store.modelCostWrite(()=>{
+      if (expected===0) {
+        const added=this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
+          ON CONFLICT(project_id) DO NOTHING`).run(project,budget,run);
+        if (Number(added.changes)!==1) throw new ModelRevisionConflict("budget");
+      } else {
+        // Take the same row lock used for reservations, then read the revision
+        // in a separate statement so a waiting writer sees the committed audit.
+        const lock=this.db.dialect==="postgresql" ? " FOR UPDATE" : "";
+        const current=this.db.prepare("SELECT project_id FROM model_budgets WHERE project_id=?"+lock).get(project);
+        if (!current || this.budgetRevision(project)!==expected) throw new ModelRevisionConflict("budget");
+        const changed=this.db.prepare("UPDATE model_budgets SET budget_micros=?, run_micros=? WHERE project_id=?")
+          .run(budget,run,project);
+        if (Number(changed.changes)!==1) throw new ModelRevisionConflict("budget");
+      }
+      const budgetRevision=expected+1;
+      this.audit(project,actor,"limits",project,budgetRevision);
+      return { budgetMicros: budget, runMicros: run, budgetRevision };
     });
-    return { budgetMicros: budget, runMicros: run };
   }
   private secret(apiKey: unknown, needed: boolean) {
     if (!needed && !apiKey) return "";

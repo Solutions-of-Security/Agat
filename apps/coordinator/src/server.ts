@@ -2311,7 +2311,8 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-budgets" && request.method === "PUT") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<Record<string,unknown>>(request, JSON_LIMIT_BYTES, "unsigned-integer");
+        if (url.search) throw new HttpError(400,"Передайте лимиты и версию в теле запроса");
+        const body = await readJson<Record<string,unknown>>(request, 4096, "unsigned-integer");
         json(response, 200, store.modelConnections.limits(auth.projectId,body,connectionActor(auth)));
         return;
       }
