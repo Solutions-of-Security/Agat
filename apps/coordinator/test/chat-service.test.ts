@@ -143,7 +143,8 @@ test("a failed transaction rolls back inbox, run and turn; session owner, cross-
   assert.equal((await f.read(url)).turns[0]?.answer, "answer");
   await f.chat.request(f.actor, "POST", url + "/close", { turnId: first.turnId });
   await assert.rejects(send("one"), /закрыт/);
-  await f.chat.request(f.actor, "DELETE", url);
+  await assert.rejects(f.chat.request(f.actor, "DELETE", url), /изменился/);
+  await f.chat.request(f.actor, "DELETE", url, {turnId:first.turnId});
   await assert.rejects(f.read(url), /не найден/);
 });
 
@@ -278,6 +279,63 @@ test("a pre-receipt SQLite inbox keeps its original replay guarantee through upg
     await assert.rejects(send(id), (e:unknown) => e instanceof ChatError && e.status === 409);
   }
   assert.equal(f.count(),0);
+});
+
+test("a stale deletion cannot erase a newer turn or its deliveries, even after restart", async t => {
+  const f = fixture(t);
+  const url = await f.create({bindingId:f.binding.id});
+  const del = (turnId?: string) => f.chat.request(f.actor,"DELETE",url,{turnId});
+  const stale = (error: unknown) => error instanceof ChatError && error.status === 409;
+  f.receive(1,"Первая");
+  const first = (await f.read(url)).turns[0]!;
+  f.finish("Ответ");
+  f.receive(2,"Вторая");
+  const before = await f.read(url);
+  const second = before.turns[1]!;
+  assert.equal(second.status,"queued");
+  assert.ok(before.deliveries.length >= 2);
+  f.restart();
+  await assert.rejects(del(first.id), stale);
+  await assert.rejects(del(), stale);
+  assert.deepEqual(await f.read(url), before);
+  assert.equal(f.store.getRun(second.runId,"alpha")?.status,"queued");
+  f.store.db.exec("CREATE TRIGGER block_erase BEFORE DELETE ON chat_sessions BEGIN SELECT RAISE(ABORT,'injected'); END;");
+  await assert.rejects(del(second.id), /injected/);
+  assert.deepEqual(await f.read(url), before);
+  assert.equal(f.store.getRun(second.runId,"alpha")?.status,"queued");
+  f.store.db.exec("DROP TRIGGER block_erase");
+  assert.deepEqual(await del(second.id), {deleted:true});
+  assert.equal(f.store.getRun(first.runId,"alpha")?.status,"completed");
+  assert.equal(f.store.getRun(second.runId,"alpha")?.status,"cancelled");
+  await assert.rejects(del(second.id), (error:unknown) => error instanceof ChatError && error.status === 404);
+  await f.chat.pump();
+  assert.equal(f.sent.length,0);
+  assert.equal(f.count(),0);
+});
+
+test("Telegram reset invalidates earlier delete requests and does not block lifecycle cleanup", async t => {
+  const f = fixture(t), url = await f.create({bindingId:f.binding.id});
+  f.receive(1,"Сообщение");
+  const first = (await f.read(url)).turns[0]!;
+  f.receive(2,"/new");
+  const empty = await f.read(url);
+  assert.equal(empty.turns.length,0);
+  assert.equal(empty.deliveries[0]?.type,"reset");
+  const remove = () => f.chat.request(f.actor,"DELETE",url,{turnId:first.id});
+  const stale = (e:unknown) => e instanceof ChatError && e.status === 409;
+  await assert.rejects(remove(), stale);
+  assert.deepEqual(await f.read(url),empty);
+  f.receive(3,"Начать заново");
+  const second = (await f.read(url)).turns[0]!;
+  await assert.rejects(remove(),stale);
+  assert.equal(f.store.getRun(second.runId,"alpha")?.status,"queued");
+  f.advance(30 * 86_400_000);
+  await f.chat.pump();
+  assert.equal(f.store.getRun(second.runId,"alpha")?.status,"cancelled");
+  assert.equal(f.count(),0);
+  assert.equal(f.sent.length,0);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions").get()?.n,0);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_outbox").get()?.n,0);
 });
 
 test("a retried reset or stale close cannot cancel a newer turn or erase its pending delivery", async t => {
@@ -436,6 +494,31 @@ test("HTTP requires user scopes, a private webhook secret and Telegram owner opt
     assert.equal(body.turnId, undefined);
     assert.equal(f.count(), 0);
     assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM runs").get()?.n, 1);
+    const remove = (query = "", data?: object) => fetch(`http://127.0.0.1:${address.port}${base}${endpoint}${query}`, {
+      method:"DELETE", headers:{...bearer,"x-agat-project-id":"alpha","content-type":"application/json"},
+      body: data && JSON.stringify(data),
+    });
+    const saved = await api(endpoint + "/turns",{eventId:"another",text:"Владелец"},bearer);
+    const current = await saved.json();
+    assert.equal(saved.status, 200);
+    const target = "?turnId=" + encodeURIComponent(current.turnId);
+    assert.equal((await remove()).status, 409);
+    assert.equal((await remove("?turnId=" + receipts[0].turnId)).status, 409);
+    assert.equal((await remove(target+"&turnId="+receipts[0].turnId)).status, 400);
+    assert.equal((await remove(target+"&unexpected=1")).status, 400);
+    assert.equal((await remove("?turnId=")).status, 400);
+    assert.equal((await remove(target,{turnId:receipts[0].turnId})).status, 400);
+    assert.equal(f.store.getRun(current.runId,"alpha")?.status,"queued");
+    assert.equal((await remove(target)).status,200);
+    assert.equal((await remove(target)).status,404);
+    assert.equal(f.store.getRun(current.runId,"alpha")?.status,"cancelled");
+    const empty = await f.create();
+    const removeEmpty = (query: string) => fetch(`http://127.0.0.1:${address.port}${empty}${query}`,
+      {method:"DELETE",headers:{...bearer,"x-agat-project-id":"alpha"}});
+    assert.equal((await removeEmpty(target)).status,409);
+    assert.equal((await removeEmpty("?turnId=")).status,400);
+    assert.equal((await removeEmpty("")).status,200);
+    assert.equal((await removeEmpty("")).status,404);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 

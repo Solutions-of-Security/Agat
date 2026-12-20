@@ -1387,7 +1387,17 @@ export function createCoordinatorServer(
         const roles = request.method === "GET" ? READ_ROLES
           : pathname === "/api/v1/chat/telegram/register" ? ADMIN_ROLES : EXECUTE_ROLES;
         const auth = await authorize(request, config, identityProvider, roles, true);
-        const input = request.method === "POST" ? await readJson(request, 64 * 1024) : undefined;
+        let input: unknown;
+        if (request.method === "POST") input = await readJson(request, 64 * 1024);
+        if (request.method === "DELETE") {
+          const turns = url.searchParams.getAll("turnId");
+          if (turns.length > 1 || turns.length !== url.searchParams.size ||
+              (turns.length === 1 && (!turns[0]?.trim() || turns[0].length > 120)) ||
+              request.headers["transfer-encoding"] !== undefined || (request.headers["content-length"] ?? "0") !== "0") {
+            throw new HttpError(400, "Для удаления диалога укажите только turnId последней реплики в адресе запроса");
+          }
+          input = {turnId: turns[0]};
+        }
         json(response, 200, await chat.request(auth, request.method ?? "", pathname, input));
         return;
       }

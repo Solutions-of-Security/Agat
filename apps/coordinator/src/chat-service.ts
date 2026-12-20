@@ -190,6 +190,14 @@ export class ChatService {
     this.enqueue(session, status, message + "\n" + this.link(turn), turn);
   }
 
+  private confirmedLastTurn(session: Session, expected: unknown) {
+    const last = this.latest(session);
+    // An empty conversation has no turn to confirm. Once a new message is
+    // accepted, even a previously valid empty view must fail closed.
+    if ((last?.id ?? null) !== (expected ?? null)) throw new ChatError(409, "Запуск диалога изменился");
+    return last;
+  }
+
   private eraseHistory(session: Session) {
     const turn = this.latest(session);
     if (turn?.status === "active") this.store.cancelRun(turn.run, session.project);
@@ -378,6 +386,7 @@ export class ChatService {
           external: session.external, consentCode: session.external ? this.consentCode(session, this.latest(session)) : null, turns, deliveries };
       }
       if (method === "DELETE" && !match[2]) {
+        this.confirmedLastTurn(session, data.turnId);
         this.eraseHistory(session);
         this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
         return { deleted: true };
@@ -402,9 +411,7 @@ export class ChatService {
         }
         case "reset":
         case "close": {
-          const last = this.latest(session);
-          // A stale tab or a lost response must not authorize deleting a newer turn.
-          if ((last?.id ?? null) !== (data.turnId ?? null)) throw new ChatError(409, "Запуск диалога изменился");
+          const last = this.confirmedLastTurn(session, data.turnId);
           if (match[2] === "reset") {
             this.eraseHistory(session);
             return { reset: true };
