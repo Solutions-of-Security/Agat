@@ -83,7 +83,7 @@ import { ModelRevisionConflict } from "./model-connections.js";
 import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
-import { A2AOutboundConflict } from "./database.js";
+import { A2AOutboundConflict, CredentialRevisionConflict } from "./database.js";
 import { DirectMessageError, reviewDirectMessage } from "./a2a-message-review.js";
 import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { connectionStatus } from "./connection-status.js";
@@ -131,6 +131,7 @@ import type {
   CreateA2ARemoteInput,
   CreateAgentInput,
   CreateCredentialInput,
+  UpdateCredentialInput,
   CreateEvalDatasetInput,
   CreateEvalDatasetVersionInput,
   CreateEvalExperimentInput,
@@ -1965,7 +1966,7 @@ export function createCoordinatorServer(
 
       if (request.method === "POST" && pathname === "/api/v1/credentials") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<CreateCredentialInput>(request);
+        const body = await readJson<CreateCredentialInput>(request, JSON_LIMIT_BYTES, true);
         json(response, 201, store.createCredential(body, auth.projectId));
         return;
       }
@@ -1973,7 +1974,7 @@ export function createCoordinatorServer(
       const credentialId = routeParam(pathname, /^\/api\/v1\/credentials\/([^/]+)$/);
       if (request.method === "PATCH" && credentialId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        const body = await readJson<CreateCredentialInput>(request);
+        const body = await readJson<UpdateCredentialInput>(request, JSON_LIMIT_BYTES, true);
         const updated = store.updateCredential(credentialId, body, auth.projectId);
         if (!updated) throw new HttpError(404, "Credentials не найдены");
         json(response, 200, updated);
@@ -4083,6 +4084,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof McpCallConflict) {
         json(response, 409, { error: safeMessage(error), code: "MCP_CALL_CONFLICT" });
+        return;
+      }
+      if (error instanceof CredentialRevisionConflict) {
+        json(response, 409, { error: safeMessage(error), code: "CREDENTIAL_REVISION_CONFLICT" });
         return;
       }
       if (error instanceof McpSettingsConflict) {
