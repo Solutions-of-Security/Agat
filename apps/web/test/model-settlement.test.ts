@@ -5,7 +5,7 @@ import { api } from "../src/lib/api.ts";
 import { setActiveProjectId } from "../src/lib/auth.ts";
 import { modelEditContext } from "../src/components/model-edit-context.ts";
 import type { ModelCallSummary } from "../src/types.ts";
-import { canSettle, checkedSettlement, previewSettlement, receiptDigest, receiptLineValid } from "../src/components/model-settlement.ts";
+import { canSettle, canSettleTokens, checkedSettlement, previewSettlement, receiptDigest, receiptLineValid } from "../src/components/model-settlement.ts";
 
 const row: ModelCallSummary={
   id:randomUUID(),connection_id:randomUUID(),run_id:randomUUID(),revision:4,status:"failed_unknown",
@@ -108,4 +108,19 @@ test("only a server-confirmed interruption opens a reservation and binds both re
   assert.equal(tokens.costMicros,55);
   assert.equal(previewSettlement({...stopped,details:{}},fields)?.body.interrupted,true);
   assert.equal(previewSettlement({...stopped,details:{}},{...fields,mode:"tokens"}),null);
+});
+
+test("a receipt with possible server tools requires a full amount even with coherent counters",()=>{
+  const tokens={...fields,mode:"tokens" as const};
+  assert.equal(canSettleTokens(row),true);
+  assert.equal(previewSettlement(row,tokens)?.costMicros,55);
+  for (const serverTools of ["reported","unverified",null,undefined,"unknown"]) {
+    const marked={...row,details:{...row.details,serverTools}} as ModelCallSummary;
+    assert.equal(canSettle(marked),true);
+    assert.equal(canSettleTokens(marked),false);
+    assert.equal(previewSettlement(marked,tokens),null);
+    for (const amount of ["0","0.000123"]) {
+      assert.deepEqual(previewSettlement(marked,{...fields,amount}),previewSettlement(row,{...fields,amount}));
+    }
+  }
 });

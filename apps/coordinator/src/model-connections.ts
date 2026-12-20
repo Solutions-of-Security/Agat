@@ -613,6 +613,7 @@ export class ModelConnections {
       : known === null ? "unknown" : "settled";
     const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
+      serverTools: receipt?.serverTools,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, reservation, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=?,details_json=?
@@ -667,7 +668,10 @@ export class ModelConnections {
       };
       const sending = () => { sent = true; };
       const capture = (usage: ModelReceipt) => {
-        if (key && JSON.stringify(usage).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
+        if (key && JSON.stringify(usage).includes(key)) {
+          if (usage.serverTools) receipt={serverTools:"unverified"};
+          throw new Error("Провайдер вернул ключ в ответе");
+        }
         receipt = usage;
       };
       const answer = c.provider === "a2a"

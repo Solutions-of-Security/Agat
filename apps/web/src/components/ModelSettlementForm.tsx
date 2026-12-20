@@ -4,7 +4,7 @@ import type { ModelCallSummary } from "../types";
 import { usd } from "./model-cost";
 import { useModelEditContext } from "./model-edit-context";
 import {
-  previewSettlement, receiptDigest, receiptLineValid,
+  canSettleTokens, previewSettlement, receiptDigest, receiptLineValid,
   type ReceiptLine, type SettlementFields,
 } from "./model-settlement";
 
@@ -82,12 +82,12 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
     <p id={hint}>{line.method==="id"
       ? "Укажите уникальную строку с поставщиком и номером счёта, до 512 символов без пробелов по краям. На сервер уйдёт только SHA-256 идентификатора."
       : "Укажите SHA-256 идентификатора в UTF-8. Нужны 64 шестнадцатеричных символа в нижнем регистре."}</p>
-    {rates?.kind==="tokens" && <label className="field"><span>Способ сверки</span>
+    {canSettleTokens(call) && <label className="field"><span>Способ сверки</span>
       <select disabled={locked} value={fields.mode} onChange={e=>update({mode:e.target.value==="tokens"?"tokens":"amount"})}>
         <option value="amount">По итоговой сумме</option><option value="tokens">По счётчикам токенов</option>
       </select>
     </label>}
-    {fields.mode==="tokens" && rates?.kind==="tokens" ? <>
+    {fields.mode==="tokens" && canSettleTokens(call) && rates?.kind==="tokens" ? <>
       <label className="field"><span>Входных токенов</span>
         <input type="text" inputMode="numeric" value={fields.input} readOnly={info.inputTokens!=null}
           required disabled={locked} aria-describedby={note} onChange={e=>update({input:e.target.value})}/>
@@ -105,7 +105,9 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
           aria-describedby={note} aria-invalid={Boolean(fields.amount) && !preview}
           onChange={e=>update({amount:e.target.value})}/>
       </label>
-      <p id={note}>До шести знаков после запятой. Ноль допустим только при подтверждении поставщика.</p>
+      <p id={note}>{Object.hasOwn(info,"serverTools") &&
+        "Сверьте полную сумму за вызов. В неё может входить плата за инструменты, которую нельзя рассчитать по токенам. "}
+        До шести знаков после запятой. Ноль допустим только при подтверждении поставщика.</p>
     </>}
     {preview && <p aria-live="polite">Резерв {usd(call.charged_micros)} заменится на <b>{usd(preview.costMicros)}</b>.
       {delta>0 ? <span className="connection-call__failure"> Сверх резерва {usd(delta)}.</span>

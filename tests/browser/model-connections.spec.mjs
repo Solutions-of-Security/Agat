@@ -536,12 +536,12 @@ test("a project admin previews the reservation and confirms the exact tariff rev
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
 });
 
-for (const interrupted of [false,true]) test("a late token statement uses the original tariff after "+
-  (interrupted?"interruption":"a failed generation"),async ({page},info)=>{
+async function openStatement(page,{interrupted=false,serverTools,costMicros=55}) {
   const path="/api/v1/model-connections";
   const call={id:"93ee39f9-b92e-4100-b6ad-b8fc90d59ccc",run_id:"6aef5de2-c7d4-4ef8-94d3-f1457b72faaf",
     connection_id:"d824cb55-7b48-40af-a8f8-068284505a43",revision:3,status:"failed_unknown",charged_micros:2748,
     created_at:"2026-12-01T00:00:00.000Z",details:{...(!interrupted && {inputTokens:10,totalTokens:15,requestId:"old-call"}),
+      ...(serverTools && {serverTools,outputTokens:5}),
       budget:{contextWindow:1024,maxTokens:100,estimatedInputTokens:700,requestBytes:156},
       reservation:{kind:"tokens",inputMicros:2,outputMicros:7,inputLimit:1024,outputLimit:100,reservedMicros:2748}}};
   const writes=[];
@@ -549,11 +549,12 @@ for (const interrupted of [false,true]) test("a late token statement uses the or
   const identifier="Local reference for the first attempt";
   const digest=createHash("sha256").update(identifier,"utf8").digest("hex"),recordedAt="2026-12-18T12:00:00.000Z";
   await page.route("**"+path+"*",route=>{
-    const totals=paid?{confirmedMicros:55,heldMicros:0,spentMicros:55}:{confirmedMicros:0,heldMicros:2748,spentMicros:2748};
+    const totals=paid?{confirmedMicros:costMicros,heldMicros:0,spentMicros:costMicros}:{confirmedMicros:0,heldMicros:2748,spentMicros:2748};
     const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,
       enabled:false,local:false,contextWindow:1024,maxTokens:100,inputMicros:100,outputMicros:200,budgetMicros:500000,...totals};
-    const result=paid ? {...call,status:"failed_settled",charged_micros:55,details:{...call.details,
-      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,source:"tokens",inputTokens:10,outputTokens:5,
+    const result=paid ? {...call,status:"failed_settled",charged_micros:costMicros,details:{...call.details,
+      reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,
+        ...(serverTools ? {source:"amount"} : {source:"tokens",inputTokens:10,outputTokens:5}),
         priorStatus:interrupted?"reserved":"failed_unknown"}}}:interrupted?{...call,status:"reserved",interrupted}:call;
     return route.fulfill({json:{...totals,budgetMicros:1000000,runMicros:300000,connections:[connection],endpoints:[],
       remotes:[],calls:[{...result,runSpend:totals}],callFilter:"all",nextBefore:null}});
@@ -561,9 +562,9 @@ for (const interrupted of [false,true]) test("a late token statement uses the or
   await page.route("**/api/v1/model-calls/"+call.id+"/settlement",route=>{
     expect(route.request().method()).toBe("PUT");
     writes.push(route.request().postDataJSON());
-    if (!interrupted && writes.length===1) return route.fulfill({status:503,json:{error:"Сверьте журнал"}});
+    if (!interrupted && !serverTools && writes.length===1) return route.fulfill({status:503,json:{error:"Сверьте журнал"}});
     paid=true;
-    return route.fulfill({json:{id:call.id,chargedMicros:55,status:"failed_settled",recordedAt,replayed:false}});
+    return route.fulfill({json:{id:call.id,chargedMicros:costMicros,status:"failed_settled",recordedAt,replayed:false}});
   });
   await page.goto("/#models");
   const history=page.locator(".connection-history");
@@ -571,6 +572,54 @@ for (const interrupted of [false,true]) test("a late token statement uses the or
   const edit=history.getByRole("button",{name:"Сверить расход "+call.id});
   await edit.click();
   const form=history.getByRole("form",{name:"Сверка расхода "+call.id});
+  return {call,history,edit,form,writes,digest,identifier};
+}
+
+for (const serverTools of ["reported","unverified"]) test("settle the entire invoice for "+serverTools+" server tools",async ({page},info)=>{
+  const costMicros=serverTools==="reported"?4321:0;
+  const {call,history,edit,form,writes,digest}=await openStatement(page,{serverTools,costMicros});
+  const warning=serverTools==="reported"?"Поставщик сообщил о запросе или выполнении серверных инструментов"
+    :"Не удалось проверить сведения о серверных инструментах";
+  await expect(history.getByText(warning)).toBeVisible();
+  await expect(history).toContainText("Вход 10 · ответ 5");
+  await expect(form.getByLabel("Способ сверки")).toHaveCount(0);
+  await expect(form.getByLabel(/Входных токенов|Токенов ответа/)).toHaveCount(0);
+  await expect(form.getByLabel("Подтверждённый расход")).toHaveAccessibleDescription(/Сверьте полную сумму за вызов/);
+  await form.getByLabel("Данные строки счёта").selectOption("hash");
+  await form.getByLabel("SHA-256 строки счёта").fill(digest);
+  await form.getByLabel("Подтверждённый расход").fill(costMicros?"0,004321":"0");
+  const submit=form.getByRole("button",{name:"Подтвердить расход"});
+  await expect(submit).toBeDisabled();
+  if (costMicros) {
+    await expect(form).toContainText("Сверх резерва");
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    await expect.poll(()=>page.locator(".skip-link").evaluate(el=>el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(0);
+    // A clip above a scrolled viewport can include fixed elements that
+    // are actually outside the visible area. Keep the tested width.
+    const size=page.viewportSize();
+    const box=await history.boundingBox();
+    if (box.height>size.height) {
+      await page.setViewportSize({...size,height:Math.ceil(box.height)+160});
+      await history.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    }
+    await history.screenshot({path:info.outputPath("tool-receipt.png"),animations:"disabled",scale:"css"});
+    if (box.height>size.height) await page.setViewportSize(size);
+  } else await expect(form.getByRole("checkbox")).toHaveAccessibleName(/нулевой расход/);
+  await form.getByRole("checkbox").check();
+  await submit.click();
+  await expect(form).toHaveCount(0);
+  await expect(edit).toHaveCount(0);
+  await expect(history.getByText(warning)).toBeVisible();
+  await expect(history).toContainText("по сумме");
+  await expect(history).toContainText("Ошибка, расход учтён");
+  expect(writes).toEqual([{revision:3,connectionId:call.connection_id,runId:call.run_id,reservedMicros:2748,
+    costMicros,receiptSha256:digest}]);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+});
+
+for (const interrupted of [false,true]) test("a late token statement uses the original tariff after "+
+  (interrupted?"interruption":"a failed generation"),async ({page},info)=>{
+  const {call,history,edit,form,writes,digest,identifier}=await openStatement(page,{interrupted});
   if (!interrupted) {
     const line=form.getByLabel("Идентификатор строки счёта");
     await line.fill(identifier);

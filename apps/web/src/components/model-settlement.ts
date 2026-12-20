@@ -36,6 +36,10 @@ function counter(raw:string) {
   return /^\d{1,16}$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
 }
 
+export function canSettleTokens(call:Row) {
+  return call.details.reservation?.kind==="tokens" && !Object.hasOwn(call.details,"serverTools");
+}
+
 export function previewSettlement(call:Row, fields:SettlementFields) {
   if (!canSettle(call)) return null;
   const base={connectionId:call.connection_id,runId:call.run_id,revision:call.revision,reservedMicros:call.charged_micros,
@@ -46,6 +50,7 @@ export function previewSettlement(call:Row, fields:SettlementFields) {
     const costMicros=counter(parts[1] + (parts[2] ?? "").padEnd(6,"0"));
     return costMicros===null ? null : {costMicros,body:{...base,costMicros}};
   }
+  if (!canSettleTokens(call)) return null;
   const inputTokens=counter(fields.input), outputTokens=counter(fields.output);
   const info=call.details;
   if (info.reservation?.kind!=="tokens" || inputTokens===null || outputTokens===null

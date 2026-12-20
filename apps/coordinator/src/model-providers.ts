@@ -4,7 +4,7 @@ import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
 import {
-  checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, reportedCostMicros, reportedCount, tokenUsage,
+  checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, hasServerToolMarker, incomplete, ModelContextError, parseModelJson, reportedCostMicros, reportedCount, serverToolActivity, tokenUsage,
 } from "./model-context.js";
 
 export type Provider = "ollama" | "openai-compatible" | "openrouter" | "anthropic";
@@ -25,6 +25,7 @@ export interface Answer {
   model?: string;
   provider?: string;
   requestId?: string;
+  serverTools?: "reported"|"unverified";
 }
 type ObjectMap = Record<string, unknown>;
 function obj(x: unknown): ObjectMap {
@@ -72,6 +73,9 @@ function parseAnswer(
     // A valid usage receipt may accompany a truncated or refused answer.
     const usage = receipt(body);
     recordUsage?.(usage);
+    if (usage.serverTools) throw new Error(usage.serverTools==="reported"
+      ? "Провайдер сообщил о серверных инструментах в текстовом вызове"
+      : "Провайдер вернул непроверяемые сведения о серверных инструментах");
     if (body.error != null) incomplete();
     return { ...usage, text: content(body) };
   };
@@ -123,7 +127,16 @@ export const adapters: Record<Provider, Adapter> = {
           allow_fallbacks:false, require_parameters:true } };
     },
     ...parseAnswer(body => {
-      return { ...compatibleUsage(body), costMicros: reportedCostMicros(obj(body.usage)) };
+      const usage=usageFields(body);
+      const serverTools=serverToolActivity(usage);
+      try {
+        return { ...compatibleUsage(body), costMicros: reportedCostMicros(usage), ...(serverTools && {serverTools}) };
+      } catch (error) {
+        if (!serverTools) throw error;
+        // A malformed receipt must not lose the requirement to reconcile
+        // by a statement amount. Do not publish unverified billing fields.
+        return {serverTools};
+      }
     }, compatibleText),
   },
   ollama: {
@@ -200,28 +213,43 @@ export async function providerRequest(c: ProviderConfig, key: string, request: s
     if (error instanceof A2ATransportError) throw new Error(error.message.includes("Timeout") ? "Таймаут модели" : "Транспорт модели недоступен");
     throw error;
   }
+  const decode = () => {
+    const raw=parseModelJson(response.body,body!==null);
+    const data=obj(raw);
+    if (body && c.provider==="openrouter") {
+      if (data!==raw) incomplete();
+      usageFields(data);
+    }
+    return data;
+  };
+  const uncertainTools = () => {
+    if (body && recordFailure && c.provider==="openrouter" && hasServerToolMarker(response.body)) {
+      recordFailure({serverTools:"unverified"});
+    }
+  };
   if (response.status < 200 || response.status >= 300) {
     // A complete error response may still carry billable usage. Read only
     // the receipt through the same decoder as a successful generation.
     if (body && recordFailure && response.status >= 400 && response.status < 600 && !isPartialResponse(response)
       && !(key && response.body.includes(Buffer.from(key)))) {
-      try { recordFailure(adapter.receipt(obj(parseModelJson(response.body)))); }
-      catch { /* Preserve the HTTP failure and leave the uncertain charge reserved. */ }
-    }
+      try { recordFailure(adapter.receipt(decode())); }
+      catch { uncertainTools(); }
+    } else uncertainTools();
     const reasons: Record<number,string> = { 401:"неверный ключ", 402:"квота исчерпана", 403:"доступ запрещён", 429:"лимит запросов", 408:"таймаут", 504:"таймаут" };
     throw new Error("Провайдер HTTP " + response.status + " — " + (reasons[response.status] ?? "ошибка запроса"));
   }
   let data: ObjectMap;
   try {
     if (isPartialResponse(response)) incomplete();
-    data = obj(parseModelJson(response.body,body!==null));
+    data = decode();
   }
   catch (error) {
-    if (body) throw error;
+    if (body) { uncertainTools(); throw error; }
     throw new Error("Провайдер вернул некорректный каталог");
   }
   if (!body && data.error != null) throw new Error("Провайдер отклонил запрос");
   if (key && (response.body.includes(Buffer.from(key)) || (!body && containsCatalogKey(data, key)))) {
+    uncertainTools();
     throw new Error("Провайдер вернул ключ в ответе");
   }
   return data;

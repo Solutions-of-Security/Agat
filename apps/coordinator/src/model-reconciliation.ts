@@ -36,6 +36,9 @@ function request(raw: unknown) {
 function tokenAmount(r: {inputTokens:number; outputTokens:number; reservedMicros:number}, details: Record<string,unknown>) {
   const saved = details.reservation as ModelReservation | undefined;
   if (saved?.kind !== "tokens") throw conflict();
+  if (Object.hasOwn(details,"serverTools")) {
+    throw new ModelReconciliationError(409,"Для вызова с возможными расходами на серверные инструменты укажите полную сумму квитанции");
+  }
   // A partial counter from the original response remains binding.
   if ((details.inputTokens !== undefined && details.inputTokens !== r.inputTokens)
     || (details.outputTokens !== undefined && details.outputTokens !== r.outputTokens)
