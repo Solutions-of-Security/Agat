@@ -2,9 +2,13 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { AuthenticationError, selectProject, tokenEquals, type AgatRole, type AuthContext } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
-import { LOCAL_ROLES, LOCAL_SCOPES, scopesForRoles, type ChannelBinding, type CreateLocalPrincipal, type IssueLocalCredential,
+import { LOCAL_ROLES, LOCAL_SCOPES, scopesForRoles, telegramUserId, type ChannelBinding, type CreateLocalPrincipal, type IssueLocalCredential,
   type LocalCredential, type LocalPrincipal, type LocalScope } from "./local-identity-contract.js";
 import type { SyncDatabase } from "./sync-database.js";
+
+export class ChannelBindingConflict extends Error {
+  readonly status = 409;
+}
 
 type Row = Record<string, unknown>;
 // A random lookup handle for a hashed session row, never a personal/API credential.
@@ -358,20 +362,32 @@ export class LocalIdentityProvider {
     return this.db.prepare("SELECT * FROM local_channel_bindings WHERE project_id = ? ORDER BY id").all(projectId).map(row => ({
       id: String(row.id), provider: String(row.provider), installationId: String(row.installation_id), externalUserId: String(row.external_user_id), projectId: String(row.project_id), subject: String(row.subject) }));
   }
-  createBinding(input: Omit<ChannelBinding, "id">): ChannelBinding {
+  createBinding(input: Omit<ChannelBinding, "id">, reauthorize?: () => void): ChannelBinding {
     return this.transaction(() => {
+      reauthorize?.();
+      for (const field of ["provider", "installationId", "externalUserId", "subject"] as const) {
+        const value = input[field];
+        if (text(value, field, field === "provider" ? 40 : 128) !== value || /[\uD800-\uDFFF]/u.test(value)) {
+          throw new Error(`Некорректное поле ${field}`);
+        }
+      }
       const principal = this.db.prepare("SELECT * FROM local_principals WHERE subject = ? AND disabled = 0").get(input.subject);
       if (!principal || principal.kind !== "user" || !subset([input.projectId], readArray(principal.projects_json))) throw new AuthenticationError(403, "Для привязки нужен действующий пользователь выбранного проекта");
       this.projects([input.projectId], []);
-      const binding = { id: randomUUID(), provider: text(input.provider, "provider", 40), installationId: text(input.installationId, "installationId", 128), externalUserId: text(input.externalUserId, "externalUserId", 128), projectId: input.projectId, subject: input.subject };
-      this.db.prepare("INSERT INTO local_channel_bindings(id, provider, installation_id, external_user_id, project_id, subject) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(binding.id, binding.provider, binding.installationId, binding.externalUserId, binding.projectId, binding.subject);
+      const { provider, installationId, externalUserId, projectId, subject } = input;
+      if (provider === "telegram" && !telegramUserId(externalUserId)) throw new Error("Нужен числовой ID пользователя Telegram без ведущих нулей");
+      const binding = { id: randomUUID(), provider, installationId, externalUserId, projectId, subject };
+      const result = this.db.prepare(`INSERT INTO local_channel_bindings(id, provider, installation_id, external_user_id, project_id, subject)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, installation_id, external_user_id, project_id) DO NOTHING`)
+        .run(binding.id, provider, installationId, externalUserId, projectId, subject);
+      if (!result.changes) throw new ChannelBindingConflict("Привязка уже существует. Обновите список.");
       this.audit("identity.binding.created", { bindingId: binding.id, subject: binding.subject, projectId: binding.projectId, provider: binding.provider });
       return binding;
     });
   }
-  deleteBinding(id: string, projectId: string): boolean {
+  deleteBinding(id: string, projectId: string, reauthorize?: () => void): boolean {
     return this.transaction(() => {
+      reauthorize?.();
       const result = this.db.prepare("DELETE FROM local_channel_bindings WHERE id = ? AND project_id = ?").run(id, projectId);
       if (result.changes) this.audit("identity.binding.deleted", { bindingId: id, projectId });
       return Boolean(result.changes);

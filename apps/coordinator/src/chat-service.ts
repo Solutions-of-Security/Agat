@@ -10,6 +10,7 @@ import type { SyncDatabase } from "./sync-database.js";
 import type { AgatStore } from "./database.js";
 import { AuthenticationError, hasInstallationAdminAccess, type AuthContext } from "./auth.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
+import { telegramUserId } from "./local-identity-contract.js";
 import type { LocalIdentityProvider } from "./local-identities.js";
 import { EXECUTOR, isBinding, pinned } from "./model-connections.js";
 import { approvedReference } from "./model-transfer-policy.js";
@@ -239,7 +240,7 @@ export class ChatService {
     const row = bot && bot.project === session.project && this.db.prepare(`
       SELECT external_user_id FROM local_channel_bindings WHERE id = ? AND project_id = ? AND subject = ?
         AND provider = 'telegram' AND installation_id = ?`).get(session.binding, session.project, session.subject, bot.installation);
-    if (!row || !/^[1-9]\d{0,15}$/.test(String(row.external_user_id))) throw new AuthenticationError(403, "Нет личной привязки Telegram");
+    if (!row || !telegramUserId(row.external_user_id)) throw new AuthenticationError(403, "Нет личной привязки Telegram");
     return String(row.external_user_id);
   }
 
@@ -916,7 +917,7 @@ export class ChatService {
         telegram: bot?.project === actor.projectId && telegramState(this.db, bot).enabled ? {
           installationId: bot.installation,
           bindings: this.auth.listBindings(actor.projectId).filter(b => b.provider === "telegram" &&
-            b.installationId === bot.installation && b.subject === actor.subject).map(b => ({ id: b.id, externalUserId: b.externalUserId })),
+            b.installationId === bot.installation && b.subject === actor.subject && telegramUserId(b.externalUserId)).map(b => ({ id: b.id, externalUserId: b.externalUserId })),
         } : null };
     }
     if (method === "POST" && (action === "telegram/control" || action === "telegram/disable" || action === "telegram/enable")) {

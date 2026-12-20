@@ -22,7 +22,7 @@ import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizat
 import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
 import { scheduleDelivery, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
 import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./deployment.js";
-import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
+import { ChannelBindingConflict, LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
 import type { CreateLocalPrincipal, IssueLocalCredential, ChannelBinding } from "./local-identity-contract.js";
 import { getInternalReportPack, getProcessPackReleases, isDocumentReportPack, type ProcessPackInput, type ProcessPackActivation } from "./process-packs.js";
@@ -1426,13 +1426,30 @@ export function createCoordinatorServer(
         if (!localIdentities?.available) throw new HttpError(404, "Локальные привязки выключены");
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const id = routeParam(pathname, /^\/api\/v1\/auth\/channel-bindings\/([^/]+)$/);
-        if (request.method === "GET" && !id) json(response, 200, { bindings: localIdentities.listBindings(auth.projectId) });
-        else if (request.method === "POST" && !id) {
-          const body = await readJson<Omit<ChannelBinding, "id" | "projectId"> & { projectId?: string }>(request);
+        const collection = pathname === "/api/v1/auth/channel-bindings";
+        const reauthorize = requestAuthorizationGuards.get(request);
+        if (request.method === "GET" && collection) {
+          const bindings = store.chatRead(() => {
+            reauthorize?.();
+            if (request.headers["x-agat-csrf-token"] !== undefined) {
+              requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Обновите страницу.");
+            }
+            return localIdentities.listBindings(auth.projectId);
+          });
+          json(response, 200, { bindings });
+        } else if (request.method === "POST" && collection) {
+          const body = await readJson<Omit<ChannelBinding, "id" | "projectId"> & { projectId?: string }>(request, 4096, true);
+          if (!body || typeof body !== "object" || Array.isArray(body)
+            || Object.keys(body).some(key => !["provider", "installationId", "externalUserId", "subject", "projectId"].includes(key))
+            || (body.projectId !== undefined && typeof body.projectId !== "string")) {
+            throw new HttpError(400, "Некорректные параметры привязки");
+          }
           if (body.projectId !== undefined && body.projectId !== auth.projectId) throw new HttpError(403, "Проект привязки не совпадает с активным");
-          json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }));
+          json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }, reauthorize));
         } else if (request.method === "DELETE" && id) {
-          if (!localIdentities.deleteBinding(id, auth.projectId)) throw new HttpError(404, "Привязка не найдена");
+          if (await readText(request, 4096)) throw new HttpError(400, "Удаление привязки не принимает тело запроса");
+          if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
+            || !localIdentities.deleteBinding(id, auth.projectId, reauthorize)) throw new HttpError(404, "Привязка не найдена");
           store.enforceRunIdentities();
           noContent(response);
         } else throw new HttpError(405, "Метод привязки не поддерживается");
@@ -4167,7 +4184,7 @@ export function createCoordinatorServer(
         || error instanceof BusinessReportEvalError
         || error instanceof KnowledgeSearchExecutorError
         || error instanceof WorkerLauncherError
-        || error instanceof AuthenticationError
+        || error instanceof AuthenticationError || error instanceof ChannelBindingConflict
         || error instanceof EdgeAttestationError
         ? error.status
         : error instanceof A2ATransportError

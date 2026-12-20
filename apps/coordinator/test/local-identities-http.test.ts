@@ -651,3 +651,93 @@ test("agent model checks require design rights and cannot create agents, spend m
   assert.equal((await check(input)).status,400);
   assert.equal((await f.api("/agents",user.token,project,"POST",{...agent,name:"Ordinary editor"})).status,201);
 }));
+
+test("channel bindings require exact routes, unambiguous identifiers and the active administrator", async () => fixture(async f => {
+  const path = "/auth/channel-bindings";
+  const admin = f.keys[0]!.token;
+  const binding = { provider: "telegram", installationId: "123456", externalUserId: "23456", subject: f.principals[0]!.subject };
+  const post = (body: unknown) => f.api(path, admin, "alpha", "POST", body);
+  const limited = f.issue(f.principals[0]!, { scopes: ["read"] });
+  assert.equal((await f.api(path, limited.token, "alpha", "POST", binding)).status, 403);
+  for (const body of [null, [], {}, { ...binding, projectId: null }, { ...binding, externalUserId: 23456 },
+    { ...binding, installationId: "123456 " }, { ...binding, provider: "\udabc" }, { ...binding, subject: binding.subject + "\0" },
+    { ...binding, subject: [binding.subject] }, { ...binding, id: "supplied" }, { ...binding, externalUserId: "9".repeat(129) }]) {
+    assert.equal((await post(body)).status, 400);
+  }
+  for (const externalUserId of ["0", "00123", "-1", "9.0", "9007199254740992", "user"]) {
+    assert.equal((await post({ ...binding, externalUserId })).status, 400);
+  }
+  assert.equal((await post({ ...binding, projectId: "beta" })).status, 403);
+  assert.equal((await post({ ...binding, externalUserId: "9".repeat(4096) })).status, 413);
+  const duplicate = await fetch(f.base + path, { method: "POST", headers: { authorization: "Bearer " + admin,
+    "x-agat-project-id": "alpha", "content-type": "application/json" },
+    body: '{"subj\\u0065ct":"other",' + JSON.stringify(binding).slice(1) });
+  assert.equal(duplicate.status, 400);
+  for (const suffix of ["/", "/nested/path"]) {
+    assert.equal((await f.api(path + suffix, admin, "alpha", "GET")).status, 405);
+    assert.equal((await f.api(path + suffix, admin, "alpha", "POST", binding)).status, 405);
+  }
+  const login = await f.api("/auth/local/login", undefined, "alpha", "POST", { token: admin }, { origin });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const csrf = (await login.json()).csrfToken;
+  const list = (token: string) => f.api(path, undefined, "alpha", "GET", undefined, { cookie, "x-agat-csrf-token": token });
+  assert.equal((await list("previous-tab")).status, 403);
+  assert.deepEqual(await (await list(csrf)).json(), { bindings: [] });
+  assert.equal((await post({ ...binding, externalUserId: "9007199254740991" })).status, 201);
+  assert.equal((await post({ ...binding, provider: "other", externalUserId: "abc" })).status, 201);
+}));
+
+test("one project binding wins and an old deletion cannot remove its replacement", async () => fixture(async f => {
+  const path = "/auth/channel-bindings";
+  const token = f.keys[0]!.token;
+  const subject = f.principals[0]!.subject;
+  const alternate = f.owner.principal.subject;
+  const values = { provider: "telegram", installationId: "123456", externalUserId: "23456", projectId: "alpha" };
+  const add = (subject: string) => f.api(path, token, "alpha", "POST", { ...values, subject });
+  const remove = (id: string, body?: unknown) => f.api(path + "/" + id, token, "alpha", "DELETE", body);
+  const results = await Promise.all([add(subject), add(alternate)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+  const first = await results.find(r => r.status === 201)!.json();
+  assert.match(await results.find(r => r.status === 409)!.text(), /Привязка уже существует/);
+  assert.deepEqual(f.identities.listBindings("alpha"), [first]);
+  assert.equal((await remove(first.id, {})).status, 400);
+  assert.equal((await remove(first.id + "%00")).status, 404);
+  assert.equal((await remove(first.id)).status, 204);
+  const nextSubject = first.subject === subject ? alternate : subject;
+  const next = await add(nextSubject);
+  assert.equal(next.status, 201);
+  const replacement = await next.json();
+  assert.notEqual(replacement.id, first.id);
+  assert.equal((await remove(first.id)).status, 404);
+  assert.deepEqual(f.identities.listBindings("alpha"), [{ ...values, subject: nextSubject, id: replacement.id }]);
+  const events = (await (await f.api("/auth/audit", f.owner.token)).json()).events;
+  assert.deepEqual(events.filter((e: { type: string }) => e.type.startsWith("identity.binding."))
+    .map((e: { type: string }) => e.type).sort(), ["identity.binding.created", "identity.binding.created", "identity.binding.deleted"]);
+}));
+
+test("channel binding operations see revocation between body validation and SQLite lock acquisition", async t => fixture(async f => {
+  const { db } = f.store;
+  const exec = db.exec.bind(db);
+  let pending: { sql: string; revoke: () => void } | undefined;
+  t.mock.method(db, "exec", (sql: string) => {
+    if (pending?.sql === sql) {
+      const { revoke } = pending;
+      pending = undefined;
+      revoke();
+    }
+    exec(sql);
+  });
+  const path = "/auth/channel-bindings";
+  const binding = { provider: "telegram", installationId: "123456", externalUserId: "23456", projectId: "alpha", subject: f.principals[0]!.subject };
+  const existing = f.identities.createBinding(binding);
+  for (const method of ["POST", "DELETE", "GET"]) {
+    const admin = f.issue(f.principals[0]!);
+    pending = { sql: method === "GET" ? "BEGIN" : "BEGIN IMMEDIATE", revoke: () => f.identities.revokeCredential(admin.credential.id) };
+    const result = await f.api(method === "DELETE" ? path + "/" + existing.id : path, admin.token, "alpha", method,
+      method === "POST" ? { ...binding, externalUserId: "98765" } : undefined);
+    assert.equal(pending, undefined, method);
+    assert.equal(result.status, 401, method);
+    assert.deepEqual(f.identities.listBindings("alpha"), [existing]);
+  }
+}));
