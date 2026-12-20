@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import { verifyControlJoin } from "./control-join-fixture.js";
+import { parallelApprovals } from "./chat-parallel-approvals.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
@@ -163,13 +164,7 @@ test("a control-only process join has a run-level result with no stage", t => {
 
 test("independent approvals are delivered in event order and obsolete duplicates are skipped", t => {
   const { store, db, asOwner, read } = fixture(t);
-  const graph: ProcessGraph = {
-    nodes: [node("start", "start"), node("fork", "parallel_fork"),
-      node("left", "approval", { approvalMessage: "Left" }), node("right", "approval", { approvalMessage: "Right" }),
-      node("join", "parallel_join", { forkId: "fork" }), node("end", "end")],
-    edges: [["start", "fork"], ["fork", "left"], ["fork", "right"], ["left", "join"], ["right", "join"], ["join", "end"]]
-      .map(([source, target]) => ({ source: source!, target: target!, id: source + "-" + target, branch: "default" })),
-  };
+  const graph = parallelApprovals();
   const processId = String(store.createProcess({ name: "Approvals", graph }).id);
   store.publishProcess(processId);
   const runId = String(asOwner(() => store.startProcess(processId, { input: "Private" })!).runId);

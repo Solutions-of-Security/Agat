@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+
+import { parallelApprovals } from "./chat-parallel-approvals.js";
+import { AgatStore } from "../src/database.js";
+import { LocalIdentityProvider } from "../src/local-identities.js";
+import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
+import { ChatService } from "../src/chat-service.js";
+import { chatConfig, type ChatEvent, type ChatSender, type Outcome } from "../src/chat-transport.js";
+
+const base = "/api/v1/chat/";
+const route = (id: string) => base + "run-subscriptions/" + id;
+const origin = "https://agat.example";
+const settings = () => chatConfig({ AGAT_CHAT_ENABLED: "true", AGAT_CHAT_CALLBACK_PROJECT_ID: "default",
+  AGAT_CHAT_CALLBACK_URL: "https://example.org/internal", AGAT_CHAT_CALLBACK_SECRET: "S".repeat(44) });
+
+function fixture(t: TestContext, sender?: ChatSender) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "agat-notices-"));
+  const createStore = () => new AgatStore(path.join(root, "store.db"), { seedDemo: false, artifactsDir: path.join(root, "files") });
+  const store = createStore();
+  const db = store.db;
+  const auth = new LocalIdentityProvider(db, origin);
+  const admin = auth.bootstrap("first");
+  const actor = { ...auth.verify(admin.token), projectId: "default" };
+  const asOwner = <T>(work: () => T) => withLocalIdentityScope(() => { enterLocalIdentity(actor); return work(); });
+  const agent = store.createAgent({ name: "Synthetic", role: "Analyst", model: "test", systemPrompt: "Private instructions" });
+  const worker = store.registerNode({ name: "worker", enrollmentToken: "unused", platform: "test", models: ["test"] });
+  store.setRunIdentityGuard(auth);
+  const start = (approvalRequired = true) => asOwner(() => store.createRun({ name: "Private name", input: "Private input",
+    agentIds: [String(agent.id)], resultDestination: "artifacts", approvalRequired })).id;
+  const config = settings();
+  const sent: ChatEvent[] = [];
+  const outcomes: Outcome[] = [];
+  let now = Date.now();
+  const clock = () => now;
+  const chat = new ChatService(store, auth, config, sender ?? (async (item, check, dispatch) => {
+    check();
+    assert.equal(item.telegram, undefined);
+    dispatch!(() => sent.push(item.event));
+    return outcomes.shift() ?? { status: "delivered" };
+  }), clock);
+  t.after(() => { chat.stop(); store.close(); rmSync(root, { recursive: true, force: true }); });
+  const request = (method: string, url: string, data?: unknown) => chat.request(actor, method, url, data);
+  const preview = (id: string) => request("GET", route(id)) as Promise<{ runId: string; targetVersion: string | null;
+    subscription: { id: string; closed: boolean; finalQueued: boolean; canReplay: boolean; deliveryIssues: number } | null }>;
+  const subscribe = async (id: string, version?: string) => request("POST", route(id), {
+    targetVersion: version ?? (await preview(id)).targetVersion,
+  }) as Promise<{ subscriptionId: string; runId: string; closed: boolean }>;
+  const deliveries = async (id: string) => request("GET", route(id) + "/deliveries") as Promise<{
+    subscriptionId: string; deliveries: { eventId: string; type: string; status: string; deliveryVersion: string; attempts: number }[];
+  }>;
+  const key = (subject: string, write = true) => {
+    const issued = auth.issueCredential(subject, { label: "personal", purpose: "personal", roles: ["admin"], projectIds: ["default"],
+      application: "test", scopes: write ? ["read", "run"] : ["read"], expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+    return { ...auth.verify(issued.token), projectId: "default" };
+  };
+  return { store, createStore, db, config, auth, admin, actor, key, asOwner, worker, start, request, preview,
+    subscribe, deliveries, sent, outcomes, clock, chat, advance: (ms: number) => { now += ms; } };
+}
+
+test("a run owner subscribes once and shares the durable queue without creating a conversation", async t => {
+  const f = fixture(t);
+  const runId = f.start();
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  const initial = await f.preview(runId);
+  assert.equal(initial.subscription, null);
+  assert.ok(initial.targetVersion);
+  const receipt = await f.subscribe(runId, initial.targetVersion);
+  const { subscriptionId } = receipt;
+  assert.deepEqual(await f.subscribe(runId, initial.targetVersion), receipt);
+  assert.deepEqual(await f.request("GET", base + "conversations"), { conversations: [] });
+  for (const [method, path] of [["GET", ""], ["DELETE", ""], ["GET", "/deliveries"], ["POST", "/turns"], ["POST", "/reset"]]) {
+    await assert.rejects(f.request(method!, base + "conversations/" + subscriptionId + path), { status: 404 });
+  }
+  await f.chat.pump();
+  const first = f.sent[0]!;
+  const stageId = String(f.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(runId)!.id);
+  assert.deepEqual(first, { version: 1, sequence: 1, eventId: first.eventId, type: "approval-requested", projectId: "default",
+    conversationId: null, subscriptionId, turnId: null, runId, stageId, instanceId: null, artifactIds: [] });
+  f.asOwner(() => f.store.decideApproval(stageId, true));
+  const lease = f.store.leaseNext(f.worker.id)!;
+  f.store.completeLease(f.worker.id, lease.leaseId, "Private output");
+  await f.chat.pump();
+  await f.chat.pump();
+  const artifact = f.db.prepare("SELECT id FROM artifacts WHERE run_id = ? AND kind = 'result'").get(runId)!;
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(f.sent[1], { ...first, version: 1, sequence: 2, eventId: f.sent[1]!.eventId, type: "completed",
+    stageId: null, artifactIds: [artifact.id] });
+  assert.notEqual(f.sent[1]!.eventId, first.eventId);
+  assert.equal((await f.preview(runId)).subscription?.finalQueued, true);
+  const page = await f.deliveries(runId);
+  assert.equal(page.subscriptionId, subscriptionId);
+  assert.deepEqual(page.deliveries.map(d => d.status), ["delivered", "delivered"]);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'chat.subscription.created'").get()!.n, 1);
+  assert.doesNotMatch(JSON.stringify([initial, receipt, page, f.sent]), /private|internal|secret|sourceCursor|credential|subject|https:/i);
+});
+
+test("subscription confirmation is scoped, expires and cannot point at a caller-supplied address", async t => {
+  const f = fixture(t);
+  const id = f.start(false);
+  const version = (await f.preview(id)).targetVersion!;
+  await assert.rejects(f.request("POST", route(id), { targetVersion: version, url: "https://example.org/other" }), { status: 400 });
+  await assert.rejects(f.subscribe(f.start(), version), { status: 409 });
+  await assert.rejects(f.chat.request(f.key(f.actor.subject), "POST", route(id), { targetVersion: version }), { status: 409 });
+  await assert.rejects(f.chat.request(f.key(f.actor.subject, false), "POST", route(id), { targetVersion: version }), { status: 403 });
+  const peer = f.auth.createPrincipal({ username: "other", kind: "user", roles: ["admin"], projectIds: ["default"] });
+  const other = f.key(peer.subject);
+  await assert.rejects(f.chat.request(other, "GET", route(id)), { status: 404 });
+  await assert.rejects(f.chat.request(other, "POST", route(id), { targetVersion: version }), { status: 404 });
+  f.config.callback!.url += "/changed";
+  await assert.rejects(f.subscribe(id, version), { status: 409 });
+  const refreshed = await f.preview(id);
+  f.advance(900_000);
+  await assert.rejects(f.subscribe(id, refreshed.targetVersion!), { status: 409 });
+  assert.equal((await f.preview(id)).subscription, null);
+  const { subscriptionId } = await f.subscribe(id);
+  await assert.rejects(f.chat.request(other, "POST", route(id) + "/disable", { subscriptionId }), { status: 404 });
+  await assert.rejects(f.chat.request(other, "GET", route(id) + "/deliveries"), { status: 404 });
+  assert.equal((await f.preview(id)).subscription?.id, subscriptionId);
+});
+
+test("disable is idempotent after rotation, stops delivery and leaves the run alone", async t => {
+  const f = fixture(t);
+  const id = f.start();
+  const before = (await f.preview(id)).targetVersion!;
+  const { subscriptionId } = await f.subscribe(id, before);
+  const disable = (value: string) => f.request("POST", route(id) + "/disable", { subscriptionId: value });
+  await assert.rejects(disable(randomUUID()), { status: 404 });
+  const current = f.key(f.actor.subject);
+  f.auth.revokeCredential(f.admin.credential.id);
+  f.config.enabled = false;
+  delete f.config.callback;
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await f.chat.request(current, "POST", route(id) + "/disable", { subscriptionId }),
+      { runId: id, subscriptionId, closed: true });
+  }
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'chat.subscription.disabled'").get()!.n, 1);
+  assert.equal(f.db.prepare("SELECT status FROM chat_outbox").get()!.status, "dead-letter");
+  f.config.enabled = true;
+  f.config.callback = settings().callback!;
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.store.getRun(id)?.status, "waiting_approval");
+  f.advance(31 * 86400_000);
+  await f.chat.pump();
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions").get()!.n, 0);
+  assert.equal(f.store.getRun(id)?.status, "waiting_approval");
+});
+
+test("a failed cursor update or outbox write rolls back without losing the final state", async t => {
+  const f = fixture(t);
+  const id = f.start(false);
+  await f.subscribe(id);
+  f.store.cancelRun(id);
+  const trigger = (fragment: string) => f.db.exec(`CREATE TRIGGER interrupt BEFORE ${fragment} BEGIN SELECT RAISE(IGNORE); END;`);
+  for (const fragment of ["UPDATE OF watch_done ON chat_sessions", "INSERT ON chat_outbox", "UPDATE OF body ON chat_outbox"]) {
+    trigger(fragment);
+    await assert.rejects(f.chat.pump(), { status: 503 });
+    assert.equal(f.store.getRun(id)?.status, "cancelled");
+    assert.equal((await f.preview(id)).subscription?.finalQueued, false);
+    assert.equal((await f.deliveries(id)).deliveries.length, 0);
+    f.db.exec("DROP TRIGGER interrupt");
+  }
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["cancelled"]);
+  const another = f.start();
+  trigger("INSERT ON chat_outbox");
+  await assert.rejects(f.subscribe(another), { status: 503 });
+  assert.equal((await f.preview(another)).subscription, null);
+  f.db.exec("DROP TRIGGER interrupt");
+  const accepted = await f.subscribe(another);
+  trigger("UPDATE OF status ON chat_outbox");
+  await assert.rejects(f.request("POST", route(another) + "/disable", { subscriptionId: accepted.subscriptionId }), { status: 503 });
+  assert.equal((await f.preview(another)).subscription?.closed, false);
+  assert.equal((await f.deliveries(another)).deliveries[0]!.status, "pending");
+});
+
+test("a resolved approval cannot be retried or replayed and the same queue still delivers the result", async t => {
+  const f = fixture(t);
+  const id = f.start();
+  const { subscriptionId } = await f.subscribe(id);
+  f.outcomes.push({ status: "retry", delaySeconds: 4 });
+  await f.chat.pump();
+  const stage = String(f.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(id)!.id);
+  f.asOwner(() => f.store.decideApproval(stage, true));
+  f.advance(4100);
+  await f.chat.pump();
+  const [stale] = (await f.deliveries(id)).deliveries;
+  assert.equal(stale!.status, "dead-letter");
+  await assert.rejects(f.request("POST", route(id) + "/replay", {
+    subscriptionId, eventId: stale!.eventId, deliveryVersion: stale!.deliveryVersion,
+  }), { status: 409 });
+  f.store.cancelRun(id);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["approval-requested", "cancelled"]);
+  assert.equal((await f.preview(id)).subscription!.deliveryIssues, 1);
+});
+
+test("terminal replay preserves the receipt after an ambiguous send and requires explicit confirmation", async t => {
+  const f = fixture(t);
+  const id = f.start(false);
+  f.store.cancelRun(id);
+  const { subscriptionId } = await f.subscribe(id);
+  f.outcomes.push({ status: "unknown" });
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.equal(f.sent.length, 1);
+  const [delivery] = (await f.deliveries(id)).deliveries;
+  const body = { subscriptionId, deliveryVersion: delivery!.deliveryVersion, eventId: delivery!.eventId };
+  const replay = (extra = {}) => f.request("POST", route(id) + "/replay", { ...body, ...extra });
+  await assert.rejects(replay(), { status: 409 });
+  await assert.rejects(replay({ subscriptionId: randomUUID(), confirmNotDelivered: true }), { status: 409 });
+  assert.deepEqual(await replay({ confirmNotDelivered: true }), { subscriptionId, eventId: delivery!.eventId,
+    status: "pending", replays: 1, replayedVersion: delivery!.deliveryVersion });
+  await assert.rejects(replay({ confirmNotDelivered: true }), { status: 409 });
+  await f.chat.pump();
+  assert.deepEqual(f.sent[1], f.sent[0]);
+  assert.equal((await f.preview(id)).subscription!.deliveryIssues, 0);
+});
+
+for (const change of ["owner", "callback", "grant", "policy", "body", "disable"] as const) {
+  test("recheck the subscription at the last handoff after a change in " + change, async t => {
+    let seen = 0, handedOff = false;
+    const f = fixture(t, async (_event, verify, dispatch) => {
+      verify();
+      seen++;
+      if (change === "owner") f.db.prepare("DELETE FROM local_run_identities WHERE run_id = ?").run(id);
+      if (change === "callback") f.config.callback!.url += "/rotated";
+      if (change === "grant") f.auth.revokeCredential(f.admin.credential.id);
+      if (change === "policy") f.db.prepare(`INSERT INTO request_data_runs(run_id, project_id, input_public, declared_json, target_json, created_at)
+        VALUES (?, 'default', 0, '{}', '{}', ?)`).run(id, new Date().toISOString());
+      if (change === "body") f.db.exec("UPDATE chat_outbox SET body = '{}'");
+      if (change === "disable") await f.request("POST", route(id) + "/disable", { subscriptionId });
+      dispatch!(() => { handedOff = true; });
+      return { status: "delivered" };
+    });
+    const id = f.start();
+    const { subscriptionId } = await f.subscribe(id);
+    await f.chat.pump();
+    assert.equal(seen, 1);
+    assert.equal(handedOff, false);
+    assert.equal(f.db.prepare("SELECT status FROM chat_outbox").get()!.status, "dead-letter");
+    assert.equal(f.store.getRun(id)?.status, "waiting_approval");
+  });
+}
+
+test("a pending retry of a resolved action cannot hold a newer action or terminal event", async t => {
+  const f = fixture(t);
+  const id = f.start();
+  await f.subscribe(id);
+  f.outcomes.push({ status: "retry", delaySeconds: 86_400 });
+  await f.chat.pump();
+  assert.equal((await f.deliveries(id)).deliveries[0]!.status, "retry");
+  f.store.cancelRun(id);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(event => event.type), ["approval-requested", "cancelled"]);
+  assert.deepEqual((await f.deliveries(id)).deliveries.map(row => row.status), ["delivered", "dead-letter"]);
+});
+
+test("a failed attempt cannot be scheduled at or after the end of a subscription", async t => {
+  const f = fixture(t);
+  const id = f.start();
+  await f.subscribe(id);
+  f.outcomes.push({ status: "retry", delaySeconds: 30 * 86_400 });
+  await f.chat.pump();
+  assert.equal((await f.deliveries(id)).deliveries[0]!.status, "dead-letter");
+});
+
+test("a late 429 cannot reactivate an old action after another coordinator observed the terminal state", async t => {
+  let sent = 0;
+  const f = fixture(t, async (item, _verify, dispatch) => {
+    dispatch!(() => { sent++; });
+    if (item.event.type !== "approval-requested") return { status: "delivered" };
+    f.store.cancelRun(id);
+    const peer = f.createStore();
+    const auth = new LocalIdentityProvider(peer.db, origin);
+    peer.setRunIdentityGuard(auth);
+    const second = new ChatService(peer, auth, settings(), async () => assert.fail("must wait for the first outcome"), f.clock);
+    try {
+      await second.pump();
+      const rows = (await f.deliveries(id)).deliveries;
+      assert.deepEqual(rows.map(row => row.status), ["pending", "sending"]);
+    } finally { second.stop(); peer.close(); }
+    return { status: "retry", delaySeconds: 7200 };
+  });
+  const id = f.start();
+  await f.subscribe(id);
+  await f.chat.pump();
+  assert.equal(sent, 2);
+  const page = (await f.deliveries(id)).deliveries;
+  assert.deepEqual(page.map(row => row.status), ["delivered", "dead-letter"]);
+  assert.equal("obsolete" in page[1]! && page[1].obsolete, true);
+});
+
+test("a new credential sees no confirmation for a launch with a revoked grant", async t => {
+  const f = fixture(t);
+  const id = f.start();
+  const next = f.key(f.actor.subject);
+  f.auth.revokeCredential(f.admin.credential.id);
+  const preview = await f.chat.request(next, "GET", route(id)) as { targetVersion: unknown };
+  assert.equal(preview.targetVersion, null);
+});
+
+test("a live parallel approval waits its turn only until the earlier approval resolves", async t => {
+  const f = fixture(t);
+  const process = String(f.store.createProcess({ name: "Parallel", graph: parallelApprovals() }).id);
+  f.store.publishProcess(process);
+  const runId = String(f.asOwner(() => f.store.startProcess(process, { input: "Private" })!).runId);
+  await f.subscribe(runId);
+  f.outcomes.push({ status: "retry", delaySeconds: 86_400 });
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["pending", "retry"]);
+  assert.equal(f.sent.length, 1);
+  const first = f.sent[0]!;
+  assert.ok(first.conversationId === null && first.instanceId && first.stageId);
+  const left = first.stageId;
+  f.asOwner(() => f.store.decideApproval(left, true));
+  await f.chat.pump();
+  assert.equal(f.sent.length, 2);
+  const second = f.sent[1]!;
+  assert.ok(second.conversationId === null && second.stageId && second.instanceId === first.instanceId);
+  assert.notEqual(second.stageId, left);
+  assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["delivered", "dead-letter"]);
+});

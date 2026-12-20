@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { a2aHttpRequest, isPartialResponse, type A2ATransportResponse } from "./a2a-transport.js";
+import type { RunNotification } from "./chat-run-events.js";
 import { parseStrictJson } from "./strict-json.js";
 
 export interface ChatConfig {
@@ -104,17 +105,25 @@ export function telegramHeading(id: string, part: TelegramPart): string {
   return `Часть ${part.index} из ${part.total} · ${id}\n\n`;
 }
 
-export interface ChatEvent {
+interface EventMetadata {
   version: 1;
   eventId: string;
   sequence: number;
   type: string;
   projectId: string;
+  telegramPart?: TelegramPart;
+}
+export type ChatEvent = EventMetadata & ({
   conversationId: string;
   turnId: string | null;
   runId: string | null;
-  telegramPart?: TelegramPart;
-}
+  subscriptionId?: never;
+} | (RunNotification & {
+  conversationId: null;
+  subscriptionId: string;
+  turnId: null;
+  telegramPart?: never;
+}));
 
 export interface Delivery {
   event: ChatEvent;
