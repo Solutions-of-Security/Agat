@@ -8,6 +8,7 @@ import type { SanitizationRequest, SanitizationResult } from "../dataSanitizatio
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
+import { checkedModelReview } from "./modelReview";
 import { checkedDirectReview, type DirectReview } from "./directReview";
 import { checkedPermission, readPermissionBody, type PermissionChannel, type TransferPermission } from "./modelTransfer";
 import type {
@@ -19,6 +20,7 @@ import type {
   A2ASnapshot,
   Agent,
   ApprovalDecisionInput,
+  StageApproval,
   McpToolCallStatus,
   AuthUser,
   ComputeNode,
@@ -158,7 +160,7 @@ export function provideAdminToken(token: string | null): void {
   resolve?.(normalized || null);
 }
 
-type RequestOptions = RequestInit & {attemptTimeoutMs?: number; checkContext?: () => void};
+type RequestOptions = RequestInit & {attemptTimeoutMs?: number; checkContext?: () => void; beforeFetch?: () => void};
 
 async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = true, projectId = activeProjectId()): Promise<Response> {
   const token = localAuthEnabled() ? null : window.localStorage.getItem(TOKEN_KEY);
@@ -173,12 +175,13 @@ async function authorizedFetch(path: string, init?: RequestOptions, retryAuth = 
 
   // Human authentication may take longer than a network attempt. Recreate
   // its deadline on retry without discarding a caller's cancellation signal.
-  const {attemptTimeoutMs, checkContext, ...options} = init ?? {};
+  const {attemptTimeoutMs, checkContext, beforeFetch, ...options} = init ?? {};
   if (attemptTimeoutMs !== undefined) {
     const deadline = AbortSignal.timeout(attemptTimeoutMs);
     options.signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   }
   checkContext?.();
+  beforeFetch?.();
   const response = await fetch(`${API_ROOT}${path}`, { ...options, credentials: "same-origin", headers });
   checkContext?.();
   if (response.status === 401 && localAuthEnabled()) expireLocalSession();
@@ -987,11 +990,41 @@ export const api = {
     const response = await authorizedFetch(`/approvals/history?${query}`, { signal }, true, projectId);
     return parseResponse<ApprovalHistoryPage>(response);
   },
-  decideApproval: (stageId: string, decision: ApprovalDecisionInput) =>
-    request<void>(`/approvals/${encodeURIComponent(stageId)}`, {
-      method: "POST",
-      body: JSON.stringify(decision),
-    }),
+  reviewModelStage: async (project: string, stage: StageApproval, formData: ApprovalDecisionInput["formData"], signal: AbortSignal) => {
+    const path = `/approvals/${encodeURIComponent(stage.stageId)}/model-review`;
+    const checkContext = connectionContext(signal);
+    if (activeProjectId() !== project || !stage.modelReviewRequired) throw new Error("Условия решения изменились");
+    const response = await authorizedFetch(path, {
+      method:"POST", signal, checkContext, attemptTimeoutMs:15_000,
+      body:JSON.stringify({formData}), redirect:"error", cache:"no-store",
+    }, true, project);
+    if (!response.ok) return parseResponse<never>(response);
+    if (response.status !== 200 || response.headers.get("x-agat-project-id") !== project
+        || response.headers.get("content-location") !== API_ROOT + path) {
+      void response.body?.cancel().catch(() => {});
+      throw new ApiError(response.status,"Не удалось проверить передачу");
+    }
+    return checkedModelReview(await readPermissionBody(response,8_388_608),project,stage,checkContext);
+  },
+  decideApproval: async (stageId: string, decision: ApprovalDecisionInput) => {
+    const path = `/approvals/${encodeURIComponent(stageId)}`;
+    const { modelConfirmation, ...input } = decision;
+    if (!modelConfirmation) return request<void>(path, {method:"POST",body:JSON.stringify(input)});
+    const {projectId,checkContext,reviewSha256} = modelConfirmation;
+    checkContext();
+    if (activeProjectId() !== projectId || modelConfirmation.stageId !== stageId || decision.decision !== "approve")
+      throw new Error("Условия решения изменились");
+    const response = await authorizedFetch(path, {
+      // SSE can close the preview before the server replies. Check the preview
+      // through dispatch, then wait for the receipt in the same project/session.
+      method:"POST",beforeFetch:checkContext,checkContext:connectionContext(),
+      attemptTimeoutMs:30_000,redirect:"error",cache:"no-store",
+      body:JSON.stringify({request:input,modelReviewSha256:reviewSha256}),
+    }, false, projectId);
+    if (!response.ok) return parseResponse<never>(response);
+    if (response.status !== 204 || response.redirected || response.headers.has("content-range"))
+      throw new ApiError(response.status,"Сверьте состояние согласования");
+  },
 };
 
 export function subscribeToEvents(onEvent: () => void): () => void {

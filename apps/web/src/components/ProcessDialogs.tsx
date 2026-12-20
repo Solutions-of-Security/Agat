@@ -283,7 +283,7 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
           <input type="checkbox" required name="publicModelContext" checked={consent === consentKey} disabled={busy || !inputReady}
             onChange={event => setConsent(event.target.checked ? consentKey : "")}/>
           <span><strong>Разрешаю передачу публичного контекста</strong>
-          <small>Инструкции, данные и результаты шагов получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Вызов может быть платным.</small></span>
+          <small>Инструкции и исходные данные получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Перед передачей новых результатов и ответов из форм Агат запросит отдельное согласие. Вызов может быть платным.</small></span>
         </label>}
         <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
           <legend>Публичность и чувствительность</legend>

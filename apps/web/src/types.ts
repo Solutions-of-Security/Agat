@@ -893,6 +893,7 @@ export interface ProcessInstance {
 
 export interface StageApproval {
   kind: "stage";
+  modelReviewRequired?: boolean;
   stageId: string;
   runId: string;
   runName: string;
@@ -936,6 +937,7 @@ export type ApprovalDecisionResult = "waiting_approval" | "recorded" | "blocked"
 
 export interface ApprovalDecisionInput {
   decision: ApprovalDecision;
+  modelConfirmation?: import("./lib/modelReview").ConfirmModelReview;
   comment?: string;
   reason?: string;
   formData?: ProcessFormData;

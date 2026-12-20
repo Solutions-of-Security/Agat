@@ -1,0 +1,35 @@
+.model-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px 16px;
+  background: rgb(36 120 129 / 5%);
+  border-inline-start: 3px solid var(--cyan);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.model-review h3 { margin: 0; color: var(--text); font-size: 16px; line-height: 1.4; }
+.model-review p { margin: 0; color: var(--muted-strong); }
+.model-review__recipient { display: grid; gap: 4px; }
+.model-review__recipient code { color: var(--cyan); font-size: 13px; }
+.model-review__recipient span { color: var(--muted-strong); }
+.model-review__part pre {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  max-height: min(38vh, 340px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font: inherit;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.approval-decision .model-review__edit { justify-self: start; justify-content: center; align-self: start; }
+.model-review__notice { margin: 0 0 4px; color: var(--muted-strong); font-size: 14px; line-height: 1.5; }
+@media (max-width: 560px) {
+  .model-review { padding: 12px; gap: 10px; }
+  .approval-decision:has(.model-review__notice, .model-review) .approval-decision__actions { grid-template-columns: minmax(0, 1fr); }
+}
