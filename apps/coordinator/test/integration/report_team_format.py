@@ -64,10 +64,6 @@ def observe(data, content=None):
         result["response"] = digest(text)
         try:
             decision = parse(text, allowed)
-        except TypeError:
-            # Keep unexpected parser failures distinct from normal rejections.
-            result["decision"] = "parser_type_error"
-            raise DecisionObserved from None
         except RuntimeError:
             result["decision"] = "invalid"
             raise DecisionObserved from None
@@ -81,7 +77,7 @@ def observe(data, content=None):
         try:
             answer = client.complete(lease, model, knowledge_context=evidence)
         except DecisionObserved:
-            if result["decision"] not in ("invalid", "delegate", "parser_type_error"):
+            if result["decision"] not in ("invalid", "delegate"):
                 raise
         except ContextLimitExceeded as error:
             if "decision" in result or "request" not in result:

@@ -79,7 +79,7 @@ function format(answer:string,example:Example) {
   return "schema_match";
 }
 
-type Observation = {request:string,response?:string,decision:"delegate"|"invalid"|"finish"|"no_decision"|"parser_type_error",
+type Observation = {request:string,response?:string,decision:"delegate"|"invalid"|"finish"|"no_decision",
   answer?:string,code?:string};
 function observe(example:Example,port:number|null,controls?:(string|{truncated:string})[]) {
   const check = fileURLToPath(new URL("./report_team_format.py",import.meta.url));
@@ -90,7 +90,7 @@ function observe(example:Example,port:number|null,controls?:(string|{truncated:s
   assert.equal(rows.length,controls?.length ?? 1);
   return rows.map(({request,response,decision,answer,code})=>{
     assert.match(request,/^[a-f0-9]{64}$/);
-    assert.ok(["delegate","invalid","finish","no_decision","parser_type_error"].includes(decision));
+    assert.ok(["delegate","invalid","finish","no_decision"].includes(decision));
     assert.equal(typeof answer==="string",decision==="finish");
     assert.equal(typeof code==="string",decision==="no_decision");
     if (decision!=="no_decision") assert.match(response!,/^[a-f0-9]{64}$/);
@@ -111,8 +111,8 @@ test("the first team decision and the strict report inside finish are checked se
     ...[[],{}].map(specialistId=>JSON.stringify({action:"delegate",specialistId,task:"Проверь"})),
     {truncated:delegate},""]);
   assert.equal(new Set(rows.map(row=>row.request)).size,1);
-  assert.deepEqual(rows.map(row=>row.decision),[...Array(8).fill("finish"),"delegate",...Array(4).fill("invalid"),
-    "parser_type_error","parser_type_error","no_decision","no_decision"]);
+  assert.deepEqual(rows.map(row=>row.decision),[...Array(8).fill("finish"),"delegate",...Array(6).fill("invalid"),
+    "no_decision","no_decision"]);
   assert.deepEqual(rows.slice(-2).map(row=>row.code),["model_output","incomplete_output"]);
   assert.deepEqual(rows.map(row=>row.report),["schema_match","invalid_object_prefix","invalid_fenced",
     "invalid_other","strict_rejection","invalid_array_prefix","json_string","wrong_schema",...Array(9).fill(null)]);

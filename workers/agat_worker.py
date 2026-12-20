@@ -2191,7 +2191,7 @@ class LocalModelClient:
         if (
             not isinstance(visited, list)
             or len(visited) > max_handoffs
-            or any(specialist_id not in allowed_ids for specialist_id in visited)
+            or any(not isinstance(specialist_id, str) or specialist_id not in allowed_ids for specialist_id in visited)
         ):
             raise RuntimeError("Team state contains an invalid handoff history")
         if (
@@ -2255,13 +2255,13 @@ class LocalModelClient:
                 raise ContextLimitExceeded("incomplete_output")
             specialist_id = parsed.get("specialistId")
             assignment = parsed.get("task")
-            if specialist_id not in allowed_ids:
+            if not isinstance(specialist_id, str) or specialist_id not in allowed_ids:
                 raise RuntimeError("Supervisor selected an unknown specialist")
             if not isinstance(assignment, str) or not assignment.strip() or len(assignment) > 20_000:
                 raise RuntimeError("Supervisor returned an invalid specialist assignment")
             return {
                 "action": "delegate",
-                "specialistId": str(specialist_id),
+                "specialistId": specialist_id,
                 "task": assignment.strip(),
             }
         if action == "finish":
