@@ -1467,8 +1467,16 @@ export function createCoordinatorServer(
 
       if (request.method === "GET" && pathname === "/api/v1/a2a") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
+        requireMatchingSession(request,auth,identityProvider,"Сессия изменилась. Откройте A2A заново.");
         const snapshot = store.getA2ASnapshot(auth.projectId);
         const {enabled,revision} = projectPolicy(store,auth.projectId,"agent");
+        let push;
+        try { push = projectPolicy(store,auth.projectId,"push"); }
+        catch (error) {
+          // Keep unrelated agent operations available if the independent
+          // notification settings are invalid. Never infer an allow here.
+          if (!(error instanceof TransferPolicyError && error.channel === "push" && error.status === 503)) throw error;
+        }
         response.setHeader("cache-control","no-store");
         const endpoints = Array.isArray(snapshot.endpoints)
           ? snapshot.endpoints.map((item) => {
@@ -1486,6 +1494,8 @@ export function createCoordinatorServer(
           enabled: config.a2aEnabled,
           outboundEnabled: config.a2aOutboundEnabled,
           directAccess: {projectId:auth.projectId, enabled, revision},
+          pushAccess: push && {projectId:auth.projectId, enabled:push.enabled, revision:push.revision},
+          ingress: localIdentities ? "local" : config.a2aEnabled ? "active" : "disabled",
           loopbackOutboundAllowed: config.a2aAllowLoopbackOutbound,
           publicBaseUrl: a2aPublicBaseUrl,
           endpoints,
@@ -2123,6 +2133,7 @@ export function createCoordinatorServer(
         : pathname === "/api/v1/connections/push-policy" ? "push" : null;
       if (policyChannel && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
+        requireMatchingSession(request,auth,identityProvider,"Сессия изменилась. Проверьте разрешение заново.");
         if (url.searchParams.size) throw new HttpError(400,"Параметры политики берутся из текущего проекта");
         const policy = request.method === "GET" ? projectPolicy(store,auth.projectId,policyChannel)
           : setProjectPolicy(store,auth.projectId,policyChannel,connectionActor(auth),await readJson<unknown>(request,1024,"unsigned-integer"));

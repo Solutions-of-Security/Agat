@@ -25,7 +25,7 @@ export async function readPermissionBody(response: Response) {
   } finally { reader.releaseLock(); }
 }
 
-export type PermissionChannel = "model" | "agent";
+export type PermissionChannel = "model" | "agent" | "push";
 
 export type TransferPermission = {
   enabled: boolean;
