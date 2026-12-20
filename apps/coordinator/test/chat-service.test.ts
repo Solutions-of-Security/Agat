@@ -12,6 +12,7 @@ import { EXECUTOR } from "../src/model-connections.js";
 import { runServerModel } from "../src/model-executor.js";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { a2aHttpRequest } from "../src/a2a-transport.js";
 import { ChatService, ChatError } from "../src/chat-service.js";
 import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
@@ -960,6 +961,9 @@ test("Telegram confirms plain text only for the expected bot and private chat", 
   assert.deepEqual(await send({ ok: false, error_code: 429 }, 429, { ...json, "content-range": "bytes 1-5/16" }),
     { status: "unknown" });
   assert.deepEqual(await send(Buffer.from('{"ok":true,"ok":false,"error_code":429}'), 429), { status: "unknown" });
+  for (const parameters of ["12", null, [{ retry_after: 4 }]]) {
+    assert.deepEqual(await send({ ok: false, error_code: 429, parameters }, 429), { status: "dead-letter" });
+  }
   assert.deepEqual(await send({ ok: false, error_code: 429 }, 502), { status: "unknown" });
   assert.deepEqual(await send({ ok: false, error_code: 403 }, 429), { status: "unknown" });
 });
@@ -1000,6 +1004,112 @@ test("a partial, ambiguous or contradictory webhook receipt cannot confirm regis
   }
 });
 
+test("delivery honors the longest Telegram and HTTP retry instruction and stops on malformed delays", async t => {
+  const now = Date.UTC(2026, 11, 20, 12, 0, 0, 250);
+  t.mock.method(Date, "now", () => now);
+  const event = { version: 1 as const, eventId: "event", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const retry = (header?: string, seconds?: unknown, date?: string, callback = false) =>
+    createChatSender(config, async () => ({
+      status: 429,
+      headers: { "content-type": "application/json", ...(header !== undefined && { "retry-after": header }),
+        ...(date !== undefined && { date }) },
+      body: Buffer.from(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: seconds } })),
+    }))({ event, ...(!callback && { telegram: { recipient: "23456", text: "test" } }) }, () => {});
+  assert.deepEqual(await retry("18", 4), { status: "retry", delaySeconds: 18 });
+  assert.deepEqual(await retry("7", 23), { status: "retry", delaySeconds: 23 });
+  assert.deepEqual(await retry("18", 0), { status: "retry", delaySeconds: 18 });
+  assert.deepEqual(await retry("0"), { status: "retry", delaySeconds: 0 });
+  const date = "Sun, 06 Nov 1994 08:49:37 GMT";
+  for (const callback of [true, false]) {
+    assert.deepEqual(await retry(new Date(now + 12_000).toUTCString(), undefined, undefined, callback),
+      { status: "retry", delaySeconds: 12 });
+    for (const after of ["Sun, 06 Nov 1994 08:50:02 GMT", "Sunday, 06-Nov-94 08:50:02 GMT", "Sun Nov  6 08:50:02 1994", "Sun Nov 06 08:50:02 1994"]) {
+      assert.deepEqual(await retry(after, 3, date, callback), { status: "retry", delaySeconds: 25 });
+    }
+    assert.deepEqual(await retry("Sun, 06 Nov 1994 08:49:01 GMT", undefined, date, callback),
+      { status: "retry", delaySeconds: 0 });
+    assert.deepEqual(await retry(" 0018 ", undefined, undefined, callback), { status: "retry", delaySeconds: 18 });
+    for (const invalid of ["", "-1", "1.5", "0x20", "1e2", "12, 40", "0".repeat(3) + "9".repeat(400),
+      "Mon, 06 Nov 1994 08:50:02 GMT", "Sun, 31 Feb 1994 08:50:02 GMT", "1994-11-06T08:50:02Z"]) {
+      assert.deepEqual(await retry(invalid, undefined, date, callback), { status: "dead-letter" });
+    }
+    assert.deepEqual(await retry(date, undefined, "bad date", callback), { status: "dead-letter" });
+  }
+  for (const invalid of [-1, 1.2, true, "7", null, [12], Number.MAX_SAFE_INTEGER + 1]) {
+    assert.deepEqual(await retry("3", invalid), { status: "dead-letter" });
+  }
+});
+
+test("separate HTTP fields cannot silently shorten a retry or confirm a Telegram receipt", async () => {
+  const event = { version: 1 as const, eventId: "evt", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const telegram = { recipient: "23456", text: "hello" };
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === "/message") {
+      res.writeHead(200, ["Content-Type", "application/json", "content-type", "text/plain"]);
+      res.end(JSON.stringify({ ok: true, result: { date: 1700000000, message_id: 1, text: telegram.text,
+        from: { id: 123456, is_bot: true }, chat: { type: "private", id: 23456 } } }));
+    } else {
+      res.writeHead(429, ["Content-Type", "application/json", "Retry-After", "2", "retry-after", "120"]);
+      res.end('{"ok":false,"error_code":429}');
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address(); assert.ok(address && typeof address !== "string");
+    const send = (path: string) => createChatSender(config, async (_, body, headers, beforeSend) =>
+      a2aHttpRequest(`http://127.0.0.1:${address.port}/${path}`, { method: "POST", body, headers, beforeSend },
+        { allowLoopback: true, maxResponseBytes: 4096, timeoutMs: 2000 }));
+    assert.deepEqual(await send("limit")({ event }, () => {}), { status: "dead-letter" });
+    assert.deepEqual(await send("limit")({ event, telegram }, () => {}), { status: "dead-letter" });
+    assert.deepEqual(await send("message")({ event, telegram }, () => {}), { status: "unknown" });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test("a Telegram rate limit survives restart and a partial callback cannot acknowledge delivery", async t => {
+  let calls = 0;
+  const f = fixture(t, createChatSender(config, async (url, _, __, check) => {
+    check();
+    calls++;
+    if (!url.includes("sendMessage")) {
+      return { status: 200, headers: { "content-range": "bytes 0-1/50" }, body: Buffer.alloc(0) };
+    }
+    return { status: 429, headers: { "content-type": "application/json", "retry-after": calls === 1 ? "13" : "2592001" },
+      body: Buffer.from('{"ok":false,"error_code":429,"parameters":{"retry_after":4}}') };
+  }));
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await f.chat.pump();
+  const pending = (await f.read(bot)).deliveries[0]!;
+  assert.equal(pending.status, "retry");
+  f.restart();
+  f.advance(12_999);
+  await f.chat.pump();
+  assert.equal(calls, 1);
+  f.advance(1);
+  await f.chat.pump();
+  assert.equal(calls, 2);
+  assert.deepEqual(f.sent.map(entry => entry.event.eventId), [pending.eventId, pending.eventId]);
+  assert.equal((await f.read(bot)).deliveries[0]!.status, "dead-letter");
+  const url = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "once", text: "test" });
+  f.finish("completed");
+  await f.chat.pump();
+  const result = await f.read(url);
+  assert.equal(result.deliveries[0]!.status, "unknown");
+  assert.equal(result.turns[0]!.status, "completed");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(calls, 3);
+});
+
 test("Telegram transport and HTTPS subscription use separate credentials, exact HMAC, no formatting or unsafe URLs", async () => {
   const parts = splitTelegram("a".repeat(4095) + "😊" + "z".repeat(4095));
   assert.deepEqual(parts.map(p => p.length), [4095, 4096, 1]);
@@ -1020,6 +1130,10 @@ test("Telegram transport and HTTPS subscription use separate credentials, exact 
     assert.equal(headers["idempotency-key"], event.eventId);
     return { status: 204, headers: {}, body: Buffer.alloc(0) };
   });
+  for (const status of [206, 408, 429, 503]) {
+    const sendCallback = createChatSender(config, async () => ({ status, headers: {}, body: Buffer.alloc(0) }));
+    assert.deepEqual(await sendCallback({ event }, verify), status === 206 ? { status: "unknown" } : { status: "retry", delaySeconds: undefined });
+  }
   assert.deepEqual(await send({ event }, verify), { status: "delivered" });
   assert.deepEqual(await send({ event, telegram: { recipient: "1234", text: "**fmt**" } }, verify), { status: "retry", delaySeconds: 77 });
   await registerWebhook(config.telegram!, origin, verify, async (url, body, _, beforeSend) => {

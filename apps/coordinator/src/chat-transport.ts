@@ -97,7 +97,8 @@ const postJson: PostJson = (url, body, headers, beforeSend) => a2aHttpRequest(ur
 }, policy);
 
 function telegramResponse(response: A2ATransportResponse): ObjectRecord | undefined {
-  if (isPartialResponse(response) || response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+  if (isPartialResponse(response) || response.duplicateHeaders?.includes("content-type") ||
+    response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
     return;
   }
   try {
@@ -120,9 +121,50 @@ function matchesMessage(payload: ObjectRecord, bot: NonNullable<ChatConfig["tele
     typeof message.text === "string" && plain(message.text) !== "" && plain(message.text) === plain(telegram.text);
 }
 
-function retryDelay(value: unknown): number | undefined {
-  const seconds = Number(value);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
+// Accept all three HTTP-date forms. Date.parse alone also accepts strings
+// like "-1" and interprets asctime in the local time zone.
+function httpDate(value: string, now: number): number | undefined {
+  let canonical = value;
+  const short = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ( [1-9]|\d\d) (\d\d:\d\d:\d\d) (\d{4})$/.exec(value);
+  const old = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-([A-Z][a-z]{2})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(value);
+  if (short) {
+    canonical = `${short[1]}, ${short[3]!.trim().padStart(2, "0")} ${short[2]} ${short[5]} ${short[4]} GMT`;
+  } else if (old) {
+    const limit = new Date(now);
+    limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+    const year = limit.getUTCFullYear() - ((limit.getUTCFullYear() - Number(old[4])) % 100);
+    const format = (y: number) => `${old[1]!.slice(0, 3)}, ${old[2]} ${old[3]} ${y} ${old[5]} GMT`;
+    canonical = format(year);
+    if (Date.parse(canonical) > limit.getTime()) canonical = format(year - 100);
+  } else if (!/^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT$/.test(value)) return;
+  const time = Date.parse(canonical);
+  if (Number.isFinite(time) && new Date(time).toUTCString() === canonical) return time;
+}
+
+function retryOutcome(response: A2ATransportResponse, telegram?: unknown): Outcome {
+  if (telegram !== undefined && (typeof telegram !== "number" || !Number.isSafeInteger(telegram) || telegram < 0)) {
+    return { status: "dead-letter" };
+  }
+  if (response.duplicateHeaders?.includes("retry-after")) return { status: "dead-letter" };
+  const header = response.headers["retry-after"]?.trim();
+  let delaySeconds = typeof telegram === "number" ? telegram : undefined;
+  if (header !== undefined) {
+    let wait: number;
+    if (/^\d+$/.test(header)) {
+      wait = Number(header);
+      if (!Number.isSafeInteger(wait)) return { status: "dead-letter" };
+    } else {
+      const now = Date.now();
+      const after = httpDate(header, now);
+      if (response.duplicateHeaders?.includes("date")) return { status: "dead-letter" };
+      const date = response.headers.date;
+      const start = date === undefined ? now : httpDate(date.trim(), now);
+      if (after === undefined || start === undefined) return { status: "dead-letter" };
+      wait = Math.ceil((after - start) / 1000);
+    }
+    delaySeconds = Math.max(delaySeconds ?? 0, wait);
+  }
+  return { status: "retry", delaySeconds };
 }
 
 export function createChatSender(config: ChatConfig, post = postJson): ChatSender {
@@ -145,7 +187,11 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
         return { status: "unknown" };
       }
       if (code === 429) {
-        return { status: "retry", delaySeconds: retryDelay(record(payload.parameters).retry_after ?? response.headers["retry-after"]) };
+        const parameters = payload.parameters;
+        if (parameters !== undefined && (!parameters || typeof parameters !== "object" || Array.isArray(parameters))) {
+          return { status: "dead-letter" };
+        }
+        return retryOutcome(response, record(parameters).retry_after);
       }
       return { status: "dead-letter" };
     }
@@ -157,11 +203,9 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
     const response = await post(callback.url, body, {
       "x-agat-timestamp": timestamp, "x-agat-signature": "sha256=" + signature, "idempotency-key": event.eventId,
     }, beforeSend);
+    if (isPartialResponse(response)) return { status: "unknown" };
     if (response.status >= 200 && response.status < 300) return { status: "delivered" };
-    if (response.status >= 500 || response.status === 429 || response.status === 408) {
-      const header = response.headers["retry-after"];
-      return { status: "retry", delaySeconds: retryDelay(header) ?? (header ? retryDelay((Date.parse(header) - Date.now()) / 1000) : undefined) };
-    }
+    if (response.status >= 500 || response.status === 429 || response.status === 408) return retryOutcome(response);
     return { status: "dead-letter" };
   };
 }

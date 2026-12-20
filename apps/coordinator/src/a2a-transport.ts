@@ -63,6 +63,7 @@ export interface A2AOutboundPolicy {
 export interface A2ATransportResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
+  duplicateHeaders?: readonly string[];
   body: Buffer;
 }
 
@@ -239,11 +240,18 @@ export async function a2aHttpRequest(
           }
           chunks.push(chunk);
         });
-        response.on("end", () => resolve({
-          status: response.statusCode ?? 502,
-          headers: response.headers,
-          body: Buffer.concat(chunks),
-        }));
+        response.on("end", () => {
+          // Node can silently keep just the first Retry-After or Content-Type.
+          // Preserve duplicate field names independently of the merged values.
+          const duplicateHeaders = Object.entries(response.headersDistinct ?? {})
+            .filter(([, values]) => values && values.length > 1).map(([name]) => name);
+          resolve({
+            status: response.statusCode ?? 502,
+            headers: response.headers,
+            ...(duplicateHeaders.length && { duplicateHeaders }),
+            body: Buffer.concat(chunks),
+          });
+        });
         response.on("error", (error) => reject(error instanceof A2ATransportError
           ? error
           : new A2ATransportError("Чтение ответа HTTP прервано")));
