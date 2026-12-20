@@ -448,3 +448,19 @@ test("launch preview and confirmation require both local scopes and the original
   assert.equal((await f.api("/runs",undefined,project,"POST",confirmed,await login())).status,409);
   assert.equal((await f.api("/runs",undefined,project,"POST",confirmed,initial)).status,201);
 }));
+
+test("the model registry verifies the local session even when the same admin signs in again",async()=>fixture(async f=>{
+  async function login() {
+    const result=await f.api("/auth/local/login",undefined,"default","POST",{token:f.owner.token},{origin});
+    assert.equal(result.status,200);
+    const {csrfToken}=await result.json() as {csrfToken:string};
+    return {cookie:result.headers.get("set-cookie")!.split(";")[0]!,"x-agat-csrf-token":csrfToken};
+  }
+  const first=await login();
+  const second=await login();
+  const read=(headers:Record<string,string>)=>f.api("/model-connections",undefined,"default","GET",undefined,headers);
+  assert.equal((await read({cookie:second.cookie})).status,403);
+  assert.equal((await read({...first,cookie:second.cookie})).status,403);
+  assert.equal((await read(second)).status,200);
+  assert.equal((await f.api("/model-connections",f.owner.token,"default")).status,200);
+}));

@@ -2290,6 +2290,7 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-connections" && request.method === "GET") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        requireMatchingSession(request,auth,identityProvider,"Сеанс изменился. Откройте подключения заново.");
         const query = parseModelJournalQuery(url.searchParams);
         if (!query) throw new HttpError(400,"Проверьте параметры журнала вызовов");
         json(response, 200, { ...store.modelConnections.summary(auth.projectId,query), endpoints: store.modelConnections.allowlist });
