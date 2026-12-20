@@ -25,7 +25,7 @@ import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requ
 import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { manifestModel } from "./model-manifest.js";
-import { evaluationReceipt } from "./model-evaluation-receipt.js";
+import { evaluationReceipt, lockEvaluationModels } from "./model-evaluation-receipt.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
@@ -8850,8 +8850,23 @@ export class AgatStore {
     return {...details,checkSha256:sha256Text(JSON.stringify(["agent-model-check-v1",details]))};
   }
 
+  private changeProjectConfiguration<T>(project:string,write:()=>T):T {
+    return this.guardedWrite(()=>{
+      // Team membership and runtime must stay compatible with the active model.
+      if (this.db.dialect==="postgresql" &&
+          !this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE").get(project)) {
+        throw new Error("Проект недоступен");
+      }
+      return write();
+    },"read_committed");
+  }
+
   createAgent(input: CreateAgentInput, projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.changeProjectConfiguration(project,()=>this.insertAgent(input,project));
+  }
+
+  private insertAgent(input:CreateAgentInput, project:string) {
     const {agent} = this.prepareNewAgent(input,project);
 
     const id = randomUUID();
@@ -8888,6 +8903,10 @@ export class AgatStore {
 
   updateAgent(agentId: string, input: CreateAgentInput, projectId = "default"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
+    return this.changeProjectConfiguration(project,()=>this.updateAgentConfiguration(agentId,input,project));
+  }
+
+  private updateAgentConfiguration(agentId:string,input:CreateAgentInput,project:string) {
     this.ensurePromptRegistry(project);
     const existing = this.db.prepare(`
       SELECT a.id, a.runtime, a.runtime_config_json,
@@ -9584,14 +9603,14 @@ export class AgatStore {
     } else {
       overallScore = normalizeEvalScore(input.overallScore, "Итоговая оценка");
     }
-    return this.transaction(() => {
-      const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE OF i" : "";
+    return this.guardedWrite(() => {
+      this.lockEvalItems(String(item.experiment_id),project);
       const lockedItem = this.db.prepare(`
         SELECT i.*, e.project_id, e.dataset_id, e.dataset_version
         FROM eval_experiment_items i
         JOIN eval_experiments e ON e.id = i.experiment_id
-        WHERE i.id = ? AND e.project_id = ?${lockClause}
-      `).get(itemId, project) as Row | undefined;
+        WHERE i.id = ? AND e.project_id = ? AND i.experiment_id = ?
+      `).get(itemId, project, String(item.experiment_id)) as Row | undefined;
       if (!lockedItem) return null;
       const previous = this.db.prepare(`
         SELECT created_at FROM eval_reviews
@@ -9623,7 +9642,7 @@ export class AgatStore {
         scores,
       });
       return this.getEvalExperiment(String(lockedItem.experiment_id), project);
-    });
+    },"read_committed");
   }
 
   judgeEvalExperiment(
@@ -9669,6 +9688,7 @@ export class AgatStore {
     try {
       this.transaction(() => {
         const placement = this.assertProjectQueueCapacity(project, items.length);
+        this.lockEvalItems(experimentId,project);
         const insertRun = this.db.prepare(`
           INSERT INTO runs(
             id, name, input, status, execution_mode, priority, approval_required,
@@ -9684,6 +9704,9 @@ export class AgatStore {
           ) VALUES (?, ?, '__agat_eval_judge__', 0, 'queued', 0, ?, ?, ?)
         `);
         for (const item of items) {
+          const current = this.db.prepare("SELECT judge_run_id FROM eval_experiment_items WHERE id=? AND experiment_id=?")
+            .get(String(item.id),experimentId);
+          if (!current || current.judge_run_id !== item.judge_run_id) continue;
           const existingReview = this.db.prepare(`
             SELECT id FROM eval_reviews WHERE item_id = ? AND kind = 'model_judge' LIMIT 1
           `).get(String(item.id)) as Row | undefined;
@@ -9751,7 +9774,7 @@ export class AgatStore {
           model,
           actor: actor.slice(0, 200),
         });
-      });
+      },"read_committed");
     } catch (error) {
       for (const runId of startedRunIds) {
         this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
@@ -9768,39 +9791,44 @@ export class AgatStore {
     actor = "system",
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    const prompt = this.db.prepare("SELECT * FROM prompt_registry WHERE id = ? AND project_id = ?")
-      .get(promptId, project) as Row | undefined;
-    if (!prompt) return null;
-    const version = Number(input.version);
-    if (!Number.isInteger(version) || version < 1) throw new Error("Некорректная версия prompt");
-    const promptVersion = this.db.prepare("SELECT * FROM prompt_versions WHERE prompt_id = ? AND version = ?")
-      .get(promptId, version) as Row | undefined;
-    if (!promptVersion) throw new Error("Версия prompt не найдена");
-    const experimentId = requiredAgentText(input.experimentId, "Experiment quality gate", 64);
-    this.refreshEvalExperiment(experimentId, project);
-    const experiment = this.db.prepare("SELECT * FROM eval_experiments WHERE id = ? AND project_id = ?")
-      .get(experimentId, project) as Row | undefined;
-    if (!experiment) throw new Error("Experiment quality gate не найден");
-    let targetModel: string | null;
-    if (input.model === undefined) targetModel = typeof experiment.model === "string" ? experiment.model : null;
-    else if (input.model === null || input.model === "") targetModel = null;
-    else targetModel = requiredAgentText(input.model, "Модель promotion", 200);
-    if (String(experiment.prompt_id) !== promptId || Number(experiment.prompt_version) !== version) {
-      throw new Error("Experiment выполнен для другой версии prompt");
-    }
-    if ((typeof experiment.model === "string" ? experiment.model : null) !== targetModel) {
-      throw new Error("Experiment выполнен для другой модели");
-    }
-    if (typeof prompt.agent_id === "string" && String(experiment.agent_id) !== prompt.agent_id) {
-      throw new Error("Experiment выполнен другим агентом");
-    }
-    const summary = this.evalExperimentDto(experiment, false);
-    const gates = summary.gates as Record<string, unknown>;
-    if (summary.status !== "completed" || gates.overall !== "pass") {
-      throw new Error("Prompt/model нельзя активировать: quality gate experiment не пройден");
-    }
-    const timestamp = nowIso();
-    this.transaction(() => {
+    return this.changeProjectConfiguration(project,() => {
+      const postgres = this.db.dialect === "postgresql";
+      const lock = postgres ? " FOR UPDATE" : "";
+      const prompt = this.db.prepare("SELECT * FROM prompt_registry WHERE id = ? AND project_id = ?" + lock)
+        .get(promptId, project) as Row | undefined;
+      if (!prompt) return null;
+      const version = Number(input.version);
+      if (!Number.isInteger(version) || version < 1) throw new Error("Некорректная версия prompt");
+      const promptVersion = this.db.prepare("SELECT * FROM prompt_versions WHERE prompt_id = ? AND version = ?" + lock)
+        .get(promptId, version) as Row | undefined;
+      if (!promptVersion) throw new Error("Версия prompt не найдена");
+      const experimentId = requiredAgentText(input.experimentId, "Experiment quality gate", 64);
+      this.refreshEvalExperiment(experimentId, project);
+      const experiment = this.db.prepare("SELECT * FROM eval_experiments WHERE id = ? AND project_id = ?")
+        .get(experimentId, project) as Row | undefined;
+      if (!experiment) throw new Error("Experiment quality gate не найден");
+      let targetModel: string | null;
+      if (input.model === undefined) targetModel = typeof experiment.model === "string" ? experiment.model : null;
+      else if (input.model === null || input.model === "") targetModel = null;
+      else targetModel = requiredAgentText(input.model, "Модель promotion", 200);
+      if (String(experiment.prompt_id) !== promptId || Number(experiment.prompt_version) !== version) {
+        throw new Error("Experiment выполнен для другой версии prompt");
+      }
+      if ((typeof experiment.model === "string" ? experiment.model : null) !== targetModel) {
+        throw new Error("Experiment выполнен для другой модели");
+      }
+      if (typeof prompt.agent_id === "string" && String(experiment.agent_id) !== prompt.agent_id) {
+        throw new Error("Experiment выполнен другим агентом");
+      }
+      lockEvaluationModels(this.db,project,experimentId,targetModel);
+      const summary = this.evalExperimentDto(experiment, false);
+      if (summary.staleJudge) throw new Error("Настройки судьи изменились после оценки. Повторите проверку качества (quality gate).");
+      if (summary.staleCandidate) throw new Error("Версия подключения изменилась после Golden eval. Повторите experiment");
+      const gates = summary.gates as Record<string, unknown>;
+      if (summary.status !== "completed" || gates.overall !== "pass") {
+        throw new Error("Prompt/model нельзя активировать: quality gate experiment не пройден");
+      }
+      const timestamp = nowIso();
       if (isBinding(targetModel)) {
         const agents = this.effectiveAgentRows(project);
         const agent = agents.find((row) => row.id === experiment.agent_id);
@@ -9828,20 +9856,31 @@ export class AgatStore {
           WHERE id = ? AND project_id = ? AND is_builtin = 0
         `).run(String(promptVersion.content), targetModel, timestamp, prompt.agent_id, project);
       }
+      this.addEvent(null, null, null, "info", "prompt.promoted", `Активирована v${version} prompt «${String(prompt.name)}»`, {
+        projectId: project,
+        promptId,
+        version,
+        model: targetModel,
+        experimentId,
+        qualityScore: summary.qualityScore,
+        actor: actor.slice(0, 200),
+      });
+      return this.listPromptRegistry(project).find((candidate) => candidate.id === promptId)!;
     });
-    this.addEvent(null, null, null, "info", "prompt.promoted", `Активирована v${version} prompt «${String(prompt.name)}»`, {
-      projectId: project,
-      promptId,
-      version,
-      model: targetModel,
-      experimentId,
-      qualityScore: summary.qualityScore,
-      actor: actor.slice(0, 200),
-    });
-    return this.listPromptRegistry(project).find((candidate) => candidate.id === promptId)!;
+  }
+
+  private lockEvalItems(experimentId:string,projectId:string) {
+    if (this.db.dialect !== "postgresql") return;
+    this.db.prepare(`SELECT i.id FROM eval_experiment_items i
+      JOIN eval_experiments e ON e.id=i.experiment_id
+      WHERE e.id=? AND e.project_id=? ORDER BY i.id FOR UPDATE OF i`).all(experimentId,projectId);
   }
 
   private refreshEvalExperiment(experimentId: string, projectId: string): void {
+    if (!this.transactionDepth) {
+      return this.guardedWrite(()=>this.refreshEvalExperiment(experimentId,projectId),"read_committed");
+    }
+    this.lockEvalItems(experimentId,projectId);
     const experiment = this.db.prepare("SELECT * FROM eval_experiments WHERE id = ? AND project_id = ?")
       .get(experimentId, projectId) as Row | undefined;
     if (!experiment) return;
@@ -9902,9 +9941,10 @@ export class AgatStore {
       );
 
       if (typeof item.judge_run_id !== "string") continue;
-      const existingReview = this.db.prepare(`
-        SELECT id FROM eval_reviews WHERE run_id = ? AND kind = 'model_judge'
-      `).get(item.judge_run_id) as Row | undefined;
+      // A run can own at most one review. A mismatched kind is handled
+      // by the receipt check and must not trigger a second insert.
+      const existingReview = this.db.prepare("SELECT id FROM eval_reviews WHERE run_id = ?")
+        .get(item.judge_run_id) as Row | undefined;
       if (existingReview) continue;
       if (["failed", "cancelled"].includes(String(item.judge_status))) {
         this.db.prepare("UPDATE eval_experiment_items SET judge_error = ?, updated_at = ? WHERE id = ?")
@@ -9913,11 +9953,11 @@ export class AgatStore {
       }
       if (item.judge_status !== "completed" || typeof item.judge_output !== "string") continue;
       const parsed = parseJudgeOutput(item.judge_output);
+      const scores: Record<string, number> = {};
+      let overallScore: number, rationale: string;
       try {
         if (!parsed) throw new Error("Model judge не вернул JSON-объект");
         const rawScores = parsed.scores;
-        const scores: Record<string, number> = {};
-        let overallScore: number;
         if (rubric.length > 0) {
           if (!rawScores || typeof rawScores !== "object" || Array.isArray(rawScores)) {
             throw new Error("Model judge не вернул scores по rubric");
@@ -9945,38 +9985,39 @@ export class AgatStore {
             }
           }
         }
-        const snapshot = parseAgentSnapshot(item.judge_snapshot_json);
-        const rationale = optionalText(parsed.rationale, "Judge rationale", 4_000);
-        this.db.prepare(`
-          INSERT INTO eval_reviews(
-            id, item_id, kind, reviewer, model, scores_json, overall_score,
-            rationale, raw_output_sha256, run_id, created_at
-          ) VALUES (?, ?, 'model_judge', ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          randomUUID(),
-          String(item.id),
-          `model-judge:${snapshot?.model ?? "unknown"}`.slice(0, 200),
-          snapshot?.model ?? null,
-          JSON.stringify(scores),
-          overallScore,
-          rationale,
-          sha256Text(item.judge_output),
-          item.judge_run_id,
-          timestamp,
-        );
-        this.db.prepare("UPDATE eval_experiment_items SET judge_error = NULL, updated_at = ? WHERE id = ?")
-          .run(timestamp, String(item.id));
-        this.addEvent(String(item.judge_run_id), null, null, "info", "eval.judge.review.created", "Model judge score сохранён в audit trail", {
-          experimentId,
-          itemId: item.id,
-          overallScore,
-          scores,
-          rawOutputSha256: sha256Text(item.judge_output),
-        });
+        rationale = optionalText(parsed.rationale, "Judge rationale", 4_000);
       } catch (error) {
         this.db.prepare("UPDATE eval_experiment_items SET judge_error = ?, updated_at = ? WHERE id = ?")
           .run((error instanceof Error ? error.message : "Некорректный ответ model judge").slice(0, 1_000), timestamp, String(item.id));
+        continue;
       }
+      const snapshot = parseAgentSnapshot(item.judge_snapshot_json);
+      this.db.prepare(`
+        INSERT INTO eval_reviews(
+          id, item_id, kind, reviewer, model, scores_json, overall_score,
+          rationale, raw_output_sha256, run_id, created_at
+        ) VALUES (?, ?, 'model_judge', ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(),
+        String(item.id),
+        `model-judge:${snapshot?.model ?? "unknown"}`.slice(0, 200),
+        snapshot?.model ?? null,
+        JSON.stringify(scores),
+        overallScore,
+        rationale,
+        sha256Text(item.judge_output),
+        item.judge_run_id,
+        timestamp,
+      );
+      this.db.prepare("UPDATE eval_experiment_items SET judge_error = NULL, updated_at = ? WHERE id = ?")
+        .run(timestamp, String(item.id));
+      this.addEvent(String(item.judge_run_id), null, null, "info", "eval.judge.review.created", "Model judge score сохранён в audit trail", {
+        experimentId,
+        itemId: item.id,
+        overallScore,
+        scores,
+        rawOutputSha256: sha256Text(item.judge_output),
+      });
     }
 
     const current = this.evalExperimentState(experiment, false);
@@ -10040,7 +10081,7 @@ export class AgatStore {
             return data.experimentId===experiment.id;
           } catch { return true; }
         });
-    let receiptFailure=false;
+    let receiptFailure=false, staleCandidate=false, staleJudge=false;
     const project=String(experiment.project_id);
     const items = rows.map((row) => {
       const reviews = (this.db.prepare(`
@@ -10085,6 +10126,8 @@ export class AgatStore {
         } catch { invalidJudge=true; }
       }
       if (invalidJudge) judge=undefined;
+      if (candidate && !candidate.current) staleCandidate=true;
+      if (assessed && judge && !human && !assessed.current) staleJudge=true;
       if (invalidCandidate || invalidManual || (invalidJudge && !human)) receiptFailure=true;
       const deterministicScore = row.deterministic_score === null ? null : Number(row.deterministic_score);
       // Once a judge was requested its missing verdict cannot silently
@@ -10150,13 +10193,15 @@ export class AgatStore {
     const expectedKnowledge = parseJson<Record<string, unknown>>(experiment.knowledge_snapshot_json, {});
     const currentKnowledge = this.evalKnowledgeSnapshot(String(experiment.project_id), expectedKnowledge.collectionIds ?? []);
     const knowledge = expectedKnowledge.fingerprint === currentKnowledge.fingerprint ? "pass" : "fail";
-    const overall = [completion, quality, knowledge].includes("fail")
+    const overall = staleCandidate || staleJudge || [completion, quality, knowledge].includes("fail")
       ? "fail"
       : [completion, quality, knowledge].every((gate) => gate === "pass") ? "pass" : "pending";
     return {
       items,
       qualityScore,
       gates: { completion, quality, knowledge, overall },
+      ...(staleCandidate ? {staleCandidate:true} : {}),
+      ...(staleJudge ? {staleJudge:true} : {}),
       knowledgeDrift: knowledge === "fail",
       currentKnowledgeFingerprint: currentKnowledge.fingerprint,
       counts: {

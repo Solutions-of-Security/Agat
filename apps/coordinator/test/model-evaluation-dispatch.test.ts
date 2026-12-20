@@ -256,3 +256,57 @@ for (const human of [false,true]) test("only an explicit human review may replac
     assert.throws(promote,/quality gate/);
   }
 });
+
+test("an older judge score remains visible but cannot activate an instruction after rotation",async t=>{
+  const {store,judge,submit,read,promote,calls}=await fixture(t);
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(read().qualityScore,93);
+  store.modelConnections.update("default",judge.id,{revision:1,enabled:true},"owner");
+  const history=read();
+  assert.equal(history.qualityScore,93);
+  assert.notEqual((history.gates as Record<string,unknown>).overall,"pass");
+  assert.throws(promote,/судьи изменились/);
+  assert.deepEqual(calls,["writer","judge"]);
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='prompt.promoted'").get(),undefined);
+});
+
+test("a failed activation event rolls back changes to the agent and prompt",async t=>{
+  const {store,input,promote,read}=await fixture(t);
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal((read().gates as Record<string,unknown>).overall,"pass");
+  const before="2000-01-01T00:00:00.000Z";
+  store.db.prepare("UPDATE prompt_registry SET updated_at=? WHERE id=?").run(before,input.promptId);
+  store.db.prepare("UPDATE agents SET updated_at=? WHERE id=?").run(before,input.agentId);
+  store.db.exec(`CREATE TRIGGER reject_activation BEFORE INSERT ON events WHEN NEW.type='prompt.promoted'
+    BEGIN SELECT RAISE(ABORT,'activation unavailable'); END`);
+  assert.throws(promote,/activation unavailable/);
+  assert.equal(store.db.prepare("SELECT updated_at FROM prompt_registry WHERE id=?").get(input.promptId)!.updated_at,before);
+  assert.equal(store.db.prepare("SELECT updated_at FROM agents WHERE id=?").get(input.agentId)!.updated_at,before);
+  store.db.exec("DROP TRIGGER reject_activation");
+  assert.ok(promote());
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='prompt.promoted'").all().length,1);
+});
+
+test("a transaction rollback during judge recording prevents activation even with a passing human score",async t=>{
+  const {store,input,promote,submit,read}=await fixture(t);
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const item=(read().items as {id:string}[])[0]!;
+  store.reviewEvalItem(item.id,{overallScore:95,rationale:"Manually checked"},"default","operator");
+  submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const before="2000-01-01T00:00:00.000Z";
+  store.db.prepare("UPDATE prompt_registry SET updated_at=? WHERE id=?").run(before,input.promptId);
+  store.db.prepare("UPDATE agents SET updated_at=? WHERE id=?").run(before,input.agentId);
+  store.db.exec(`CREATE TRIGGER reject_judge_event BEFORE INSERT ON events WHEN NEW.type='eval.judge.review.created'
+    BEGIN SELECT RAISE(ROLLBACK,'judge recording unavailable'); END`);
+  assert.throws(promote,/judge recording unavailable/);
+  assert.equal(store.db.prepare("SELECT updated_at FROM prompt_registry WHERE id=?").get(input.promptId)!.updated_at,before);
+  assert.equal(store.db.prepare("SELECT updated_at FROM agents WHERE id=?").get(input.agentId)!.updated_at,before);
+  assert.equal(store.db.prepare("SELECT id FROM eval_reviews WHERE kind='model_judge'").get(),undefined);
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='prompt.promoted'").get(),undefined);
+  store.db.exec("DROP TRIGGER reject_judge_event");
+  assert.ok(promote());
+  assert.equal(store.db.prepare("SELECT id FROM events WHERE type='prompt.promoted'").all().length,1);
+});

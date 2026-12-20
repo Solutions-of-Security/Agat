@@ -19,7 +19,7 @@ export function evaluationReceipt(db: SyncDatabase, project: string, run: string
   const row = db.prepare(`SELECT r.project_id,s.id,s.run_id,s.lease_id,s.agent_snapshot_json,
     s.node_id,s.attempt,s.agent_id,s.stage_input,s.routing_json,s.output,s.metrics_json,
     e.data_json AS completion,e.node_id AS executor,count(*) OVER () AS completions,
-    m.connection_id,m.revision,m.details_json,c.config_json,c.revision AS live_revision
+    m.connection_id,m.revision,m.details_json,c.config_json,c.enabled,c.revision AS live_revision
     FROM runs r JOIN stages s ON s.run_id=r.id AND s.position=0
     JOIN model_calls m ON m.stage_id=s.id AND m.id=s.lease_id AND m.run_id=r.id AND m.project_id=r.project_id
     JOIN model_connections c ON c.id=m.connection_id AND c.project_id=r.project_id
@@ -53,8 +53,25 @@ export function evaluationReceipt(db: SyncDatabase, project: string, run: string
         completion?.kind!=="output" || !isDeepStrictEqual(metrics,completion.metrics) ||
         completion.reportEvaluationSha256!==reportEvaluationStamp(row,outputSha256,row.metrics_json,metrics.model)) return null;
     return {stage:row.id,lease:row.lease_id,reference,pin,model:details.model,outputSha256,
-      matchesConfig:details.model===config.model};
+      matchesConfig:details.model===config.model,
+      current:Number(row.live_revision)===revision && Number(row.enabled)===1 && !config.archive};
   } catch {
     return null;
   }
+}
+
+// Call after locking the experiment items, before assessing the stored grades.
+// Acquire connections first, then the receipts in a deterministic order.
+export function lockEvaluationModels(db:SyncDatabase,project:string,experiment:string,candidate:unknown) {
+  if (db.dialect !== "postgresql") return;
+  const id = typeof candidate==="string" && candidate.startsWith("connection:") ? candidate.split(":")[1] : "";
+  db.prepare(`SELECT c.id FROM model_connections c WHERE c.project_id=? AND
+    (c.id=? OR EXISTS (SELECT 1 FROM eval_experiment_items i JOIN eval_reviews r ON r.item_id=i.id
+      WHERE i.experiment_id=? AND r.kind='model_judge' AND r.model LIKE 'connection:%'
+        AND split_part(r.model,':',2)=c.id)) ORDER BY c.id FOR SHARE OF c`)
+    .all(project,id ?? "",experiment);
+  db.prepare(`SELECT m.id FROM model_calls m WHERE m.project_id=? AND m.run_id IN (
+    SELECT run_id FROM eval_experiment_items WHERE experiment_id=?
+    UNION ALL SELECT judge_run_id FROM eval_experiment_items WHERE experiment_id=? AND judge_run_id IS NOT NULL
+  ) ORDER BY m.id FOR SHARE OF m`).all(project,experiment,experiment);
 }
