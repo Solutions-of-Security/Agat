@@ -14,6 +14,7 @@ import { encryptCredential, decryptCredential, providerCredentialsKey } from "./
 import type { AgatStore } from "./database.js";
 import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpoints, openRouterEndpointsPath } from "./openrouter-endpoints.js";
+import { ModelProviderError } from "./model-provider-error.js";
 import { configuredFormat } from "./openrouter-output.js";
 import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
@@ -635,6 +636,7 @@ export class ModelConnections {
     const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
       serverTools: receipt?.serverTools, answerFormat:c.answerFormat,
+      providerFailure:failure instanceof ModelProviderError ? failure.diagnostic : undefined,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, reservation, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=?,details_json=?

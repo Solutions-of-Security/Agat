@@ -35,7 +35,8 @@ function fixture(t:TestContext,answerFormat:typeof formats[number]) {
   const submit=()=>store.createRun({name:"Draft",agentIds:[String(agent.id)],input:"Prepared input",approvalRequired:false,
     publicModelContext:[pinned(connection)]});
   const named=answerFormat==="answer_tool";
-  const state={catalog:listing as object,code:200,lookup:()=>{},afterLookup:()=>{},malformed:false};
+  const state={catalog:listing as object,code:200,lookup:()=>{},afterLookup:()=>{},malformed:false,
+    status:200,reply:null as object|null,network:""};
   const requests:{method?:string|undefined;path?:string|null|undefined;body:string;calls:number}[]=[];
   t.mock.method(dns,"lookup",async (host:string)=>{
     assert.equal(host,"openrouter.ai");
@@ -46,16 +47,27 @@ function fixture(t:TestContext,answerFormat:typeof formats[number]) {
     const request={method:options.method,path:options.path,body:"",calls:Number(store.db.prepare("SELECT COUNT(*) AS n FROM model_calls").get()!.n)};
     requests.push(request);
     const metadata=request.method==="GET";
-    return Object.assign(new EventEmitter(),{
-      setTimeout(){},write(bytes:Buffer){request.body+=bytes.toString();},
+    const events=new EventEmitter();
+    let expire=()=>{};
+    return Object.assign(events,{
+      setTimeout(_ms:number,callback:()=>void){expire=callback;},
+      destroy(error:Error){events.emit("error",error);},
+      write(bytes:Buffer){request.body+=bytes.toString();},
       end(){
-        const response=Object.assign(new EventEmitter(),{statusCode:metadata?state.code:200,headers:{}});
+        if (!metadata && state.network==="timeout") return expire();
+        if (!metadata && state.network && state.network!=="body") {events.emit("error",new Error(state.network));return;}
+        const response=Object.assign(new EventEmitter(),{statusCode:metadata?state.code:state.status,headers:{}});
         callback(response);
+        if (state.network===(metadata?"catalog-body":"body")) {
+          response.emit("data",Buffer.from('{"usage":{"cost":0},'));
+          response.emit("error",new Error("Timeout inside untrusted error"));
+          return;
+        }
         queueMicrotask(()=>{
           if (metadata) state.afterLookup();
           const message=named ? {content:null,tool_calls:state.malformed?[tool,tool]:[tool]}
             : {content:state.malformed?"unstructured":answer};
-          const body=metadata ? state.catalog : {usage:statement,model:"org/actual",provider:"Selected",id:"reply-id",
+          const body=metadata ? state.catalog : state.reply ?? {usage:statement,model:"org/actual",provider:"Selected",id:"reply-id",
             choices:[{finish_reason:named?"tool_calls":"stop",message:{role:"assistant",...message}}]};
           response.emit("data",Buffer.from(JSON.stringify(body)));
           response.emit("end");
@@ -173,3 +185,88 @@ for (const point of ["dns","catalog","rotate","policy","before-send","rate-limit
     assert.deepEqual(summary.calls.map(c=>c.status),point==="before-send"||point==="expiry"?["blocked"]:[]);
   });
 }
+
+test("the HTTP status remains authoritative and never exposes error metadata or waives a bill",async t=>{
+  const {store,registry,submit,state,requests}=fixture(t,"json_schema");
+  for (const [status,kind,source] of [
+    [401,"authentication"],[402,"payment"],[402,"in_flight","openrouter_in_flight_budget"],
+    [403,"access"],[408,"timeout"],[429,"rate_limit","openrouter_in_flight_budget"],
+    [502,"upstream"],[503,"unavailable"],[504,"timeout"],[500,"http"],
+  ] as const) {
+    const start=requests.length;
+    state.status=status;
+    state.reply={id:"inv-"+status,model:"org/actual",provider:"Selected",usage:statement,
+      error:{code:status===401?429:401,message:"private-details",metadata:{limit_source:source,raw:"do not copy"}}};
+    const run=submit();
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    const message=failure(store,run.id);
+    assert.match(message,new RegExp("Провайдер HTTP "+status+" "));
+    const receipt=registry.summary("default").calls.find(c=>c.run_id===run.id)!;
+    assert.deepEqual(receipt.details.providerFailure,{kind,httpStatus:status});
+    assert.equal(receipt.details.requestId,"inv-"+status);
+    assert.equal(receipt.status,"failed_settled");
+    assert.equal(receipt.charged_micros,203);
+    assert.doesNotMatch(JSON.stringify([message,receipt]),/private-details|do not copy|openrouter_in_flight_budget/);
+    assert.deepEqual(requests.slice(start).map(r=>r.method),["GET","POST"]);
+  }
+});
+
+test("an error inside a completed HTTP response is distinct and cannot trigger a second call",async t=>{
+  const {store,registry,submit,state,requests}=fixture(t,"answer_tool");
+  for (const [code,kind] of [[429,"rate_limit"],[402,"in_flight"],["402",null],[600,null],[null,null]] as const) {
+    const initial=requests.length;
+    state.reply={usage:{...statement,server_tool_use:{web_search_requests:1}},
+      error:{code,message:"sensitive reply",metadata:{limit_source:"openrouter_in_flight_budget"}}};
+    const run=submit();
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    const message=failure(store,run.id);
+    const receipt=registry.summary("default").calls.find(c=>c.run_id===run.id)!;
+    assert.deepEqual(receipt.details.providerFailure,kind?{kind,code}:undefined);
+    if (kind) assert.match(message,new RegExp("Провайдер вернул ошибку "+code));
+    assert.doesNotMatch(message,/sensitive reply|HTTP 200/);
+    assert.equal(receipt.details.serverTools,"reported");
+    assert.equal(receipt.status,"failed_settled");
+    assert.equal(receipt.charged_micros,203);
+    assert.equal(requests.length,initial+2);
+  }
+});
+
+test("network failures after sending retain a reservation, with no guessed provider status",async t=>{
+  const {store,registry,submit,state,requests}=fixture(t,"json_schema");
+  for (const [network,kind] of [["timeout","timeout"],["body","transport"],["Timeout inside untrusted error","transport"]] as const) {
+    state.network=network;
+    const run=submit();
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    const receipt=registry.summary("default").calls.find(c=>c.run_id===run.id)!;
+    assert.deepEqual(receipt.details.providerFailure,{kind});
+    assert.equal(receipt.status,"failed_unknown");
+    assert.equal(receipt.charged_micros,receipt.details.reservation.reservedMicros);
+    assert.match(failure(store,run.id),kind==="timeout" ? /Таймаут модели/ : /Транспорт модели недоступен/);
+    assert.doesNotMatch(failure(store,run.id),/untrusted error/);
+  }
+  assert.deepEqual(requests.map(r=>r.method),["GET","POST","GET","POST","GET","POST"]);
+  state.network="catalog-body";
+  const interrupted=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.match(failure(store,interrupted.id),/Транспорт модели недоступен/);
+  assert.doesNotMatch(failure(store,interrupted.id),/untrusted error/);
+  assert.equal(registry.summary("default").calls.length,3);
+  assert.equal(requests.length,7);
+});
+
+test("a malformed usage block cannot suppress an independent provider error or confirm a zero charge",async t=>{
+  const {store,registry,submit,state,requests}=fixture(t,"json_schema");
+  for (const [status,code] of [[200,429],[402,402]] as const) {
+    state.status=status;
+    state.reply={usage:[{cost:0,server_tool_use:{web_search_requests:1}}],
+      error:{code,metadata:{limit_source:"openrouter_in_flight_budget"}}};
+    const run=submit();
+    assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    const receipt=registry.summary("default").calls.find(c=>c.run_id===run.id)!;
+    assert.deepEqual(receipt.details.providerFailure,status===402 ? {kind:"in_flight",httpStatus:402} : {kind:"rate_limit",code:429});
+    assert.equal(receipt.details.serverTools,"unverified");
+    assert.equal(receipt.status,"failed_unknown");
+    assert.equal(receipt.charged_micros,receipt.details.reservation.reservedMicros);
+  }
+  assert.equal(requests.length,4);
+});

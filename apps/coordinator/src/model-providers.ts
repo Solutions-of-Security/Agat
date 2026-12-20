@@ -1,5 +1,6 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
 import { disabledOpenRouterPlugins, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
+import { ModelProviderError } from "./model-provider-error.js";
 import { openRouterOutput, outputParameters, type OpenRouterFormat, type OpenRouterOutput } from "./openrouter-output.js";
 import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
@@ -225,17 +226,15 @@ export async function providerRequest(c: ProviderConfig, key: string, request: s
       body: body ?? undefined,
     }, { allowLoopback: isLocal(c.endpoint), timeoutMs: 60000, maxResponseBytes: 8 * 1024 * 1024 });
   } catch (error) {
-    if (signal.aborted) throw new Error("Вызов прерван или истекло время ожидания");
-    if (error instanceof A2ATransportError) throw new Error(error.message.includes("Timeout") ? "Таймаут модели" : "Транспорт модели недоступен");
+    if (signal.aborted) throw ModelProviderError.network(signal.reason?.name==="TimeoutError" ? "timeout" : "aborted");
+    if (error instanceof A2ATransportError) throw ModelProviderError.network(
+      error.message==="Timeout outbound A2A" ? "timeout" : "transport");
     throw error;
   }
   const decode = () => {
     const raw=parseModelJson(response.body,body!==null);
     const data=obj(raw);
-    if (body && c.provider==="openrouter") {
-      if (data!==raw) incomplete();
-      usageFields(data);
-    }
+    if (body && c.provider==="openrouter" && data!==raw) incomplete();
     return data;
   };
   const uncertainTools = () => {
@@ -246,13 +245,17 @@ export async function providerRequest(c: ProviderConfig, key: string, request: s
   if (response.status < 200 || response.status >= 300) {
     // A complete error response may still carry billable usage. Read only
     // the receipt through the same decoder as a successful generation.
-    if (body && recordFailure && response.status >= 400 && response.status < 600 && !isPartialResponse(response)
+    let routerError:unknown;
+    if ((body && recordFailure || c.provider==="openrouter" && response.status===402)
+      && response.status >= 400 && response.status < 600 && !isPartialResponse(response)
       && !(key && response.body.includes(Buffer.from(key)))) {
-      try { recordFailure(adapter.receipt(decode())); }
-      catch { uncertainTools(); }
+      try {
+        const data=decode();
+        if (c.provider==="openrouter") routerError=data.error;
+        if (body && recordFailure) recordFailure(adapter.receipt(data));
+      } catch { uncertainTools(); }
     } else uncertainTools();
-    const reasons: Record<number,string> = { 401:"неверный ключ", 402:"квота исчерпана", 403:"доступ запрещён", 429:"лимит запросов", 408:"таймаут", 504:"таймаут" };
-    throw new Error("Провайдер HTTP " + response.status + " — " + (reasons[response.status] ?? "ошибка запроса"));
+    throw ModelProviderError.response(response.status,routerError);
   }
   let data: ObjectMap;
   try {
@@ -263,10 +266,26 @@ export async function providerRequest(c: ProviderConfig, key: string, request: s
     if (body) { uncertainTools(); throw error; }
     throw new Error("Провайдер вернул некорректный каталог");
   }
-  if (!body && data.error != null) throw new Error("Провайдер отклонил запрос");
   if (key && (response.body.includes(Buffer.from(key)) || (!body && containsCatalogKey(data, key)))) {
     uncertainTools();
     throw new Error("Провайдер вернул ключ в ответе");
+  }
+  if (data.error!=null) {
+    const failure=c.provider==="openrouter" ? ModelProviderError.embedded(data.error) : null;
+    if (failure) {
+      if (body && recordFailure) {
+        try { recordFailure(adapter.receipt(data)); }
+        catch { uncertainTools(); }
+      }
+      throw failure;
+    }
+    if (!body) throw new Error("Провайдер отклонил запрос");
+  }
+  // Keep a valid provider diagnostic even if the receipt in the same
+  // envelope is unreadable. No field from such a receipt can settle a hold.
+  if (body && c.provider==="openrouter") {
+    try { usageFields(data); }
+    catch (error) { uncertainTools(); throw error; }
   }
   return data;
 }

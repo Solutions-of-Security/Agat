@@ -244,7 +244,9 @@ export async function a2aHttpRequest(
           headers: response.headers,
           body: Buffer.concat(chunks),
         }));
-        response.on("error", reject);
+        response.on("error", (error) => reject(error instanceof A2ATransportError
+          ? error
+          : new A2ATransportError("Чтение ответа HTTP прервано")));
       });
       request.setTimeout(policy.timeoutMs, () => request.destroy(new A2ATransportError("Timeout outbound A2A")));
       request.on("error", (error) => reject(error instanceof A2ATransportError
