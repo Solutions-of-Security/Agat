@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { detectDataCategories } from "./data-policy.js";
 
 import type {
   A2AEndpointConnection,
@@ -437,10 +438,29 @@ function normalizePart(
   };
 }
 
+// The caller can supply contextId. A status callback must not echo user
+// content or the callback's own credentials through that identifier.
+export function checkPushContext(contextId: string, config: A2ANormalizedPushConfig) {
+  const invalid = () => new A2AProtocolError(400, "INVALID_ARGUMENT", "INVALID_PARAMETER",
+    "Для уведомлений A2A нужен нейтральный идентификатор контекста");
+  if (typeof contextId !== "string" || contextId.length > 200 ||
+      !/^[\p{L}\p{N}\p{M}._~:/+-]+$/u.test(contextId) || !/[\p{L}\p{N}]/u.test(contextId)) throw invalid();
+  const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(contextId);
+  const text = contextId.normalize("NFKC");
+  // Generated UUIDs can contain a short routing token by coincidence.
+  for (const value of [config.token, config.authentication?.credentials]) {
+    if (!value) continue;
+    const key = value.normalize("NFKC");
+    if (uuid ? text === key : text.includes(key)) throw invalid();
+  }
+  if (!uuid && detectDataCategories([{role:"user", content:text}]).length) throw invalid();
+}
+
 export function normalizeA2APushNotificationConfig(
   value: unknown,
   fallbackId?: string,
   expectedTaskId?: string,
+  source: "request" | "stored" = "request",
 ): A2ANormalizedPushConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new A2AProtocolError(400, "INVALID_ARGUMENT", "INVALID_PARAMETER", "taskPushNotificationConfig должен быть объектом");
@@ -455,7 +475,10 @@ export function normalizeA2APushNotificationConfig(
   const id = config.id === undefined || config.id === ""
     ? fallbackId ?? randomUUID()
     : requestText(config.id, "taskPushNotificationConfig.id", 200).trim();
-  const rawUrl = requestText(config.url, "taskPushNotificationConfig.url", 2_048).trim();
+  // The wire limit applies before URL normalization. A saved URL can be
+  // longer because each Unicode character may expand into percent escapes.
+  const urlLimit = source === "stored" ? 2_048 * 12 : 2_048;
+  const rawUrl = requestText(config.url, "taskPushNotificationConfig.url", urlLimit).trim();
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);

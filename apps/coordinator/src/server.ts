@@ -4138,9 +4138,9 @@ export function createCoordinatorServer(
     void Promise.all(deliveries.map(async (delivery) => {
       try {
         await sendA2APush(delivery.url, delivery.authorization, delivery.payload, a2aOutboundPolicy,delivery);
-        store.completeA2APushDelivery(delivery.deliveryId, null);
+        store.completeA2APushDelivery(delivery, null);
       } catch (error) {
-        store.completeA2APushDelivery(delivery.deliveryId,error instanceof TransferPolicyError
+        store.completeA2APushDelivery(delivery,error instanceof TransferPolicyError
           ? "Уведомление остановлено настройкой проекта" : "Не удалось подтвердить доставку уведомления");
       }
     })).finally(() => { pushPumpRunning = false; });
