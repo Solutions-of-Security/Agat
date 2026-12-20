@@ -47,6 +47,11 @@ test("client permits only the project model operations and redacts both keys on 
   await client.request("PUT", "/model-budgets", { budgetMicros: 10, runMicros: 5 });
   await client.request("POST", connection + "/catalog");
   await client.request("POST", connection + "/catalog?revision=1");
+  await client.request("POST", connection + "/catalog/endpoints?revision=12");
+  for (const suffix of ["","?revision=0","?revision=2&upstream=other"]) {
+    await assert.rejects(client.request("POST", connection+"/catalog/endpoints"+suffix),
+      (e:unknown)=>e instanceof AgatApiError && e.code === "USAGE");
+  }
   for (const method of ["GET","DELETE","PATCH","PUT"]) {
     await assert.rejects(client.request(method, connection + "/catalog?revision=1"),
       (e:unknown)=>e instanceof AgatApiError && e.code === "USAGE");
@@ -66,7 +71,7 @@ test("client permits only the project model operations and redacts both keys on 
   for (const path of [connection, connection + "/internal", "/model-connections?apiKey=example", "/model-budgets", connection + "/../catalog"]) {
     await assert.rejects(client.request("POST", path), (e: unknown) => e instanceof AgatApiError && e.code === "USAGE");
   }
-  assert.equal(calls, 7);
+  assert.equal(calls, 8);
 });
 
 test("process starts reject empty and malformed file arguments before discovery", async () => {

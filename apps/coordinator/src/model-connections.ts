@@ -12,7 +12,8 @@ import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model
 import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
-import { approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
+import { openRouterEndpoints } from "./openrouter-endpoints.js";
+import { type CatalogRequest, approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
 import type { LeasePayload, ProcessGraph } from "./types.js";
 import {
@@ -354,6 +355,15 @@ export class ModelConnections {
     if (expectedRevision !== undefined && expectedRevision !== c.revision) throw new ModelRevisionConflict();
     if (c.provider==="a2a") return {revision:c.revision, observedAt:new Date().toISOString(), partial:false,
       models:[{id:c.model,tools:false,structured:false}]};
+    return this.readCatalog(project,c,null,body=>modelCatalog(c,body));
+  }
+  async endpointSnapshot(project: string, id: string, expectedRevision:number) {
+    const c=this.resolve(project,"connection:"+id);
+    if (c.revision!==expectedRevision) throw new ModelRevisionConflict();
+    if (c.provider!=="openrouter") throw new Error("Проверка маршрутов доступна только для OpenRouter");
+    return this.readCatalog(project,c,{catalog:"endpoints"},body=>openRouterEndpoints(c,body));
+  }
+  private async readCatalog<T>(project:string, c:Connection & ProviderConfig, request:CatalogRequest, read:(body:Fields)=>T) {
     const reference = pinned(c);
     const permission = () => c.local ? reference : approvedReference(this.transferPolicy(project),reference);
     const initial = permission();
@@ -365,9 +375,9 @@ export class ModelConnections {
       if (signal.aborted || Date.now()>=deadline) throw new Error("Таймаут запроса каталога модели");
     };
     try {
-      const body = await providerRequest(c,this.keyFor(project,c),null,verify,signal,undefined,
+      const body = await providerRequest(c,this.keyFor(project,c),request,verify,signal,undefined,
         start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
-      return {revision:c.revision, ...modelCatalog(c,body)};
+      return {revision:c.revision, ...read(body)};
     } finally {
       // A delayed authentication failure is just as stale as a successful list.
       verify();

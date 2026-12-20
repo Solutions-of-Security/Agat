@@ -1,4 +1,5 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
+import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
 import {
@@ -173,13 +174,16 @@ export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]
   return { body, budget: generationBudget(body, messages.length, c.maxTokens, c.contextWindow) };
 }
 
-export async function providerRequest(c: ProviderConfig, key: string, body: string | null,
+export type CatalogRequest = null | {catalog:"endpoints"};
+export async function providerRequest(c: ProviderConfig, key: string, request: string | CatalogRequest,
   beforeSend: () => void, signal: AbortSignal, recordFailure?: (usage: ModelReceipt) => void,
   dispatch?: (start: () => void) => void, onRequestCreated?: () => void) {
   const adapter = adapters[c.provider];
+  const body = typeof request==="string" ? request : null;
+  const path = request && typeof request!=="string" ? openRouterEndpointsPath(c) : body ? adapter.path : adapter.catalog;
   let response;
   try {
-    response = await a2aHttpRequest(c.endpoint + (body ? adapter.path : adapter.catalog), {
+    response = await a2aHttpRequest(c.endpoint + path, {
       method: body ? "POST" : "GET", signal, beforeSend, dispatch, onRequestCreated,
       headers: { accept: "application/json", "content-type": "application/json", ...adapter.headers(key) },
       body: body ?? undefined,

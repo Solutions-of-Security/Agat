@@ -2334,7 +2334,7 @@ export function createCoordinatorServer(
         json(response, 200, store.modelConnections.update(auth.projectId,connectionId,body,connectionActor(auth)));
         return;
       }
-      const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog$/);
+      const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog(?:\/endpoints)?$/);
       if (catalogId && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const revisions = url.searchParams.getAll("revision");
@@ -2343,13 +2343,19 @@ export function createCoordinatorServer(
             (!Number.isSafeInteger(expected) || expected < 1 || String(expected) !== revisions[0]))) {
           throw new HttpError(400,"Некорректная версия подключения");
         }
-        const snapshot = await store.modelConnections.catalogSnapshot(auth.projectId,catalogId,expected);
+        const endpoints = pathname.endsWith("/endpoints");
+        if (endpoints && (expected===undefined || url.searchParams.size!==1)) {
+          throw new HttpError(400,"Для проверки маршрутов укажите только версию подключения");
+        }
+        const snapshot = endpoints
+          ? await store.modelConnections.endpointSnapshot(auth.projectId,catalogId,expected!)
+          : await store.modelConnections.catalogSnapshot(auth.projectId,catalogId,expected);
         response.setHeader("content-location",pathname);
         response.setHeader("x-agat-project-id",auth.projectId);
         response.setHeader("x-agat-model-revision",String(snapshot.revision));
         response.setHeader("x-agat-catalog-observed-at",snapshot.observedAt);
         response.setHeader("x-agat-catalog-partial",String(snapshot.partial));
-        json(response, 200, snapshot.models);
+        json(response, 200, "models" in snapshot ? snapshot.models : snapshot);
         return;
       }
 
