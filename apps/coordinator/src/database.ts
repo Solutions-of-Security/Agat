@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
-import { McpCatalogError, catalogPrefix, encodeMcpCatalog, httpCatalogDiagnostic, readMcpCatalog } from "./mcp-catalog.js";
+import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
+import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, storedMcpError } from "./mcp-diagnostics.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-failure.js";
@@ -6031,7 +6032,7 @@ export class AgatStore {
       previewDiff: parseJson<Array<Record<string, unknown>>>(row.preview_diff_json, []),
       resultSha256: row.result_sha256,
       resultBytes: row.result_bytes === null ? null : Number(row.result_bytes),
-      error: row.error,
+      error: storedMcpError(row),
       decisionActor: row.decision_actor,
       decisionAt: row.decision_at,
       createdAt: row.created_at,
@@ -6327,14 +6328,14 @@ export class AgatStore {
       const revision = requireTransfer(this,server.projectId,"mcp",expected," FOR SHARE");
       this.lockMcpEmergency("read");
       const emergency = storedMcpJson(this.getSetting("mcp_emergency_deny") ?? "") as {enabled?: unknown} | null;
-      if (emergency?.enabled !== false) throw new McpCatalogError("emergency");
+      if (emergency?.enabled !== false) throw new McpDiagnosticError("emergency");
       const pg = this.db.dialect === "postgresql";
       // Credentials precede the server, matching key rotation.
       if (server.credentialId) {
         const credential = this.db.prepare("SELECT updated_at FROM credentials WHERE id=? AND project_id=?" +
           (pg ? " FOR SHARE" : "")).get(server.credentialId,server.projectId);
         if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt) {
-          throw new McpCatalogError("rotated");
+          throw new McpDiagnosticError("rotated");
         }
       }
       const current = this.db.prepare(`SELECT * FROM mcp_servers WHERE id=? AND project_id=?
@@ -6342,7 +6343,7 @@ export class AgatStore {
       if (!current || server.transport !== "http" || mcpSettingsRevision(current) !== server.settingsRevision ||
           (!callId && current.updated_at !== server.updatedAt) || current.endpoint !== server.endpoint ||
           (current.credential_id ?? null) !== server.credentialId) {
-        throw new McpCatalogError("staleServer");
+        throw new McpDiagnosticError("staleServer");
       }
       // Catalog writes require the exact snapshot. A tool call may span a
       // refresh as long as its pinned contract and approvals are still valid.
@@ -6383,7 +6384,7 @@ export class AgatStore {
         catalog_expires_at = ?, last_sync_at = ?, last_error = NULL, updated_at = ?
       WHERE id = ?${guard.sql}
     `).run(encodeMcpCatalog(tools), cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id, ...guard.args);
-    if (Number(result.changes) === 0) throw new McpCatalogError("settings");
+    if (Number(result.changes) === 0) throw new McpDiagnosticError("settings");
     const server = this.getMcpServerConnection(id);
     this.addEvent(null, null, null, "info", "mcp.catalog.synced", `Каталог MCP «${server?.name ?? id}» синхронизирован`, {
       projectId: server?.projectId ?? "global",
@@ -6407,6 +6408,7 @@ export class AgatStore {
     this.addEvent(null, null, null, "warn", "mcp.catalog.failed", `Не удалось синхронизировать MCP «${server?.name ?? id}»`, {
       projectId: server?.projectId ?? "global",
       serverId: id,
+      transport: server?.transport,
       error: safe,
     });
   }
@@ -6697,7 +6699,8 @@ export class AgatStore {
     if (includeResult && row.status === "completed" && typeof row.result_blob === "string") {
       response.result = decryptJson(row.result_blob, this.credentialsKey);
     }
-    if (typeof row.error === "string" && row.error) response.error = row.error;
+    const error = storedMcpError(row);
+    if (error) response.error = error;
     return response;
   }
 
@@ -7036,16 +7039,20 @@ export class AgatStore {
   }
 
   failMcpToolCall(callId: string, message: string): void {
-    const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000);
     const timestamp = nowIso();
     this.transaction(() => {
+      const current = this.db.prepare("SELECT transport FROM mcp_tool_calls WHERE id = ? AND status = 'executing'").get(callId);
+      if (!current) return;
+      const safe = current.transport === "wasi" || current.transport === "container"
+        ? message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000)
+        : httpToolDiagnostic(message);
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
         WHERE id = ? AND status = 'executing' RETURNING run_id, stage_id, node_id, public_name
       `).get(safe, timestamp, timestamp, callId) as Row | undefined;
       if (!row) return;
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed",
-        `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, error: safe });
+        `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, transport: current.transport, error: safe });
     });
   }
 
@@ -21415,7 +21422,7 @@ export class AgatStore {
       message: String(row.message),
       // The general feed is also visible to viewers. Requests and actor
       // bindings stay in the internal ledger read by the decision service.
-      data: row.type === PACK_DECISION ? null : parseJson<Record<string, unknown> | null>(row.data_json, null),
+      data: row.type === PACK_DECISION ? null : mcpEventData(row.type, parseJson<Record<string, unknown> | null>(row.data_json, null)),
       createdAt: String(row.created_at),
     };
   }

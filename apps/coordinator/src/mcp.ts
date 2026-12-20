@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { McpCatalogError, assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
+import { httpToolDiagnostic, McpDiagnosticError } from "./mcp-diagnostics.js";
+import { assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -366,12 +367,12 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     assertToolName(raw?.name);
     requireDirectExecution(raw);
     checkHttpParameterHeaders(raw.inputSchema);
-    if (seenNames.has(raw.name)) throw new McpCatalogError("duplicate");
+    if (seenNames.has(raw.name)) throw new McpDiagnosticError("duplicate");
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
-      throw new McpCatalogError("longTitle");
+      throw new McpDiagnosticError("longTitle");
     }
     const publicName = publicMcpToolName(namespace, raw.name);
-    if (seenPublicNames.has(publicName)) throw new McpCatalogError("collision");
+    if (seenPublicNames.has(publicName)) throw new McpDiagnosticError("collision");
     seenNames.add(raw.name);
     seenPublicNames.add(publicName);
     normalized.push({
@@ -403,21 +404,21 @@ export function scopedMcpServerCredential(
   };
   if (scope.kind === "mcp") {
     if (scope.expiresAt && scope.expiresAt <= new Date().toISOString()) {
-      throw new McpCatalogError("scope");
+      throw new McpDiagnosticError("scope");
     }
     if (!scope.serverNamespaces.includes(server.namespace)) {
-      throw new McpCatalogError("namespace");
+      throw new McpDiagnosticError("namespace");
     }
     if (operation === "catalog" && !scope.allowCatalog) return { ...server, credential: null };
     if (operation === "tool") {
       if (!tool) throw new Error("Для проверки scope отсутствует MCP tool");
       const risk = mcpToolRisk(tool.annotations, server.trustAnnotations);
-      if (!scope.risks.includes(risk)) throw new Error(`Scope credentials не разрешает риск ${risk}`);
+      if (!scope.risks.includes(risk)) throw new McpDiagnosticError("riskScope");
       if (!scope.toolPatterns.some((pattern) => {
         const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
         return new RegExp(`^${escaped}$`).test(tool.name);
       })) {
-        throw new Error(`Scope credentials не разрешает MCP tool ${tool.name}`);
+        throw new McpDiagnosticError("toolScope");
       }
     }
   }
@@ -429,19 +430,19 @@ function credentialHeaders(server: McpServerConnection, operation: "catalog" | "
   if (!scoped.credential) return {};
   if (scoped.credential.type === "api_key") {
     const apiKey = scoped.credential.data.apiKey;
-    if (!apiKey) throw new McpCatalogError("key");
+    if (!apiKey) throw new McpDiagnosticError("key");
     return { Authorization: `Bearer ${apiKey}` };
   }
   if (scoped.credential.type === "http_header") {
     const headerName = scoped.credential.data.headerName;
     const headerValue = scoped.credential.data.headerValue;
-    if (!headerName || !headerValue) throw new McpCatalogError("header");
+    if (!headerName || !headerValue) throw new McpDiagnosticError("header");
     if (isReservedMcpCredentialHeader(headerName)) {
-      throw new McpCatalogError("reserved");
+      throw new McpDiagnosticError("reserved");
     }
     return { [headerName]: headerValue };
   }
-  throw new McpCatalogError("credentials");
+  throw new McpDiagnosticError("credentials");
 }
 
 const RESERVED_MCP_HEADERS = new Set([
@@ -489,8 +490,7 @@ function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: Ht
     if (new Headers(init?.headers).get("mcp-method") === "tools/list") phase = pages;
     const counter = inspection ? phase : { bytes: 0 };
     const oversized = () => {
-      const error = inspection ? new McpCatalogError("oversized")
-        : new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
+      const error = new McpDiagnosticError(inspection ? "oversized" : "callLimit");
       inspection?.abort(error);
       return error;
     };
@@ -579,14 +579,15 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       connected = true;
       return await operation(client, (count) => {
         inspection?.signal.throwIfAborted();
-        if (invalidated) throw new McpCatalogError("changed");
-        if (!complete || count !== entries) throw new McpCatalogError("incomplete");
+        if (invalidated) throw new McpDiagnosticError("changed");
+        if (!complete || count !== entries) throw new McpDiagnosticError("incomplete");
         return { ttlMs, cacheScope: privateCatalog ? "private" : "public" };
       }, inspection?.signal);
     } catch (error) {
       inspection?.signal.throwIfAborted();
-      if (!inspection || error instanceof McpCatalogError || error instanceof TransferPolicyError) throw error;
-      throw new McpCatalogError(connected ? "list" : "discover");
+      if (error instanceof McpDiagnosticError || error instanceof TransferPolicyError) throw error;
+      if (!connected) throw new McpDiagnosticError("discover");
+      throw new McpDiagnosticError(inspection ? "list" : "call");
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -754,8 +755,8 @@ export class McpGateway {
       if (dispatch) dispatch(save);
       else { assertCurrent(); save(); }
     } catch (cause) {
-      const error = server.transport !== "http" || cause instanceof McpCatalogError || cause instanceof TransferPolicyError
-        ? cause : new McpCatalogError("sync");
+      const error = server.transport !== "http" || cause instanceof McpDiagnosticError || cause instanceof TransferPolicyError
+        ? cause : new McpDiagnosticError("sync");
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
         const fail = () => this.store.saveMcpCatalogError(id,error instanceof Error ? error.message : "Ошибка синхронизации MCP",server);
@@ -837,18 +838,25 @@ export class McpGateway {
         policyVersion: execution.decision.policyVersion,
         policySha256: execution.decision.policySha256,
         traceparent: execution.traceparent,
-      }, () => this.upstream.callTool(
-        scopedServer,
-        execution.tool,
-        execution.arguments,
-        () => this.store.assertMcpToolCallExecutable(execution.callId),
-        execution.callId,
-        dispatch,
-      ));
+      }, async () => {
+        try {
+          return await this.upstream.callTool(
+            scopedServer, execution.tool, execution.arguments,
+            () => this.store.assertMcpToolCallExecutable(execution.callId), execution.callId, dispatch,
+          );
+        } catch (error) {
+          if ((execution.server.transport ?? "http") !== "http") throw error;
+          // Telemetry observes both the name and the message. Never forward
+          // the original error, even for a custom HTTP adapter.
+          throw new Error(httpToolDiagnostic(error instanceof Error ? error.message : null));
+        }
+      });
       this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };
     } catch (error) {
-      const message = error instanceof Error ? error.message.slice(0, 4_000) : "MCP tool call failed";
+      const detail = error instanceof Error ? error.message : null;
+      const message = (execution.server.transport ?? "http") === "http"
+        ? httpToolDiagnostic(detail) : detail?.slice(0, 4_000) ?? "MCP tool call failed";
       this.store.failMcpToolCall(execution.callId, message);
       return this.store.getMcpToolCallForLease(execution.nodeId, execution.leaseId, execution.callId)
         ?? { callId: execution.callId, status: "failed", error: message };

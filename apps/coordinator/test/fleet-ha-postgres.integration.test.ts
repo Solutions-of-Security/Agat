@@ -3402,6 +3402,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.deepEqual(second.listRunMcpActions(source.id, project, started.callId), {actions: [], nextBefore: null});
       assert.equal(first.listRunMcpActions(source.id, "default"), null);
       assert.ok(first.db.prepare("SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_mcp_actions_run'").get());
+      const check = second.beginMcpToolCall({nodeId: workerId, leaseId: original.leaseId, publicName: "again__check",
+        clientCallId: "read-failure", arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60})!.call;
+      assert.equal(check.status, "executing");
+      first.failMcpToolCall(check.callId, "PRIVATE\0upstream");
+      assert.equal(second.getMcpToolCallForLease(workerId, original.leaseId, check.callId)?.error,
+        "Не удалось подтвердить результат HTTP-вызова MCP");
+      const failures = second.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='mcp.call.failed'").all(source.id);
+      assert.equal(failures.length, 1);
+      assert.doesNotMatch(JSON.stringify(failures), /PRIVATE/);
       first.completeLease(workerId, original.leaseId, "Recorded");
       const retry = runWithPostgresSystemScope(() => {
         enterPostgresTenantScope(project);

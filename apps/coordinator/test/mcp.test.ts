@@ -669,10 +669,132 @@ describe("MCP gateway and risk policy", () => {
     const events = store.listEvents().filter(e => e.type === "mcp.catalog.failed");
     assert.equal(events.length, 8);
     assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+    store.db.prepare("UPDATE events SET data_json=? WHERE id=?")
+      .run(JSON.stringify({ serverId: id, error: privateText }), events[0].id);
+    assert.deepEqual(store.listEvents().find(e => e.id === events[0].id)?.data,
+      { serverId: id, error: "Ошибка синхронизации MCP" });
     failing = "";
     await gateway.syncServer(id);
     assert.equal(saved(), null);
     assert.ok(tool());
+  });
+
+  it("filters HTTP tool failures before tracing, journaling and replaying the lease response", async () => {
+    const { store } = setup();
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const recorded: Error[] = [];
+    telemetry.withMcpRequest = async (_input, execute) => {
+      try { return await execute(); }
+      catch (error) {
+        assert.ok(error instanceof Error);
+        recorded.push(error);
+        throw error;
+      }
+    };
+    const gateway = new McpGateway(store, telemetry, {
+      enabled: true, requestTimeoutSeconds: 3, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+    });
+    const server = store.createMcpServer({ name: "Read", namespace: "local", endpoint: "https://service.invalid",
+      defaultPolicy: "auto", trustAnnotations: true });
+    store.saveMcpCatalog(String(server.id), normalizeCatalogTools("local", [readTool()]), 60_000, "private");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const content = "PRIVATE service detail";
+    let response = "";
+    let calls = 0;
+    globalThis.fetch = async (_url, init) => {
+      const { id, method } = JSON.parse(String(init?.body));
+      if (method === "server/discover" && response !== "discovery") {
+        return Response.json({ jsonrpc: "2.0", id, result: {
+          resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+          capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } },
+        } });
+      }
+      calls++;
+      if (response === "http") return new Response(content, { status: 503, statusText: content });
+      if (response === "network") throw new Error(content);
+      if (response === "result") return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", isError: true, content: [{ type: "text", text: content }],
+      } });
+      const frame = { jsonrpc: "2.0", id, error: { code: -32603, message: content, data: { detail: content } } };
+      return response === "sse"
+        ? new Response("data: " + JSON.stringify(frame) + "\n\n", { headers: { "content-type": "text/event-stream" } })
+        : Response.json(frame);
+    };
+    const invoke = () => gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "local__find_customer",
+      clientCallId: "call-" + response, arguments: { id: "1" } });
+    const generic = "Не удалось подтвердить результат HTTP-вызова MCP";
+    for (response of ["discovery", "http", "network", "json", "sse"]) {
+      const expected = response === "discovery" ? "Не удалось согласовать протокол с HTTP-сервером MCP" : generic;
+      const result = await invoke();
+      assert.equal(result.status, "failed");
+      assert.equal(result.error, expected);
+      assert.equal(recorded.at(-1)?.message, expected);
+      assert.equal(recorded.at(-1)?.cause, undefined);
+      const saved = store.db.prepare("SELECT error FROM mcp_tool_calls WHERE id=?").get(result.callId)!;
+      assert.equal(saved.error, expected);
+      assert.equal(store.listRecentMcpToolCalls().find(call => call.callId === result.callId)?.error, expected);
+      const count = calls;
+      assert.equal((await invoke()).error, expected);
+      assert.equal(calls, count);
+      store.db.prepare("UPDATE mcp_tool_calls SET error=? WHERE id=?").run(content, result.callId);
+      assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, result.callId)?.error, generic);
+      assert.equal((await invoke()).error, generic);
+      assert.equal(calls, count);
+    }
+    assert.equal(recorded.length, 5);
+    const events = store.db.prepare("SELECT id, data_json FROM events WHERE type='mcp.call.failed'").all();
+    assert.equal(events.length, 5);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+    const legacy = JSON.parse(String(events[0].data_json));
+    delete legacy.transport;
+    legacy.error = content;
+    store.db.prepare("UPDATE events SET data_json=? WHERE id=?").run(JSON.stringify(legacy), events[0].id);
+    const visible = store.listEvents().find(e => e.id === events[0].id);
+    assert.deepEqual(visible?.data, { ...legacy, error: generic });
+    assert.doesNotMatch(JSON.stringify(store.listRecentMcpToolCalls()), /PRIVATE/);
+    // A protocol result with isError is still an encrypted tool result.
+    response = "result";
+    const completed = await invoke();
+    assert.equal(completed.status, "completed");
+    assert.match(JSON.stringify(completed.result), /PRIVATE/);
+    assert.doesNotMatch(JSON.stringify(store.listRecentMcpToolCalls()), /PRIVATE/);
+    assert.doesNotMatch(JSON.stringify(store.listEvents()), /PRIVATE/);
+  });
+
+  it("does not pass a custom HTTP adapter's exception name, cause or message into telemetry", async () => {
+    const { store, upstream } = setup();
+    upstream.tools = [readTool()];
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const recorded: unknown[] = [];
+    telemetry.withMcpRequest = async (_input, execute) => {
+      try { return await execute(); }
+      catch (error) {
+        assert.ok(error instanceof Error);
+        recorded.push([error.name, error.message, error.cause]);
+        throw error;
+      }
+    };
+    const gateway = new McpGateway(store, telemetry, {
+      enabled: true, requestTimeoutSeconds: 3, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+    }, upstream);
+    await gateway.createServer({ name: "Read", namespace: "local", endpoint: "https://service.invalid",
+      defaultPolicy: "approval", trustAnnotations: true }, "default");
+    upstream.callTool = async () => {
+      const error = new Error("PRIVATE\u0000message", { cause: "PRIVATE cause" });
+      error.name = "PRIVATE Type";
+      throw error;
+    };
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "local__find_customer",
+      clientCallId: "custom", arguments: { id: "1" } });
+    assert.equal(pending.status, "waiting_approval");
+    const failed = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error, "Не удалось подтвердить результат HTTP-вызова MCP");
+    assert.deepEqual(recorded, [["Error", failed.error, undefined]]);
+    assert.doesNotMatch(JSON.stringify(store.listEvents()), /PRIVATE/);
   });
 
   it("counts late SSE bytes from the prior catalog page even after the next response has opened", async () => {
