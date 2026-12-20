@@ -5,6 +5,9 @@ import { needsReview, readReplayReceipt, type ChatDelivery } from "../lib/chatDe
 import type { Agent } from "../types";
 import { Icon } from "./Icon";
 import { chatContext, TelegramControl } from "./TelegramControl";
+import { TelegramBindings } from "./TelegramBindings";
+import { botTarget } from "../lib/telegramBindings";
+import { activeProjectId } from "../lib/auth";
 import { ChatDeliveries } from "./ChatDeliveries";
 import "./chat-dialog.css";
 
@@ -15,7 +18,7 @@ interface History extends Conversation {
   deliveryIssues?: number;
   deliveries: { eventId: string; status: string; type: string; attempts: number; deliveryVersion?: string }[];
 }
-interface Settings { enabled: boolean; callback: boolean; telegramAdmin?: true; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
+interface Settings { enabled: boolean; callback: boolean; telegramAdmin?: true; telegramBindingAdmin?: unknown; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
 const states: Record<string, string> = {
   queued: "В очереди", running: "В работе", waiting_approval: "Нужно согласование", completed: "Завершён",
   cancelled: "Отменён", failed: "Ошибка", pending: "Ожидает отправки", sending: "Отправка", retry: "Повтор",
@@ -28,7 +31,10 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const log = useRef<HTMLDivElement>(null);
   const [sessions, setSessions] = useState<Conversation[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [manageBot, setManageBot] = useState(false);
+  const [manageBot, setManageBot] = useState<"control" | "bindings">();
+  const bot = settings?.enabled ? botTarget(settings.telegramBindingAdmin, activeProjectId()) : undefined;
+  const bindingButton = useRef<HTMLButtonElement>(null);
+  const fromBindings = useRef(false);
   const [settingsRevision, reloadSettings] = useState(0);
   const [settingsPhase, setSettingsPhase] = useState<"loading" | "ready" | "failed">("loading");
   const initialSelection = useRef(true);
@@ -94,7 +100,8 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     if (settingsPhase === "loading" || !restoreFocus.current) return;
     restoreFocus.current = false;
     if (document.activeElement === document.body || document.activeElement === dialog.current) {
-      (settingsButton.current ?? selectDialog.current ?? dialog.current)?.focus();
+      const entry = fromBindings.current ? bindingButton.current : null;
+      (entry ?? settingsButton.current ?? selectDialog.current ?? dialog.current)?.focus();
     }
   }, [settingsPhase]);
 
@@ -272,7 +279,11 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
       </div>}
       {settings?.enabled && settings.telegramAdmin === true && <button type="button" ref={settingsButton}
         className="button button--secondary chat-dialog__manage" disabled={pending || Boolean(retry)}
-        onClick={() => setManageBot(true)}><Icon name="plug" />Управление Telegram</button>}
+        onClick={() => { fromBindings.current = false; setManageBot("control"); }}><Icon name="plug" />Управление Telegram</button>}
+      {bot && <button type="button" ref={bindingButton} className="button button--secondary chat-dialog__manage"
+        disabled={pending || Boolean(retry)} onClick={() => { fromBindings.current = true; setManageBot("bindings"); }}>
+        Пользователи Telegram
+      </button>}
       {(sessions.length > 0 || !!id) && <label className="field"><span id="chat-conversation-title">Диалог</span>
         <select value={id} ref={selectDialog} aria-labelledby="chat-conversation-title"
           aria-describedby={text ? "chat-conversation-hint" : undefined} disabled={pending || Boolean(retry)} onChange={event => select(event.target.value)}>
@@ -303,7 +314,9 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         <button className="button button--primary" disabled={pending || !agentId}>{bindingId ? "Подключить Telegram" : "Начать диалог"}</button>
       </>}
       {current && <>
-        {current.bindingId && !current.closed && <p>Пишите боту в личном чате Telegram. Команды — /status, /cancel и /new.</p>}
+        {current.bindingId && !current.closed && settingsPhase === "ready" && (settings?.telegram?.bindings.some(item => item.id === current.bindingId)
+          ? <p>Пишите боту в личном чате Telegram. Команды — /status, /cancel и /new.</p>
+          : <p>Привязка Telegram недоступна. Проверьте доступ и откройте новый диалог.</p>)}
         {current.turns.length > 0 && <div className="chat-dialog__history" ref={log} role="log" aria-label="История диалога">
           {current.turns.map(turn => <article key={turn.id}>
             <p className="chat-dialog__prompt">{turn.prompt}</p>
@@ -383,8 +396,12 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
       {!error && !readError && (settingsPhase === "loading" || (settingsPhase === "ready" && id && !current)) && <p role="status">Загружаем диалог…</p>}
       {error && <p role="alert" className="form-error">{error}</p>}
     </form>
-    {manageBot && <TelegramControl checkContext={checkContext} onInvalid={onClose} onClose={() => {
-      setManageBot(false);
+    {manageBot === "bindings" && bot && <TelegramBindings target={bot} checkContext={checkContext} onInvalid={onClose} onClose={() => {
+      setManageBot(undefined);
+      updateSettings();
+    }} />}
+    {manageBot === "control" && <TelegramControl checkContext={checkContext} onInvalid={onClose} onClose={() => {
+      setManageBot(undefined);
       updateSettings();
     }} />}
   </dialog>;

@@ -834,3 +834,13 @@ test("bot binding list checks the browser session and uses an exclusive cursor e
   assert.deepEqual(last.bindings, items.slice(50));
   assert.equal(last.next, null);
 }, projectBot()));
+
+test("failure to reconcile running jobs after a binding removal does not report a rejected command", async t => fixture(async f => {
+  const binding = f.identities.createBinding({ subject: f.principals[0]!.subject, projectId: "alpha", provider: "telegram",
+    installationId: "123456", externalUserId: "23456" });
+  t.mock.method(f.store, "enforceRunIdentities", () => { throw new Error("synthetic failure"); });
+  const result = await f.api("/auth/channel-bindings/" + binding.id + "?telegram=123456", f.keys[0]!.token, "alpha", "DELETE");
+  assert.equal(result.status, 503);
+  assert.match(await result.text(), /Привязка отозвана/);
+  assert.deepEqual(f.identities.listBindings("alpha"), []);
+}, projectBot()));

@@ -13,7 +13,7 @@ import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 
-async function withChat(page, scenario, expectedError, external = false, channel, scopes) {
+async function withChat(page, scenario, expectedError, external = false, channel, scopes, projectOnly = false) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", event => {
@@ -32,7 +32,7 @@ async function withChat(page, scenario, expectedError, external = false, channel
   const useTelegram = channel === "telegram" || channel === "telegram-vote";
   if (useTelegram) store.createProject({ id: "other", name: "Другой проект" });
   const login = scopes ? identities.issueCredential(owner.principal.subject, {
-    label: "Chat test", application: "agat-web", purpose: "personal", roles: ["admin"], projectIds: ["*"],
+    label: "Chat test", application: "agat-web", purpose: "personal", roles: ["admin"], projectIds: [projectOnly ? "default" : "*"],
     scopes, expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
   }) : owner;
   const telegram = useTelegram ? {
@@ -1029,6 +1029,7 @@ test("a chat key without admin scope only offers the active Telegram conversatio
   await withChat(page, async ({ box }) => {
     await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Управление Telegram" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Пользователи Telegram" })).toHaveCount(0);
   }, undefined, false, "telegram", ["read", "run"]);
 });
 
@@ -1562,4 +1563,214 @@ test("a Telegram approval link survives login and checks the chosen project with
     expect(writes).toHaveLength(1);
     expect(state(second.callId)).toBe("waiting_approval");
   }, undefined, false, "telegram-vote");
+});
+
+async function botUsers(page) {
+  await page.getByRole("button", { name: "Пользователи Telegram", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Пользователи Telegram", exact: true });
+  await expect(panel.getByText("Бот 123456 · Проект default", { exact: true })).toBeVisible();
+  return panel;
+}
+
+test("a project administrator verifies the chosen Telegram user before binding and revocation", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, identities, owner, binding, runs }) => {
+    const commands = [];
+    page.on("request", req => {
+      if (req.url().includes("/auth/channel-bindings") && req.method() !== "GET") {
+        commands.push([req.method(), new URL(req.url()).search]);
+      }
+    });
+    await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+    await expect(box.getByRole("button", { name: "Управление Telegram" })).toHaveCount(0);
+    const panel = await botUsers(page);
+    const account = owner.principal.subject;
+    await expect(panel.getByText("Telegram ID 23456", { exact: true })).toBeVisible();
+    await panel.getByRole("button", { name: "Привязать пользователя" }).click();
+    const number = panel.getByLabel("ID пользователя Telegram");
+    const verify = panel.getByRole("checkbox", { name: "Владелец обоих аккаунтов проверен отдельно" });
+    const preview = panel.getByRole("button", { name: "Проверить привязку" });
+    await expect(number).toBeFocused();
+    await number.fill("00123");
+    await panel.getByLabel("Идентификатор пользователя Агата").fill(account);
+    await verify.check();
+    await expect(preview).toBeDisabled();
+    await number.fill("12345678901234567");
+    await expect(number).toHaveValue("12345678901234567");
+    await verify.check();
+    await expect(preview).toBeDisabled();
+    await number.evaluate(element => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "123\n456");
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    await expect(number).toHaveValue("");
+    await expect(verify).not.toBeChecked();
+    await expect(panel.getByRole("alert")).toContainText("без переноса строки");
+    await number.fill("456789");
+    await expect(verify).not.toBeChecked();
+    await expect(preview).toBeDisabled();
+    await verify.check();
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+    await page.screenshot({ path: testInfo.outputPath("telegram-users.png"), animations: "disabled" });
+    await preview.click();
+    const question = page.getByRole("dialog", { name: "Привязать пользователя?" });
+    await expect(question).toContainText(account);
+    await expect(question).toContainText("Telegram ID 456789");
+    await expect(question).toContainText("Бот 123456 · Проект default");
+    await question.getByRole("button", { name: "Отмена" }).click();
+    await expect(number).toHaveValue("456789");
+    expect(commands).toEqual([]);
+    await preview.click();
+    await question.getByRole("button", { name: "Подтвердить привязку" }).click();
+    await expect(panel.getByText("Привязка создана. Telegram ID 456789")).toBeVisible();
+    await expect(panel.getByText("Telegram ID 456789", { exact: true })).toBeVisible();
+    expect(identities.resolveBinding("telegram", "123456", "456789", "default")).toBe(account);
+    await page.screenshot({ path: testInfo.outputPath("telegram-user-list.png"), animations: "disabled" });
+    await panel.getByRole("button", { name: "Отозвать привязку · Telegram ID 456789" }).click();
+    const remove = page.getByRole("dialog", { name: "Отозвать привязку?" });
+    await expect(remove).toContainText("отменит активные задания");
+    await expect(remove).toContainText(account);
+    await remove.getByRole("button", { name: "Отозвать привязку" }).click();
+    await expect(panel.getByText("Привязка отозвана. Telegram ID 456789")).toBeVisible();
+    await expect(panel.getByText("Telegram ID 23456", { exact: true })).toBeVisible();
+    expect(identities.listBindings("default")).toEqual([binding]);
+    expect(commands).toEqual([["POST", "?telegram=123456"], ["DELETE", "?telegram=123456"]]);
+    await page.keyboard.press("Escape");
+    await expect(box.getByRole("button", { name: "Пользователи Telegram" })).toBeFocused();
+    await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+    expect(runs()).toBe(0);
+  }, undefined, false, "telegram", ["read", "admin", "run"], true);
+});
+
+test("a project admin without run access can page through Telegram bindings without managing the installation", async ({ page }) => {
+  await withChat(page, async ({ identities, binding }) => {
+    const entry = page.getByRole("button", { name: "Пользователи Telegram" });
+    await expect(entry).toBeVisible();
+    await expect(page.getByRole("button", { name: "Управление Telegram" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Диалоги", exact: true })).toHaveCount(0);
+    for (let i = 1; i <= 50; i++) identities.createBinding({ ...binding, externalUserId: String(88000 + i) });
+    identities.createBinding({ ...binding, installationId: "98765", externalUserId: "999999" });
+    const panel = await botUsers(page);
+    await expect(panel.getByRole("listitem")).toHaveCount(50);
+    await expect(panel).not.toContainText("Telegram ID 999999");
+    await panel.getByRole("button", { name: "Следующая страница" }).click();
+    await expect(panel.getByRole("listitem")).toHaveCount(1);
+    await expect(panel).toContainText("Страница 2");
+    await expect(panel).not.toContainText("Telegram ID 999999");
+    await panel.getByRole("button", { name: "Предыдущая страница" }).click();
+    await expect(panel.getByRole("listitem")).toHaveCount(50);
+    await page.keyboard.press("Escape");
+    await expect(entry).toBeFocused();
+  }, undefined, false, "telegram", ["read", "admin"], true);
+});
+
+test("Telegram binding commands stop on an unscoped list and never repeat an uncertain removal", async ({ page }) => {
+  await withChat(page, async ({ identities, binding }) => {
+    let stale = true;
+    let deletes = 0;
+    await page.route("**/auth/channel-bindings**", async route => {
+      if (route.request().method() === "DELETE") {
+        deletes++;
+        const ack = await route.fetch();
+        expect(ack.status()).toBe(204);
+        return route.fulfill({ status: 200, json: {} });
+      }
+      if (stale) return route.fulfill({ json: { bindings: [binding] } });
+      return route.continue();
+    });
+    const panel = await botUsers(page);
+    await expect(panel.getByRole("alert")).toContainText("Не удалось проверить список");
+    await expect(panel).not.toContainText(binding.subject);
+    await expect(panel.getByRole("button", { name: "Привязать пользователя" })).toHaveCount(0);
+    stale = false;
+    await panel.getByRole("button", { name: "Обновить список" }).click();
+    await panel.getByRole("button", { name: "Отозвать привязку · Telegram ID 23456" }).click();
+    await page.getByRole("dialog", { name: "Отозвать привязку?" }).getByRole("button", { name: "Отозвать привязку" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Результат не подтверждён");
+    await expect(panel).toContainText("пока нет привязанных пользователей");
+    expect(deletes).toBe(1);
+    expect(identities.listBindings("default")).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(page.getByText(/Привязка Telegram недоступна/)).toBeVisible();
+    await expect(page.getByText(/Пишите боту в личном чате/)).toHaveCount(0);
+  }, undefined, false, "telegram");
+});
+
+test("Telegram binding review ends immediately when the project changes", async ({ page }) => {
+  await withChat(page, async ({ box, identities, binding }) => {
+    const panel = await botUsers(page);
+    await panel.getByRole("button", { name: "Отозвать привязку · Telegram ID 23456" }).click();
+    const question = page.getByRole("dialog", { name: "Отозвать привязку?" });
+    await expect(question).toBeVisible();
+    await page.getByLabel("Активный проект").selectOption("other", { force: true });
+    await expect(question).toHaveCount(0);
+    await expect(panel).toHaveCount(0);
+    await expect(box).toHaveCount(0);
+    await expect(page.getByLabel("Активный проект")).toHaveValue("other");
+    expect(identities.listBindings("default")).toEqual([binding]);
+  }, undefined, false, "telegram");
+});
+
+test("a new session cannot revoke from an old Telegram binding review or display the stale owner", async ({ page }) => {
+  await withChat(page, async ({ identities, binding, owner }) => {
+    const panel = await botUsers(page);
+    await panel.getByRole("button", { name: "Отозвать привязку · Telegram ID 23456" }).click();
+    const question = page.getByRole("dialog", { name: "Отозвать привязку?" });
+    await expect(question).toBeVisible();
+    const login = await page.context().request.post(new URL("/api/v1/auth/local/login", page.url()).href,
+      { data: { token: owner.token }, headers: { origin: new URL(page.url()).origin } });
+    expect(login.status()).toBe(200);
+    const refusal = page.waitForResponse(response => response.request().method() === "DELETE" && response.url().includes(binding.id));
+    await question.getByRole("button", { name: "Отозвать привязку" }).click();
+    expect((await refusal).status()).toBe(403);
+    await expect(panel).toContainText("Не удалось проверить список");
+    await expect(panel).not.toContainText(binding.subject);
+    await expect(panel.getByRole("button", { name: "Привязать пользователя" })).toHaveCount(0);
+    expect(identities.listBindings("default")).toEqual([binding]);
+  }, /server responded with a status of 403/, false, "telegram");
+});
+
+test("a project admin without run access refreshes the installed bot after closing Telegram bindings", async ({ page }) => {
+  await withChat(page, async ({ telegram, identities, binding }) => {
+    const panel = await botUsers(page);
+    await expect(panel).toContainText("Telegram ID 23456");
+    telegram.installation = "998877";
+    identities.createBinding({ ...binding, installationId: "998877", externalUserId: "176543" });
+    await panel.getByRole("button", { name: "Обновить список" }).click();
+    await expect(panel).toContainText("Не удалось проверить список");
+    await expect(panel).not.toContainText(binding.subject);
+    await page.keyboard.press("Escape");
+    const entry = page.getByRole("button", { name: "Пользователи Telegram", exact: true });
+    await expect(entry).toBeFocused();
+    await entry.click();
+    await expect(panel).toContainText("Бот 998877");
+    await expect(panel).toContainText("Telegram ID 176543");
+    await expect(panel).not.toContainText("Telegram ID 23456");
+  }, /server responded with a status of 409/, false, "telegram", ["read", "admin"], true);
+});
+
+test("Telegram confirmation shows a full-length project identifier without horizontal scroll", async ({ page }, testInfo) => {
+  await withChat(page, async ({ telegram, identities, binding, store }) => {
+    const project = "w".repeat(64);
+    store.createProject({ id: project, name: "Длинный идентификатор проекта", queueName: "test-long-project" });
+    telegram.project = project;
+    identities.createBinding({ ...binding, projectId: project });
+    await page.reload();
+    const switcher = page.getByLabel("Активный проект");
+    await switcher.selectOption(project);
+    await expect(switcher).toHaveValue(project);
+    await page.getByRole("button", { name: "Пользователи Telegram", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "Пользователи Telegram" });
+    await expect(panel).toContainText(project);
+    await panel.getByRole("button", { name: "Отозвать привязку · Telegram ID 23456" }).click();
+    const question = page.getByRole("dialog", { name: "Отозвать привязку?" });
+    await expect(question).toContainText(project);
+    const label = question.getByText("Бот 123456 · Проект " + project, { exact: true });
+    await expect(label).toBeVisible();
+    expect(await label.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+    expect(await question.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+    await page.screenshot({ path: testInfo.outputPath("telegram-user-confirm.png"), animations: "disabled" });
+    await question.getByRole("button", { name: "Отмена" }).click();
+    expect(identities.listBindings(project)).toHaveLength(1);
+  }, undefined, false, "telegram", ["read", "admin"]);
 });

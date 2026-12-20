@@ -5,6 +5,8 @@ import { activeProjectId, activeProjectRevision, localSessionRevision, subscribe
 import { mayChangeWebhook, readTelegramChange, readTelegramControl, readWebhook, readWebhookChange,
   type TelegramControlState, type TelegramWebhook } from "../lib/telegramControl";
 import { useActionDialog } from "./ActionDialog";
+import { botTarget, type BotTarget } from "../lib/telegramBindings";
+import { TelegramBindings } from "./TelegramBindings";
 import { Icon } from "./Icon";
 import "./telegram-control.css";
 
@@ -36,7 +38,7 @@ export function chatContext() {
   };
 }
 
-// Installation administrators may have a personal key without the run scope.
+// A project administrator may have a personal key without the run scope.
 export function TelegramAdminEntry() {
   const session = useSyncExternalStore(subscribeLocalSession, localSessionRevision);
   return <SessionAdminEntry key={session} />;
@@ -44,7 +46,11 @@ export function TelegramAdminEntry() {
 
 function SessionAdminEntry() {
   const [checkContext] = useState(chatContext);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState<"control" | "bindings">();
+  const [control, setControl] = useState(false);
+  const [target, setTarget] = useState<BotTarget>();
+  const bindingButton = useRef<HTMLButtonElement>(null);
+  const restoreBindingFocus = useRef(false);
   const [available, setAvailable] = useState<"loading" | "yes" | "no" | "retry">("loading");
   const [revision, refresh] = useState(0);
   const button = useRef<HTMLButtonElement>(null);
@@ -52,23 +58,45 @@ function SessionAdminEntry() {
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    void api.chat<{ enabled: boolean; telegramAdmin?: true }>("config", { signal, checkContext, attemptTimeoutMs: 10_000 })
+    void api.chat<{ enabled: boolean; telegramAdmin?: true; telegramBindingAdmin?: unknown }>("config", { signal, checkContext, attemptTimeoutMs: 10_000 })
       .then(result => {
         if (signal.aborted) return;
         checkContext();
-        setAvailable(result?.enabled && result.telegramAdmin === true ? "yes" : "no");
+        const bot = botTarget(result?.telegramBindingAdmin, activeProjectId());
+        setTarget(bot);
+        setControl(result?.telegramAdmin === true);
+        setAvailable(result?.enabled && (result.telegramAdmin === true || bot) ? "yes" : "no");
       }).catch(() => { if (!signal.aborted) setAvailable("retry"); });
     return () => controller.abort();
   }, [revision, checkContext]);
 
+  useEffect(() => {
+    if (!restoreBindingFocus.current || available === "loading") return;
+    restoreBindingFocus.current = false;
+    if (document.activeElement === document.body) (bindingButton.current ?? button.current)?.focus();
+  }, [available]);
+
   if (available === "retry") return <button type="button" className="button button--secondary"
     onClick={() => { setAvailable("loading"); refresh(value => value + 1); }}>Повторить проверку настроек Telegram</button>;
   if (available !== "yes") return null;
+  function invalidate() {
+    setOpen(undefined);
+    setAvailable("no");
+  }
   return <>
-    <button type="button" className="button button--secondary" ref={button}
-      onClick={() => setOpen(true)}>Управление Telegram</button>
-    {open && <TelegramControl checkContext={checkContext} onClose={() => { setOpen(false); button.current?.focus(); }}
-      onInvalid={() => { setOpen(false); setAvailable("no"); }} />}
+    {control && <button type="button" className="button button--secondary" ref={button}
+      onClick={() => setOpen("control")}>Управление Telegram</button>}
+    {target && <button type="button" className="button button--secondary" ref={bindingButton}
+      onClick={() => setOpen("bindings")}>Пользователи Telegram</button>}
+    {open === "control" && <TelegramControl checkContext={checkContext} onClose={() => { setOpen(undefined); button.current?.focus(); }}
+      onInvalid={invalidate} />}
+    {open === "bindings" && target && <TelegramBindings target={target} checkContext={checkContext}
+      onClose={() => {
+        restoreBindingFocus.current = true;
+        setOpen(undefined);
+        setAvailable("loading");
+        refresh(value => value + 1);
+      }} onInvalid={invalidate} />}
   </>;
 }
 

@@ -1478,7 +1478,9 @@ export function createCoordinatorServer(
           if (!channelBindingId.test(id) || !localIdentities.deleteBinding(id, auth.projectId, reauthorize, query?.installationId)) {
             throw new HttpError(404, "Привязка не найдена");
           }
-          store.enforceRunIdentities();
+          // The revocation is already committed. A later reconciliation failure is not a rejected DELETE.
+          try { store.enforceRunIdentities(); }
+          catch { throw new HttpError(503, "Привязка отозвана. Проверьте состояние активных запусков."); }
           noContent(response);
         } else throw new HttpError(405, "Метод привязки не поддерживается");
         return;

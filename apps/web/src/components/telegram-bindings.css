@@ -1,0 +1,41 @@
+.run-dialog.bot-bindings {
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  border-radius: var(--radius);
+}
+.bot-bindings .bot-bindings__add input[type="checkbox"] { accent-color: var(--lime-dark); }
+.bot-bindings h3 { color: var(--text); font-size: 16px; }
+.bot-bindings__summary, .bot-bindings__actions, .bot-bindings__list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.bot-bindings__actions { flex-wrap: wrap; }
+.bot-bindings__add {
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  background: var(--surface-soft);
+}
+.bot-bindings__add > * { min-width: 0; }
+.bot-bindings__add p, .bot-bindings__summary span { font-size: 13px; }
+.bot-bindings__check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; color: var(--text); }
+.bot-bindings__check input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; }
+.bot-bindings__success { color: var(--lime-dark); font-weight: 600; }
+.bot-bindings__list { padding: 0; margin: 0; list-style: none; }
+.bot-bindings__list li { padding-block: 14px; border-top: 1px solid var(--line); }
+.bot-bindings__list li > div { min-width: 0; }
+.bot-bindings__list strong { color: var(--text); }
+.bot-bindings__list code { display: block; font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; white-space: normal; }
+.bot-bindings__list button { flex: none; }
+@media (max-width: 540px) {
+  .bot-bindings__actions .button { width: 100%; }
+  .bot-bindings .button { min-height: 44px; }
+  .bot-bindings__summary { flex-wrap: wrap; gap: 4px 12px; }
+  .bot-bindings__list li { align-items: stretch; flex-direction: column; }
+  .bot-bindings__add { padding: 12px; }
+}

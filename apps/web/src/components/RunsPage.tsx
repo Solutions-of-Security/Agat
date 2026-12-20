@@ -33,7 +33,7 @@ interface RunsPageProps {
   onOpenLinkedForm?: () => void;
   onStartProcess?: (process: ProcessDefinition) => void;
   canSaveReportFacts?: boolean;
-  access: RoleCapabilities & { canManageGlobal?: boolean };
+  access: RoleCapabilities & { canManageProject?: boolean };
   onReportRun?: (runId: string) => Promise<void>;
   onSelect: (runId: string) => void;
   onBack: () => void;
@@ -177,7 +177,7 @@ export function RunsPage({
             <PublishedFormPicker processes={overview.processes} busy={busy} onChoose={onStartProcess} />}
           {mode === "runs" && overview.counts.publishedProcesses > 0 && <button className="button button--secondary"
             type="button" onClick={() => setLookup(true)}>Найти событие</button>}
-          {chatAvailable && !canCreateRuns && access.canManageGlobal &&
+          {chatAvailable && !canCreateRuns && access.canManageProject &&
             <Suspense fallback={null}><TelegramAdminEntry key={projectId} /></Suspense>}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
           {canCreateRuns && mode === "runs" ? (

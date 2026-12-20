@@ -524,6 +524,18 @@ export const api = {
     (init.method ?? "GET") === "GET"
       ? { ...init, headers: sessionReadHeaders() }
       : init, false),
+  telegramBindings: async (installationId: string, action:
+    { method: "GET"; after?: string } | { method: "POST"; body: string } | { method: "DELETE"; id: string }, init: RequestOptions) => {
+    const query = new URLSearchParams({ telegram: installationId });
+    if (action.method === "GET" && action.after) query.set("after", action.after);
+    const part = action.method === "DELETE" ? "/" + encodeURIComponent(action.id) : "";
+    const response = await authorizedFetch("/auth/channel-bindings" + part + "?" + query, {
+      ...init, method: action.method, headers: sessionReadHeaders(), body: action.method === "POST" ? action.body : undefined,
+      redirect: "error", cache: "no-store", attemptTimeoutMs: 15_000,
+    }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   telegramControl: async (action: "control" | "disable" | "enable" | "check" | "register" | "unregister", init: RequestOptions) => {
     const response = await authorizedFetch(`/chat/telegram/${action}`, {
       ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000,
