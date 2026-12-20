@@ -306,6 +306,159 @@ async function checkObjectLock(s3: S3Client, root: string) {
   } finally { reader.close(); writer.close(); }
 }
 
+async function checkDeletionDelivery(first: AgatStore, second: AgatStore, s3: S3Client) {
+  const { artifactId, runId, projectId } = createArtifact(first, randomUUID().slice(0, 8));
+  const expired = "2020-01-01T00:00:00.000Z";
+  const db = first.db;
+  const read = () => second.db.prepare("SELECT * FROM artifact_storage_outbox WHERE artifact_id = ?").get(artifactId)!;
+  const state = () => second.db.prepare("SELECT storage_state FROM artifacts WHERE id = ?").get(artifactId)!.storage_state;
+  const next = () => db.prepare("UPDATE artifact_storage_outbox SET available_at = ? WHERE artifact_id = ?")
+    .run(expired, artifactId);
+  db.prepare("UPDATE artifacts SET retention_until = ? WHERE id = ?").run(expired, artifactId);
+  const original = S3ArtifactObjectStoreSync.prototype.delete;
+  let send = false;
+  const checks: boolean[] = [];
+  const request = mock.method(S3ArtifactObjectStoreSync.prototype, "delete", function (
+    this: S3ArtifactObjectStoreSync, key: string, version?: string | null,
+  ) {
+    const current = second.db.prepare("SELECT id, stage_id, run_id FROM artifacts WHERE object_key = ?").get(key)!;
+    checks.push([
+      ["artifacts", "id", current.id], ["artifact_storage_outbox", "artifact_id", current.id],
+      ["runs", "id", current.run_id], ["stages", "id", current.stage_id],
+    ].every(([table, field, id]) => !second.db.prepare(
+      `SELECT id FROM ${table} WHERE ${field} = ? FOR UPDATE SKIP LOCKED`,
+    ).get(String(id))));
+    if (!send) throw new Error("private provider response");
+    original.call(this, key, version);
+  });
+  try {
+    assert.deepEqual(first.runArtifactLifecycle(1), { staged: 1, delivered: 0, retried: 1, dead: 0 });
+    const failed = read();
+    assert.equal(failed.status, "pending");
+    assert.equal(failed.last_error, "S3 не подтвердил удаление объекта");
+    assert.equal(Date.parse(String(failed.available_at)) - Date.parse(String(failed.updated_at)), 2000);
+    assert.equal(state(), "delete_pending");
+    const key = String(failed.object_key), version = String(failed.object_version_id);
+    const head = () => s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key, VersionId: version }));
+    assert.equal((await head()).VersionId, version);
+    const retry = () => {
+      next();
+      assert.deepEqual(first.runArtifactLifecycle(1), { staged: 0, delivered: 0, retried: 1, dead: 0 });
+      assert.equal(state(), "delete_pending");
+      assert.equal(request.mock.callCount(), 1);
+    };
+    db.prepare("UPDATE artifact_storage_outbox SET project_id = 'default' WHERE artifact_id = ?").run(artifactId);
+    retry();
+    db.prepare("UPDATE artifact_storage_outbox SET project_id = ?, object_key = ? WHERE artifact_id = ?")
+      .run(projectId, key.slice(0, -64) + "a".repeat(64), artifactId);
+    retry();
+    db.prepare("UPDATE artifact_storage_outbox SET object_key = ?, object_version_id = 'other', dedupe_key = ? WHERE artifact_id = ?")
+      .run(key, artifactId + ":other", artifactId);
+    retry();
+    db.prepare("UPDATE artifact_storage_outbox SET object_version_id = ?, dedupe_key = ? WHERE artifact_id = ?")
+      .run(version, String(failed.dedupe_key), artifactId);
+    db.prepare("UPDATE artifacts SET legal_hold = 1 WHERE id = ?").run(artifactId);
+    retry();
+    db.prepare("UPDATE artifacts SET legal_hold = 0, retention_until = ? WHERE id = ?")
+      .run(new Date(Date.now() + 86_400_000).toISOString(), artifactId);
+    retry();
+    db.prepare("UPDATE artifacts SET retention_until = ? WHERE id = ?").run(expired, artifactId);
+    next();
+    const stageId = db.prepare("SELECT stage_id FROM artifacts WHERE id = ?").get(artifactId)!.stage_id;
+    assert.equal(typeof stageId, "string");
+    for (const [table, owner] of [["runs", runId], ["stages", String(stageId)]] as const) {
+      const before = read().attempts;
+      second.atomic(() => {
+        assert.ok(second.db.prepare(`SELECT id FROM ${table} WHERE id = ? FOR UPDATE`).get(owner));
+        retry();
+      });
+      assert.equal(read().attempts, before);
+    }
+    next();
+    // A new attempt can start on the same coordinator before dispatch.
+    const prepare = db.prepare.bind(db);
+    const replace = mock.method(db, "prepare", (sql: string) => {
+      const statement = prepare(sql);
+      if (sql.includes("UPDATE artifact_storage_outbox AS outbox")) {
+        const get = statement.get.bind(statement);
+        statement.get = (...args) => {
+          const row = get(...args);
+          if (row) second.db.prepare("UPDATE artifact_storage_outbox SET attempts = attempts + 1 WHERE id = ?")
+            .run(String(row.id));
+          return row;
+        };
+      }
+      return statement;
+    });
+    try {
+      assert.deepEqual(first.runArtifactLifecycle(1), { staged: 0, delivered: 0, retried: 0, dead: 0 });
+    } finally { replace.mock.restore(); }
+    assert.equal(read().status, "delivering");
+    assert.equal(Number(read().attempts), 8);
+    assert.equal(request.mock.callCount(), 1);
+    send = true;
+    db.prepare("UPDATE artifact_storage_outbox SET lock_expires_at = ? WHERE artifact_id = ?").run(expired, artifactId);
+    assert.deepEqual(first.runArtifactLifecycle(1), { staged: 0, delivered: 1, retried: 0, dead: 0 });
+    assert.equal(read().status, "delivered");
+    assert.equal(state(), "deleted");
+    assert.equal(request.mock.callCount(), 2);
+    assert.deepEqual(checks, [true, true]);
+    assert.deepEqual(request.mock.calls[1]!.arguments, [key, version]);
+    await assert.rejects(head(), /not.?found|specified key|specified version/i);
+    assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND type = 'artifact.deleted'")
+      .get(runId)!.n), 1);
+
+    const other = createArtifact(first, randomUUID().slice(0, 8));
+    send = false;
+    db.prepare("UPDATE artifacts SET retention_until = ? WHERE id = ?").run(expired, other.artifactId);
+    assert.equal(first.runArtifactLifecycle(1).retried, 1);
+    const terminal = (project: string) => {
+      db.prepare(`UPDATE artifact_storage_outbox SET attempts = 9, status = 'pending', project_id = ?, available_at = ?
+        WHERE artifact_id = ?`).run(project, expired, other.artifactId);
+      assert.equal(first.runArtifactLifecycle(1).dead, 1);
+      assert.equal(db.prepare("SELECT status FROM artifact_storage_outbox WHERE artifact_id = ?").get(other.artifactId)!.status, "dead");
+      return db.prepare("SELECT storage_state FROM artifacts WHERE id = ?").get(other.artifactId)!.storage_state;
+    };
+    assert.equal(terminal("default"), "delete_pending");
+    assert.equal(request.mock.callCount(), 3);
+    assert.equal(terminal(other.projectId), "delete_failed");
+    assert.equal(request.mock.callCount(), 4);
+  } finally { request.mock.restore(); }
+}
+
+async function checkDeleteCommitFailure(first: AgatStore, second: AgatStore, s3: S3Client) {
+  const file = createArtifact(first, randomUUID().slice(0, 8));
+  const expired = "2020-01-01T00:00:00.000Z";
+  const db = first.db;
+  db.prepare("UPDATE artifacts SET retention_until = ? WHERE run_id = ?").run(expired, file.runId);
+  const prepare = db.prepare.bind(db);
+  let interrupted = false;
+  const failure = mock.method(db, "prepare", (sql: string) => {
+    if (!interrupted && sql.includes("INSERT INTO events(")) {
+      interrupted = true;
+      throw new Error("synthetic commit failure after S3");
+    }
+    return prepare(sql);
+  });
+  try {
+    assert.throws(() => first.runArtifactLifecycle(10), /synthetic commit failure after S3/);
+  } finally { failure.mock.restore(); }
+  const rows = second.db.prepare(`SELECT * FROM artifact_storage_outbox WHERE project_id = ?`).all(file.projectId);
+  assert.ok(rows.length > 1);
+  assert.equal(rows.filter(row => row.status === "delivered").length, rows.length - 1);
+  const lost = rows.find(row => row.status === "delivering")!;
+  assert.ok(lost);
+  assert.equal(db.prepare("SELECT storage_state FROM artifacts WHERE id = ?").get(String(lost.artifact_id))!.storage_state, "delete_pending");
+  await assert.rejects(s3.send(new HeadObjectCommand({
+    Bucket: bucket, Key: String(lost.object_key), VersionId: String(lost.object_version_id),
+  })), /not.?found|specified key|specified version/i);
+  assert.equal(second.runArtifactLifecycle(1).delivered, 0);
+  db.prepare("UPDATE artifact_storage_outbox SET lock_expires_at = ? WHERE id = ?").run(expired, String(lost.id));
+  assert.deepEqual(second.runArtifactLifecycle(1), { staged: 0, delivered: 1, retried: 0, dead: 0 });
+  const events = db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'artifact.deleted'").all(file.runId);
+  assert.deepEqual(events.map(event => JSON.parse(String(event.data_json)).outboxId).sort(), rows.map(row => row.id).sort());
+}
+
 describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
   it("migrates BYTEA, verifies cross-replica cache, isolates outbox, deletes by version and survives restart", async () => {
     const s3 = new S3Client({
@@ -399,11 +552,32 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
         }
       } finally { runWithPostgresSystemScope(() => first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(office.worker.id)); }
       const officeFiles = first.listRunArtifacts(office.runId).length;
+      const pendingExport = runWithPostgresSystemScope(() => {
+        const item = first.db.prepare("SELECT id FROM artifacts WHERE source_artifact_id = ? ORDER BY id LIMIT 1")
+          .get(String(office.canonical.id))!;
+        const expired = "2020-01-01T00:00:00.000Z";
+        first.db.prepare("UPDATE artifacts SET retention_until = ? WHERE id = ?").run(expired, String(item.id));
+        second.atomic(() => {
+          assert.ok(second.db.prepare("SELECT id FROM artifacts WHERE id = ? FOR UPDATE").get(String(office.canonical.id)));
+          assert.deepEqual(first.runArtifactLifecycle(1), { staged: 1, delivered: 0, retried: 1, dead: 0 });
+        });
+        const command = first.db.prepare("SELECT id, attempts FROM artifact_storage_outbox WHERE artifact_id = ?")
+          .get(String(item.id))!;
+        assert.equal(Number(command.attempts), 0);
+        assert.match(String(command.id), /^[0-9a-f-]{36}$/);
+        first.db.prepare("UPDATE artifact_storage_outbox SET available_at = ? WHERE id = ?").run(expired, String(command.id));
+        return String(command.id);
+      });
       enterPostgresTenantScope(officeProject);
       assert.equal(first.db.prepare("DELETE FROM runs WHERE id = ?").run(office.runId).changes, 1);
       const officeDeletes = runWithPostgresSystemScope(() => first.db.prepare("SELECT COUNT(*) AS count FROM artifact_storage_outbox WHERE project_id = ? AND status = 'pending'").get(officeProject));
       assert.equal(Number(officeDeletes!.count), officeFiles, "cascade must enqueue the original and both office formats once");
       assert.equal(runWithPostgresSystemScope(() => first.runArtifactLifecycle(20)).delivered, officeFiles);
+      const afterCascade = runWithPostgresSystemScope(() => second.db.prepare(
+        "SELECT status, attempts FROM artifact_storage_outbox WHERE id = ?",
+      ).get(pendingExport)!);
+      assert.equal(afterCascade.status, "delivered");
+      assert.equal(Number(afterCascade.attempts), 1);
       enterPostgresTenantScope(legacy!.projectId);
 
       const firstDownload = first.getArtifactDownload(legacy!.artifactId, legacy!.projectId);
@@ -474,8 +648,36 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
         WHERE project_id = ? AND status = 'pending'
       `).get(cascaded.projectId));
       assert.equal(Number(cascadeOutbox?.count) >= 1, true);
-      const cascadeLifecycle = runWithPostgresSystemScope(() => first.runArtifactLifecycle(20));
-      assert.equal(cascadeLifecycle.delivered >= 1, true);
+      const cascade = runWithPostgresSystemScope(() => {
+        const saved = first.db.prepare("SELECT * FROM artifact_storage_outbox WHERE artifact_id = ?").get(cascaded.artifactId)!;
+        const point = (project: string) => first.db.prepare(
+          "UPDATE artifact_storage_outbox SET project_id = ?, available_at = ? WHERE artifact_id = ?",
+        ).run(project, "2020-01-01T00:00:00.000Z", cascaded.artifactId);
+        const guard = mock.method(S3ArtifactObjectStoreSync.prototype, "delete", () => {});
+        try {
+          point("default");
+          assert.deepEqual(first.runArtifactLifecycle(1), { staged: 0, delivered: 0, retried: 1, dead: 0 });
+          const change = first.db.prepare(`UPDATE artifact_storage_outbox SET project_id = ?, object_version_id = ?,
+            dedupe_key = ?, object_key = ?, available_at = ? WHERE id = ?`);
+          for (const [version, key] of [
+            ["other", String(saved.object_key)],
+            [String(saved.object_version_id), String(saved.object_key).replace("/local/", "/foreign/")],
+          ] as const) {
+            change.run(cascaded.projectId, version, cascaded.artifactId + ":" + version, key,
+              "2020-01-01T00:00:00.000Z", String(saved.id));
+            assert.equal(first.runArtifactLifecycle(1).retried, 1);
+          }
+          change.run(cascaded.projectId, String(saved.object_version_id), String(saved.dedupe_key), String(saved.object_key),
+            "2020-01-01T00:00:00.000Z", String(saved.id));
+          assert.equal(guard.mock.callCount(), 0);
+        } finally { guard.mock.restore(); }
+        point(cascaded.projectId);
+        assert.deepEqual(second.runArtifactLifecycle(20), { staged: 0, delivered: Number(cascadeOutbox!.count), retried: 0, dead: 0 });
+        return { Bucket: bucket, Key: String(saved.object_key), VersionId: String(saved.object_version_id) };
+      });
+      await assert.rejects(s3.send(new HeadObjectCommand(cascade)), /not.?found|specified key|specified version/i);
+      await runWithPostgresSystemScope(() => checkDeletionDelivery(first, second, s3));
+      await runWithPostgresSystemScope(() => checkDeleteCommitFailure(first, second, s3));
 
       const restartContainer = process.env.AGAT_TEST_S3_RESTART_CONTAINER;
       if (restartContainer) {

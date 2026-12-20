@@ -42,7 +42,8 @@ import { intentCommand } from "./process-intent.js";
 import { ProcessIntentInspector } from "./process-intent-inspector.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
 import type { TeamTerms } from "./team-delegation.js";
-import type { SyncDatabase } from "./sync-database.js";
+import { databaseTimeMs, type SyncDatabase } from "./sync-database.js";
+import { deliverArtifactDeletes } from "./artifact-deletions.js";
 import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit, mcpStartWindow } from "./mcp-start-limit.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -18581,16 +18582,19 @@ export class AgatStore {
       return { staged: 0, delivered: 0, retried: 0, dead: 0 };
     }
     const boundedLimit = clampInteger(limit, 1, 500, 50);
-    const timestamp = nowIso();
+    const timestamp = new Date(databaseTimeMs(this.db)).toISOString();
     let staged = 0;
     this.transaction(() => {
       const candidates = this.db.prepare(`
         SELECT a.id, a.object_bucket, a.object_key, a.object_version_id, r.project_id
         ${artifactOwnership(this.stateStoreDriver).files}
         WHERE a.storage_backend = 's3' AND a.storage_state = 'ready' AND ${S3_ARTIFACT_IDENTITY}
-          AND a.legal_hold = 0 AND a.retention_until IS NOT NULL AND a.retention_until <= ?
+          AND r.residency_domain = ? AND a.legal_hold = 0 AND a.deleted_at IS NULL
+          AND a.retention_until IS NOT NULL AND a.retention_until <= ?
+          AND NOT EXISTS (SELECT 1 FROM artifact_storage_outbox existing
+            WHERE existing.dedupe_key = a.id || ':' || COALESCE(a.object_version_id, 'current'))
         ORDER BY a.retention_until, a.id LIMIT ? FOR UPDATE OF a SKIP LOCKED
-      `).all(...this.artifactObjectScope(), timestamp, boundedLimit) as Row[];
+      `).all(...this.artifactObjectScope(), this.residencyDomain, timestamp, boundedLimit) as Row[];
       for (const candidate of candidates) {
         if (typeof candidate.object_bucket !== "string" || typeof candidate.object_key !== "string") continue;
         const dedupeKey = `${candidate.id}:${candidate.object_version_id ?? "current"}`;
@@ -18619,86 +18623,17 @@ export class AgatStore {
       }
     });
 
-    const lockExpiresAt = new Date(Date.now() + 60_000).toISOString();
-    const claimed = this.db.prepare(`
-      WITH claim AS (
-        SELECT id FROM artifact_storage_outbox
-        WHERE (status = 'pending' AND available_at <= ?)
-          OR (status = 'delivering' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
-        ORDER BY available_at, created_at
-        FOR UPDATE SKIP LOCKED
-        LIMIT ?
-      )
-      UPDATE artifact_storage_outbox AS outbox SET
-        status = 'delivering', attempts = outbox.attempts + 1,
-        locked_by = ?, lock_expires_at = ?, updated_at = ?
-      FROM claim WHERE outbox.id = claim.id
-      RETURNING outbox.*
-    `).all(timestamp, timestamp, boundedLimit, this.coordinatorInstanceId, lockExpiresAt, timestamp) as Row[];
-    let delivered = 0;
-    let retried = 0;
-    let dead = 0;
-    for (const item of claimed) {
-      try {
-        if (item.operation !== "delete" || item.object_bucket !== this.artifactObjectBucket || typeof item.object_key !== "string") {
-          throw new Error("Artifact outbox command не соответствует configured S3 bucket");
-        }
-        this.artifactObjectStore.delete(
-          item.object_key,
-          typeof item.object_version_id === "string" ? item.object_version_id : null,
-        );
-        const completedAt = nowIso();
-        this.transaction(() => {
-          const completed = this.db.prepare(`
-            UPDATE artifact_storage_outbox SET
-              status = 'delivered', delivered_at = ?, locked_by = NULL,
-              lock_expires_at = NULL, last_error = NULL, updated_at = ?
-            WHERE id = ? AND status = 'delivering' AND locked_by = ?
-          `).run(completedAt, completedAt, String(item.id), this.coordinatorInstanceId);
-          if (Number(completed.changes) !== 1) {
-            throw new Error(`Artifact outbox ${item.id} lease потерян после object delete`);
-          }
-          if (typeof item.artifact_id === "string") {
-            const artifact = this.db.prepare("SELECT run_id, stage_id FROM artifacts WHERE id = ?")
-              .get(item.artifact_id) as Row | undefined;
-            this.db.prepare(`
-              UPDATE artifacts SET storage_state = 'deleted', deleted_at = ?, content_blob = NULL,
-                last_storage_error = NULL
-              WHERE id = ? AND storage_state = 'delete_pending'
-            `).run(completedAt, item.artifact_id);
-            if (artifact) {
-              this.addEvent(String(artifact.run_id), artifact.stage_id == null ? null : String(artifact.stage_id), null, "info", "artifact.deleted", "Истёкший артефакт удалён из object store", {
-                kind: "artifact",
-                artifactId: item.artifact_id,
-                outboxId: item.id,
-              });
-            }
-          }
+    const delivery = deliverArtifactDeletes({
+      db: this.db, store: this.artifactObjectStore, scope: this.artifactObjectScope(),
+      coordinator: this.coordinatorInstanceId, domain: this.residencyDomain,
+      transaction: write => this.transaction(write),
+      deleted: (runId, stageId, artifactId, outboxId) => {
+        this.addEvent(runId, stageId, null, "info", "artifact.deleted", "Истёкший артефакт удалён из object store", {
+          kind: "artifact", artifactId, outboxId,
         });
-        delivered += 1;
-      } catch (error) {
-        const attempts = Number(item.attempts ?? 1);
-        const terminal = attempts >= 10;
-        const failure = (error instanceof Error ? error.message : "S3 delete failed").slice(0, 1_000);
-        const retryAt = new Date(Date.now() + Math.min(3_600, 2 ** Math.min(attempts, 12)) * 1_000).toISOString();
-        this.transaction(() => {
-          this.db.prepare(`
-            UPDATE artifact_storage_outbox SET status = ?, available_at = ?, locked_by = NULL,
-              lock_expires_at = NULL, last_error = ?, updated_at = ?
-            WHERE id = ? AND status = 'delivering' AND locked_by = ?
-          `).run(terminal ? "dead" : "pending", retryAt, failure, nowIso(), String(item.id), this.coordinatorInstanceId);
-          if (terminal && typeof item.artifact_id === "string") {
-            this.db.prepare(`
-              UPDATE artifacts SET storage_state = 'delete_failed', last_storage_error = ?
-              WHERE id = ? AND storage_state = 'delete_pending'
-            `).run(failure, item.artifact_id);
-          }
-        });
-        if (terminal) dead += 1;
-        else retried += 1;
-      }
-    }
-    return { staged, delivered, retried, dead };
+      },
+    }, timestamp, boundedLimit);
+    return { staged, ...delivery };
   }
 
   listApprovalHistory(projectId: string, params: URLSearchParams) {
