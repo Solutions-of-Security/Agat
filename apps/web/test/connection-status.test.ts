@@ -44,6 +44,9 @@ test("a current HTTP catalog requires a matching revision, last sync and unexpir
   }
   const paused:LocalStatus = {...catalog,code:"emergency-deny",catalogExpiresAt:null,lastSyncAt:null};
   assert.equal(checkedStatus(paused,server),paused);
+  const denied:LocalStatus = {...catalog,code:"mcp-http-denied"};
+  assert.equal(checkedStatus(denied,server),denied);
+  assert.throws(()=>checkedStatus(denied,{...server,transport:"wasi"}));
   assert.throws(()=>checkedStatus(expired,{...server,transport:"wasi"}));
 });
 

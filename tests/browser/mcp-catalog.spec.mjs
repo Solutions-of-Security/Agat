@@ -1,36 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { loadConfig } from "../../apps/coordinator/dist/config.js";
-import { AgatStore } from "../../apps/coordinator/dist/database.js";
-import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { encryptCredential } from "../../apps/coordinator/dist/credentials.js";
-import { McpGateway, normalizeCatalogTools } from "../../apps/coordinator/dist/mcp.js";
+import { normalizeCatalogTools } from "../../apps/coordinator/dist/mcp.js";
 import { sandboxSummary } from "../../apps/coordinator/dist/sandbox.js";
-import { CoordinatorTelemetry } from "../../apps/coordinator/dist/telemetry.js";
-
-async function withCatalog(run, { upstream, sandbox } = {}) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "agat-mcp-catalog-"));
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "mcp-browser-only", artifactsDir: directory });
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
-  const origin = "http://127.0.0.1:" + port;
-  const shutdown = new AbortController();
-  const gateway = new McpGateway(store, new CoordinatorTelemetry({ enabled: false, serviceName: "browser", exporterEndpoint: "" }),
-    { enabled: true, requestTimeoutSeconds: 5, maxResponseBytes: 100_000, approvalTtlSeconds: 300 }, upstream, sandbox);
-  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "legacy", deploymentProfile: "single-user",
-    serveWeb: true, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, a2aEnabled: false, sandboxEnabled: false,
-    localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, undefined, gateway, undefined, undefined, shutdown.signal);
-  try {
-    await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
-    await run({ store, origin, gateway });
-  } finally {
-    shutdown.abort();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-}
+import { withCatalog } from "./mcp-fixture.mjs";
 
 function removeLegacyMarker(store, id) {
   const original = store.getMcpServerConnection(id);
@@ -146,6 +118,18 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     await probe.click();
     await expect(status).toHaveText("готов");
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("1");
+    expect(probes).toBe(2);
+    const previous=store.getMcpServerConnection(id).settingsRevision;
+    const pending = page.waitForResponse(response => response.url().endsWith("/"+id+"/sync"));
+    await page.route("**/mcp/servers/"+id+"/sync",async route=>{
+      store.updateMcpServer(id,{transport:"http",endpoint:"https://changed.invalid"});
+      await route.continue();
+    });
+    await probe.click();
+    const rejected=await pending;
+    expect(rejected.request().postDataJSON()).toEqual({expectedTransport:"stdio",expectedSettingsRevision:previous});
+    expect(rejected.status()).toBe(409);
+    await expect(page.locator(".mcp-page__error")).toContainText("Синхронизация отклонена");
     expect(probes).toBe(2);
   }, { sandbox });
 });

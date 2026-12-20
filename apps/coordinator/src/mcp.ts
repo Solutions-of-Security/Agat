@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { assertCatalogText, assertToolName, toolDescription, toolInputSchema } from "./mcp-catalog.js";
+import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
@@ -657,7 +658,10 @@ export class McpGateway {
   async createServer(input: CreateMcpServerInput, projectId: string, actor?: string): Promise<Record<string, unknown>> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
     const created = this.store.createMcpServer(input, projectId, actor);
-    await this.syncServer(String(created.id), projectId).catch(() => undefined);
+    await this.syncServer(String(created.id),projectId,{
+      expectedSettingsRevision:String(created.settingsRevision),
+      expectedPolicyRevision:created.transport === "http" ? input.expectedPolicyRevision : undefined,
+    }).catch(() => undefined);
     return this.store.listMcpServers(projectId).find((server) => server.id === created.id) ?? created;
   }
 
@@ -675,18 +679,28 @@ export class McpGateway {
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
-  private httpDispatch(server: McpServerConnection, callId?: string): HttpDispatch | undefined {
+  private httpDispatch(server: McpServerConnection, callId?: string, expected?: number): HttpDispatch | undefined {
     if (server.transport !== "http") return undefined;
-    const revision = this.store.withMcpHttp(server,undefined,() => {},callId);
+    const revision = this.store.withMcpHttp(server,expected,() => {},callId);
     return start => { this.store.withMcpHttp(server,revision,start,callId); };
   }
 
-  async syncServer(id: string, projectId?: string): Promise<Record<string, unknown> | null> {
+  async syncServer(id: string, projectId?: string, expected?: {
+    expectedPolicyRevision?: number;
+    expectedSettingsRevision: string;
+    expectedTransport?: "http" | "stdio";
+  }, authorize?: (server: McpServerConnection) => void): Promise<Record<string, unknown> | null> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
     const server = this.store.getMcpServerConnection(id, projectId);
     if (!server) return null;
+    authorize?.(server);
     if (!server.enabled) throw new Error("MCP-сервер выключен");
-    const dispatch = this.httpDispatch(server);
+    if (expected && (server.settingsRevision !== expected.expectedSettingsRevision ||
+        (expected.expectedTransport === "http" && server.transport !== "http") ||
+        (expected.expectedTransport === "stdio" && (server.transport === "http" || !isManagedStdio(server.sandbox))))) {
+      throw new TransferPolicyError("mcp",409,"Настройки MCP изменились. Проверьте адрес сервера заново.");
+    }
+    const dispatch = this.httpDispatch(server,undefined,expected?.expectedPolicyRevision);
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {

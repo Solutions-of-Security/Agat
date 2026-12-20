@@ -27,6 +27,15 @@ const labels = {
     next:"Для новых запусков потребуется заново подтвердить получателей.",
     saved:"Разрешение обновлено. Перед новым запуском проверьте получателей.",
   },
+  mcp: {
+    title:"MCP по HTTP",
+    scope:"Агат запрашивает каталоги у серверов проекта. При вызове сервер получает имя инструмента и аргументы. Запросы могут включать служебные заголовки и настроенные реквизиты доступа.",
+    separate:"Для WASI и контейнеров, включая STDIO, действуют отдельные правила. Общий запрет MCP сохраняет приоритет.",
+    deny:"Агат остановит новые запросы по HTTP. Прежние согласования больше не позволят выполнить вызов. Уже переданные данные останутся у получателей.",
+    allow:"Агат сможет автоматически обновить каталоги включённых HTTP-серверов и передавать им вызовы по правилам проекта.",
+    next:"Перед повторным включением проверьте адреса и реквизиты серверов. Для новых вызовов может потребоваться согласование.",
+    saved:"Разрешение обновлено. Настройки серверов сохранены.",
+  },
   push: {
     title:"Уведомления A2A",
     scope:"Агат отправляет получателю подписки статус входящей задачи, его служебное описание, время, идентификаторы задачи и контекста. Текст запроса и результат в уведомление не входят.",
@@ -89,7 +98,7 @@ function PermissionDialog({channel,known,onClose,onChanged,onObserved,minimumRev
   const action = useRef<HTMLButtonElement>(null);
   const reload = useRef<HTMLButtonElement>(null);
   const restore = useRef(false);
-  const request = useCallback(async (prior?: TransferPermission, refresh?: Changed) => {
+  const request = useCallback(async (prior?: TransferPermission, refresh?: Changed, interactiveRead = false) => {
     if (current.current) return;
     const ctrl = new AbortController();
     current.current = ctrl;
@@ -98,7 +107,7 @@ function PermissionDialog({channel,known,onClose,onChanged,onObserved,minimumRev
     setNotice("");
     try {
       if (revision !== activeProjectRevision()) throw new DOMException("Проект изменился","AbortError");
-      const result = await api.transferPermission(channel,ctrl.signal,project,prior);
+      const result = await api.transferPermission(channel,ctrl.signal,project,prior,interactiveRead);
       if (ctrl.signal.aborted) return;
       const verified = checkedPermission(result,known.current.latest);
       if (verified.revision < known.current.minimum) throw new Error("Настройка уже изменилась");
@@ -116,7 +125,8 @@ function PermissionDialog({channel,known,onClose,onChanged,onObserved,minimumRev
       if (prior && status === 409) known.current.minimum = Math.max(known.current.minimum,prior.revision+1);
       onObserved?.(undefined,known.current.minimum);
       setPolicy(undefined);
-      setError(status === 401 || status === 403 ? "Для этой операции нужны права администратора проекта."
+      setError(status === 401 ? "Подтвердите доступ администратора проекта. Выберите «Обновить данные»."
+        : status === 403 ? "Для этой операции нужны права администратора проекта."
         : prior && status === 409 ? "Настройку уже изменили. Обновите данные и проверьте разрешение."
         : prior ? "Не удалось подтвердить изменение. Обновите данные, чтобы узнать результат."
         : "Не удалось проверить разрешение проекта. Обновите данные.");
@@ -185,7 +195,7 @@ function PermissionDialog({channel,known,onClose,onChanged,onObserved,minimumRev
             onClick={() => setConfirm(false)}>Отмена</button>
         </> : <>
           <button type="button" className="button button--secondary" disabled={!!busy} ref={reload}
-            onClick={() => {restore.current=true; void request(undefined,onChanged);}}>Обновить данные</button>
+            onClick={() => {restore.current=true; void request(undefined,onChanged,true);}}>Обновить данные</button>
           {policy?.configurable && onChanged && <button type="button" className="button button--primary"
             ref={action} disabled={!!busy} onClick={() => {restore.current=true; setNotice(""); setConfirm(true);}}>
             {policy.enabled ? "Запретить передачу" : "Разрешить передачу"}

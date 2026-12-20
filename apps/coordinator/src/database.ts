@@ -21,7 +21,7 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
-import { checkTransfer, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
+import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -6018,6 +6018,9 @@ export class AgatStore {
   createMcpServer(input: CreateMcpServerInput, projectId = "default", actor = "system"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     return this.guardedWrite(() => {
+      if ((input.transport ?? "http") === "http" && input.expectedPolicyRevision !== undefined) {
+        checkTransferRevision("mcp",projectPolicy(this,project,"mcp"," FOR NO KEY UPDATE").revision,input.expectedPolicyRevision);
+      }
       const server = this.registerMcpServer(input,project);
       const sandbox = server.sandbox as McpServerConnection["sandbox"];
       this.addEvent(null,null,null,"info","mcp.server.created",`Добавлен MCP-сервер «${server.name}»`,{
@@ -6104,6 +6107,9 @@ export class AgatStore {
       throw new Error("Сверьте описание и схему с исходным определением, затем подтвердите их полноту.");
     }
     const normalized = normalizeMcpServerPatch(input, current);
+    if (normalized.transport === "http" && input.expectedPolicyRevision !== undefined) {
+      checkTransferRevision("mcp",projectPolicy(this,project,"mcp"," FOR NO KEY UPDATE").revision,input.expectedPolicyRevision);
+    }
     if (normalized.credentialId) {
       this.assertMcpCredentialBinding(normalized.credentialId, normalized.namespace, project, normalized.transport !== "http");
     }
@@ -6376,7 +6382,7 @@ export class AgatStore {
     });
   }
 
-  private mcpHttpPermission(project: string) {
+  mcpHttpPermission(project: string) {
     try { return projectPolicy(this,project,"mcp"); }
     catch (error) {
       // Malformed HTTP policy withholds HTTP tools, not local execution.

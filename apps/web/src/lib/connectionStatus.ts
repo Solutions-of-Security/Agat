@@ -5,7 +5,7 @@ const codes = {
   model:[...common,"project-denied","archived","binding-unavailable","key-missing","endpoint-blocked"],
   a2a:[...common,"direct-denied","endpoint-blocked","input-unavailable","oidc-required"],
   mcp:[...common,"catalog-failed","catalog-invalid","catalog-empty","catalog-pending","catalog-expired",
-    "policy-unknown","emergency-deny","sandbox-unavailable"],
+    "policy-unknown","emergency-deny","mcp-http-denied","sandbox-unavailable"],
 } as const;
 
 export type StatusCode = typeof codes[ConnectionKind][number];
@@ -21,7 +21,7 @@ function instant(s: unknown): s is string {
 
 function catalogStatus(data: LocalStatus, transport: string) {
   const {lastSyncAt:sync,catalogExpiresAt:expiry,code} = data;
-  if (transport!=="http") return code!=="catalog-expired" && code!=="catalog-pending";
+  if (transport!=="http") return code!=="catalog-expired" && code!=="catalog-pending" && code!=="mcp-http-denied";
   if (code==="catalog-pending") return sync===null;
   if (code==="catalog-expired") return sync!==null && (!expiry || expiry<=data.checkedAt);
   if (code==="configured" || code==="catalog-empty") return sync!==null && !!expiry && expiry>data.checkedAt;

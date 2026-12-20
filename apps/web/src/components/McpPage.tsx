@@ -1,7 +1,10 @@
 import { mcpStatus as statusCopy } from "../lib/connectionLabels";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { checkedPermission, type TransferPermission } from "../lib/modelTransfer";
+import { subscribeLocalSession } from "../lib/auth";
+import { TransferPermissionButton } from "./ModelTransferPermission";
 
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import type {
   CredentialSummary,
   McpOverview,
@@ -121,11 +124,14 @@ interface McpServerDialogProps {
   busy: boolean;
   error: string | null;
   canManageSandbox: boolean;
+  httpAllowed?: boolean;
+  stalePermission: boolean;
   onClose: () => void;
   onSubmit: (payload: SaveMcpServerRequest) => void;
 }
 
-function McpServerDialog({ open, server, credentials, busy, error, canManageSandbox, onClose, onSubmit }: McpServerDialogProps) {
+function McpServerDialog({ open, server, credentials, busy, error, canManageSandbox, httpAllowed,
+  stalePermission, onClose, onSubmit }: McpServerDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<SaveMcpServerRequest>(emptyServer);
   const [schemaText, setSchemaText] = useState('{"type":"object","properties":{}}');
@@ -150,8 +156,11 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     if (!open && dialog.open) dialog.close();
   }, [open, server]);
 
+  const missingVersion = !!server && !/^[0-9a-f]{64}$/.test(server.settingsRevision ?? "");
+  const blocked = missingVersion || (form.transport === "http" && form.enabled && stalePermission);
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (blocked || busy) return;
     try {
       const payload: SaveMcpServerRequest = {
         ...form,
@@ -331,10 +340,16 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
           {form.transport === "http" ? <label><input type="checkbox" checked={form.allowInsecureHttp} onChange={(event) => setForm((current) => ({ ...current, allowInsecureHttp: event.target.checked }))} /><span><strong>Разрешить HTTP</strong><small>Только для контролируемой локальной сети</small></span></label> : <label><input type="checkbox" checked readOnly /><span><strong>Read-only root</strong><small>Non-root, seccomp и drop ALL capabilities</small></span></label>}
         </div>
         {form.trustAnnotations ? <p className="mcp-trust-warning"><Icon name="warning" size={17} /> {form.transport === "http" ? "Аннотации задаёт MCP-сервер. Включайте доверие только после проверки владельца и транспорта." : "Risk annotation входит в исполняемый profile и фиксируется его SHA-256; изменение требует нового approval."}</p> : null}
+        {missingVersion ? <p className="form-error" role="alert">Не удалось подтвердить версию настроек сервера. Обновите страницу.</p>
+          : form.transport === "http" && form.enabled && <p className="mcp-trust-warning" role="status">
+          {blocked ? "Разрешение изменилось или не подтверждено. Откройте форму заново или выключите сервер."
+            : !httpAllowed ? "Сохранится только настройка. После разрешения доступа Агат сможет автоматически запросить каталог."
+            : "Агат сможет запросить каталог по указанному адресу с выбранными реквизитами."}
+        </p>}
         {validationError || error ? <p className="form-error" role="alert">{validationError || error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy}><Icon name={server ? "check" : "plus"} size={17} />{busy ? "Сохраняем…" : "Сохранить"}</button>
+          <button className="button button--primary" type="submit" disabled={busy || blocked}><Icon name={server ? "check" : "plus"} size={17} />{busy ? "Сохраняем…" : "Сохранить"}</button>
         </div>
       </form>
     </dialog>
@@ -342,19 +357,59 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
 }
 
 interface McpPageProps {
+  projectId: string;
+  canReadConnections: boolean;
+  canManageConnections: boolean;
   mcp: McpOverview;
   credentials: CredentialSummary[];
   onChanged: () => Promise<void>;
   onManageCredentials?: () => void;
-  createRequest: number;
+  createRequest: boolean;
+  onCreateHandled: () => void;
   canPreviewPolicy: boolean;
   canManageMcp: boolean;
   canManageSandbox: boolean;
   canEmergencyDeny: boolean;
 }
 
-export function McpPage({ mcp, credentials, onChanged, onManageCredentials, createRequest,
-  canManageMcp, canManageSandbox, canPreviewPolicy, canEmergencyDeny }: McpPageProps) {
+export function McpPage(props: McpPageProps) {
+  const [previousSession,setPreviousSession] = useState<McpOverview>();
+  useLayoutEffect(() => subscribeLocalSession(() => setPreviousSession(props.mcp)),[props.mcp]);
+  if (props.mcp === previousSession || (props.mcp.httpAccess && props.mcp.httpAccess.projectId !== props.projectId)) {
+    return <main className="main-column section-page mcp-page" id="tools">
+      <p role="alert">Не удалось подтвердить проект. Обновите страницу.</p>
+    </main>;
+  }
+  return <McpProject {...props}/>;
+}
+
+function permissionOf(access: McpOverview["httpAccess"]) {
+  if (!access) return;
+  try { return checkedPermission({enabled:access.enabled,revision:access.revision,configurable:true}); }
+  catch { return undefined; }
+}
+
+function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRequest, onCreateHandled,
+  canReadConnections, canManageConnections, canManageMcp, canManageSandbox, canPreviewPolicy, canEmergencyDeny }: McpPageProps) {
+  const overview = permissionOf(mcp.httpAccess);
+  const [access,setAccess] = useState<{minimum:number; enabled?:boolean}>(
+    () => ({minimum:overview?.revision ?? 0,enabled:overview?.enabled}));
+  const observe = useCallback((policy: TransferPermission | undefined, minimum: number) => {
+    setAccess(previous => {
+      const floor = Math.max(previous.minimum,minimum);
+      if (policy && policy.revision < floor) return previous;
+      if (previous.minimum === floor && previous.enabled === policy?.enabled) return previous;
+      return {minimum:floor,enabled:policy?.enabled};
+    });
+  },[]);
+  useLayoutEffect(() => {
+    const policy = permissionOf(mcp.httpAccess);
+    observe(policy,policy?.revision ?? 0);
+  },[mcp.httpAccess,observe]);
+  const revision = overview && overview.revision === access.minimum && overview.enabled === access.enabled
+    ? overview.revision : undefined;
+  const httpAllowed = revision === undefined ? undefined : access.enabled;
+  const [formRevision,setFormRevision] = useState<number>();
   const recovery = useRecoveryTarget();
   const recoveryTool = recovery.get("tool");
   const recoveryCredential = recovery.get("credentials");
@@ -382,12 +437,17 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
     setPreviewSource("");
   }, [mcp.policy.sha256]);
 
-  useEffect(() => {
-    if (createRequest <= 0 || !canManageMcp) return;
-    setEditing(null);
+  const openEditor = useCallback((server: McpServer | null) => {
+    setFormRevision(revision);
+    setEditing(server);
     setError(null);
     setDialogOpen(true);
-  }, [canManageMcp, createRequest]);
+  },[revision]);
+  useEffect(() => {
+    if (!createRequest) return;
+    onCreateHandled();
+    if (canManageMcp && mcp.enabled) openEditor(null);
+  }, [canManageMcp,createRequest,onCreateHandled,openEditor,mcp.enabled]);
 
   async function run(key: string, action: () => Promise<unknown>) {
     setBusyKey(key);
@@ -401,7 +461,9 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
       // local form but show current settings when the operator reopens it.
       if (key.startsWith("sync:") || key === "save") await onChanged().catch(() => undefined);
       const message = (requestError instanceof Error && requestError.message) || "Операция MCP завершилась ошибкой";
-      if (key.startsWith("sync:")) {
+      if (key.startsWith("sync:") && requestError instanceof ApiError && [403,409].includes(requestError.status)) {
+        setError("Синхронизация отклонена. Проверьте адрес сервера и разрешения проекта.");
+      } else if (key.startsWith("sync:")) {
         const id = key.slice(5);
         setSyncError({ id, updatedAt: mcp.servers.find(server => server.id === id)?.updatedAt, message });
       } else setError(message);
@@ -413,6 +475,10 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
 
   async function save(payload: SaveMcpServerRequest) {
     try {
+      if (payload.transport === "http" && payload.enabled) {
+        if (formRevision === undefined || revision !== formRevision) return;
+        payload = {...payload,expectedPolicyRevision:formRevision};
+      }
       await run("save", () => editing ? api.updateMcpServer(editing.id, payload) : api.createMcpServer(payload));
       setDialogOpen(false);
       setEditing(null);
@@ -509,26 +575,49 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
   }
 
   const tools = mcp.servers.reduce((sum, server) => sum + server.tools.length, 0);
-  const allowed = !mcp.enabled ? 0 : mcp.servers.reduce((sum, server) =>
-    sum + (server.enabled && server.lastError == null ? server.tools.filter((tool) => tool.policy !== "deny").length : 0), 0);
+  const paused = (server: McpServer) => !mcp.enabled || mcp.policy.emergencyDeny.enabled
+    || (server.transport === "http" && !httpAllowed);
+  const allowed = mcp.servers.reduce((sum, server) =>
+    sum + (server.enabled && !paused(server) && server.lastError == null ? server.tools.filter((tool) => tool.policy !== "deny").length : 0), 0);
+
+  async function sync(server: McpServer) {
+    const expectedSettingsRevision = server.settingsRevision;
+    if (paused(server) || !server.enabled || !canManageMcp || busyKey !== null || !expectedSettingsRevision ||
+        !/^[0-9a-f]{64}$/.test(expectedSettingsRevision)) return;
+    if (server.transport === "http") {
+      if (revision === undefined) return;
+      const expected = {expectedPolicyRevision:revision,expectedSettingsRevision};
+      await run(`sync:${server.id}`, () => api.syncMcpServer(server.id,expected));
+    } else if (canManageSandbox && server.managedStdio && !server.requiresToolReview) {
+      await run(`sync:${server.id}`, () => api.syncMcpServer(server.id,{expectedTransport:"stdio",expectedSettingsRevision}));
+    }
+  }
 
   return (
     <main className="main-column section-page mcp-page" id="tools">
       <div className="page-title page-title--section">
-        <div><h1>MCP gateway</h1><p>Единый каталог tools, project policy, approval и защищённый proxy без передачи secrets worker-узлам</p></div>
-        <button className="button button--primary page-title__action page-title__action--always" type="button" disabled={!mcp.enabled || !canManageMcp} onClick={() => { setEditing(null); setError(null); setDialogOpen(true); }}><Icon name="plus" size={17} />MCP-сервер</button>
+        <div><h1>MCP gateway</h1><p>Здесь можно подключить серверы, проверить каталог и настроить доступ к инструментам.</p></div>
+        <div className="mcp-page__actions">
+          {canReadConnections && <TransferPermissionButton channel="mcp" minimumRevision={access.minimum}
+            onObserved={observe} onChanged={canManageConnections ? onChanged : undefined}/>}
+          <button className="button button--primary page-title__action page-title__action--always" type="button"
+            disabled={!mcp.enabled || !canManageMcp} onClick={() => openEditor(null)}><Icon name="plus" size={17} />MCP-сервер</button>
+        </div>
       </div>
-
+      {!httpAllowed && <p className="mcp-banner" role="status">
+        {httpAllowed === false ? "Проект запретил MCP по HTTP. Обновление каталогов и вызовы по HTTP остановлены."
+          : "Разрешение MCP по HTTP не подтверждено. Обновите страницу перед синхронизацией."}
+      </p>}
       <section className="mcp-summary" aria-label="Состояние MCP gateway">
-        <div><strong>{mcp.servers.length}</strong><span>серверов</span></div>
-        <div><strong>{tools}</strong><span>tools в каталогах</span></div>
-        <div><strong>{allowed}</strong><span>выдаются в lease</span></div>
-        <div><strong>{mcp.servers.reduce((sum, server) => sum + server.waitingCalls, 0)}</strong><span>ждут решения</span></div>
+        <div><strong>{mcp.servers.length}</strong><span>Серверы</span></div>
+        <div><strong>{tools}</strong><span>Инструменты в каталогах</span></div>
+        <div><strong>{allowed}</strong><span>Без запрета на вызов</span></div>
+        <div><strong>{mcp.servers.reduce((sum, server) => sum + server.waitingCalls, 0)}</strong><span>Ожидают решения</span></div>
       </section>
 
       {!mcp.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Gateway отключён через AGAT_MCP_ENABLED.</p> : null}
-      {recoveryToolMissing && !recoveryServer ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" onClick={() => { setEditing(null); setDialogOpen(true); }}>Добавить сервер</button> : null}</section> : null}
-      {mcp.sandbox && !mcp.sandbox.available ? <p className="mcp-banner"><Icon name="shield" size={18} />Sandbox недоступен: {mcp.sandbox.reason}. HTTP MCP продолжает работать.</p> : null}
+      {recoveryToolMissing && !recoveryServer ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" disabled={!mcp.enabled} onClick={() => openEditor(null)}>Добавить сервер</button> : null}</section> : null}
+      {mcp.sandbox && !mcp.sandbox.available ? <p className="mcp-banner"><Icon name="shield" size={18} />Изолированная среда недоступна. {mcp.sandbox.reason}</p> : null}
       {mcp.sandbox?.available && !mcp.sandbox.networkPolicyEnforced ? <p className="mcp-banner"><Icon name="warning" size={18} />WASI доступен; OCI tools fail-closed до подтверждения enforcement NetworkPolicy.</p> : null}
       {mcp.policy.emergencyDeny.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Emergency deny включён: {mcp.policy.emergencyDeny.reason}. Новые вызовы запрещены; выполняются: {mcp.policy.emergencyDeny.executingCalls}.</p> : null}
       {error && !dialogOpen ? <button className="connection-toast mcp-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
@@ -561,7 +650,7 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
           <Icon name="plug" size={32} />
           <h2>Подключённых MCP-серверов пока нет</h2>
           <p>Добавьте Streamable HTTP endpoint или admin-managed isolated tool. Новый источник создаётся с deny policy.</p>
-          {canManageMcp ? <button className="button button--primary" type="button" onClick={() => setDialogOpen(true)}><Icon name="plus" size={16} />Добавить сервер</button> : null}
+          {canManageMcp ? <button className="button button--primary" type="button" disabled={!mcp.enabled} onClick={() => openEditor(null)}><Icon name="plus" size={16} />Добавить сервер</button> : null}
         </section>
       ) : (
         <section className="mcp-server-list" aria-label="MCP-серверы">
@@ -573,26 +662,27 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
                   <h2>{server.name}<code>{server.namespace}</code></h2>
                   <p title={server.endpoint}>{server.transport === "http" ? displayEndpoint(server.endpoint) : `${server.transport.toUpperCase()} · ${server.sandbox?.profileSha256?.slice(0, 20) ?? "profile"}`}</p>
                 </div>
-                <span className={`mcp-health ${server.lastError != null ? "mcp-health--error" : server.lastSyncAt ? "mcp-health--ok" : ""}`}>
-                  <i />{!server.enabled ? "выключен" : server.requiresToolReview ? "нужна сверка"
+                <span className={`mcp-health ${!server.enabled || paused(server) ? "" : server.lastError != null ? "mcp-health--error" : server.lastSyncAt ? "mcp-health--ok" : ""}`}>
+                  <i />{!server.enabled ? "выключен" : paused(server) ? "приостановлен" : server.requiresToolReview ? "нужна сверка"
                     : server.lastError != null ? "ошибка" : server.managedStdio && !server.tools.length ? "нужна проверка"
                     : server.lastSyncAt ? "готов" : "не синхронизирован"}
                 </span>
                 <div className="mcp-server__actions">
                   {(server.transport === "http" || (server.managedStdio && canManageSandbox && !server.requiresToolReview)) ? (
                     <button className="button button--secondary" type="button"
-                      disabled={!canManageMcp || busyKey !== null || !server.enabled || !mcp.enabled}
-                      onClick={() => void run(`sync:${server.id}`, () => api.syncMcpServer(server.id)).catch(() => undefined)}>
+                      disabled={!canManageMcp || busyKey !== null || !server.enabled || paused(server)
+                        || !/^[0-9a-f]{64}$/.test(server.settingsRevision ?? "")}
+                      onClick={() => void sync(server).catch(() => undefined)}>
                       <Icon name="repeat" size={14} />{server.managedStdio ? "Проверить STDIO" : "Синхронизировать"}
                     </button>
                   ) : null}
-                  {server.requiresToolReview && server.enabled && canManageSandbox && canManageMcp ? (
+                  {server.requiresToolReview && server.enabled && canManageSandbox && canManageMcp && server.settingsRevision ? (
                     <button className="button button--secondary" type="button" disabled={busyKey !== null || !mcp.enabled}
                       onClick={() => void run("save", () => api.updateMcpServer(server.id, {
                         enabled: false, expectedSettingsRevision: server.settingsRevision,
                       })).catch(() => undefined)}>Отключить</button>
                   ) : null}
-                  <button className="icon-button" type="button" aria-label="Настроить сервер" disabled={!canManageMcp || (server.transport !== "http" && !canManageSandbox)} onClick={() => { setEditing(server); setError(null); setDialogOpen(true); }}><Icon name="dots" /></button>
+                  <button className="icon-button" type="button" aria-label="Настроить сервер" disabled={!canManageMcp || (server.transport !== "http" && !canManageSandbox)} onClick={() => openEditor(server)}><Icon name="dots" /></button>
                   <button className="icon-button icon-button--danger" type="button" aria-label="Удалить сервер" disabled={!canManageMcp || (server.transport !== "http" && !canManageSandbox) || busyKey !== null} onClick={() => void remove(server)}><Icon name="trash" size={17} /></button>
                 </div>
               </header>
@@ -619,7 +709,8 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
                   <div className="mcp-tool" id={`mcp-tool-${server.id}-${tool.publicName}`} tabIndex={-1} key={tool.name}>
                     <div><code>{tool.publicName}</code><p>{tool.nameConflict ? tool.policyReason : tool.title || tool.description || tool.name}</p></div>
                     <span className={`mcp-risk mcp-risk--${tool.risk}`}>{riskCopy[tool.risk]} · {tool.riskTier}</span>
-                    <span className="mcp-tool__decision">{tool.policy} · {tool.requiredApprovals} eyes</span>
+                    <span className="mcp-tool__decision">{paused(server) || !server.enabled ? "приостановлено"
+                      : `${tool.policy} · ${tool.requiredApprovals} eyes`}</span>
                     <select aria-label={`Legacy policy ${tool.publicName}`} value={tool.policyOverride ?? tool.legacyPolicy} disabled={!canManageMcp || busyKey !== null} onChange={(event) => void run(`policy:${server.id}:${tool.name}`, () => api.setMcpToolPolicy(server.id, tool.name, event.target.value as McpToolPolicy)).catch(() => undefined)}>
                       {(Object.keys(policyCopy) as McpToolPolicy[]).map((policy) => <option value={policy} key={policy}>{policyCopy[policy]}</option>)}
                     </select>
@@ -647,7 +738,8 @@ export function McpPage({ mcp, credentials, onChanged, onManageCredentials, crea
         )}
       </section>
 
-      <McpServerDialog open={dialogOpen && canManageMcp} server={editing} credentials={credentials} busy={busyKey === "save"} error={dialogOpen ? error : null} canManageSandbox={canManageSandbox} onClose={() => { setDialogOpen(false); setEditing(null); setError(null); }} onSubmit={(payload) => void save(payload)} />
+      <McpServerDialog open={dialogOpen && canManageMcp} httpAllowed={httpAllowed}
+        stalePermission={revision === undefined || formRevision !== revision} server={editing} credentials={credentials} busy={busyKey === "save"} error={dialogOpen ? error : null} canManageSandbox={canManageSandbox} onClose={() => { setDialogOpen(false); setEditing(null); setError(null); }} onSubmit={(payload) => void save(payload)} />
     </main>
   );
 }

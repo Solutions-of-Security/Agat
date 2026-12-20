@@ -781,6 +781,19 @@
 
 /* MCP gateway */
 .mcp-page { gap: 14px; }
+.mcp-page__actions {
+  display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; flex-shrink: 0; max-width: 100%;
+}
+.mcp-page .mcp-page__actions .button {
+  margin: 0; min-width: 0; height: auto; min-height: 40px; padding: 9px 12px; white-space: normal;
+  overflow-wrap: anywhere; line-height: 1.3;
+}
+.mcp-page__actions svg { flex-shrink: 0; }
+@media (max-width: 760px) {
+  .mcp-page .page-title { flex-wrap: wrap; }
+  .mcp-page__actions { width: 100%; justify-content: flex-start; margin-top: 14px; }
+  .mcp-page__actions .button { flex: 1 1 120px; }
+}
 
 .mcp-summary {
   display: grid;

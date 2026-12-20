@@ -103,6 +103,9 @@ function mcpStatus(store: AgatStore, row: Row, channels: Channels, sandbox: Sand
     if (state.enabled) return "emergency-deny";
   } catch { return "policy-unknown"; }
   if (row.transport==="http") {
+    const permission = store.mcpHttpPermission(String(row.project_id));
+    if (!permission) return "policy-unknown";
+    if (!permission.enabled) return "mcp-http-denied";
     try {
       normalizeMcpServerInput({name:String(row.name),namespace:String(row.namespace),
         endpoint:String(row.endpoint),allowInsecureHttp:Number(row.allow_insecure_http)===1});

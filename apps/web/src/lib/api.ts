@@ -280,14 +280,15 @@ function sessionReadHeaders(): Record<string,string> {
   return token ? {"x-agat-csrf-token":token} : {};
 }
 
-async function transferPermission(channel: PermissionChannel, signal: AbortSignal, project: string, previous?: TransferPermission) {
+async function transferPermission(channel: PermissionChannel, signal: AbortSignal, project: string,
+  previous?: TransferPermission, interactiveRead = false) {
   const checkContext = connectionContext(signal);
   const path = "/connections/" + channel + "-policy";
   const response = await authorizedFetch(path, {
     headers:sessionReadHeaders(),
     ...(previous && {method:"PUT",body:JSON.stringify({enabled:!previous.enabled,revision:previous.revision})}),
     signal, checkContext, attemptTimeoutMs:15_000, redirect:"error", cache:"no-store",
-  }, false, project);
+  }, interactiveRead && !previous, project);
   if (response.status !== 200 || response.headers.get("x-agat-project-id") !== project
       || response.headers.get("content-location") !== API_ROOT + path) {
     void response.body?.cancel().catch(() => {});
@@ -795,8 +796,11 @@ export const api = {
     const query = revision === undefined ? "" : "?expectedRemovalRevision=" + encodeURIComponent(revision);
     return request<void>(`/mcp/servers/${encodeURIComponent(serverId)}${query}`, { method: "DELETE" });
   },
-  syncMcpServer: (serverId: string) =>
-    request<McpServer>(`/mcp/servers/${encodeURIComponent(serverId)}/sync`, { method: "POST" }),
+  syncMcpServer: (serverId: string, expected: {expectedSettingsRevision:string} &
+    ({expectedPolicyRevision:number} | {expectedTransport:"stdio"})) =>
+    request<McpServer>(`/mcp/servers/${encodeURIComponent(serverId)}/sync`, {
+      method:"POST", body:JSON.stringify(expected),
+    }),
   setMcpToolPolicy: (serverId: string, toolName: string, policy: McpToolPolicy) =>
     request<McpServer>(`/mcp/servers/${encodeURIComponent(serverId)}/tools/${encodeURIComponent(toolName)}`, {
       method: "PATCH",

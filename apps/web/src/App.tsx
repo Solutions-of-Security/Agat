@@ -116,7 +116,8 @@ export default function App() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
   const [credentialsDialogOpen, setCredentialsDialogOpen] = useState(false);
-  const [mcpCreateRequest, setMcpCreateRequest] = useState(0);
+  const [mcpCreateRequest, setMcpCreateRequest] = useState<string | null>(null);
+  const consumeMcpRequest = useCallback(() => setMcpCreateRequest(null),[]);
   const [a2aCreateRequest, setA2ACreateRequest] = useState(0);
   const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
@@ -789,7 +790,7 @@ export default function App() {
     ? "agent"
     : activeView === "processes" && canDesign
       ? "process"
-      : activeView === "tools" && canDesign
+      : activeView === "tools" && canDesign && overview.mcp.enabled
         ? "mcp"
         : activeView === "a2a" && canDesign && outboundTaskId === undefined
           ? "a2a"
@@ -800,7 +801,7 @@ export default function App() {
   function triggerPrimaryAction() {
     if (primaryAction === "agent") openAgentDialog();
     else if (primaryAction === "process") openProcessDialog();
-    else if (primaryAction === "mcp") setMcpCreateRequest((value) => value + 1);
+    else if (primaryAction === "mcp") setMcpCreateRequest(currentProjectId);
     else if (primaryAction === "a2a") setA2ACreateRequest((value) => value + 1);
     else if (primaryAction === "run") openRunDialog();
   }
@@ -971,13 +972,19 @@ export default function App() {
           {activeView === "tools" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем MCP gateway</strong></div>}>
               <McpPage
+                key={JSON.stringify([currentProjectId,user.subject,user.authenticationMode,canManageProject,
+                  access.canReadConnections,canDesign,canManageGlobal,access.canPreviewPolicy])}
+                projectId={currentProjectId}
+                canReadConnections={access.canReadConnections}
+                canManageConnections={canManageProject}
                 mcp={overview.mcp}
                 canEmergencyDeny={canManageGlobal}
                 canManageSandbox={canManageGlobal && canDesign}
                 canPreviewPolicy={access.canPreviewPolicy}
                 canManageMcp={canDesign}
                 credentials={overview.credentials}
-                createRequest={mcpCreateRequest}
+                createRequest={mcpCreateRequest===currentProjectId}
+                onCreateHandled={consumeMcpRequest}
                 onChanged={refresh}
                 onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
               />

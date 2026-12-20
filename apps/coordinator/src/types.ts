@@ -840,6 +840,7 @@ export interface McpSandboxProfile {
 export interface McpSandboxSummary extends Omit<McpSandboxProfile, "moduleBase64"> {}
 
 export interface CreateMcpServerInput {
+  expectedPolicyRevision?: number;
   name: string;
   namespace: string;
   transport?: McpTransport;

@@ -900,6 +900,9 @@ test("MCP status distinguishes pending, stale, failed and unreadable catalogs an
   set.run(JSON.stringify({enabled:true,reason:"x".repeat(499)+"\ud83d"}));
   assert.equal(read()?.code,"emergency-deny");
   set.run(saved);
+  setProjectPolicy(store,"default","mcp","admin",{enabled:false,revision:0});
+  assert.equal(read()?.code,"mcp-http-denied");
+  setProjectPolicy(store,"default","mcp","admin",{enabled:true,revision:1});
   save(true);
   assert.equal(read()?.code,"catalog-empty");
   save();
