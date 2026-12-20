@@ -34,7 +34,7 @@ function operation(
 const text = { type: "string" };
 const strings = { type: "array", items: text };
 const publicModelContext = { ...strings, minItems: 1, uniqueItems: true,
-  description: "Confirm that the context is public for this run. List each approved external recipient as connection:<id>:<revision>." };
+  description: "Confirm that the context is public for this run. List each approved external recipient once. For agents use consentReference from the current overview when present, otherwise connection:<id>:<revision>. For processes use externalModels[].reference from the current preflight." };
 const expectedDraftRevision = { ...text, pattern: "^[0-9a-f]{64}$", maxLength: 64,
   description: "Use draftRevision from the process you reviewed. On PROCESS_DRAFT_CONFLICT read the process and review the new draft." };
 const updateProcessBody = {

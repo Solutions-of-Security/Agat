@@ -73,6 +73,8 @@ function modelStatus(store: AgatStore, project: string, row: Row, channels: Chan
   if (label.provider==="a2a" && (!channels.a2aEnabled || !channels.a2aOutboundEnabled ||
       loopback===undefined)) return "channel-disabled";
   if (!label.channelEnabled) return "endpoint-blocked";
+  if ((label.provider==="a2a" || !isLocal(config.endpoint)) && !store.modelConnections.transferPolicy(project).enabled)
+    return "project-denied";
   if (label.provider==="a2a") {
     const peer = registration(store,project,config.model)?.peer;
     if (!peer || !matchesDraft(peer,project,config)) return "binding-unavailable";

@@ -52,6 +52,7 @@ import { checkUnicodeIndex } from "./knowledge-unicode-fixture.js";
 import { checkSelectedCells } from "./knowledge-table-selection-fixtures.js";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionUsage } from "../src/connection-registry.js";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { connectionStatus } from "../src/connection-status.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
 import {
@@ -4405,6 +4406,33 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(afterRevocation.calls.find(call=>"run_id" in call && call.run_id===revoked.id)?.status,"blocked");
       assert.equal(afterRevocation.spentMicros,100);
       assert.equal(afterRevocation.heldMicros,0);
+      const during = submit("Revoked by project while waiting for the Agent Card");
+      let switches = 0;
+      onCard = () => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        setModelPolicy(b,project,"admin",{enabled:false,revision:0});
+        switches = setModelPolicy(b,project,"admin",{enabled:true,revision:1}).revision;
+      });
+      assert.equal((await runServerModel(a))?.reason,"lease.failed");
+      assert.equal(switches,2);
+      assert.equal(sends.length,2);
+      const afterChange = b.modelConnections.summary(project);
+      assert.equal(afterChange.calls.find(call=>"run_id" in call && call.run_id===during.id)?.status,"blocked");
+      assert.equal(afterChange.spentMicros,100);
+      assert.equal(afterChange.heldMicros,0);
+      assert.throws(()=>submit("Obsolete permission"),/получателей/);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.throws(()=>setModelPolicy(a,project,"other",{enabled:false,revision:2}),/Проект недоступен/);
+        assert.throws(()=>a.modelConnections.transferPolicy(project),/Проект недоступен/);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.throws(()=>setModelPolicy(a,project,"admin",{enabled:false,revision:0}),/изменилось/);
+        assert.deepEqual(a.modelConnections.transferPolicy(project),{enabled:true,revision:2,configurable:true});
+        assert.equal(a.modelConnections.runOptions(project)[0]?.consentReference,ref+":policy:2");
+        assert.equal(a.modelConnections.summary(project).audit.filter(r=>r.target==="policy:external-models").length,2);
+      });
     } finally {
       peer.closeAllConnections();
       await new Promise<void>(resolve=>peer.close(()=>resolve()));

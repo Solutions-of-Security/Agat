@@ -12,7 +12,7 @@ Usage:
   agat capabilities
   agat whoami
   agat <resource> <action> [id] [--data JSON|@file|-]
-  agat run --agent ID [--agent ID] --input TEXT|@file [--name NAME] [--public-model-context connection:ID:REVISION]
+  agat run --agent ID [--agent ID] --input TEXT|@file [--name NAME] [--public-model-context REFERENCE]
   agat call <operation> [--data JSON|@file|-]
   agat api <METHOD> </path-relative-to-api/v1> [--data JSON|@file|-]
   agat mcp
@@ -30,6 +30,9 @@ Connection options:
   --admin-token-file PATH  AGAT_ADMIN_TOKEN_FILE, or AGAT_ADMIN_TOKEN (legacy mode)
   --timeout MS           AGAT_CLIENT_TIMEOUT_MS (default: 30000)
   --help, --version
+
+Repeat --public-model-context for each approved external recipient. Use the current
+modelConnections[].consentReference from GET /overview when present, or connection:ID:REVISION.
 
 JSON results go to stdout; errors go to stderr. MCP uses stdout only for the protocol.
 Task starts return IDs immediately. Read status/output with runs get or instances get.

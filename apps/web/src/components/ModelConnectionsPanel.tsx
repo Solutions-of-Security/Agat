@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
 import { ConnectionDirectoryButton } from "./ConnectionDirectory";
+import { ModelPermissionButton } from "./ModelTransferPermission";
 import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
 import { splitSpend, usd } from "./model-cost";
 import { ModelTariffEditor } from "./ModelTariffEditor";
@@ -246,6 +247,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     <div className="connection-bar"><h2 id="connections-title">Подключения проекта</h2>
       <div className="directory-actions">
         {canReadConnections && <ConnectionDirectoryButton/>}
+        {canReadConnections && <ModelPermissionButton onChanged={onChanged}/>}
         <button type="button" className="button button--secondary" disabled={locked || !registry} onClick={()=>{if (!open) chooseProvider(provider);setOpen(!open);setError("");setNotice("");}}>
           {open?"Закрыть форму":"Добавить подключение"}
         </button>

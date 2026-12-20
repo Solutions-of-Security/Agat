@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import pg from "pg";
 
 import { AgatStore } from "../src/database.js";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { encryptCredential } from "../src/credentials.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { DATA_CATEGORIES } from "../src/data-policy.js";
@@ -68,6 +69,7 @@ describe("SQLite to PostgreSQL migration integration", {
           data: { apiKey: "fixture-" + project_id } }, project_id).id);
         const secret_blob = String(source.db.prepare("SELECT secret_blob FROM credentials WHERE id=?").get(credential_id)?.secret_blob);
         byProject.push({ project_id, process_id, credential_id, secret_blob });
+        if (project_id === "names-a") setModelPolicy(source,project_id,"operator",{enabled:false,revision:0});
       }
       const release = getInternalReportPack();
       const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
@@ -282,6 +284,14 @@ describe("SQLite to PostgreSQL migration integration", {
           WHERE p.name = 'Same process' AND c.name = 'Same credentials' ORDER BY p.project_id
         `);
         assert.deepEqual(names.rows, byProject);
+        const permissions = await client.query(`SELECT id,external_models_enabled,external_models_revision FROM projects
+          WHERE id IN ('names-a','names-b') ORDER BY id`);
+        assert.deepEqual(permissions.rows,[
+          {id:"names-a",external_models_enabled:0,external_models_revision:1},
+          {id:"names-b",external_models_enabled:1,external_models_revision:0},
+        ]);
+        const decisions = await client.query(`SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:external-models'`);
+        assert.deepEqual(decisions.rows,[{project_id:"names-a",actor:"operator",action:"deny-external-models",revision:1}]);
         const rows = await client.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM artifacts WHERE content_blob IS NOT NULL");
         assert.equal(Number(rows.rows[0]?.count ?? 0) >= 3, true);
         const tokens = await client.query<{ count: string }>(`

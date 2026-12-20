@@ -397,3 +397,16 @@ test("shutdown releases a browser preconnect while an admitted request still fin
     browser.destroy();
   }
 }));
+
+test("only an admin credential for this project can change its model permission", async () => fixture(async f => {
+  const reader = f.issue(f.owner.principal,{scopes:["read"]});
+  const path = "/connections/model-policy";
+  const change = {revision:0,enabled:false};
+  assert.equal((await f.api(path,reader.token,"alpha")).status,200);
+  assert.equal((await f.api(path,reader.token,"alpha","PUT",change)).status,403);
+  assert.equal((await f.api(path,f.keys[0]!.token,"beta","GET")).status,403);
+  assert.equal((await f.api(path,f.keys[0]!.token,"beta","PUT",change)).status,403);
+  assert.equal((await f.api(path,f.keys[0]!.token,"alpha","PUT",change)).status,200);
+  assert.deepEqual(await (await f.api(path,reader.token,"alpha")).json(),{revision:1,enabled:false,configurable:true});
+  assert.deepEqual(await (await f.api(path,reader.token,"beta")).json(),{revision:0,enabled:true,configurable:true});
+}));

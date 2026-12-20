@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -314,6 +315,11 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   const snapshot = await f.chat.request(f.actor, "GET", direct) as { consentCode: string };
   registry.update("alpha", model.id, { apiKey: "synthetic-rotated", revision: 1 }, "admin");
   await assert.rejects(f.chat.request(f.actor, "POST", direct + "/turns", { ...payload, publicContextCode: snapshot.consentCode }), /изменились/);
+  const later = await f.create({agentId:agent.id});
+  const latest = await f.chat.request(f.actor,"GET",later) as {consentCode:string};
+  setModelPolicy(f.store,"alpha","admin",{enabled:false,revision:0});
+  setModelPolicy(f.store,"alpha","admin",{enabled:true,revision:1});
+  await assert.rejects(f.chat.request(f.actor,"POST",later+"/turns",{...payload,publicContextCode:latest.consentCode}),/изменились/);
   assert.equal(registry.summary("alpha").calls.length, 0);
 });
 

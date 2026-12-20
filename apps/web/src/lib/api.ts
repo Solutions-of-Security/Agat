@@ -8,6 +8,7 @@ import type { SanitizationRequest, SanitizationResult } from "../dataSanitizatio
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
+import { checkedPermission, readPermissionBody, type ModelPermission } from "./modelTransfer";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -272,6 +273,23 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
     throw new ApiError(response.status, "Не удалось получить полный результат сверки");
   }
   return parseResponse<T>(response);
+}
+
+async function modelPermission(signal: AbortSignal, project: string, previous?: ModelPermission) {
+  const checkContext = connectionContext(signal);
+  const path = "/connections/model-policy";
+  const response = await authorizedFetch(path, {
+    ...(previous && {method:"PUT",body:JSON.stringify({enabled:!previous.enabled,revision:previous.revision})}),
+    signal, checkContext, attemptTimeoutMs:15_000, redirect:"error", cache:"no-store",
+  }, false, project);
+  if (response.status !== 200 || response.headers.get("x-agat-project-id") !== project
+      || response.headers.get("content-location") !== API_ROOT + path) {
+    void response.body?.cancel().catch(() => {});
+    throw new ApiError(response.status,"Не удалось проверить разрешение проекта");
+  }
+  const data = await readPermissionBody(response);
+  checkContext();
+  return checkedPermission(data,previous,!!previous);
 }
 
 async function connectionRead<T>(path: string, signal: AbortSignal, matchLocation = false) {
@@ -653,6 +671,7 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
+  modelPermission,
   connectionStatus: (kind: ConnectionKind, id:string, signal:AbortSignal) =>
     connectionRead<LocalStatus>(`/connections/${kind}/${encodeURIComponent(id)}/status`,signal,true),
   connectionUsage: (kind: ConnectionKind, id: string, section: UsageSection, after: string | undefined, signal: AbortSignal) => {

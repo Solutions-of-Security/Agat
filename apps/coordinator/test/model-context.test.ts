@@ -11,6 +11,7 @@ import { checkGenerationUsage, generationBudget, ModelContextError, parseModelJs
 import { runServerModel } from "../src/model-executor.js";
 import { adapters, prepareGeneration, type ProviderConfig } from "../src/model-providers.js";
 import { pinned } from "../src/model-connections.js";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 
 const limits = (limit: ModelContextError["limit"]) => (error: unknown) =>
   error instanceof ModelContextError && error.limit === limit;
@@ -434,4 +435,22 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   assert.equal(blocked.charged_micros, 0);
   assert.deepEqual(blocked.details.reservation,reservation);
   for (const original of summary.calls) assert.deepEqual(original.details.reservation,reservation);
+
+  registry.limits("default",{budgetMicros:100_000,runMicros:8192+128},"owner");
+  const refreshed = registry.resolve("default",c.reference);
+  const selected = store.createRun({name:"Revocation",agentIds:[String(agent.id)],input:"Public text",
+    publicModelContext:[pinned(refreshed)],approvalRequired:false});
+  onLookup = () => {
+    setModelPolicy(store,"default","admin",{enabled:false,revision:0});
+    setModelPolicy(store,"default","admin",{enabled:true,revision:1});
+  };
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(sends,count);
+  const after = registry.summary("default");
+  assert.equal(after.spentMicros,before);
+  assert.equal(after.calls.find(row=>row.run_id===selected.id)?.status,"blocked");
+  onLookup = () => { setModelPolicy(store,"default","admin",{enabled:false,revision:2}); };
+  await assert.rejects(registry.catalog("default",c.id));
+  assert.equal(registry.transferPolicy("default").revision,3);
+  assert.equal(sends,count);
 });

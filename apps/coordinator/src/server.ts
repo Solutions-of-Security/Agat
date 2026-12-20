@@ -80,6 +80,7 @@ import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
+import { modelPolicy, ModelTransferError, setModelPolicy } from "./model-transfer-policy.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { A2AOutboundConflict } from "./database.js";
@@ -2103,6 +2104,16 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (pathname === "/api/v1/connections/model-policy" && (request.method === "GET" || request.method === "PUT")) {
+        const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
+        if (url.searchParams.size) throw new HttpError(400,"Параметры политики берутся из текущего проекта");
+        const policy = request.method === "GET" ? modelPolicy(store,auth.projectId)
+          : setModelPolicy(store,auth.projectId,connectionActor(auth),await readJson<unknown>(request,1024,"unsigned-integer"));
+        response.setHeader("content-location",pathname);
+        response.setHeader("x-agat-project-id",auth.projectId);
+        json(response,200,policy);
+        return;
+      }
       if (pathname === "/api/v1/connections" && request.method === "GET") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const query = connectionQuery(url.searchParams);
@@ -3837,6 +3848,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof ModelReconciliationError) {
         json(response, error.status, {error:error.message,code:"MODEL_RECONCILIATION"});
+        return;
+      }
+      if (error instanceof ModelTransferError) {
+        json(response,error.status,{error:error.message,code:"MODEL_TRANSFER_POLICY"});
         return;
       }
       if (error instanceof ModelRevisionConflict) {

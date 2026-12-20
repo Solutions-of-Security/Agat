@@ -4,6 +4,7 @@ import { AuthenticationError, hasInstallationAdminAccess, type AuthContext } fro
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
 import type { LocalIdentityProvider } from "./local-identities.js";
 import { isBinding, pinned } from "./model-connections.js";
+import { approvedReference } from "./model-transfer-policy.js";
 import { tokensEqual } from "./security.js";
 import {
   createChatSender, digest, record, registerWebhook, splitTelegram, telegramInput,
@@ -106,10 +107,12 @@ export class ChatService {
     const agent = this.store.listAgents(project).find(candidate => candidate.id === id);
     if (!agent) throw new ChatError(404, "Агент не найден");
     const target = isBinding(agent.model) ? this.store.modelConnections.resolve(project, agent.model) : null;
+    const recipient = target && !target.local
+      ? approvedReference(this.store.modelConnections.transferPolicy(project),pinned(target)) : null;
     const definition = digest(JSON.stringify([agent.id, agent.role, agent.systemPrompt, agent.registryPromptVersion,
-      agent.runtime, agent.runtimeConfig, target ? pinned(target) : agent.model]));
+      agent.runtime, agent.runtimeConfig, target ? (recipient ?? pinned(target)) : agent.model]));
     const external = target && !target.local ? target.recipient : null;
-    return { definition, external, recipient: target && !target.local ? pinned(target) : null };
+    return { definition, external, recipient };
   }
 
   private open(actor: Actor, data: Record<string, unknown>) {

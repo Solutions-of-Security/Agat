@@ -4,6 +4,7 @@ import test, { type TestContext } from "node:test";
 import { checkConnectionHistory } from "./helpers/connection-history.js";
 import { connectionPage, connectionQuery, connectionUsage } from "../src/connection-registry.js";
 import { connectionStatus } from "../src/connection-status.js";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
 import { AgatApiClient } from "../src/api-client.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
@@ -854,6 +855,12 @@ test("local model status respects agent pinning, actual draft support and the st
   const binding=store.modelConnections.create("default",{name:"Bound",provider:"a2a",model:remote.id,endpoint,
     upstream:"e".repeat(64),priceMicros:2,budgetMicros:500},"editor");
   const read=(id:string,flags=channels)=>connectionStatus(store,"default",flags,{kind:"model",id},null)?.code;
+  assert.equal(read(binding.id),"configured");
+  setModelPolicy(store,"default","admin",{enabled:false,revision:0});
+  assert.equal(read(binding.id),"project-denied");
+  assert.equal(read(model.id),"project-denied");
+  assert.equal(connectionStatus(store,"default",channels,{kind:"a2a",id:String(remote.id)},null)?.code,"configured");
+  setModelPolicy(store,"default","admin",{enabled:true,revision:1});
   assert.equal(read(binding.id),"configured");
   assert.equal(read(binding.id,{...channels,a2aEnabled:false}),"channel-disabled");
   store.db.prepare("UPDATE a2a_remotes SET card_sha256=? WHERE id=?").run("a".repeat(64),String(remote.id));

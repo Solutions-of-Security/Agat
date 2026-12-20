@@ -1,6 +1,7 @@
 import type { AgatStore } from "./database.js";
 import { MODEL_CALL_TIMEOUT_MS, ModelContextError } from "./model-context.js";
 import { EXECUTOR } from "./model-connections.js";
+import { ModelTransferError } from "./model-transfer-policy.js";
 
 export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
   const lease = store.leaseServerModel();
@@ -25,7 +26,7 @@ export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
   } catch (error) {
     // Cancellation and a lost lease already have an owner. Never re-submit an ambiguous call.
     if (!store.renewLease(EXECUTOR,lease.leaseId)) return null;
-    const message = error instanceof Error && /^(Провайдер |Не[тдп]|Контекст |Подключение |Таймаут |Вызов |Серверная |Адрес |Транспорт )/.test(error.message)
+    const message = error instanceof ModelTransferError || error instanceof Error && /^(Провайдер |Не[тдп]|Контекст |Подключение |Таймаут |Вызов |Серверная |Адрес |Транспорт )/.test(error.message)
       ? error.message : "Сбой серверного вызова модели";
     const result = store.failLease(EXECUTOR,lease.leaseId,message,error instanceof ModelContextError ? error.limit : undefined);
     return { instance: result.processInstanceId, reason: "lease.failed" };
