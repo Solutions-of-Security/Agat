@@ -84,6 +84,7 @@ import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { A2AOutboundConflict } from "./database.js";
+import { DirectMessageError, reviewDirectMessage } from "./a2a-message-review.js";
 import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { connectionStatus } from "./connection-status.js";
 import { reconcileModelCall, ModelReconciliationError } from "./model-reconciliation.js";
@@ -1591,7 +1592,8 @@ export function createCoordinatorServer(
         return;
       }
 
-      const invokeA2ARemoteId = routeParam(pathname, /^\/api\/v1\/a2a\/remotes\/([^/]+)\/message:send$/);
+      const reviewRemoteId = routeParam(pathname, /^\/api\/v1\/a2a\/remotes\/([^/]+)\/message:review$/);
+      const invokeA2ARemoteId = reviewRemoteId ?? routeParam(pathname, /^\/api\/v1\/a2a\/remotes\/([^/]+)\/message:send$/);
       if (request.method === "POST" && invokeA2ARemoteId) {
         if (!config.a2aOutboundEnabled) throw new HttpError(503, "Outbound A2A выключен централизованной конфигурацией");
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
@@ -1599,7 +1601,20 @@ export function createCoordinatorServer(
         const remote = store.getA2ARemoteConnection(invokeA2ARemoteId, auth.projectId, true);
         const remoteAuth = store.getA2ARemoteAuth(invokeA2ARemoteId, auth.projectId);
         if (!remote || !remoteAuth) throw new HttpError(404, "Outbound A2A peer не найден или выключен");
-        const body = await readJson<A2AOutboundInvocationInput>(request, A2A_JSON_LIMIT_BYTES);
+        const input = await readJson<A2AOutboundInvocationInput | {request:A2AOutboundInvocationInput;reviewSha256:string}>(
+          request,A2A_JSON_LIMIT_BYTES,true);
+        if (!input || typeof input!=="object" || Array.isArray(input)) throw new HttpError(400,"Проверьте поручение A2A");
+        // The reviewed envelope has no top-level message. An older server
+        // cannot send it while overlooking a missing or changed review.
+        const reviewed="request" in input || "reviewSha256" in input;
+        if (reviewed && (reviewRemoteId || !("request" in input) || Object.keys(input).length!==2 ||
+            typeof input.reviewSha256!=="string" || !/^[0-9a-f]{64}$/.test(input.reviewSha256))) {
+          throw new HttpError(400,"Проверьте подтверждение передачи A2A");
+        }
+        const body = "request" in input ? input.request : input;
+        if ((reviewed || reviewRemoteId) && (body?.expectedUpdatedAt===undefined || body.expectedPolicyRevision===undefined)) {
+          throw new HttpError(400,"Для сверки нужны версии разрешения и регистрации A2A");
+        }
         checkTransferRevision("agent",revision,body?.expectedPolicyRevision);
         if (body?.expectedUpdatedAt !== undefined && body.expectedUpdatedAt !== remote.updatedAt) {
           throw A2AOutboundConflict.registrationChanged();
@@ -1622,8 +1637,32 @@ export function createCoordinatorServer(
             returnImmediately: normalized.returnImmediately,
           },
           ...(body.metadata ? { metadata: body.metadata } : {}),
+          // Preserve the exact body hash (including the registered tenant) in the receipt.
+          ...(remote.tenant ? {tenant:remote.tenant} : {}),
         };
-        const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
+        // Local credentials participate in the content check only. Never
+        // delegate them to an OAuth endpoint.
+        const bearer = bearerToken(request.headers.authorization);
+        const subjectToken = auth.local ? null : bearer;
+        const admin = request.headers["x-agat-admin-token"];
+        const csrf = request.headers["x-agat-csrf-token"];
+        const summary = reviewDirectMessage(remote,revision,auth,remoteAuth,
+          [bearer,typeof admin==="string" ? admin : null,typeof csrf==="string" ? csrf : null],normalized,outboundRequest);
+        if (reviewRemoteId) {
+          store.checkA2ATransfer(remote,"agent",revision);
+          if (remoteAuth.mode==="oauth2_token_exchange" && !subjectToken) throw new HttpError(403,"Для делегирования нужен вход через OIDC");
+          response.setHeader("content-location",pathname);
+          response.setHeader("x-agat-project-id",auth.projectId);
+          response.setHeader("cache-control","no-store");
+          json(response,200,summary);
+          return;
+        }
+        if (!reviewed && summary.files.some(file=>file.inspection==="opaque")) {
+          throw new DirectMessageError(409,"A2A_FILE_REVIEW_REQUIRED","Подтвердите точный состав вложений. Автоматическая проверка их формата недоступна.");
+        }
+        if ("request" in input && input.reviewSha256!==summary.reviewSha256) {
+          throw new DirectMessageError(409,"A2A_REVIEW_CHANGED","Поручение или получатель изменились. Проверьте передачу заново.");
+        }
         let localId: string | undefined;
         let handedOff = false;
         try {
@@ -1636,7 +1675,10 @@ export function createCoordinatorServer(
                 localId = store.reserveDirectA2A(remote,outboundRequest,{subject:auth.subject,display:auth.username},
                   remoteAuth.mode === "oauth2_token_exchange",revision);
               },
-              dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,start,remote),
+              dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,()=>{
+                requestAuthorizationGuards.get(request)?.();
+                start();
+              },remote),
               // The OAuth exchange has a distinct HTTP request.
               onRequestCreated:()=>{ handedOff = true; },
             });
@@ -3903,7 +3945,7 @@ export function createCoordinatorServer(
         json(response, error.status, {error:error.message,code:"MODEL_RECONCILIATION"});
         return;
       }
-      if (error instanceof TransferPolicyError) {
+      if (error instanceof TransferPolicyError || error instanceof DirectMessageError) {
         json(response,error.status,{error:error.message,code:error.code});
         return;
       }

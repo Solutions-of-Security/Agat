@@ -585,6 +585,136 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(requests,0);
   });
 
+  it("reviews the exact direct A2A payload locally and checks it again before handoff",async ()=>{
+    const store=createStore();
+    const bodies:Buffer[]=[];
+    const peer=http.createServer(async (req,res)=>{
+      const chunks:Buffer[]=[];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const raw=Buffer.concat(chunks);
+      bodies.push(raw);
+      const {contextId}=JSON.parse(raw.toString("utf8")).message;
+      res.writeHead(200,{"content-type":"application/a2a+json"});
+      res.end(JSON.stringify({message:{messageId:"result",contextId,role:"ROLE_AGENT",parts:[{text:"ok"}]}}));
+    });
+    servers.push(peer);
+    const origin="http://127.0.0.1:"+await listen(peer);
+    const card={name:"Review",description:"Fixture",agentCardUrl:origin+"/card",interfaceUrl:origin+"/agent",
+      protocolVersion:"1.0",tenant:"team",skillName:"Check",skillId:"check",
+      inputModes:["text/plain","application/json","text/csv","image/png","application/ld+json","application/x-ndjson"],outputModes:["text/plain"],
+      capabilities:{streaming:false,pushNotifications:false},cardSha256:"d".repeat(64)};
+    const key="controlled-peer-value";
+    const id=String(store.createA2ARemote({agentCardUrl:card.agentCardUrl,allowFileArtifacts:true,
+      auth:{mode:"bearer",bearerToken:key}},card).id);
+    const remote=store.getA2ARemoteConnection(id)!;
+    const adminToken="70561eb0-609a-4dac-ab1b-89ce1c6ba2eb";
+    const coordinator=createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port:0,adminToken,
+      authMode:"legacy",oidcEnabled:false,temporalEnabled:false,serveWeb:false,mcpEnabled:false,
+      a2aEnabled:true,a2aOutboundEnabled:true,a2aAllowLoopbackOutbound:true,a2aOutboundTimeoutSeconds:2},store);
+    servers.push(coordinator);
+    const api="http://127.0.0.1:"+await listen(coordinator);
+    const path="/api/v1/a2a/remotes/"+id+"/message:";
+    const send=(data:unknown,action="send")=>fetch(api+path+action,{method:"POST",
+      headers:{"content-type":"application/json","x-agat-admin-token":adminToken},body:typeof data==="string" ? data : JSON.stringify(data)});
+    const digest=(value:string|Buffer)=>createHash("sha256").update(value).digest("hex");
+    const file=(data:string)=>({mediaType:"text/csv",filename:"draft.csv",raw:Buffer.from(data).toString("base64")});
+    const message={messageId:"review-local",role:"ROLE_USER",parts:[
+      {text:"Сверка сводки"},{data:{nested:["data-text",10]}},file("x,y")]};
+    const data={expectedUpdatedAt:remote.updatedAt,expectedPolicyRevision:0,message,
+      configuration:{acceptedOutputModes:["text/plain"],returnImmediately:true,historyLength:1},metadata:{note:"meta-text"}};
+    const preview=await send(data,"review");
+    assert.equal(preview.status,200);
+    assert.equal(preview.headers.get("content-location"),path+"review");
+    assert.equal(preview.headers.get("x-agat-project-id"),"default");
+    assert.equal(preview.headers.get("cache-control"),"no-store");
+    const raw=await preview.text();
+    assert.doesNotMatch(raw,/Сверка сводки|data-text|meta-text|draft\.csv|controlled-peer|eCx5/);
+    const summary=JSON.parse(raw);
+    assert.equal(summary.projectId,"default");
+    assert.equal(summary.remoteId,id);
+    assert.equal(summary.interfaceUrl,card.interfaceUrl);
+    assert.equal(summary.tenant,card.tenant);
+    assert.equal(summary.skillId,card.skillId);
+    assert.equal(summary.partCount,3);
+    assert.equal(summary.dataPartCount,1);
+    assert.equal(summary.hasMetadata,true);
+    assert.deepEqual(summary.files,[{mediaType:"text/csv",bytes:3,sha256:digest("x,y"),inspection:"utf8"}]);
+    assert.match(summary.reviewSha256,/^[a-f0-9]{64}$/);
+    const request={...data,message:{...message,contextId:summary.contextId}};
+    const submit=(payload:unknown)=>send({request:payload,reviewSha256:summary.reviewSha256});
+    for (const payload of [
+      {...request,message:{...request.message,parts:[{text:"replaced"},...message.parts.slice(1)]}},
+      {...request,message:{...request.message,parts:[...message.parts.slice(0,2),file("x,z")]}},
+      {...request,message:{...request.message,contextId:"different"}},
+      {...request,configuration:{...data.configuration,historyLength:0}},
+      {...request,metadata:{note:"new"}},
+    ]) {
+      const conflict=await submit(payload);
+      assert.equal(conflict.status,409);
+      assert.equal((await conflict.json() as {code:string}).code,"A2A_REVIEW_CHANGED");
+    }
+    for (const invalid of [{request},{reviewSha256:summary.reviewSha256}, {request,reviewSha256:summary.reviewSha256,message},
+        {reviewSha256:"bad",request},'{"message":{},"message":{}}']) {
+      assert.equal((await send(invalid)).status,400);
+    }
+    assert.equal((await send({message},"review")).status,400);
+    for (const change of [
+      {message:{...message,contextId:adminToken}},
+      {message:{...message,parts:[{text:"внутренний"},{text:"план"}]}},
+      {message:{...message,parts:[{...file(""),raw:"//4="}]}},
+      {message:{...message,parts:[{...file('{"pass\\u0077ord":"example"}'),mediaType:"application/ld+json"}]}},
+      {message:{...message,parts:[{...file('{"x":42}\n{"password":"example"}'),mediaType:"application/x-ndjson"}]}},
+      {message:{...message,parts:[{...file('{"x":'),mediaType:"application/ld+json"}]}},
+      {message:{...message,parts:[{text:"alice@"},{text:"example.org"}]}},
+      {message:{...message,parts:[{data:{nested:[{password:"example"}]}}]}},
+      {metadata:{nested:[{note:"внутренний план"}]}},
+      {message:{...message,parts:[file("name,email\nA,alice@example.org")]}},
+      {message:{...message,parts:[{text:"sample "+key}]}},
+    ]) for (const action of ["review","send"]) {
+      const denied=await send({...data,...change},action);
+      const text=await denied.text();
+      assert.equal(denied.status,403,text);
+      assert.equal(JSON.parse(text).code,"A2A_DATA_POLICY");
+      assert.doesNotMatch(text,/controlled-peer|password|alice|внутренний план/);
+    }
+    const binary={...file("sample"),mediaType:"image/png",filename:"image.png"};
+    const opaque={...data,message:{...message,messageId:"image-review",parts:[binary]}};
+    const unchecked=await send(opaque,"review");
+    assert.equal(unchecked.status,200);
+    const imageReview=await unchecked.json() as {files:Array<{inspection:string}>;contextId:string;reviewSha256:string};
+    assert.equal(imageReview.files[0]?.inspection,"opaque");
+    const required=await send(opaque);
+    assert.equal(required.status,409);
+    assert.equal((await required.json() as {code:string}).code,"A2A_FILE_REVIEW_REQUIRED");
+    assert.equal(bodies.length,0);
+    assert.equal(store.listRecentA2AOutboundTasks().length,0);
+    const ok=await submit(request);
+    assert.equal(ok.status,200,await ok.text());
+    assert.equal(bodies.length,1);
+    assert.equal(digest(bodies[0]!),summary.bodySha256);
+    assert.equal(Buffer.byteLength(bodies[0]!),summary.byteLength);
+    const sent=bodies[0]!.toString("utf8");
+    assert.ok(sent.length<summary.byteLength);
+    assert.equal(JSON.parse(sent).tenant,"team");
+    assert.doesNotMatch(sent,/reviewSha256|expectedPolicyRevision|expectedUpdatedAt/);
+    assert.equal(store.db.prepare("SELECT request_sha256 FROM a2a_outbound_tasks WHERE remote_id=?").get(id)?.request_sha256,summary.bodySha256);
+    assert.equal((await submit(request)).status,409);
+    const sendImage=(part:typeof binary)=>send({reviewSha256:imageReview.reviewSha256,
+      request:{...opaque,message:{...opaque.message,contextId:imageReview.contextId,parts:[part]}}});
+    assert.equal((await sendImage({...binary,raw:file("changed").raw})).status,409);
+    assert.equal(bodies.length,1);
+    assert.equal((await sendImage(binary)).status,200);
+    assert.equal(JSON.parse(bodies[1]!.toString("utf8")).message.parts[0].raw,binary.raw);
+    store.updateA2ARemote(id,{name:"Изменённый агент"});
+    const changed=await submit({...request,expectedUpdatedAt:store.getA2ARemoteConnection(id)!.updatedAt});
+    assert.equal(changed.status,409);
+    assert.equal((await changed.json() as {code:string}).code,"A2A_REVIEW_CHANGED");
+    setProjectPolicy(store,"default","agent","admin",{enabled:false,revision:0});
+    assert.equal((await send(data,"review")).status,403);
+    assert.equal((await submit(request)).status,403);
+    assert.equal(bodies.length,2);
+  });
+
   it("records direct sends before HTTP and never repeats a message after a lost or invalid response", async () => {
     const store = createStore();
     const observed: unknown[] = [];
@@ -1058,6 +1188,26 @@ describe("A2A 1.4 interoperability", () => {
       method, headers:{authorization:adminAuthorization,"content-type":"application/json"},
       ...(data === undefined ? {} : {body:JSON.stringify(data)}),
     });
+    const directPath="/"+delegatedRemote.id+"/message:";
+    const proposed={expectedUpdatedAt:delegated.updatedAt,expectedPolicyRevision:0,
+      message:{messageId:"delegated-preview",role:"ROLE_USER",parts:[{text:"public note"}]}};
+    const preview=await invoke(directPath+"review","POST",proposed);
+    assert.equal(preview.status,200);
+    const {contextId,reviewSha256}=await preview.json() as {contextId:string;reviewSha256:string};
+    const request={...proposed,message:{...proposed.message,contextId}};
+    const anotherActor=await fetch(remotesUrl+directPath+"send",{method:"POST",
+      headers:{authorization:designerAuthorization,"content-type":"application/json"},body:JSON.stringify({request,reviewSha256})});
+    assert.equal(anotherActor.status,409);
+    assert.equal((await anotherActor.json() as {code:string}).code,"A2A_REVIEW_CHANGED");
+    assert.equal((await invoke(directPath+"send","POST",{request:{...request,metadata:{x:"changed"}},reviewSha256})).status,409);
+    for (const value of [adminAuthorization.slice(7),delegatedAuth.clientSecret]) {
+      const rejected=await invoke(directPath+"send","POST",{...request,metadata:{x:value}});
+      assert.equal(rejected.status,403);
+      assert.equal((await rejected.json() as {code:string}).code,"A2A_DATA_POLICY");
+    }
+    assert.equal(tokenExchangeRequests,0);
+    assert.equal(peerRequests,0);
+    assert.equal(store.listRecentA2AOutboundTasks().length,1);
     const taskPath = "/" + delegatedRemote.id + "/outbound-tasks/" + existing.id;
     const send = () => invoke("/" + delegatedRemote.id + "/message:send","POST",{
       message:{messageId:"direct",role:"ROLE_USER",parts:[{text:"sample"}]},

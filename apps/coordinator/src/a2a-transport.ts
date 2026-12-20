@@ -422,6 +422,11 @@ export async function outboundAuthorization(
   return `Bearer ${token.access_token}`;
 }
 
+// Use the same serialization for a direct message review and the HTTP body.
+export function a2aRequestBody(remote: A2ARemoteConnection, body: Record<string, unknown>) {
+  return JSON.stringify(remote.tenant ? { ...body, tenant: remote.tenant } : body);
+}
+
 export async function invokeA2ARemote(
   remote: A2ARemoteConnection,
   auth: A2ARemoteAuthMaterial,
@@ -435,7 +440,7 @@ export async function invokeA2ARemote(
   const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange, controls.dispatch);
   if (auth.mode === "oauth2_token_exchange") controls.afterExchange?.();
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
-  const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
+  const effectiveBody = body ? a2aRequestBody(remote,body) : null;
   const poll = operation.startsWith("tasks/") && !operation.endsWith(":cancel");
   const response = await a2aHttpRequest(`${remote.interfaceUrl}/${tenantPrefix}${operation}`, {
     omitTaskHistory: poll && controls.omitTaskHistory,
@@ -446,7 +451,7 @@ export async function invokeA2ARemote(
       ...(effectiveBody ? { "content-type": A2A_MEDIA_TYPE } : {}),
       ...(authorization ? { authorization } : {}),
     },
-    ...(effectiveBody ? { body: JSON.stringify(effectiveBody) } : {}),
+    ...(effectiveBody ? { body: effectiveBody } : {}),
   }, { ...policy, maxResponseBytes: Math.min(policy.maxResponseBytes, remote.maxResponseBytes) });
   return parseJsonObject(response, `Outbound A2A ${operation}`);
 }
