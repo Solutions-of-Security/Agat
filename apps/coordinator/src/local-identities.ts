@@ -81,6 +81,8 @@ export class LocalIdentityProvider {
           project_id TEXT NOT NULL REFERENCES projects(id), subject TEXT NOT NULL REFERENCES local_principals(subject),
           UNIQUE(provider, installation_id, external_user_id, project_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_local_telegram_page
+          ON local_channel_bindings(project_id, installation_id, id) WHERE provider = 'telegram';
       `);
       if (!version) db.prepare("INSERT INTO local_identity_schema(id, version) VALUES (1, 1)").run();
     });
@@ -362,6 +364,21 @@ export class LocalIdentityProvider {
     return this.db.prepare("SELECT * FROM local_channel_bindings WHERE project_id = ? ORDER BY id").all(projectId).map(row => ({
       id: String(row.id), provider: String(row.provider), installationId: String(row.installation_id), externalUserId: String(row.external_user_id), projectId: String(row.project_id), subject: String(row.subject) }));
   }
+  personalTelegramBindings(projectId: string, installationId: string, subject: string) {
+    return this.db.prepare(`SELECT id, external_user_id FROM local_channel_bindings
+      WHERE project_id = ? AND provider = 'telegram' AND installation_id = ? AND subject = ?
+      ORDER BY id`).all(projectId, installationId, subject).flatMap(row =>
+        telegramUserId(row.external_user_id) ? [{ id: String(row.id), externalUserId: row.external_user_id }] : []);
+  }
+  telegramBindingPage(projectId: string, installationId: string, after: string) {
+    const rows = this.db.prepare(`SELECT id, external_user_id, subject FROM local_channel_bindings
+      WHERE project_id = ? AND provider = 'telegram' AND installation_id = ? AND id > ?
+      ORDER BY id LIMIT 51`).all(projectId, installationId, after);
+    const bindings = rows.slice(0, 50).map(row => ({
+      id: String(row.id), externalUserId: String(row.external_user_id), subject: String(row.subject),
+    }));
+    return { projectId, installationId, bindings, next: rows.length > 50 ? bindings[49]!.id : null };
+  }
   createBinding(input: Omit<ChannelBinding, "id">, reauthorize?: () => void): ChannelBinding {
     return this.transaction(() => {
       reauthorize?.();
@@ -385,10 +402,13 @@ export class LocalIdentityProvider {
       return binding;
     });
   }
-  deleteBinding(id: string, projectId: string, reauthorize?: () => void): boolean {
+  deleteBinding(id: string, projectId: string, reauthorize?: () => void, telegramInstallation?: string): boolean {
     return this.transaction(() => {
       reauthorize?.();
-      const result = this.db.prepare("DELETE FROM local_channel_bindings WHERE id = ? AND project_id = ?").run(id, projectId);
+      const result = telegramInstallation === undefined
+        ? this.db.prepare("DELETE FROM local_channel_bindings WHERE id = ? AND project_id = ?").run(id, projectId)
+        : this.db.prepare(`DELETE FROM local_channel_bindings WHERE id = ? AND project_id = ?
+            AND provider = 'telegram' AND installation_id = ?`).run(id, projectId, telegramInstallation);
       if (result.changes) this.audit("identity.binding.deleted", { bindingId: id, projectId });
       return Boolean(result.changes);
     });

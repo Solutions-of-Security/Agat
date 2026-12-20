@@ -914,10 +914,11 @@ export class ChatService {
       const bot = this.config.telegram;
       return { enabled: this.config.enabled, callback: this.config.callback?.project === actor.projectId,
         ...(bot?.project === actor.projectId && hasInstallationAdminAccess(actor) && { telegramAdmin: true }),
+        ...(bot?.project === actor.projectId && actor.roles.has("admin") && actor.scopes?.has("admin")
+          && { telegramBindingAdmin: { installationId: bot.installation, projectId: actor.projectId } }),
         telegram: bot?.project === actor.projectId && telegramState(this.db, bot).enabled ? {
           installationId: bot.installation,
-          bindings: this.auth.listBindings(actor.projectId).filter(b => b.provider === "telegram" &&
-            b.installationId === bot.installation && b.subject === actor.subject && telegramUserId(b.externalUserId)).map(b => ({ id: b.id, externalUserId: b.externalUserId })),
+          bindings: this.auth.personalTelegramBindings(actor.projectId, bot.installation, actor.subject),
         } : null };
     }
     if (method === "POST" && (action === "telegram/control" || action === "telegram/disable" || action === "telegram/enable")) {

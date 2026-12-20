@@ -206,6 +206,20 @@ class HttpError extends Error {
   }
 }
 
+const channelBindingId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function bindingQuery(params: URLSearchParams, list: boolean) {
+  if (!params.size) return undefined;
+  const installationId = params.get("telegram");
+  const after = params.get("after");
+  if (!installationId || !/^[1-9]\d{0,19}$/.test(installationId)
+    || (after !== null && (!list || !channelBindingId.test(after)))
+    || params.size !== (after === null ? 1 : 2)) {
+    throw new HttpError(400, "Укажите идентификатор бота и при чтении списка необязательный курсор after");
+  }
+  return { installationId, after: after ?? "" };
+}
+
 function json(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -1427,16 +1441,26 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const id = routeParam(pathname, /^\/api\/v1\/auth\/channel-bindings\/([^/]+)$/);
         const collection = pathname === "/api/v1/auth/channel-bindings";
-        const reauthorize = requestAuthorizationGuards.get(request);
+        const query = bindingQuery(url.searchParams, request.method === "GET" && collection);
+        const reauthorize = () => {
+          requestAuthorizationGuards.get(request)?.();
+          if (query) {
+            const bot = config.chat?.enabled && config.chat.telegram;
+            if (!bot || bot.project !== auth.projectId || bot.installation !== query.installationId) {
+              throw new HttpError(409, "Установка Telegram изменилась. Обновите настройки диалогов.");
+            }
+          }
+        };
         if (request.method === "GET" && collection) {
-          const bindings = store.chatRead(() => {
-            reauthorize?.();
-            if (request.headers["x-agat-csrf-token"] !== undefined) {
+          const page = store.chatRead(() => {
+            reauthorize();
+            if (query || request.headers["x-agat-csrf-token"] !== undefined) {
               requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Обновите страницу.");
             }
-            return localIdentities.listBindings(auth.projectId);
+            return query ? localIdentities.telegramBindingPage(auth.projectId, query.installationId, query.after)
+              : { bindings: localIdentities.listBindings(auth.projectId) };
           });
-          json(response, 200, { bindings });
+          json(response, 200, page);
         } else if (request.method === "POST" && collection) {
           const body = await readJson<Omit<ChannelBinding, "id" | "projectId"> & { projectId?: string }>(request, 4096, true);
           if (!body || typeof body !== "object" || Array.isArray(body)
@@ -1445,11 +1469,15 @@ export function createCoordinatorServer(
             throw new HttpError(400, "Некорректные параметры привязки");
           }
           if (body.projectId !== undefined && body.projectId !== auth.projectId) throw new HttpError(403, "Проект привязки не совпадает с активным");
+          if (query && (body.provider !== "telegram" || body.installationId !== query.installationId || body.projectId !== auth.projectId)) {
+            throw new HttpError(409, "Проверьте проект и установку Telegram");
+          }
           json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }, reauthorize));
         } else if (request.method === "DELETE" && id) {
           if (await readText(request, 4096)) throw new HttpError(400, "Удаление привязки не принимает тело запроса");
-          if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
-            || !localIdentities.deleteBinding(id, auth.projectId, reauthorize)) throw new HttpError(404, "Привязка не найдена");
+          if (!channelBindingId.test(id) || !localIdentities.deleteBinding(id, auth.projectId, reauthorize, query?.installationId)) {
+            throw new HttpError(404, "Привязка не найдена");
+          }
           store.enforceRunIdentities();
           noContent(response);
         } else throw new HttpError(405, "Метод привязки не поддерживается");
