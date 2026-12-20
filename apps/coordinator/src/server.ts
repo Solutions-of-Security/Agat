@@ -1412,9 +1412,8 @@ export function createCoordinatorServer(
           }
           input = {turnId: turns[0]};
         }
-        if (request.method === "GET" && pathname.startsWith("/api/v1/chat/run-subscriptions/") &&
-            request.headers["x-agat-csrf-token"] !== undefined) {
-          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте уведомления заново.");
+        if (request.method === "GET" && request.headers["x-agat-csrf-token"] !== undefined) {
+          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Обновите страницу.");
         }
         json(response, 200, await chat.request(auth, request.method ?? "", pathname, input,
           telegramAdmin ? requestAuthorizationGuards.get(request) : undefined));

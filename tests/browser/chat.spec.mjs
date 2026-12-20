@@ -12,7 +12,7 @@ import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 
-async function withChat(page, scenario, expectedError, external = false, channel) {
+async function withChat(page, scenario, expectedError, external = false, channel, scopes) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", event => {
@@ -28,6 +28,11 @@ async function withChat(page, scenario, expectedError, external = false, channel
   store.leaseServerModel = () => null;
   const identities = new LocalIdentityProvider(store.db, origin);
   const owner = identities.bootstrap("chat-owner");
+  if (channel === "telegram") store.createProject({ id: "other", name: "Другой проект" });
+  const login = scopes ? identities.issueCredential(owner.principal.subject, {
+    label: "Chat test", application: "agat-web", purpose: "personal", roles: ["admin"], projectIds: ["*"],
+    scopes, expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  }) : owner;
   const telegram = channel === "telegram" ? {
     project: "default", installation: "123456", token: "fixture", secret: "synthetic-in-process-only",
   } : undefined;
@@ -57,17 +62,19 @@ async function withChat(page, scenario, expectedError, external = false, channel
   try {
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
     await page.goto(origin + "/#runs");
-    await page.getByLabel("Персональный ключ", { exact: true }).fill(owner.token);
+    await page.getByLabel("Персональный ключ", { exact: true }).fill(login.token);
     await page.getByRole("button", { name: "Войти", exact: true }).click();
     await expect(page).toHaveTitle(/Агат|Agat/i);
     await expect(page).toHaveURL(/#runs/);
     await expect(page.getByRole("heading", { name: "Запуски", level: 1, exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Диалоги", exact: true }).click();
     const box = page.getByRole("dialog", { name: "Диалоги" });
-    await box.getByLabel("Агент диалога").selectOption(agent.id);
-    if (binding) await box.getByLabel("Где вести диалог").selectOption(binding.id);
-    if (channel === "https") await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
-    await box.getByRole("button", { name: binding ? "Подключить Telegram" : "Начать диалог" }).click();
+    if (!scopes || scopes.includes("run")) {
+      await page.getByRole("button", { name: "Диалоги", exact: true }).click();
+      await box.getByLabel("Агент диалога").selectOption(agent.id);
+      if (binding) await box.getByLabel("Где вести диалог").selectOption(binding.id);
+      if (channel === "https") await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
+      await box.getByRole("button", { name: binding ? "Подключить Telegram" : "Начать диалог" }).click();
+    }
     await scenario({ box, store, worker, identities, binding, telegram, pump, chat, owner, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
       send: box.getByRole("button", { name: "Отправить", exact: true }),
       retry: box.getByRole("button", { name: "Повторить отправку", exact: true }),
@@ -891,4 +898,222 @@ test("an emptied older attention page does not claim that all deliveries are res
     await section.getByRole("button", { name: "Новее" }).click();
     await expect(section.getByRole("listitem")).toHaveCount(50);
   });
+});
+
+async function openBotControl(page, box) {
+  await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+  await box.getByRole("button", { name: "Управление Telegram" }).click();
+  const panel = page.getByRole("dialog", { name: "Управление Telegram" });
+  await expect(panel.getByText("Бот 123456", { exact: true })).toBeVisible();
+  return panel;
+}
+
+test("the Telegram administrator sees the project and can close the right conversations while preserving history", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store, telegram, worker, identities }) => {
+    await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+    const local = new ChatService(store, identities, { enabled: true, telegram }, async () => { throw new Error(); });
+    try {
+      local.receiveTelegram(telegram.secret, { update_id: 123, message: {
+        date: Math.floor(Date.now() / 1000) + 2, message_id: 177, text: "Сохраните мой ответ",
+        from: { id: 23456, is_bot: false }, chat: { type: "private", id: 23456 },
+      } });
+    } finally { local.stop(); }
+    const lease = store.leaseNext(worker.id);
+    expect(lease).toBeTruthy();
+    const requests = [];
+    page.on("request", request => {
+      if (request.url().includes("/chat/telegram/")) requests.push(request.url().split("/").at(-1));
+    });
+    const panel = await openBotControl(page, box);
+    await expect(panel.getByText("Проект default", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Открыто диалогов — 1", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Включён", { exact: true })).toBeVisible();
+    expect(await panel.evaluate(d => d.scrollWidth <= d.clientWidth + 1)).toBeTruthy();
+    await expect(panel).not.toContainText(telegram.secret);
+    await page.screenshot({ path: testInfo.outputPath("telegram-control.png"), animations: "disabled" });
+    const disable = panel.getByRole("button", { name: "Отключить в Агате" });
+    await disable.click();
+    const question = page.getByRole("dialog", { name: "Отключить Telegram?" });
+    await expect(question).toContainText("123456 · default");
+    await expect(question).toContainText("Открыто диалогов — 1");
+    await page.keyboard.press("Escape");
+    await expect(question).not.toBeVisible();
+    await expect(panel).toBeVisible();
+    expect(requests.every(action => action === "control")).toBeTruthy();
+    await disable.click();
+    const confirm = question.getByRole("button", { name: "Отключить и закрыть диалоги" });
+    await confirm.evaluate(button => { button.click(); button.click(); });
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    await expect(panel).toContainText("Закрыто диалогов — 1");
+    expect(store.db.prepare("SELECT closed FROM chat_sessions WHERE binding IS NOT NULL").get().closed).toBe(1);
+    expect(requests.filter(action => action === "disable")).toHaveLength(1);
+    await page.keyboard.press("Escape");
+    await expect(panel).not.toBeVisible();
+    await expect(box).toBeVisible();
+    await expect(box.getByRole("combobox", { name: "Диалог", exact: true }).locator("option:checked")).toContainText("закрыт");
+    const entry = box.getByRole("button", { name: "Управление Telegram" });
+    await expect(entry).toBeFocused();
+    await expect(box.getByRole("log")).toContainText("Сохраните мой ответ");
+    await expect(box.getByRole("log")).toContainText("В работе");
+    store.completeLease(worker.id, lease.leaseId, "Сохранённый ответ после отключения");
+    await expect(box.getByRole("log")).toContainText("Сохранённый ответ после отключения");
+    await entry.click();
+    await panel.getByRole("button", { name: "Включить в Агате" }).click();
+    await page.getByRole("dialog", { name: "Включить Telegram?" })
+      .getByRole("button", { name: "Разрешить новые диалоги" }).click();
+    await expect(panel.getByText("Включён", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Открыто диалогов — 0")).toBeVisible();
+    await panel.getByRole("button", { name: "Закрыть управление Telegram" }).click();
+    await expect(box.getByRole("button", { name: "Управление Telegram" })).toBeVisible();
+    await box.getByRole("combobox", { name: "Диалог", exact: true }).selectOption("");
+    await expect(box.getByLabel("Где вести диалог")).toBeVisible();
+    expect(requests.filter(action => action !== "control")).toEqual(["disable", "enable"]);
+  }, undefined, false, "telegram");
+});
+
+test("a missing Telegram change receipt triggers a state check without a second write", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    let writes = 0;
+    await page.route("**/chat/telegram/disable", async route => {
+      writes++;
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.fulfill({ response, json: { enabled: false, closedConversations: 1, installationId: "987654" } });
+    });
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    await page.getByRole("dialog", { name: "Отключить Telegram?" })
+      .getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Нет подтверждения операции");
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    await panel.getByRole("button", { name: "Обновить состояние" }).click();
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    expect(writes).toBe(1);
+  }, undefined, false, "telegram");
+});
+
+test("a Telegram confirmation cannot apply after the dialog set changes", async ({ page }) => {
+  await withChat(page, async ({ box, store }) => {
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    const question = page.getByRole("dialog", { name: "Отключить Telegram?" });
+    await expect(question).toBeVisible();
+    store.db.exec("UPDATE chat_sessions SET closed = 1 WHERE binding IS NOT NULL");
+    await question.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Настройки или диалоги изменились");
+    await expect(panel.getByText("Включён", { exact: true })).toBeVisible();
+    await expect(panel.getByText("Открыто диалогов — 0")).toBeVisible();
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_telegram_controls").get().n).toBe(0);
+  }, /server responded with a status of 409/, false, "telegram");
+});
+
+test("only installation administrators can manage Telegram, including those without the run scope", async ({ page }) => {
+  await withChat(page, async ({ store }) => {
+    const entry = page.getByRole("button", { name: "Управление Telegram" });
+    await expect(entry).toBeVisible();
+    await expect(page.getByRole("button", { name: "Диалоги", exact: true })).toHaveCount(0);
+    await entry.click();
+    const panel = page.getByRole("dialog", { name: "Управление Telegram" });
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    await page.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions").get().n).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(entry).toBeFocused();
+  }, undefined, false, "telegram", ["read", "admin"]);
+});
+
+test("a chat key without admin scope only offers the active Telegram conversation", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Управление Telegram" })).toHaveCount(0);
+  }, undefined, false, "telegram", ["read", "run"]);
+});
+
+test("a failed settings refresh blocks sending, keeps the draft and recovers a conversation outside the list", async ({ page }) => {
+  await withChat(page, async ({ box, text, send, runs }) => {
+    await expect(box.getByText(/Пишите боту в личном чате/)).toBeVisible();
+    const select = box.getByRole("combobox", { name: "Диалог", exact: true });
+    await select.selectOption("");
+    await box.getByRole("button", { name: "Начать диалог" }).click();
+    await text.fill("Черновик без отправки");
+    await expect(send).toBeEnabled();
+    const selected = await select.inputValue();
+    const entry = box.getByRole("button", { name: "Управление Telegram" });
+    await entry.click();
+    const panel = page.getByRole("dialog", { name: "Управление Telegram" });
+    await expect(panel.getByText("Бот 123456", { exact: true })).toBeVisible();
+    await page.route("**/chat/config", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await panel.getByRole("button", { name: "Закрыть управление Telegram" }).click();
+    const recover = box.getByRole("button", { name: "Обновить настройки диалогов" });
+    await expect(recover).toBeFocused();
+    await expect(send).toBeDisabled();
+    await expect(text).toHaveValue("Черновик без отправки");
+    await page.route("**/chat/conversations", route => route.fulfill({ json: { conversations: [] } }), { times: 1 });
+    await recover.click();
+    await expect(entry).toBeFocused();
+    await expect(select).toHaveValue(selected);
+    await expect(select.locator("option:checked")).toContainText("вне списка");
+    await expect(send).toBeEnabled();
+    await expect(text).toHaveValue("Черновик без отправки");
+    expect(runs()).toBe(0);
+    await expect(box).toContainText("Скопируйте черновик перед сменой диалога");
+    await select.selectOption("");
+    await expect(box.getByRole("button", { name: "Начать диалог" })).toBeEnabled();
+  }, /server responded with a status of 503/, false, "telegram");
+});
+
+test("a replacement browser session rejects an open Telegram confirmation and the old tab's settings read", async ({ page }) => {
+  await withChat(page, async ({ box, owner, store }) => {
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    const question = page.getByRole("dialog", { name: "Отключить Telegram?" });
+    await expect(question).toBeVisible();
+    const login = await page.context().request.post(new URL("/api/v1/auth/local/login", page.url()).href,
+      { data: { token: owner.token }, headers: { origin: new URL(page.url()).origin } });
+    expect(login.status()).toBe(200);
+    const refusal = page.waitForResponse("**/chat/telegram/disable");
+    await question.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    expect((await refusal).status()).toBe(403);
+    await expect(panel).toContainText("Не удалось получить состояние бота");
+    await expect(panel.getByRole("button", { name: "Отключить в Агате" })).toHaveCount(0);
+    const settings = page.waitForResponse("**/chat/config");
+    await panel.getByRole("button", { name: "Закрыть управление Telegram" }).click();
+    expect((await settings).status()).toBe(403);
+    await expect(box).toContainText("Не удалось загрузить настройки");
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_telegram_controls").get().n).toBe(0);
+  }, /server responded with a status of 403/, false, "telegram");
+});
+
+test("a lost Telegram operation response is never resent and the panel rereads local state", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    let writes = 0;
+    await page.route("**/chat/telegram/disable", async route => {
+      writes++;
+      expect((await route.fetch()).status()).toBe(200);
+      await route.abort("failed");
+    });
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    await page.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Нет подтверждения операции");
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    expect(writes).toBe(1);
+  }, /net::ERR_FAILED/, false, "telegram");
+});
+
+test("a project change dismisses the Telegram confirmation without changing the original project", async ({ page }) => {
+  await withChat(page, async ({ box, store }) => {
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    const question = page.getByRole("dialog", { name: "Отключить Telegram?" });
+    await expect(question).toBeVisible();
+    await page.getByLabel("Активный проект").selectOption("other", { force: true });
+    await expect(question).toHaveCount(0);
+    await expect(panel).toHaveCount(0);
+    await expect(box).toHaveCount(0);
+    await expect(page.getByLabel("Активный проект")).toHaveValue("other");
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_telegram_controls").get().n).toBe(0);
+    expect(store.db.prepare("SELECT closed FROM chat_sessions WHERE binding IS NOT NULL").get().closed).toBe(0);
+  }, undefined, false, "telegram");
 });

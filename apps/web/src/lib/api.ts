@@ -520,7 +520,17 @@ function deliveryPath(target: DeliveryTarget) {
 export const api = {
   reviewLaunch,
   packReleaseSession,
-  chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`, init, false),
+  chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`,
+    (init.method ?? "GET") === "GET"
+      ? { ...init, headers: sessionReadHeaders() }
+      : init, false),
+  telegramControl: async (action: "control" | "disable" | "enable", init: RequestOptions) => {
+    const response = await authorizedFetch(`/chat/telegram/${action}`, {
+      ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000,
+    }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   runSubscription: async (runId: string, action: "read" | "subscribe" | "disable", init: RequestOptions) => {
     const path = `/chat/run-subscriptions/${encodeURIComponent(runId)}` + (action === "disable" ? "/disable" : "");
     const response = await authorizedFetch(path, { ...init, headers: sessionReadHeaders(), method: action === "read" ? "GET" : "POST",

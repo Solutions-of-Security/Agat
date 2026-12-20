@@ -13,6 +13,7 @@ import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
 
 const ReportSetupDialog = lazy(() => import("./ReportSetupDialog").then(module => ({ default: module.ReportSetupDialog })));
 const ReportLaunchDialog = lazy(() => import("./ReportLaunchDialog").then(module => ({ default: module.ReportLaunchDialog })));
+const TelegramAdminEntry = lazy(() => import("./TelegramControl").then(module => ({ default: module.TelegramAdminEntry })));
 const ChatDialog = lazy(() => import("./ChatDialog").then(module => ({ default: module.ChatDialog })));
 
 interface RunsPageProps {
@@ -31,7 +32,7 @@ interface RunsPageProps {
   onOpenLinkedForm?: () => void;
   onStartProcess?: (process: ProcessDefinition) => void;
   canSaveReportFacts?: boolean;
-  access: RoleCapabilities;
+  access: RoleCapabilities & { canManageGlobal?: boolean };
   onReportRun?: (runId: string) => Promise<void>;
   onSelect: (runId: string) => void;
   onBack: () => void;
@@ -157,7 +158,8 @@ export function RunsPage({
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-  const chatEnabled = canCreateRuns && mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
+  const chatAvailable = mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
+  const chatEnabled = canCreateRuns && chatAvailable;
 
   return (
     <main className={`main-column section-page runs-page${detailOpen ? " is-detail-open" : ""}`} id={mode}>
@@ -173,6 +175,8 @@ export function RunsPage({
             <PublishedFormPicker processes={overview.processes} busy={busy} onChoose={onStartProcess} />}
           {mode === "runs" && overview.counts.publishedProcesses > 0 && <button className="button button--secondary"
             type="button" onClick={() => setLookup(true)}>Найти событие</button>}
+          {chatAvailable && !canCreateRuns && access.canManageGlobal &&
+            <Suspense fallback={null}><TelegramAdminEntry key={projectId} /></Suspense>}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
           {canCreateRuns && mode === "runs" ? (
             <button className="button button--primary page-title__action" type="button" onClick={onCreate}>
