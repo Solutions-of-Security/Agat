@@ -1117,3 +1117,187 @@ test("a project change dismisses the Telegram confirmation without changing the 
     expect(store.db.prepare("SELECT closed FROM chat_sessions WHERE binding IS NOT NULL").get().closed).toBe(0);
   }, undefined, false, "telegram");
 });
+
+async function mockTelegramRegistration(page, configuration, reply) {
+  const reads = [];
+  const changes = [];
+  await page.route("**/chat/telegram/check", async route => {
+    const body = route.request().postDataJSON();
+    expect(Object.keys(body)).toEqual(["controlVersion"]);
+    expect(body.controlVersion).toMatch(/^[1-9]\d+\.[a-f0-9]{64}$/);
+    const snapshot = { ...body, installationId: "123456", webhookVersion: (reads.length + 1).toString(16).padStart(64, "f"), configuration,
+      pendingUpdateCount: 17, lastErrorAt: 1700000000, lastSynchronizationErrorAt: null };
+    reads.push(snapshot);
+    await route.fulfill({ json: { ...snapshot, url: "hidden-address", last_error_message: "hidden-error" } });
+  });
+  await page.route(/\/chat\/telegram\/(register|unregister)$/, async route => {
+    const operation = route.request().url().split("/").at(-1);
+    const remove = operation === "unregister";
+    const { controlVersion, webhookVersion, installationId } = reads.at(-1);
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ controlVersion, webhookVersion, ...(remove && { confirmRemove: true }) });
+    changes.push(operation);
+    const receipt = { installationId, controlVersion, webhookVersion, registered: !remove, ...(remove && { removed: true }) };
+    if (reply) return reply(route, receipt);
+    await route.fulfill({ json: receipt });
+  });
+  return { reads, changes };
+}
+
+test("Telegram registration requires an explicit current check and confirmation", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box }) => {
+    const { reads, changes } = await mockTelegramRegistration(page, "absent");
+    const panel = await openBotControl(page, box);
+    const registration = panel.getByRole("region", { name: "Регистрация в Telegram" });
+    const register = registration.getByRole("button", { name: "Зарегистрировать" });
+    await expect(register).toHaveCount(0);
+    expect(reads).toHaveLength(0);
+    await registration.getByRole("button", { name: "Проверить в Telegram" }).click();
+    await expect(registration.getByText("Бот не зарегистрирован", { exact: true })).toBeFocused();
+    await expect(registration).toContainText("17");
+    await expect(registration).toContainText("2023");
+    await expect(registration).toContainText("Нет сведений");
+    await expect(panel).not.toContainText("hidden-");
+    await expect(panel).not.toContainText(reads[0].webhookVersion);
+    expect(await panel.evaluate(d => d.scrollWidth <= d.clientWidth + 1)).toBeTruthy();
+    await expect(registration.getByRole("button", { name: "Снять регистрацию" })).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("telegram-registration.png"), animations: "disabled" });
+    const question = page.getByRole("dialog", { name: "Настроить приём из Telegram?" });
+    await register.click();
+    await expect(question).toContainText("123456 · default");
+    await expect(question).toContainText("Обновлений в очереди — 17");
+    await page.keyboard.press("Escape");
+    await expect(question).toHaveCount(0);
+    expect(changes).toHaveLength(0);
+    await register.click();
+    const confirm = question.getByRole("button", { name: "Применить настройки" });
+    await confirm.evaluate(button => { button.click(); button.click(); });
+    await expect(panel.getByText(/Telegram подтвердил регистрацию/)).toBeFocused();
+    await expect(register).toHaveCount(0);
+    expect(reads).toHaveLength(1);
+    expect(changes).toEqual(["register"]);
+  }, undefined, false, "telegram");
+});
+
+test("Telegram removal needs local disable followed by a new check and an explicit confirmation", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    const { reads, changes } = await mockTelegramRegistration(page, "other-settings");
+    const panel = await openBotControl(page, box);
+    const inspect = panel.getByRole("button", { name: "Проверить в Telegram" });
+    const remove = panel.getByRole("button", { name: "Снять регистрацию", exact: true });
+    await inspect.click();
+    await expect(panel).toContainText("Адрес совпадает, параметры отличаются");
+    await expect(panel).toContainText("сначала отключите бота");
+    await expect(remove).toHaveCount(0);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    await page.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    await expect(panel).not.toContainText("параметры отличаются");
+    await expect(remove).toHaveCount(0);
+    expect(reads).toHaveLength(1);
+    await inspect.click();
+    await remove.click();
+    const question = page.getByRole("dialog", { name: "Снять регистрацию в Telegram?" });
+    await expect(question).toContainText("Очередь обновлений у Telegram сохранится");
+    await question.getByRole("button", { name: "Снять регистрацию", exact: true }).click();
+    await expect(panel).toContainText("Telegram подтвердил снятие регистрации");
+    await expect(remove).toHaveCount(0);
+    expect(changes).toEqual(["unregister"]);
+    expect(reads).toHaveLength(2);
+    expect(reads[1].controlVersion).not.toBe(reads[0].controlVersion);
+    expect(reads[1].webhookVersion).not.toBe(reads[0].webhookVersion);
+  }, undefined, false, "telegram");
+});
+
+test("a Telegram webhook on another address offers neither replacement nor removal", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    const { changes } = await mockTelegramRegistration(page, "other-address");
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Проверить в Telegram" }).click();
+    await expect(panel).toContainText("Бот зарегистрирован на другой адрес");
+    await expect(panel.getByRole("region", { name: "Регистрация в Telegram" }).getByRole("button")).toHaveCount(1);
+    await expect(panel).not.toContainText("hidden-");
+    expect(changes).toHaveLength(0);
+  }, undefined, false, "telegram");
+});
+
+for (const operation of ["register", "unregister"]) for (const outcome of ["lost", "unrelated", "stale"]) {
+  test("Telegram " + operation + " requests a new review when the receipt is " + outcome, async ({ page }) => {
+    await withChat(page, async ({ box }) => {
+      const { reads, changes } = await mockTelegramRegistration(page, "matches", (route, receipt) =>
+        outcome === "lost" ? route.abort("failed") : outcome === "stale"
+          ? route.fulfill({ status: 409, json: { error: "hidden-detail" } })
+          : route.fulfill({ json: { ...receipt, webhookVersion: "0".repeat(64) } }));
+      const panel = await openBotControl(page, box);
+      const removal = operation === "unregister";
+      if (removal) {
+        await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+        await page.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+        await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+      }
+      await panel.getByRole("button", { name: "Проверить в Telegram" }).click();
+      const change = panel.getByRole("button", { name: removal ? "Снять регистрацию" : "Обновить регистрацию" });
+      await change.click();
+      await page.getByRole("dialog", { name: removal ? "Снять регистрацию в Telegram?" : "Настроить приём из Telegram?" })
+        .getByRole("button", { name: removal ? "Снять регистрацию" : "Применить настройки" }).click();
+      await expect(panel.getByRole("alert")).toContainText(outcome === "stale" ? "Регистрация не подтверждена" : "Нет подтверждения");
+      await expect(panel).not.toContainText("hidden-");
+      await expect(panel.getByRole("button", { name: "Проверить в Telegram" })).toBeEnabled();
+      await expect(change).toHaveCount(0);
+      expect(reads).toHaveLength(1);
+      expect(changes).toEqual([operation]);
+    }, /net::ERR_FAILED|server responded with a status of 409/, false, "telegram");
+  });
+}
+
+test("a busy or shared Telegram installation prevents changes and reopening the panel discards the review", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    const { reads, changes } = await mockTelegramRegistration(page, "matches");
+    let busy = true;
+    await page.route("**/chat/telegram/control", async route => {
+      const response = await route.fetch();
+      const local = await response.json();
+      await route.fulfill({ response, json: { ...local, ...(busy ? { webhookBusy: true } : { webhookShared: true }) } });
+    });
+    const panel = await openBotControl(page, box);
+    const inspect = panel.getByRole("button", { name: "Проверить в Telegram" });
+    await expect(inspect).toBeDisabled();
+    busy = false;
+    await panel.getByRole("button", { name: "Обновить состояние" }).click();
+    await expect(panel).toContainText("другом проекте");
+    await inspect.click();
+    await expect(panel).toContainText("Адрес и параметры совпадают");
+    await expect(panel.getByRole("button", { name: "Обновить регистрацию" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await openBotControl(page, box);
+    await expect(panel).not.toContainText("Адрес и параметры совпадают");
+    expect(reads).toHaveLength(1);
+    expect(changes).toHaveLength(0);
+  }, undefined, false, "telegram");
+});
+
+test("a confirmed Telegram registration survives a failed local refresh and warns about a stopped bot", async ({ page }) => {
+  await withChat(page, async ({ box }) => {
+    const { reads, changes } = await mockTelegramRegistration(page, "absent");
+    const panel = await openBotControl(page, box);
+    await panel.getByRole("button", { name: "Отключить в Агате" }).click();
+    await page.getByRole("button", { name: "Отключить и закрыть диалоги" }).click();
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    await panel.getByRole("button", { name: "Проверить в Telegram" }).click();
+    await panel.getByRole("button", { name: "Зарегистрировать" }).click();
+    const question = page.getByRole("dialog", { name: "Настроить приём из Telegram?" });
+    await expect(question).toContainText("останется отключённым");
+    await page.route("**/chat/telegram/control", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await question.getByRole("button", { name: "Применить настройки" }).click();
+    await expect(panel.getByRole("alert")).toContainText("Не удалось получить состояние бота в Агате");
+    const receipt = panel.getByText(/Telegram подтвердил регистрацию/);
+    await expect(receipt).toBeFocused();
+    await expect(receipt).toContainText("сначала включите бота в Агате");
+    await expect(panel.getByRole("button", { name: "Зарегистрировать" })).toHaveCount(0);
+    await panel.getByRole("button", { name: "Обновить состояние" }).click();
+    await expect(panel.getByText("Отключён", { exact: true })).toBeVisible();
+    await expect(receipt).toBeVisible();
+    expect(reads).toHaveLength(1);
+    expect(changes).toEqual(["register"]);
+  }, /server responded with a status of 503/, false, "telegram");
+});

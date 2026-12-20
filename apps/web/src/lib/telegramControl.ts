@@ -37,3 +37,51 @@ export async function readTelegramChange(response: Response, preview: TelegramCo
     throw new Error("Не удалось проверить результат операции с Telegram");
   }
 }
+
+const states = ["absent", "matches", "other-settings", "other-address"] as const;
+export interface TelegramWebhook {
+  configuration: typeof states[number];
+  webhookVersion: string;
+  controlVersion: string;
+  installationId: string;
+  pendingUpdateCount: number;
+  lastErrorAt: number | null;
+  lastSynchronizationErrorAt: number | null;
+}
+
+type WebhookAction = "register" | "unregister";
+
+function unixTime(value: unknown): value is number | null {
+  return value === null || (count(value) && value <= 253402300799);
+}
+
+export async function readWebhook(response: Response, preview: TelegramControlState): Promise<TelegramWebhook> {
+  const result = await chatJson(response);
+  if (!object(result)) throw new Error("Нет сведений о регистрации Telegram");
+  const configuration = states.find(value => value === result.configuration);
+  if (!configuration || result.installationId !== preview.installationId ||
+      result.controlVersion !== preview.controlVersion ||
+      typeof result.webhookVersion !== "string" || !/^[0-9a-f]{64}$/.test(result.webhookVersion) ||
+      !count(result.pendingUpdateCount) || !unixTime(result.lastErrorAt) || !unixTime(result.lastSynchronizationErrorAt)) {
+    throw new Error("Не удалось проверить ответ о регистрации Telegram");
+  }
+  return { installationId: preview.installationId, controlVersion: preview.controlVersion,
+    webhookVersion: result.webhookVersion, configuration, pendingUpdateCount: result.pendingUpdateCount,
+    lastErrorAt: result.lastErrorAt, lastSynchronizationErrorAt: result.lastSynchronizationErrorAt };
+}
+
+export function mayChangeWebhook(preview: TelegramControlState, review: TelegramWebhook, operation: WebhookAction) {
+  return preview.installationId === review.installationId && preview.controlVersion === review.controlVersion &&
+    !preview.webhookBusy && !preview.webhookShared && review.configuration !== "other-address" &&
+    (operation === "register" || (!preview.enabled && review.configuration !== "absent"));
+}
+
+export async function readWebhookChange(response: Response, review: TelegramWebhook, operation: WebhookAction) {
+  const result = await chatJson(response);
+  const register = operation === "register";
+  if (!object(result) || result.installationId !== review.installationId ||
+      result.controlVersion !== review.controlVersion || result.webhookVersion !== review.webhookVersion ||
+      result.registered !== register || (register ? result.removed !== undefined : result.removed !== true)) {
+    throw new Error("Результат изменения регистрации Telegram не подтверждён");
+  }
+}

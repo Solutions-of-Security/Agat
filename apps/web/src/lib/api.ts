@@ -524,7 +524,7 @@ export const api = {
     (init.method ?? "GET") === "GET"
       ? { ...init, headers: sessionReadHeaders() }
       : init, false),
-  telegramControl: async (action: "control" | "disable" | "enable", init: RequestOptions) => {
+  telegramControl: async (action: "control" | "disable" | "enable" | "check" | "register" | "unregister", init: RequestOptions) => {
     const response = await authorizedFetch(`/chat/telegram/${action}`, {
       ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000,
     }, false);

@@ -54,3 +54,40 @@
   .telegram-control__actions .button { width: 100%; min-height: 44px; }
   .chat-dialog__manage { min-height: 44px; }
 }
+
+.telegram-control__webhook {
+  display: grid;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.telegram-control__inspect, .telegram-control__webhook dl > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.telegram-control__webhook h3 {
+  color: var(--text);
+  font-size: 16px;
+}
+.telegram-control__configuration { font-weight: 600; color: var(--text); }
+.telegram-control__webhook dl {
+  background: var(--surface-soft);
+  border-radius: var(--radius);
+  margin: 0;
+  padding: 12px 16px;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.telegram-control__webhook dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+@media (max-width: 600px) {
+  .telegram-control__inspect .button { width: 100%; min-height: 44px; }
+  .telegram-control__webhook dl > div { align-items: flex-start; flex-direction: column; gap: 2px; }
+}
