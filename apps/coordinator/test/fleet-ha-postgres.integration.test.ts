@@ -3304,6 +3304,91 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes credential deletion with draft creation and compensation changes across replicas", () => {
+    const project = "undo-key-" + randomUUID().slice(0, 8);
+    const credentialsKey = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-undo-key-"));
+    const open = (suffix: string) => new AgatStore(":postgresql:", { ...storeOptions(project + suffix, dir), credentialsKey });
+    const first = open("-a"), second = open("-b");
+    const prepare = first.db.prepare.bind(first.db);
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const key = (name: string) => ({ name, type: "api_key" as const, data: { apiKey: "fixture" } });
+      const id = String(first.createCredential(key("Write"), project).id);
+      const before = first.createCredential(key("Undo"), project);
+      const undoId = String(before.id);
+      const position = { x: 0, y: 0 };
+      const graph = (reverse?: string) => {
+        const nodes = [
+          { id: "start", type: "start" as const, name: "Start", position, config: {} },
+          { id: "write", type: "http" as const, name: "Orders", position, config: {
+            method: "POST" as const, url: "https://orders.invalid", headers: {}, body: "{}", timeoutSeconds: 10, credentialId: id,
+            ...(reverse && { compensation: { method: "POST" as const, url: "https://orders.invalid/undo", headers: {},
+              body: "{}", timeoutSeconds: 10, credentialId: reverse } }),
+          } },
+          { id: "end", type: "end" as const, name: "End", position, config: {} },
+        ];
+        return { nodes, edges: nodes.slice(1).map(({ id }, n) => ({
+          id: "e" + n, source: nodes[n]!.id, target: id, branch: "default" as const,
+        })) };
+      };
+      const compete = (operation: () => unknown) => assert.throws(() => second.atomic(() => {
+        second.db.exec("SET LOCAL lock_timeout = '200ms'");
+        operation();
+      }), (error: unknown) => (error as { code?: string }).code === "55P03");
+      const name = "Orders";
+      let attachments = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("INSERT INTO processes(")) {
+          attachments++;
+          compete(() => second.deleteCredential(id, project));
+        }
+        return prepare(sql);
+      };
+      const processId = String(first.createProcess({ name, graph: graph() }, project).id);
+      first.db.prepare = prepare;
+      assert.equal(attachments, 1);
+      assert.throws(() => second.deleteCredential(id, project), /используются в процессе/);
+      first.updateCredential(undoId, { ...key("Undo"), data: { apiKey: "fixture-two" } }, project);
+      assert.throws(() => second.deleteCredential(undoId, project,
+        { expectedUpdatedAt: String(before.updatedAt) }), /изменились/);
+      first.db.prepare = sql => {
+        if (/UPDATE processes\s+SET name/.test(sql)) {
+          attachments++;
+          compete(() => second.deleteCredential(undoId, project));
+        }
+        return prepare(sql);
+      };
+      assert.ok(first.updateProcess(processId, { name, graph: graph(undoId) }, project));
+      first.db.prepare = prepare;
+      assert.equal(attachments, 2);
+      assert.throws(() => second.deleteCredential(undoId, project), /используются в процессе/);
+      first.publishProcess(processId, project);
+      first.updateProcess(processId, { name, graph: graph() }, project);
+      assert.throws(() => second.deleteCredential(undoId, project), /опубликованной версии/);
+      const removed = String(first.createCredential(key("Replacement"), project).id);
+      const bind = () => second.updateProcess(processId, { name, graph: graph(removed) }, project);
+      let attempts = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("DELETE FROM credentials WHERE id")) {
+          attempts++;
+          compete(bind);
+        }
+        return prepare(sql);
+      };
+      assert.equal(first.deleteCredential(removed, project), true);
+      assert.equal(attempts, 1);
+      assert.throws(bind, /compensation credentials/);
+      assert.ok(second.publishProcess(processId, project));
+    } finally {
+      first.db.prepare = prepare;
+      first.close();
+      second.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("holds the credential through MCP binding, re-binding and the last deletion check", () => {
     const project = "cred-lock-" + randomUUID().slice(0, 8);
     const credentialsKey = randomUUID();

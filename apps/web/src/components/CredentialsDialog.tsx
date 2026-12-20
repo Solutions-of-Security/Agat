@@ -113,16 +113,18 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
   async function remove(credential: CredentialSummary) {
     const decision = await requestAction({
       title: "Удалить реквизиты?",
-      description: "Подключения с этим ключом могут потерять доступ.",
+      description: credential.invalidScope ? "Область действия повреждена. Удаление исключит восстановление этой записи."
+        : credential.scope.kind === "mcp" ? "Ключ ограничен инструментами MCP. Проверьте выбранную версию."
+          : "Ключ действует во всём проекте. Подключения с этим ключом могут потерять доступ.",
       subject: credential.name,
       subjectLabel: "Реквизиты",
-      impact: "Зашифрованное значение и его ограничения будут удалены из проекта.",
+      impact: `Последнее изменение — ${credential.updatedAt.replace("T", " ").replace("Z", " UTC")}. Ключ и его ограничения будут удалены безвозвратно.`,
       recovery: "Создайте ключ заново и привяжите его к нужным подключениям.",
       confirmLabel: "Удалить",
       tone: "danger",
     });
     if (!decision.confirmed || !dialog.current?.open) return;
-    await run(credential, signal => api.deleteCredential(credential.id, signal));
+    await run(credential, signal => api.deleteCredential(credential, signal));
   }
 
   function save(payload: CreateCredentialRequest) {
@@ -167,7 +169,7 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
             <section className="credentials-form">
               <h3>{editing.name}</h3>
               <div className="dialog-error" role="alert">{latest
-                ? "Реквизиты изменились. Загрузите и проверьте новые ограничения. Секрет нужно ввести заново."
+                ? "Реквизиты изменились. Проверьте новую версию перед повтором. Для замены введите секрет заново."
                 : "Реквизиты больше недоступны. Выберите другую запись."}</div>
               {latest && changed
                 ? <button type="button" className="button button--primary" disabled={busy} onClick={() => select(latest)}>Загрузить изменения</button>

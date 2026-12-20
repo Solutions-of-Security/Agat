@@ -174,6 +174,7 @@ import type {
   ToolLoopAgentRuntimeConfig,
   CreateCredentialInput,
   UpdateCredentialInput,
+  CredentialRevision,
   CredentialScope,
   CreateAgentInput,
   CreateA2AEndpointInput,
@@ -1496,8 +1497,32 @@ function credentialScopeSummary(raw: unknown) {
 
 export class CredentialRevisionConflict extends Error {
   constructor() {
-    super("Реквизиты изменились. Откройте текущие настройки перед заменой ключа.");
+    super("Реквизиты изменились. Откройте текущие настройки перед изменением ключа.");
   }
+}
+
+function processCredentialIds(graph: ProcessGraph): string[] {
+  return [...new Set(graph.nodes.flatMap(({ config }) => [config.credentialId, config.compensation?.credentialId])
+    .filter((id): id is string => !!id))];
+}
+
+function usesProcessCredential(raw: unknown, id: string): boolean {
+  try {
+    if (typeof raw === "string") return processCredentialIds(parseStrictJsonText(raw) as ProcessGraph).includes(id);
+  } catch {
+    // A broken graph is not proof that the credential is unused.
+  }
+  throw new Error("Не удалось проверить связи реквизитов. Проверьте сохранённые графы процессов.");
+}
+
+function checkCredentialRevision(expected: CredentialRevision, existing: Row): CredentialScope | null {
+  const current = storedCredentialScope(existing.scope_json);
+  // A damaged scope may appear without a change to the row timestamp.
+  if ((expected.expectedUpdatedAt !== undefined && expected.expectedUpdatedAt !== existing.updated_at)
+    || (expected.expectedInvalidScope !== undefined && expected.expectedInvalidScope !== !current)) {
+    throw new CredentialRevisionConflict();
+  }
+  return current;
 }
 
 function normalizeCredentialInput(input: CreateCredentialInput, currentScope?: CredentialScope): {
@@ -5603,12 +5628,7 @@ export class AgatStore {
       const existing = this.db.prepare("SELECT id, scope_json, type, secret_blob, updated_at FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
         .get(id, project) as Row | undefined;
       if (!existing) return null;
-      const currentScope = storedCredentialScope(existing.scope_json);
-      // A damaged scope may appear without a change to the row timestamp.
-      if ((input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updated_at)
-        || (input.expectedInvalidScope !== undefined && input.expectedInvalidScope !== !currentScope)) {
-        throw new CredentialRevisionConflict();
-      }
+      const currentScope = checkCredentialRevision(input, existing);
       if (!currentScope) {
         if (input.expectedUpdatedAt === undefined) throw new CredentialRevisionConflict();
         const scope = input.scope;
@@ -5676,29 +5696,26 @@ export class AgatStore {
     });
   }
 
-  deleteCredential(id: string, projectId = "default"): boolean {
+  deleteCredential(id: string, projectId = "default", expected: CredentialRevision = {}): boolean {
     const project = this.requireProject(projectId);
-    return this.credentialWrite(() => this.removeCredential(id, project));
+    return this.credentialWrite(() => this.removeCredential(id, project, expected));
   }
 
-  private removeCredential(id: string, project: string): boolean {
+  private removeCredential(id: string, project: string, expected: CredentialRevision): boolean {
     const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
-    if (!this.db.prepare("SELECT id FROM credentials WHERE id = ? AND project_id = ?" + lockClause).get(id, project)) return false;
+    const existing = this.db.prepare("SELECT updated_at, scope_json FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
+      .get(id, project) as Row | undefined;
+    if (!existing) return false;
+    checkCredentialRevision(expected, existing);
     const mcpReference = this.db.prepare("SELECT name FROM mcp_servers WHERE credential_id = ? AND project_id = ? LIMIT 1")
       .get(id, project) as Row | undefined;
     if (mcpReference) throw new Error(`Credentials используются MCP-сервером «${String(mcpReference.name)}»`);
-    const used = this.db
-      .prepare("SELECT id, name, draft_graph_json FROM processes WHERE project_id = ?")
-      .all(project) as Row[];
-    const references = used.filter((row) => parseJson<ProcessGraph>(row.draft_graph_json, { nodes: [], edges: [] })
-      .nodes.some((node) => node.config.credentialId === id));
-    if (references.length > 0) {
-      throw new Error(`Credentials используются в процессе «${String(references[0]!.name)}»`);
-    }
+    const draft = (this.db.prepare("SELECT name, draft_graph_json FROM processes WHERE project_id = ?")
+      .all(project) as Row[]).find(row => usesProcessCredential(row.draft_graph_json, id));
+    if (draft) throw new Error(`Credentials используются в процессе «${String(draft.name)}»`);
     const publishedReference = (this.db
       .prepare("SELECT pv.process_id, p.name, pv.graph_json FROM process_versions pv JOIN processes p ON p.id = pv.process_id WHERE p.project_id = ?")
-      .all(project) as Row[]).find((row) => parseJson<ProcessGraph>(row.graph_json, { nodes: [], edges: [] })
-      .nodes.some((node) => node.config.credentialId === id));
+      .all(project) as Row[]).find(row => usesProcessCredential(row.graph_json, id));
     if (publishedReference) {
       throw new Error(`Credentials используются в опубликованной версии процесса «${String(publishedReference.name)}»`);
     }
@@ -12003,8 +12020,31 @@ export class AgatStore {
     return row ? this.processDto(row) : null;
   }
 
+  private checkProcessCredentials(graph: ProcessGraph, project: string, publishing = false): void {
+    const ids = processCredentialIds(graph);
+    if (!ids.length) return;
+    // An in-flight deletion must either see the committed graph, or win
+    // before the graph binds the key. Lock all references in the same order.
+    const lock = this.stateStoreDriver === "postgresql" ? " FOR SHARE" : "";
+    const rows = this.db.prepare("SELECT id, scope_json FROM credentials WHERE project_id = ? AND id IN ("
+      + ids.map(() => "?").join(", ") + ") ORDER BY id" + lock).all(project, ...ids) as Row[];
+    const available = new Set(rows.filter(row => !publishing || storedCredentialScope(row.scope_json)?.kind === "project")
+      .map(row => String(row.id)));
+    for (const node of graph.nodes) {
+      const { credentialId, compensation } = node.config;
+      if (credentialId && !available.has(credentialId)) throw new Error(`Шаг ${node.name}: credentials не найдены`);
+      if (compensation?.credentialId && !available.has(compensation.credentialId)) {
+        throw new Error(`Шаг ${node.name}: compensation credentials не найдены`);
+      }
+    }
+  }
+
   createProcess(input: CreateProcessInput, projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.guardedWrite(() => this.insertProcess(input, project));
+  }
+
+  private insertProcess(input: CreateProcessInput, project: string): Record<string, unknown> {
     const identity = normalizeProcessIdentity(input.name, input.description);
     const duplicate = this.db
       .prepare("SELECT id FROM processes WHERE name = ? COLLATE NOCASE AND project_id = ?")
@@ -12040,6 +12080,7 @@ export class AgatStore {
     const graph = (catalog || (!input.graph && input.templateId) ? normalizeProcessDraftGraph : normalizeProcessGraph)(
       sourceGraph ?? defaultProcessGraph(), this.knownAgentIds(project),
     );
+    this.checkProcessCredentials(graph, project);
     const processId = randomUUID();
     const timestamp = nowIso();
     this.db
@@ -12083,6 +12124,7 @@ export class AgatStore {
         .get(identity.name, processId, project) as Row | undefined;
       if (duplicate) throw new Error("Процесс с таким названием уже существует");
       const graph = normalizeProcessDraftGraph(input.graph, this.knownAgentIds(project));
+      this.checkProcessCredentials(graph, project);
       if (parseJson<ProcessGraph>(existing.draft_graph_json, { nodes: [], edges: [] }).dataPolicy && !graph.dataPolicy) throw new Error("Нельзя удалить политику данных из защищённого процесса");
       const timestamp = nowIso();
       this.db
@@ -12120,15 +12162,7 @@ export class AgatStore {
       let graph = normalizeProcessGraph(process.draft_graph_json
         ? parseJson<ProcessGraph>(process.draft_graph_json, defaultProcessGraph())
         : defaultProcessGraph(), this.knownAgentIds(project));
-      const knownCredentials = new Set(this.listCredentials(project)
-        .filter((credential) => (credential.scope as CredentialScope).kind === "project")
-        .map((credential) => String(credential.id)));
-      const missingCredential = graph.nodes.find((node) => node.config.credentialId && !knownCredentials.has(node.config.credentialId));
-      if (missingCredential) throw new Error(`Шаг ${missingCredential.name}: credentials не найдены`);
-      const missingCompensationCredential = graph.nodes.find((node) =>
-        node.config.compensation?.credentialId && !knownCredentials.has(node.config.compensation.credentialId)
-      );
-      if (missingCompensationCredential) throw new Error(`Шаг ${missingCompensationCredential.name}: compensation credentials не найдены`);
+      this.checkProcessCredentials(graph, project, true);
       graph = this.pinSubprocessVersions(processId, graph, project);
       const version = Number(process.published_version) + 1;
       const timestamp = nowIso();

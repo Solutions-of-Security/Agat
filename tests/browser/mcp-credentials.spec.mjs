@@ -314,3 +314,86 @@ test("the credential list preempts a stale save even when overview is unavailabl
     expect(writes).toEqual([]);
   });
 });
+
+for (const change of ["rotation", "corruption"]) test("deletion confirms a specific credential after " + change, async ({ page }, info) => {
+  await withCatalog(async ({ store, origin }) => {
+    const before = store.createCredential({ ...key, scope });
+    const dialog = await open(page, origin);
+    const remove = dialog.getByRole("button", { name: "Удалить " + before.name });
+    const confirmation = page.getByRole("dialog", { name: "Удалить реквизиты?" });
+    const confirm = confirmation.getByRole("button", { name: "Удалить", exact: true });
+    const revisions = [];
+    let current;
+    await page.route("**/credentials/" + before.id + "?*", async route => {
+      const request = route.request();
+      expect(request.method()).toBe("DELETE");
+      const params = new URL(request.url()).searchParams;
+      revisions.push(params.getAll("expectedUpdatedAt"));
+      expect(params.getAll("expectedInvalidScope")).toEqual([String(revisions.length === 2 && change === "corruption")]);
+      if (revisions.length === 1) {
+        if (change === "rotation") store.updateCredential(before.id, { ...key, data: { apiKey: "fixture-rotated" } });
+        else store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?").run("invalid-scope-fixture", before.id);
+        current = store.listCredentials()[0];
+      }
+      await route.continue();
+    });
+    const attempt = async () => {
+      const response = page.waitForResponse(r => r.request().method() === "DELETE" && r.url().includes("/credentials/" + before.id));
+      await confirm.click();
+      return (await response).status();
+    };
+    await remove.click();
+    const shown = item => item.updatedAt.replace("T", " ").replace("Z", " UTC");
+    await expect(confirmation).toContainText(shown(before));
+    await expect(confirmation).toContainText("ограничен инструментами");
+    if (change === "rotation") await page.screenshot({ path: info.outputPath("credential-delete.png"), scale: "css" });
+    expect(await attempt()).toBe(409);
+    await expect(dialog.getByRole("alert")).toContainText("изменились");
+    await dialog.getByRole("button", { name: "Загрузить изменения" }).click();
+    expect(store.listCredentials()[0].updatedAt).toBe(current.updatedAt);
+    await remove.click();
+    await expect(confirmation).toContainText(shown(current));
+    if (change === "corruption") {
+      expect(current.updatedAt).toBe(before.updatedAt);
+      await expect(confirmation).toContainText("Область действия повреждена");
+    }
+    expect(await attempt()).toBe(204);
+    await expect(dialog).toBeHidden();
+    expect(store.listCredentials()).toEqual([]);
+    expect(revisions).toEqual([[before.updatedAt], [current.updatedAt]]);
+  });
+});
+
+test("a missing key in an older process can be cleared from both HTTP and undo without losing either step", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const id = store.createCredential(key).id;
+    const http = { method: "POST", url: "https://orders.invalid/create", timeoutSeconds: 10, body: "{}", headers: {}, credentialId: id };
+    const node = (id, type, x, config = {}) => ({ id, type, name: id, position: { x, y: 100 }, config });
+    const graph = {
+      nodes: [node("start", "start", 0), node("orders", "http", 300, { ...http,
+        compensation: { ...http, url: "https://orders.invalid/undo" } }), node("end", "end", 600)],
+      edges: [{ id: "a", source: "start", target: "orders", branch: "default" },
+        { id: "b", source: "orders", target: "end", branch: "default" }],
+    };
+    const process = store.createProcess({ name: "Заказы", graph });
+    // A pre-upgrade draft with a dangling reference and no alternative keys.
+    store.db.prepare("DELETE FROM credentials WHERE id = ?").run(id);
+    await page.goto(origin + "/#processes?processId=" + process.id + "&nodeId=orders");
+    const inspector = page.locator(".process-inspector");
+    const forward = inspector.getByRole("combobox", { name: "Доступ к сервису" });
+    const undo = inspector.getByRole("combobox", { name: "Доступ для отмены" });
+    for (const field of [forward, undo]) {
+      await expect(field).toHaveValue(id);
+      await expect(field.locator("option:checked")).toHaveText("Реквизиты недоступны");
+      await expect(field.locator("option:checked")).toHaveJSProperty("disabled", true);
+      await field.selectOption({ label: "Без авторизации" });
+    }
+    const config = () => store.getProcess(process.id).draftGraph.nodes.find(node => node.id === "orders").config;
+    await expect.poll(() => [config().credentialId, config().compensation.credentialId]).toEqual([undefined, undefined]);
+    expect(config().url).toBe(http.url);
+    expect(config().compensation.url).toBe("https://orders.invalid/undo");
+    await page.reload();
+    await expect(forward).toHaveValue("");
+    await expect(undo).toHaveValue("");
+  });
+});

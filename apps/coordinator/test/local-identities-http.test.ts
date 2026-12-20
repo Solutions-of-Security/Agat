@@ -51,6 +51,37 @@ async function setup() {
   return { directory, store, identities, server, shutdown, runtime, base, api, principals, keys, owner, issue, agents, gateway, effects: () => effects };
 }
 
+test("credential removal verifies the confirmed revision and scope state under the same lock", async () => fixture(async f => {
+  const token = f.keys[0]!.token;
+  const key = { name: "Directory", type: "api_key", data: { apiKey: "synthetic-revision" } };
+  const record = await f.api("/credentials", token, "alpha", "POST", key);
+  assert.equal(record.status, 201);
+  const before = await record.json();
+  const path = "/credentials/" + before.id;
+  const remove = (query: string) => f.api(path + "?" + query, token, "alpha", "DELETE");
+  const updated = await f.api(path, token, "alpha", "PATCH", { ...key, expectedUpdatedAt: before.updatedAt });
+  assert.equal(updated.status, 200);
+  const current = await updated.json();
+  const version = (stamp: string) => "expectedUpdatedAt=" + encodeURIComponent(stamp);
+  const fresh = version(current.updatedAt);
+  for (const query of [fresh + "&" + fresh, fresh + "&expectedInvalidScope=no",
+    "expectedInvalidScope=false&expectedInvalidScope=false"]) assert.equal((await remove(query)).status, 400);
+  for (const query of [version(before.updatedAt), fresh + "&expectedInvalidScope=true", "expectedUpdatedAt="]) {
+    const conflict = await remove(query);
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "CREDENTIAL_REVISION_CONFLICT");
+  }
+  assert.equal(f.store.listCredentials("alpha").find(entry => entry.id === current.id)?.updatedAt, current.updatedAt);
+  f.store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?").run("invalid", current.id);
+  assert.equal((await remove(fresh + "&expectedInvalidScope=false")).status, 409);
+  assert.equal(f.store.listCredentials("alpha").find(entry => entry.id === current.id)?.invalidScope, true);
+  assert.equal((await remove(fresh + "&expectedInvalidScope=true")).status, 204);
+  assert.equal((await remove(fresh)).status, 404);
+  const next = await f.api("/credentials", token, "alpha", "POST", key);
+  assert.equal(next.status, 201);
+  assert.equal((await f.api("/credentials/" + (await next.json()).id, token, "alpha", "DELETE")).status, 204);
+}));
+
 test("scoped credential edits preserve omitted restrictions and require an explicit repair on the current version", async () => fixture(async f => {
   const token = f.keys[0]!.token;
   const key = { name: "Fixture", type: "api_key", data: { apiKey: "fixture-key-1" } };

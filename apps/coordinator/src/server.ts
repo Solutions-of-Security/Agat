@@ -1987,7 +1987,14 @@ export function createCoordinatorServer(
       }
       if (request.method === "DELETE" && credentialId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        if (!store.deleteCredential(credentialId, auth.projectId)) throw new HttpError(404, "Credentials не найдены");
+        const versions = url.searchParams.getAll("expectedUpdatedAt");
+        const invalid = url.searchParams.getAll("expectedInvalidScope");
+        if (versions.length > 1 || invalid.length > 1 || (invalid.length && !["true", "false"].includes(invalid[0]!))) {
+          throw new HttpError(400, "Передайте одну версию и одно состояние области реквизитов");
+        }
+        if (!store.deleteCredential(credentialId, auth.projectId, {
+          expectedUpdatedAt: versions[0], expectedInvalidScope: invalid.length ? invalid[0] === "true" : undefined,
+        })) throw new HttpError(404, "Credentials не найдены");
         noContent(response);
         return;
       }

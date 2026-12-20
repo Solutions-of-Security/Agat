@@ -626,6 +626,95 @@ describe("process builder 1.2", () => {
     assert.equal(keys.size, 3);
   });
 
+  it("keeps SQLite compensation binding and deletion exclusive on two connections", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-undo-key-"));
+    const open = () => new AgatStore(path.join(directory, "store.db"), {
+      seedDemo: false, artifactsDir: directory, credentialsKey: "fixture-only",
+    });
+    const first = open(), second = open();
+    const prepare = first.db.prepare.bind(first.db);
+    try {
+      second.db.exec("PRAGMA busy_timeout = 20");
+      const key = (name: string) => String(first.createCredential({ name, type: "api_key", data: { apiKey: "fixture" } }).id);
+      const id = key("Undo");
+      const name = "Orders";
+      const graph = httpGraph(true);
+      graph.nodes[1]!.config.compensation!.credentialId = id;
+      let attempts = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("INSERT INTO processes(")) {
+          attempts++;
+          assert.throws(() => second.deleteCredential(id), /database is locked/);
+        }
+        return prepare(sql);
+      };
+      const processId = String(first.createProcess({ name, graph }).id);
+      first.db.prepare = prepare;
+      assert.equal(attempts, 1);
+      assert.throws(() => second.deleteCredential(id), /используются в процессе/);
+      const other = key("Other");
+      graph.nodes[1]!.config.compensation!.credentialId = other;
+      const change = () => second.updateProcess(processId, { name, graph });
+      first.db.prepare = sql => {
+        if (sql.includes("DELETE FROM credentials WHERE id")) {
+          attempts++;
+          assert.throws(change, /database is locked/);
+        }
+        return prepare(sql);
+      };
+      assert.equal(first.deleteCredential(other), true);
+      assert.equal(attempts, 2);
+      assert.throws(change, /compensation credentials/);
+      assert.ok(second.publishProcess(processId));
+    } finally {
+      first.db.prepare = prepare;
+      second.close();
+      first.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not silently drop credential references in an unreadable project graph", () => {
+    const store = createStore();
+    const id = String(store.createCredential({ name: "Undo", type: "api_key", data: { apiKey: "fixture" } }).id);
+    const graph = httpGraph(true);
+    const processId = String(store.createProcess({ name: "Orders", graph }).id);
+    store.publishProcess(processId);
+    store.db.prepare("UPDATE processes SET draft_graph_json = ? WHERE id = ?").run("{", processId);
+    assert.throws(() => store.deleteCredential(id), /графы процессов/);
+    store.db.prepare("UPDATE processes SET draft_graph_json = ? WHERE id = ?").run(JSON.stringify(graph), processId);
+    store.db.prepare("UPDATE process_versions SET graph_json = ? WHERE process_id = ?")
+      .run('{"nodes":[],"nodes":[]}', processId);
+    assert.throws(() => store.deleteCredential(id), /графы процессов/);
+    store.db.prepare("UPDATE process_versions SET graph_json = ? WHERE process_id = ?").run(JSON.stringify(graph), processId);
+    assert.equal(store.deleteCredential(id), true);
+  });
+
+  it("protects credentials used only for compensation in drafts and earlier published versions", () => {
+    const store = createStore();
+    const make = (name: string) => String(store.createCredential({ name, type: "api_key", data: { apiKey: "fixture" } }).id);
+    const graph = (id: string) => {
+      const revision = httpGraph(true);
+      revision.nodes[1]!.config.compensation!.credentialId = id;
+      return revision;
+    };
+    const id = make("Undo");
+    const temporary = make("Temporary");
+    const name = "Orders";
+    const processId = String(store.createProcess({ name, graph: graph(temporary) }).id);
+    assert.throws(() => store.deleteCredential(temporary), /используются в процессе/);
+    store.updateProcess(processId, { name, graph: graph(id) });
+    assert.equal(store.deleteCredential(temporary), true);
+    assert.throws(() => store.deleteCredential(id), /используются в процессе/);
+    store.publishProcess(processId);
+    store.updateProcess(processId, { name, graph: httpGraph(false) });
+    store.publishProcess(processId);
+    assert.throws(() => store.deleteCredential(id), /опубликованной версии процесса/);
+    assert.deepEqual(store.listCredentials().map(item => item.id), [id]);
+    assert.throws(() => store.updateProcess(processId, { name, graph: graph(temporary) }), /credentials/);
+    assert.throws(() => store.createProcess({ name: "Missing", graph: graph(temporary) }), /credentials/);
+  });
+
   it("keeps one HTTP write and one undo across timeouts, rotation, expired leases and mixed-case headers", () => {
     const store = createStore();
     const worker = registerWorker(store);
