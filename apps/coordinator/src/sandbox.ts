@@ -1,3 +1,4 @@
+import { isolatedCallText, sandboxText } from "./sandbox-messages.js";
 import { assertCatalogText, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -268,8 +269,8 @@ function callLabels(callId: string): Record<string, string> {
 export function buildSandboxSecret(input: SandboxExecution, namespace: string): JsonObject {
   const inputJson = JSON.stringify(input.arguments);
   const credentialJson = JSON.stringify(input.credential ?? {});
-  if (Buffer.byteLength(inputJson, "utf8") > MAX_INPUT_BYTES) throw new Error(`Sandbox arguments превышают ${MAX_INPUT_BYTES} байт`);
-  if (Buffer.byteLength(credentialJson, "utf8") > MAX_SECRET_BYTES) throw new Error(`Scoped credentials превышают ${MAX_SECRET_BYTES} байт`);
+  if (Buffer.byteLength(inputJson, "utf8") > MAX_INPUT_BYTES) throw new Error(sandboxText.argumentsLimit);
+  if (Buffer.byteLength(credentialJson, "utf8") > MAX_SECRET_BYTES) throw new Error(sandboxText.credentialLimit);
   const data = {
     "input.json": Buffer.from(inputJson, "utf8").toString("base64"),
     "credential.json": Buffer.from(credentialJson, "utf8").toString("base64"),
@@ -278,7 +279,7 @@ export function buildSandboxSecret(input: SandboxExecution, namespace: string): 
       : {}),
   };
   if (Object.values(data).reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0) > 900 * 1024) {
-    throw new Error("Sandbox invocation не помещается в безопасный лимит Kubernetes Secret");
+    throw new Error(isolatedCallText.secret);
   }
   return {
     apiVersion: "v1",
@@ -390,7 +391,7 @@ interface ObjectIdentity {
 function confirmedUid(result: ObjectIdentity, namespace: string, name: string): string {
   const metadata = result?.metadata;
   if (metadata?.namespace !== namespace || metadata.name !== name || typeof metadata.uid !== "string" || !metadata.uid.trim()) {
-    throw new Error("Kubernetes не подтвердил идентификатор объекта sandbox");
+    throw new Error(sandboxText.identity);
   }
   return metadata.uid;
 }
@@ -433,21 +434,21 @@ interface PodList {
 function completeList(pods: PodList): SandboxPod[] {
   if (pods?.kind !== "PodList" || !Array.isArray(pods.items) || typeof pods.metadata?.resourceVersion !== "string"
     || !pods.metadata.resourceVersion || (pods.metadata.continue ?? "") !== "" || (pods.metadata.remainingItemCount ?? 0) !== 0) {
-    throw new Error("Не получен полный список Pod sandbox");
+    throw new Error(sandboxText.incompleteList);
   }
   return pods.items;
 }
 
 function jobComplete(job: JobStatus, namespace: string, name: string, uid: string): boolean {
-  if (confirmedUid(job, namespace, name) !== uid) throw new Error("Sandbox Job был заменён");
+  if (confirmedUid(job, namespace, name) !== uid) throw new Error(sandboxText.replaced);
   const status = job.status;
   const conditions = status?.conditions?.filter(entry => entry.status === "True") ?? [];
   if ((status?.failed ?? 0) !== 0 || conditions.some(c => c.type === "Failed" || c.type === "FailureTarget")) {
-    throw new Error("Sandbox Job завершился с ошибкой");
+    throw new Error(sandboxText.failed);
   }
   if (!conditions.some(c => c.type === "Complete")) return false;
   if (status?.succeeded !== 1 || (status.active ?? 0) !== 0 || (status.terminating ?? 0) !== 0) {
-    throw new Error("Невозможно подтвердить единственный результат Sandbox Job");
+    throw new Error(sandboxText.ambiguous);
   }
   return true;
 }
@@ -464,7 +465,7 @@ function resultPod(list: PodList, namespace: string, job: string, jobUid: string
     || typeof meta.uid !== "string" || !meta.uid.trim() || owner?.apiVersion !== "batch/v1" || owner.kind !== "Job"
     || owner.name !== job || owner.uid !== jobUid || pod?.status?.phase !== "Succeeded"
     || tool?.restartCount !== 0 || tool.state?.terminated?.exitCode !== 0) {
-    throw new Error("Не подтверждён единственный успешный Pod задания sandbox");
+    throw new Error(sandboxText.source);
   }
   return { name: meta.name, uid: meta.uid };
 }
@@ -497,7 +498,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     const start = this.now();
     const expires = Math.min(deadline, start + 8_000);
     const remaining = expires - start;
-    if (remaining <= 0) throw new Error("Sandbox Job не завершился в установленный срок");
+    if (remaining <= 0) throw new Error(sandboxText.deadline);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let poll: ReturnType<typeof setInterval> | undefined;
@@ -506,7 +507,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
         reject(error);
         controller.abort();
       };
-      timer = setTimeout(() => cancel(new Error("Истёк срок запроса sandbox к Kubernetes API")), Math.ceil(remaining));
+      timer = setTimeout(() => cancel(new Error(sandboxText.apiTimeout)), Math.ceil(remaining));
       if (observe) {
         poll = setInterval(() => {
           try { observe(); } catch (error) { cancel(error); }
@@ -520,7 +521,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       // A delayed event loop can deliver the response before an overdue
       // timer. Retain confirmed object IDs for cleanup only in that case.
       remember?.(value);
-      if (this.now() >= expires) throw new Error("Истёк срок запроса sandbox к Kubernetes API");
+      if (this.now() >= expires) throw new Error(sandboxText.apiTimeout);
       return value;
     } finally {
       clearTimeout(timer);
@@ -559,9 +560,9 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
   }
 
   async execute(input: SandboxExecution): Promise<unknown> {
-    if (!this.options.enabled) throw new Error("Изолированное выполнение tools выключено");
+    if (!this.options.enabled) throw new Error(sandboxText.disabled);
     if (input.transport === "container" && !this.options.networkPolicyEnforced) {
-      throw new Error("Container sandbox заблокирован: CNI enforcement NetworkPolicy не подтверждён оператором");
+      throw new Error(sandboxText.enforcement);
     }
     const deadline = this.now() + (input.profile.timeoutSeconds + 5) * 1_000;
     input.assertAllowed("before-submit");
@@ -589,7 +590,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       const uid = installed.job!;
       const observe = () => {
         input.assertAllowed("submitted");
-        if (this.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
+        if (this.now() >= deadline) throw new Error(sandboxText.deadline);
       };
       const read = async <T>(url: string, maxLogBytes?: number) => {
         observe();
@@ -608,11 +609,11 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       // identities again before accepting a result observed across the gap.
       const current = await source();
       if (current.name !== pod.name || current.uid !== pod.uid || !await complete()) {
-        throw new Error("Источник результата sandbox изменился при чтении");
+        throw new Error(sandboxText.changed);
       }
       const encoded = JSON.stringify(result);
       if (encoded === undefined || Buffer.byteLength(encoded, "utf8") > input.maxResponseBytes) {
-        throw new Error(`Sandbox output превышает ${input.maxResponseBytes} байт`);
+        throw new Error(sandboxText.outputLimit);
       }
       observe();
       return result;
@@ -661,16 +662,16 @@ export function createSandboxExecutor(config: CoordinatorConfig): SandboxExecuto
     runtimeClass: config.sandboxRuntimeClass,
     networkPolicyEnforced: config.sandboxNetworkPolicyEnforced,
   };
-  if (!config.sandboxEnabled) return new DisabledSandboxExecutor(options, "Изолированное выполнение tools выключено");
+  if (!config.sandboxEnabled) return new DisabledSandboxExecutor(options, sandboxText.disabled);
   if (!/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(options.namespace)) {
-    return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_NAMESPACE не является Kubernetes namespace");
+    return new DisabledSandboxExecutor(options, sandboxText.namespace);
   }
-  if (!options.wasiImage) return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_WASI_IMAGE не настроен");
+  if (!options.wasiImage) return new DisabledSandboxExecutor(options, sandboxText.image);
   if (options.runtimeClass && !/^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$/.test(options.runtimeClass)) {
-    return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_RUNTIME_CLASS некорректен");
+    return new DisabledSandboxExecutor(options, sandboxText.runtime);
   }
   if (!fs.existsSync(`${SERVICE_ACCOUNT_DIR}/token`) || !fs.existsSync(`${SERVICE_ACCOUNT_DIR}/ca.crt`)) {
-    return new DisabledSandboxExecutor(options, "Coordinator не запущен с Kubernetes service account для sandbox");
+    return new DisabledSandboxExecutor(options, sandboxText.account);
   }
   return new KubernetesSandboxExecutor(options, new InClusterKubernetesTransport());
 }

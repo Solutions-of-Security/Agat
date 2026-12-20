@@ -2806,11 +2806,13 @@ describe("MCP gateway and risk policy", () => {
         sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name: "store", inputSchema: { type: "object" } } },
       }).id);
       let rejectedDuringRequest = false;
+      let diagnosis: string | null = null;
       const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
       telemetry.withMcpRequest = async (_input, execute) => {
         try { return await execute(); }
         catch (error) {
           rejectedDuringRequest = true;
+          diagnosis = error instanceof Error ? error.message : null;
           throw error;
         }
       };
@@ -2842,6 +2844,7 @@ describe("MCP gateway and risk policy", () => {
       const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
       store.setRunIdentityGuard(undefined);
       assert.equal(rejectedDuringRequest, true);
+      assert.match(diagnosis ?? "", mode === "before" ? /до отправки задания/ : /неизвестен/);
       assert.equal(result.status, mode === "before" ? "rejected" : "failed");
       assert.doesNotMatch(JSON.stringify([result, store.listEvents()]), /private identity details|late reply/);
       const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;

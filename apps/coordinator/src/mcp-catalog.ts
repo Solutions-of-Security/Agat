@@ -1,3 +1,4 @@
+import { bridgeCatalogText } from "./sandbox-messages.js";
 import { McpDiagnosticError } from "./mcp-diagnostics.js";
 import { createRequire } from "node:module";
 import { createParser } from "eventsource-parser";
@@ -152,7 +153,7 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
   const http = transport === "http";
   const issue = http
     ? "Чтобы проверить режим вызова, описания, схемы и аннотации инструментов, обновите каталог MCP."
-    : "Проверьте описание, входную и выходную схемы, аннотации. Задайте определение изолированного инструмента заново.";
+    : bridgeCatalogText.definition;
   try {
     if (!http && (!profile || (profile.tool.description?.length === descriptionLimit && !profile.verifiedFullDescription))) {
       return { tools: [], issue };

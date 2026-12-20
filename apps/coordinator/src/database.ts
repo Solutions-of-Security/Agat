@@ -1,8 +1,9 @@
+import { isolatedCallText } from "./sandbox-messages.js";
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog } from "./mcp-catalog.js";
 import { connectorEffect, MCP_CONNECTOR_VERSION, readConnector, requireConnector, storedBinding } from "./mcp-connector.js";
-import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, storedMcpError } from "./mcp-diagnostics.js";
+import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, sandboxCatalogDiagnostic, sandboxToolDiagnostic, storedMcpError } from "./mcp-diagnostics.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-failure.js";
@@ -6134,7 +6135,7 @@ export class AgatStore {
         catalogExpiresAt: needsProbe ? null : row.catalog_expires_at,
         lastSyncAt: needsProbe ? null : row.last_sync_at,
         lastError: row.last_error == null ? issue ?? null : row.transport === "http"
-          ? httpCatalogDiagnostic(row.last_error) : String(row.last_error).trim() || "Ошибка синхронизации MCP",
+          ? httpCatalogDiagnostic(row.last_error) : sandboxCatalogDiagnostic(row.last_error),
         tools,
         totalCalls: Number(row.total_calls),
         waitingCalls: Number(row.waiting_calls),
@@ -6650,8 +6651,7 @@ export class AgatStore {
     const timestamp = connectionRevisionTime(expected?.updatedAt);
     // PostgreSQL TEXT rejects NUL. A malformed error must still revoke the catalog.
     const safe = (expected?.transport ?? "http") === "http" ? httpCatalogDiagnostic(message)
-      : message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
-      .replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD") || "Ошибка синхронизации MCP";
+      : sandboxCatalogDiagnostic(message);
     const result = this.db.prepare(`UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?${guard.sql}`).run(safe, timestamp, id, ...guard.args);
     if (Number(result.changes) === 0) return;
     const server = this.getMcpServerConnection(id);
@@ -7339,7 +7339,7 @@ export class AgatStore {
   failMcpToolCall(callId: string, message: string): void {
     this.settleMcpExecution(callId, (current, timestamp) => {
       const safe = current.transport === "wasi" || current.transport === "container"
-        ? message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000)
+        ? sandboxToolDiagnostic(message)
         : httpToolDiagnostic(message);
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
@@ -7400,7 +7400,7 @@ export class AgatStore {
     if (phase === "submitted") {
       // A failed observation of an already submitted job must stay in
       // reconciliation and block automatic retries of possible writes.
-      const message = "После отправки задания MCP доступ отозван. Результат выполнения неизвестен.";
+      const message = isolatedCallText.revoked;
       this.failMcpToolCall(callId, message);
       throw new Error(message);
     }
@@ -17076,14 +17076,12 @@ export class AgatStore {
       .all(project) as Row[];
     const inspect = this.queueInspector(project, workerRows, schedulerMode);
     const runs = runRows.map((run) => this.runDto(run, inspect, false));
-    const events = this.overviewRows(`
+    const events = this.eventDtos(this.overviewRows(`
       SELECT e.* FROM events e
       LEFT JOIN runs r ON r.id = e.run_id
       WHERE e.project_id IN ('global', ?)
       ORDER BY e.id DESC LIMIT 80
-    `, [project])
-      .reverse()
-      .map((row) => this.eventDto(row));
+    `, [project]).reverse());
     // The inbox may include runs outside the overview window. Read just the
     // saved agent name so large prompts stay out of the approval query.
     const savedAgentName = this.stateStoreDriver === "postgresql"
@@ -17436,7 +17434,7 @@ export class AgatStore {
     if (!run) return null;
     const eventRows = this.overviewRows("SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 10001", [runId]);
     const truncated = eventRows.length > 10_000;
-    const events = eventRows.slice(0, 10_000).map((row) => this.eventDto(row));
+    const events = this.eventDtos(eventRows.slice(0, 10_000));
     const artifacts = this.listRunArtifacts(runId);
     const goldenEvaluation = this.goldenEvaluationForRun(runId, project);
     const decisionStageRows = this.db.prepare("SELECT id, status, attempt, lease_id, lease_expires_at, activity_json FROM stages WHERE run_id = ? ORDER BY position")
@@ -18602,16 +18600,16 @@ export class AgatStore {
   }
 
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {
-    return this.overviewRows(`
+    return this.eventDtos(this.overviewRows(`
       SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
       WHERE e.id > ? AND e.project_id IN ('global', ?)
       ORDER BY e.id ASC LIMIT ?
-    `, [afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)]).map(row => this.eventDto(row));
+    `, [afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)]));
   }
 
   listIdentityAudit(afterId = 0, limit = 200): EventRecord[] {
-    return this.db.prepare("SELECT * FROM events WHERE type LIKE 'identity.%' AND id > ? ORDER BY id LIMIT ?")
-      .all(afterId, clampInteger(limit, 1, 1000, 200)).map(row => this.eventDto(row as Row));
+    return this.eventDtos(this.db.prepare("SELECT * FROM events WHERE type LIKE 'identity.%' AND id > ? ORDER BY id LIMIT ?")
+      .all(afterId, clampInteger(limit, 1, 1000, 200)) as Row[]);
   }
 
   claimAuditExportBatch(limit = 100): Array<Record<string, unknown>> {
@@ -21800,7 +21798,31 @@ export class AgatStore {
     };
   }
 
-  private eventDto(row: Row): EventRecord {
+  private eventDtos(rows: Row[]): EventRecord[] {
+    const records = rows.map(row => row.type === PACK_DECISION ? null : parseJson<Record<string, unknown> | null>(row.data_json, null));
+    // Older failures had no transport. Batch only those lookups and use the
+    // immutable call in the same run, never a mutable server definition.
+    const ids = new Set<string>();
+    for (const [index, row] of rows.entries()) {
+      const data = records[index];
+      if (row.type === "mcp.call.failed" && data?.transport == null && typeof row.run_id === "string"
+        && typeof data?.callId === "string" && /^[0-9a-f-]{36}$/.test(data.callId)) ids.add(data.callId);
+    }
+    const calls = new Map<string, Row>();
+    const unique = [...ids];
+    for (let offset = 0; offset < unique.length; offset += 250) {
+      const batch = unique.slice(offset, offset + 250);
+      const query = `SELECT id, run_id, transport FROM mcp_tool_calls WHERE id IN (${batch.map(() => "?").join(",")})`;
+      for (const call of this.db.prepare(query).all(...batch) as Row[]) calls.set(String(call.id), call);
+    }
+    return rows.map((row, index) => {
+      const data = records[index] ?? null;
+      const call = typeof data?.callId === "string" ? calls.get(data.callId) : undefined;
+      return this.eventDto(row, data, call && call.run_id === row.run_id ? call.transport : undefined);
+    });
+  }
+
+  private eventDto(row: Row, data: Record<string, unknown> | null, linkedTransport?: unknown): EventRecord {
     return {
       id: Number(row.id),
       runId: typeof row.run_id === "string" ? row.run_id : null,
@@ -21811,7 +21833,7 @@ export class AgatStore {
       message: String(row.message),
       // The general feed is also visible to viewers. Requests and actor
       // bindings stay in the internal ledger read by the decision service.
-      data: row.type === PACK_DECISION ? null : mcpEventData(row.type, parseJson<Record<string, unknown> | null>(row.data_json, null)),
+      data: mcpEventData(row.type, data, linkedTransport),
       createdAt: String(row.created_at),
     };
   }

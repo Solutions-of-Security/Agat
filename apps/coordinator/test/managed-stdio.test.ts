@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { WorkerLauncherError, KubernetesApiError, parseSandboxLog } from "../src/local-workers.js";
+import { createCoordinatorServer } from "../src/server.js";
+import { close, listen } from "./helpers/programmatic-access.js";
+import { buildSandboxSecret } from "../src/sandbox.js";
 import { AgatStore } from "../src/database.js";
 import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
 import { loadConfig } from "../src/config.js";
@@ -78,7 +82,7 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
     assert.ok(job);
     return { nodeId, leaseId: job.leaseId, publicName: "dev_verify__verify", clientCallId: "verify-1", arguments: args };
   }
-  return { store, gateway, sandbox, executions, lease };
+  return { store, gateway, sandbox, executions, lease, telemetry };
 }
 
 test("managed stdio never registers secrets, egress or an unpinned command", () => {
@@ -265,7 +269,8 @@ test("a failed STDIO handshake remains blocking across edits until a successful 
   assert.ok(allowed());
   const execute = sandbox.execute;
   sandbox.execute = async () => { throw new Error("Probe unavailable"); };
-  await assert.rejects(gateway.syncServer(id), /Probe unavailable/);
+  await assert.rejects(gateway.syncServer(id), /каталог изолированного инструмента/);
+  assert.doesNotMatch(JSON.stringify(gateway.listServers("default")), /Probe unavailable/);
   for (const patch of [{ name: "Renamed" }, { enabled: false }, { enabled: true }]) {
     assert.ok(store.updateMcpServer(id, patch)!.lastError);
     assert.equal(allowed(), null);
@@ -543,4 +548,138 @@ test("matching arrays that cannot accept a file replacement are not a Git worksp
     assert.equal((server.tools as unknown[]).length, 1);
   }
   assert.deepEqual(managedTools(gateway.listServers("default")), { stdio: true, workspace: false });
+});
+
+test("isolated catalog failures never expose an adapter exception in storage or historical views", async t => {
+  const { store, gateway, sandbox } = fixture(t);
+  const foreign = new Error("PRIVATE catalog\u0000input", { cause: "PRIVATE cause" });
+  foreign.name = "PRIVATE status";
+  sandbox.execute = async () => { throw foreign; };
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const message = gateway.listServers("default")[0]!.lastError;
+  assert.match(String(message), /каталог изолированного инструмента/);
+  await assert.rejects(gateway.syncServer(id), error => {
+    assert.ok(error instanceof Error);
+    assert.deepEqual([error.name, error.message, error.cause], ["Error", message, undefined]);
+    assert.doesNotMatch(String(error.stack), /PRIVATE/);
+    return true;
+  });
+  const saved = () => store.db.prepare("SELECT last_error FROM mcp_servers WHERE id=?").get(id)!.last_error;
+  assert.equal(saved(), message);
+  const events = store.db.prepare("SELECT id, data_json FROM events WHERE type='mcp.catalog.failed'").all();
+  assert.equal(events.length, 2);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+  store.db.prepare("UPDATE mcp_servers SET last_error=? WHERE id=?").run("PRIVATE history", id);
+  store.db.prepare("UPDATE events SET data_json=? WHERE id=?")
+    .run(JSON.stringify({ serverId: id, transport: "container", error: "PRIVATE history" }), String(events[0]!.id));
+  assert.equal(gateway.listServers("default")[0]!.lastError, message);
+  assert.equal(store.listEvents().find(e => e.id === events[0]!.id)?.data?.error, message);
+  assert.equal(saved(), "PRIVATE history");
+});
+
+for (const kind of ["stdio", "container", "wasi"]) {
+  test("only local diagnostics reach telemetry, storage, events and retries for " + kind, async t => {
+    const { store, gateway, telemetry, lease, executions } = fixture(t, () => {
+      const error = new Error("PRIVATE message\u0000", { cause: "PRIVATE cause" });
+      error.name = "PRIVATE type";
+      if (kind === "wasi") Object.defineProperty(error, "message", { get() { throw new Error("PRIVATE getter"); } });
+      throw error;
+    });
+    const recorded: unknown[] = [];
+    const stacks: string[] = [];
+    telemetry.withMcpRequest = async (_input, execute) => {
+      try { return await execute(); }
+      catch (error) {
+        assert.ok(error instanceof Error);
+        recorded.push([error.name, error.message, error.cause]);
+        stacks.push(String(error.stack));
+        throw error;
+      }
+    };
+    const input = profile();
+    if (kind === "container") input.sandbox!.command = ["/opt/demo/verify"];
+    if (kind === "wasi") {
+      input.transport = "wasi";
+      input.sandbox = { tool: input.sandbox!.tool, moduleBase64: "AGFzbQEAAAA=" };
+    }
+    await gateway.createServer(input, "default");
+    const request = lease();
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal(pending.status, "waiting_approval");
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /изолированного вызова MCP неизвестен/);
+    assert.deepEqual(recorded, [["Error", result.error, undefined]]);
+    assert.equal(stacks.length, 1);
+    assert.doesNotMatch(stacks[0]!, /PRIVATE/);
+    const saved = () => store.db.prepare("SELECT error FROM mcp_tool_calls WHERE id=?").get(result.callId)!.error;
+    assert.equal(saved(), result.error);
+    const events = store.db.prepare("SELECT id, data_json FROM events WHERE type='mcp.call.failed'").all();
+    assert.equal(events.length, 1);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+    const legacy = { ...JSON.parse(String(events[0]!.data_json)), error: "PRIVATE history" };
+    store.db.prepare("UPDATE events SET data_json=? WHERE id=?").run(JSON.stringify(legacy), String(events[0]!.id));
+    store.db.prepare("UPDATE mcp_tool_calls SET error=? WHERE id=?").run("PRIVATE history", result.callId);
+    assert.equal(store.listEvents().find(e => e.id === events[0]!.id)?.data?.error, result.error);
+    delete legacy.transport;
+    store.db.prepare("UPDATE events SET data_json=? WHERE id=?").run(JSON.stringify(legacy), String(events[0]!.id));
+    assert.equal(store.listEvents().find(e => e.id === events[0]!.id)?.data?.error, result.error);
+    assert.equal(gateway.getLeaseCall(request.nodeId, request.leaseId, result.callId)?.error, result.error);
+    assert.equal((await gateway.callLeaseTool(request)).error, result.error);
+    assert.doesNotMatch(JSON.stringify(store.listRecentMcpToolCalls()), /PRIVATE/);
+    assert.equal(saved(), "PRIVATE history");
+    assert.equal(executions.length, 1);
+  });
+}
+
+test("STDIO sync preserves trusted HTTP status codes without forwarding the Kubernetes response", async t => {
+  const { store, gateway, sandbox } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const adminToken = "local-sandbox-diagnostics-fixture";
+  const server = createCoordinatorServer({
+    ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, deploymentProfile: "single-user",
+    authMode: "legacy", adminToken, oidcEnabled: false, temporalEnabled: false, mcpEnabled: true,
+    a2aEnabled: false, localWorkerLauncherEnabled: false,
+  }, store, undefined, undefined, gateway);
+  const base = await listen(server);
+  t.after(() => close(server));
+  const unreadable = Object.defineProperty(new WorkerLauncherError(502, "PRIVATE status"), "status", {
+    get() { throw new Error("PRIVATE status getter"); },
+  });
+  for (const [failure, status] of [
+    [unreadable, 400],
+    [new KubernetesApiError(403, { message: "PRIVATE status" }), 503],
+    [new WorkerLauncherError(502, "PRIVATE body"), 502],
+    [new WorkerLauncherError(418, "PRIVATE body"), 400],
+    [Object.assign(new Error("PRIVATE message"), { status: 503 }), 400],
+  ] as const) {
+    sandbox.execute = async () => { throw failure; };
+    const response = await fetch(base + "/api/v1/mcp/servers/" + id + "/sync", {
+      method: "POST", body: "{}", headers: { "content-type": "application/json", "x-agat-admin-token": adminToken },
+    });
+    const body = await response.text();
+    assert.equal(response.status, status, body);
+    assert.match(body, /каталог изолированного инструмента/);
+    assert.doesNotMatch(body, /PRIVATE/);
+  }
+});
+
+test("preparation and output limits remain actionable in the isolated tool diagnostic", async t => {
+  for (const field of ["arguments", "credential"]) {
+    const { gateway, lease } = fixture(t, request => buildSandboxSecret({
+      ...request, [field]: field === "arguments" ? { text: "x".repeat(131072) }
+        : { type: "test", data: { value: "x".repeat(131072) } },
+    }, "fixture"));
+    await gateway.createServer(profile(), "default");
+    const pending = await gateway.callLeaseTool(lease());
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "failed");
+    assert.match(result.error ?? "", /128 КиБ. Задание не отправлено/);
+  }
+  const { gateway, lease } = fixture(t, () => parseSandboxLog(Buffer.from('{"ok":true}'), 2));
+  await gateway.createServer(profile(), "default");
+  const pending = await gateway.callLeaseTool(lease());
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /превышает лимит байтов/);
 });

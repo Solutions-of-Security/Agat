@@ -1,3 +1,4 @@
+import { bridgeCatalogText, isolatedCallText, sandboxText } from "./sandbox-messages.js";
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
@@ -72,10 +73,10 @@ export async function executeBridge(
   maxResponseBytes: number,
 ): Promise<unknown> {
   const state = sandbox.snapshot();
-  if (!state.available || !state.networkPolicyEnforced) throw new Error("MCP STDIO требует доступный OCI executor и проверенный NetworkPolicy");
+  if (!state.available || !state.networkPolicyEnforced) throw new Error(sandboxText.stdioUnavailable);
   assertAllowed("before-submit");
   const validate = validateBridge(profile, null);
-  if (operation.mode === "call" && !validate(operation.args)) throw new Error("Аргументы MCP STDIO не соответствуют схеме");
+  if (operation.mode === "call" && !validate(operation.args)) throw new Error(isolatedCallText.input);
   const result = await sandbox.execute({
     transport: "container", profile, callId, maxResponseBytes, credential: null, assertAllowed,
     arguments: {
@@ -84,20 +85,20 @@ export async function executeBridge(
     },
   });
   assertAllowed("submitted");
-  if (!result || typeof result !== "object") throw new Error("Нет результата MCP STDIO");
+  if (!result || typeof result !== "object") throw new Error(sandboxText.noReply);
   const record = result as Record<string, unknown>;
   if (operation.mode === "catalog") {
     if (record.protocolVersion !== STDIO_PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
-      throw new Error("MCP STDIO не подтвердил версию протокола и схему");
+      throw new Error(bridgeCatalogText.protocol);
     }
     if (record.directCall !== true) {
-      throw new Error("Мост MCP STDIO не подтвердил прямой вызов. Обновите образ и повторите проверку.");
+      throw new Error(bridgeCatalogText.directCall);
     }
     return result;
   }
   if (typeof record.isError !== "boolean" || !Array.isArray(record.content) || record.content.length === 0 ||
       !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
-    throw new Error("Повреждённый результат MCP STDIO");
+    throw new Error(isolatedCallText.response);
   }
   if (isWorkspaceVerifier(profile)) checkedWorkspaceEvidence(record, operation.args);
   return result;
@@ -116,7 +117,7 @@ function workspaceRefusal(result: unknown): boolean {
 export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
   if (workspaceRefusal(result)) return null;
   const data = workspaceEvidence(result);
-  if (!data || !args || typeof args !== "object") throw new Error("Не подтверждены commit и результат тестов");
+  if (!data || !args || typeof args !== "object") throw new Error(isolatedCallText.receipt);
   const { baseCommit, edits, snapshotSha256 } = args as Record<string, unknown>;
   const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
   if (data.baseCommit !== baseCommit || data.snapshotSha256 !== snapshotSha256 || !Array.isArray(edits) || !edits.length || edits.length > 8
@@ -126,7 +127,7 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
       && changes[edit.path]?.beforeSha256 === edit.beforeSha256
       && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))
     || !matchesEditedSize(data, edits)) {
-    throw new Error("Проверенный патч не соответствует предложенным правкам");
+    throw new Error(isolatedCallText.edits);
   }
   return data;
 }

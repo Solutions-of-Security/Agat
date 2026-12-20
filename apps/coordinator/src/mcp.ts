@@ -1,6 +1,8 @@
+import { WorkerLauncherError } from "./local-workers.js";
+import { bridgeCatalogText, isolatedCallText, sandboxText } from "./sandbox-messages.js";
 import { randomUUID } from "node:crypto";
 import { httpMcpEndpoint, MCP_CONNECTOR_VERSION, MCP_PROTOCOL_VERSION, publicMcpToolName, requireConnector } from "./mcp-connector.js";
-import { httpToolDiagnostic, McpDiagnosticError } from "./mcp-diagnostics.js";
+import { adapterMessage, httpToolDiagnostic, McpDiagnosticError, sandboxCatalogDiagnostic, sandboxToolDiagnostic } from "./mcp-diagnostics.js";
 import { assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
@@ -616,8 +618,8 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
   async listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult> {
     if ((server.transport ?? "http") !== "http") {
       if (server.sandbox && isManagedStdio(server.sandbox)) {
-        if (!this.sandbox || !assertAllowed) throw new Error("Не настроен контроль MCP STDIO");
-        if (server.credentialId || server.credential) throw new Error("Credentials не разрешены для MCP STDIO");
+        if (!this.sandbox || !assertAllowed) throw new Error(bridgeCatalogText.probe);
+        if (server.credentialId || server.credential) throw new Error(bridgeCatalogText.credentials);
         await executeBridge(this.sandbox, server.sandbox, randomUUID(), { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes);
         return {
           tools: [{
@@ -651,11 +653,11 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
   ): Promise<CallToolResult> {
     requireDirectExecution(tool);
     if ((server.transport ?? "http") !== "http") {
-      if (!this.sandbox) throw new Error("Sandbox executor не настроен");
+      if (!this.sandbox) throw new Error(sandboxText.unconfigured);
       if (!server.sandbox || !callId) throw new Error("Sandbox execution context неполон");
       if (isManagedStdio(server.sandbox)) {
         if (!assertAllowed || server.credential || server.credentialId || !hasStdioProbe(server.sandbox, tool)) {
-          throw new Error("Некорректный контекст MCP STDIO");
+          throw new Error(isolatedCallText.context);
         }
         return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },
           assertAllowed, this.options.maxResponseBytes) as Promise<CallToolResult>;
@@ -782,7 +784,7 @@ export class McpGateway {
         if (!current?.enabled || current.namespace !== server.namespace ||
             current.sandbox?.profileSha256 !== server.sandbox?.profileSha256 ||
             this.store.getMcpPolicySnapshot(server.projectId).emergencyDeny.enabled) {
-          throw new Error("MCP STDIO отключён или профиль изменён");
+          throw new Error(bridgeCatalogText.changed);
         }
       };
       const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"),assertCurrent,dispatch);
@@ -790,8 +792,16 @@ export class McpGateway {
       if (dispatch) dispatch(save);
       else { assertCurrent(); save(); }
     } catch (cause) {
-      const error = server.transport !== "http" || cause instanceof McpDiagnosticError || cause instanceof TransferPolicyError
-        ? cause : new McpDiagnosticError("sync");
+      let error: Error;
+      if (server.transport === "http") {
+        error = cause instanceof McpDiagnosticError || cause instanceof TransferPolicyError ? cause : new McpDiagnosticError("sync");
+      } else {
+        const diagnostic = sandboxCatalogDiagnostic(adapterMessage(cause));
+        let status: number | undefined;
+        try { if (cause instanceof WorkerLauncherError) status = cause.status; }
+        catch { /* A custom adapter may not expose a readable status. */ }
+        error = status === 502 || status === 503 ? new WorkerLauncherError(status, diagnostic) : new Error(diagnostic);
+      }
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
         const catalogError = error instanceof Error ? error.message : "Ошибка синхронизации MCP";
@@ -866,9 +876,15 @@ export class McpGateway {
       // Older sandbox implementations do not identify their checkpoint.
       // Treat a check from inside such an executor as possibly dispatched.
       let submitted = false;
+      let blockedBeforeSubmit = false;
       const check: McpExecutionCheck = (phase = isolated ? "submitted" : "before-submit") => {
         submitted ||= phase === "submitted";
-        this.store.assertMcpToolCallExecutable(execution.callId, submitted ? "submitted" : "before-submit");
+        try {
+          this.store.assertMcpToolCallExecutable(execution.callId, submitted ? "submitted" : "before-submit");
+        } catch (error) {
+          blockedBeforeSubmit = isolated && !submitted;
+          throw error;
+        }
       };
       const result = await this.telemetry.withMcpRequest({
         serverName: execution.server.name,
@@ -893,18 +909,18 @@ export class McpGateway {
           if (isolated) check("submitted");
           return response;
         } catch (error) {
-          if ((execution.server.transport ?? "http") !== "http") throw error;
-          // Telemetry observes both the name and the message. Never forward
-          // the original error, even for a custom HTTP adapter.
-          throw new Error(httpToolDiagnostic(error instanceof Error ? error.message : null));
+          // Never pass a remote exception name, cause or stack into telemetry.
+          if (blockedBeforeSubmit && !submitted) throw new Error(isolatedCallText.before);
+          const detail = adapterMessage(error);
+          throw new Error(isolated ? sandboxToolDiagnostic(detail) : httpToolDiagnostic(detail));
         }
       });
       this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };
     } catch (error) {
-      const detail = error instanceof Error ? error.message : null;
+      const detail = adapterMessage(error);
       const message = (execution.server.transport ?? "http") === "http"
-        ? httpToolDiagnostic(detail) : detail?.slice(0, 4_000) ?? "MCP tool call failed";
+        ? httpToolDiagnostic(detail) : sandboxToolDiagnostic(detail);
       this.store.failMcpToolCall(execution.callId, message);
       return this.store.getMcpToolCallForLease(execution.nodeId, execution.leaseId, execution.callId)
         ?? { callId: execution.callId, status: "failed", error: message };

@@ -1,3 +1,4 @@
+import { sandboxText } from "./sandbox-messages.js";
 import fs from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { parseStrictJsonText } from "./strict-json.js";
@@ -342,13 +343,13 @@ export function parseSandboxLog(bytes: Buffer, maxBytes: number): unknown {
   let length = bytes.length;
   if (bytes.at(-1) === 10) length -= bytes.at(-2) === 13 ? 2 : 1;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || length > maxBytes) {
-    throw new WorkerLauncherError(502, "Sandbox output превышает лимит байтов");
+    throw new WorkerLauncherError(502, sandboxText.outputLimit);
   }
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
     return parseStrictJsonText(text, "round-trip");
   } catch {
-    throw new WorkerLauncherError(502, "Sandbox tool должен вывести ровно одно корректное значение JSON в UTF-8");
+    throw new WorkerLauncherError(502, sandboxText.invalidJson);
   }
 }
 
@@ -365,7 +366,7 @@ export async function readKubernetesResponse<T>(response: IncomingMessage, logLi
     size += chunk.length;
     if (size > limit) {
       throw new WorkerLauncherError(502, logLimit === undefined
-        ? "Ответ Kubernetes API слишком большой" : "Sandbox output превышает лимит байтов");
+        ? "Ответ Kubernetes API слишком большой" : sandboxText.outputLimit);
     }
     chunks.push(chunk);
   }
@@ -373,7 +374,7 @@ export async function readKubernetesResponse<T>(response: IncomingMessage, logLi
   const status = response.statusCode ?? 500;
   if (logLimit !== undefined) {
     if (status !== 200 || !response.complete || response.headers["content-range"] !== undefined) {
-      throw new WorkerLauncherError(502, "Не получен полный результат sandbox");
+      throw new WorkerLauncherError(502, sandboxText.missing);
     }
     return parseSandboxLog(bytes, logLimit) as T;
   }
