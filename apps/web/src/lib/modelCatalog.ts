@@ -1,8 +1,11 @@
+import type { OpenRouterEndpoints } from "../../../coordinator/src/openrouter-endpoints";
 import type { OpenRouterCatalogEntry } from "../../../coordinator/src/openrouter-catalog";
 import type { ModelRegistry } from "../types";
 import { readPermissionBody } from "./modelTransfer";
 
-export type CatalogTarget = Pick<ModelRegistry["connections"][number], "id"|"model"|"revision"|"provider">;
+export type CatalogTarget = Pick<ModelRegistry["connections"][number], "id"|"model"|"revision"|"provider"|"upstream">;
+export type ProviderResult=CatalogTarget & OpenRouterEndpoints;
+export type CatalogCheck=CatalogResult | ProviderResult;
 export type CatalogResult = CatalogTarget & {
   found:boolean;
   partial:boolean;
@@ -28,13 +31,9 @@ function rate(value:unknown) {
   return typeof value === "string" && value.length<=48 && /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?$/.test(value)
     ? value : invalid();
 }
-function checkDetails(value:unknown, observedAt:string):OpenRouterCatalogEntry {
-  const data=object(value), top=object(data.topProvider), cap=object(data.capabilities), price=object(data.pricingUsd);
-  if (data.observedAt!==observedAt) return invalid();
+function routeProperties(data:Record<string,unknown>) {
+  const cap=object(data.capabilities),price=object(data.pricingUsd);
   return {
-    observedAt,contextLength:limit(data.contextLength),
-    topProvider:{contextLength:limit(top.contextLength),maxCompletionTokens:limit(top.maxCompletionTokens)},
-    chat:feature(data.chat),textInput:feature(data.textInput),textOutput:feature(data.textOutput),
     capabilities:{tools:feature(cap.tools),toolChoice:feature(cap.toolChoice),
       structuredOutputs:feature(cap.structuredOutputs),responseFormat:feature(cap.responseFormat)},
     pricingUsd:{promptPerToken:rate(price.promptPerToken),completionPerToken:rate(price.completionPerToken),
@@ -44,7 +43,18 @@ function checkDetails(value:unknown, observedAt:string):OpenRouterCatalogEntry {
   };
 }
 
-export async function readModelCatalog(response:Response, path:string, project:string, target:CatalogTarget):Promise<CatalogResult> {
+function checkDetails(value:unknown, observedAt:string):OpenRouterCatalogEntry {
+  const data=object(value), top=object(data.topProvider);
+  if (data.observedAt!==observedAt) return invalid();
+  return {
+    observedAt,contextLength:limit(data.contextLength),
+    topProvider:{contextLength:limit(top.contextLength),maxCompletionTokens:limit(top.maxCompletionTokens)},
+    chat:feature(data.chat),textInput:feature(data.textInput),textOutput:feature(data.textOutput),
+    ...routeProperties(data),
+  };
+}
+
+async function readCatalogBody(response:Response, path:string, project:string, target:CatalogTarget, byteLimit:number) {
   const headers=response.headers;
   const observedAt=headers.get("x-agat-catalog-observed-at");
   const partial=headers.get("x-agat-catalog-partial");
@@ -55,10 +65,15 @@ export async function readModelCatalog(response:Response, path:string, project:s
     void response.body?.cancel().catch(()=>{});
     return invalid();
   }
-  const list=await readPermissionBody(response,8*1024*1024).catch(invalid);
+  const data=await readPermissionBody(response,byteLimit).catch(invalid);
+  return {data,observedAt,partial:partial==="true"};
+}
+
+export async function readModelCatalog(response:Response, path:string, project:string, target:CatalogTarget):Promise<CatalogResult> {
+  const {data:list,observedAt,partial}=await readCatalogBody(response,path,project,target,8*1024*1024);
   if (!Array.isArray(list) || list.length>5000) return invalid();
   const result:CatalogResult={id:target.id,model:target.model,provider:target.provider,revision:target.revision,
-    found:false,partial:partial==="true",observedAt};
+    found:false,partial,observedAt};
   for (const raw of list) {
     const item=object(raw);
     if (typeof item.id!=="string" || !item.id.trim() || item.id.length>200
@@ -93,4 +108,35 @@ export function catalogPrice(value:string|null, unit:"million"|"request"="millio
     : point<=0 ? "0,"+"0".repeat(-point)+digits
     : point>=digits.length ? digits.padEnd(point,"0") : digits.slice(0,point)+","+digits.slice(point);
   return decimal+" $";
+}
+
+function validTag(value:unknown):value is string {
+  return typeof value==="string" && value.length<=160 && value.split("/").every(p=>/^[a-z0-9][a-z0-9_.-]*$/i.test(p));
+}
+
+export async function readProviderCatalog(response:Response,path:string,project:string,target:CatalogTarget):Promise<ProviderResult> {
+  const {data,observedAt,partial}=await readCatalogBody(response,path,project,target,512*1024);
+  const body=object(data);
+  const {id,provider,model,revision,upstream}=target;
+  if (provider!=="openrouter" || !validTag(upstream) || body.model!==model || body.upstream!==upstream
+    || body.partial!==partial || body.observedAt!==observedAt || body.revision!==revision
+    || !Array.isArray(body.routes) || body.routes.length>128) return invalid();
+  const seen=new Set<string>();
+  const routes=body.routes.map((value):OpenRouterEndpoints["routes"][number]=>{
+    const entry=object(value);
+    const {tag,permaslug,tier,status,match}=entry;
+    if (!validTag(tag) || seen.has(tag) || (tag!==upstream && !tag.startsWith(upstream+"/"))
+      || (match!=="exact" && match!=="variant") || (match==="exact")!==(tag===upstream)
+      || (permaslug!==null && (typeof permaslug!=="string" || permaslug.length>200
+          || !/^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.:@+-]*$/i.test(permaslug)))
+      || (tier!==null && tier!=="standard" && tier!=="priority" && tier!=="flex" && tier!=="ultrafast")
+      || (status!==null && (typeof status!=="string" || !Number.isSafeInteger(Number(status))
+        || String(Number(status))!==status))) return invalid();
+    seen.add(tag);
+    return {tag,permaslug,match,tier,status,contextLength:limit(entry.contextLength),
+      maxPromptTokens:limit(entry.maxPromptTokens),maxCompletionTokens:limit(entry.maxCompletionTokens),
+      ...routeProperties(entry)};
+  });
+  return {id,provider,model,revision,upstream,observedAt,partial,routes,
+    textInput:feature(body.textInput),textOutput:feature(body.textOutput)};
 }

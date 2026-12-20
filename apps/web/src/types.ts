@@ -1725,7 +1725,7 @@ export interface ModelRegistry extends ModelSpend {
   remotes: Array<{id:string;name:string;skill:string;skillId:string;tenant:string|null;endpoint:string;cardSha256:string}>;
   endpoints: string[]; budgetMicros: number; runMicros: number;
   connections: Array<ModelConnection & ModelSpend & {
-    id: string; endpoint: string; hasKey: boolean; budgetMicros: number;
+    id: string; endpoint: string; upstream?: string; hasKey: boolean; budgetMicros: number;
     archive?: {at:string; requiresKey:boolean};
     skillId?: string; tenant?: string | null; priceMicros?: number;
     inputMicros?: number; outputMicros?: number;

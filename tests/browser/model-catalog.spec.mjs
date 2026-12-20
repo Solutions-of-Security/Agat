@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { withRemote } from "./remote-fixture.mjs";
 import { withForms } from "./local-forms.mjs";
 import { setModelPolicy } from "../../apps/coordinator/dist/model-transfer-policy.js";
+import { openRouterEndpoints } from "../../apps/coordinator/dist/openrouter-endpoints.js";
 import { modelCatalog } from "../../apps/coordinator/dist/model-providers.js";
 
 const model="org/writer";
@@ -145,5 +146,98 @@ test("a login in a second tab invalidates a pending catalog even with identical 
     await refresh.click();
     await expect(button(row,"Проверить")).toBeEnabled();
     await expect(page.getByText("Модель найдена в каталоге провайдера.")).toHaveCount(0);
+  });
+});
+
+test("provider route inspection keeps prices, capabilities and limits separate without changing routing",async ({page},info)=>{
+  await withCatalog(page,async ({row,result,registry,before,config,saved,calls,check})=>{
+    const viewed=[];
+    const list=[{tag:"vendor/europe",context_length:4096,max_prompt_tokens:3072,max_completion_tokens:256,
+      status:-1,service_tier:"priority",model_id:"org/writer-2026-01-01",supported_parameters:["tools","tool_choice"],
+      pricing:{prompt:"2e-7",completion:"0.000001",request:"0.02",overrides:[]}},
+      {tag:"vendor",context_length:16384,max_completion_tokens:1024,status:0,service_tier:null,
+        pricing:{prompt:"1e-6"},supported_parameters:["structured_outputs","response_format"]},
+      {tag:"vendor2",model_id:"org/ignored"}];
+    registry.endpointSnapshot=async (project,id,revision)=>{
+      viewed.push({project,id,revision});
+      return {revision,...openRouterEndpoints(config,{data:{id:model,endpoints:list}})};
+    };
+    const panel=row.getByRole("region",{name:"Маршруты модели "+model});
+    const inspect=button(row,"Маршруты поставщика");
+    await check.click();
+    await expect(result).toBeVisible();
+    expect(viewed).toEqual([]);
+    await inspect.click();
+    await expect(result).toHaveCount(0);
+    const choice=panel.getByLabel("Маршрут для просмотра");
+    const value=label=>panel.locator("dl > div").filter({has:page.getByText(label,{exact:true})}).locator("dd");
+    await expect(choice).toHaveValue("vendor");
+    await expect(value("Вход")).toHaveText("Нет данных");
+    await expect(value("Ответ")).toHaveText(/1\s024/);
+    await expect(choice.locator("option")).toHaveCount(2);
+    await expect(panel).not.toContainText("vendor2");
+    await expect(panel).toContainText(/Ответ по схеме\s*Да/);
+    await expect(panel).toContainText(/Миллион входных токенов\s*1 \$/);
+    await expect(panel).not.toContainText("меньше заданного");
+    await choice.selectOption("vendor/europe");
+    await expect(value("Вход")).toHaveText(/3\s072/);
+    await expect(value("Ответ")).toHaveText("256");
+    await expect(panel).toContainText(/Ответ по схеме\s*Нет/);
+    await expect(panel).toContainText("org/writer-2026-01-01");
+    await expect(panel).toContainText(/Миллион входных токенов\s*0,2 \$/);
+    await expect(panel).toContainText(/За запрос\s*0,02 \$/);
+    await expect(panel).toContainText(/Код состояния\s*-1/);
+    await expect(panel).toContainText("Окно маршрута меньше заданного");
+    await expect(panel).toContainText("Лимит ответа ниже заданного");
+    expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    await expect.poll(()=>page.locator(".skip-link").evaluate(el=>el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(0);
+    // A clip above a scrolled viewport can include fixed elements that
+    // are actually outside the visible area. Keep the tested width.
+    const size=page.viewportSize();
+    const box=await panel.boundingBox();
+    if (box.height>size.height) {
+      await page.setViewportSize({...size,height:Math.ceil(box.height)+160});
+      await panel.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    }
+    await panel.screenshot({path:info.outputPath("provider-routes.png"),animations:"disabled",scale:"css"});
+    if (box.height>size.height) await page.setViewportSize(size);
+    await choice.selectOption("vendor");
+    await expect(value("Вход")).toHaveText("Нет данных");
+    await expect(value("Ответ")).toHaveText(/1\s024/);
+    await expect(panel).not.toContainText("Лимит ответа ниже заданного");
+    expect(viewed).toEqual([{project:"default",id:saved.id,revision:1}]);
+    expect(calls).toHaveLength(1);
+    expect(registry.summary("default")).toEqual(before);
+    await check.click();
+    await expect(result).toBeVisible();
+    await expect(panel).toHaveCount(0);
+  });
+});
+
+test("provider checks clear old results on empty, unrelated and late catalogs",async ({page})=>{
+  await withCatalog(page,async ({row,registry,config,saved})=>{
+    const base={revision:1,...openRouterEndpoints(config,{data:{id:model,endpoints:[{tag:"vendor/us"}]}})};
+    const inspect=button(row,"Маршруты поставщика");
+    const panel=row.getByRole("region",{name:"Маршруты модели "+model});
+    registry.endpointSnapshot=async ()=>base;
+    await inspect.click();
+    await expect(panel).toContainText("vendor/us");
+    registry.endpointSnapshot=async ()=>({...base,partial:true,routes:[]});
+    await inspect.click();
+    await expect(panel).toContainText("маршруты не найдены");
+    await expect(panel).toContainText("Неполный список");
+    await expect(panel.getByRole("combobox")).toHaveCount(0);
+    registry.endpointSnapshot=async ()=>({...base,upstream:"other"});
+    await inspect.click();
+    await expect(page.getByText(/Не удалось подтвердить ответ каталога/)).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    registry.endpointSnapshot=async ()=>{
+      registry.update("default",saved.id,{revision:1,enabled:false},"admin");
+      return base;
+    };
+    await inspect.click();
+    await expect(page.getByText("Настройки изменились. Проверьте подключение заново.")).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    await expect(inspect).toBeDisabled();
   });
 });

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openRouterCatalogEntry } from "../../coordinator/src/openrouter-catalog.ts";
-import { catalogPrice, readModelCatalog } from "../src/lib/modelCatalog.ts";
+import { openRouterEndpoints } from "../../coordinator/src/openrouter-endpoints.ts";
+import { catalogPrice, readModelCatalog, readProviderCatalog } from "../src/lib/modelCatalog.ts";
 
 const target={id:"example",revision:3,model:"org/model",provider:"openrouter"};
 const at="2026-06-01T14:05:10.000Z";
@@ -51,4 +52,30 @@ test("ambiguous, malformed or unverified model data never asserts a tariff or ca
     JSON.stringify([entry]).replace('"tools":true','"tools":false,"tools":true'),
     JSON.stringify([entry]).replace('"contextLength":null','"contextLength":1.2'),
   ]) await assert.rejects(read(data));
+});
+
+test("route metadata is bound to the selected provider, model, version, path and observation",async()=>{
+  const upstream="vendor/region";
+  const request={...target,upstream};
+  const config={...request,provider:"openrouter" as const,maxTokens:100,endpoint:"https://openrouter.ai/api/v1"};
+  const listing=openRouterEndpoints(config,{data:{id:target.model,endpoints:[
+    {tag:upstream,status:0,model_id:"org/model-2026",service_tier:null,supported_parameters:["tools"]},
+    {tag:upstream+"/priority",status:-2,service_tier:"priority",max_prompt_tokens:3072,
+      max_completion_tokens:256,context_length:4096,pricing:{completion:"1e-7"}},
+    {tag:"vendor/region2"},
+  ]}},at);
+  const body={...listing,revision:target.revision};
+  const routePath=path+"/endpoints";
+  const readRoutes=(data:unknown,location=routePath)=>readProviderCatalog(
+    Response.json(data,{headers:{...headers,"content-location":location}}),routePath,"alpha",request);
+  assert.deepEqual(await readRoutes(body),{...request,...listing});
+  await assert.rejects(readRoutes(body,path));
+  for (const change of [{revision:4},{upstream:"vendor"},{model:"other/model"},{partial:true},
+    {observedAt:"2026-07-02T00:00:00.000Z"},{textInput:0},{routes:[...listing.routes,...listing.routes]},
+    {routes:null},{routes:Array(129).fill({})}]) await assert.rejects(readRoutes({...body,...change}));
+  for (const change of [{tag:"vendor/region2"},{tag:upstream+"//priority"},{match:"bad"},{match:"variant"},
+    {permaslug:"bad"},{tier:"unverified"},{status:0},{status:"1.0"},{maxPromptTokens:-1},
+    {contextLength:0},{capabilities:null},{pricingUsd:{}}]) {
+    await assert.rejects(readRoutes({...body,routes:[{...listing.routes[0],...change}]}));
+  }
 });
