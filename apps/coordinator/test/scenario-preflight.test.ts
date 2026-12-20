@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { recordLocalCall } from "./model-evaluation-fixture.js";
 import { afterEach, mock, test } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { loadConfig } from "../src/config.js";
@@ -752,7 +753,7 @@ test("a server-only plan cannot verify a worker step with unexpected tools after
   const gate = (model: string, server: boolean) => {
     const experimentId = String(store.createEvalExperiment({name: "Example", agentId, datasetId, promptId, promptVersion: 1, model}).id);
     const lease = server ? store.leaseServerModel()! : store.leaseNext(node)!;
-    store.completeLease(server ? EXECUTOR : node, lease.leaseId, "approved");
+    store.completeLease(server ? EXECUTOR : node, server ? recordLocalCall(store,lease) : lease.leaseId, "approved");
     return {version: 1, experimentId};
   };
   const original = gate(local.reference, true), changed = gate("test-model", false);

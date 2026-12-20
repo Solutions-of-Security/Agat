@@ -4015,6 +4015,51 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("verifies a local evaluation receipt on another coordinator before allowing promotion", async t=>{
+    const suffix=randomUUID().slice(0,8),project="receipt-"+suffix;
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-eval-"));
+    const peer=http.createServer((req,res)=>{
+      req.resume();
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify({done:true,done_reason:"stop",model:"writer",message:{content:"approved"}}));
+    });
+    peer.listen(0,"127.0.0.1");
+    await once(peer,"listening");
+    t.after(async()=>{
+      peer.closeAllConnections();
+      await new Promise<void>(resolve=>peer.close(()=>resolve()));
+      fs.rmSync(dir,{recursive:true,force:true});
+    });
+    const address=peer.address();
+    assert.ok(address && typeof address==="object");
+    const endpoint="http://127.0.0.1:"+address.port;
+    const replica=(id:string)=>new AgatStore(":postgresql:",{
+      ...storeOptions(id+suffix,dir),modelEndpoints:[endpoint],
+    });
+    const a=replica("grade-a-"),b=replica("grade-b-");
+    try {
+      a.createProject({id:project,name:project});
+      const {id,promptId}=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const c=a.modelConnections.create(project,{provider:"ollama",model:"writer",endpoint,name:"Writer"},"admin");
+        const agentId=String(a.createAgent({name:"Writer",role:"Editor",systemPrompt:"Check.",model:c.reference},project).id);
+        const promptId=String(a.listPromptRegistry(project).find(p=>p.agentId===agentId)!.id);
+        const datasetId=String(a.createEvalDataset({name:"Test",examples:[{input:"Question",requiredTerms:["approved"]}]},project).id);
+        const id=String(a.createEvalExperiment({name:"Test",promptId,datasetId,promptVersion:1,agentId,model:c.reference},project).id);
+        return {id,promptId};
+      });
+      assert.equal((await runServerModel(b))?.reason,"lease.completed");
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const overall=()=> (a.getEvalExperiment(id,project)!.gates as Record<string,unknown>).overall;
+        assert.equal(overall(),"pass");
+        assert.equal(b.db.prepare("UPDATE model_calls SET status='failed_settled' WHERE project_id=?").run(project).changes,1);
+        assert.notEqual(overall(),"pass");
+        assert.throws(()=>a.promotePrompt(promptId,{version:1,experimentId:id},project),/quality gate/);
+      });
+    } finally { a.close(); b.close(); }
+  });
+
   it("isolates server model revisions and usage across project roles and coordinator replicas", async t => {
     const suffix = randomUUID().slice(0,8), project = "models-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-models-"));

@@ -10,6 +10,7 @@ import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { runServerModel } from "../src/model-executor.js";
 import { adapters, approvedEndpoint } from "../src/model-providers.js";
 import { EXECUTOR, pinned } from "../src/model-connections.js";
+import { recordLocalCall } from "./model-evaluation-fixture.js";
 
 const options = { seedDemo:false, credentialsKey:"test-only-encryption-master-key-123" };
 const remote = { provider:"openrouter", name:"cloud", model:"vendor/model", upstream:"vendor", inputMicros:2, outputMicros:8, maxTokens:100,
@@ -87,7 +88,7 @@ for (const shape of ["direct", "nested", "parallel"]) test("changing a later rep
   const experiment = store.createEvalExperiment({name: "Promote", agentId: author, datasetId: String(data.id),
     promptId: String(prompt.id), promptVersion: 1, model: pinned(c)});
   const candidate = store.leaseServerModel()!;
-  store.completeLease(EXECUTOR, candidate.leaseId, "approved");
+  store.completeLease(EXECUTOR, recordLocalCall(store,candidate), "approved");
   const graph = reportGraph(author);
   if (shape === "nested") {
     const child = store.createProcess({name: "Nested writer", graph: reportGraph(author)});
@@ -128,7 +129,7 @@ for (const shape of ["direct", "nested", "parallel"]) test("changing a later rep
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs").get()!.n, 2, "only the eval and the original process");
   assert.equal(store.leaseNext(worker.id), null);
   assert.equal(store.leaseServerModel(), null);
-  assert.deepEqual(store.modelConnections.summary("default").calls, []);
+  assert.deepEqual(store.modelConnections.summary("default").calls.map(call=>call.run_id),[candidate.run.id]);
 });
 
 test("a previously queued contract in the graph blocks a server request even without activity metadata", async t => {

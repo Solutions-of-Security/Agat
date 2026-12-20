@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { AgatStore } from "../src/database.js";
 import { EXECUTOR, pinned } from "../src/model-connections.js";
+import { recordLocalCall } from "./model-evaluation-fixture.js";
 
 const endpoint = "http://127.0.0.1:11434";
 const writer = { name: "Writer", role: "Writer", systemPrompt: "Answer concisely." };
@@ -61,7 +62,7 @@ test("passing a Golden eval cannot break a specialist team by promoting a server
   const input = experimentInput(store, id);
   const experiment = store.createEvalExperiment({ ...input, model: local.reference });
   const candidate = store.leaseServerModel()!;
-  store.completeLease(EXECUTOR, candidate.leaseId, "approved");
+  store.completeLease(EXECUTOR, recordLocalCall(store,candidate), "approved");
   assert.throws(() => store.promotePrompt(input.promptId, {
     version: 1, experimentId: String(experiment.id),
   }), /Специалистам/);
@@ -81,7 +82,7 @@ test("Golden eval and judge refuse remote inputs before queueing and pin each lo
   assert.equal(experiment.model, local.reference);
   const candidate = store.leaseServerModel()!;
   assert.equal(candidate.agent.model, pinned(local));
-  store.completeLease(EXECUTOR, candidate.leaseId, "approved");
+  store.completeLease(EXECUTOR, recordLocalCall(store,candidate), "approved");
   assert.throws(() => store.judgeEvalExperiment(id, { model: remote.reference }), /подтверждение/);
   assert.throws(() => store.judgeEvalExperiment(id, { model: "connection:unknown" }), /не найдено/);
   assert.equal(rows(), 1);
