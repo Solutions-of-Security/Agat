@@ -2,6 +2,7 @@ import { fixturePort } from "./fixture-port.mjs";
 import { test, expect } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgatStore } from "../../apps/coordinator/dist/database.js";
@@ -9,7 +10,7 @@ import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 
-async function withChat(page, scenario, expectedError, external = false) {
+async function withChat(page, scenario, expectedError, external = false, callback = false) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", event => {
@@ -32,7 +33,10 @@ async function withChat(page, scenario, expectedError, external = false) {
   const worker = store.registerNode({ name: "fixture", platform: "test", models: ["chat-fixture"], enrollmentToken: "unused" });
   const shutdown = new AbortController();
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
-    localAuthOrigin: origin, chat: { enabled: true }, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
+    localAuthOrigin: origin, chat: { enabled: true,
+      // The chat transport rejects this loopback target before opening a connection.
+      ...(callback && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
+    }, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
     a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin],
     serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)) },
   store, undefined, undefined, undefined, undefined, undefined, shutdown.signal);
@@ -47,6 +51,7 @@ async function withChat(page, scenario, expectedError, external = false) {
     await page.getByRole("button", { name: "Диалоги", exact: true }).click();
     const box = page.getByRole("dialog", { name: "Диалоги" });
     await box.getByLabel("Агент диалога").selectOption(agent.id);
+    if (callback) await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
     await box.getByRole("button", { name: "Начать диалог" }).click();
     await scenario({ box, store, worker, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
       send: box.getByRole("button", { name: "Отправить", exact: true }),
@@ -62,6 +67,130 @@ async function withChat(page, scenario, expectedError, external = false) {
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+async function seedDeliveries(box, store, count = 105) {
+  const select = box.getByRole("combobox", { name: "Диалог", exact: true });
+  await expect(box.getByLabel("Сообщение", { exact: true })).toBeVisible();
+  const session = await select.inputValue();
+  const insert = store.db.prepare(`INSERT INTO chat_outbox
+    (id, session, body, status, attempts, created, due, attempt_id) VALUES(?, ?, ?, ?, 1, ?, ?, ?)`);
+  const ids = [];
+  const add = status => {
+    const eventId = randomUUID();
+    const now = Date.now() - 1000 * (count - ids.length);
+    const event = { version: 1, eventId, type: "completed", projectId: "default",
+      sequence: ids.length + 1, conversationId: session, turnId: null, runId: null };
+    insert.run(eventId, session, JSON.stringify(event), status, now, now, randomUUID());
+    ids.push(eventId);
+  };
+  store.atomic(() => {
+    for (let i = 0; i < count; i++) add(i === 0 ? "unknown" : i === 1 ? "dead-letter" : "delivered");
+  });
+  await select.selectOption("");
+  await expect(box.getByRole("button", { name: "Начать диалог" })).toBeVisible();
+  await select.selectOption(session);
+  const section = box.getByRole("region", { name: "Доставка уведомлений" });
+  await expect(section).toBeVisible();
+  return { ids, add, session, section, select };
+}
+
+test("an owner can review early delivery issues, page through history and refresh after a wrong response", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store }) => {
+    const { ids, add, session, section, select } = await seedDeliveries(box, store);
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    const list = section.getByRole("list", { name: "Уведомления" });
+    const items = list.getByRole("listitem");
+    await expect(items).toHaveCount(2);
+    await expect(items.first()).toContainText(ids[1]);
+    await expect(items.last()).toContainText(ids[0]);
+    await expect(section.getByRole("button", { name: "К проверке", exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(await box.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    expect(await list.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("chat-delivery-list.png") });
+    await section.getByRole("button", { name: "Все", exact: true }).click();
+    await expect(items).toHaveCount(50);
+    await expect(items.first()).toContainText(ids[104]);
+    await section.getByRole("button", { name: "Старее" }).click();
+    await expect(items.first()).toContainText(ids[54]);
+    add("delivered");
+    store.db.prepare("UPDATE chat_outbox SET status = 'retry', due = ? WHERE id IN (?, ?)").run(Date.now() + 600_000, ids[2], ids[3]);
+    await section.getByRole("button", { name: "Старее" }).click();
+    await expect(items).toHaveCount(5);
+    await expect(section.getByRole("group", { name: "Страница уведомлений" })).toBeFocused();
+    await expect(items.last()).toContainText(ids[0]);
+    await expect(items.nth(2)).toContainText("Ожидает повтора");
+    store.db.prepare("UPDATE chat_outbox SET status = 'delivered' WHERE id = ?").run(ids[2]);
+    store.db.prepare("UPDATE chat_outbox SET status = 'unknown' WHERE id = ?").run(ids[3]);
+    await expect(items.nth(2)).toContainText("Доставлено");
+    await expect(items.nth(1)).toContainText("Нет подтверждения");
+    await expect(section.getByRole("button", { name: /К проверке · 3/ })).toBeVisible();
+    await expect(section.getByRole("group", { name: "Страница уведомлений" })).toBeFocused();
+    await section.getByRole("button", { name: "Новее" }).click();
+    await expect(items.first()).toContainText(ids[54]);
+    const refresh = section.getByRole("button", { name: "Обновить уведомления" });
+    await refresh.click();
+    await expect(items.first()).toContainText(ids[105]);
+    await page.route("**/chat/conversations/*/deliveries?*", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), conversationId: "different" } });
+    }, { times: 1 });
+    await refresh.click();
+    await expect(section.getByRole("alert")).toContainText("Не удалось проверить");
+    await expect(items).toHaveCount(0);
+    await refresh.click();
+    await expect(items.first()).toContainText(ids[105]);
+    store.db.prepare("UPDATE chat_outbox SET status = 'delivered' WHERE id = ?").run(ids[3]);
+    await select.selectOption("");
+    await expect(section).toHaveCount(0);
+    await select.selectOption(session);
+    await expect(section.getByRole("button", { name: /К проверке · 2/ })).toHaveAttribute("aria-expanded", "false");
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    await expect(items).toHaveCount(2);
+    store.db.prepare("UPDATE chat_outbox SET status = 'delivered' WHERE session = ?").run(session);
+    await refresh.click();
+    await expect(section.getByText("Нет уведомлений для проверки.")).toBeVisible();
+    const summary = section.getByRole("button", { name: /Последнее · Доставлено/ });
+    await expect(summary).toBeVisible();
+    await expect(summary).not.toContainText("К проверке");
+  }, undefined, false, true);
+});
+
+test("delivery filters ignore late responses and recover a changed page without losing the draft", async ({ page }) => {
+  await withChat(page, async ({ box, store, text }) => {
+    const { ids, section } = await seedDeliveries(box, store);
+    await text.fill("Черновик");
+    const gate = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    await page.route("**/chat/conversations/*/deliveries?filter=attention", async route => {
+      const response = await route.fetch();
+      waiting.resolve();
+      await gate.promise;
+      try { await route.fulfill({ response }); } finally { finished.resolve(); }
+    }, { times: 1 });
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    await waiting.promise;
+    const items = section.getByRole("listitem");
+    try {
+      await section.getByRole("button", { name: "Все", exact: true }).click();
+      await expect(items.first()).toContainText(ids[104]);
+    } finally { gate.resolve(); }
+    await finished.promise;
+    await expect(items).toHaveCount(50);
+    await page.route("**/chat/conversations/*/deliveries?*before=*", route => route.fulfill({
+      status: 409, json: { error: "Обновите список уведомлений." },
+    }), { times: 1 });
+    const older = section.getByRole("button", { name: "Старее" });
+    await older.focus();
+    await older.press("Enter");
+    const results = section.getByRole("group", { name: "Страница уведомлений" });
+    await expect(results).toBeFocused();
+    await expect(results.getByRole("alert")).toContainText("Список изменился");
+    await section.getByRole("button", { name: "Обновить уведомления" }).click();
+    await expect(items.first()).toContainText(ids[104]);
+    await expect(text).toHaveValue("Черновик");
+  }, /server responded with a status of 409/, false, true);
+});
 
 test("owner starts a chat, reads a worker response and cancels the follow-up", async ({ page }, testInfo) => {
   await withChat(page, async ({ box, store, worker }) => {

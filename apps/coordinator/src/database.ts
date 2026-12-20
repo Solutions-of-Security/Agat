@@ -21933,6 +21933,9 @@ export class AgatStore {
   // Keep the three directory projections or a connection and its links consistent.
   connectionRead<T>(read: () => T): T { return this.readSnapshot("Connection directory", read); }
 
+  // Read delivery state and current permissions without taking SQLite's writer lock.
+  chatRead<T>(read: () => T): T { return this.readSnapshot("Chat deliveries", read); }
+
   // Limits, calls and per-run totals must see the same side of a receipt.
   modelCostRead<T>(read: () => T): T { return this.readSnapshot("Model costs",read); }
 
