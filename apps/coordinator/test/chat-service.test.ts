@@ -910,6 +910,96 @@ test("callback events are metadata only, have a finite retry budget, and cannot 
   assert.equal(f.count(), 0);
 });
 
+test("Telegram confirms plain text only for the expected bot and private chat", async () => {
+  const event = { version: 1 as const, eventId: "event", sequence: 1, type: "completed", projectId: "alpha",
+    conversationId: "id", turnId: "turn", runId: "run" };
+  const telegram = { recipient: "23456", text: "Answer\n**plain**" };
+  const result = { message_id: 6789, date: 1700000000, text: telegram.text, from: { is_bot: true, id: 123456 },
+    chat: { type: "private", id: 23456 } };
+  const json = { "content-type": "application/json; charset=utf-8" };
+  const send = (payload: unknown, status = 200, headers: Record<string, string> = json) => createChatSender(config,
+    async () => ({ status, headers, body: Buffer.isBuffer(payload) ? payload : Buffer.from(JSON.stringify(payload)) })
+  )({ event, telegram }, () => {});
+  assert.deepEqual(await send({ ok: true, result }), { status: "delivered" });
+  assert.deepEqual(await send({ ok: true, result: { ...result, text: "Answer\r\n**plain** " } }),
+    { status: "delivered" });
+  for (const changes of [
+    { message_id: 0 }, { message_id: "6789" }, { message_id: Number.MAX_SAFE_INTEGER + 1 }, { date: 0 },
+    { text: undefined }, { text: "different answer" }, { chat: undefined }, { chat: { type: "private", id: 23457 } },
+    { chat: { type: "group", id: 23456 } }, { chat: { type: "private", id: "23456" } },
+    { from: undefined }, { from: { is_bot: true, id: 654321 } }, { from: { is_bot: false, id: 123456 } },
+    { business_connection_id: "other" }, { sender_business_bot: result.from }, { sender_chat: result.chat },
+    { message_thread_id: 1 }, { is_topic_message: true }, { direct_messages_topic: { topic_id: 1 } },
+  ]) {
+    assert.deepEqual(await send({ ok: true, result: { ...result, ...changes } }), { status: "unknown" });
+  }
+  const valid = { ok: true, result };
+  const invalidHeaders: Record<string, string>[] = [{}, { "content-type": "text/html" }, { ...json, "content-range": "bytes 0-10/12" }];
+  for (const headers of invalidHeaders) {
+    assert.deepEqual(await send(valid, 200, headers), { status: "unknown" });
+  }
+  for (const status of [202, 206, 302, 400, 408, 429, 500]) {
+    assert.deepEqual(await send(valid, status), { status: "unknown" });
+  }
+  const fields = JSON.stringify(result);
+  for (const body of [
+    Buffer.from(`{"ok":false,"ok":true,"result":${fields}}`),
+    Buffer.from(`{"ok":true,"result":null,"resu\\u006ct":${fields}}`),
+    Buffer.from(`{"ok":true,"result":{${fields.slice(1, -1)},"chat":{"id":23456,"type":"private"}}}`),
+    Buffer.from(`{"ok":true,"result":{${fields.slice(1, -1)},"unused":1.00000000000000001}}`),
+    Buffer.concat([Buffer.from('{"extra":"'), Buffer.of(0xff), Buffer.from(`","ok":true,"result":${fields}}`)]),
+    { ok: true, result, error_code: 429 }, { ok: false, result, error_code: 429 },
+  ]) assert.deepEqual(await send(body), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: "429" }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 429 }), { status: "retry", delaySeconds: undefined });
+  assert.deepEqual(await send({ ok: false, error_code: 500 }), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 403 }, 403), { status: "dead-letter" });
+  assert.deepEqual(await send({ ok: false, error_code: 429, parameters: { retry_after: 9 } }, 429),
+    { status: "retry", delaySeconds: 9 });
+  assert.deepEqual(await send({ ok: false, error_code: 429 }, 429, { ...json, "content-range": "bytes 1-5/16" }),
+    { status: "unknown" });
+  assert.deepEqual(await send(Buffer.from('{"ok":true,"ok":false,"error_code":429}'), 429), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 429 }, 502), { status: "unknown" });
+  assert.deepEqual(await send({ ok: false, error_code: 403 }, 429), { status: "unknown" });
+});
+
+test("a contradictory Telegram success and throttle stays unknown across a restart", async t => {
+  let calls = 0;
+  const f = fixture(t, createChatSender(config, async (_, raw, __, check) => {
+    check();
+    calls++;
+    const { chat_id, text } = JSON.parse(raw);
+    return { status: 429, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({
+      ok: true, result: { message_id: 1, date: 1700000000, from: { id: 123456, is_bot: true },
+        chat: { id: Number(chat_id), type: "private" }, text },
+    })) };
+  }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "test");
+  await f.chat.pump();
+  assert.equal((await f.read(url)).deliveries[0]!.status, "unknown");
+  f.restart();
+  f.advance(600_000);
+  await f.chat.pump();
+  assert.equal(calls, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal((await f.read(url)).deliveries[0]!.status, "unknown");
+});
+
+test("a partial, ambiguous or contradictory webhook receipt cannot confirm registration", async () => {
+  for (const response of [
+    { body: '{"ok":true,"result":false,"result":true}' },
+    { body: '{"ok":true,"result":true,"error_code":429}' },
+    { body: '{"ok":true,"result":true}', part: true },
+  ]) {
+    await assert.rejects(registerWebhook(config.telegram!, origin, () => {}, async () => ({
+      status: 200, headers: { "content-type": "application/json", ...(response.part && { "content-range": "bytes 0-1/20" }) },
+      body: Buffer.from(response.body),
+    })), /не подтвердил регистрацию/);
+  }
+});
+
 test("Telegram transport and HTTPS subscription use separate credentials, exact HMAC, no formatting or unsafe URLs", async () => {
   const parts = splitTelegram("a".repeat(4095) + "😊" + "z".repeat(4095));
   assert.deepEqual(parts.map(p => p.length), [4095, 4096, 1]);
@@ -922,7 +1012,8 @@ test("Telegram transport and HTTPS subscription use separate credentials, exact 
     if (url.includes("sendMessage")) {
       assert.equal(JSON.parse(body).parse_mode, undefined);
       assert.equal(JSON.parse(body).text, "**fmt**");
-      return { status: 429, headers: {}, body: Buffer.from('{"ok":false,"parameters":{"retry_after":77}}') };
+      return { status: 429, headers: { "content-type": "application/json" },
+        body: Buffer.from('{"ok":false,"parameters":{"retry_after":77}}') };
     }
     assert.equal(url, "https://example.org/agat");
     assert.equal(headers["x-agat-signature"], "sha256=" + createHmac("sha256", callbackKey).update(headers["x-agat-timestamp"] + "." + body).digest("hex"));
@@ -935,7 +1026,7 @@ test("Telegram transport and HTTPS subscription use separate credentials, exact 
     beforeSend();
     assert.equal(url, "https://api.telegram.org/bot" + token + "/setWebhook");
     assert.equal(JSON.parse(body).secret_token, secret);
-    return { status: 200, headers: {}, body: Buffer.from('{"ok":true,"result":true}') };
+    return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from('{"ok":true,"result":true}') };
   });
   assert.equal(probes, 3);
   const blocked = createChatSender({ ...config, callback: { ...config.callback!, url: "https://127.0.0.1/" } });

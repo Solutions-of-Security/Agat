@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
-import { a2aHttpRequest } from "./a2a-transport.js";
+import { a2aHttpRequest, isPartialResponse, type A2ATransportResponse } from "./a2a-transport.js";
+import { parseStrictJson } from "./strict-json.js";
 
 export interface ChatConfig {
   enabled: boolean;
@@ -95,8 +96,28 @@ const postJson: PostJson = (url, body, headers, beforeSend) => a2aHttpRequest(ur
   method: "POST", signal: AbortSignal.timeout(12_000), headers: { accept: "application/json", "content-type": "application/json", ...headers }, body, beforeSend,
 }, policy);
 
-function parseBody(body: Buffer): ObjectRecord {
-  try { return record(JSON.parse(body.toString("utf8"))); } catch { return {}; }
+function telegramResponse(response: A2ATransportResponse): ObjectRecord | undefined {
+  if (isPartialResponse(response) || response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return;
+  }
+  try {
+    const payload = record(parseStrictJson(response.body, "round-trip"));
+    if (typeof payload.ok === "boolean") return payload;
+  } catch { /* A malformed receipt cannot confirm a send or authorize another. */ }
+}
+
+function matchesMessage(payload: ObjectRecord, bot: NonNullable<ChatConfig["telegram"]>, telegram: NonNullable<Delivery["telegram"]>) {
+  const message = record(payload.result);
+  const chat = record(message.chat);
+  const from = record(message.from);
+  const plain = (text: string) => text.replaceAll("\r\n", "\n").trim();
+  return payload.error_code === undefined && payload.parameters === undefined &&
+    positiveId(message.message_id) && positiveId(message.date) &&
+    message.business_connection_id === undefined && message.sender_business_bot === undefined && message.sender_chat === undefined &&
+    message.message_thread_id === undefined && message.is_topic_message === undefined && message.direct_messages_topic === undefined &&
+    chat.type === "private" && positiveId(chat.id) && String(chat.id) === telegram.recipient &&
+    from.is_bot === true && positiveId(from.id) && String(from.id) === bot.installation &&
+    typeof message.text === "string" && plain(message.text) !== "" && plain(message.text) === plain(telegram.text);
 }
 
 function retryDelay(value: unknown): number | undefined {
@@ -112,12 +133,20 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
       const response = await post(`https://api.telegram.org/bot${bot.token}/sendMessage`, JSON.stringify({
         chat_id: telegram.recipient, text: telegram.text, protect_content: true, link_preview_options: { is_disabled: true },
       }), {}, beforeSend);
-      const payload = parseBody(response.body);
-      if (response.status === 429 || payload.error_code === 429) {
+      const payload = telegramResponse(response);
+      if (!payload || response.status === 408 || response.status >= 500) return { status: "unknown" };
+      if (payload.ok) {
+        return { status: response.status === 200 && matchesMessage(payload, bot, telegram) ? "delivered" : "unknown" };
+      }
+      // A conflicting success/result must never trigger an automatic resend.
+      const code = response.status === 200 ? payload.error_code : response.status;
+      if (payload.result !== undefined || typeof code !== "number" || !Number.isInteger(code) ||
+        code < 400 || code >= 500 || code === 408 || (payload.error_code !== undefined && payload.error_code !== code)) {
+        return { status: "unknown" };
+      }
+      if (code === 429) {
         return { status: "retry", delaySeconds: retryDelay(record(payload.parameters).retry_after ?? response.headers["retry-after"]) };
       }
-      if (response.status === 200 && payload.ok === true && positiveId(record(payload.result).message_id)) return { status: "delivered" };
-      if (response.status >= 500 || response.status === 408 || response.status === 200 && payload.ok !== false) return { status: "unknown" };
       return { status: "dead-letter" };
     }
     const callback = config.callback;
@@ -145,8 +174,9 @@ export async function registerWebhook(bot: NonNullable<ChatConfig["telegram"]>, 
     const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
       url: url.href, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
     }), {}, beforeSend);
-    const payload = parseBody(response.body);
-    if (response.status === 200 && payload.ok === true && payload.result === true) return;
+    const payload = telegramResponse(response);
+    if (response.status === 200 && payload?.ok === true && payload.result === true &&
+      payload.error_code === undefined && payload.parameters === undefined) return;
   } catch { /* No upstream URL, token or response in the API error. */ }
   throw new Error("Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
 }
