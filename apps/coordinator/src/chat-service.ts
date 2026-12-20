@@ -243,7 +243,9 @@ export class ChatService {
     if (input.date > Math.floor(this.clock() / 1000) + 60) {
       throw new ChatError(503, "Проверьте дату сообщения и часы координатора");
     }
-    if (input.date <= Number(previous.accept_after) || input.date < sent ||
+    // Telegram only supplies seconds. A message from the opening second
+    // could still belong to another agent or to the previous binding owner.
+    if (input.date <= Math.max(session.opened, Number(previous.accept_after)) || input.date < sent ||
         (input.date - sent < 7 * DAY / 1000 && next <= last)) return false;
     const advanced = this.db.prepare("UPDATE chat_telegram_positions SET sent_at = ?, update_id = ? WHERE session = ?")
       .run(input.date, next, session.id);
@@ -292,7 +294,9 @@ export class ChatService {
       .run(eventKey, messageKey, payloadHash, this.clock() + RETENTION);
     if (Number(recorded.changes) !== 1) throw new ChatError(503, "Не удалось сохранить событие диалога");
     if (telegram && !this.advanceTelegram(session, input)) {
-      this.enqueue(session, "late", "Сообщение пришло с опозданием и пропущено. Проверьте состояние командой /status.");
+      this.enqueue(session, "late", input.date === session.opened
+        ? "Сообщение совпало с подключением диалога и пропущено. Повторите отправку через секунду."
+        : "Сообщение пришло с опозданием и пропущено. Проверьте состояние командой /status.");
       return { late: true };
     }
     this.db.prepare("UPDATE chat_sessions SET deadline = ? WHERE id = ?").run(this.clock() + RETENTION, session.id);
