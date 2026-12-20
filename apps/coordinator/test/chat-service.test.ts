@@ -14,6 +14,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { ChatService, ChatError } from "../src/chat-service.js";
 import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery } from "../src/chat-transport.js";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 import { loadConfig } from "../src/config.js";
@@ -32,9 +33,9 @@ const update = (id: number, text: string, user = 23456) => ({ update_id: id, mes
   message_id: id + 2000, date: Math.floor(Date.now() / 1000), text, from: { id: user, is_bot: false }, chat: { id: user, type: "private" },
 } });
 
-function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []) {
+function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = [], telemetry?: CoordinatorTelemetry) {
   const root = mkdtempSync(path.join(os.tmpdir(), "agat-chat-"));
-  const newStore = () => new AgatStore(path.join(root, "fixture.db"), { seedDemo: false, artifactsDir: path.join(root, "artifacts"),
+  const newStore = () => new AgatStore(path.join(root, "fixture.db"), { seedDemo: false, ...(telemetry && {telemetry}), artifactsDir: path.join(root, "artifacts"),
     credentialsKey: "synthetic-chat-credentials-key", modelEndpoints: ["https://openrouter.ai/api/v1", ...endpoints] });
   let store = newStore();
   store.createProject({ id: "alpha", name: "Alpha" });
@@ -64,7 +65,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
   };
   t.after(() => { chat.stop(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return {
-    create, actor, agent, principal, binding, sent, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
+    create, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
     receive: (id: number, text: string) => chat.receiveTelegram(secret, update(id, text)),
     count: () => store.db.prepare("SELECT COUNT(*) AS n FROM chat_turns").get()!.n,
     finish: (text: string) => {
@@ -279,6 +280,67 @@ test("a pre-receipt SQLite inbox keeps its original replay guarantee through upg
     await assert.rejects(send(id), (e:unknown) => e instanceof ChatError && e.status === 409);
   }
   assert.equal(f.count(),0);
+});
+
+test("chat cancellation closes spans only after commit and survives a broken telemetry sink", async t => {
+  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+  const f = fixture(t, undefined, [], telemetry);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  const turn = (await f.read(url)).turns[0]!;
+  const lease = f.store.leaseNext(f.worker.id);
+  assert.ok(lease);
+  const calls: unknown[] = [];
+  const committedStatus = () => f.store.packDecisionWrite(() => f.store.getRun(turn.runId, "alpha")?.status);
+  const stages = t.mock.method(telemetry, "endStage", (id: string, result: { status: string }) => {
+    calls.push(["stage", id, result.status, committedStatus()]);
+    throw new Error("injected telemetry failure");
+  });
+  const runs = t.mock.method(telemetry, "endRun", (id: string, result: { status: string }) => {
+    calls.push(["run", id, result.status, committedStatus()]);
+    throw new Error("injected telemetry failure");
+  });
+  const erase = () => f.chat.request(f.actor, "DELETE", url, { turnId: turn.id });
+  f.store.db.exec("CREATE TRIGGER abort_erase BEFORE DELETE ON chat_sessions BEGIN SELECT RAISE(ABORT,'injected deletion failure'); END;");
+  await assert.rejects(erase(), /injected deletion failure/);
+  assert.equal(committedStatus(), "running");
+  assert.equal(stages.mock.callCount(), 0);
+  assert.equal(runs.mock.callCount(), 0);
+  f.store.db.exec("DROP TRIGGER abort_erase");
+  assert.deepEqual(await erase(), {deleted: true});
+  assert.equal(committedStatus(), "cancelled");
+  assert.equal(f.count(), 0);
+  assert.equal(stages.mock.callCount(), 1);
+  assert.equal(runs.mock.callCount(), 1);
+  assert.deepEqual(calls, [
+    ["stage", lease.leaseId, "cancelled", "cancelled"],
+    ["run", turn.runId, "cancelled", "cancelled"],
+  ]);
+});
+
+test("a lost commit acknowledgement never publishes a cancellation on a later transaction", async t => {
+  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+  const f = fixture(t, undefined, [], telemetry);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  const turn = (await f.read(url)).turns[0]!;
+  assert.ok(f.store.leaseNext(f.worker.id));
+  const stages = t.mock.method(telemetry, "endStage");
+  const runs = t.mock.method(telemetry, "endRun");
+  const db = f.store.db, original = db.exec.bind(db);
+  const lost = Object.assign(new Error("lost commit"), { code: "AGAT_COMMIT_UNKNOWN" });
+  db.exec = (sql: string) => {
+    const result = original(sql);
+    if (sql === "COMMIT") throw lost;
+    return result;
+  };
+  try {
+    assert.throws(() => f.store.cancelRun(turn.runId, "alpha"), error => error === lost);
+  } finally { db.exec = original; }
+  assert.equal(f.store.getRun(turn.runId, "alpha")?.status, "cancelled");
+  f.store.atomic(() => {});
+  assert.equal(stages.mock.callCount(), 0);
+  assert.equal(runs.mock.callCount(), 0);
 });
 
 test("a stale deletion cannot erase a newer turn or its deliveries, even after restart", async t => {

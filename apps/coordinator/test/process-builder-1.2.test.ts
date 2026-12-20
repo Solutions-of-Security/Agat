@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
+import { AuthenticationError } from "../src/auth.js";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { normalizeProcessScheduleInput, processScheduleDefinition } from "../src/process-runtime.js";
 import type { ProcessGraph } from "../src/types.js";
@@ -19,8 +21,8 @@ afterEach(() => {
   while (stores.length > 0) stores.pop()?.close();
 });
 
-function createStore(): AgatStore {
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "process-1.2-tests" });
+function createStore(telemetry?: CoordinatorTelemetry): AgatStore {
+  const store = new AgatStore(":memory:", { seedDemo: false, ...(telemetry && {telemetry}), credentialsKey: "process-1.2-tests" });
   stores.push(store);
   return store;
 }
@@ -1114,6 +1116,148 @@ print(json.dumps({"attempts": attempts, "writes": len(records)}))
     assert.equal(old.key, test.activity!.request.headers["X-Visit"]);
     assert.equal(old.outcome, "unknown");
   });
+
+  for (const outcome of ["completed", "failed"] as const) {
+    it("reports cancellation once after the last " + outcome + " compensation commits", t => {
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      const store = createStore(telemetry);
+      const worker = registerWorker(store);
+      const process = store.createProcess({ name: "Cancel saga", graph: httpGraph(true) });
+      store.publishProcess(String(process.id));
+      const instance = store.startProcess(String(process.id), { input: "payload" })!;
+      store.completeLease(worker, store.leaseNext(worker)!.leaseId, '{"order":"7"}');
+      const interrupted = store.leaseNext(worker)!;
+      const stages = t.mock.method(telemetry, "endStage");
+      const runs = t.mock.method(telemetry, "endRun");
+      store.cancelProcessInstance(String(instance.id));
+      assert.equal(store.getProcessInstance(String(instance.id))?.status, "compensating");
+      assert.equal(stages.mock.callCount(), 1);
+      assert.deepEqual(stages.mock.calls[0]!.arguments, [interrupted.leaseId, { status: "cancelled" }]);
+      assert.equal(runs.mock.callCount(), 0);
+      const undo = store.leaseNext(worker)!;
+      store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(undo.leaseId);
+      const finish = () => outcome === "completed" ? store.completeLease(worker, undo.leaseId, "undone")
+        : store.failLease(worker, undo.leaseId, "failure");
+      assert.throws(() => store.atomic(() => { finish(); throw new Error("abort saga"); }), /abort saga/);
+      assert.equal(store.getProcessInstance(String(instance.id))?.status, "compensating");
+      assert.equal(stages.mock.callCount(), 1);
+      assert.equal(runs.mock.callCount(), 0);
+      finish();
+      assert.equal(store.getProcessInstance(String(instance.id))?.status, "cancelled");
+      assert.equal(stages.mock.callCount(), 2);
+      assert.equal(stages.mock.calls[1]!.arguments[0], undo.leaseId);
+      assert.equal(stages.mock.calls[1]!.arguments[1].status, outcome);
+      assert.equal(runs.mock.callCount(), 1);
+      assert.deepEqual(runs.mock.calls[0]!.arguments, [instance.runId, { status: "cancelled" }]);
+    });
+  }
+
+  it("closes an active process stage on identity revocation only after commit", t => {
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const store = createStore(telemetry);
+    const worker = registerWorker(store);
+    const process = store.createProcess({ name: "Revoke saga", graph: httpGraph(true) });
+    store.publishProcess(String(process.id));
+    const instance = store.startProcess(String(process.id), { input: "payload" })!;
+    const lease = store.leaseNext(worker)!;
+    const stages = t.mock.method(telemetry, "endStage");
+    const runs = t.mock.method(telemetry, "endRun");
+    store.setRunIdentityGuard({
+      bindRun() {},
+      assertRunAllowed() { throw new AuthenticationError(403, "revoked"); },
+      runAudit() { return undefined; },
+    });
+    assert.throws(() => store.atomic(() => { store.enforceRunIdentities(); throw new Error("abort revocation"); }), /abort revocation/);
+    assert.equal(stages.mock.callCount(), 0);
+    assert.equal(runs.mock.callCount(), 0);
+    store.enforceRunIdentities();
+    assert.equal(stages.mock.callCount(), 1);
+    assert.deepEqual(stages.mock.calls[0]!.arguments, [lease.leaseId, { status: "cancelled" }]);
+    assert.equal(runs.mock.callCount(), 1);
+    assert.deepEqual(runs.mock.calls[0]!.arguments, [instance.runId, { status: "cancelled" }]);
+  });
+
+  it("a broken observer cannot mask a rollback or leave a newly claimed lease open", t => {
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const store = createStore(telemetry);
+    const worker = registerWorker(store);
+    const process = store.createProcess({ name: "Abort", graph: httpGraph(false) });
+    store.publishProcess(String(process.id));
+    const seen: string[] = [];
+    const stages = t.mock.method(telemetry, "endStage", () => { seen.push("stage"); throw new Error("bad stage"); });
+    const runs = t.mock.method(telemetry, "endRun", () => {
+      store.atomic(() => seen.push("run"));
+      throw new Error("bad run");
+    });
+    const original = new RangeError("abort new run");
+    let runId: unknown, leaseId: unknown;
+    assert.throws(() => store.atomic(() => {
+      runId = store.startProcess(String(process.id), { input: "payload" })!.runId;
+      leaseId = store.leaseNext(worker)!.leaseId;
+      store.cancelRun(String(runId));
+      assert.deepEqual(seen, []);
+      throw original;
+    }), error => error === original);
+    assert.equal(store.getRun(String(runId)), null);
+    assert.deepEqual(seen, ["stage", "run"]);
+    assert.equal(stages.mock.callCount(), 1);
+    assert.deepEqual(stages.mock.calls[0]!.arguments, [leaseId, { status: "failed", errorType: "RangeError" }]);
+    assert.equal(runs.mock.callCount(), 1);
+    assert.deepEqual(runs.mock.calls[0]!.arguments, [runId, { status: "failed", errorType: "RangeError" }]);
+    store.atomic(() => {});
+    assert.deepEqual(seen, ["stage", "run"]);
+  });
+
+  it("does not report failure for a new process when the outer commit is unconfirmed", t => {
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const store = createStore(telemetry);
+    const worker = registerWorker(store);
+    const process = store.createProcess({ name: "Lost acknowledgement", graph: httpGraph(false) });
+    store.publishProcess(String(process.id));
+    const stages = t.mock.method(telemetry, "endStage");
+    const runs = t.mock.method(telemetry, "endRun");
+    const db = store.db, exec = db.exec.bind(db);
+    const lost = Object.assign(new Error("lost"), { code: "AGAT_COMMIT_UNKNOWN" });
+    db.exec = (sql: string) => {
+      const result = exec(sql);
+      if (sql === "COMMIT") throw lost;
+      return result;
+    };
+    let runId = "";
+    try {
+      assert.throws(() => store.atomic(() => {
+        runId = String(store.startProcess(String(process.id), { input: "payload" })!.runId);
+        assert.ok(store.leaseNext(worker));
+        store.cancelRun(runId);
+      }), error => error === lost);
+    } finally { db.exec = exec; }
+    assert.equal(store.getRun(runId)?.status, "cancelled");
+    store.atomic(() => {});
+    assert.equal(stages.mock.callCount(), 0);
+    assert.equal(runs.mock.callCount(), 0);
+  });
+
+  for (const outcome of ["completed", "failed"] as const) {
+    it("publishes one stage and run on ordinary process " + outcome, t => {
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      const store = createStore(telemetry);
+      const worker = registerWorker(store);
+      const process = store.createProcess({ name: "Finish", graph: httpGraph(false) });
+      store.publishProcess(String(process.id));
+      const instance = store.startProcess(String(process.id), { input: "payload" })!;
+      const lease = store.leaseNext(worker)!;
+      const seen: string[] = [];
+      const stages = t.mock.method(telemetry, "endStage", () => { seen.push("stage"); });
+      const runs = t.mock.method(telemetry, "endRun", () => { seen.push("run"); });
+      store.db.prepare("UPDATE stages SET max_attempts = 1 WHERE lease_id = ?").run(lease.leaseId);
+      if (outcome === "completed") store.completeLease(worker, lease.leaseId, "done");
+      else store.failLease(worker, lease.leaseId, "failure");
+      assert.equal(store.getRun(String(instance.runId))?.status, outcome);
+      assert.deepEqual(seen, ["stage", "run"]);
+      assert.equal(stages.mock.calls[0]!.arguments[1].status, outcome);
+      assert.equal(runs.mock.calls[0]!.arguments[1].status, outcome);
+    });
+  }
 
   it("runs compensations in reverse order and keeps their calls idempotent", () => {
     const store = createStore();

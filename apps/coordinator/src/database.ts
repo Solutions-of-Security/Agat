@@ -106,7 +106,7 @@ import { renderProcessTemplate } from "./process-expressions.js";
 import { type PreparedFormFiles, ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { createToken, hashToken, tokensEqual } from "./security.js";
-import { CoordinatorTelemetry } from "./telemetry.js";
+import { CoordinatorTelemetry, type SpanCompletion } from "./telemetry.js";
 import {
   chunkKnowledgeText,
   embeddingChunkByteLimit,
@@ -1720,6 +1720,8 @@ export class AgatStore {
     runAudit(runId: string): Record<string, unknown> | undefined;
   };
   private readonly transactionProcessSpans = new Set<string>();
+  private readonly transactionStageSpans = new Set<string>();
+  private transactionSpans: { stage: Map<string, SpanCompletion>; run: Map<string, SpanCompletion> } | null = null;
   private readonly transactionLeaseFailures = new Set<string>();
   private readonly leaseFailureListeners = new Set<(instanceId: string) => void>();
   private readonly transactionFiles = new Set<ArtifactFile>();
@@ -1924,6 +1926,9 @@ export class AgatStore {
             // Revocation cannot authorize new compensation side effects.
             this.quiesceProcessExecution(String(instance.id), error.message, timestamp);
             this.db.prepare("UPDATE process_compensations SET status = 'cancelled', completed_at = ? WHERE instance_id = ? AND status IN ('armed', 'queued')").run(timestamp, String(instance.id));
+            for (const lease of this.db.prepare("SELECT lease_id FROM stages WHERE run_id = ? AND status = 'running' AND lease_id IS NOT NULL").all(String(run.id))) {
+              this.endSpan("stage", String(lease.lease_id), { status: "cancelled" });
+            }
             this.finalizeProcessTerminal(String(instance.id), String(run.id), "cancelled", "Индивидуальные полномочия отозваны или истекли");
             this.db.prepare("UPDATE stages SET node_id = NULL, lease_id = NULL, lease_expires_at = NULL WHERE run_id = ? AND status = 'cancelled'").run(String(run.id));
           } else this.cancelRun(String(run.id), String(run.project_id));
@@ -9823,10 +9828,11 @@ export class AgatStore {
       });
     } catch (error) {
       for (const runId of startedRunIds) {
-        this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
+        this.failStartedRun(runId, error);
       }
       throw error;
     }
+    if (this.transactionDepth) for (const id of startedRunIds) this.transactionProcessSpans.add(id);
     this.addEvent(null, null, null, "info", "eval.experiment.created", `Запущен golden experiment «${name}»`, {
       projectId: project,
       experimentId,
@@ -10095,10 +10101,11 @@ export class AgatStore {
       },"read_committed");
     } catch (error) {
       for (const runId of startedRunIds) {
-        this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
+        this.failStartedRun(runId, error);
       }
       throw error;
     }
+    if (this.transactionDepth) for (const id of startedRunIds) this.transactionProcessSpans.add(id);
     return this.getEvalExperiment(experimentId, project);
   }
 
@@ -13724,7 +13731,7 @@ export class AgatStore {
       }
       return this.getProcessInstance(instanceId, project)!;
     } catch (error) {
-      this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
+      this.failStartedRun(runId, error);
       throw error;
     }
   }
@@ -14063,7 +14070,7 @@ export class AgatStore {
       this.recordIntentEvent(scope.runId, r);
       return outcome;
     }, "read_committed");
-    if (retired) this.telemetry.endStage(retired, {status: "cancelled"});
+    if (retired) this.endSpan("stage", retired, { status: "cancelled" });
     return result;
   }
 
@@ -14218,7 +14225,7 @@ export class AgatStore {
       `).all(String(instance.run_id)) as Row[];
       this.triggerProcessFailure(instanceId, String(instance.run_id), "Экземпляр процесса остановлен оператором", "cancelled");
       for (const lease of activeLeases) {
-        if (typeof lease.lease_id === "string") this.telemetry.endStage(lease.lease_id, { status: "cancelled" });
+        if (typeof lease.lease_id === "string") this.endSpan("stage", lease.lease_id, { status: "cancelled" });
       }
       return true;
     });
@@ -14262,9 +14269,9 @@ export class AgatStore {
         source: "external_or_operator",
       });
       for (const lease of activeLeases) {
-        if (typeof lease.lease_id === "string") this.telemetry.endStage(lease.lease_id, { status: "cancelled" });
+        if (typeof lease.lease_id === "string") this.endSpan("stage", lease.lease_id, { status: "cancelled" });
       }
-      this.telemetry.endRun(runId, { status: "cancelled" });
+      this.endSpan("run", runId, { status: "cancelled" });
       return true;
     });
   }
@@ -14410,8 +14417,7 @@ export class AgatStore {
         }
       });
     } catch (error) {
-      this.transactionProcessSpans.delete(runId);
-      this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
+      this.failStartedRun(runId, error);
       throw error;
     }
 
@@ -15455,7 +15461,7 @@ export class AgatStore {
     this.enforceRunIdentities();
     let startedLeaseId: string | null = null;
     try {
-      return this.transaction(() => {
+      const result = this.transaction<LeasePayload | null>(() => {
       this.completeAutomaticWaitStages();
       const dueTeams = this.cleanupExpiredLeases();
       const slot = this.schedulingNode(nodeId);
@@ -16172,12 +16178,13 @@ export class AgatStore {
           guidance: intervention.state.guidance}} : {}),
       };
       }, "read_committed");
+      if (this.transactionDepth && startedLeaseId) this.transactionStageSpans.add(startedLeaseId);
+      return result;
     } catch (error) {
       if (startedLeaseId) {
-        this.telemetry.endStage(startedLeaseId, {
-          status: "failed",
-          errorType: error instanceof Error ? error.name : "LeaseDispatchError",
-        });
+        if (this.transactionDepth) this.transactionStageSpans.add(startedLeaseId);
+        const completion = this.spanFailure(error);
+        if (completion) this.endSpan("stage", startedLeaseId, completion);
       }
       throw error;
     }
@@ -16520,7 +16527,7 @@ export class AgatStore {
     const metrics = normalizeExecutionMetrics(executionMetrics);
     let completedRunId: string | null = null;
     let outputRejected = false;
-    const result = this.transaction(() => {
+    const settle = () => {
       const stage = this.db
         .prepare(`
           SELECT s.*, r.project_id, r.replay_of_run_id, r.result_destination, r.artifact_path, a.name AS agent_name
@@ -16763,29 +16770,32 @@ export class AgatStore {
         this.db.prepare("UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?").run(timestamp, String(stage.run_id));
       }
       return { runCompleted: false, processInstanceId: null };
-    });
-    const spanAttributes: Record<string, string | number | boolean> = {
-      "agat.output.characters": output.length,
     };
-    if (metrics.durationMs !== undefined) spanAttributes["agat.stage.duration_ms"] = metrics.durationMs;
-    if (metrics.modelCalls !== undefined) spanAttributes["agat.model.calls"] = metrics.modelCalls;
-    if (metrics.toolCalls !== undefined) spanAttributes["agat.tool.calls"] = metrics.toolCalls;
-    if (metrics.inputTokens !== undefined) spanAttributes["gen_ai.usage.input_tokens"] = metrics.inputTokens;
-    if (metrics.outputTokens !== undefined) spanAttributes["gen_ai.usage.output_tokens"] = metrics.outputTokens;
-    if (metrics.model) spanAttributes["gen_ai.response.model"] = metrics.model;
-    this.telemetry.endStage(leaseId, { status: outputRejected ? "failed" : "completed", attributes: spanAttributes });
-    if (completedRunId) {
-      const terminal = this.db.prepare("SELECT status FROM runs WHERE id = ?").get(completedRunId) as Row | undefined;
-      if (terminal?.status === "completed") this.telemetry.endRun(completedRunId, { status: "completed" });
-      else if (terminal?.status === "failed") this.telemetry.endRun(completedRunId, { status: "failed", errorType: "ProcessFailed" });
-      else if (terminal?.status === "cancelled") this.telemetry.endRun(completedRunId, { status: "cancelled" });
-    }
-    return result;
+    return this.transaction(() => {
+      const result = settle();
+      const spanAttributes: Record<string, string | number | boolean> = {
+        "agat.output.characters": output.length,
+      };
+      if (metrics.durationMs !== undefined) spanAttributes["agat.stage.duration_ms"] = metrics.durationMs;
+      if (metrics.modelCalls !== undefined) spanAttributes["agat.model.calls"] = metrics.modelCalls;
+      if (metrics.toolCalls !== undefined) spanAttributes["agat.tool.calls"] = metrics.toolCalls;
+      if (metrics.inputTokens !== undefined) spanAttributes["gen_ai.usage.input_tokens"] = metrics.inputTokens;
+      if (metrics.outputTokens !== undefined) spanAttributes["gen_ai.usage.output_tokens"] = metrics.outputTokens;
+      if (metrics.model) spanAttributes["gen_ai.response.model"] = metrics.model;
+      this.endSpan("stage", leaseId, { status: outputRejected ? "failed" : "completed", attributes: spanAttributes });
+      if (completedRunId) {
+        const terminal = this.db.prepare("SELECT status FROM runs WHERE id = ?").get(completedRunId) as Row | undefined;
+        if (terminal?.status === "completed") this.endSpan("run", completedRunId, { status: "completed" });
+        else if (terminal?.status === "failed") this.endSpan("run", completedRunId, { status: "failed", errorType: "ProcessFailed" });
+        // Only finalizeProcessTerminal closes a cancelled run after compensation.
+      }
+      return result;
+    });
   }
 
   failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit): { retrying: boolean; processInstanceId: string | null } {
     let failedRunId: string | null = null;
-    const result = this.transaction(() => {
+    const settle = () => {
       const stage = this.db
         .prepare(`
           SELECT * FROM stages WHERE node_id = ? AND lease_id = ? AND status = 'running'
@@ -16870,21 +16880,24 @@ export class AgatStore {
           ? String(parentLink.parent_instance_id)
           : processInstance ? String(processInstance.id) : null,
       };
-    });
-    this.telemetry.endStage(leaseId, {
-      status: "failed",
-      errorType: errorMessage.split(":", 1)[0]?.slice(0, 120) || "WorkerError",
-    });
-    if (!result.retrying && failedRunId) {
-      const run = this.db.prepare(`SELECT status FROM runs WHERE id = ?`).get(failedRunId) as Row | undefined;
-      if (run?.status === "failed" || run?.status === "cancelled") {
-        this.telemetry.endRun(failedRunId, {
-          status: String(run.status) as "failed" | "cancelled",
-          errorType: errorMessage.split(":", 1)[0]?.slice(0, 120) || "WorkerError",
-        });
+    };
+    return this.transaction(() => {
+      const result = settle();
+      this.endSpan("stage", leaseId, {
+        status: "failed",
+        errorType: errorMessage.split(":", 1)[0]?.slice(0, 120) || "WorkerError",
+      });
+      if (!result.retrying && failedRunId) {
+        const run = this.db.prepare(`SELECT status FROM runs WHERE id = ?`).get(failedRunId) as Row | undefined;
+        if (run?.status === "failed") {
+          this.endSpan("run", failedRunId, {
+            status: "failed",
+            errorType: errorMessage.split(":", 1)[0]?.slice(0, 120) || "WorkerError",
+          });
+        }
       }
-    }
-    return result;
+      return result;
+    });
   }
 
   reviewModelStage(stageId: string, projectId: string, actor: string, formData?: unknown) {
@@ -17034,7 +17047,7 @@ export class AgatStore {
         } else {
           this.db.prepare("UPDATE runs SET status = 'cancelled', completed_at = ?, updated_at = ? WHERE id = ?")
             .run(timestamp, timestamp, String(stage.run_id));
-          this.telemetry.endRun(String(stage.run_id), { status: "cancelled" });
+          this.endSpan("run", String(stage.run_id), { status: "cancelled" });
         }
       }
       return processInstance ? String(processInstance.id) : null;
@@ -17665,10 +17678,11 @@ export class AgatStore {
       });
     } catch (error) {
       for (const replayId of startedRunIds) {
-        this.telemetry.endRun(replayId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
+        this.failStartedRun(replayId, error);
       }
       throw error;
     }
+    if (this.transactionDepth) for (const id of startedRunIds) this.transactionProcessSpans.add(id);
     this.addEvent(runId, null, null, "info", "evaluation.replay.created", "Создана группа сравнения replay", {
       evaluationGroupId,
       candidateRunIds: created.map((run) => run.id),
@@ -19239,7 +19253,7 @@ export class AgatStore {
           if (processInstance) this.transactionLeaseFailures.add(String(processInstance.id));
         }
         if (typeof stage.lease_id === "string") {
-          this.telemetry.endStage(stage.lease_id, { status: "failed", errorType: failure });
+          this.endSpan("stage", stage.lease_id, { status: "failed", errorType: failure });
         }
         if (retrying) {
           const retryStatus = stage.stage_kind === "compensation" ? "compensating" : "queued";
@@ -19267,7 +19281,7 @@ export class AgatStore {
           } else {
             this.db.prepare("UPDATE runs SET status = 'failed', completed_at = ?, updated_at = ? WHERE id = ?")
               .run(timestamp, timestamp, String(stage.run_id));
-            this.telemetry.endRun(String(stage.run_id), { status: "failed", errorType: failure });
+            this.endSpan("run", String(stage.run_id), { status: "failed", errorType: failure });
           }
         }
         this.addEvent(
@@ -19961,7 +19975,7 @@ export class AgatStore {
     this.checkpoints.forgetRun(runId);
     for (const stage of active) {
       this.expireWaitingMcpCallsForLease(String(stage.lease_id), "Выполнение этапа прервано");
-      this.telemetry.endStage(String(stage.lease_id), {status: "cancelled"});
+      this.endSpan("stage", String(stage.lease_id), { status: "cancelled" });
     }
   }
 
@@ -20479,7 +20493,7 @@ export class AgatStore {
           UPDATE process_compensations SET status = 'skipped', completed_at = ?
           WHERE instance_id = ? AND status = 'armed'
         `).run(timestamp, instanceId);
-        this.telemetry.endRun(runId, { status: "completed" });
+        this.endSpan("run", runId, { status: "completed" });
         this.completeParentSubprocess(instanceId);
         return true;
       }
@@ -21369,7 +21383,7 @@ export class AgatStore {
     this.addEvent(runId, null, null, status === "failed" ? "error" : "warn", `process.instance.${status}`, message.slice(0, 4_000), {
       processInstanceId: instanceId,
     });
-    this.telemetry.endRun(runId, { status, ...(status === "failed" ? { errorType: "ProcessFailed" } : {}) });
+    this.endSpan("run", runId, { status, ...(status === "failed" ? { errorType: "ProcessFailed" } : {}) });
     this.completeParentSubprocess(instanceId);
   }
 
@@ -21942,16 +21956,75 @@ export class AgatStore {
     if (this.transactionDepth > 0) throw new Error(label + " requires a separate read snapshot");
     this.db.exec(this.db.dialect === "postgresql" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
     this.transactionDepth = 1;
+    let committed = false;
+    let rollback: SpanCompletion | undefined;
     try {
       const result = read();
       this.db.exec("COMMIT");
+      committed = true;
       return result;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* Preserve the snapshot/COMMIT failure; never emit its result. */ }
+      try { this.db.exec("ROLLBACK"); rollback = this.spanFailure(error); } catch { /* Keep the original error. */ }
       throw error;
     } finally {
       this.transactionDepth = 0;
+      this.finishTransactionObservers(committed, rollback);
     }
+  }
+
+  // Nested writes can still be rolled back. Close each span once, only after
+  // the outer commit is confirmed, even if several transitions observe it.
+  private endSpan(kind: "stage" | "run", id: string, completion: SpanCompletion): void {
+    if (this.transactionDepth) {
+      const pending = this.transactionSpans ??= { stage: new Map<string, SpanCompletion>(), run: new Map<string, SpanCompletion>() };
+      if (!pending[kind].has(id)) pending[kind].set(id, completion);
+      return;
+    }
+    try {
+      if (kind === "stage") this.telemetry.endStage(id, completion);
+      else this.telemetry.endRun(id, completion);
+    } catch {
+      console.warn("Не удалось завершить трассировку");
+    }
+  }
+
+  private finishTransactionObservers(committed: boolean, rollback?: SpanCompletion): void {
+    // The sink and the listeners can call back into this store. Detach every
+    // queue before the first notification. Unknown commits publish neither
+    // success nor failure. A periodic tick still reconciles expired leases.
+    const pending = this.transactionSpans;
+    this.transactionSpans = null;
+    const failures = committed && this.transactionLeaseFailures.size ? [...this.transactionLeaseFailures] : [];
+    this.transactionLeaseFailures.clear();
+    const stages = rollback ? [...this.transactionStageSpans] : [];
+    const runs = rollback ? [...this.transactionProcessSpans] : [];
+    this.transactionStageSpans.clear();
+    this.transactionProcessSpans.clear();
+    if (rollback) {
+      // Only spans opened inside the aborted write lost their backing rows.
+      for (const id of stages) this.endSpan("stage", id, rollback);
+      for (const id of runs) this.endSpan("run", id, rollback);
+    }
+    if (committed && pending) {
+      for (const [id, completion] of pending.stage) this.endSpan("stage", id, completion);
+      for (const [id, completion] of pending.run) this.endSpan("run", id, completion);
+    }
+    for (const id of failures) {
+      for (const notify of [...this.leaseFailureListeners]) {
+        try { notify(id); } catch { console.warn("Не удалось уведомить процесс о сбое этапа"); }
+      }
+    }
+  }
+
+  private spanFailure(error: unknown): SpanCompletion | undefined {
+    if (error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN") return undefined;
+    return { status: "failed", errorType: error instanceof Error ? error.name : "Error" };
+  }
+
+  private failStartedRun(id: string, error: unknown): void {
+    if (this.transactionDepth) this.transactionProcessSpans.add(id);
+    const completion = this.spanFailure(error);
+    if (completion) this.endSpan("run", id, completion);
   }
 
   private ensureTransactionActive(): void {
@@ -21979,9 +22052,9 @@ export class AgatStore {
     this.db.exec(stableWrite ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE"
       : freshReads ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN IMMEDIATE");
     this.transactionDepth = 1;
-    this.transactionProcessSpans.clear();
     let committing = false;
     let committed = false;
+    let rollback: SpanCompletion | undefined;
     try {
       if (legacy) {
         this.db.exec("INSERT INTO agat_transaction_guard VALUES(1)");
@@ -21996,9 +22069,6 @@ export class AgatStore {
       committed = true;
       return result;
     } catch (error) {
-      for (const runId of this.transactionProcessSpans) {
-        this.telemetry.endRun(runId, { status: "failed", errorType: error instanceof Error ? error.name : "Error" });
-      }
       const unknown = error instanceof Error && "code" in error && error.code === "AGAT_COMMIT_UNKNOWN";
       // SQLITE_FULL and RAISE(ROLLBACK) may have already rolled back the
       // entire transaction before we attempted COMMIT.
@@ -22015,6 +22085,7 @@ export class AgatStore {
           if (!autoRollback && !unknown) throw rollbackError;
         }
       }
+      rollback = this.spanFailure(error);
       if (!unknown) for (const publication of this.transactionFiles) {
         if (this.db instanceof DatabaseSync) {
           // A callback can commit directly and open a second transaction.
@@ -22027,22 +22098,11 @@ export class AgatStore {
       }
       throw error;
     } finally {
-      this.transactionProcessSpans.clear();
       this.transactionFailure = null;
       this.legacySqliteGuard = false;
       this.transactionFiles.clear();
       this.transactionDepth = 0;
-      // cleanupExpiredLeases may have run inside a dispatch transaction.
-      // Discard hints even on unknown commit. A periodic tick still reconciles.
-      if (this.transactionLeaseFailures.size) {
-        const failures = [...this.transactionLeaseFailures];
-        this.transactionLeaseFailures.clear();
-        if (committed) for (const id of failures) {
-          for (const notify of [...this.leaseFailureListeners]) {
-            try { notify(id); } catch { console.warn("Не удалось уведомить процесс о сбое этапа"); }
-          }
-        }
-      }
+      this.finishTransactionObservers(committed, rollback);
     }
   }
 }
