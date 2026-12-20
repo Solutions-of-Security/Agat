@@ -150,7 +150,8 @@ def catalog(snapshot: dict) -> list[dict]:
         tools.append({
             "name": name,
             "description": f'{snapshot["repository"]} @ {commit}. {description}',
-            "inputSchema": {"type": "object", "additionalProperties": False,
+            "inputSchema": {"$id": f"urn:agat:git-workspace:1.3:{name}:{version}",
+                            "type": "object", "additionalProperties": False,
                             "properties": {"baseCommit": {"type": "string", "const": commit},
                                            "snapshotSha256": {"type": "string", "const": version},
                                            **({"path": path} if read else {"edits": changes})},
@@ -230,6 +231,7 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
     editable = set(snapshot["editable"])
     result = {"contract": "agat.git-workspace.v1", "operation": tool,
               "repository": snapshot["repository"], "baseCommit": snapshot["baseCommit"], "snapshotSha256": version}
+    result["snapshot"] = manifest
     if tool == "inspect":
         if set(args) - {"baseCommit", "snapshotSha256", "path"}:
             raise ValueError("unexpected argument")
@@ -237,8 +239,7 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
             path = safe_path(args["path"])
             return {**result, "path": path, "text": files[path],
                     "sha256": sha(files[path]), "editable": path in editable}
-        return {**result, "files": sorted(files), "editable": sorted(editable), "test": snapshot["test"],
-                "snapshot": manifest}
+        return {**result, "files": sorted(files), "editable": sorted(editable), "test": snapshot["test"]}
     if tool not in {"diff", "verify"} or set(args) != {"baseCommit", "snapshotSha256", "edits"}:
         raise ValueError("unsupported operation")
     edits = args["edits"]
@@ -270,12 +271,13 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
         raise ValueError("oversized patch")
     result.update(changes=changed, patch=patch, patchSha256=sha(patch), workspaceBytes=workspace_bytes)
     if tool == "verify":
-        result["snapshot"] = manifest
         result.update(run_test(snapshot, files))
     return result
 
 
 def main() -> None:
+    if len(sys.argv) != 1:
+        raise ValueError("unexpected workspace arguments")
     snapshot = load_snapshot(ROOT / "workspace.json")
     state = "start"
     while line := sys.stdin.buffer.readline(256 * 1024):
@@ -289,7 +291,7 @@ def main() -> None:
         answer = {"jsonrpc": "2.0", "id": request["id"]}
         if method == "initialize" and state == "start":
             answer["result"] = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
-                                "serverInfo": {"name": "agat.git-workspace", "version": "1.2.0"}}
+                                "serverInfo": {"name": "agat.git-workspace", "version": "1.3.0"}}
             state = "initialized"
         elif method == "tools/list" and state == "ready":
             answer["result"] = {"tools": catalog(snapshot)}

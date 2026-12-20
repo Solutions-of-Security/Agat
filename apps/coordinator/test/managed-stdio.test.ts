@@ -128,7 +128,7 @@ test("probe, project-scoped readiness, approval, deduplication and encrypted evi
 });
 
 test("an ordinary OCI tool called verify cannot mint a workspace receipt through its payload", async t => {
-  const { gateway, store, lease } = fixture(t, req => ({
+  const { gateway, store, lease, executions } = fixture(t, req => ({
     ...textResult(evidence), workspaceCallId: req.callId, workspaceProfile: req.profile.profileSha256,
   }));
   const input = profile();
@@ -136,7 +136,10 @@ test("an ordinary OCI tool called verify cannot mint a workspace receipt through
   const pending = await gateway.callLeaseTool(lease());
   const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
   assert.equal(result.status, "completed");
-  assert.deepEqual(workspaceEvidence(result.result), evidence);
+  // Keep the arbitrary OCI output intact, but extra fields rule it out as a pinned Git response.
+  assert.deepEqual(result.result, { ...textResult(evidence), workspaceCallId: pending.callId,
+    workspaceProfile: executions[0]!.profile.profileSha256 });
+  assert.equal(workspaceEvidence(result.result), null);
   assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });
 
@@ -668,6 +671,135 @@ test("the edited workspace may use exactly four MiB in either edit order, but ne
   for (const reverse of [false, true]) {
     assert.equal(verify("aaaa\n", reverse)?.workspaceBytes, cap);
     assert.throws(() => verify("aaaя\n", reverse));
+  }
+});
+
+function manifestProfile(name: string, version = sizedVersion) {
+  const input = versionedProfile(name, version);
+  input.sandbox!.tool.inputSchema.$id = "urn:agat:git-workspace:1.3:" + name + ":" + version;
+  return input;
+}
+
+const identified = { contract: evidence.contract, baseCommit: commit, repository: "demo" };
+const read = { ...identified, operation: "inspect", path: "demo.py", text: "a\n", sha256: sha("a\n"), editable: true };
+const preview = { ...identified, operation: "diff", patch, patchSha256: sha(patch), changes: evidence.changes };
+const receiptFields = { snapshot: sizedSnapshot, snapshotSha256: sizedVersion };
+
+async function previewFixture(t: TestContext, input: CreateMcpServerInput) {
+  let response: unknown;
+  const { gateway, lease } = fixture(t, () => response);
+  await gateway.createServer(input, "default");
+  const current = lease();
+  const name = input.sandbox!.tool.name;
+  let calls = 0;
+  return async (data: object, args: Record<string, unknown>, expected = "completed", raw = false) => {
+    response = raw ? data : textResult(data);
+    const pending = await gateway.callLeaseTool({ ...current, publicName: "dev_" + name + "__" + name,
+      arguments: args, clientCallId: name + "-" + ++calls });
+    assert.equal(pending.status, "waiting_approval");
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, expected, JSON.stringify({ name, calls, error: result.error }));
+    if (expected === "completed") assert.deepEqual(result.result, response);
+    else assert.ok(result.result == null);
+  };
+}
+
+test("inspect binds file contents and the complete list to the registered snapshot even without a supplied hash", async t => {
+  const call = await previewFixture(t, manifestProfile("inspect"));
+  const args = { baseCommit: commit, path: read.path };
+  const report = { ...read, ...receiptFields };
+  await call(report, args);
+  await call(report, { ...args, snapshotSha256: sizedVersion });
+  for (const update of [
+    { snapshot: undefined }, { snapshotSha256: snapshotSha256, snapshot }, { snapshotSha256: undefined },
+    { path: "2" }, { repository: "other" }, { baseCommit: "c".repeat(40) }, { editable: false },
+    { sha256: sha("b\n"), text: "b\n" }, { text: "b\n" }, { operation: "verify" }, { passed: true },
+  ]) await call({ ...report, ...update }, args, "failed");
+  const test = { ...report, path: "test.py", sha256: sha("assert True\n"), text: "assert True\n", editable: false };
+  await call(test, { ...args, path: test.path });
+  await call({ ...test, editable: true }, { ...args, path: test.path }, "failed");
+  const listing = { ...identified, ...receiptFields, operation: "inspect", files: ["10", "2", "demo.py", "test.py"],
+    editable: ["demo.py"], test: "test.py" };
+  await call(listing, { baseCommit: commit });
+  for (const update of [
+    { test: "demo.py" }, { editable: ["2"] }, { files: ["2", "10", "demo.py", "test.py"] },
+    { files: ["demo.py", "test.py"] }, { files: ["10", "2", "demo.py", "demo.py", "test.py"] },
+  ]) await call({ ...listing, ...update }, { baseCommit: commit }, "failed");
+});
+
+test("diff checks the manifest, patch text, byte totals and edit hashes before returning a preview", async t => {
+  const call = await previewFixture(t, manifestProfile("diff"));
+  const data = { ...preview, ...receiptFields, workspaceBytes: 22 };
+  await call(data, sizedArgs);
+  const altered = patch.replace("+b\n", "+c\n");
+  for (const update of [
+    { patch: altered, patchSha256: sha(altered) }, { patchSha256: sha("other") }, { snapshot: undefined },
+    { workspaceBytes: 23 }, { workspaceBytes: undefined }, { changes: null }, { changes: {} }, { changes: [] },
+    { changes: { "demo.py": { ...evidence.changes["demo.py"], afterSha256: sha("c\n") } } },
+    { snapshot: { ...sizedSnapshot, editable: ["2"] } }, { command: evidence.command }, { passed: true },
+  ]) await call({ ...data, ...update }, sizedArgs, "failed");
+  await call(textResult(data, true), sizedArgs, "failed", true);
+  await call({ ...textResult(data), structuredContent: { passed: true } }, sizedArgs, "failed", true);
+  await call({ content: [{ ...textResult(data).content[0], other: "different" }], isError: false }, sizedArgs, "failed", true);
+  await call({ content: [...textResult(data).content, ...textResult(data).content], isError: false }, sizedArgs, "failed", true);
+  const refused = { content: [{ type: "text", text:
+    "Workspace operation rejected. Check base, snapshotSha256, editable paths, hashes and limits." }], isError: true };
+  await call(refused, sizedArgs, "completed", true);
+  await call({ ...refused, structuredContent: {} }, sizedArgs, "failed", true);
+});
+
+test("older pinned checkouts keep their proven read and preview formats", async t => {
+  const request = { baseCommit: commit, path: read.path };
+  const inspect = await previewFixture(t, profile("inspect"));
+  await inspect(read, request);
+  await inspect({ ...read, text: "b\n" }, request, "failed");
+  const oldDiff = await previewFixture(t, profile("diff"));
+  await oldDiff(preview, args);
+  const list = { ...identified, operation: "inspect", files: ["10", "2", "demo.py", "test.py"], editable: ["demo.py"], test: "test.py" };
+  await inspect(list, { baseCommit: commit });
+  const versioned = await previewFixture(t, versionedProfile("inspect"));
+  await versioned({ ...read, snapshotSha256 }, request);
+  await versioned({ ...list, snapshotSha256, snapshot }, { baseCommit: commit });
+  const sized = await previewFixture(t, versionedProfile("inspect", sizedVersion));
+  await sized({ ...list, ...receiptFields }, { baseCommit: commit });
+  await sized({ ...read, snapshotSha256: sizedVersion }, request);
+  const previous = await previewFixture(t, versionedProfile("diff", sizedVersion));
+  await previous({ ...preview, snapshotSha256: sizedVersion, workspaceBytes: 22 }, sizedArgs);
+  await versioned({ ...read, snapshotSha256: sizedVersion }, request, "failed");
+  const diff = await previewFixture(t, versionedProfile("diff"));
+  await diff({ ...preview, snapshotSha256 }, versionedArgs);
+  await diff({ ...preview, snapshotSha256, patch: patch + patch, patchSha256: sha(patch + patch) }, versionedArgs, "failed");
+});
+
+test("new profiles require byte accounting even for an internally valid v1 snapshot", async t => {
+  const inspect = await previewFixture(t, manifestProfile("inspect", snapshotSha256));
+  await inspect({ ...read, snapshotSha256, snapshot }, { baseCommit: commit, path: read.path }, "failed");
+  const diff = await previewFixture(t, manifestProfile("diff", snapshotSha256));
+  await diff({ ...preview, snapshotSha256, snapshot }, versionedArgs, "failed");
+  const verify = await previewFixture(t, manifestProfile("verify", snapshotSha256));
+  await verify(versionedEvidence, versionedArgs, "failed");
+  const current = await previewFixture(t, manifestProfile("verify"));
+  await current(sizedEvidence, sizedArgs);
+  await current({ ...sizedEvidence, other: true }, sizedArgs, "failed");
+  assert.throws(() => checkedWorkspaceEvidence({ ...textResult(sizedEvidence), structuredContent: {} }, sizedArgs));
+});
+
+test("readiness requires all three profiles to use the same manifest mode", async t => {
+  const { gateway } = fixture(t);
+  const ready = () => managedTools(gateway.listServers("default")).workspace;
+  await gateway.createServer(manifestProfile("inspect"), "default");
+  await gateway.createServer(manifestProfile("diff"), "default");
+  await gateway.createServer(versionedProfile("verify", sizedVersion), "default");
+  assert.equal(ready(), false);
+  await gateway.createServer({ ...manifestProfile("verify"), namespace: "new_verify", name: "new verify" }, "default");
+  assert.equal(ready(), true);
+  const missing = profile("inspect");
+  missing.sandbox!.tool.inputSchema.$id = manifestProfile("inspect").sandbox!.tool.inputSchema.$id;
+  assert.throws(() => normalizeMcpServerInput(missing), /схеме/);
+  for (const name of ["inspect", "diff", "verify"]) {
+    const other = manifestProfile(name);
+    other.sandbox!.command!.push("extra");
+    assert.throws(() => normalizeMcpServerInput(other), /схеме/);
   }
 });
 

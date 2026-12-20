@@ -40,6 +40,7 @@ export const isolatedCallText = {
   context: "Некорректный контекст MCP STDIO",
   response: "Повреждённый результат MCP STDIO",
   receipt: "Не подтверждены commit и результат тестов",
+  preview: "Не подтверждены состав снимка Git или содержимое предварительного просмотра",
   edits: "Проверенный патч не соответствует предложенным правкам",
   secret: "Sandbox invocation не помещается в безопасный лимит Kubernetes Secret",
   before: "Изолированный вызов MCP заблокирован до отправки задания.",

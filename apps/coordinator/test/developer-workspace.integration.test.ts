@@ -241,6 +241,8 @@ test("checks a Git change through the gateway and recovers its receipt without r
   const valid = changes(original.replace("a-b", "a+b"));
   const diff = toolData(await approve(await submit(request("diff", valid))));
   assert.equal(diff.snapshotSha256, valid.snapshotSha256);
+  assert.equal(object(inspect.snapshot).contract, "agat.git-snapshot.v2");
+  assert.deepEqual(diff.snapshot, inspect.snapshot);
   assert.equal(diff.patch, [
     "--- a/lib.py", "+++ b/lib.py", "@@ -1,2 +1,2 @@", " def add(a,b):", "-    return a-b", "+    return a+b", "",
   ].join("\n"));
@@ -268,6 +270,7 @@ test("checks a Git change through the gateway and recovers its receipt without r
   assert.equal(receipt.exitCode, 0);
   assert.equal(receipt.stdout, "ok\n");
   assert.deepEqual(receipt.command, object(object(receipt.snapshot).runner).command);
+  assert.deepEqual(receipt.snapshot, inspect.snapshot);
   assert.equal(receipt.patch, diff.patch);
   assert.equal(receipt.patchSha256, sha(String(diff.patch)));
   assert.equal(receipt.baseCommit, baseCommit);

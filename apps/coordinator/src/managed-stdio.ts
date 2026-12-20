@@ -2,7 +2,9 @@ import { bridgeCatalogText, isolatedCallText, sandboxText } from "./sandbox-mess
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
-import { matchesEditedSize, validWorkspaceSnapshot, workspaceProfileKey } from "./workspace-snapshot.js";
+import {
+  currentWorkspaceReport, matchesEditedSize, validWorkspacePreview, validWorkspaceSnapshot, workspaceProfile,
+} from "./workspace-snapshot.js";
 import { matchesWorkspacePatch } from "./workspace-patch.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
 import type { McpExecutionCheck, SandboxExecution, SandboxExecutor } from "./sandbox.js";
@@ -26,6 +28,10 @@ function workspace(profile: McpSandboxProfile): boolean {
   return JSON.stringify(profile.command) === JSON.stringify(WORKSPACE);
 }
 
+function checkout(profile: McpSandboxProfile) {
+  return workspaceProfile(profile.image ?? "", profile.tool.name, profile.tool.inputSchema);
+}
+
 export function isWorkspaceVerifier(profile?: McpSandboxProfile | null): profile is McpSandboxProfile {
   return !!profile && profile.tool.name === "verify" && workspace(profile);
 }
@@ -36,6 +42,12 @@ export function validateBridge(profile: McpSandboxProfile, credentialId: string 
   }
   if (credentialId || profile.egress.length || profile.tool.outputSchema) {
     throw new Error("MCP STDIO принимает только текстовый результат, без credentials и сетевого доступа");
+  }
+  const contract = profile.tool.inputSchema.$id;
+  const declaresGit = typeof contract === "string" && contract.startsWith("urn:agat:git-workspace:");
+  if ((declaresGit && !workspace(profile))
+    || (workspace(profile) && Object.hasOwn(profile.tool.inputSchema, "$id") && !checkout(profile))) {
+    throw new Error(isolatedCallText.input);
   }
   // Only an installation admin can supply a schema. Validate the contract
   // before scheduling a Job. Do not echo the caller's data on errors.
@@ -54,7 +66,7 @@ export function managedTools(servers: Array<Record<string, unknown>>) {
     if (!tool || (tool.policy !== "approval" && tool.policy !== "allow") || !hasStdioProbe(profile, tool)) continue;
     stdio = true;
     if (!workspace(profile)) continue;
-    const key = workspaceProfileKey(profile.image, profile.tool.name, profile.tool.inputSchema);
+    const key = checkout(profile)?.key;
     if (!key) continue;
     const names = sources.get(key) ?? new Set<string>();
     names.add(profile.tool.name);
@@ -102,17 +114,39 @@ export async function executeBridge(
       !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
     throw new Error(isolatedCallText.response);
   }
-  if (isWorkspaceVerifier(profile)) checkedWorkspaceEvidence(record, operation.args);
+  const name = profile.tool.name;
+  if (workspace(profile) && (name === "inspect" || name === "diff") && !workspaceRefusal(record)) {
+    const bound = checkout(profile);
+    const data = workspaceData(record);
+    if (!bound || record.isError || !validWorkspacePreview(data, name, operation.args, bound.version, bound.withManifest)) {
+      throw new Error(isolatedCallText.preview);
+    }
+    if (name === "diff") checkEdits(data, operation.args);
+  } else if (isWorkspaceVerifier(profile)) {
+    const receipt = checkedWorkspaceEvidence(record, operation.args);
+    if (receipt && checkout(profile)?.withManifest && !currentWorkspaceReport(receipt)) {
+      throw new Error(isolatedCallText.receipt);
+    }
+  }
   return result;
+}
+
+// Only one text block can be checked against the pinned Git workspace.
+// A second result channel must not accompany the checked response.
+function workspaceText(result: unknown) {
+  const record = result as { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> } | null;
+  const first = record?.content?.[0];
+  if (!record || typeof record.isError !== "boolean" || Object.keys(record).length !== 2
+    || !Array.isArray(record.content) || record.content.length !== 1 || first?.type !== "text"
+    || typeof first.text !== "string" || Object.keys(first).length !== 2) return null;
+  return { text: first.text, isError: record.isError };
 }
 
 // Both generations of the pinned runner return a fixed plain-text refusal before a report exists.
 // A failing test still has a structured receipt and must pass every check.
 function workspaceRefusal(result: unknown): boolean {
-  const record = result as { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> } | null;
-  const first = record?.content?.[0];
-  return record?.isError === true && Array.isArray(record.content) && record.content.length === 1 && first?.type === "text"
-    && (first.text === "Workspace operation rejected. Check base, editable paths, hashes and limits."
+  const first = workspaceText(result);
+  return first?.isError === true && (first.text === "Workspace operation rejected. Check base, editable paths, hashes and limits."
       || first.text === "Workspace operation rejected. Check base, snapshotSha256, editable paths, hashes and limits.");
 }
 
@@ -120,6 +154,11 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
   if (workspaceRefusal(result)) return null;
   const data = workspaceEvidence(result);
   if (!data || !args || typeof args !== "object") throw new Error(isolatedCallText.receipt);
+  checkEdits(data, args);
+  return data;
+}
+
+function checkEdits(data: Record<string, unknown>, args: object) {
   const { baseCommit, edits, snapshotSha256 } = args as Record<string, unknown>;
   const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
   if (data.baseCommit !== baseCommit || data.snapshotSha256 !== snapshotSha256 || !Array.isArray(edits) || !edits.length || edits.length > 8
@@ -131,15 +170,17 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
     || !matchesEditedSize(data, edits) || !matchesWorkspacePatch(data, edits)) {
     throw new Error(isolatedCallText.edits);
   }
-  return data;
+}
+
+function workspaceData(result: unknown): Record<string, unknown> | null {
+  const first = workspaceText(result);
+  if (!first) return null;
+  try { return parseStrictJsonText(first.text, "round-trip") as Record<string, unknown>; } catch { return null; }
 }
 
 export function workspaceEvidence(result: unknown): Record<string, unknown> | null {
-  const record = result as { isError?: boolean; content?: Array<{type?: string; text?: string}> } | null;
-  const first = record?.content?.[0];
-  if (first?.type !== "text" || typeof first.text !== "string" || record?.content?.length !== 1) return null;
-  let data: Record<string, unknown>;
-  try { data = parseStrictJsonText(first.text, "round-trip") as Record<string, unknown>; } catch { return null; }
+  const record = result as { isError?: boolean };
+  const data = workspaceData(result);
   if (data?.contract !== "agat.git-workspace.v1" || data.operation !== "verify" ||
       typeof data.baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.baseCommit) ||
       typeof data.patch !== "string" || !data.patch.startsWith("--- a/") ||

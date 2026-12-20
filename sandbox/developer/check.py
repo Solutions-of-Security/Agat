@@ -58,10 +58,10 @@ def main() -> None:
             edit = {"path": "lib.py", "text": original.replace("a-b", "a+b"), "beforeSha256": read["sha256"]}
             manifest = snapshot_manifest(data)
             version = manifest_hash(manifest)
-            assert read["snapshotSha256"] == version
+            assert read["snapshotSha256"] == version and read["snapshot"] == manifest
             args = {"baseCommit": base, "snapshotSha256": version, "edits": [edit]}
             preview = invoke("call", "diff", args)
-            assert preview["snapshotSha256"] == version
+            assert preview["snapshotSha256"] == version and preview["snapshot"] == manifest
             subprocess.run([*git, "apply", "--check", "-"], input=preview["patch"].encode(), check=True)
             for _ in range(3):
                 check = invoke("call", "verify", args)

@@ -87,6 +87,16 @@ class GitWorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "container required"):
             workspace.execute(again, "verify", args)
 
+    def test_registered_contract_returns_the_manifest_for_reads_and_previews(self):
+        manifest = workspace.snapshot_manifest(self.manifest)
+        for profile in profiles(self.manifest, "r/image@sha256:" + "a" * 64):
+            entry = profile["sandbox"]["tool"]
+            self.assertEqual(entry["inputSchema"]["$id"], f'urn:agat:git-workspace:1.3:{entry["name"]}:{self.version}')
+        for tool, fields in (("inspect", {"path": "lib.py"}), ("inspect", {"path": "test.py"}),
+                             ("diff", {"edits": [self.edit], "snapshotSha256": self.version})):
+            args = {"baseCommit": self.commit, **fields}
+            self.assertEqual(workspace.execute(self.manifest, tool, args)["snapshot"], manifest)
+
     def test_patch_preserves_unicode_line_separators_byte_for_byte(self):
         text = 'value = "a\u2028b\u2029c\x85d"\n'
         result = workspace.execute(self.manifest, "diff", {
@@ -350,6 +360,22 @@ class GitWorkspaceTest(unittest.TestCase):
                 with self.subTest(mode=mode, tool=tool["name"]), self.assertRaisesRegex(ValueError, "contract changed"):
                     stdio_bridge.invoke(command, envelope, 65536, 5)
 
+    def test_previous_catalog_for_the_same_snapshot_cannot_enable_the_new_profiles(self):
+        current = workspace.catalog(self.manifest)
+        previous = json.loads(json.dumps(current))
+        for tool in previous:
+            del tool["inputSchema"]["$id"]
+        for expected in current:
+            for mode in ("catalog", "call"):
+                envelope = {"mode": mode, "profile": "a" * 64, "tool": expected, "arguments": {}}
+                replies = [{"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "agat.git-workspace", "version": "1.2.0"}},
+                           None, {"tools": previous}]
+                with patch.object(stdio_bridge, "exchange", side_effect=replies) as exchange:
+                    with self.subTest(mode=mode, tool=expected["name"]), self.assertRaisesRegex(ValueError, "contract changed"):
+                        stdio_bridge.session(None, envelope, 65536)
+                    self.assertEqual(exchange.call_count, 3)
+
     def test_real_stdio_server_and_schema_drift(self):
         (self.repo / "workspace.json").write_text(json.dumps(self.manifest))
         (self.repo / "workspace.py").write_bytes(Path(workspace.__file__).read_bytes())
@@ -360,7 +386,12 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(probe, {"profile": "a" * 64, "protocolVersion": "2025-11-25",
                                  "verified": True, "directCall": True})
         result = stdio_bridge.invoke(command, envelope, 65536, 3)
-        self.assertEqual(json.loads(result["content"][0]["text"])["text"], "value = 1\n")
+        receipt = json.loads(result["content"][0]["text"])
+        self.assertEqual(receipt["text"], "value = 1\n")
+        self.assertEqual(receipt["snapshot"], workspace.snapshot_manifest(self.manifest))
+        extra = subprocess.run([*command, "extra"], input=b"", capture_output=True, timeout=5)
+        self.assertNotEqual(extra.returncode, 0)
+        self.assertEqual(extra.stdout, b"")
         tool["inputSchema"]["required"] = []
         with self.assertRaisesRegex(ValueError, "changed"):
             stdio_bridge.invoke(command, envelope, 65536, 3)
