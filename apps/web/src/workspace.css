@@ -1001,6 +1001,16 @@ dialog::backdrop { background: rgb(24 43 44 / 32%); backdrop-filter: blur(3px); 
   overflow-wrap: anywhere;
 }
 
+.run-link-project {
+  display: grid;
+  gap: 12px;
+  width: min(100%, 400px);
+  border-block: 1px solid var(--line);
+  padding-block: 16px;
+}
+.run-link-project .field, .run-link-project select { min-width: 0; width: 100%; }
+.run-link-project .button { white-space: normal; height: auto; min-height: 44px; }
+
 .report-setup { background: var(--surface); }
 .report-setup > .dialog-head {
   position: sticky; top: 0; z-index: 1; gap: 14px;

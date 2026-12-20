@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMobileLayout } from "../hooks/useMobileLayout";
 import { api, ApiError } from "../lib/api";
+import { activeProjectId, activeProjectRevision, localSessionRevision } from "../lib/auth";
+import { connectionIsCurrent } from "../lib/connectionDirectory";
 import type { ProcessPackInstallation } from "../processPacks";
-import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ProcessDefinition, ReplayRunRequest, Run, SchedulerMode } from "../types";
+import type { AgatEvent, AgatRole, Approval, ApprovalDecisionInput, ApprovalDecisionResult, Overview, ProcessDefinition, ProjectSummary, ReplayRunRequest, Run, SchedulerMode } from "../types";
 import { canAccessView, type PublishedFormTarget, type RoleCapabilities } from "../navigation";
 import { Icon } from "./Icon";
 import { PublishedFormPicker } from "./PublishedFormPicker";
@@ -18,6 +20,9 @@ const ChatDialog = lazy(() => import("./ChatDialog").then(module => ({ default: 
 
 interface RunsPageProps {
   projectId?: string;
+  runSubject?: string;
+  runProjects?: ProjectSummary[];
+  onChangeRunProject?: (projectId: string, runId: string) => void;
   mode: "runs" | "approvals";
   roles: AgatRole[];
   overview: Overview;
@@ -43,7 +48,7 @@ interface RunsPageProps {
 }
 
 function useLinkedRun(id: string | null, projectId: string, listed: Run | null) {
-  type Lookup = { id: string; projectId: string; run?: Run; error?: string; pending?: boolean };
+  type Lookup = { id: string; projectId: string; run?: Run; error?: string; unavailable?: boolean; pending?: boolean };
   const [loaded, setLoaded] = useState<Lookup | null>(null);
   const [attempt, setAttempt] = useState(0);
   const target = useMemo(() => ({ id, projectId }), [id, projectId]);
@@ -87,7 +92,7 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          setLoaded({ id: runId, projectId, error: "Запуск недоступен в этом проекте." });
+          setLoaded({ id: runId, projectId, error: "Запуск недоступен в этом проекте.", unavailable: error.status !== 401 });
           return;
         }
         // Keep the same form mounted on a transient refresh error, but suspend its actions.
@@ -111,8 +116,66 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
   return { ...current, retry };
 }
 
+function RunProjectPicker({ projects, subject, busy, onOpen }: {
+  projects: ProjectSummary[];
+  subject: string;
+  busy: boolean;
+  onOpen: (id: string) => void;
+}) {
+  const [selected, setSelected] = useState("");
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => { request.current?.abort(); }, []);
+  const allowed = !busy && !checking && !!selected && projects.some(project => project.id === selected);
+  const current = connectionIsCurrent();
+
+  async function open() {
+    if (!allowed || request.current || !current()) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setChecking(true);
+    setError("");
+    try {
+      const user = await api.me(controller.signal);
+      if (controller.signal.aborted || !current()) return;
+      if (user.subject !== subject || user.activeProjectId !== activeProjectId() ||
+          !(user.globalProjectAccess === true || user.projectIds.includes(selected))) {
+        setError("Доступ изменился. Обновите страницу и проверьте проект.");
+        setSelected("");
+        return;
+      }
+      onOpen(selected);
+    } catch {
+      if (!controller.signal.aborted && current()) setError("Не удалось проверить доступ. Повторите попытку.");
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setChecking(false);
+    }
+  }
+
+  return (
+    <form className="run-link-project" onSubmit={event => { event.preventDefault(); void open(); }}>
+      <label className="field">
+        <span>Проверить ссылку в другом проекте</span>
+        <select value={selected} onChange={event => { setError(""); setSelected(event.target.value); }} required disabled={busy || checking}>
+          <option value="" disabled>Выберите проект</option>
+          {projects.map(project => <option value={project.id} key={project.id}>{project.name} · {project.id}</option>)}
+        </select>
+      </label>
+      {error && <p role="alert">{error}</p>}
+      <button type="submit" className="button button--secondary" disabled={!allowed}>
+        {checking ? "Проверяем доступ…" : "Сменить проект и открыть запуск"}
+      </button>
+    </form>
+  );
+}
+
 export function RunsPage({
   projectId = "default",
+  runProjects,
+  runSubject,
+  onChangeRunProject,
   mode,
   roles,
   overview,
@@ -156,6 +219,11 @@ export function RunsPage({
       && item.publishedForm && typeof item.publishedForm.name === "string" && typeof item.publishedForm.title === "string")
     : undefined;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
+  // A link carries only a run UUID. Never enumerate its project by probing the API.
+  const otherProjects = linked.unavailable && missingId
+    && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(missingId)
+    && window.location.hash === "#runs/" + missingId
+    ? runProjects?.filter(project => project.id !== projectId) : undefined;
   const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const chatAvailable = mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
@@ -220,6 +288,15 @@ export function RunsPage({
           <section className="run-detail run-link-status" id="active-run">
             <p role={linked.error ? "alert" : "status"}>{linked.error ?? "Загружаем запуск…"}</p>
             {linked.error && <button className="button button--primary" type="button" disabled={linked.pending} onClick={linked.retry}>Повторить</button>}
+            {!!otherProjects?.length && runSubject && onChangeRunProject && (
+              <RunProjectPicker
+                key={JSON.stringify([missingId, runSubject, activeProjectRevision(), localSessionRevision(), otherProjects.map(project => project.id)])}
+                subject={runSubject}
+                projects={otherProjects}
+                busy={!!linked.pending || busy}
+                onOpen={id => onChangeRunProject(id, missingId)}
+              />
+            )}
             <button className="button button--secondary" type="button" onClick={onBack}>Все запуски</button>
           </section>
         ) : <RunDetail

@@ -250,8 +250,12 @@ export default function App() {
     await logout();
   }
 
-  async function changeProject(projectId: string) {
+  async function changeProject(projectId: string, linkedRun?: string) {
+    const current = connectionIsCurrent();
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    if (linkedRun && (!current() || currentProjectId !== activeProjectId() || projectId === currentProjectId
+      || !accessibleProjects.some(project => project.id === projectId) || activeView !== "runs"
+      || !runDetailOpen || linkedRun !== selectedRunId || window.location.hash !== formatAppRoute("runs", linkedRun))) return;
     closeAgentDialog();
     setCredentialTarget(null);
     setActiveProjectId(projectId);
@@ -262,17 +266,17 @@ export default function App() {
     setOutboundTaskId(undefined);
     setA2ACreateRequest(0);
     setError(null);
-    setSelectedRunId(null);
+    setSelectedRunId(linkedRun ?? null);
     setCreatedProcessId(null);
     setSelectedApprovalId(null);
     setApprovalHistory(false);
-    setRunDetailOpen(false);
+    setRunDetailOpen(!!linkedRun);
     const sourceTarget = new URLSearchParams(window.location.hash.split("?")[1]);
     const keepForm = activeView === "runs" && formTarget?.projectId === projectId;
     if (!keepForm) setFormTarget(undefined);
     const keepRequest = activeView === "approvals" && approvalTarget !== undefined;
     if (!keepRequest) setApprovalTarget(undefined);
-    if (!keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
+    if (!linkedRun && !keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
       window.history.replaceState(null, "", formatAppRoute(activeView));
       setProcessRoute(window.location.hash);
     }
@@ -876,6 +880,9 @@ export default function App() {
               canSaveReportFacts={access.canDecideApprovals && (!user.local || user.principalKind === "user")}
               mode="runs"
               projectId={currentProjectId}
+              runSubject={user.subject}
+              runProjects={accessibleProjects}
+              onChangeRunProject={(projectId, runId) => void changeProject(projectId, runId)}
               roles={roles}
               overview={overview}
               selectedRun={selectedRun}

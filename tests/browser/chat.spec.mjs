@@ -1301,3 +1301,152 @@ test("a confirmed Telegram registration survives a failed local refresh and warn
     expect(changes).toEqual(["register"]);
   }, /server responded with a status of 503/, false, "telegram");
 });
+
+test("a Telegram run link opens only in the project explicitly chosen by an authorized reader", async ({ page, browser }, testInfo) => {
+  await withChat(page, async ({ box, store, worker, identities, telegram, pump }) => {
+    await expect(box.getByText("Пишите боту", { exact: false })).toBeVisible();
+    const delivered = [];
+    const local = new ChatService(store, identities, { enabled: true, telegram }, async (entry, verify) => {
+      verify();
+      delivered.push(entry);
+      return { status: "delivered" };
+    });
+    try {
+      local.receiveTelegram(telegram.secret, { update_id: 81, message: {
+        date: Math.floor(Date.now() / 1000) + 2, message_id: 901, text: "Сверить тестовый маршрут",
+        from: { id: 23456, is_bot: false }, chat: { type: "private", id: 23456 },
+      } });
+      const lease = store.leaseNext(worker.id);
+      expect(lease).toBeTruthy();
+      store.completeLease(worker.id, lease.leaseId, "Ответ для проектной группы");
+      await pump.call(local);
+    } finally { local.stop(); }
+    expect(delivered.map(item => item.event.type)).toEqual(["accepted", "completed"]);
+    const id = delivered[1].event.runId;
+    const link = delivered[1].telegram.text.split("\n").at(-1);
+    expect(link).toBe(new URL(page.url()).origin + "/#runs/" + id);
+    expect(delivered[0].telegram.text.endsWith("\n" + link)).toBe(true);
+    const access = page.getByLabel("Активный проект");
+    await access.selectOption("other", { force: true });
+    await expect(box).toHaveCount(0);
+    await expect(access).toHaveValue("other");
+    const lookups = [];
+    const record = req => {
+      if (new URL(req.url()).pathname === "/api/v1/runs/" + id) lookups.push(req.headers()["x-agat-project-id"]);
+    };
+    page.on("request", record);
+    await page.goto(link);
+    const region = page.locator("#active-run");
+    const choose = region.getByLabel("Проверить ссылку в другом проекте");
+    await expect(region.getByRole("alert")).toContainText("Запуск недоступен");
+    await expect(region).not.toContainText("Ответ для проектной группы");
+    await expect(choose).toHaveValue("");
+    await expect(choose.locator("option")).toHaveCount(2);
+    await choose.selectOption("default");
+    await expect(access).toHaveValue("other");
+    expect([...new Set(lookups)]).toEqual(["other"]);
+    await expect(page).toHaveURL(link);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("telegram-run-link.png"), animations: "disabled" });
+    // Delay the decoded profile so cancellation alone cannot hide a stale switch.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await fetch(...args);
+        if (new URL(response.url).pathname === "/api/v1/auth/me") {
+          window.fetch = fetch;
+          const read = response.json.bind(response);
+          response.json = async () => {
+            const profile = await read();
+            await new Promise(resolve => { window.releaseProfile = resolve; });
+            window.profileDelivered = true;
+            return profile;
+          };
+        }
+        return response;
+      };
+    });
+    await region.getByRole("button", { name: "Сменить проект и открыть запуск" }).click();
+    await page.waitForFunction(() => !!window.releaseProfile);
+    const later = new URL(link).origin + "/#runs/" + randomUUID();
+    await page.goto(later);
+    await expect(choose).toHaveValue("");
+    await page.evaluate(() => window.releaseProfile());
+    await page.waitForFunction(() => window.profileDelivered);
+    await expect(page).toHaveURL(later);
+    await expect(access).toHaveValue("other");
+    await page.goto(link);
+    await expect(choose).toHaveValue("");
+    await choose.selectOption("default");
+    await region.getByRole("button", { name: "Сменить проект и открыть запуск" }).click();
+    await expect(access).toHaveValue("default");
+    await expect(region.locator(".run-detail__header")).toContainText(id);
+    await expect(page).toHaveURL(link);
+    await page.reload();
+    await expect(region.locator(".run-detail__header")).toContainText(id);
+    await access.selectOption("other", { force: true });
+    await expect(page).toHaveURL(/#runs$/);
+    await expect(region).not.toContainText(id);
+    page.off("request", record);
+
+    store.createProject({ id: "third", name: "Архив" });
+    store.createProject({ id: "fourth", name: "Библиотека" });
+    const projects = ["other", "third", "fourth"];
+    const guest = identities.createPrincipal({ username: "guest", kind: "user", roles: ["viewer"], projectIds: projects });
+    const grant = identities.issueCredential(guest.subject, {
+      label: "Read", purpose: "personal", application: "browser", roles: guest.roles, scopes: ["read"],
+      projectIds: projects, expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    const context = await browser.newContext();
+    try {
+      const forwarded = await context.newPage();
+      await forwarded.clock.install();
+      lookups.length = 0;
+      forwarded.on("request", record);
+      await forwarded.goto(link);
+      await forwarded.getByLabel("Персональный ключ", { exact: true }).fill(grant.token);
+      expect(lookups).toEqual([]);
+      await forwarded.getByRole("button", { name: "Войти", exact: true }).click();
+      const missing = forwarded.locator("#active-run");
+      await expect(missing.getByRole("alert")).toContainText("Запуск недоступен");
+      await expect(forwarded).toHaveURL(link);
+      const picker = missing.getByRole("combobox");
+      const change = missing.getByRole("button", { name: "Сменить проект и открыть запуск" });
+      const active = forwarded.getByLabel("Активный проект");
+      const original = await active.inputValue();
+      expect(projects).toContain(original);
+      const [revoked, remaining] = projects.filter(project => project !== original);
+      await expect(picker.locator("option")).toHaveCount(3);
+      await expect(picker.locator("option[value=default]")).toHaveCount(0);
+      // Hold the background refresh until the independent profile read has returned.
+      const refresh = Promise.withResolvers();
+      await forwarded.route("**/api/v1/overview*", async route => {
+        await refresh.promise;
+        await route.continue();
+      });
+      try {
+        await picker.selectOption(revoked);
+        identities.updatePrincipal(guest.subject, { projectIds: [original, remaining] });
+        await change.click();
+        await expect(missing.getByText(/Доступ изменился/)).toBeVisible();
+        await expect(active).toHaveValue(original);
+        await expect(forwarded).toHaveURL(link);
+        await expect(picker).toHaveValue("");
+        await picker.selectOption(revoked);
+      } finally { refresh.resolve(); }
+      await forwarded.clock.fastForward(16_000);
+      await expect(picker.locator("option")).toHaveCount(2);
+      await expect(picker).toHaveValue("");
+      await expect(change).toBeDisabled();
+      expect([...new Set(lookups)]).toEqual([original]);
+      await picker.selectOption(remaining);
+      await change.click();
+      await expect(active).toHaveValue(remaining);
+      await expect(missing.getByRole("alert")).toContainText("Запуск недоступен");
+      await expect(forwarded).toHaveURL(link);
+      await expect(forwarded.locator("body")).not.toContainText("Ответ для проектной группы");
+      await expect(forwarded.locator("body")).not.toContainText("Сверить тестовый маршрут");
+      expect([...new Set(lookups)]).toEqual([original, remaining]);
+    } finally { await context.close(); }
+  }, /server responded with a status of (403|404)/, false, "telegram");
+});
