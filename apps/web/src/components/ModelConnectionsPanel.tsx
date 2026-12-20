@@ -7,6 +7,9 @@ import { splitSpend, usd } from "./model-cost";
 import { ModelTariffEditor } from "./ModelTariffEditor";
 import type { ModelArchiveChange, ModelRegistry } from "../types";
 import { ArchiveButton, RestoreModel } from "./ModelArchive";
+import { connectionIsCurrent } from "../lib/connectionDirectory";
+import type { CatalogResult } from "../lib/modelCatalog";
+import { ModelCatalog } from "./ModelCatalog";
 import "./model-connections.css";
 
 const fixed: Record<string,string> = { openrouter:"https://openrouter.ai/api/v1", anthropic:"https://api.anthropic.com/v1" };
@@ -77,6 +80,10 @@ function checkedPage(data:ModelRegistry, page:JournalPage) {
 
 export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged:()=>Promise<void>; canReadConnections:boolean}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
+  const [catalog,setCatalog] = useState<CatalogResult>();
+  const [needsReload,setNeedsReload] = useState(false);
+  const [currentSession] = useState(connectionIsCurrent);
+  const catalogRequest = useRef<AbortController | null>(null);
   const minimumRevisions = useRef(new Map<string,KnownRevision>());
   const [page,setPage] = useState<JournalPage>({held:false,cursors:[]});
   const [provider,setProvider] = useState("ollama");
@@ -98,12 +105,20 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     const controller = new AbortController();
     api.modelRegistry(controller.signal).then(data=>{if(!controller.signal.aborted) setRegistry(checkedPage(data,{held:false,cursors:[]}));})
       .catch(e=>{if(!controller.signal.aborted) setError(failure(e));});
-    return ()=>controller.abort();
+    return ()=>{controller.abort(); catalogRequest.current?.abort();};
   },[]);
-  async function reloadRegistry(target = page, check?: () => void) {
+  function catalogAccessLost() {
+    setRegistry(undefined);
+    setEditor(null);
+    setOpen(false);
+    setOutdated(true);
+    setNeedsReload(true);
+    setError("Сеанс или права доступа изменились. Обновите страницу, чтобы проверить доступ к подключениям.");
+  }
+  async function reloadRegistry(target = page, check?: () => void, signal?:AbortSignal) {
     try {
       check?.();
-      const next = await api.modelRegistry(undefined,target.held,target.cursors.at(-1));
+      const next = await api.modelRegistry(signal,target.held,target.cursors.at(-1),signal ? check : undefined);
       check?.();
       checkedPage(next,target);
       // A lagging read must not unlock an older version even on manual refresh.
@@ -132,6 +147,10 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     } catch (error) {
       check?.();
       if (error instanceof ApiError && [401,403].includes(error.status)) {
+        if (signal) {
+          catalogAccessLost();
+          return false;
+        }
         setRegistry(undefined);
         setEditor(null);
         setOpen(false);
@@ -143,6 +162,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
   }
   async function perform(action?:()=>Promise<string>,target = page, costChange = false) {
     if (busy || (action && outdated)) return;
+    setCatalog(undefined);
     setBusy(true);setNotice("");setError("");
     try {
       if (action) setNotice(await action());
@@ -161,8 +181,52 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     }
     finally {setBusy(false);}
   }
+  async function checkCatalog(c:Connection) {
+    if (locked || catalogRequest.current || !currentSession()) return;
+    const controller=new AbortController();
+    const check=api.catalogContext(controller.signal);
+    catalogRequest.current=controller;
+    setBusy(true);
+    setCatalog(undefined);
+    setNotice("");
+    setError("");
+    try {
+      let result:CatalogResult|undefined;
+      let problem="";
+      try {
+        result=await api.catalogModels(c,controller.signal,check);
+      } catch (e) {
+        check();
+        if (e instanceof ApiError && [401,403].includes(e.status) && e.code!=="MODEL_TRANSFER_POLICY") {
+          catalogAccessLost();
+          return;
+        }
+        problem=failure(e);
+      }
+      check();
+      const refreshed=await reloadRegistry(page,check,controller.signal);
+      check();
+      if (!refreshed) return;
+      const matches=refreshed.connections.filter(item=>item.id===c.id);
+      const latest=matches[0];
+      if (matches.length!==1 || !latest?.enabled || latest.archive || latest.revision!==c.revision
+          || latest.provider!==c.provider || latest.model!==c.model || latest.endpoint!==c.endpoint
+          || latest.consentReference!==c.consentReference) {
+        setError("Настройки изменились. Проверьте подключение заново.");
+      } else if (result) setCatalog(result);
+      else setError(problem || "Не удалось проверить каталог.");
+    } catch {
+      if (!controller.signal.aborted) catalogAccessLost();
+    } finally {
+      if (catalogRequest.current===controller) {
+        catalogRequest.current=null;
+        if (!controller.signal.aborted) setBusy(false);
+      }
+    }
+  }
   async function changeArchive(c: Connection, change: ModelArchiveChange, check: () => void) {
     if (locked) return;
+    setCatalog(undefined);
     setBusy(true);
     setError("");
     setNotice("");
@@ -290,7 +354,8 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     </form>}
     {error && <p className="form-error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {(!registry || outdated) && error && <button className="button button--secondary" disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>}
+    {needsReload ? <button className="button button--secondary" type="button" onClick={()=>window.location.reload()}>Обновить страницу</button>
+      : (!registry || outdated) && error && <button className="button button--secondary" disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>}
     {registry?.connections.map(c=><div className="connection-row" key={c.id}>
       <div><strong>{c.name}</strong><small>{c.provider === "a2a" ? "A2A · " + (c.skillId ? c.endpoint : c.model) : c.provider + " · " + c.model} · версия {c.revision} · {c.archive?"в архиве":c.enabled?"включено":"отключено"}</small>
         {c.provider === "a2a" && c.skillId && <small>Навык {c.skillId}{c.tenant ? " · "+c.tenant : ""}</small>}
@@ -308,10 +373,8 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
           onClick={()=>editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision
             ? setEditor(null) : edit(c,"restore")}>Восстановить</button> : <>
         {c.provider!=="a2a" && <>
-        <button className="button button--secondary" disabled={locked || !c.enabled} onClick={()=>void perform(async()=>{
-          const list=await api.catalogModels(c.id);
-          return list.some(x=>x.id===c.model) ? "Модель найдена в каталоге провайдера." : "Каталог доступен. Указанная модель в нём не найдена.";
-        })}>Проверить</button>
+        <button type="button" className="button button--secondary" disabled={locked || !c.enabled}
+          onClick={()=>void checkCatalog(c)}>Проверить</button>
         {(["limits", "key"] as const).map(mode => {
           const active = editor?.id === c.id && editor.mode === mode;
           return <button key={mode} className="button button--secondary" type="button" disabled={locked}
@@ -330,6 +393,8 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
           change={(change,check)=>void changeArchive(c,change,check)}/>
         </>}
       </div>
+      {catalog?.id===c.id && catalog.revision===c.revision && c.enabled && !c.archive && !outdated && currentSession() &&
+        <ModelCatalog result={catalog} contextWindow={c.contextWindow ?? 16384} onClose={()=>setCatalog(undefined)}/>}
       {c.archive && editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision &&
         <RestoreModel key={c.revision} model={c} locked={locked} close={()=>setEditor(null)}
           change={(change,check)=>void changeArchive(c,change,check)}/>}

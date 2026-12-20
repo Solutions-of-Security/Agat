@@ -2290,6 +2290,7 @@ export function createCoordinatorServer(
       }
       if (pathname === "/api/v1/model-connections" && request.method === "GET") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
+        requireMatchingSession(request,auth,identityProvider,"Сеанс изменился. Откройте подключения заново.");
         const query = parseModelJournalQuery(url.searchParams);
         if (!query) throw new HttpError(400,"Проверьте параметры журнала вызовов");
         json(response, 200, { ...store.modelConnections.summary(auth.projectId,query), endpoints: store.modelConnections.allowlist });
@@ -2336,7 +2337,19 @@ export function createCoordinatorServer(
       const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog$/);
       if (catalogId && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        json(response, 200, await store.modelConnections.catalog(auth.projectId,catalogId));
+        const revisions = url.searchParams.getAll("revision");
+        const expected = revisions[0] === undefined ? undefined : Number(revisions[0]);
+        if (revisions.length > 1 || (expected !== undefined &&
+            (!Number.isSafeInteger(expected) || expected < 1 || String(expected) !== revisions[0]))) {
+          throw new HttpError(400,"Некорректная версия подключения");
+        }
+        const snapshot = await store.modelConnections.catalogSnapshot(auth.projectId,catalogId,expected);
+        response.setHeader("content-location",pathname);
+        response.setHeader("x-agat-project-id",auth.projectId);
+        response.setHeader("x-agat-model-revision",String(snapshot.revision));
+        response.setHeader("x-agat-catalog-observed-at",snapshot.observedAt);
+        response.setHeader("x-agat-catalog-partial",String(snapshot.partial));
+        json(response, 200, snapshot.models);
         return;
       }
 
@@ -4138,9 +4151,9 @@ export function createCoordinatorServer(
     void Promise.all(deliveries.map(async (delivery) => {
       try {
         await sendA2APush(delivery.url, delivery.authorization, delivery.payload, a2aOutboundPolicy,delivery);
-        store.completeA2APushDelivery(delivery.deliveryId, null);
+        store.completeA2APushDelivery(delivery, null);
       } catch (error) {
-        store.completeA2APushDelivery(delivery.deliveryId,error instanceof TransferPolicyError
+        store.completeA2APushDelivery(delivery,error instanceof TransferPolicyError
           ? "Уведомление остановлено настройкой проекта" : "Не удалось подтвердить доставку уведомления");
       }
     })).finally(() => { pushPumpRunning = false; });

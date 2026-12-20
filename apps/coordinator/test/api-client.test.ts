@@ -46,6 +46,16 @@ test("client permits only the project model operations and redacts both keys on 
   await client.request("POST", "/model-connections", { provider: "ollama" });
   await client.request("PUT", "/model-budgets", { budgetMicros: 10, runMicros: 5 });
   await client.request("POST", connection + "/catalog");
+  await client.request("POST", connection + "/catalog?revision=1");
+  for (const method of ["GET","DELETE","PATCH","PUT"]) {
+    await assert.rejects(client.request(method, connection + "/catalog?revision=1"),
+      (e:unknown)=>e instanceof AgatApiError && e.code === "USAGE");
+  }
+  for (const suffix of ["?revision=2","/catalog?revision=0","/catalog?revision=1&revision=1",
+    "/catalog?revision=9007199254740993","/catalog?revision=1&key=value"]) {
+    await assert.rejects(client.request("POST", connection + suffix),
+      (e:unknown)=>e instanceof AgatApiError && e.code === "USAGE");
+  }
   await assert.rejects(client.request("PATCH", connection, { revision: 1, apiKey: providerKey }),
     (e: unknown) => e instanceof AgatApiError && e.message === "[redacted] [redacted]");
   await assert.rejects(client.request("PATCH", connection, { revision: 2, apiKey: "  " + providerKey + " " }),
@@ -56,7 +66,7 @@ test("client permits only the project model operations and redacts both keys on 
   for (const path of [connection, connection + "/internal", "/model-connections?apiKey=example", "/model-budgets", connection + "/../catalog"]) {
     await assert.rejects(client.request("POST", path), (e: unknown) => e instanceof AgatApiError && e.code === "USAGE");
   }
-  assert.equal(calls, 6);
+  assert.equal(calls, 7);
 });
 
 test("process starts reject empty and malformed file arguments before discovery", async () => {

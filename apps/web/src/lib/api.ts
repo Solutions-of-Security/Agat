@@ -5,6 +5,7 @@ import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../r
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
+import { readModelCatalog, type CatalogTarget } from "./modelCatalog";
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
@@ -770,11 +771,12 @@ export const api = {
     if (after) params.set("after", after);
     return connectionRead<DirectoryPage>("/connections" + (params.size ? "?" + params : ""), signal);
   },
-  modelRegistry: (signal?: AbortSignal, held = false, before?: string) => {
+  modelRegistry: (signal?: AbortSignal, held = false, before?: string, checkContext?:()=>void) => {
     const params = new URLSearchParams();
     if (held) params.set("calls", "held");
     if (before) params.set("before", before);
-    return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""), {signal,attemptTimeoutMs:15_000});
+    return requestAction<import("../types").ModelRegistry>("/model-connections" + (params.size ? "?" + params.toString() : ""),
+      {headers:sessionReadHeaders(),signal,checkContext,attemptTimeoutMs:15_000}, !checkContext);
   },
   changeModelArchive: async (id: string, revision: number, change: import("../types").ModelArchiveChange, checkContext: () => void) => {
     checkContext();
@@ -811,7 +813,45 @@ export const api = {
       throw new Error("Изменение тарифа не подтверждено. Обновите журнал и сверьте версию.");
     }
   },
-  catalogModels: (id:string) => request<Array<{id:string}>>("/model-connections/" + encodeURIComponent(id) + "/catalog", {method:"POST"}),
+  catalogContext(signal:AbortSignal) {
+    const check=connectionContext(signal);
+    const local=localAuthEnabled(), oidc=oidcEnabled();
+    const identity=()=>local ? csrfToken() : oidc ? null : window.localStorage.getItem(TOKEN_KEY);
+    const initial=identity();
+    return ()=>{
+      check();
+      if (local!==localAuthEnabled() || oidc!==oidcEnabled() || initial!==identity() || (local && !initial)) {
+        throw new DOMException("Сменился сеанс","AbortError");
+      }
+    };
+  },
+  async catalogModels(target:CatalogTarget, signal:AbortSignal, checkContext:()=>void) {
+    checkContext();
+    const project=activeProjectId();
+    const path="/model-connections/"+encodeURIComponent(target.id)+"/catalog";
+    if (!Number.isSafeInteger(target.revision) || target.revision<1) throw new Error("Проверьте версию подключения.");
+    const response=await authorizedFetch(path+"?revision="+target.revision, {
+      method:"POST", signal, checkContext, attemptTimeoutMs:20_000, redirect:"error", cache:"no-store",
+    },false,project);
+    if (!response.ok) {
+      if (response.status===403) {
+        const failure=await readPermissionBody(response,4096).catch(()=>null);
+        checkContext();
+        if (failure && typeof failure==="object" && "code" in failure && failure.code==="MODEL_TRANSFER_POLICY") {
+          throw new ApiError(403,"Передача данных внешним моделям запрещена в этом проекте.",null,"MODEL_TRANSFER_POLICY");
+        }
+        throw new ApiError(403,"Нет доступа к проверке подключения.");
+      }
+      if (response.status===401) {
+        void response.body?.cancel().catch(()=>{});
+        throw new ApiError(401,"Нет доступа к проверке подключения.");
+      }
+      return parseResponse<never>(response);
+    }
+    const result=await readModelCatalog(response,API_ROOT+path,project,target);
+    checkContext();
+    return result;
+  },
   modelLimits: (budgetMicros:number,runMicros:number) =>
     request("/model-budgets", {method:"PUT",body:JSON.stringify({budgetMicros,runMicros})}),
   createAgent: (payload: CreateAgentRequest) =>

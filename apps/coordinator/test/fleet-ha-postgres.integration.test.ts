@@ -4162,15 +4162,26 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.createA2ATask(endpoint,request,null,2).id,task);
       const add = (id:string) => first.createA2APushConfig(endpoint.id,task,normalizeA2APushNotificationConfig({id,url}));
       assert.throws(()=>add(old.id),/идентификатор/);
-      first.completeA2APushDelivery(claimed.deliveryId,"revoked");
+      first.completeA2APushDelivery(claimed,"revoked");
       add(project+"-new");
       const [fresh] = second.claimA2APushDeliveries();
       assert.ok(fresh);
       assert.equal(fresh.taskId,task);
       fresh.check();
       assert.deepEqual(first.claimA2APushDeliveries(),[]);
+      second.completeA2APushDelivery(fresh, "temporary");
+      first.db.prepare("UPDATE a2a_push_deliveries SET next_attempt_at=? WHERE id=?")
+        .run("2000-01-01T00:00:00.000Z",fresh.deliveryId);
+      const [retry] = first.claimA2APushDeliveries();
+      assert.ok(retry);
+      assert.equal(retry.deliveryId, fresh.deliveryId);
+      assert.equal(retry.attempts, fresh.attempts + 1);
+      assert.deepEqual(retry.payload, fresh.payload);
+      assert.throws(() => fresh.dispatch(() => assert.fail("stale attempt")), /изменилась/);
+      second.completeA2APushDelivery(fresh, null);
+      retry.check();
       first.deleteA2APushConfig(endpoint.id,task,project+"-new");
-      assert.throws(fresh.check,/изменилась/);
+      assert.throws(retry.check,/изменилась/);
       assert.ok(second.getA2ATask(endpoint.id,task));
       assert.equal(second.cancelA2ATask(endpoint.id,task).kind,"cancelled");
       first.deleteA2APushConfig(endpoint.id,task,old.id);

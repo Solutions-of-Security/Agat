@@ -461,9 +461,15 @@ export async function sendA2APush(
   authorization: string | null,
   payload: Record<string, unknown>,
   policy: A2AOutboundPolicy,
-  guard: { check: () => void; dispatch: (send: () => void) => void },
+  guard: {
+    check: () => void;
+    verify: (url: string, authorization: string | null, body: string) => void;
+    dispatch: (send: () => void) => void;
+  },
 ): Promise<void> {
   guard.check();
+  const body = JSON.stringify(payload);
+  guard.verify(url, authorization, body);
   const response = await a2aHttpRequest(url, {
     method: "POST",
     dispatch: guard.dispatch,
@@ -473,7 +479,7 @@ export async function sendA2APush(
       "a2a-version": A2A_PROTOCOL_VERSION,
       ...(authorization ? { authorization } : {}),
     },
-    body: JSON.stringify(payload),
+    body,
   }, policy);
   if (response.status < 200 || response.status >= 300) {
     throw new A2ATransportError(`Push callback вернул HTTP ${response.status}`, 502, response.status);

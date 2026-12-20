@@ -22,6 +22,7 @@ import {
   type A2AOutboundPolicy,
 } from "../src/a2a-transport.js";
 import { loadConfig } from "../src/config.js";
+import { encryptCredential } from "../src/credentials.js";
 import { AgatStore } from "../src/database.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { runServerModel } from "../src/model-executor.js";
@@ -268,6 +269,122 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(binary?.metadata?.bytes, outputBytes.length);
   });
 
+  it("retries a callback with its original context and supports normalized non-ASCII callback URLs", () => {
+    const store = createStore();
+    const created = store.createA2AEndpoint({agentId:"collector", pushNotificationsEnabled:true});
+    const endpoint = store.getA2AEndpointConnection(String(created.endpoint.id), "default")!;
+    const url = "https://example.test/" + "я".repeat(400);
+    const push = {id:"canonical", url, token:"ab"};
+    const request = () => normalizeA2ASendMessageRequest({
+      message:{messageId:"same", role:"ROLE_USER", parts:[{text:"Private input"}]},
+      configuration:{returnImmediately:true, taskPushNotificationConfig:push},
+    }, endpoint);
+    const submit = (contextId:string) => {
+      const normalized = request();
+      assert.ok(normalized.hashWithStoredContext);
+      return store.createA2ATask(endpoint, {...normalized, contextId, message:{...normalized.message, contextId},
+        requestSha256:normalized.hashWithStoredContext(contextId)}, null, 0);
+    };
+    const first = submit("10000000-1000-4000-8000-0000000001ab");
+    const second = submit("10000000-1000-4000-8000-0000000000ab");
+    assert.equal(second.id, first.id);
+    assert.equal(second.contextId, first.contextId);
+    const [delivery] = store.claimA2APushDeliveries();
+    assert.ok(delivery);
+    assert.equal(delivery.url, new URL(url).href);
+    assert.ok(delivery.url.length > 2048);
+    assert.throws(() => normalizeA2APushNotificationConfig({...push, url:delivery.url}), /2048/);
+  });
+
+  it("checks the caller's context before attaching a callback, while retaining ordinary A2A tasks", () => {
+    const store = createStore();
+    const created = store.createA2AEndpoint({agentId:"collector", pushNotificationsEnabled:true});
+    const endpoint = store.getA2AEndpointConnection(String(created.endpoint.id), "default")!;
+    const push = {id:"status", url:"https://callback.invalid/status", token:"route-marker",
+      authentication:{scheme:"Bearer", credentials:"opaque-key"}};
+    const input = (contextId:string, inline:boolean) => normalizeA2ASendMessageRequest({
+      message:{messageId:"test", role:"ROLE_USER", contextId, parts:[{text:"Working copy"}]},
+      configuration:{returnImmediately:true, ...(inline ? {taskPushNotificationConfig:push} : {})},
+    }, endpoint);
+    for (const value of ["user@example.test", "prefix-opaque-key", "case-route-marker", "patient record", "диа\u200bгноз", "Составь отзыв", "строка\nсообщения"]) {
+      assert.throws(() => store.createA2ATask(endpoint, input(value, true), null, 0), /нейтральный идентификатор/);
+    }
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM runs").get()?.n, 0);
+    const task = store.createA2ATask(endpoint, input("user@example.test", false), null);
+    assert.throws(() => store.createA2APushConfig(endpoint.id, String(task.id), normalizeA2APushNotificationConfig(push)),
+      /нейтральный идентификатор/);
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM a2a_push_configs").get()?.n, 0);
+    assert.deepEqual(store.claimA2APushDeliveries(), []);
+  });
+
+  it("binds the exact A2A status body, recipient and authorization to the claimed task", async () => {
+    const store = createStore();
+    const received: string[] = [];
+    const receiver = http.createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      received.push(body);
+      response.writeHead(204).end();
+    });
+    servers.push(receiver);
+    const url = "http://127.0.0.1:" + await listen(receiver) + "/notify";
+    const created = store.createA2AEndpoint({agentId:"collector", pushNotificationsEnabled:true});
+    const endpoint = store.getA2AEndpointConnection(String(created.endpoint.id), "default")!;
+    const request = normalizeA2ASendMessageRequest({
+      message:{messageId:"notify", role:"ROLE_USER", contextId:"public-id", parts:[{text:"Not part of callback"}]},
+      configuration:{returnImmediately:true},
+    }, endpoint);
+    const taskId = String(store.createA2ATask(endpoint, request, null).id);
+    const saved = store.createA2APushConfig(endpoint.id, taskId, normalizeA2APushNotificationConfig({
+      id:"one", url, authentication:{scheme:"Bearer", credentials:"short"},
+    }));
+    assert.doesNotMatch(JSON.stringify(saved), /short/);
+    assert.equal(store.db.prepare("SELECT auth_suffix FROM a2a_push_configs WHERE id='one'").get()?.auth_suffix, "");
+    const [claim] = store.claimA2APushDeliveries();
+    assert.ok(claim);
+    const {authorization, payload} = claim;
+    assert.equal(authorization, "Bearer short");
+    assert.doesNotMatch(JSON.stringify(payload), /Not part of callback|short/);
+    await assert.rejects(sendA2APush(url + "/other", authorization, payload, loopbackPolicy, claim), /подтвердить/);
+    await assert.rejects(sendA2APush(url, null, payload, loopbackPolicy, claim), /подтвердить/);
+    await assert.rejects(sendA2APush(url, authorization, {...payload, result:"unexpected"}, loopbackPolicy, claim), /подтвердить/);
+    assert.deepEqual(received, []);
+    await sendA2APush(url, authorization, payload, loopbackPolicy, claim);
+    assert.deepEqual(received, [JSON.stringify(payload)]);
+    store.completeA2APushDelivery(claim, null);
+    assert.throws(claim.check, /изменилась/);
+  });
+
+  it("fails closed on changed A2A status content while delivering an independent subscriber's notice", () => {
+    const store = createStore();
+    const created = store.createA2AEndpoint({agentId:"collector", pushNotificationsEnabled:true});
+    const endpoint = store.getA2AEndpointConnection(String(created.endpoint.id), "default")!;
+    const request = normalizeA2ASendMessageRequest({
+      message:{messageId:"check", role:"ROLE_USER", contextId:"public", parts:[{text:"Input"}]},
+      configuration:{returnImmediately:true},
+    }, endpoint);
+    const taskId = String(store.createA2ATask(endpoint, request, null).id);
+    for (const id of ["changed", "other", "valid"]) {
+      store.createA2APushConfig(endpoint.id, taskId, normalizeA2APushNotificationConfig({id, url:"https://callback.invalid/" + id}));
+    }
+    const claims = store.claimA2APushDeliveries();
+    assert.equal(claims.length, 3);
+    for (const claim of claims) {
+      store.completeA2APushDelivery(claim, "temporary");
+      if (claim.url.endsWith("/valid")) continue;
+      const status = claim.payload.statusUpdate as Record<string, unknown>;
+      const payload = {statusUpdate:{...status, ...(claim.url.endsWith("/changed") ? {artifact:"private-result"} : {taskId:"other"})}};
+      const blob = encryptCredential({payload:JSON.stringify(payload)}, "a2a-interop-test-key");
+      store.db.prepare("UPDATE a2a_push_deliveries SET payload_blob=? WHERE id=?").run(blob, claim.deliveryId);
+    }
+    store.db.exec("UPDATE a2a_push_deliveries SET next_attempt_at='2000-01-01T00:00:00.000Z'");
+    const batch = store.claimA2APushDeliveries();
+    assert.deepEqual(batch.map(item => item.url), ["https://callback.invalid/valid"]);
+    const errors = store.db.prepare("SELECT last_error FROM a2a_push_deliveries WHERE attempts=2").all();
+    assert.equal(errors.length, 2);
+    assert.doesNotMatch(JSON.stringify(errors), /private-result/);
+  });
+
   it("revokes claimed and queued push deliveries, including a change after DNS, without reviving old callbacks", async () => {
     const store = createStore();
     let sends = 0;
@@ -299,6 +416,7 @@ describe("A2A 1.4 interoperability", () => {
     const change = (enabled:boolean,revision:number) => setProjectPolicy(store,"default","push","owner",{enabled,revision});
     let checks = 0;
     await assert.rejects(sendA2APush(claimed.url,claimed.authorization,claimed.payload,loopbackPolicy,{
+      verify: claimed.verify,
       check: () => { checks++; claimed.check(); },
       dispatch: send => { checks++; change(false,0); claimed.dispatch(send); },
     }),/запрещены/);
@@ -310,7 +428,7 @@ describe("A2A 1.4 interoperability", () => {
     change(true,1);
     assert.throws(claimed.check,/изменилось/);
     assert.throws(()=>submit(0),/изменилось/);
-    store.completeA2APushDelivery(claimed.deliveryId,"not sent");
+    store.completeA2APushDelivery(claimed,"not sent");
     store.db.exec("UPDATE a2a_push_deliveries SET next_attempt_at='2000-01-01T00:00:00.000Z'");
     assert.equal(submit(2),task);
     assert.throws(()=>add("first"),/идентификатор/);
@@ -320,7 +438,7 @@ describe("A2A 1.4 interoperability", () => {
     assert.ok(fresh);
     await sendA2APush(fresh.url,fresh.authorization,fresh.payload,loopbackPolicy,fresh);
     assert.equal(sends,1);
-    store.completeA2APushDelivery(fresh.deliveryId,null);
+    store.completeA2APushDelivery(fresh,null);
     assert.throws(fresh.check,/изменилась/);
     assert.equal(store.deleteA2APushConfig(endpoint.id,task,"first"),true);
     assert.equal(submit(2),task);
@@ -432,7 +550,7 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0]?.authorization, "Bearer push-super-secret");
     assert.equal((submitted[0]?.payload.statusUpdate as { status: { state: string } }).status.state, "TASK_STATE_SUBMITTED");
-    store.completeA2APushDelivery(submitted[0]!.deliveryId, null);
+    store.completeA2APushDelivery(submitted[0]!, null);
 
     const nodeId = store.registerNode({
       enrollmentToken: "unused",
@@ -447,7 +565,7 @@ describe("A2A 1.4 interoperability", () => {
     store.updateA2AEndpoint(endpoint.id, { pushNotificationsEnabled: true }, "default", "tester");
     const working = store.claimA2APushDeliveries();
     assert.equal((working[0]?.payload.statusUpdate as { status: { state: string } }).status.state, "TASK_STATE_WORKING");
-    store.completeA2APushDelivery(working[0]!.deliveryId, "temporary failure");
+    store.completeA2APushDelivery(working[0]!, "temporary failure");
     assert.equal(store.claimA2APushDeliveries().length, 0);
     store.completeLease(nodeId, lease.leaseId, "Готово");
     const completed = store.claimA2APushDeliveries();
