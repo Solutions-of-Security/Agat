@@ -1388,7 +1388,7 @@ export function createCoordinatorServer(
             !(request.method === "GET" && pathname.endsWith("/deliveries"))) {
           throw new HttpError(400, "Параметры запроса подписки не поддерживаются");
         }
-        const telegramAdmin = pathname === "/api/v1/chat/telegram/register" || pathname === "/api/v1/chat/telegram/check";
+        const telegramAdmin = /^\/api\/v1\/chat\/telegram\/(register|check|control|disable|enable)$/.test(pathname);
         if (telegramAdmin && url.search) throw new HttpError(400, "Параметры запроса для webhook не поддерживаются");
         const adminRoute = telegramAdmin || pathname === "/api/v1/chat/delivery-metrics";
         const roles = adminRoute ? ADMIN_ROLES : request.method === "GET" ? READ_ROLES : EXECUTE_ROLES;
