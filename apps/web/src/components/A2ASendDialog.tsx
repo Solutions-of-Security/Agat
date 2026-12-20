@@ -10,6 +10,7 @@ import "./a2a-send.css";
 type Props = {
   remote: A2ARemote;
   canSend: boolean;
+  policyRevision: number | null;
   previous?: string;
   remember: (id: string | null) => void;
   onClose: () => void;
@@ -28,7 +29,7 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function matchesAnswer(response: unknown, receipt: Receipt) {
   if (!record(response) || Object.hasOwn(response, "task") === Object.hasOwn(response, "message")
-    || receipt.state === "AGAT_OUTCOME_UNKNOWN" || typeof receipt.contextId !== "string" || !receipt.contextId) return false;
+    || receipt.state === "AGAT_OUTCOME_UNKNOWN" || receipt.state === "AGAT_NOT_SENT" || typeof receipt.contextId !== "string" || !receipt.contextId) return false;
   const { task, message } = response;
   if (record(task)) {
     return typeof task.id === "string" && !!task.id && task.id === receipt.remoteTaskId &&
@@ -45,7 +46,7 @@ function matchesAnswer(response: unknown, receipt: Receipt) {
     });
 }
 
-export function A2ASendDialog({ remote, canSend, previous, remember, onClose, onRecorded }: Props) {
+export function A2ASendDialog({ remote, canSend, policyRevision, previous, remember, onClose, onRecorded }: Props) {
   const [input, setInput] = useState("");
   const [messageId, setMessageId] = useState<string | null>(previous ?? null);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
@@ -90,7 +91,7 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (active.current || messageId || !canSend || rejection || !input.trim()) return;
+    if (active.current || messageId || !canSend || policyRevision === null || rejection || !input.trim()) return;
     const id = crypto.randomUUID();
     const controller = new AbortController();
     active.current = controller;
@@ -100,7 +101,7 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
     remember(id);
     try {
       const result = await api.invokeA2ARemote(remote.id, {
-        expectedUpdatedAt: remote.updatedAt,
+        expectedUpdatedAt: remote.updatedAt, expectedPolicyRevision:policyRevision,
         message: { messageId: id, role: "ROLE_USER", parts: [{ text: input.trim(), mediaType: "text/plain" }] },
         configuration: { acceptedOutputModes: remote.outputModes, historyLength: 1, returnImmediately: true },
       }, signal);
@@ -111,10 +112,12 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
     } catch (failure) {
       if (signal.aborted) return;
       if (failure instanceof ApiError && ([400, 401, 403, 404, 413].includes(failure.status)
-        || (failure.status === 409 && failure.code === "A2A_REGISTRATION_CHANGED"))) {
+        || (failure.status === 409 && (failure.code === "A2A_REGISTRATION_CHANGED" || failure.code === "AGENT_TRANSFER_POLICY")))) {
         remember(null);
         setMessageId(null);
-        setRejection(failure.status === 409
+        setRejection(failure.code === "AGENT_TRANSFER_POLICY"
+          ? "Поручение не отправлено. Проверьте разрешение проекта на прямые обращения к агентам A2A."
+          : failure.status === 409
           ? "Поручение не отправлено. Настройки агента изменились. Откройте форму заново."
           : "Координатор отклонил запрос. Проверьте права, настройки агента и текст поручения. Откройте форму заново.");
       } else {

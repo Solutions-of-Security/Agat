@@ -1012,7 +1012,10 @@ export default function App() {
           {activeView === "a2a" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем A2A adapter</strong></div>}>
               <A2APage
-                key={currentProjectId}
+                key={JSON.stringify([currentProjectId,user.subject,user.authenticationMode,canManageProject,
+                  access.canReadConnections,canDesign,canCreateRuns,roles.includes("admin")])}
+                canReadConnections={access.canReadConnections}
+                canManageConnections={canManageProject}
                 outboundTaskId={outboundTaskId}
                 canViewModels={canAccessView("models", roles)}
                 projectId={currentProjectId}

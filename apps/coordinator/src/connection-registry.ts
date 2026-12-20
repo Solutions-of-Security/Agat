@@ -189,7 +189,7 @@ function readUsage(store: AgatStore, project: string, query: UsageQuery) {
   return page(rows.map(row => {
     const status = String(row.status);
     const common = { id: String(row.id), createdAt: String(row.created_at) };
-    if (kind === "a2a") return { ...common, kind, status: isA2ATaskState(status) || status === "AGAT_OUTCOME_UNKNOWN"
+    if (kind === "a2a") return { ...common, kind, status: isA2ATaskState(status) || status === "AGAT_OUTCOME_UNKNOWN" || status === "AGAT_NOT_SENT"
       ? status : "TASK_STATE_UNSPECIFIED" };
     return { ...common, kind, status, runId: row.run_id == null ? null : String(row.run_id),
       ...(kind === "model" && { revision: Number(row.revision) }) };

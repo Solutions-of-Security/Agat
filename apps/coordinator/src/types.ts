@@ -1042,6 +1042,7 @@ export interface A2ANormalizedPushConfig {
 }
 
 export interface CreateA2ARemoteInput {
+  expectedPolicyRevision?: number;
   agentCardUrl: string;
   name?: string;
   skillId?: string;
@@ -1103,6 +1104,7 @@ export interface A2ARemoteAuthMaterial {
 }
 
 export interface A2AOutboundInvocationInput {
+  expectedPolicyRevision?: number;
   expectedUpdatedAt?: string;
   message: A2AMessage;
   configuration?: A2ASendMessageRequest["configuration"];

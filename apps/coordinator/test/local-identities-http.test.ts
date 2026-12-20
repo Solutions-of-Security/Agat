@@ -398,9 +398,9 @@ test("shutdown releases a browser preconnect while an admitted request still fin
   }
 }));
 
-test("only an admin credential for this project can change its model permission", async () => fixture(async f => {
+for (const channel of ["model","agent"]) test("only an admin credential for this project can change its " + channel + " permission", async () => fixture(async f => {
   const reader = f.issue(f.owner.principal,{scopes:["read"]});
-  const path = "/connections/model-policy";
+  const path = "/connections/" + channel + "-policy";
   const change = {revision:0,enabled:false};
   assert.equal((await f.api(path,reader.token,"alpha")).status,200);
   assert.equal((await f.api(path,reader.token,"alpha","PUT",change)).status,403);

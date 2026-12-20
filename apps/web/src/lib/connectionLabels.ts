@@ -6,6 +6,7 @@ export const callStatus = {
 };
 
 export const stateCopy: Record<Receipt["state"], string> = {
+  AGAT_NOT_SENT: "Не отправлено",
   AGAT_OUTCOME_UNKNOWN: "Исход неизвестен",
   TASK_STATE_UNSPECIFIED: "Неизвестно",
   TASK_STATE_SUBMITTED: "В очереди",

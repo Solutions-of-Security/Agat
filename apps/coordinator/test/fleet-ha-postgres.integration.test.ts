@@ -4091,6 +4091,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const messageId = randomUUID();
       const send = (n:number) => fetch(path(n) + "/message:send", {method:"POST", headers, signal:AbortSignal.timeout(20_000),
         body:JSON.stringify({message:{messageId,role:"ROLE_USER",parts:[{text:"fixture"}]}})});
+      const policy = (n:number) => "http://127.0.0.1:" + children[n]!.port + "/api/v1/connections/agent-policy";
+      const change = (n:number,enabled:boolean,revision:number) => fetch(policy(n),{
+        headers, method:"PUT", body:JSON.stringify({enabled,revision}), signal:AbortSignal.timeout(10_000),
+      });
+      const writes = await Promise.all([change(0,false,0),change(1,false,0)]);
+      assert.deepEqual(writes.map(x=>x.status).sort(),[200,409]);
+      assert.deepEqual(await (await fetch(policy(1),{headers})).json(),{enabled:false,revision:1,configurable:true});
+      assert.equal((await send(0)).status,403);
+      assert.equal(sends,0);
+      assert.equal(owner.listRecentA2AOutboundTasks(project).length,0);
+      assert.equal((await change(1,true,1)).status,200);
       const requests = [send(0), send(1)];
       const duplicate = await Promise.race(requests);
       assert.equal(duplicate.status, 409);
@@ -4098,6 +4109,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const pending = owner.listRecentA2AOutboundTasks(project);
       assert.equal(pending.length, 1);
       assert.equal(pending[0]!.state, "AGAT_OUTCOME_UNKNOWN");
+      assert.equal((await change(0,false,2)).status,200);
+      assert.equal((await send(1)).status,403);
       assert.equal((await fetch(path(1), {method:"DELETE", headers})).status, 204);
       assert.equal(owner.getA2ARemoteConnection(String(id),project)?.enabled,false);
       for (const n of [0, 1]) {
@@ -4117,6 +4130,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(await result.json(),task);
       }
       assert.equal(task.contextId,"remote-context");
+      assert.equal((await change(1,true,3)).status,200);
       assert.equal((await send(1)).status,404);
       assert.equal(sends,1);
       assert.equal(owner.listRecentA2AOutboundTasks(project).length,1);

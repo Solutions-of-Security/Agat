@@ -5,6 +5,9 @@ import { outboundTaskRoute } from "../navigation";
 import { A2AReceipt } from "./A2AReceipt";
 import { stateCopy } from "../lib/connectionLabels";
 import { A2ASendDialog } from "./A2ASendDialog";
+import { TransferPermissionButton } from "./ModelTransferPermission";
+import { checkedPermission, type TransferPermission } from "../lib/modelTransfer";
+import { subscribeLocalSession } from "../lib/auth";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -24,6 +27,8 @@ import { ModalLayer } from "./ModalLayer";
 interface A2APageProps {
   outboundTaskId?: string | null;
   canViewModels: boolean;
+  canReadConnections: boolean;
+  canManageConnections: boolean;
   projectId: string;
   agents: Agent[];
   collections: KnowledgeCollection[];
@@ -232,6 +237,8 @@ function A2ARegistry({
   agents,
   collections,
   canAdmin,
+  canReadConnections,
+  canManageConnections,
   canDelegate,
   canDesign,
   canInvoke,
@@ -245,8 +252,28 @@ function A2ARegistry({
   const [remoteEditor, setRemoteEditor] = useState<RemoteForm | null>(null);
   const [invokeRemote, setInvokeRemote] = useState<A2ARemote | null>(null);
   const previousMessages = useRef(new Map<string, string>());
+  const registration = useRef<AbortController | null>(null);
+  const [registering,setRegistering] = useState(false);
+  const [registrationError,setRegistrationError] = useState("");
+  const minimumSeen = useRef(0);
+  const [access,setAccess] = useState<{minimum: number; enabled?: boolean}>({minimum:0});
+  const observe = useCallback((policy: TransferPermission | undefined, minimum: number) => {
+    minimumSeen.current = Math.max(minimumSeen.current,minimum);
+    setAccess(previous => {
+      const floor = Math.max(previous.minimum,minimum);
+      if (policy && policy.revision < floor) return previous;
+      return {minimum:floor,enabled:policy?.enabled};
+    });
+  },[]);
+  const direct = !!snapshot?.outboundEnabled && access.enabled === true;
+  const [formRevision,setFormRevision] = useState<number | null>(null);
+  const currentForm = direct && formRevision === access.minimum;
+  function openInvocation(remote: A2ARemote) {
+    setFormRevision(direct ? access.minimum : null);
+    setInvokeRemote(remote);
+  }
   const mayInvoke = (remote: A2ARemote) => canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate);
-  const canSend = (remote: A2ARemote) => mayInvoke(remote) && !!snapshot?.outboundEnabled &&
+  const canSend = (remote: A2ARemote) => mayInvoke(remote) && direct &&
     snapshot.remotes.some(current => current.id === remote.id && current.enabled && current.updatedAt === remote.updatedAt);
   const [secret, setSecret] = useState<A2AEndpointSecret | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -261,21 +288,47 @@ function A2ARegistry({
     try {
       const next = await api.a2a(controller.signal);
       if (controller.signal.aborted) return;
+      if (next.directAccess?.projectId !== projectId) {
+        setSnapshot(null);
+        throw new Error("Не удалось подтвердить проект A2A");
+      }
+      const {enabled,revision} = next.directAccess;
+      const effective = checkedPermission({enabled,revision,configurable:true});
+      if (effective.revision < minimumSeen.current) return;
+      observe(effective,effective.revision);
       setSnapshot(next);
       setError(null);
     } catch (requestError) {
       if (controller.signal.aborted || (requestError instanceof DOMException && requestError.name === "AbortError")) return;
+      observe(undefined,0);
       if (requestError instanceof ApiError && [401, 403, 404].includes(requestError.status)) setSnapshot(null);
       setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить A2A adapter");
     } finally {
       if (reading.current === controller) reading.current = null;
     }
-  }, [projectId]);
+  }, [projectId,observe]);
 
   useEffect(() => {
     void load();
     const interval = window.setInterval(() => { if (!reading.current) void load(); }, 10_000);
+    const unsubscribe = subscribeLocalSession(() => {
+      minimumSeen.current = 0;
+      registration.current?.abort();
+      registration.current = null;
+      setRegistering(false);
+      setRegistrationError("");
+      setAccess({minimum:0});
+      setSnapshot(null);
+      setRemoteEditor(null);
+      setInvokeRemote(null);
+      setFormRevision(null);
+      previousMessages.current.clear();
+      void load();
+    });
     return () => {
+      unsubscribe();
+      registration.current?.abort();
+      registration.current = null;
       reading.current?.abort();
       window.clearInterval(interval);
     };
@@ -321,14 +374,44 @@ function A2ARegistry({
     }
   }
 
+  const canRegister = canDesign && currentForm && (remoteEditor?.authMode !== "oauth2_token_exchange" || canAdmin);
+  const closeRegistration = () => {
+    if (registration.current) return;
+    setRemoteEditor(null);
+    setRegistrationError("");
+  };
+
   async function saveRemote(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!remoteEditor) return;
+    if (!remoteEditor || !canRegister || formRevision === null || registration.current) return;
+    const ctrl = new AbortController();
+    registration.current = ctrl;
+    setRegistering(true);
+    setRegistrationError("");
     try {
-      await mutate("save-remote", () => api.createA2ARemote(remotePayload(remoteEditor)));
+      await api.createA2ARemote({...remotePayload(remoteEditor),expectedPolicyRevision:formRevision},projectId,ctrl.signal);
+      if (ctrl.signal.aborted) return;
       setRemoteEditor(null);
-    } catch {
-      // Ошибка остаётся в форме.
+      void load();
+      void onChanged().catch(() => {});
+    } catch (failure) {
+      if (ctrl.signal.aborted) return;
+      if (failure instanceof ApiError && failure.code === "AGENT_TRANSFER_POLICY") {
+        setFormRevision(null);
+        observe(undefined,0);
+        void load();
+      } else if (failure instanceof ApiError && [400,401,403,404,409,413].includes(failure.status)) {
+        setRegistrationError("Проверьте права, адрес карточки, навык и способ подключения.");
+      } else {
+        setFormRevision(null);
+        setRegistrationError("Не удалось подтвердить регистрацию. Перед повтором проверьте список агентов.");
+        void load();
+      }
+    } finally {
+      if (registration.current === ctrl) {
+        registration.current = null;
+        setRegistering(false);
+      }
     }
   }
 
@@ -432,10 +515,15 @@ function A2ARegistry({
       <div className="page-title page-title--section a2a-page__title">
         <div>
           <h1>A2A adapter</h1>
-          <p>Inbound и outbound A2A 1.0 HTTP+JSON: polling, SSE, push, bounded files и delegated OAuth</p>
+          <p>Приём задач и вызовы внешних агентов по протоколу A2A 1.0</p>
         </div>
         <div className="a2a-page__actions">
-          <button className="button button--secondary" type="button" disabled={!canDesign || !snapshot?.outboundEnabled} onClick={() => setRemoteEditor(emptyRemoteForm())}><Icon name="network" size={16} />Outbound peer</button>
+          {canReadConnections && <TransferPermissionButton channel="agent" minimumRevision={access.minimum}
+            onChanged={canManageConnections ? load : undefined} onObserved={observe}/>}
+          <button className="button button--secondary" type="button" disabled={!canDesign || !direct}
+            onClick={() => { setFormRevision(access.minimum); setRemoteEditor(emptyRemoteForm()); }}>
+            <Icon name="network" size={16} />Outbound peer
+          </button>
           <button className="button button--primary page-title__action page-title__action--always" type="button" disabled={!canDesign || agents.length === 0} onClick={() => setEditor({ endpointId: null, form: emptyForm(agents[0]) })}>
             <Icon name="plus" size={17} />Endpoint
           </button>
@@ -451,6 +539,11 @@ function A2ARegistry({
 
       {!snapshot?.enabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Adapter отключён через AGAT_A2A_ENABLED. Конфигурация сохранена, но внешние маршруты недоступны.</p> : null}
       {!snapshot?.outboundEnabled ? <p className="a2a-banner a2a-banner--warning"><Icon name="warning" size={18} />Outbound client выключен через AGAT_A2A_OUTBOUND_ENABLED; inbound endpoints продолжают работать.</p> : null}
+      {snapshot?.outboundEnabled && !direct && <p className="a2a-banner a2a-banner--warning" role="status">
+        <Icon name="shield" size={18}/>{access.enabled === false
+          ? "В проекте запрещены прямые обращения к агентам A2A. Записи вызовов доступны."
+          : "Пока разрешение проекта не подтверждено, регистрация и отправка недоступны."}
+      </p>}
       <p className="a2a-banner"><Icon name="shield" size={18} /><span><strong>Boundary policy:</strong> project scope · encrypted peer/push secrets · OIDC token exchange без persistence · SSE/push opt-in · inline raw files bounded, URL files не скачиваются</span></p>
       {error ? <button className="connection-toast a2a-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
 
@@ -513,12 +606,14 @@ function A2ARegistry({
                 <small>{remote.interfaceUrl}</small>
                 <p>{remote.authMode === "oauth2_token_exchange" ? `delegated OAuth via ${remote.tokenEndpointOrigin ?? "approved STS"}` : remote.authMode === "bearer" ? `bearer ••••••${remote.authSuffix}` : "public / no auth"} · {remote.capabilities.streaming ? "SSE" : "poll"}{remote.allowFileArtifacts ? " · files" : ""}</p>
               </div>
-              <span className={`a2a-live${remote.enabled ? " is-online" : ""}`}><i />{remote.enabled ? "ready" : "disabled"}</span>
+              <span className={`a2a-live${remote.enabled && direct ? " is-online" : ""}`}>
+                <i />{!remote.enabled ? "disabled" : direct ? "ready" : "Недоступен"}
+              </span>
               <div className="a2a-endpoint__actions">
                 {previousMessages.current.has(remote.id) && !canSend(remote)
-                  ? <button className="button button--secondary" type="button" onClick={() => setInvokeRemote(remote)}>Сверить отправку</button>
+                  ? <button className="button button--secondary" type="button" onClick={() => openInvocation(remote)}>Сверить отправку</button>
                   : mayInvoke(remote) && <button className="button button--secondary" type="button"
-                    disabled={!remote.enabled || !snapshot.outboundEnabled} onClick={() => setInvokeRemote(remote)}>
+                    disabled={!remote.enabled || !direct} onClick={() => openInvocation(remote)}>
                     <Icon name="publish" size={14} />Invoke</button>}
                 {canDesign ? <button className="icon-button" type="button" aria-label={remote.enabled ? "Выключить peer" : "Включить peer"} onClick={() => void toggleRemote(remote)}><Icon name={remote.enabled ? "close" : "play"} size={15} /></button> : null}
                 {canDesign ? <button className="icon-button" type="button" aria-label="Удалить подключение A2A" onClick={() => void removeRemote(remote)}><Icon name="trash" size={15} /></button> : null}
@@ -588,10 +683,11 @@ function A2ARegistry({
         </div>
       </ModalLayer> : null}
 
-      {remoteEditor ? <ModalLayer className="eval-modal" labelledBy="a2a-remote-editor-title" onClose={() => setRemoteEditor(null)}>
+      {remoteEditor && canDesign ? <ModalLayer className="eval-modal" labelledBy="a2a-remote-editor-title" onClose={closeRegistration}>
         <div className="eval-modal__surface a2a-editor a2a-remote-editor">
-          <header><div><h2 id="a2a-remote-editor-title">Новый outbound peer</h2><p>Discovery Agent Card и фиксированный transport boundary</p></div><button className="icon-button" type="button" aria-label="Закрыть" onClick={() => setRemoteEditor(null)}><Icon name="close" /></button></header>
-          <form className="eval-form" onSubmit={saveRemote}>
+          <header><div><h2 id="a2a-remote-editor-title">Новый outbound peer</h2><p>Discovery Agent Card и фиксированный transport boundary</p></div><button className="icon-button" type="button" aria-label="Закрыть" onClick={closeRegistration} disabled={registering}><Icon name="close" /></button></header>
+          <form className="eval-form" onSubmit={saveRemote} aria-busy={registering}>
+            <fieldset disabled={registering} className="a2a-registration">
             <label className="field"><span>Agent Card URL</span><input required autoFocus inputMode="url" placeholder="https://peer.example/.well-known/agent-card.json" value={remoteEditor.agentCardUrl} onChange={(event) => setRemoteEditor({ ...remoteEditor, agentCardUrl: event.target.value })} /></label>
             <div className="eval-form__grid">
               <label className="field"><span>Название (необязательно)</span><input maxLength={120} placeholder="из Agent Card" value={remoteEditor.name} onChange={(event) => setRemoteEditor({ ...remoteEditor, name: event.target.value })} /></label>
@@ -609,14 +705,17 @@ function A2ARegistry({
             <div className="a2a-policy-grid"><label className="field"><span>Max response bytes</span><input required type="number" min={65_536} max={4_194_304} value={remoteEditor.maxResponseBytes} onChange={(event) => setRemoteEditor({ ...remoteEditor, maxResponseBytes: Number(event.target.value) })} /></label></div>
             <div className="a2a-checks"><label><input type="checkbox" checked={remoteEditor.allowFileArtifacts} onChange={(event) => setRemoteEditor({ ...remoteEditor, allowFileArtifacts: event.target.checked })} /><span><strong>File artifacts</strong><small>Принимать только inline raw parts; URL не скачивать</small></span></label><label><input type="checkbox" checked={remoteEditor.enabled} onChange={(event) => setRemoteEditor({ ...remoteEditor, enabled: event.target.checked })} /><span><strong>Peer enabled</strong><small>Разрешить outbound invoke после discovery</small></span></label></div>
             <p className="a2a-form-note"><Icon name="shield" size={15} />HTTPS обязателен. Loopback HTTP доступен только при отдельной server policy; private, link-local и redirect targets блокируются. Token endpoint delegated OAuth является admin-approved trust boundary.</p>
-            {error ? <p className="form-error" role="alert">{error}</p> : null}
-            <div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setRemoteEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busyKey === "save-remote"}>{busyKey === "save-remote" ? "Проверяем Agent Card…" : "Discover и сохранить"}</button></div>
+            </fieldset>
+            {registrationError ? <p className="form-error" role="alert">{registrationError}</p> :
+              !canRegister && <p className="form-error" role="alert">Проверьте разрешение проекта и откройте форму заново.</p>}
+            <div className="dialog-actions"><button className="button button--secondary" type="button" onClick={closeRegistration} disabled={registering}>Отмена</button><button className="button button--primary" type="submit" disabled={registering || !canRegister}>{registering ? "Проверяем Agent Card…" : "Discover и сохранить"}</button></div>
           </form>
         </div>
       </ModalLayer> : null}
 
       {invokeRemote && <A2ASendDialog key={invokeRemote.id} remote={invokeRemote}
-        canSend={canSend(invokeRemote)} previous={previousMessages.current.get(invokeRemote.id)}
+        canSend={currentForm && canSend(invokeRemote)} policyRevision={formRevision}
+        previous={previousMessages.current.get(invokeRemote.id)}
         remember={id => {
           if (id) previousMessages.current.set(invokeRemote.id, id);
           else previousMessages.current.delete(invokeRemote.id);

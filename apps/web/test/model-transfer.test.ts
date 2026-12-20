@@ -11,7 +11,7 @@ test("permission reads reject invalid, obsolete and inconsistent responses", () 
   assert.deepEqual(checkedPermission(denied,enabled),denied);
   for (const value of [null,[],{},true,{...enabled,enabled:false},{...denied,configurable:false},
     {...enabled,enabled:"false"},{...enabled,revision:"1"},{...enabled,revision:0.5},{...enabled,revision:-1},
-    {...enabled,revision:2147483648},{...enabled,extra:0}]) assert.throws(()=>checkedPermission(value));
+    {...enabled,revision:2147483648},{...enabled,revision:1},{...denied,revision:2},{...enabled,extra:0}]) assert.throws(()=>checkedPermission(value));
   assert.throws(()=>checkedPermission(legacy,enabled));
   assert.throws(()=>checkedPermission(enabled,denied));
   assert.throws(()=>checkedPermission({...denied,enabled:true},denied));
