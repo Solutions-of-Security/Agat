@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import { WorkerLauncherError, KubernetesApiError, parseSandboxLog } from "../src/local-workers.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { close, listen } from "./helpers/programmatic-access.js";
+import { bridgeCatalogText } from "../src/sandbox-messages.js";
 import { buildSandboxSecret } from "../src/sandbox.js";
 import { AgatStore } from "../src/database.js";
 import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
@@ -648,6 +649,158 @@ test("matching arrays that cannot accept a file replacement are not a Git worksp
     assert.equal((server.tools as unknown[]).length, 1);
   }
   assert.deepEqual(managedTools(gateway.listServers("default")), { stdio: true, workspace: false });
+});
+
+test("STDIO catalog cleanup follows each probe and never becomes a tool call", async t => {
+  const { gateway, sandbox, store } = fixture(t);
+  store.createProject({ id: "other", name: "Other" });
+  const probes: string[] = [];
+  const execute = sandbox.execute.bind(sandbox);
+  sandbox.execute = async request => {
+    assert.equal(request.arguments.mode, "catalog");
+    probes.push(request.callId);
+    const result = await execute(request);
+    const report = { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested",
+      projectId: "default", probeId: "private-probe", token: "private-option" } as const;
+    request.onCleanup?.(report);
+    if (probes.length === 2) request.onCleanup?.(report);
+    if (probes.length === 3) throw new Error("private-exception");
+    return result;
+  };
+  const server = await gateway.createServer(profile(), "other");
+  const serverId = String(server.id);
+  const digest = store.getMcpServerConnection(serverId, "other")!.sandbox!.profileSha256;
+  assert.equal(server.lastError, null);
+  assert.equal((await gateway.syncServer(serverId))?.lastError, null);
+  await assert.rejects(gateway.syncServer(serverId, "other"), /./);
+  assert.ok(gateway.listServers("other")[0]!.lastError);
+  const audit = store.listEvents(0, 200, "other").filter(e => e.type === "mcp.catalog.cleanup");
+  assert.equal(new Set(probes).size, 3);
+  assert.deepEqual(audit.map(e => e.data?.probeId), probes);
+  assert.deepEqual(audit.map(e => e.data?.status), ["requested", "review", "requested"]);
+  assert.deepEqual(audit.map(e => e.level), ["info", "warn", "info"]);
+  for (const event of audit) {
+    assert.equal(event.runId, null);
+    assert.equal(event.data?.projectId, "other");
+    assert.equal(event.data?.serverId, serverId);
+    assert.equal(event.data?.sandboxProfileSha256, digest);
+    assert.equal(event.data?.callId, undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(audit), /private-/);
+  assert.equal(store.listEvents().some(e => e.type === "mcp.catalog.cleanup"), false);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM mcp_tool_calls").get()?.n, 0);
+});
+
+test("removing or changing a server mid-probe keeps the original project and profile for cleanup", async t => {
+  for (const mode of ["remove", "change"]) {
+    const { gateway, store, sandbox } = fixture(t);
+    store.createProject({ id: "other", name: "Other" });
+    const id = String((await gateway.createServer(profile(), "other")).id);
+    const digest = store.getMcpServerConnection(id, "other")!.sandbox!.profileSha256;
+    const execute = sandbox.execute.bind(sandbox);
+    sandbox.execute = async request => {
+      const result = await execute(request);
+      request.assertAllowed("submitted");
+      if (mode === "remove") assert.equal(gateway.deleteServer(id, "other"), true);
+      else gateway.updateServer(id, { sandbox: { ...profile().sandbox!, image: image.replace(/a{64}$/, "b".repeat(64)) } }, "other");
+      request.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+      return result;
+    };
+    await assert.rejects(gateway.syncServer(id, "other"), { message: bridgeCatalogText.changed });
+    const events = store.listEvents(0, 200, "other");
+    const audit = events.filter(e => e.type === "mcp.catalog.cleanup");
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0]?.data?.status, "review");
+    assert.equal(audit[0]?.data?.networkPolicy, "retained");
+    assert.equal(audit[0]?.data?.serverId, id);
+    assert.equal(audit[0]?.data?.sandboxProfileSha256, digest);
+    assert.equal(events.filter(e => e.type === "mcp.catalog.synced").length, 1);
+    assert.equal(store.listEvents().some(e => e.type === "mcp.catalog.cleanup"), false);
+    assert.equal(managedTools(gateway.listServers("other")).stdio, false);
+  }
+});
+
+test("the project named global keeps MCP events local while shared notices remain visible", async t => {
+  const { gateway, store, sandbox } = fixture(t);
+  store.createProject({ id: "global", name: "Team" });
+  const execute = sandbox.execute.bind(sandbox);
+  sandbox.execute = async request => {
+    request.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+    return execute(request);
+  };
+  store.db.prepare("INSERT INTO events (level,type,message,project_id,created_at) VALUES (?,?,?,?,?)")
+    .run("info", "system.ready", "ready", "global", new Date().toISOString());
+  const id = String((await gateway.createServer(profile(), "global")).id);
+  const last = store.listEvents().at(-1)!.id;
+  const actor = { subject: "test", display: "operator" };
+  store.setMcpEmergencyDeny(true, "pause", actor);
+  store.setMcpEmergencyDeny(false, "resume", actor);
+  const switches = ["mcp.emergency_deny.enabled", "mcp.emergency_deny.disabled"];
+  const byProject = (project: string) => [
+    store.listEvents(0, 200, project),
+    store.getOverview(project).events as ReturnType<typeof store.listEvents>,
+  ];
+  for (const events of byProject("global")) {
+    assert.ok(events.some(e => e.type === "mcp.catalog.cleanup" && e.data?.serverId === id));
+    assert.ok(events.some(e => e.type === "mcp.catalog.synced" && e.data?.serverId === id));
+    assert.deepEqual(events.map(e => e.type).filter(type => switches.includes(type)), switches);
+    assert.ok(events.some(e => e.type === "system.ready"));
+  }
+  for (const events of byProject("default")) {
+    assert.deepEqual(events.map(e => e.type).filter(type => type.startsWith("mcp.")), switches);
+    assert.ok(events.some(e => e.type === "system.ready"));
+  }
+  assert.deepEqual(store.listEvents(last).map(e => e.type), switches);
+  assert.equal(store.listEvents(store.listEvents().at(-1)!.id).length, 0);
+});
+
+test("a legacy catalog check can follow submission even when it omits the phase", async t => {
+  for (const retained of [true, false]) {
+    const { store, sandbox, gateway } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    sandbox.execute = async request => {
+      gateway.updateServer(id, { sandbox: { ...profile().sandbox!, image: image.replace(/a{64}$/, "b".repeat(64)) } }, "default");
+      try { request.assertAllowed(); }
+      finally {
+        request.onCleanup?.(retained
+          ? { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" }
+          : { job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" });
+      }
+      throw new Error("unexpected approval");
+    };
+    await assert.rejects(gateway.syncServer(id), { message: bridgeCatalogText.changed });
+    assert.equal(managedTools(gateway.listServers("default")).stdio, false);
+    const audit = store.listEvents().filter(e => e.type === "mcp.catalog.cleanup");
+    assert.deepEqual(audit.map(e => [e.data?.status, e.data?.networkPolicy]), [
+      ["review", retained ? "retained" : "unconfirmed"],
+    ]);
+  }
+});
+
+test("probe cleanup never changes catalog state on failed audit or contradictory adapter report", async t => {
+  const { gateway, store, sandbox } = fixture(t);
+  const execute = sandbox.execute.bind(sandbox);
+  sandbox.execute = async request => {
+    const result = await execute(request);
+    request.onCleanup?.({ job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" });
+    return result;
+  };
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const audit = () => store.listEvents().filter(e => e.type === "mcp.catalog.cleanup");
+  assert.deepEqual(audit().map(e => e.data?.status), ["review"]);
+  const warnings = t.mock.method(console, "warn", () => {});
+  store.db.exec(`CREATE TRIGGER probe_error BEFORE INSERT ON events WHEN NEW.type='mcp.catalog.cleanup'
+    BEGIN SELECT RAISE(ABORT, 'private-db-error'); END;`);
+  assert.equal((await gateway.syncServer(id))?.lastError, null);
+  assert.equal(managedTools(gateway.listServers("default")).stdio, true);
+  sandbox.execute = async req => {
+    req.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+    throw new WorkerLauncherError(503, "private-transport");
+  };
+  await assert.rejects(gateway.syncServer(id), e => e instanceof WorkerLauncherError && e.status === 503);
+  assert.equal(managedTools(gateway.listServers("default")).stdio, false);
+  assert.equal(audit().length, 1);
+  assert.deepEqual(warnings.mock.calls.map(c => c.arguments), Array(2).fill(["Не удалось записать состояние очистки sandbox"]));
 });
 
 test("isolated catalog failures never expose an adapter exception in storage or historical views", async t => {

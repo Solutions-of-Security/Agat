@@ -27,7 +27,7 @@ import { AgatStore, McpSettingsConflict, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHE
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
-import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
+import { MCP_PROTOCOL_VERSION, McpGateway, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
 import { EXECUTOR, ModelRevisionConflict } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
@@ -4867,6 +4867,67 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         () => worker.terminate(),
         close,
       );
+    }
+  });
+
+  it("keeps MCP probe cleanup in the original tenant after another replica removes the server", async () => {
+    // Catalog probes do not need a worker. Reserving a lease in this test
+    // would block the next project under the shared sequential scheduler.
+    const project = "probe-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-probe-"));
+    const credentialsKey = randomUUID();
+    const stores: AgatStore[] = [];
+    const open = (side: string) => {
+      const store = new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+      stores.push(store);
+      return store;
+    };
+    try {
+      const first = open("-a"), second = open("-b");
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const id = String(first.createMcpServer({ name: "Probe", namespace: "probe", transport: "container",
+        defaultPolicy: "approval", sandbox: {
+          image: "example.invalid/probe@sha256:" + "c".repeat(64),
+          command: ["/opt/agat/stdio-bridge", "2025-11-25", "/opt/tool"],
+          tool: { name: "list", inputSchema: { type: "object" } },
+        } }, project).id);
+      const digest = first.getMcpServerConnection(id, project)!.sandbox!.profileSha256;
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      let probeId = "";
+      const gateway = new McpGateway(second, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+      }, undefined, {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "jobs", wasiImage: "test",
+          runtimeClass: null, networkPolicyEnforced: true }),
+        execute: async request => {
+          request.assertAllowed("submitted");
+          probeId = request.callId;
+          assert.equal(runWithPostgresSystemScope(() => first.deleteMcpServer(id, project)), true);
+          request.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+          return { protocolVersion: "2025-11-25", verified: true, directCall: true, profile: digest };
+        },
+      });
+      await runWithPostgresSystemScope(async () => {
+        enterPostgresTenantScope(project);
+        await assert.rejects(gateway.syncServer(id, project), /профиль изменён/);
+        const events = second.listEvents(0, 200, project).filter(e => e.type === "mcp.catalog.cleanup");
+        assert.ok(probeId);
+        assert.deepEqual(events.map(e => [e.data?.serverId, e.data?.probeId, e.data?.sandboxProfileSha256,
+          e.data?.status, e.data?.networkPolicy]), [[id, probeId, digest, "review", "retained"]]);
+      });
+      assert.equal(first.getMcpServerConnection(id, project), null);
+      const audit = first.db.prepare("SELECT id, project_id FROM events WHERE type = 'mcp.catalog.cleanup' AND project_id = ?")
+        .all(project);
+      assert.equal(audit.length, 1);
+      assert.equal(first.listEvents(Number(audit[0]!.id) - 1, 200, "default").some(e => e.id === Number(audit[0]!.id)), false);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.equal(second.db.prepare("SELECT id FROM events WHERE id = ?").get(Number(audit[0]!.id)), undefined);
+      });
+    } finally {
+      await releaseResources(...stores.reverse().map(store => () => store.close()),
+        () => fs.rmSync(dir, { recursive: true, force: true }));
     }
   });
 

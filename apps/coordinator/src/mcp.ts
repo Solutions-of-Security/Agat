@@ -158,6 +158,34 @@ export interface McpDecisionActor {
 
 export type RecordMcpDecision = (call: StoredMcpCall, snapshot: Record<string, unknown>) => void;
 
+export interface McpCatalogCleanup {
+  readonly projectId: string;
+  readonly serverId: string;
+  readonly probeId: string;
+  readonly sandboxProfileSha256: string;
+}
+
+interface CatalogProbe {
+  readonly id: string;
+  readonly onCleanup: (report: SandboxCleanup) => void;
+}
+
+function cleanupAudit() {
+  let cleanup: SandboxCleanup | undefined;
+  return {
+    observe(report: SandboxCleanup) {
+      cleanup = sandboxCleanup(cleanup ? undefined : report);
+    },
+    record(submitted: boolean, blockedBeforeSubmit: boolean, write: (report: SandboxCleanup) => void) {
+      if (!cleanup) return;
+      const inconsistent = (submitted && cleanup.job === "not_submitted") ||
+        (blockedBeforeSubmit && cleanup.job !== "not_submitted");
+      try { write(inconsistent ? sandboxCleanup() : cleanup); }
+      catch { console.warn("Не удалось записать состояние очистки sandbox"); }
+    },
+  };
+}
+
 export interface McpGatewayStore {
   getMcpPolicySnapshot(projectId: string): { emergencyDeny: { enabled: boolean } };
   listMcpServers(projectId: string): Array<Record<string, unknown>>;
@@ -170,6 +198,7 @@ export interface McpGatewayStore {
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
   saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void;
+  recordMcpCatalogCleanup?(probe: McpCatalogCleanup, report: SandboxCleanup): void;
   beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
     executionTtlSeconds: number;
@@ -204,7 +233,8 @@ export interface McpCatalogResult {
 type HttpDispatch = ((start: () => void) => void) & { readonly startedAt?: number };
 
 export interface McpUpstreamClient {
-  listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult>;
+  listTools(server: McpServerConnection, assertAllowed?: McpExecutionCheck,
+    dispatch?: HttpDispatch, probe?: CatalogProbe): Promise<McpCatalogResult>;
   callTool(
     server: McpServerConnection,
     tool: McpCatalogTool,
@@ -620,12 +650,14 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     }
   }
 
-  async listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult> {
+  async listTools(server: McpServerConnection, assertAllowed?: McpExecutionCheck,
+    dispatch?: HttpDispatch, probe?: CatalogProbe): Promise<McpCatalogResult> {
     if ((server.transport ?? "http") !== "http") {
       if (server.sandbox && isManagedStdio(server.sandbox)) {
         if (!this.sandbox || !assertAllowed) throw new Error(bridgeCatalogText.probe);
         if (server.credentialId || server.credential) throw new Error(bridgeCatalogText.credentials);
-        await executeBridge(this.sandbox, server.sandbox, randomUUID(), { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes);
+        await executeBridge(this.sandbox, server.sandbox, probe?.id ?? randomUUID(), { mode: "catalog" },
+          assertAllowed, this.options.maxResponseBytes, probe?.onCleanup);
         return {
           tools: [{
             ...sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name)),
@@ -782,19 +814,33 @@ export class McpGateway {
     }
     const http = this.httpDispatch(server, startedAt, undefined, expected?.expectedPolicyRevision);
     const dispatch = http?.dispatch;
+    // Capture ownership before the probe. Settings and even the server can
+    // disappear before the cluster returns its final cleanup response.
+    const probe = server.transport === "container" && server.sandbox && isManagedStdio(server.sandbox)
+      ? { projectId: server.projectId, serverId: server.id, probeId: randomUUID(),
+        sandboxProfileSha256: server.sandbox.profileSha256 } : undefined;
+    const cleanup = cleanupAudit();
+    let submitted = false;
+    let blockedBeforeSubmit = false;
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
-      const assertCurrent = () => {
+      // A phase-less check from a legacy executor can follow submission,
+      // exactly as for an isolated tool call.
+      const assertCurrent: McpExecutionCheck = (phase = "submitted") => {
         if (dispatch) return dispatch(() => {});
         if (!isManagedStdio(server.sandbox)) return;
+        submitted ||= phase === "submitted";
         const current = this.store.getMcpServerConnection(id, server.projectId);
         if (!current?.enabled || current.namespace !== server.namespace ||
             current.sandbox?.profileSha256 !== server.sandbox?.profileSha256 ||
             this.store.getMcpPolicySnapshot(server.projectId).emergencyDeny.enabled) {
+          blockedBeforeSubmit ||= !submitted;
           throw new Error(bridgeCatalogText.changed);
         }
       };
-      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"),assertCurrent,dispatch);
+      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"), assertCurrent, dispatch,
+        probe ? { id: probe.probeId, onCleanup: cleanup.observe } : undefined);
+      if (probe) submitted = true;
       const save = () => this.store.saveMcpCatalog(id,result.tools,result.ttlMs,result.cacheScope,server);
       if (dispatch) dispatch(save);
       else { assertCurrent(); save(); }
@@ -816,6 +862,8 @@ export class McpGateway {
         else this.store.saveMcpCatalogError(id, catalogError, server);
       }
       throw error;
+    } finally {
+      if (probe) cleanup.record(submitted, blockedBeforeSubmit, report => this.store.recordMcpCatalogCleanup?.(probe, report));
     }
     return this.store.listMcpServers(server.projectId).find((candidate) => candidate.id === id) ?? null;
   }
@@ -874,7 +922,7 @@ export class McpGateway {
 
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
     const startedAt = performance.now();
-    let cleanup: SandboxCleanup | undefined;
+    const cleanup = cleanupAudit();
     let submitted = false;
     let blockedBeforeSubmit = false;
     try {
@@ -911,7 +959,7 @@ export class McpGateway {
           const response = await this.upstream.callTool(
             scopedServer, execution.tool, execution.arguments,
             check, execution.callId, dispatch,
-            isolated ? report => { cleanup = sandboxCleanup(cleanup ? undefined : report); } : undefined,
+            isolated ? cleanup.observe : undefined,
           );
           // Reading logs and cleanup may outlive the last poll. Include
           // this check in the reported outcome of the adapter request.
@@ -936,13 +984,7 @@ export class McpGateway {
     } finally {
       // Settle the tool first. Audit latency or a failed event insert must
       // never turn a completed write into a repeatable tool failure.
-      if (cleanup) {
-        if ((submitted && cleanup.job === "not_submitted") || (blockedBeforeSubmit && cleanup.job !== "not_submitted")) {
-          cleanup = sandboxCleanup();
-        }
-        try { this.store.recordMcpSandboxCleanup?.(execution.callId, cleanup); }
-        catch { console.warn("Не удалось записать состояние очистки sandbox"); }
-      }
+      cleanup.record(submitted, blockedBeforeSubmit, report => this.store.recordMcpSandboxCleanup?.(execution.callId, report));
     }
   }
 }

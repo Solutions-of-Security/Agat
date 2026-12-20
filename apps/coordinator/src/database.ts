@@ -131,6 +131,7 @@ import {
   type McpApprovalExecution,
   type McpApprovalResult,
   type McpCallRequest,
+  type McpCatalogCleanup,
   type McpDecisionActor,
   type McpHttpAction,
   type RecordMcpDecision,
@@ -270,6 +271,13 @@ const RUN_SELECT = `SELECT runs.*, CASE
       AND e.type = 'identity.run.blocked'
   ) THEN 'authorization_lost'
   END AS stop_reason`;
+// "global" is both the historic shared scope and a valid project ID.
+// Only the central switch is shared. Its effects on individual MCP calls
+// and the lifecycle of servers, probes and tools belong to their project.
+const PROJECT_EVENT_SCOPE = `(e.project_id = ? OR (e.project_id = 'global' AND (
+  e.type NOT LIKE 'mcp.%' OR e.type IN ('mcp.emergency_deny.enabled', 'mcp.emergency_deny.disabled')
+)))`;
+
 const RUN_LIST_ORDER = `CASE status
     WHEN 'running' THEN 0
     WHEN 'compensating' THEN 1
@@ -7351,6 +7359,25 @@ export class AgatStore {
     });
   }
 
+  private cleanupEvent(report: SandboxCleanup) {
+    const { job, secret, networkPolicy } = sandboxCleanup(report);
+    const uncertain = job === "unconfirmed" || secret === "unconfirmed" ||
+      networkPolicy === "unconfirmed" || networkPolicy === "retained";
+    const status = uncertain ? "review" : secret === "not_submitted" ? "not_started" : "requested";
+    const message = uncertain ? "Требуется проверить очистку ресурсов sandbox"
+      : status === "not_started" ? "Создание ресурсов sandbox не начато" : "Запросы на удаление ресурсов sandbox приняты";
+    return { message, data: { status, uncertain, job, secret, networkPolicy } };
+  }
+
+  recordMcpCatalogCleanup(probe: McpCatalogCleanup, report: SandboxCleanup): void {
+    const { projectId, serverId, probeId, sandboxProfileSha256 } = probe;
+    const { message, data } = this.cleanupEvent(report);
+    this.addEvent(null, null, null, data.uncertain ? "warn" : "info",
+      "mcp.catalog.cleanup", `Проверка каталога STDIO. ${message}`, {
+        projectId, serverId, probeId, sandboxProfileSha256, transport: "container", ...data,
+      });
+  }
+
   recordMcpSandboxCleanup(callId: string, report: SandboxCleanup): void {
     this.transaction(() => {
       // Keep the original run and profile even if the server has since been
@@ -7360,16 +7387,11 @@ export class AgatStore {
         WHERE id = ? AND transport IN ('container', 'wasi')
       `).get(callId) as Row | undefined;
       if (!row) return;
-      const { job, secret, networkPolicy } = sandboxCleanup(report);
-      const uncertain = job === "unconfirmed" || secret === "unconfirmed" ||
-        networkPolicy === "unconfirmed" || networkPolicy === "retained";
-      const status = uncertain ? "review" : secret === "not_submitted" ? "not_started" : "requested";
-      const message = uncertain ? "Требуется проверить очистку ресурсов sandbox"
-        : status === "not_started" ? "Создание ресурсов sandbox не начато" : "Запросы на удаление ресурсов sandbox приняты";
+      const { message, data } = this.cleanupEvent(report);
       this.withMcpEventNode(String(row.node_id), node => this.addEvent(
-        String(row.run_id), String(row.stage_id), node, uncertain ? "warn" : "info", "mcp.sandbox.cleanup", message, {
+        String(row.run_id), String(row.stage_id), node, data.uncertain ? "warn" : "info", "mcp.sandbox.cleanup", message, {
           callId, transport: row.transport, sandboxProfileSha256: row.sandbox_profile_sha256,
-          status, uncertain, job, secret, networkPolicy,
+          ...data,
         },
       ));
     });
@@ -17103,7 +17125,7 @@ export class AgatStore {
     const events = this.eventDtos(this.overviewRows(`
       SELECT e.* FROM events e
       LEFT JOIN runs r ON r.id = e.run_id
-      WHERE e.project_id IN ('global', ?)
+      WHERE ${PROJECT_EVENT_SCOPE}
       ORDER BY e.id DESC LIMIT 80
     `, [project]).reverse());
     // The inbox may include runs outside the overview window. Read just the
@@ -18626,7 +18648,7 @@ export class AgatStore {
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {
     return this.eventDtos(this.overviewRows(`
       SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
-      WHERE e.id > ? AND e.project_id IN ('global', ?)
+      WHERE e.id > ? AND ${PROJECT_EVENT_SCOPE}
       ORDER BY e.id ASC LIMIT ?
     `, [afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)]));
   }
