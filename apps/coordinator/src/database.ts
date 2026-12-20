@@ -5604,7 +5604,9 @@ export class AgatStore {
         .get(id, project) as Row | undefined;
       if (!existing) return null;
       const currentScope = storedCredentialScope(existing.scope_json);
-      if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updated_at) {
+      // A damaged scope may appear without a change to the row timestamp.
+      if ((input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updated_at)
+        || (input.expectedInvalidScope !== undefined && input.expectedInvalidScope !== !currentScope)) {
         throw new CredentialRevisionConflict();
       }
       if (!currentScope) {

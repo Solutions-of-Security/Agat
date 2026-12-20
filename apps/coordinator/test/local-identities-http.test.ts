@@ -105,13 +105,15 @@ test("scoped credential edits preserve omitted restrictions and require an expli
   assert.deepEqual(broken.scope.serverNamespaces, []);
   assert.deepEqual(broken.scope.risks, []);
   assert.equal((await patch({ scope })).status, 409);
+  assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt, expectedInvalidScope: false, scope })).status, 409);
   assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt })).status, 400);
   assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt,
     scope: { kind: "mcp", serverNamespaces: ["crm"] } })).status, 400);
   assert.deepEqual(await settings(), broken);
-  const restored = await patch({ expectedUpdatedAt: broken.updatedAt, scope });
+  const restored = await patch({ expectedUpdatedAt: broken.updatedAt, expectedInvalidScope: true, scope });
   assert.equal(restored.status, 200);
   assert.equal((await settings()).invalidScope, undefined);
+  assert.equal((await patch({ expectedUpdatedAt: (await settings()).updatedAt, expectedInvalidScope: true, scope })).status, 409);
   assert.deepEqual((await settings()).scope, scope);
   assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt, scope })).status, 409);
 }));

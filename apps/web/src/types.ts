@@ -665,6 +665,7 @@ export interface CredentialSummary {
   type: CredentialType;
   fields: string[];
   scope: CredentialScope;
+  invalidScope?: boolean;
   createdAt: string;
   updatedAt: string;
 }

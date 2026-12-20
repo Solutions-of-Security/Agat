@@ -7487,7 +7487,26 @@ p {
   width: min(900px, calc(100vw - 32px));
   overflow: hidden;
 }
-.credentials-dialog > section { display: flex; min-height: min(630px, calc(100vh - 48px)); flex-direction: column; }
+.credentials-dialog > section {
+  display: flex;
+  height: min(790px, calc(100dvh - 48px));
+  flex-direction: column;
+}
+.credentials-dialog .credentials-form { gap: 16px; min-height: 0; overflow-wrap: anywhere; }
+.credentials-dialog .credentials-form > p,
+.credentials-dialog .credentials-list > p,
+.credentials-dialog .credential-scope-risks label,
+.credentials-dialog .credential-scope-toggle,
+.credentials-dialog .dialog-error,
+.credentials-dialog .field-hint { font-size: 12px; line-height: 1.45; }
+.credentials-dialog .credentials-list strong { font-size: 13px; }
+.credentials-dialog .credentials-list small,
+.credentials-dialog .credential-scope-risks legend { font-size: 11px; }
+.credential-fields { display: grid; min-width: 0; margin: 0; padding: 0; gap: 14px; border: 0; grid-template-columns: minmax(0, 1fr); }
+.credential-fields input, .credential-fields select { min-width: 0; max-width: 100%; }
+.credential-fields .credential-scope-risks { min-width: 0; }
+.credentials-form .credential-scope-toggle { align-items: flex-start; }
+.credentials-form .credential-scope-toggle input { flex-shrink: 0; margin-top: 2px; }
 .credentials-dialog > section > header {
   display: flex;
   min-height: 76px;
@@ -7552,10 +7571,10 @@ p {
 
 @media (max-width: 760px) {
   .credentials-dialog { width: calc(100vw - 14px); max-height: calc(100vh - 14px); }
-  .credentials-dialog > section { min-height: calc(100vh - 16px); }
+  .credentials-dialog > section { height: calc(100dvh - 16px); }
   .credentials-dialog__body { display: block; overflow: auto; }
   .credentials-list { max-height: 235px; border-right: 0; border-bottom: 1px solid var(--line); }
-  .credentials-form { overflow: visible; }
+  .credentials-dialog .credentials-form { overflow: visible; padding: 16px; }
   .topbar__project { order: 4; min-width: 0; max-width: none; height: 32px; margin-left: 8px; }
   .topbar__project > svg,
   .topbar__project .icon-button { display: none; }
@@ -7611,6 +7630,8 @@ p {
     border-left: 0;
     border-radius: 12px 12px 0 0;
   }
+  .run-dialog.credentials-dialog { max-height: 92dvh; }
+  .credentials-dialog > section { height: calc(92dvh - 1px); }
   .run-dialog form { padding: 19px 16px 22px; }
   .agent-picker > div { flex-direction: column; }
   .agent-picker label { flex: auto; min-height: 42px; }

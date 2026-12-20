@@ -694,6 +694,7 @@ export interface CreateCredentialInput {
 
 export interface UpdateCredentialInput extends CreateCredentialInput {
   expectedUpdatedAt?: string;
+  expectedInvalidScope?: boolean;
 }
 
 export interface CredentialSummary {

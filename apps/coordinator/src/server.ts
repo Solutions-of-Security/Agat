@@ -1960,6 +1960,11 @@ export function createCoordinatorServer(
 
       if (request.method === "GET" && pathname === "/api/v1/credentials") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        // The editor checks its active tab before sending the new value.
+        // Keep ordinary read-only clients compatible without this header.
+        if (request.headers["x-agat-csrf-token"] !== undefined) {
+          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте реквизиты заново.");
+        }
         json(response, 200, { credentials: store.listCredentials(auth.projectId) });
         return;
       }
