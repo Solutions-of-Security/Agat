@@ -3,6 +3,8 @@ import { test, expect } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { mock } from "node:test";
+import { ChatService } from "../../apps/coordinator/dist/chat-service.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgatStore } from "../../apps/coordinator/dist/database.js";
@@ -10,7 +12,7 @@ import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 
-async function withChat(page, scenario, expectedError, external = false, callback = false) {
+async function withChat(page, scenario, expectedError, external = false, channel) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", event => {
@@ -24,7 +26,15 @@ async function withChat(page, scenario, expectedError, external = false, callbac
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: directory,
     credentialsKey: "synthetic-chat-browser-only-test", modelEndpoints: external ? ["https://openrouter.ai/api/v1"] : [] });
   store.leaseServerModel = () => null;
-  const owner = new LocalIdentityProvider(store.db, origin).bootstrap("chat-owner");
+  const identities = new LocalIdentityProvider(store.db, origin);
+  const owner = identities.bootstrap("chat-owner");
+  const telegram = channel === "telegram" ? {
+    project: "default", installation: "123456", token: "fixture", secret: "synthetic-in-process-only",
+  } : undefined;
+  const binding = telegram && identities.createBinding({
+    provider: "telegram", installationId: telegram.installation, externalUserId: "23456",
+    projectId: telegram.project, subject: identities.verify(owner.token).subject,
+  });
   const model = external ? store.modelConnections.create("default", {
     provider: "openrouter", name: "Synthetic", model: "vendor/synthetic", upstream: "vendor",
     inputMicros: 1, outputMicros: 1, maxTokens: 100, budgetMicros: 10000, apiKey: "synthetic-only",
@@ -33,13 +43,16 @@ async function withChat(page, scenario, expectedError, external = false, callbac
   const worker = store.registerNode({ name: "fixture", platform: "test", models: ["chat-fixture"], enrollmentToken: "unused" });
   const shutdown = new AbortController();
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
-    localAuthOrigin: origin, chat: { enabled: true,
+    localAuthOrigin: origin, chat: { enabled: true, telegram,
       // The chat transport rejects this loopback target before opening a connection.
-      ...(callback && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
+      ...(channel === "https" && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
     }, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
     a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin],
     serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)) },
   store, undefined, undefined, undefined, undefined, undefined, shutdown.signal);
+  // For Telegram, pump only the local sender supplied by the scenario.
+  const pump = ChatService.prototype.pump;
+  const paused = telegram && mock.method(ChatService.prototype, "pump", async () => {});
   try {
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
     await page.goto(origin + "/#runs");
@@ -51,9 +64,10 @@ async function withChat(page, scenario, expectedError, external = false, callbac
     await page.getByRole("button", { name: "Диалоги", exact: true }).click();
     const box = page.getByRole("dialog", { name: "Диалоги" });
     await box.getByLabel("Агент диалога").selectOption(agent.id);
-    if (callback) await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
-    await box.getByRole("button", { name: "Начать диалог" }).click();
-    await scenario({ box, store, worker, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
+    if (binding) await box.getByLabel("Где вести диалог").selectOption(binding.id);
+    if (channel === "https") await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
+    await box.getByRole("button", { name: binding ? "Подключить Telegram" : "Начать диалог" }).click();
+    await scenario({ box, store, worker, identities, binding, telegram, pump, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
       send: box.getByRole("button", { name: "Отправить", exact: true }),
       retry: box.getByRole("button", { name: "Повторить отправку", exact: true }),
       runs: () => store.db.prepare("SELECT COUNT(*) AS n FROM runs").get().n });
@@ -61,6 +75,7 @@ async function withChat(page, scenario, expectedError, external = false, callbac
     expect(errors).toEqual([]);
   } finally {
     shutdown.abort();
+    paused?.mock.restore();
     server.closeAllConnections();
     if (server.listening) await new Promise(resolve => server.close(resolve));
     store.close();
@@ -152,7 +167,7 @@ test("an owner can review early delivery issues, page through history and refres
     const summary = section.getByRole("button", { name: /Последнее · Доставлено/ });
     await expect(summary).toBeVisible();
     await expect(summary).not.toContainText("К проверке");
-  }, undefined, false, true);
+  }, undefined, false, "https");
 });
 
 test("delivery filters ignore late responses and recover a changed page without losing the draft", async ({ page }) => {
@@ -189,7 +204,7 @@ test("delivery filters ignore late responses and recover a changed page without 
     await section.getByRole("button", { name: "Обновить уведомления" }).click();
     await expect(items.first()).toContainText(ids[104]);
     await expect(text).toHaveValue("Черновик");
-  }, /server responded with a status of 409/, false, true);
+  }, /server responded with a status of 409/, false, "https");
 });
 
 test("owner starts a chat, reads a worker response and cancels the follow-up", async ({ page }, testInfo) => {
@@ -447,7 +462,7 @@ test("delivery confirmation follows one attempt, preserves drafts and cannot run
     expect(store.db.prepare("SELECT replays FROM chat_outbox WHERE id = ?").get(eventId).replays).toBe(1);
     expect(store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get().n).toBe(1);
     expect(runs()).toBe(0);
-  }, /server responded with a status of 409/, false, true);
+  }, /server responded with a status of 409/, false, "https");
 });
 
 test("lost and unrelated acknowledgements of committed replays require a new manual review", async ({ page }) => {
@@ -482,7 +497,7 @@ test("lost and unrelated acknowledgements of committed replays require a new man
     expect(calls[0]).not.toHaveProperty("confirmNotDelivered");
     expect(store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get().n).toBe(2);
     expect(runs()).toBe(0);
-  }, /net::ERR_FAILED/, false, true);
+  }, /net::ERR_FAILED/, false, "https");
 });
 
 test("a live review survives a neighbouring change but not a replacement of the selected attempt", async ({ page }) => {
@@ -536,5 +551,71 @@ test("a live review survives a neighbouring change but not a replacement of the 
     }
     await expect(box.getByText("Повтор поставлен в очередь", { exact: false })).toContainText(ids[0]);
     expect(calls).toHaveLength(1);
-  }, undefined, false, true);
+  }, undefined, false, "https");
+});
+
+test("Telegram replay identifies an exact part and checks the binding again after review", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store, worker, identities, binding, telegram, pump, runs }) => {
+    await expect(box.getByText("Пишите боту", { exact: false })).toBeVisible();
+    const sent = [];
+    const local = new ChatService(store, identities, { enabled: true, telegram }, async (entry, verify) => {
+      verify();
+      sent.push(entry);
+      return { status: entry.event.type === "accepted" ? "delivered" : "unknown" };
+    });
+    try {
+      local.receiveTelegram(telegram.secret, { update_id: 101, message: {
+        date: Math.floor(Date.now() / 1000) + 2, message_id: 501, text: "Длинный ответ",
+        from: { id: 23456, is_bot: false }, chat: { type: "private", id: 23456 },
+      } });
+      const lease = store.leaseNext(worker.id);
+      expect(lease).toBeTruthy();
+      store.completeLease(worker.id, lease.leaseId, "Первая строка. ".repeat(400));
+      await pump.call(local);
+      expect(sent).toHaveLength(3);
+      const section = box.getByRole("region", { name: "Доставка уведомлений" });
+      await section.getByRole("button", { name: /К проверке · 2/ }).click();
+      for (const index of [2, 1]) {
+        const event = sent[index].event;
+        const title = "Часть " + index + " из 2";
+        const row = section.getByRole("listitem").filter({ hasText: title });
+        await expect(row).toContainText(event.eventId);
+        expect(sent[index].telegram.text.startsWith(title + " · " + event.eventId)).toBe(true);
+        await row.getByRole("button", { name: "Сверить и повторить" }).click();
+        const confirm = page.getByRole("dialog", { name: "Повторить доставку?" });
+        await expect(confirm).toContainText(title);
+        await expect(confirm).toContainText(event.eventId);
+        await expect(confirm).toContainText("только эту часть");
+        await confirm.getByRole("checkbox").check();
+        if (index === 2) {
+          await page.screenshot({ path: testInfo.outputPath("chat-telegram-part.png"), animations: "disabled" });
+        } else expect(identities.deleteBinding(binding.id, "default")).toBe(true);
+        await confirm.getByRole("button", { name: "Поставить в очередь" }).click();
+        if (index === 2) {
+          await expect(box.getByText("Повтор поставлен в очередь", { exact: false })).toContainText(event.eventId);
+          await pump.call(local);
+          expect(sent.at(-1)).toEqual(sent[2]);
+        } else {
+          await expect(box.getByRole("alert")).toContainText("Нет доступа к повтору");
+          await pump.call(local);
+        }
+      }
+      expect(sent).toHaveLength(4);
+      expect(runs()).toBe(1);
+    } finally { local.stop(); }
+  }, /server responded with a status of 403/, false, "telegram");
+});
+
+test("a damaged notification has no replay control and does not hide its neighbours", async ({ page }) => {
+  await withChat(page, async ({ box, store, text }) => {
+    const { ids, section } = await seedDeliveries(box, store, 2);
+    await text.fill("Отвечу позже");
+    store.db.prepare("UPDATE chat_outbox SET body = ? WHERE id = ?").run('{"type":"invalid', ids[1]);
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    const damaged = section.getByRole("listitem").filter({ hasText: ids[1] });
+    await expect(damaged).toContainText("Запись повреждена");
+    await expect(damaged.getByRole("button")).toHaveCount(0);
+    await expect(section.getByRole("listitem").filter({ hasText: ids[0] }).getByRole("button")).toBeEnabled();
+    await expect(text).toHaveValue("Отвечу позже");
+  }, undefined, false, "https");
 });

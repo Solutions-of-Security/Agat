@@ -26,6 +26,11 @@ interface Props {
   refreshing: boolean;
 }
 
+function partTitle(item: ChatDelivery) {
+  const part = item.telegramPart;
+  return part ? `Часть ${part.index} из ${part.total}` : "";
+}
+
 function ReplayButton({ item, channel, updating, onReplay, onInterrupted }: {
   item: ChatDelivery; channel: string; updating: boolean; onReplay: (item: ChatDelivery) => void;
   onInterrupted: (eventId?: string) => void;
@@ -61,11 +66,15 @@ function ReplayButton({ item, channel, updating, onReplay, onInterrupted }: {
       description: uncertain
         ? "Уведомление могло дойти. Уточните это у получателя и проверьте, нет ли отправки в пути."
         : "Доставка остановлена. Проверьте, что причина ошибки устранена и получатель ждёт уведомление.",
-      subject: item.eventId, subjectLabel: channel + " · " + timestamp.format(item.created),
-      impact: "Агат поставит то же уведомление в очередь с прежним ID. Запуск не повторится.",
-      recovery: channel === "Telegram"
-        ? "Получатель не видит ID. Сверьте текст и все части ответа. Если неясно, чего не хватает, отмените повтор."
-        : "Отозвать отправленное уведомление нельзя. Если есть сомнения, отмените повтор.",
+      subject: item.eventId, subjectLabel: [channel, partTitle(item), timestamp.format(item.created)].filter(Boolean).join(" · "),
+      impact: item.telegramPart
+        ? "Агат повторно отправит только эту часть с тем же ID. Запуск не повторится."
+        : "Агат поставит то же уведомление в очередь с прежним ID. Запуск не повторится.",
+      recovery: item.telegramPart
+        ? "Сверьте номер и ID в первой строке сообщения у получателя. Если есть сомнения, отмените повтор."
+        : channel === "Telegram"
+          ? "Получатель не видит ID. Сверьте текст и все части ответа. Если неясно, чего не хватает, отмените повтор."
+          : "Отозвать отправленное уведомление нельзя. Если есть сомнения, отмените повтор.",
       acknowledgement: uncertain ? "Я проверил, что уведомление не получено и не находится в пути." : undefined,
       confirmLabel: "Поставить в очередь",
     });
@@ -115,7 +124,7 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
       setReading(true);
       try {
         const response = await api.chatDeliveries(id, navigation.filter, before, { signal, checkContext });
-        const result = await readDeliveryPage(response, id, navigation.filter, before);
+        const result = await readDeliveryPage(response, id, navigation.filter, before, channel === "Telegram");
         checkContext();
         if (signal.aborted) return;
         setLoaded({ navigation, revision, page: result });
@@ -134,7 +143,7 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
     };
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [id, revision, navigation, before, checkContext, onRefresh]);
+  }, [id, channel, revision, navigation, before, checkContext, onRefresh]);
 
   return <section className="chat-deliveries" aria-label="Доставка уведомлений">
     <button type="button" className="chat-deliveries__toggle" aria-expanded={!!navigation} onClick={() =>
@@ -169,7 +178,7 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
         <ul className="chat-deliveries__list" aria-label="Уведомления">
           {page.deliveries.map(item => <li key={item.eventId}>
             <div className="chat-deliveries__row">
-              <strong>{kinds[item.type] ?? "Уведомление"}</strong>
+              <strong>{kinds[item.type] ?? "Уведомление"}{item.telegramPart && " · " + partTitle(item)}</strong>
               <span className={needsReview(item.status) ? "chat-deliveries__issue" : ""}>{deliveryStates[item.status]}</span>
             </div>
             <div className="chat-deliveries__row">
@@ -178,7 +187,8 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
             </div>
             {item.status === "retry" && <span>Следующая попытка с {timestamp.format(item.due)}</span>}
             <code>{item.eventId}</code>
-            {onReplay && needsReview(item.status) &&
+            {item.invalidContent && <span className="chat-deliveries__issue">Запись повреждена. Повтор недоступен.</span>}
+            {onReplay && !item.invalidContent && needsReview(item.status) &&
               <ReplayButton key={item.deliveryVersion} updating={updating} item={item} channel={channel}
                 onReplay={onReplay} onInterrupted={setInterrupted} />}
           </li>)}

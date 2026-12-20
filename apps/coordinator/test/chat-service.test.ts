@@ -14,7 +14,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { a2aHttpRequest } from "../src/a2a-transport.js";
 import { ChatService, ChatError } from "../src/chat-service.js";
-import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
+import { chatConfig, createChatSender, registerWebhook, splitTelegram, telegramHeading, telegramParts, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
@@ -86,7 +86,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
       historyVersion: string;
       turns: { id: string; runId: string; prompt: string; status: string; answer: string | null }[];
       deliveryIssues: number;
-      deliveries: { eventId: string; type: string; status: string; attempts: number; deliveryVersion: string; replays: number }[];
+      deliveries: { eventId: string; type: string; status: string; attempts: number; deliveryVersion: string; replays: number; telegramPart?: { index: number; total: number } }[];
     }>,
   };
 }
@@ -786,8 +786,8 @@ test("terminal update and all Telegram parts commit together even when SQLite sk
   const { db } = f.store;
   for (const operation of [
     "UPDATE OF status ON chat_turns",
-    "INSERT ON chat_outbox WHEN length(NEW.text) < 4096",
-    "UPDATE OF body ON chat_outbox WHEN length(NEW.text) < 4096",
+    "INSERT ON chat_outbox WHEN NEW.text LIKE 'Часть 2 из %'",
+    "UPDATE OF body ON chat_outbox WHEN NEW.text LIKE 'Часть 2 из %'",
   ]) {
     db.exec(`CREATE TRIGGER skip_write BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
     await assert.rejects(f.read(url), /сохранить/);
@@ -803,7 +803,95 @@ test("terminal update and all Telegram parts commit together even when SQLite sk
   assert.equal((await f.read(url)).turns[0]!.answer, answer);
   assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "completed", "completed"]);
   assert.equal(new Set(f.sent.map(item => item.event.eventId)).size, 3);
-  assert.equal(f.sent.slice(1).map(item => item.telegram!.text).join(""), answer + "\n" + origin + "/#runs/" + accepted.runId);
+  assert.equal(f.sent.slice(1).map((item, i) => {
+    const heading = `Часть ${i + 1} из 2 · ${item.event.eventId}\n\n`;
+    assert.ok(item.telegram!.text.startsWith(heading));
+    return item.telegram!.text.slice(heading.length);
+  }).join(""), answer + "\n" + origin + "/#runs/" + accepted.runId);
+});
+
+test("a multipart Telegram reply keeps a complete run link and visible, stable IDs through a single-part replay", async t => {
+  const f = fixture(t, async item => ({ status: item.event.type === "completed" ? "unknown" : "delivered" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "long answer");
+  await f.chat.pump();
+  const runId = f.sent[0]!.event.runId;
+  const answer = "x".repeat(4031) + "😊" + "y".repeat(4029);
+  f.finish(answer);
+  await f.chat.pump();
+  const parts = f.sent.slice(1);
+  assert.equal(parts.length, 3);
+  assert.equal(parts.at(-1)!.telegram!.text.endsWith(origin + "/#runs/" + runId), true);
+  const source = parts.map(({ event, telegram }, i) => {
+    const heading = `Часть ${i + 1} из 3 · ${event.eventId}\n\n`;
+    assert.deepEqual(event.telegramPart, { index: i + 1, total: 3 });
+    assert.ok(telegram && telegram.text.startsWith(heading) && telegram.text.length <= 4096);
+    const content = telegram.text.slice(heading.length);
+    assert.equal(Buffer.from(content, "utf8").toString(), content);
+    return content;
+  }).join("");
+  assert.equal(source, answer + "\n" + origin + "/#runs/" + runId);
+  f.restart();
+  const record = (await f.read(url)).deliveries[1]!;
+  const { eventId, deliveryVersion } = record;
+  assert.equal(eventId, parts[1]!.event.eventId);
+  assert.deepEqual(record.telegramPart, { index: 2, total: 3 });
+  const listing = await f.chat.request(f.actor, "GET", url + "/deliveries", { filter: "attention" });
+  assert.doesNotMatch(JSON.stringify(listing), /xxxx|yyyy|#runs|attempt_id|attemptId|text|body|partHash/);
+  const replay = () => f.chat.request(f.actor, "POST", url + "/replay", { eventId, deliveryVersion, confirmNotDelivered: true });
+  const replace = f.store.db.prepare("UPDATE chat_outbox SET text = ? WHERE id = ?");
+  replace.run(Buffer.from(parts[1]!.telegram!.text), eventId);
+  const wrongStorage = (await f.read(url)).deliveries;
+  assert.equal("invalidContent" in wrongStorage[1]!, true);
+  assert.equal(wrongStorage[0]!.telegramPart?.index, 3);
+  replace.run(parts[0]!.telegram!.text, eventId);
+  await assert.rejects(replay(), /Обновите/);
+  const damaged = (await f.read(url)).deliveries[1]!;
+  assert.equal("invalidContent" in damaged && damaged.invalidContent, true);
+  assert.equal(damaged.telegramPart, undefined);
+  await assert.rejects(f.chat.request(f.actor, "POST", url + "/replay", {
+    eventId, deliveryVersion: damaged.deliveryVersion, confirmNotDelivered: true,
+  }), /Содержимое/);
+  replace.run(parts[1]!.telegram!.text, eventId);
+  await replay();
+  await f.chat.pump();
+  assert.equal(f.sent.length, 5);
+  assert.deepEqual(f.sent.at(-1), parts[1]);
+  const next = (await f.read(url)).deliveries[1]!;
+  await f.chat.request(f.actor, "POST", url + "/replay", {
+    eventId, deliveryVersion: next.deliveryVersion, confirmNotDelivered: true,
+  });
+  replace.run(parts[1]!.telegram!.text + "changed", eventId);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 5);
+  assert.equal((await f.read(url)).deliveries[1]!.status, "dead-letter");
+  assert.equal(f.count(), 1);
+});
+
+test("single notifications are unchanged and every labelled fragment fits Telegram at the answer limit", () => {
+  const single = "😀".repeat(2048);
+  assert.deepEqual(telegramParts(single), [single]);
+  const link = origin + "/#runs/" + "f".repeat(36);
+  for (const length of [4097, 8050, 64000]) {
+    const source = "🍏".repeat(Math.floor(length / 2)) + "a".repeat(length % 2) + "\n" + link;
+    const parts = telegramParts(source, link);
+    assert.equal(parts.join(""), source);
+    assert.ok(parts.at(-1)?.endsWith(link));
+    for (const [i, part] of parts.entries()) {
+      const heading = telegramHeading("a".repeat(36), { index: i + 1, total: parts.length });
+      assert.ok(heading.length + part.length <= 4096);
+      assert.equal(Buffer.from(part).toString(), part);
+    }
+  }
+  for (const sample of ["👩‍💻", "e\u0301", "\r\n", "https://example.org/path"]) {
+    const source = "x".repeat(4031) + sample + "z".padStart(120, " ");
+    const [a, b] = telegramParts(source);
+    assert.ok(b?.startsWith(sample));
+    assert.equal(a! + b, source);
+  }
+  const longCluster = "e" + "\u0301".repeat(8200);
+  assert.equal(telegramParts(longCluster).join(""), longCluster);
+  for (const invalid of [0, 1, 4097, NaN, 1.5]) assert.throws(() => splitTelegram("a", invalid), RangeError);
 });
 
 test("one failed reconciliation cannot block a ready Telegram notification or a second conversation", async t => {

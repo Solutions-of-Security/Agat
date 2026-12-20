@@ -44,3 +44,13 @@ test("a replay receipt must acknowledge the selected event, previous version and
     headers: { "Content-Type": "application/json" },
   })), SyntaxError);
 });
+
+test("part labels require a Telegram conversation and a possible position", async () => {
+  const partial = (telegramPart: unknown) => ({ ...page, deliveries: [{ ...item, telegramPart }] });
+  const readParts = (part: unknown) => readDeliveryPage(Response.json(partial(part)), id, "all", undefined, true);
+  const part = { index: 2, total: 3 };
+  assert.deepEqual((await readParts(part)).deliveries[0]?.telegramPart, part);
+  await assert.rejects(read(partial(part)));
+  for (const value of [null, {}, { index: 1, total: 1 }, { index: "1", total: 2 }, { index: 0, total: 2 },
+    { index: 3, total: 2 }, { index: 1, total: 100 }]) await assert.rejects(readParts(value));
+});

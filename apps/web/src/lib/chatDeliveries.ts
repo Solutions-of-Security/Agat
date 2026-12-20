@@ -15,6 +15,8 @@ export interface ChatDelivery {
   due: number;
   attempts: number;
   replays: number;
+  invalidContent?: true;
+  telegramPart?: { index: number; total: number };
 }
 export interface DeliveryPage { deliveries: ChatDelivery[]; nextBefore: string | null }
 
@@ -27,11 +29,17 @@ export function needsReview(status: string) {
   return status === "unknown" || status === "dead-letter";
 }
 
-function isDelivery(item: unknown): item is ChatDelivery {
+function validPart(part: unknown, telegram: boolean) {
+  return part === undefined || (telegram && object(part) && count(part.index) && count(part.total) &&
+    Number(part.total) >= 2 && Number(part.total) <= 99 && Number(part.index) > 0 && Number(part.index) <= Number(part.total));
+}
+
+function isDelivery(item: unknown, telegram: boolean): item is ChatDelivery {
   return object(item) && validChatId(item.eventId) && typeof item.type === "string" && /^[a-z-]{1,48}$/.test(item.type) &&
     typeof item.status === "string" && Object.hasOwn(deliveryStates, item.status) &&
     typeof item.deliveryVersion === "string" && /^[0-9a-f]{64}$/.test(item.deliveryVersion) &&
-    time(item.created) && time(item.due) && count(item.attempts) && count(item.replays);
+    (item.invalidContent === undefined || (item.invalidContent === true && item.type === "invalid" && item.telegramPart === undefined)) &&
+    time(item.created) && time(item.due) && count(item.attempts) && count(item.replays) && validPart(item.telegramPart, telegram);
 }
 
 async function chatJson(response: Response): Promise<unknown> {
@@ -40,14 +48,14 @@ async function chatJson(response: Response): Promise<unknown> {
   return parseStrictJson(new Uint8Array(await response.arrayBuffer()), "unsigned-integer");
 }
 
-export async function readDeliveryPage(response: Response, id: string, filter: DeliveryFilter, before?: string): Promise<DeliveryPage> {
+export async function readDeliveryPage(response: Response, id: string, filter: DeliveryFilter, before?: string, telegram = false): Promise<DeliveryPage> {
   const value = await chatJson(response);
   const invalid = new Error("Не удалось проверить список уведомлений.");
   if (!object(value) || value.conversationId !== id || !Array.isArray(value.deliveries) || value.deliveries.length > 50) throw invalid;
   const deliveries: ChatDelivery[] = [];
   const ids = new Set([before]);
   for (const item of value.deliveries) {
-    if (!isDelivery(item) || ids.has(item.eventId) || (filter === "attention" && !needsReview(item.status))) throw invalid;
+    if (!isDelivery(item, telegram) || ids.has(item.eventId) || (filter === "attention" && !needsReview(item.status))) throw invalid;
     ids.add(item.eventId);
     deliveries.push(item);
   }
