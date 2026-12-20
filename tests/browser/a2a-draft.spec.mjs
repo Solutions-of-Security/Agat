@@ -425,7 +425,7 @@ test("a lost browser reply recovers the local receipt without a second send", as
     const root = origin + "/api/v1/a2a/remotes/" + remote.id;
     await page.clock.install();
     await page.route(root + "/message:send",async route => {
-      const body = route.request().postDataJSON();
+      const body = route.request().postDataJSON().request;
       requests.push(body);
       const id = store.reserveDirectA2A(live,body,{subject:"fixture",display:"Operator"},false);
       receipts.push(id);
@@ -442,6 +442,7 @@ test("a lost browser reply recovers the local receipt without a second send", as
     const send = dialog.getByRole("button",{name:"Отправить"});
     const check = dialog.getByRole("button",{name:"Проверить запись"});
     await field.fill("Подготовить сводку");
+    await dialog.getByRole("button",{name:"Проверить передачу"}).click();
     await send.click();
     await expect(dialog).toContainText("Исход неизвестен");
     expect(requests[0].expectedUpdatedAt).toBe(remote.updatedAt);
@@ -468,6 +469,7 @@ test("a lost browser reply recovers the local receipt without a second send", as
     await expect(field).toHaveValue("");
     await expect(receipt).toHaveCount(0);
     await field.fill("Новое задание");
+    await dialog.getByRole("button",{name:"Проверить передачу"}).click();
     await send.click();
     await expect(dialog.getByRole("textbox",{name:"Ответ агента"})).toHaveValue(/Принято/);
     expect(requests).toHaveLength(2);
@@ -485,7 +487,7 @@ test("agent send hides mismatched replies and keeps only a confirmed local link"
     const root = origin + "/api/v1/a2a/remotes/" + remote.id;
     await page.route(root+"/message:send", async route => {
       sends++;
-      const body = route.request().postDataJSON();
+      const body = route.request().postDataJSON().request;
       const id = store.reserveDirectA2A(store.getA2ARemoteConnection(remote.id),body,{subject:"fixture",display:"Operator"},false);
       target = store.getA2AOutboundTask(id);
       await route.fulfill({json:{outboundTask:{...target,clientMessageId:"wrong"},response:{text:"unrelated-private-body"}}});
@@ -498,6 +500,7 @@ test("agent send hides mismatched replies and keeps only a confirmed local link"
     await page.getByRole("button",{name:"Invoke",exact:true}).click();
     const dialog = page.getByRole("dialog",{name:remote.name});
     await dialog.getByRole("textbox",{name:"Поручение"}).fill("Сводка");
+    await dialog.getByRole("button",{name:"Проверить передачу"}).click();
     await dialog.getByRole("button",{name:"Отправить"}).click();
     await expect(dialog.getByRole("alert")).toContainText("Не удалось сверить");
     await expect(dialog.getByRole("link")).toHaveCount(0);
@@ -515,7 +518,7 @@ test("disabled agents keep a read-only entry to the last outbound message", asyn
     let sends = 0, id;
     await page.route(root+"/message:send", async route => {
       sends++;
-      id = store.reserveDirectA2A(store.getA2ARemoteConnection(remote.id),route.request().postDataJSON(),
+      id = store.reserveDirectA2A(store.getA2ARemoteConnection(remote.id),route.request().postDataJSON().request,
         {subject:"fixture",display:"Operator"},false);
       store.updateA2ARemote(remote.id,{enabled:false});
       await route.abort();
@@ -524,6 +527,7 @@ test("disabled agents keep a read-only entry to the last outbound message", asyn
     await page.getByRole("button",{name:"Invoke",exact:true}).click();
     const dialog = page.getByRole("dialog",{name:remote.name});
     await dialog.getByRole("textbox",{name:"Поручение"}).fill("Проверить отчёт");
+    await dialog.getByRole("button",{name:"Проверить передачу"}).click();
     await dialog.getByRole("button",{name:"Отправить"}).click();
     await expect(dialog).toContainText("Исход неизвестен");
     await expect(dialog).toContainText("Отправка недоступна");
@@ -544,6 +548,7 @@ test("a registration change before reservation asks to reopen without suggesting
     const root = origin + "/api/v1/a2a/remotes/" + remote.id;
     const calls = [];
     await page.route(root+"/**", async route => {
+      if (route.request().url() === root+"/message:review") return route.continue();
       const method = route.request().method();
       calls.push(method);
       if (method === "POST") store.updateA2ARemote(remote.id,{name:"Новый получатель"});
@@ -555,6 +560,7 @@ test("a registration change before reservation asks to reopen without suggesting
     const dialog = page.getByRole("dialog",{name:remote.name});
     const field = dialog.getByRole("textbox",{name:"Поручение"});
     await field.fill("Обзор");
+    await dialog.getByRole("button",{name:"Проверить передачу"}).click();
     await dialog.getByRole("button",{name:"Отправить"}).click();
     await expect(dialog.getByRole("alert")).toContainText("Поручение не отправлено");
     await expect(field).toHaveValue("Обзор");
@@ -585,7 +591,7 @@ test("a matching receipt does not attest a different task or message", async ({p
     let sends = 0, checks = 0, id;
     await page.route(root+"/message:send", async route => {
       const [saved,response] = cases[sends++];
-      id = store.reserveDirectA2A(live,route.request().postDataJSON(),{subject:"fixture",display:"Operator"},false);
+      id = store.reserveDirectA2A(live,route.request().postDataJSON().request,{subject:"fixture",display:"Operator"},false);
       const outboundTask = store.saveDirectA2AResult(live,id,saved);
       await route.fulfill({json:{outboundTask,response}});
     });
@@ -600,6 +606,7 @@ test("a matching receipt does not attest a different task or message", async ({p
     for (let index = 0; index < cases.length; index++) {
       if (index) await dialog.getByRole("button",{name:"Новое поручение"}).click();
       await dialog.getByRole("textbox",{name:"Поручение"}).fill("Отчёт "+index);
+      await dialog.getByRole("button",{name:"Проверить передачу"}).click();
       await dialog.getByRole("button",{name:"Отправить"}).click();
       const link = dialog.getByRole("link",{name:"Сверить вызов"});
       await expect(link).toBeVisible();

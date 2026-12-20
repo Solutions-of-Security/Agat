@@ -79,13 +79,15 @@ test("a stale message form cannot dispatch after a revoke and re-enable between 
     await button(page,"Invoke").click();
     const dialog = page.getByRole("dialog",{name:remote.name});
     await dialog.getByRole("textbox",{name:"Поручение"}).fill("Локальный пример");
+    await button(dialog,"Проверить передачу").click();
+    await expect(button(dialog,"Отправить")).toBeVisible();
     await change(request,origin,false,0);
     await change(request,origin,true,1);
     const response = page.waitForResponse(r=>r.url().endsWith("/message:send"));
     await button(dialog,"Отправить").click();
     const result = await response;
     expect(result.status()).toBe(409);
-    expect(result.request().postDataJSON().expectedPolicyRevision).toBe(0);
+    expect(result.request().postDataJSON().request.expectedPolicyRevision).toBe(0);
     await expect(dialog).toContainText("Поручение не отправлено");
     await expect(dialog).not.toContainText("могло дойти");
     await expect(button(dialog,"Отправить")).toHaveCount(0);
