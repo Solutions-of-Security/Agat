@@ -30,16 +30,26 @@ async function wizard(page, origin) {
 }
 
 async function preview(page, dialog, path) {
-  const waiting = page.waitForResponse(r => r.url().endsWith(path + "/model-review") && r.request().method() === "POST");
+  const url = new URL(path + "/model-review", page.url()).href;
+  // Chromium can discard a no-store body before a later response.json() call.
+  // Read the real server response once, then pass it to the page unchanged.
+  let request, modelReviewSha256;
+  await page.route(url, async route => {
+    request = route.request();
+    const result = await route.fetch({maxRedirects:0, maxRetries:0});
+    if (result.ok()) modelReviewSha256 = (await result.json()).reviewSha256;
+    await route.fulfill({response:result});
+  }, {times:1});
+  const waiting = page.waitForResponse(r => r.request() === request && r.request().method() === "POST");
   await check(dialog).click();
   const response = await waiting;
-  expect(response.ok(), await response.text()).toBe(true);
-  const data = await response.json();
+  expect(response.status()).toBe(200);
+  expect(modelReviewSha256).toMatch(/^[a-f0-9]{64}$/);
   await expect(review(dialog)).toContainText(prompt);
   await expect(review(dialog)).toContainText(endpoint);
   await expect(review(dialog)).toContainText(task);
   await expect(consent(dialog)).not.toBeChecked();
-  return {request:response.request().postDataJSON(), modelReviewSha256:data.reviewSha256};
+  return {request:response.request().postDataJSON(), modelReviewSha256};
 }
 
 async function launch(page, dialog, submit, path, expected) {
@@ -47,7 +57,7 @@ async function launch(page, dialog, submit, path, expected) {
   await submit.click();
   const response = await waiting;
   expect(response.request().postDataJSON()).toEqual(expected);
-  expect(response.ok(), await response.text()).toBe(true);
+  expect(response.ok()).toBe(true);
   await expect(dialog).not.toBeVisible();
 }
 
