@@ -6,10 +6,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import type { Tool } from "@modelcontextprotocol/client";
 
+import { AuthenticationError } from "../src/auth.js";
 import { AgatStore, McpCallConflict, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 import {
   McpGateway,
   normalizeCatalogTools,
+  publicMcpToolName,
   SdkMcpUpstreamClient,
   type McpCatalogResult,
   type McpServerConnection,
@@ -19,7 +21,8 @@ import { encryptCredential } from "../src/credentials.js";
 import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
-import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
+import { KubernetesSandboxExecutor, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
+import type { KubernetesTransport } from "../src/local-workers.js";
 
 const stores: AgatStore[] = [];
 const temporaryFiles: string[] = [];
@@ -100,6 +103,214 @@ function readTool(name = "find_customer"): Tool {
 }
 
 describe("MCP gateway and risk policy", () => {
+  it("preserves published MCP identifiers across normalization and length boundaries", () => {
+    for (const [name, expected] of [
+      ["report_1", "report_1"],
+      ["--", "--"],
+      ["_get__user_", "get__user_1823fea4"],
+      ["__one.. two__three__", "one_two__three_d36a765a"],
+      ["__", "tool_9911f4d2"],
+      ["запись", "tool_7422f459"],
+      ["a".repeat(59), "a".repeat(59)],
+      ["a".repeat(60), "a".repeat(49) + "_11ee3912"],
+    ] as const) {
+      assert.equal(publicMcpToolName("crm", name), "crm__" + expected);
+    }
+  });
+
+  it("checks the whole adapter binding on install, publication, lease issuance and reuse", async () => {
+    const { store, gateway, upstream } = setup();
+    const input = { name: "Test", namespace: "inventory", endpoint: "https://tools.invalid", defaultPolicy: "auto" as const,
+      trustAnnotations: true, connectorVersion: "agat.mcp.v1" };
+    assert.throws(() => store.createMcpServer({ ...input, connectorVersion: "future" }), /контракт/);
+    assert.deepEqual(store.listMcpServers(), []);
+    upstream.tools = [readTool(), readTool("more")];
+    const server = await gateway.createServer(input, "default");
+    const id = String(server.id);
+    assert.deepEqual(server.connector, {
+      version: "agat.mcp.v1", adapter: "http", protocol: "2026-07-28", healthCheck: "tools-list",
+      invocation: "direct", idempotency: "lease-and-client-call-id", scopes: "project-and-tool-policy",
+      cancelPendingApproval: true, timeoutOutcome: "unknown", automaticCallRetry: false,
+      credentials: "coordinator-headers", isolation: "remote", cancelRunning: "unsupported",
+    });
+    const before = store.getMcpServerConnection(id)!;
+    const tools = before.catalog;
+    const original = tools[0]!;
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const allowed = () => store.resolveMcpLeaseTool(nodeId, lease.leaseId, original.publicName);
+    assert.ok(allowed());
+    assert.equal(lease.mcpTools.length, 2);
+    assert.throws(() => store.updateMcpServer(id, { connectorVersion: "other", enabled: false }), /контракт/);
+    for (const invalid of [[original, { ...tools[1]!, publicName: "another__more" }],
+      [original, original], [{ ...original, verifiedStdioProfile: "b".repeat(64) }]]) {
+      assert.throws(() => store.saveMcpCatalog(id, invalid, 60000, "private", before), /контракт/);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, tools);
+    }
+    const raw = encodeMcpCatalog(tools);
+    for (const [protocol, catalog] of [
+      ["old", raw],
+      ["2026-07-28", raw.replace('"inventory__more"', '"another__more"')],
+      ["2026-07-28", raw.replace('"agat.mcp.v1"', '"unknown"')],
+      ["2026-07-28", encodeMcpCatalog([original, original])],
+    ] as const) {
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = ?, catalog_json = ? WHERE id = ?").run(protocol, catalog, id);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.equal(allowed(), null);
+      assert.ok(store.listMcpServers()[0]!.lastError);
+    }
+    store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
+      .run(raw.replaceAll('"connectorVersion":"agat.mcp.v1",', ""), id);
+    assert.ok(allowed());
+    assert.deepEqual(upstream.calls, []);
+    store.updateMcpServer(id, { namespace: "new_name" });
+    assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+    await gateway.syncServer(id);
+    assert.equal(store.getMcpServerConnection(id)!.catalog[0]!.publicName, "new_name__find_customer");
+    assert.equal(allowed(), null);
+  });
+
+  it("advances past a full refresh page of incompatible bindings without contacting them", async () => {
+    const { store, upstream, gateway } = setup();
+    for (let i = 0; i < 11; i++) {
+      store.createMcpServer({ name: "Remote" + i, namespace: "remote" + i, endpoint: "https://service.invalid" });
+    }
+    const stale = store.dueMcpServerIds(10);
+    assert.equal(stale.length, 10);
+    const id = store.dueMcpServerIds(11)[10]!;
+    for (const entry of stale) {
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = 'future' WHERE id = ?").run(entry);
+    }
+    const requested: string[] = [];
+    const list = upstream.listTools.bind(upstream);
+    upstream.tools = [readTool()];
+    upstream.listTools = async server => {
+      requested.push(server.id);
+      return list(server);
+    };
+    await gateway.refreshDueServers();
+    assert.deepEqual(requested, []);
+    assert.equal(store.dueMcpServerIds()[0], id);
+    await gateway.refreshDueServers();
+    assert.deepEqual(requested, [id]);
+    assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+  });
+
+  it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
+    for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [readTool()];
+      const id = String((await gateway.createServer({ name: "Remote", namespace: "remote",
+        endpoint: "https://tools.invalid", defaultPolicy: "approval" }, "default")).id);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const active = () => store.resolveMcpLeaseTool(nodeId, lease.leaseId, "remote__find_customer");
+      assert.ok(active());
+      store.db.prepare(`UPDATE mcp_servers SET ${column} = '{}' WHERE id = ?`).run(id);
+      assert.equal(active(), null);
+      assert.deepEqual(store.updateMcpServer(id, { name: "Renamed" })!.tools, []);
+      assert.equal(active(), null);
+      assert.equal(store.listMcpServers()[0]!.lastSyncAt, null);
+      await gateway.syncServer(id);
+      assert.ok(active());
+      assert.deepEqual(upstream.calls, []);
+    }
+  });
+
+  it("does not restore a quarantined protocol on rename, re-enable or partial edits", async () => {
+    for (const transport of ["http", "wasi", "container"] as const) {
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [readTool()];
+      const tool = { name: "find_customer", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } };
+      const sandbox = transport === "http" ? undefined : { tool, ...(transport === "wasi"
+        ? { moduleBase64: "AGFzbQEAAAA=" } : { image: "example.invalid/app@sha256:" + "a".repeat(64), command: ["/app"] }) };
+      const id = String(store.createMcpServer({ name: "CRM", namespace: "crm", transport, sandbox,
+        endpoint: "https://crm.invalid", defaultPolicy: "approval" }).id);
+      if (transport === "http") await gateway.syncServer(id);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const publicName = "crm__find_customer";
+      const waiting = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName, clientCallId: "review", arguments: { id: "4" } });
+      assert.equal(waiting.status, "waiting_approval");
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = 'future' WHERE id = ?").run(id);
+      if (transport === "http") await assert.rejects(gateway.syncServer(id), /контракт/);
+      for (const patch of [{ name: "Other" }, { enabled: false }, { enabled: true }]) {
+        assert.deepEqual(store.updateMcpServer(id, patch)!.tools, []);
+        assert.equal(store.resolveMcpLeaseTool(nodeId, lease.leaseId, publicName), null);
+      }
+      await assert.rejects(gateway.decideCall(waiting.callId, "approve", "default", "operator"));
+      assert.deepEqual(upstream.calls, []);
+      if (sandbox) {
+        assert.throws(() => store.updateMcpServer(id, { namespace: "other" }), /подтвердите/);
+        assert.throws(() => store.updateMcpServer(id, { sandbox: { timeoutSeconds: 17 } as typeof sandbox }), /подтвердите/);
+        assert.ok(store.listMcpServers()[0]!.requiresToolReview);
+        store.updateMcpServer(id, { sandbox, confirmToolDefinition: true });
+      } else {
+        await gateway.syncServer(id);
+      }
+      assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+    }
+  });
+
+  it("requires the same sealed module, summary and settings before listing, saving and granting", () => {
+    const { store } = setup();
+    const create = (name: string) => String(store.createMcpServer({ name, namespace: name, transport: "wasi",
+      defaultPolicy: "approval", sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name, inputSchema: { type: "object" } } } }).id);
+    const id = create("first");
+    const sibling = create("other");
+    const original = store.getMcpServerConnection(id)!;
+    const { moduleBase64, ...incomplete } = original.sandbox!;
+    assert.ok(moduleBase64);
+    const wrong = String(store.db.prepare("SELECT sandbox_blob FROM mcp_servers WHERE id=?").get(sibling)!.sandbox_blob);
+    for (const blob of [wrong, null, "damaged", encryptCredential({payload:JSON.stringify(incomplete)}, "mcp-test-key")]) {
+      store.db.prepare("UPDATE mcp_servers SET sandbox_blob = ? WHERE id = ?").run(blob, id);
+      assert.ok(store.getMcpServerConnection(id)!.catalogIssue);
+      assert.throws(() => store.saveMcpCatalog(id, original.catalog, 60000, "private"), /контракт/);
+      assert.deepEqual(store.listMcpServers().find(item=>item.id===id)!.tools, []);
+      assert.equal(store.listMcpServers().find(item=>item.id===sibling)!.requiresToolReview, false);
+    }
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools.map(tool=>tool.name), ["other"]);
+    assert.equal(store.updateMcpServer(id,{enabled:false})!.enabled,false);
+  });
+
+  it("rejects a cache that changes the isolated effect or disagrees with the active profile", () => {
+    for (const transport of ["wasi", "container"] as const) {
+      const { store } = setup();
+      const sandbox = { tool: { name: "edit", inputSchema: { type: "object" }, annotations: { destructiveHint: true } },
+        ...(transport === "wasi" ? { moduleBase64: "AGFzbQEAAAA=" }
+          : { image: "example.invalid/editor@sha256:" + "c".repeat(64), command: ["/opt/edit"] }) };
+      const server = store.createMcpServer({ name: "Edit", namespace: "edit", transport, sandbox, defaultPolicy: "auto" });
+      const id = String(server.id);
+      const adapter = server.connector as Record<string, unknown>;
+      assert.equal(adapter.adapter, transport);
+      assert.equal(adapter.healthCheck, "profile");
+      assert.equal(adapter.credentials, "job-secret");
+      assert.equal(adapter.cancelRunning, transport === "container" ? "request-stop" : "unsupported");
+      const [tool] = server.tools as Array<{ effect: string; risk: string }>;
+      assert.equal(tool!.effect, "write");
+      assert.equal(tool!.risk, "destructive");
+      const connection = store.getMcpServerConnection(id)!;
+      store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
+        .run(encodeMcpCatalog(connection.catalog).replace("complete.v2","complete.v3"),id);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      const forged = [{ ...connection.catalog[0]!, annotations: { readOnlyHint: true } }];
+      assert.throws(() => store.saveMcpCatalog(id, forged, 60000, "private", connection), /контракт/);
+      store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(encodeMcpCatalog(forged), id);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.ok(store.getMcpServerConnection(id)!.catalogIssue);
+      assert.deepEqual(addWorkerAndLease(store).lease.mcpTools, []);
+      assert.throws(() => store.updateMcpServer(id, { namespace: "changed" }), /подтвердите/);
+      assert.throws(() => store.updateMcpServer(id, { sandbox: { timeoutSeconds: 31 } as typeof sandbox }), /подтвердите/);
+      const restored = store.updateMcpServer(id, { sandbox, confirmToolDefinition: true, trustAnnotations: false })!;
+      assert.equal((restored.tools as Array<{ effect: string }>)[0]!.effect, "unknown");
+      const row = store.db.prepare("SELECT sandbox_summary_json FROM mcp_servers WHERE id = ?").get(id)!;
+      const summary = JSON.parse(String(row.sandbox_summary_json));
+      summary.timeoutSeconds++;
+      store.db.prepare("UPDATE mcp_servers SET sandbox_summary_json = ? WHERE id = ?").run(JSON.stringify(summary), id);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.equal(store.listMcpServers()[0]!.connector, null);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+    }
+  });
+
   it("reads a legacy emergency reason without accepting a missing or ambiguous HTTP decision",async () => {
     const {store,gateway,upstream}=setup();
     upstream.tools=[readTool()];
@@ -1888,6 +2099,99 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.outcome_unknown'").get()?.n, 1);
   });
 
+  for (const scenario of ["slow audit", "retired worker"] as const) {
+    it(`keeps an unknown MCP outcome after a ${scenario}`, async t => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [{ name: "write", inputSchema: { type: "object" } }];
+      await gateway.createServer({ name: "Storage", namespace: "storage", endpoint: "https://service.invalid",
+        defaultPolicy: "approval" }, "default");
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const callId = store.beginMcpToolCall({ nodeId, leaseId: lease.leaseId, publicName: "storage__write",
+        clientCallId: "present", arguments: {}, approvalTtlSeconds: 180, executionTtlSeconds: 90 })!.call.callId;
+      assert.ok(store.approveMcpToolCall(callId, "default", "operator", 90)?.execution);
+      if (scenario === "retired worker") {
+        store.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+          .run(JSON.stringify({ managed: "local-launcher", pool: "gone" }), nodeId);
+        assert.equal(store.cancelRun(lease.run.id, "default"), true);
+        assert.equal(store.deleteWorkerPoolNodes("gone"), 1);
+      } else {
+        const { DatabaseSync } = await import("node:sqlite");
+        assert.ok(store.db instanceof DatabaseSync);
+        store.db.function("advance_mcp_time", () => {
+          t.mock.timers.tick(90_000);
+          return 1;
+        });
+        store.db.exec(`CREATE TRIGGER slow_audit AFTER INSERT ON events WHEN NEW.type = 'mcp.call.completed'
+          BEGIN SELECT advance_mcp_time(); END`);
+      }
+      assert.throws(() => store.completeMcpToolCall(callId, { content: [] }), /Активный/);
+      const row = store.db.prepare("SELECT status, result_blob FROM mcp_tool_calls WHERE id = ?").get(callId)!;
+      assert.equal(row.status, "expired");
+      assert.equal(row.result_blob, null);
+      const audit = store.db.prepare("SELECT type, node_id FROM events WHERE run_id = ? AND type IN ('mcp.call.outcome_unknown', 'mcp.call.completed')")
+        .all(lease.run.id);
+      assert.equal(audit.length, 1);
+      assert.equal(audit[0]!.type, "mcp.call.outcome_unknown");
+      assert.equal(audit[0]!.node_id, scenario === "retired worker" ? null : nodeId);
+    });
+  }
+
+  for (const field of ["execution", "lease", "invalid", "reassigned"] as const) {
+    for (const reply of ["completed", "failed"] as const) {
+      it(`expires a late MCP ${reply} reply without a worker poll (${field})`, async () => {
+        const { store, upstream, gateway } = setup();
+        upstream.tools = [{ name: "save", inputSchema: { type: "object" } }];
+        await gateway.createServer({ name: "Remote", namespace: "remote", endpoint: "https://test.invalid",
+          defaultPolicy: "approval" }, "default");
+        const { nodeId, lease } = addWorkerAndLease(store);
+        const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "remote__save",
+          clientCallId: "late", arguments: {} });
+        const getCall = store.getMcpToolCallForLease.bind(store);
+        let stateBeforeRead: unknown;
+        store.getMcpToolCallForLease = (...args) => {
+          stateBeforeRead ??= store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(pending.callId)?.status;
+          return getCall(...args);
+        };
+        const send = upstream.callTool.bind(upstream);
+        upstream.callTool = async (...args) => {
+          const result = await send(...args);
+          const deadline = new Date(Date.now() - 100).toISOString();
+          if (field === "lease") {
+            store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(deadline, lease.leaseId);
+          } else if (field === "reassigned") {
+            store.db.prepare("UPDATE stages SET lease_id = ? WHERE lease_id = ?").run("reassigned-" + lease.leaseId, lease.leaseId);
+          } else {
+            store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?")
+              .run(field === "invalid" ? "unknown" : deadline, pending.callId);
+          }
+          if (reply === "failed") throw new Error("late upstream details");
+          return result;
+        };
+        const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        assert.equal(stateBeforeRead, "expired");
+        assert.equal(result.status, "expired");
+        assert.equal(result.result, undefined);
+        assert.equal(upstream.calls.length, 1);
+        const row = store.db.prepare("SELECT status, result_blob, result_sha256, result_bytes FROM mcp_tool_calls WHERE id=?")
+          .get(pending.callId)!;
+        assert.equal(row.status, "expired");
+        assert.equal(row.result_blob, null);
+        assert.equal(row.result_sha256, null);
+        assert.equal(row.result_bytes, null);
+        assert.throws(() => store.completeMcpToolCall(pending.callId, { text: "late retry" }), /Активный/);
+        store.failMcpToolCall(pending.callId, "late retry");
+        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, "expired");
+        const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
+        assert.equal(events.filter(e => e.type === "mcp.call.outcome_unknown").length, 1);
+        assert.ok(!events.some(e => e.type === "mcp.call.completed" || e.type === "mcp.call.failed"));
+        assert.doesNotMatch(JSON.stringify([result, events]), /late upstream details|ok:save|late retry/);
+        assert.equal(store.listRunMcpActions(lease.run.id, "default")!.actions[0]!.outcome, "unknown");
+        if (field === "execution") assert.equal(store.failLease(nodeId, lease.leaseId, "lost response").retrying, false);
+      });
+    }
+  }
+
   it("shows possible MCP writes per run without exposing arguments, results or other projects", async () => {
     const {store, upstream, gateway} = setup();
     upstream.tools = [readTool("read"), {name: "send", description: "Write", inputSchema: {type: "object", properties: {}}}];
@@ -2101,6 +2405,115 @@ describe("MCP gateway and risk policy", () => {
     const blocked = store.listEvents().find(e => e.type === "mcp.call.execution_blocked" && e.data?.callId === pending.callId);
     assert.match(String(blocked?.data?.reason), /повторе доступны только инструменты MCP для чтения/);
   });
+
+  for (const transport of ["wasi", "container"] as const) {
+    for (const when of ["before", "submitted", "log", "cleanup"] as const) {
+      it(`tracks uncertain ${transport} writes only after submission (revocation point: ${when})`, async () => {
+        const { store } = setup();
+        const tool = { name: "persist", inputSchema: { type: "object" }, annotations: { idempotentHint: true } };
+        const sandbox = { tool, ...(transport === "container" ? {
+          image: "example.invalid/app@sha256:" + "a".repeat(64), command: ["/opt/tool"],
+        } : { moduleBase64: "AGFzbQEAAAA=" }) };
+        const id = String(store.createMcpServer({ name: "Local", namespace: "local", transport, sandbox, defaultPolicy: "approval" }).id);
+        const requests: string[] = [];
+        const revoke = () => store.updateMcpServer(id, { enabled: false });
+        const api: KubernetesTransport = {
+          async request<T>(method: string, path: string): Promise<T> {
+            requests.push(method + " " + path);
+            if (method === "POST" && path.endsWith("/networkpolicies") && when === "before") revoke();
+            if (method === "POST" && path.endsWith("/jobs") && when === "submitted") revoke();
+            if (method === "GET" && path.includes("/jobs/")) return { status: { succeeded: 1 } } as T;
+            if (method === "GET" && path.includes("/pods?")) return { items: requests.some(r => r.startsWith("DELETE"))
+              ? [] : [{ metadata: { name: "task" } }] } as T;
+            if (method === "GET" && path.includes("/log?")) {
+              if (when === "log") revoke();
+              return { content: [{ type: "text", text: "private late reply" }] } as T;
+            }
+            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") revoke();
+            return {} as T;
+          },
+        };
+        const executor = new KubernetesSandboxExecutor({ enabled: true, namespace: "isolated", wasiImage: "test",
+          runtimeClass: "gvisor", networkPolicyEnforced: true }, api, async () => undefined);
+        const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+        const gateway = new McpGateway(store, telemetry, {
+          enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100000, approvalTtlSeconds: 300,
+        }, undefined, executor);
+        const { nodeId, lease } = addWorkerAndLease(store);
+        const request = { nodeId, leaseId: lease.leaseId, publicName: "local__persist", clientCallId: "one", arguments: {} };
+        const pending = await gateway.callLeaseTool(request);
+        assert.equal(pending.status, "waiting_approval");
+        const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        const sent = when !== "before";
+        assert.equal(requests.filter(r => r.startsWith("POST") && r.endsWith("/jobs")).length, sent ? 1 : 0);
+        assert.equal(requests.filter(r => r.startsWith("DELETE")).length, sent ? 3 : 2);
+        assert.equal(result.status, sent ? "failed" : "rejected");
+        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, result.status);
+        assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId)!.result_blob, null);
+        const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
+        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply/);
+        assert.equal(events.filter(e => e.type === "mcp.call.failed").length, sent ? 1 : 0);
+        assert.equal(events.filter(e => e.type === "mcp.call.execution_blocked").length, sent ? 0 : 1);
+        const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
+        assert.deepEqual(actions.map(action => [action.callId, action.outcome]), sent ? [[pending.callId, "unknown"]] : []);
+        if (sent) {
+          assert.match(result.error ?? "", /неизвестен/);
+          assert.equal(store.failLease(nodeId, lease.leaseId, "worker stopped").retrying, false);
+        }
+      });
+    }
+  }
+
+  for (const mode of ["legacy", "regress", "before", "after"] as const) {
+    it(`preserves the dispatch boundary for isolated execution checks (${mode})`, async () => {
+      const { store } = setup();
+      const id = String(store.createMcpServer({
+        name: "Local", namespace: "local", transport: "wasi", defaultPolicy: "approval",
+        sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name: "store", inputSchema: { type: "object" } } },
+      }).id);
+      let rejectedDuringRequest = false;
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      telemetry.withMcpRequest = async (_input, execute) => {
+        try { return await execute(); }
+        catch (error) {
+          rejectedDuringRequest = true;
+          throw error;
+        }
+      };
+      const sandbox: SandboxExecutor = {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "test",
+          wasiImage: "fixture", runtimeClass: "gvisor", networkPolicyEnforced: true }),
+        async execute(input) {
+          if (mode === "regress") input.assertAllowed("submitted");
+          if (mode === "legacy" || mode === "regress") {
+            store.updateMcpServer(id, { enabled: false });
+            if (mode === "legacy") input.assertAllowed();
+            else input.assertAllowed("before-submit");
+          } else {
+            store.setRunIdentityGuard({
+              bindRun() {}, runAudit() { return undefined; },
+              assertRunAllowed() { throw new AuthenticationError(403, "private identity details"); },
+            });
+            if (mode === "before") input.assertAllowed("before-submit");
+          }
+          return { content: [{ type: "text", text: "late reply" }] };
+        },
+      };
+      const gateway = new McpGateway(store, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100000, approvalTtlSeconds: 300,
+      }, undefined, sandbox);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "local__store",
+        clientCallId: "guard", arguments: {} });
+      const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+      store.setRunIdentityGuard(undefined);
+      assert.equal(rejectedDuringRequest, true);
+      assert.equal(result.status, mode === "before" ? "rejected" : "failed");
+      assert.doesNotMatch(JSON.stringify([result, store.listEvents()]), /private identity details|late reply/);
+      const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
+      assert.deepEqual(actions.map(a => a.outcome), mode === "before" ? [] : ["unknown"]);
+    });
+  }
 
   it("disables stage retry after a non-read MCP call with an uncertain side effect", async () => {
     const { store, upstream, gateway } = setup();

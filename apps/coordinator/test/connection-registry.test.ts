@@ -649,6 +649,16 @@ test("MCP registration, settings and tool-policy audit use the authenticated act
   };
   // Keep the server disabled. Only the supplied local catalog is used.
   const created=await change("",{name:"Reports",namespace:"reports",endpoint:"https://tools.invalid",enabled:false});
+  assert.equal(created.connector.version,"agat.mcp.v1");
+  assert.equal(created.connector.adapter,"http");
+  for (const path of ["","/"+created.id]) {
+    const response = await fetch(base+"/api/v1/mcp/servers"+path,{method:path?"PATCH":"POST",headers:{
+      "content-type":"application/json","x-agat-admin-token":adminToken,"x-agat-project-id":"default"},
+      body:JSON.stringify({name:"Invalid",namespace:"invalid",endpoint:"https://invalid.invalid",enabled:false,
+        expectedSettingsRevision:created.settingsRevision,connectorVersion:"incompatible"})});
+    assert.equal(response.status,400);
+    assert.match(await response.text(),/контракт адаптера/);
+  }
   // Neither the registration nor an edit may accept two versions of a hint.
   const invalidProfile = '{"sandbox":{"tool":{"annotations":{"readOnlyHint":false,"\\u0072eadOnlyHint":true}}}}';
   for (const path of ["","/"+created.id]) {
@@ -930,9 +940,22 @@ test("MCP status distinguishes pending, stale, failed and unreadable catalogs an
   assert.doesNotMatch(JSON.stringify(read()),/private|diagnostics/);
   save();
   assert.equal(read()?.code,"configured");
-  store.db.prepare("UPDATE mcp_servers SET endpoint='bad' WHERE id=?").run(id);
+  store.db.prepare("UPDATE mcp_servers SET sandbox_summary_json='{}' WHERE id=?").run(id);
+  assert.equal(read()?.code,"catalog-invalid");
+  store.db.prepare("UPDATE mcp_servers SET sandbox_summary_json=NULL WHERE id=?").run(id);
+  store.db.prepare("UPDATE mcp_servers SET protocol_version='unsupported' WHERE id=?").run(id);
+  assert.equal(read()?.code,"catalog-invalid");
+  store.db.prepare("UPDATE mcp_servers SET protocol_version='2026-07-28' WHERE id=?").run(id);
+  assert.equal(read()?.code,"configured");
+  store.db.prepare("UPDATE mcp_servers SET endpoint='http://tools.invalid' WHERE id=?").run(id);
   assert.equal(read()?.code,"invalid-settings");
-  store.db.prepare("UPDATE mcp_servers SET endpoint='https://tools.invalid',catalog_json='damaged' WHERE id=?").run(id);
+  assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+  store.db.prepare("UPDATE mcp_servers SET endpoint='bad' WHERE id=?").run(id);
+  assert.deepEqual(store.listMcpServers().find(item=>item.id===id)!.tools, []);
+  assert.equal(read()?.code,"invalid-settings");
+  assert.equal(store.updateMcpServer(id,{enabled:false})!.enabled,false);
+  assert.equal(read()?.code,"disabled");
+  store.db.prepare("UPDATE mcp_servers SET enabled=1,endpoint='https://tools.invalid',catalog_json='damaged' WHERE id=?").run(id);
   assert.equal(read()?.code,"catalog-invalid");
   store.db.prepare("UPDATE mcp_servers SET transport='container' WHERE id=?").run(id);
   assert.equal(read()?.code,"sandbox-unavailable");

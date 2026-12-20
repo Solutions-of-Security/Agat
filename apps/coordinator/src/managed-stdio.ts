@@ -1,16 +1,16 @@
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
-import type { SandboxExecutor } from "./sandbox.js";
+import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
 
 // This is an explicit, pinned OCI entrypoint. The coordinator never spawns
 // a host process or forwards a caller-selected command to the bridge.
 const ENTRY = "/opt/agat/stdio-bridge";
-const PROTOCOL = "2025-11-25";
-const WORKSPACE = [ENTRY, PROTOCOL, "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"];
+export const STDIO_PROTOCOL = "2025-11-25";
+const WORKSPACE = [ENTRY, STDIO_PROTOCOL, "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"];
 
 export function isManagedStdio(profile?: Pick<McpSandboxProfile, "command"> | null): boolean {
-  return profile?.command[0] === ENTRY;
+  return profile?.command?.[0] === ENTRY;
 }
 
 export function hasStdioProbe(profile: Pick<McpSandboxProfile, "profileSha256" | "tool">, tool: McpCatalogTool): boolean {
@@ -27,7 +27,7 @@ export function isWorkspaceVerifier(profile?: McpSandboxProfile | null): profile
 }
 
 export function validateBridge(profile: McpSandboxProfile, credentialId: string | null) {
-  if (profile.command[1] !== PROTOCOL || !profile.command[2]?.startsWith("/")) {
+  if (profile.command[1] !== STDIO_PROTOCOL || !profile.command[2]?.startsWith("/")) {
     throw new Error("MCP STDIO требует протокол 2025-11-25 и абсолютный путь к исполняемому файлу в образе");
   }
   if (credentialId || profile.egress.length || profile.tool.outputSchema) {
@@ -64,12 +64,12 @@ export async function executeBridge(
   profile: McpSandboxProfile,
   callId: string,
   operation: BridgeOperation,
-  assertAllowed: () => void,
+  assertAllowed: McpExecutionCheck,
   maxResponseBytes: number,
 ): Promise<unknown> {
   const state = sandbox.snapshot();
   if (!state.available || !state.networkPolicyEnforced) throw new Error("MCP STDIO требует доступный OCI executor и проверенный NetworkPolicy");
-  assertAllowed();
+  assertAllowed("before-submit");
   const validate = validateBridge(profile, null);
   if (operation.mode === "call" && !validate(operation.args)) throw new Error("Аргументы MCP STDIO не соответствуют схеме");
   const result = await sandbox.execute({
@@ -79,11 +79,11 @@ export async function executeBridge(
       timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args } : {}),
     },
   });
-  assertAllowed();
+  assertAllowed("submitted");
   if (!result || typeof result !== "object") throw new Error("Нет результата MCP STDIO");
   const record = result as Record<string, unknown>;
   if (operation.mode === "catalog") {
-    if (record.protocolVersion !== PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
+    if (record.protocolVersion !== STDIO_PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
       throw new Error("MCP STDIO не подтвердил версию протокола и схему");
     }
     if (record.directCall !== true) {

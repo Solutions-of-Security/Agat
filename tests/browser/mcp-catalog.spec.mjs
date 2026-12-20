@@ -448,3 +448,45 @@ test("new WASI draft keeps the latest valid upload when transports change", asyn
     expect(store.getMcpServerConnection(id).sandbox.moduleBase64).toBe("AGFzbQEAAAA=");
   });
 });
+
+test("a quarantined WASI profile can be rebuilt without reusing the missing module", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const tool = { name: "read", inputSchema: { type: "object" } };
+    const id = store.createMcpServer({ name: "Чтение", namespace: "local", transport: "wasi",
+      trustAnnotations: false, sandbox: { tool, moduleBase64: "AGFzbQEAAAA=" } }).id;
+    store.db.prepare("UPDATE mcp_servers SET sandbox_blob = NULL WHERE id = ?").run(id);
+    expect(store.listMcpServers()[0]).toMatchObject({ requiresToolReview: true, sandbox: null, tools: [] });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(origin + "/#tools");
+    await page.getByRole("button", { name: "Настроить сервер" }).click();
+    const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+    await dialog.getByPlaceholder("render_report").fill("restored");
+    const input = dialog.locator('input[type="file"]');
+    await expect(input).toHaveAttribute("required", "");
+    await input.setInputFiles({ name: "recovered.wasm", mimeType: "application/wasm", buffer: Buffer.from("AGFzbQEAAAA=", "base64") });
+    await expect(dialog.getByText("recovered.wasm", { exact: true })).toBeVisible();
+    await dialog.getByRole("checkbox", { name: /сверены с оригиналом/ }).check();
+    await dialog.getByRole("button", { name: "Сохранить" }).click();
+    await expect(dialog).toBeHidden();
+    const saved = store.getMcpServerConnection(id);
+    expect(saved.catalogIssue).toBeFalsy();
+    expect(saved.catalog[0].name).toBe("restored");
+    expect(saved.trustAnnotations).toBe(false);
+    expect(errors).toEqual([]);
+  });
+});
+
+test("an administrator can disable a broken HTTP registration without submitting its address", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const id = store.createMcpServer({ name: "Отчёты", namespace: "reports", endpoint: "https://tools.invalid" }).id;
+    store.db.prepare("UPDATE mcp_servers SET endpoint = 'invalid' WHERE id = ?").run(id);
+    const snapshot = store.listMcpServers()[0];
+    await page.goto(origin + "/#tools");
+    const patch = page.waitForRequest(req => req.url().endsWith("/mcp/servers/" + id) && req.method() === "PATCH");
+    await page.getByRole("button", { name: "Отключить", exact: true }).click();
+    expect((await patch).postDataJSON()).toEqual({ enabled: false, expectedSettingsRevision: snapshot.settingsRevision });
+    await expect(page.locator(".mcp-health")).toHaveText("выключен");
+    expect(store.getMcpServerConnection(id)).toMatchObject({ endpoint: "invalid", enabled: false, catalog: [] });
+  });
+});

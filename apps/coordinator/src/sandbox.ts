@@ -54,6 +54,11 @@ export interface SandboxSnapshot {
   networkPolicyEnforced: boolean;
 }
 
+// Once a Job has been handed off, a new denial can stop observation
+// but can no longer prove the tool did not run.
+export type McpExecutionPhase = "before-submit" | "submitted";
+export type McpExecutionCheck = (phase?: McpExecutionPhase) => void;
+
 export interface SandboxExecution {
   callId: string;
   transport: Exclude<McpTransport, "http">;
@@ -61,7 +66,7 @@ export interface SandboxExecution {
   arguments: Record<string, unknown>;
   credential: null | { type: string; data: Record<string, string> };
   maxResponseBytes: number;
-  assertAllowed: () => void;
+  assertAllowed: McpExecutionCheck;
 }
 
 export interface SandboxExecutor {
@@ -216,31 +221,26 @@ export function normalizeSandboxProfile(
   // Old profiles could have lost a suffix at this exact boundary, even with an empty catalog.
   const verified = tool.description?.length === 8_000 && (input.tool || current?.verifiedFullDescription)
     ? { verifiedFullDescription: true as const } : {};
-  const hashInput = JSON.stringify({
-    transport,
-    ...verified,
-    tool,
-    moduleSha256,
-    image,
-    command,
-    timeoutSeconds,
-    cpuMillis,
-    memoryMiB,
-    egress,
-  });
-  return {
-    ...verified,
-    tool,
-    moduleBase64,
-    moduleSha256,
-    image,
-    command,
-    timeoutSeconds,
-    cpuMillis,
-    memoryMiB,
-    egress,
-    profileSha256: sha256(hashInput),
-  };
+  const summary = { ...verified, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress };
+  return { ...summary, moduleBase64, profileSha256: profileDigest(transport, summary) };
+}
+
+// Use the original field order to check stored summaries without unsealing
+// a credential or loading the module while building the project catalog.
+function profileDigest(transport: Exclude<McpTransport, "http">, profile: Omit<McpSandboxSummary, "profileSha256">) {
+  const { verifiedFullDescription, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress } = profile;
+  return sha256(JSON.stringify({
+    transport, verifiedFullDescription, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress,
+  }));
+}
+
+export function matchesSandboxProfile(transport: Exclude<McpTransport, "http">, profile: McpSandboxProfile): boolean {
+  if (profileDigest(transport, profile) !== profile.profileSha256) return false;
+  if (transport === "wasi") {
+    if (!profile.moduleSha256 || profile.image !== null || profile.command.length || profile.egress.length) return false;
+    return !!profile.moduleBase64 && normalizeModule(profile.moduleBase64, undefined).sha256 === profile.moduleSha256;
+  }
+  return !!profile.image && profile.command.length > 0 && profile.moduleSha256 === null && profile.moduleBase64 === null;
 }
 
 export function sandboxSummary(profile: McpSandboxProfile): McpSandboxSummary {
@@ -418,7 +418,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     if (input.transport === "container" && !this.options.networkPolicyEnforced) {
       throw new Error("Container sandbox заблокирован: CNI enforcement NetworkPolicy не подтверждён оператором");
     }
-    input.assertAllowed();
+    input.assertAllowed("before-submit");
     const name = resourceName(input.callId);
     const namespace = encodeURIComponent(this.options.namespace);
     const secretPath = `/api/v1/namespaces/${namespace}/secrets`;
@@ -435,14 +435,14 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       const networkPolicy = buildSandboxNetworkPolicy(input, this.options.namespace);
       policyMayExist = true;
       await this.transport.request("POST", networkPolicyPath, networkPolicy);
-      input.assertAllowed();
+      input.assertAllowed("before-submit");
       const jobSpec = buildSandboxJob(input, this.options);
       jobMayExist = true;
       await this.transport.request("POST", jobPath, jobSpec);
       const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
       let succeeded = false;
       while (Date.now() < deadline) {
-        input.assertAllowed();
+        input.assertAllowed("submitted");
         const job = await this.transport.request<JobStatus>("GET", `${jobPath}/${encodeURIComponent(name)}`);
         if ((job.status?.succeeded ?? 0) > 0) {
           jobTerminal = true;
@@ -457,7 +457,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
         await this.wait(200);
       }
       if (!succeeded) throw new Error("Sandbox Job не завершился в установленный срок");
-      input.assertAllowed();
+      input.assertAllowed("submitted");
       const pods = await this.transport.request<PodList>(
         "GET",
         `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`,
@@ -552,7 +552,7 @@ export function createSandboxExecutor(config: CoordinatorConfig): SandboxExecuto
   return new KubernetesSandboxExecutor(options, new InClusterKubernetesTransport());
 }
 
-export function sandboxCatalogTool(profile: McpSandboxProfile, publicName: string): McpCatalogTool {
+export function sandboxCatalogTool(profile: McpSandboxSummary, publicName: string): McpCatalogTool {
   return {
     name: profile.tool.name,
     publicName,

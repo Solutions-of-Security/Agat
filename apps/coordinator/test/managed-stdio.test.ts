@@ -157,6 +157,24 @@ test("a failed handshake publishes no tools and wrong input never reaches the ex
   assert.equal(executions.length, 0);
 });
 
+test("an STDIO write can have run when access is revoked after the job starts", async t => {
+  const { gateway, store, lease, executions } = fixture(t, () => {
+    store.updateMcpServer(id, { enabled: false });
+    return textResult(evidence);
+  });
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const runId = store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName)!.runId;
+  const pending = await gateway.callLeaseTool(request);
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /неизвестен/);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+  assert.equal(executions.length, 1);
+  assert.equal(store.listRunMcpActions(runId, "default")!.actions[0]!.outcome, "unknown");
+  assert.equal(store.failLease(request.nodeId, request.leaseId, "worker stopped").retrying, false);
+});
+
 test("a changed image invalidates approval, cancellation prevents late completion and replay", async (t) => {
   const { gateway, lease, executions, store } = fixture(t, (req) => {
     assert.equal(gateway.cancelLeaseCall(nextRequest.nodeId, nextRequest.leaseId, req.callId)?.status, "expired");
@@ -198,6 +216,13 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
   const request = lease();
   const allowed = () => store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName);
   const connection = () => store.getMcpServerConnection(id)!;
+  const connector = store.listMcpServers()[0]!.connector as Record<string, unknown>;
+  assert.equal(connector.version, "agat.mcp.v1");
+  assert.equal(connector.adapter, "stdio");
+  assert.equal(connector.credentials, "none");
+  assert.equal(connector.protocol, "2025-11-25");
+  assert.equal(connector.healthCheck, "stdio-probe");
+  assert.equal(connector.cancelRunning, "request-stop");
   const fingerprint = connection().sandbox!.profileSha256;
   assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
   const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;

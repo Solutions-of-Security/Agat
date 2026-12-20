@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
-import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
+import { catalogPrefix, encodeMcpCatalog } from "./mcp-catalog.js";
+import { connectorEffect, MCP_CONNECTOR_VERSION, readConnector, requireConnector, storedBinding } from "./mcp-connector.js";
 import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, storedMcpError } from "./mcp-diagnostics.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -133,8 +134,8 @@ import {
   type ResolvedMcpLeaseTool,
   type StoredMcpCall,
 } from "./mcp.js";
-import { sandboxSummary } from "./sandbox.js";
-import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier } from "./managed-stdio.js";
+import { type McpExecutionPhase, sandboxSummary } from "./sandbox.js";
+import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier, STDIO_PROTOCOL } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
   evaluateMcpPolicy,
@@ -331,6 +332,8 @@ function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool &
   return sha256Text(canonicalJson({
     // Preserve grants issued before the first change to the project.
     ...(server.transport === "http" && httpRevision !== 0 && {httpRevision}),
+    // The original direct adapter is v1. Keep its exact grant and
+    // checkpoint bytes. A different contract will require a new grant.
     serverId: server.id, namespace: server.namespace, endpoint: server.endpoint,
     transport: server.transport, protocol: server.protocolVersion,
     credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt,
@@ -5905,8 +5908,9 @@ export class AgatStore {
     `).all(project) as Row[]).map((row) => {
       const trustAnnotations = Number(row.trust_annotations) === 1;
       const defaultPolicy = String(row.default_policy) as McpServerConnection["defaultPolicy"];
-      const sandbox = parseJson<NonNullable<McpServerConnection["sandbox"]> | null>(row.sandbox_summary_json, null);
-      const { tools: catalog, issue } = readMcpCatalog(row.catalog_json, row.transport, sandbox);
+      const { profile, consistent } = this.storedMcpProfile(row);
+      const sandbox = profile ? sandboxSummary(profile) : null;
+      const { tools: catalog, issue, connector } = readConnector(row, profile, consistent);
       const managedStdio = isManagedStdio(sandbox);
       // A probe made by an older bridge does not attest to this profile.
       const needsProbe = managedStdio && !catalog.length;
@@ -5925,6 +5929,7 @@ export class AgatStore {
         });
         return {
           ...tool,
+          effect: connectorEffect(risk),
           risk,
           legacyPolicy,
           nameConflict: undefined as true | undefined,
@@ -5956,6 +5961,7 @@ export class AgatStore {
         trustAnnotations,
         allowInsecureHttp: Number(row.allow_insecure_http) === 1,
         protocolVersion: row.protocol_version,
+        connector,
         defaultPolicy,
         catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
         catalogScope: row.catalog_scope,
@@ -6093,7 +6099,7 @@ export class AgatStore {
         normalized.enabled ? 1 : 0,
         normalized.trustAnnotations ? 1 : 0,
         normalized.allowInsecureHttp ? 1 : 0,
-        isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
+        isManagedStdio(normalized.sandbox) ? STDIO_PROTOCOL : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
         encodeMcpCatalog(normalized.catalog),
         normalized.catalogTtlSeconds * 1_000,
@@ -6132,6 +6138,27 @@ export class AgatStore {
       throw new McpSettingsConflict();
     }
     const requiresReview = current.transport !== "http" && !!current.catalogIssue;
+    const disableInvalidHttp = current.transport === "http" && current.invalidBinding &&
+      input.enabled === false && input.endpoint === undefined;
+    if ((requiresReview || disableInvalidHttp) && !input.sandbox?.tool && (input.transport ?? current.transport) === current.transport) {
+      // A partial change must never rewrite the quarantined record, create
+      // an empty cache that looks valid, or implicitly upgrade its protocol.
+      if (input.sandbox || (input.namespace !== undefined && input.namespace !== current.namespace) ||
+          (input.credentialId !== undefined && input.credentialId !== current.credentialId) ||
+          (input.trustAnnotations !== undefined && input.trustAnnotations !== current.trustAnnotations) ||
+          (input.defaultPolicy !== undefined && input.defaultPolicy !== current.defaultPolicy) ||
+          (input.catalogTtlSeconds !== undefined && input.catalogTtlSeconds !== current.catalogTtlSeconds)) {
+        throw new Error("Сверьте определение инструмента и подтвердите его перед изменением профиля.");
+      }
+      if (input.connectorVersion !== undefined && input.connectorVersion !== MCP_CONNECTOR_VERSION) throw new McpDiagnosticError("connector");
+      const name = input.name === undefined ? current.name : typeof input.name === "string" ? input.name.trim() : "";
+      if (!name || name.length > 100) throw new Error("Проверьте название MCP-сервера");
+      const result = this.db.prepare(`UPDATE mcp_servers SET name = ?, enabled = ?, updated_at = ?
+        WHERE id = ? AND project_id = ? AND updated_at = ?`)
+        .run(name, (input.enabled ?? current.enabled) ? 1 : 0, connectionRevisionTime(current.updatedAt), id, project, current.updatedAt ?? "");
+      if (!Number(result.changes)) throw new McpSettingsConflict();
+      return this.recordMcpServerEdit(id, project, actor, false);
+    }
     if (requiresReview && input.sandbox?.tool && input.confirmToolDefinition !== true) {
       throw new Error("Сверьте описание и схему с исходным определением, затем подтвердите их полноту.");
     }
@@ -6143,6 +6170,7 @@ export class AgatStore {
       this.assertMcpCredentialBinding(normalized.credentialId, normalized.namespace, project, normalized.transport !== "http");
     }
     const resetCatalog = normalized.transport !== current.transport
+      || (current.transport === "http" && current.invalidBinding === true)
       || normalized.namespace !== current.namespace
       || normalized.endpoint !== current.endpoint
       || normalized.credentialId !== current.credentialId;
@@ -6181,7 +6209,7 @@ export class AgatStore {
         normalized.enabled ? 1 : 0,
         normalized.trustAnnotations ? 1 : 0,
         normalized.allowInsecureHttp ? 1 : 0,
-        isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
+        isManagedStdio(normalized.sandbox) ? STDIO_PROTOCOL : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
         normalized.catalogTtlSeconds * 1_000,
         retainUnverified ? 1 : 0,
@@ -6204,14 +6232,18 @@ export class AgatStore {
       }
       throw error;
     }
+    return this.recordMcpServerEdit(id, project, actor, resetCatalog);
+  }
+
+  private recordMcpServerEdit(id: string, project: string, actor: string, resetCatalog: boolean) {
     const server = this.listMcpServers(project).find(candidate=>candidate.id===id)!;
-    this.addEvent(null, null, null, "info", "mcp.server.updated", `Обновлён MCP-сервер «${normalized.name}»`, {
+    this.addEvent(null, null, null, "info", "mcp.server.updated", `Обновлён MCP-сервер «${server.name}»`, {
       actor: actor.slice(0,200),
       settingsRevision: server.settingsRevision, enabled: server.enabled, updatedAt: server.updatedAt,
       projectId: project,
       serverId: id,
-      transport: normalized.transport,
-      sandboxProfileSha256: normalized.sandbox?.profileSha256 ?? null,
+      transport: server.transport,
+      sandboxProfileSha256: (server.sandbox as McpServerConnection["sandbox"])?.profileSha256 ?? null,
       catalogReset: resetCatalog,
     });
     return server;
@@ -6283,6 +6315,33 @@ export class AgatStore {
     });
   }
 
+  // Local status only checks the sealed executable against its public
+  // summary. It must not load connection credentials or return the profile.
+  mcpCatalogState(row: Record<string, unknown>) {
+    const { profile, consistent } = this.storedMcpProfile(row);
+    const catalog = readConnector(row, profile, consistent);
+    return catalog.issue ? "invalid" : catalog.tools.length ? "present" : "empty";
+  }
+
+  private storedMcpProfile(row: Record<string, unknown>): { profile: McpServerConnection["sandbox"]; consistent: boolean } {
+    if (row.transport === "http") {
+      return { profile: null, consistent: row.sandbox_blob == null && row.sandbox_summary_json == null };
+    }
+    try {
+      if (typeof row.sandbox_blob === "string" && row.sandbox_blob && typeof row.sandbox_summary_json === "string") {
+        const payload = decryptCredential(row.sandbox_blob, this.credentialsKey).payload;
+        const profile = payload ? parseStrictJsonText(payload, "round-trip") as McpServerConnection["sandbox"] : null;
+        if (profile && typeof profile === "object" && "moduleBase64" in profile &&
+            isDeepStrictEqual(sandboxSummary(profile), parseStrictJsonText(row.sandbox_summary_json, "round-trip"))) {
+          return { profile, consistent: true };
+        }
+      }
+    } catch {
+      // A damaged sealed profile is quarantined independently of the others.
+    }
+    return { profile: null, consistent: false };
+  }
+
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null {
     const row = projectId
       ? this.db.prepare("SELECT * FROM mcp_servers WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
@@ -6291,13 +6350,8 @@ export class AgatStore {
     const project = String(row.project_id);
     const credentialId = typeof row.credential_id === "string" && row.credential_id ? row.credential_id : null;
     const transport = String(row.transport ?? "http") as McpServerConnection["transport"];
-    let sandbox: McpServerConnection["sandbox"] = null;
-    if (typeof row.sandbox_blob === "string" && row.sandbox_blob) {
-      const payload = decryptCredential(row.sandbox_blob, this.credentialsKey).payload;
-      if (!payload) throw new Error("Зашифрованный sandbox profile повреждён");
-      sandbox = parseJson<McpServerConnection["sandbox"]>(payload, null);
-    }
-    const catalog = readMcpCatalog(row.catalog_json, transport, sandbox);
+    const { profile: sandbox, consistent } = this.storedMcpProfile(row);
+    const catalog = readConnector(row, sandbox, consistent);
     return {
       id: String(row.id),
       projectId: project,
@@ -6316,6 +6370,7 @@ export class AgatStore {
       catalog: catalog.tools,
       catalogFailed: row.last_error != null,
       catalogIssue: catalog.issue,
+      invalidBinding: catalog.invalidBinding,
       settingsRevision: mcpSettingsRevision(row),
       updatedAt: String(row.updated_at),
     };
@@ -6375,8 +6430,14 @@ export class AgatStore {
   }
 
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void {
-    const guard = catalogWriteGuard(expected);
-    const timestamp = connectionRevisionTime(expected?.updatedAt);
+    const row = this.db.prepare(`SELECT namespace, transport, protocol_version, endpoint, credential_id,
+      sandbox_summary_json, sandbox_blob, allow_insecure_http, updated_at FROM mcp_servers WHERE id = ?`).get(id) as Row | undefined;
+    if (!row || (expected && row.updated_at !== expected.updatedAt)) throw new McpDiagnosticError("settings");
+    const { profile, consistent } = this.storedMcpProfile(row);
+    if (!consistent) throw new McpDiagnosticError("connector");
+    requireConnector(storedBinding(row, profile), tools);
+    const guard = expected ? catalogWriteGuard(expected) : { sql: " AND updated_at = ?", args: [String(row.updated_at)] };
+    const timestamp = connectionRevisionTime(String(row.updated_at));
     const boundedTtl = Math.max(30_000, Math.min(86_400_000, Math.trunc(ttlMs)));
     const expiresAt = new Date(Date.now() + boundedTtl).toISOString();
     const result = this.db.prepare(`
@@ -7009,9 +7070,25 @@ export class AgatStore {
     });
   }
 
+  private settleMcpExecution(callId: string, write: (row: Row, timestamp: string) => void): boolean {
+    return this.guardedWrite(() => {
+      const active = this.lockMcpCallWindow(callId);
+      if (!active || active.row.status !== "executing") return false;
+      // The UPDATE or its audit INSERT may wait even after both row locks.
+      // Retain those locks while withdrawing a result that arrived too late.
+      this.db.exec("SAVEPOINT agat_mcp_result");
+      write(active.row, active.timestamp);
+      const afterWrite = nowIso();
+      const valid = this.mcpWindowsValidAt(active.row, afterWrite);
+      if (!valid) this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_result");
+      this.db.exec("RELEASE SAVEPOINT agat_mcp_result");
+      if (!valid) this.expireMcpCalls(afterWrite, active.row);
+      return valid;
+    }, this.transactionDepth ? "default" : "read_committed");
+  }
+
   completeMcpToolCall(callId: string, result: unknown, profile?: ResolvedMcpLeaseTool["server"]["sandbox"]): void {
     const serialized = JSON.stringify(result);
-    const timestamp = nowIso();
     const resultSha256 = sha256Text(serialized), resultBytes = Buffer.byteLength(serialized);
     const envelope: Record<string, string> = { payload: serialized };
     if (isWorkspaceVerifier(profile)) {
@@ -7019,7 +7096,7 @@ export class AgatStore {
       envelope.workspaceProfile = profile.profileSha256;
     }
     const blob = encryptCredential(envelope, this.credentialsKey);
-    this.transaction(() => {
+    const completed = this.settleMcpExecution(callId, (_active, timestamp) => {
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
           result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'
@@ -7036,13 +7113,13 @@ export class AgatStore {
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
         `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });
     });
+    // A late response is an error to the gateway. Throw after committing
+    // expiry so subsequent failure handling cannot replace that outcome.
+    if (!completed) throw new Error("Активный MCP-вызов не найден");
   }
 
   failMcpToolCall(callId: string, message: string): void {
-    const timestamp = nowIso();
-    this.transaction(() => {
-      const current = this.db.prepare("SELECT transport FROM mcp_tool_calls WHERE id = ? AND status = 'executing'").get(callId);
-      if (!current) return;
+    this.settleMcpExecution(callId, (current, timestamp) => {
       const safe = current.transport === "wasi" || current.transport === "container"
         ? message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000)
         : httpToolDiagnostic(message);
@@ -7056,11 +7133,19 @@ export class AgatStore {
     });
   }
 
-  assertMcpToolCallExecutable(callId: string): void {
+  assertMcpToolCallExecutable(callId: string, phase: McpExecutionPhase = "before-submit"): void {
     const row = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
       .get(callId) as Row | undefined;
     if (!row) throw new Error("MCP-вызов больше не разрешён к выполнению");
-    const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    let current: ReturnType<AgatStore["currentMcpLeaseTool"]>;
+    try {
+      current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
+    } catch (error) {
+      // An initiator's local authorization can expire during preparation.
+      // Apply the same dispatch boundary without recording identity details.
+      if ((row.transport !== "wasi" && row.transport !== "container") || !(error instanceof AuthenticationError)) throw error;
+      current = null;
+    }
     const resolved = current?.pinned ? current.resolved : null;
     const approvalCount = Number((this.db.prepare(`
       SELECT COUNT(*) AS count FROM mcp_tool_call_approvals WHERE call_id = ? AND decision = 'approve'
@@ -7094,6 +7179,13 @@ export class AgatStore {
       throw new Error("Окно исполнения или аренда MCP-вызова истекли");
     }
     if (!reason) return;
+    if (phase === "submitted") {
+      // A failed observation of an already submitted job must stay in
+      // reconciliation and block automatic retries of possible writes.
+      const message = "После отправки задания MCP доступ отозван. Результат выполнения неизвестен.";
+      this.failMcpToolCall(callId, message);
+      throw new Error(message);
+    }
     this.transaction(() => {
       const timestamp = nowIso();
       const changed = this.db.prepare(`
@@ -12390,7 +12482,7 @@ export class AgatStore {
     if (!required.length) return { blockers, signatures, notices, blockedTools };
     const servers = this.listMcpServers(project);
     const http = this.mcpHttpPermission(project);
-    type CatalogEntry = McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
+    type CatalogEntry = McpCatalogTool & { effect: string; nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
     const names = new Set(required);
     const entries = new Map<string, { server: Record<string, unknown>; tool: CatalogEntry }>();
     const connections = new Map<string, McpServerConnection | null>();
@@ -12452,7 +12544,9 @@ export class AgatStore {
         add("tool_scope", "scopes", reason);
         blockers[blockers.length - 1]!.recovery = { label: `Исправить credentials ${publicName}`, href: recoveryLink("tools", { ...target, credentials: String(server.credentialId ?? "") }) };
       }
-      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId,
+      // Effect is the display projection of risk already in the v1 signature.
+      const { effect: _effect, ...definition } = tool;
+      signatures.push({ publicName, tool: definition, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId,
         credentialUpdatedAt: server.credentialUpdatedAt ?? undefined,
         ...(server.transport === "http" && http?.revision && {httpRevision:http.revision}) });
     }
@@ -18996,47 +19090,90 @@ export class AgatStore {
     }
   }
 
+  // Lock the lease before the call, just as for approval and cancellation.
+  // Sample time only after both waits. A renewal or a terminal transition
+  // on another replica may have committed while this caller was blocked.
+  private lockMcpCallWindow(callId: string) {
+    const pg = this.stateStoreDriver === "postgresql";
+    if (pg) {
+      // Cancellation may already hold the call lock and need KEY SHARE
+      // on the stage for its event. Do not obstruct that foreign key check.
+      this.db.prepare(`SELECT id FROM stages WHERE id = (
+        SELECT stage_id FROM mcp_tool_calls WHERE id = ? AND status IN ('waiting_approval','executing')
+      ) FOR NO KEY UPDATE`).get(callId);
+    }
+    const row = this.db.prepare(`
+      SELECT c.id, c.status, c.transport, c.expires_at, s.lease_expires_at AS lease_end
+      FROM mcp_tool_calls c LEFT JOIN stages s ON s.id = c.stage_id AND s.node_id = c.node_id
+        AND s.run_id = c.run_id AND s.lease_id = c.lease_id AND s.status = 'running'
+      WHERE c.id = ? AND c.status IN ('waiting_approval','executing')
+      ${pg ? "FOR UPDATE OF c" : ""}
+    `).get(callId) as Row | undefined;
+    if (!row) return null;
+    const timestamp = nowIso();
+    if (this.mcpWindowsValidAt(row, timestamp)) return { row, timestamp };
+    this.expireMcpCalls(timestamp, row);
+    return null;
+  }
+
   private cleanupExpiredMcpCalls(target?: Row): void {
     this.transaction(() => {
-      // Batch maintenance runs after cleanupExpiredLeases. A still-running stage
-      // may be locked by a timely renewal and must not expire from a stale read.
-      // A worker poll can arrive before maintenance. Wait for that lease first.
-      if (target && this.stateStoreDriver === "postgresql") {
-        this.db.prepare("SELECT id FROM stages WHERE id = ? FOR UPDATE").get(String(target.stage_id));
-      }
-      const timestamp = nowIso();
-      // A single conditional transition also rechecks the predicate when
-      // another replica has already claimed, cancelled or completed the call.
-      for (const status of ["waiting_approval", "executing"]) {
-        const wasExecuting = status === "executing";
-        const error = wasExecuting
-          ? "Lease или execution window истёк; результат upstream неизвестен"
-          : "Lease или approval истёк";
-        const expired = this.db.prepare(`
-          UPDATE mcp_tool_calls SET status = 'expired', error = ?, completed_at = ?, updated_at = ?
-          WHERE status = ? ${target ? "AND id = ?" : ""} AND (expires_at <= ? OR NOT EXISTS (
-            SELECT 1 FROM stages s
-            WHERE s.id = mcp_tool_calls.stage_id AND s.lease_id = mcp_tool_calls.lease_id
-              AND s.node_id = mcp_tool_calls.node_id AND s.status = 'running'
-              ${target ? "AND s.lease_expires_at > ?" : ""}
-          ))
-          RETURNING id, run_id, stage_id, node_id, public_name
-        `).all(error, timestamp, timestamp, status, ...(target ? [String(target.id), timestamp, timestamp] : [timestamp])) as Row[];
-        for (const call of expired) {
-          this.addEvent(
-            String(call.run_id),
-            String(call.stage_id),
-            typeof call.node_id === "string" ? call.node_id : null,
-            wasExecuting ? "error" : "warn",
-            wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
-            wasExecuting
-              ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
-              : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
-            { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
-          );
+      if (target) this.lockMcpCallWindow(String(target.id));
+      else this.expireMcpCalls(nowIso());
+    }, this.transactionDepth ? "default" : "read_committed");
+  }
+
+  private expireMcpCalls(timestamp: string, locked?: Row): void {
+    // A single call has already failed the locked deadline check. Batch
+    // maintenance follows lease cleanup and must not race a timely renewal.
+    const condition = locked ? "id = ?" : `(expires_at <= ? OR NOT EXISTS (
+      SELECT 1 FROM stages s
+      WHERE s.id = mcp_tool_calls.stage_id AND s.lease_id = mcp_tool_calls.lease_id
+        AND s.node_id = mcp_tool_calls.node_id AND s.status = 'running'
+    ))`;
+    for (const status of ["waiting_approval", "executing"]) {
+      if (locked && locked.status !== status) continue;
+      const wasExecuting = status === "executing";
+      const error = wasExecuting
+        ? "Lease или execution window истёк; результат upstream неизвестен"
+        : "Lease или approval истёк";
+      const expired = this.db.prepare(`
+        UPDATE mcp_tool_calls SET status = 'expired', error = ?, completed_at = ?, updated_at = ?
+        WHERE status = ? AND ${condition}
+        RETURNING id, run_id, stage_id, node_id, public_name
+      `).all(error, timestamp, timestamp, status, locked ? String(locked.id) : timestamp) as Row[];
+      for (const call of expired) {
+        const nodeId = String(call.node_id);
+        const record = (node: string | null) => this.addEvent(
+          String(call.run_id),
+          String(call.stage_id),
+          node,
+          wasExecuting ? "error" : "warn",
+          wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
+          wasExecuting
+            ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
+            : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
+          { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
+        );
+        // Calls keep historical node IDs after managed pool removal.
+        // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
+        // node explicitly, so let the FK arbitrate a concurrent deletion.
+        if (this.stateStoreDriver !== "postgresql") {
+          record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
+          continue;
         }
+        this.db.exec("SAVEPOINT agat_mcp_event");
+        try {
+          record(nodeId);
+        } catch (error) {
+          const failure = error as { code?: string; constraint?: string };
+          if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
+          this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
+          record(null);
+        }
+        this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
       }
-    });
+    }
   }
 
   // Frequent reads (including empty event polls) normally fit one round
