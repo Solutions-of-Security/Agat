@@ -1020,6 +1020,7 @@ export interface A2ANormalizedMessage {
   historyLength: number;
   returnImmediately: boolean;
   requestSha256: string;
+  hashWithStoredContext?: (contextId: string) => string;
   files: A2ANormalizedFile[];
   pushNotificationConfig: A2ANormalizedPushConfig | null;
 }

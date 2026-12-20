@@ -185,6 +185,7 @@ export async function a2aHttpRequest(
     allowQuery?: boolean;
     omitTaskHistory?: boolean;
     beforeSend?: () => void;
+    dispatch?: (send: () => void) => void;
     signal?: AbortSignal;
   },
   policy: A2AOutboundPolicy,
@@ -207,46 +208,50 @@ export async function a2aHttpRequest(
   if (body) requestHeaders["content-length"] = String(body.byteLength);
   const requestImpl = url.protocol === "https:" ? https.request : http.request;
   return new Promise<A2ATransportResponse>((resolve, reject) => {
-    const request = requestImpl({
-      signal: input.signal,
-      protocol: url.protocol,
-      hostname: target.address,
-      family: target.family,
-      port: url.port || undefined,
-      method: input.method,
-      path: `${url.pathname}${url.search}`,
-      headers: requestHeaders,
-      ...(url.protocol === "https:" ? { servername: hostname, rejectUnauthorized: true } : {}),
-    }, (response) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const advertised = Number.parseInt(response.headers["content-length"] ?? "", 10);
-      if (Number.isFinite(advertised) && advertised > policy.maxResponseBytes) {
-        response.destroy();
-        reject(new A2ATransportError("Ответ outbound A2A превышает policy размера"));
-        return;
-      }
-      response.on("data", (chunk: Buffer) => {
-        size += chunk.byteLength;
-        if (size > policy.maxResponseBytes) {
-          response.destroy(new A2ATransportError("Ответ outbound A2A превышает policy размера"));
+    const start = () => {
+      const request = requestImpl({
+        signal: input.signal,
+        protocol: url.protocol,
+        hostname: target.address,
+        family: target.family,
+        port: url.port || undefined,
+        method: input.method,
+        path: `${url.pathname}${url.search}`,
+        headers: requestHeaders,
+        ...(url.protocol === "https:" ? { servername: hostname, rejectUnauthorized: true } : {}),
+      }, (response) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        const advertised = Number.parseInt(response.headers["content-length"] ?? "", 10);
+        if (Number.isFinite(advertised) && advertised > policy.maxResponseBytes) {
+          response.destroy();
+          reject(new A2ATransportError("Ответ outbound A2A превышает policy размера"));
           return;
         }
-        chunks.push(chunk);
+        response.on("data", (chunk: Buffer) => {
+          size += chunk.byteLength;
+          if (size > policy.maxResponseBytes) {
+            response.destroy(new A2ATransportError("Ответ outbound A2A превышает policy размера"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("end", () => resolve({
+          status: response.statusCode ?? 502,
+          headers: response.headers,
+          body: Buffer.concat(chunks),
+        }));
+        response.on("error", reject);
       });
-      response.on("end", () => resolve({
-        status: response.statusCode ?? 502,
-        headers: response.headers,
-        body: Buffer.concat(chunks),
-      }));
-      response.on("error", reject);
-    });
-    request.setTimeout(policy.timeoutMs, () => request.destroy(new A2ATransportError("Timeout outbound A2A")));
-    request.on("error", (error) => reject(error instanceof A2ATransportError
-      ? error
-      : new A2ATransportError(`Transport outbound A2A недоступен: ${error.message}`)));
-    if (body) request.write(body);
-    request.end();
+      request.setTimeout(policy.timeoutMs, () => request.destroy(new A2ATransportError("Timeout outbound A2A")));
+      request.on("error", (error) => reject(error instanceof A2ATransportError
+        ? error
+        : new A2ATransportError(`Transport outbound A2A недоступен: ${error.message}`)));
+      if (body) request.write(body);
+      request.end();
+    };
+    if (input.dispatch) input.dispatch(start);
+    else start();
   });
 }
 
@@ -443,9 +448,12 @@ export async function sendA2APush(
   authorization: string | null,
   payload: Record<string, unknown>,
   policy: A2AOutboundPolicy,
+  guard: { check: () => void; dispatch: (send: () => void) => void },
 ): Promise<void> {
+  guard.check();
   const response = await a2aHttpRequest(url, {
     method: "POST",
+    dispatch: guard.dispatch,
     allowQuery: true,
     headers: {
       "content-type": A2A_MEDIA_TYPE,

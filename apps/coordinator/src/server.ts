@@ -612,6 +612,9 @@ async function streamA2ATask(
 }
 
 function a2aStoreError(error: unknown): A2AProtocolError {
+  if (error instanceof TransferPolicyError && error.channel === "push") {
+    return new A2AProtocolError(400,"FAILED_PRECONDITION","PUSH_NOTIFICATION_NOT_SUPPORTED","Уведомления A2A недоступны");
+  }
   if (error instanceof A2AProtocolError) return error;
   const message = safeMessage(error);
   if (message.includes("лимит активных A2A tasks")) {
@@ -1012,8 +1015,9 @@ export function createCoordinatorServer(
         if (!endpoint) {
           throw new A2AProtocolError(404, "NOT_FOUND", "ENDPOINT_NOT_FOUND", "A2A endpoint не найден");
         }
-        a2aJson(response, 200, buildA2AAgentCard(endpoint, a2aPublicBaseUrl), {
-          "cache-control": "public, max-age=60",
+        const pushNotificationsEnabled = endpoint.pushNotificationsEnabled && projectPolicy(store,endpoint.projectId,"push").enabled;
+        a2aJson(response,200,buildA2AAgentCard({...endpoint,pushNotificationsEnabled},a2aPublicBaseUrl),{
+          "cache-control":endpoint.pushNotificationsEnabled ? "no-store" : "public, max-age=60",
         });
         return;
       }
@@ -1036,54 +1040,36 @@ export function createCoordinatorServer(
           throw new A2AProtocolError(400, "FAILED_PRECONDITION", "PUSH_NOTIFICATION_NOT_SUPPORTED", "Push notifications выключены policy endpoint");
         }
 
-        if (request.method === "POST" && operationPath === "/message:send") {
-          const body = await readA2AJson(request) as A2ASendMessageRequest;
-          const normalized = normalizeA2ASendMessageRequest(body, endpoint);
-          if (normalized.pushNotificationConfig) {
-            await validateA2AOutboundTarget(normalized.pushNotificationConfig.url, a2aOutboundPolicy, true);
+        if (request.method === "POST" && (operationPath === "/message:send" || operationPath === "/message:stream")) {
+          const streaming = operationPath === "/message:stream";
+          if (streaming && !endpoint.streamingEnabled) {
+            throw new A2AProtocolError(400, "FAILED_PRECONDITION", "UNSUPPORTED_OPERATION", "Streaming выключен policy endpoint");
           }
+          const push = endpoint.pushNotificationsEnabled ? projectPolicy(store,endpoint.projectId,"push") : undefined;
+          const body = await readA2AJson(request) as A2ASendMessageRequest;
+          const normalized = normalizeA2ASendMessageRequest(body, {
+            ...endpoint, pushNotificationsEnabled:push?.enabled === true,
+          });
           const traceparent = a2aTraceparent(request.headers.traceparent);
           let task: Record<string, unknown>;
           try {
-            task = store.createA2ATask(endpoint, normalized, traceparent);
+            if (normalized.pushNotificationConfig) {
+              requireTransfer(store,endpoint.projectId,"push",push?.revision);
+              await validateA2AOutboundTarget(normalized.pushNotificationConfig.url,a2aOutboundPolicy,true);
+            }
+            task = store.createA2ATask(endpoint,normalized,traceparent,push?.revision);
           } catch (error) {
             throw a2aStoreError(error);
           }
-          if (normalized.pushNotificationConfig) {
-            try {
-              store.createA2APushConfig(endpoint.id, String(task.id), normalized.pushNotificationConfig);
-            } catch (error) {
-              throw a2aStoreError(error);
-            }
+          if (streaming) {
+            trackEventStream(response, String(task.id));
+            await streamA2ATask(request,response,store,endpoint.id,String(task.id),task);
+            return;
           }
           if (!normalized.returnImmediately) {
             task = await waitForA2ATask(store, endpoint.id, String(task.id), normalized.historyLength, response, shutdownSignal);
           }
           if (!response.destroyed) a2aJson(response, 200, { task });
-          return;
-        }
-
-        if (request.method === "POST" && operationPath === "/message:stream") {
-          if (!endpoint.streamingEnabled) {
-            throw new A2AProtocolError(400, "FAILED_PRECONDITION", "UNSUPPORTED_OPERATION", "Streaming выключен policy endpoint");
-          }
-          const body = await readA2AJson(request) as A2ASendMessageRequest;
-          const normalized = normalizeA2ASendMessageRequest(body, endpoint);
-          if (normalized.pushNotificationConfig) {
-            await validateA2AOutboundTarget(normalized.pushNotificationConfig.url, a2aOutboundPolicy, true);
-          }
-          const traceparent = a2aTraceparent(request.headers.traceparent);
-          let task: Record<string, unknown>;
-          try {
-            task = store.createA2ATask(endpoint, normalized, traceparent);
-            if (normalized.pushNotificationConfig) {
-              store.createA2APushConfig(endpoint.id, String(task.id), normalized.pushNotificationConfig);
-            }
-          } catch (error) {
-            throw a2aStoreError(error);
-          }
-          trackEventStream(response, String(task.id));
-          await streamA2ATask(request, response, store, endpoint.id, String(task.id), task);
           return;
         }
 
@@ -1125,11 +1111,17 @@ export function createCoordinatorServer(
         if (pushConfigCollectionMatch?.[1]) {
           const taskId = decodeA2APathSegment(pushConfigCollectionMatch[1], "taskId");
           if (request.method === "POST") {
+            const push = projectPolicy(store,endpoint.projectId,"push");
+            if (!push.enabled) throw new A2AProtocolError(400,"FAILED_PRECONDITION","PUSH_NOTIFICATION_NOT_SUPPORTED",
+              "Уведомления A2A недоступны");
             const rawConfig = await readA2AJson(request);
             const config = normalizeA2APushNotificationConfig(rawConfig, undefined, taskId);
             try {
-              await validateA2AOutboundTarget(config.url, a2aOutboundPolicy, true);
-              a2aJson(response, 200, store.createA2APushConfig(endpoint.id, taskId, config));
+              requireTransfer(store,endpoint.projectId,"push",push.revision);
+              await validateA2AOutboundTarget(config.url,a2aOutboundPolicy,true);
+              a2aJson(response,200,store.createA2APushConfig(endpoint.id,taskId,config,{
+                project:endpoint.projectId,endpoint:endpoint.updatedAt,revision:push.revision,
+              }));
             } catch (error) {
               throw a2aStoreError(error);
             }
@@ -2127,7 +2119,8 @@ export function createCoordinatorServer(
       }
 
       const policyChannel = pathname === "/api/v1/connections/model-policy" ? "model"
-        : pathname === "/api/v1/connections/agent-policy" ? "agent" : null;
+        : pathname === "/api/v1/connections/agent-policy" ? "agent"
+        : pathname === "/api/v1/connections/push-policy" ? "push" : null;
       if (policyChannel && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
         if (url.searchParams.size) throw new HttpError(400,"Параметры политики берутся из текущего проекта");
@@ -3978,10 +3971,11 @@ export function createCoordinatorServer(
     }
     void Promise.all(deliveries.map(async (delivery) => {
       try {
-        await sendA2APush(delivery.url, delivery.authorization, delivery.payload, a2aOutboundPolicy);
+        await sendA2APush(delivery.url, delivery.authorization, delivery.payload, a2aOutboundPolicy,delivery);
         store.completeA2APushDelivery(delivery.deliveryId, null);
       } catch (error) {
-        store.completeA2APushDelivery(delivery.deliveryId, safeMessage(error));
+        store.completeA2APushDelivery(delivery.deliveryId,error instanceof TransferPolicyError
+          ? "Уведомление остановлено настройкой проекта" : "Не удалось подтвердить доставку уведомления");
       }
     })).finally(() => { pushPumpRunning = false; });
   }, 500);

@@ -21,7 +21,7 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
-import { checkTransfer, decodePolicy, requireTransfer } from "./project-transfer-policy.js";
+import { checkTransfer, decodePolicy, projectPolicy, requireTransfer } from "./project-transfer-policy.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -3133,10 +3133,20 @@ export class AgatStore {
     migrateProjectNames(this.db);
     const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as Row[];
     // A partial pair is damaged, not an old admission. Never fill in a lost denial.
-    for (const prefix of ["external_models","direct_agents"]) {
+    for (const prefix of ["external_models","direct_agents","a2a_push"]) {
       const enabled = projectColumns.some(column => column.name === prefix + "_enabled");
       const revision = projectColumns.some(column => column.name === prefix + "_revision");
       if (enabled !== revision) throw new Error("Неполная схема разрешений проекта. Восстановите данные перед обновлением.");
+    }
+    const pushColumns = this.db.prepare("PRAGMA table_info(a2a_push_configs)").all() as Row[];
+    const pushRevision = pushColumns.some(column => column.name === "policy_revision");
+    if (pushRevision !== projectColumns.some(column => column.name === "a2a_push_revision")) {
+      throw new Error("Неполная схема разрешений уведомлений A2A");
+    }
+    if (!pushRevision) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN a2a_push_enabled INTEGER NOT NULL DEFAULT 1;");
+      this.db.exec("ALTER TABLE projects ADD COLUMN a2a_push_revision INTEGER NOT NULL DEFAULT 0;");
+      this.db.exec("ALTER TABLE a2a_push_configs ADD COLUMN policy_revision INTEGER NOT NULL DEFAULT 0;");
     }
     if (!projectColumns.some((column) => column.name === "home_region")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN home_region TEXT NOT NULL DEFAULT 'local';");
@@ -7283,13 +7293,30 @@ export class AgatStore {
     endpoint: A2AEndpointConnection,
     request: A2ANormalizedMessage,
     traceparent: string | null,
+    pushRevision?: number,
+  ): Record<string, unknown> {
+    if (!request.pushNotificationConfig) return this.acceptA2ATask(endpoint,request,traceparent);
+    // A callback is part of the accepted message. A rejected registration
+    // must not leave a queued run or an unannounced subscription.
+    return this.guardedWrite(() => {
+      const revision = requireTransfer(this,endpoint.projectId,"push",pushRevision," FOR NO KEY UPDATE");
+      return this.acceptA2ATask(endpoint,request,traceparent,revision);
+    }, "read_committed");
+  }
+
+  private acceptA2ATask(
+    endpoint: A2AEndpointConnection,
+    request: A2ANormalizedMessage,
+    traceparent: string | null,
+    pushRevision?: number,
   ): Record<string, unknown> {
     const existing = this.db.prepare(`
-      SELECT id, request_sha256 FROM a2a_tasks
+      SELECT id, context_id, request_sha256 FROM a2a_tasks
       WHERE endpoint_id = ? AND client_message_id = ?
     `).get(endpoint.id, request.message.messageId) as Row | undefined;
     if (existing) {
-      if (existing.request_sha256 !== request.requestSha256) {
+      const digest = request.hashWithStoredContext?.(String(existing.context_id)) ?? request.requestSha256;
+      if (existing.request_sha256 !== digest) {
         throw new Error("A2A messageId уже использован с другим содержимым");
       }
       return this.getA2ATask(endpoint.id, String(existing.id), request.historyLength, true)!;
@@ -7365,6 +7392,11 @@ export class AgatStore {
       inputModes: request.message.parts.map((part) => part.mediaType ?? "unknown"),
       fileCount: request.files.length,
     });
+    if (request.pushNotificationConfig && pushRevision !== undefined) {
+      this.createA2APushConfig(endpoint.id,taskId,request.pushNotificationConfig,{
+        project:endpoint.projectId,endpoint:endpoint.updatedAt,revision:pushRevision,
+      });
+    }
     return this.getA2ATask(endpoint.id, taskId, request.historyLength, true)!;
   }
 
@@ -7630,52 +7662,46 @@ export class AgatStore {
     endpointId: string,
     taskId: string,
     config: A2ANormalizedPushConfig,
+    expected?: { project: string; endpoint: string; revision: number },
   ): Record<string, unknown> {
-    const task = this.db.prepare(`
-      SELECT t.project_id, t.run_id, e.push_notifications_enabled
-      FROM a2a_tasks t JOIN a2a_endpoints e ON e.id = t.endpoint_id
-      WHERE t.id = ? AND t.endpoint_id = ?
-    `).get(taskId, endpointId) as Row | undefined;
-    if (!task) throw new Error("A2A task не найден");
-    if (Number(task.push_notifications_enabled) !== 1) throw new Error("Push notifications выключены policy endpoint");
-    const timestamp = nowIso();
-    const origin = new URL(config.url).origin;
-    const authSuffix = config.authentication?.credentials.slice(-6) ?? "";
-    try {
-      this.db.prepare(`
+    return this.guardedWrite(() => {
+      const task = this.db.prepare("SELECT project_id,run_id FROM a2a_tasks WHERE id=? AND endpoint_id=?")
+        .get(taskId,endpointId);
+      if (!task || (expected && expected.project !== task.project_id)) throw new Error("A2A task не найден");
+      const project = String(task.project_id);
+      const policy = projectPolicy(this,project,"push"," FOR SHARE");
+      const revision = checkTransfer(policy,"push",expected?.revision);
+      const lock = this.db.dialect === "postgresql" ? " FOR SHARE" : "";
+      const current = this.db.prepare(`SELECT updated_at FROM a2a_endpoints
+        WHERE id=? AND project_id=? AND enabled=1 AND push_notifications_enabled=1` + lock).get(endpointId,project);
+      if (!current || (expected && current.updated_at !== expected.endpoint)) {
+        throw new Error("Настройки уведомлений A2A изменились");
+      }
+      const timestamp = nowIso();
+      const origin = new URL(config.url).origin;
+      const authSuffix = config.authentication?.credentials.slice(-6) ?? "";
+      const inserted = this.db.prepare(`
         INSERT INTO a2a_push_configs(
           id, task_id, endpoint_id, project_id, callback_blob, callback_origin,
-          auth_scheme, auth_suffix, last_state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
-      `).run(
-        config.id,
-        taskId,
-        endpointId,
-        String(task.project_id),
-        encryptJson(config, this.credentialsKey),
-        origin,
-        config.authentication?.scheme ?? null,
-        authSuffix,
-        timestamp,
-        timestamp,
-      );
-    } catch (error) {
-      if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
-        const existing = this.db.prepare("SELECT * FROM a2a_push_configs WHERE id = ? AND task_id = ?")
-          .get(config.id, taskId) as Row | undefined;
-        if (existing) return this.a2aPushConfigDto(existing);
+          auth_scheme, auth_suffix, last_state, created_at, updated_at${policy.configurable ? ", policy_revision" : ""}
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?${policy.configurable ? ", ?" : ""})
+        ON CONFLICT DO NOTHING
+      `).run(config.id,taskId,endpointId,project,encryptJson(config,this.credentialsKey),origin,
+        config.authentication?.scheme ?? null,authSuffix,timestamp,timestamp,...(policy.configurable ? [revision] : []));
+      const row = this.db.prepare(`SELECT * FROM a2a_push_configs
+        WHERE project_id=? AND endpoint_id=? AND task_id=? AND id=?`).get(project,endpointId,taskId,config.id) as Row | undefined;
+      if (!row || (policy.configurable && row.policy_revision !== revision) ||
+          JSON.stringify(decryptJson(row.callback_blob,this.credentialsKey)) !== JSON.stringify(config)) {
+        throw new Error("Укажите новый идентификатор подписки A2A");
       }
-      throw error;
-    }
-    this.addEvent(String(task.run_id), null, null, "info", "a2a.push.configured", "Настроен A2A push callback", {
-      endpointId,
-      taskId,
-      configId: config.id,
-      callbackOrigin: origin,
-      authScheme: config.authentication?.scheme ?? null,
-    });
-    const row = this.db.prepare("SELECT * FROM a2a_push_configs WHERE id = ?").get(config.id) as Row;
-    return this.a2aPushConfigDto(row);
+      if (Number(inserted.changes) === 1) {
+        this.addEvent(String(task.run_id),null,null,"info","a2a.push.configured","Настроен A2A push callback",{
+          endpointId,taskId,configId:config.id,callbackOrigin:origin,authScheme:config.authentication?.scheme ?? null,
+          policyRevision:revision,
+        });
+      }
+      return this.a2aPushConfigDto(row);
+    }, "read_committed");
   }
 
   getA2APushConfig(endpointId: string, taskId: string, configId: string): Record<string, unknown> | null {
@@ -7696,87 +7722,126 @@ export class AgatStore {
   }
 
   deleteA2APushConfig(endpointId: string, taskId: string, configId: string): boolean {
-    const row = this.db.prepare(`
-      SELECT pc.*, t.run_id FROM a2a_push_configs pc
-      JOIN a2a_tasks t ON t.id = pc.task_id
-      WHERE pc.endpoint_id = ? AND pc.task_id = ? AND pc.id = ?
-    `).get(endpointId, taskId, configId) as Row | undefined;
-    if (!row) return false;
-    this.db.prepare("DELETE FROM a2a_push_configs WHERE id = ?").run(configId);
-    this.addEvent(String(row.run_id), null, null, "info", "a2a.push.deleted", "Удалён A2A push callback", {
-      endpointId,
-      taskId,
-      configId,
-      callbackOrigin: row.callback_origin,
-    });
-    return true;
+    return this.guardedWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR UPDATE OF pc" : "";
+      const row = this.db.prepare(`
+        SELECT pc.project_id, pc.callback_origin, t.run_id FROM a2a_push_configs pc
+        JOIN a2a_tasks t ON t.id=pc.task_id AND t.project_id=pc.project_id AND t.endpoint_id=pc.endpoint_id
+        WHERE pc.endpoint_id=? AND pc.task_id=? AND pc.id=?` + lock).get(endpointId,taskId,configId);
+      if (!row) return false;
+      const removed = this.db.prepare(`DELETE FROM a2a_push_configs
+        WHERE id=? AND endpoint_id=? AND task_id=? AND project_id=?`).run(configId,endpointId,taskId,String(row.project_id));
+      if (Number(removed.changes) !== 1) return false;
+      this.addEvent(String(row.run_id), null, null, "info", "a2a.push.deleted", "Удалён A2A push callback", {
+        endpointId, taskId, configId, callbackOrigin: row.callback_origin,
+      });
+      return true;
+    }, "read_committed");
   }
 
-  private collectA2APushUpdates(): void {
+  private pushColumnsReady = false;
+
+  private pushFilter() {
+    // An older admitted PostgreSQL schema has neither side of this join.
+    // Keep checking until upgraded. Never cache an earlier admission.
+    if (!this.pushColumnsReady) {
+      this.pushColumnsReady = this.db.prepare("PRAGMA table_info(a2a_push_configs)").all()
+        .some(column => column.name === "policy_revision");
+    }
+    return this.pushColumnsReady
+      ? " AND p.a2a_push_enabled=1 AND p.a2a_push_revision=pc.policy_revision AND pc.policy_revision>=0 AND pc.policy_revision%2=0"
+      : "";
+  }
+
+  private collectA2APushUpdates(filter: string): void {
     const configs = this.db.prepare(`
       SELECT pc.*, t.context_id, t.run_id, r.status AS run_status, r.updated_at AS run_updated_at
       FROM a2a_push_configs pc
-      JOIN a2a_tasks t ON t.id = pc.task_id
-      JOIN runs r ON r.id = t.run_id
-      JOIN a2a_endpoints e ON e.id = pc.endpoint_id
-      WHERE pc.last_state <> r.status AND e.enabled = 1 AND e.push_notifications_enabled = 1
-      ORDER BY r.updated_at, pc.created_at
+      JOIN a2a_tasks t ON t.id=pc.task_id AND t.endpoint_id=pc.endpoint_id AND t.project_id=pc.project_id
+      JOIN runs r ON r.id=t.run_id AND r.project_id=pc.project_id
+      JOIN a2a_endpoints e ON e.id=pc.endpoint_id AND e.project_id=pc.project_id
+      JOIN projects p ON p.id=pc.project_id
+      WHERE pc.last_state<>r.status AND e.enabled=1 AND e.push_notifications_enabled=1 ${filter}
+      ORDER BY pc.id
     `).all() as Row[];
-    const insert = this.db.prepare(`
-      INSERT INTO a2a_push_deliveries(
-        id, config_id, task_id, project_id, event_kind, task_state,
-        payload_blob, status, attempts, next_attempt_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'status', ?, ?, 'pending', 0, ?, ?, ?)
-      ON CONFLICT DO NOTHING
-    `);
-    const updateConfig = this.db.prepare("UPDATE a2a_push_configs SET last_state = ?, updated_at = ? WHERE id = ?");
-    for (const config of configs) {
-      const taskState = runStatusToA2AState(String(config.run_status));
-      const timestamp = nowIso();
-      const task = this.getA2ATask(String(config.endpoint_id), String(config.task_id), 0, false);
-      const status = task && typeof task.status === "object" && task.status
-        ? task.status as Record<string, unknown>
-        : { state: taskState, timestamp: config.run_updated_at };
-      const payload = {
-        statusUpdate: {
-          taskId: String(config.task_id),
-          contextId: String(config.context_id),
-          status,
-        },
-      };
-      insert.run(
-        randomUUID(),
-        String(config.id),
-        String(config.task_id),
-        String(config.project_id),
-        taskState,
-        encryptJson(payload, this.credentialsKey),
-        timestamp,
-        timestamp,
-        timestamp,
-      );
-      updateConfig.run(String(config.run_status), timestamp, String(config.id));
-    }
+    if (!configs.length) return;
+    this.guardedWrite(() => {
+      const insert = this.db.prepare(`
+        INSERT INTO a2a_push_deliveries(
+          id, config_id, task_id, project_id, event_kind, task_state,
+          payload_blob, status, attempts, next_attempt_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'status', ?, ?, 'pending', 0, ?, ?, ?)
+        ON CONFLICT DO NOTHING
+      `);
+      const updateConfig = this.db.prepare(`UPDATE a2a_push_configs SET last_state=?,updated_at=?
+        WHERE id=? AND task_id=? AND project_id=? AND last_state=? AND callback_blob=?`);
+      for (const config of configs) {
+        const taskState = runStatusToA2AState(String(config.run_status));
+        const timestamp = nowIso();
+        const change = updateConfig.run(String(config.run_status),timestamp,String(config.id),String(config.task_id),
+          String(config.project_id),String(config.last_state),String(config.callback_blob));
+        if (Number(change.changes) !== 1) continue;
+        const message = this.a2aStatusMessage(String(config.task_id),String(config.context_id),taskState);
+        const status = {state:taskState,timestamp:String(config.run_updated_at),...(message && {message})};
+        const payload = {
+          statusUpdate: {
+            taskId: String(config.task_id),
+            contextId: String(config.context_id),
+            status,
+          },
+        };
+        insert.run(
+          randomUUID(),
+          String(config.id),
+          String(config.task_id),
+          String(config.project_id),
+          taskState,
+          encryptJson(payload, this.credentialsKey),
+          timestamp,
+          timestamp,
+          timestamp,
+        );
+      }
+    }, "read_committed");
   }
 
-  claimA2APushDeliveries(limit = 10): Array<{
-    deliveryId: string;
-    taskId: string;
-    url: string;
-    authorization: string | null;
-    payload: Record<string, unknown>;
-    attempts: number;
-  }> {
-    this.collectA2APushUpdates();
+  private checkA2APush(row: Row, lock = false) {
+    // The subscription, its project, endpoint, credentials and body must
+    // still match the claimed delivery after resolving the destination.
+    const version = this.pushFilter() ? "pc.policy_revision" : "0";
+    const suffix = lock && this.db.dialect === "postgresql" ? " FOR SHARE OF p, e, pc, d" : "";
+    const live = this.db.prepare(`
+      SELECT p.*, ${version} AS subscribed_revision
+      FROM a2a_push_deliveries d
+      JOIN a2a_push_configs pc ON pc.id=d.config_id AND pc.project_id=d.project_id AND pc.task_id=d.task_id
+      JOIN a2a_endpoints e ON e.id=pc.endpoint_id AND e.project_id=pc.project_id
+      JOIN projects p ON p.id=pc.project_id
+      WHERE d.id=? AND d.project_id=? AND d.status='delivering'
+        AND e.enabled=1 AND e.push_notifications_enabled=1 AND e.updated_at=?
+        AND pc.callback_blob=? AND d.payload_blob=?${suffix}`).get(String(row.id),String(row.project_id),
+        String(row.endpoint_version),String(row.callback_blob),String(row.payload_blob));
+    if (!live || typeof live.subscribed_revision !== "number" ||
+        live.subscribed_revision !== (row.subscribed_revision ?? 0)) {
+      throw new Error("Подписка A2A изменилась");
+    }
+    checkTransfer(decodePolicy(live,"push"),"push",live.subscribed_revision);
+  }
+
+  claimA2APushDeliveries(limit = 10) {
+    const filter = this.pushFilter();
+    this.collectA2APushUpdates(filter);
     const timestamp = nowIso();
     const rows = this.db.prepare(`
-      SELECT d.*, pc.callback_blob FROM a2a_push_deliveries d
-      JOIN a2a_push_configs pc ON pc.id = d.config_id
-      JOIN a2a_endpoints e ON e.id = pc.endpoint_id
-      WHERE d.status = 'pending' AND d.next_attempt_at <= ?
-        AND e.enabled = 1 AND e.push_notifications_enabled = 1
-      ORDER BY d.next_attempt_at, d.created_at LIMIT ?
-    `).all(timestamp, Math.max(1, Math.min(50, Math.trunc(limit)))) as Row[];
+      SELECT d.*,pc.callback_blob,e.updated_at AS endpoint_version,
+        ${filter ? "pc.policy_revision" : "0"} AS subscribed_revision
+      FROM a2a_push_deliveries d
+      JOIN a2a_push_configs pc ON pc.id=d.config_id AND pc.project_id=d.project_id AND d.task_id=pc.task_id
+      JOIN a2a_endpoints e ON e.id=pc.endpoint_id AND e.project_id=pc.project_id
+      JOIN projects p ON p.id=pc.project_id
+      WHERE d.status='pending' AND d.next_attempt_at<=?
+        AND e.enabled=1 AND e.push_notifications_enabled=1 ${filter}
+      ORDER BY d.next_attempt_at,d.created_at,d.id LIMIT ?
+    `).all(timestamp,Math.max(1,Math.min(50,Math.trunc(limit)))) as Row[];
     const claim = this.db.prepare(`
       UPDATE a2a_push_deliveries SET status = 'delivering', updated_at = ?
       WHERE id = ? AND status = 'pending'
@@ -7788,19 +7853,36 @@ export class AgatStore {
       authorization: string | null;
       payload: Record<string, unknown>;
       attempts: number;
+      check: () => void;
+      dispatch: (send: () => void) => void;
     }> = [];
-    for (const row of rows) {
-      if (Number(claim.run(timestamp, String(row.id)).changes) !== 1) continue;
-      const config = decryptJson(row.callback_blob, this.credentialsKey) as A2ANormalizedPushConfig;
-      result.push({
-        deliveryId: String(row.id),
-        taskId: String(row.task_id),
-        url: config.url,
-        authorization: config.authentication ? `${config.authentication.scheme} ${config.authentication.credentials}` : null,
-        payload: decryptJson(row.payload_blob, this.credentialsKey) as Record<string, unknown>,
-        attempts: Number(row.attempts),
-      });
-    }
+    if (!rows.length) return result;
+    this.guardedWrite(() => {
+      for (const row of rows) {
+        if (Number(claim.run(timestamp, String(row.id)).changes) !== 1) continue;
+        try {
+          this.checkA2APush(row);
+          const config = decryptJson(row.callback_blob, this.credentialsKey) as A2ANormalizedPushConfig;
+          result.push({
+            deliveryId: String(row.id),
+            taskId: String(row.task_id),
+            url: config.url,
+            authorization: config.authentication ? `${config.authentication.scheme} ${config.authentication.credentials}` : null,
+            payload: decryptJson(row.payload_blob, this.credentialsKey) as Record<string, unknown>,
+            attempts: Number(row.attempts),
+            check: () => this.checkA2APush(row),
+            // Hold the shared locks only through synchronous handoff to HTTP.
+            // DNS, connection setup and response handling stay outside.
+            dispatch: send => this.guardedWrite(() => {
+              this.checkA2APush(row,true);
+              send();
+            }, "read_committed"),
+          });
+        } catch {
+          this.completeA2APushDelivery(String(row.id), "Не удалось подтвердить уведомление A2A");
+        }
+      }
+    }, "read_committed");
     return result;
   }
 
