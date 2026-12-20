@@ -44,6 +44,7 @@ import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointW
 import type { TeamTerms } from "./team-delegation.js";
 import { databaseTimeMs, type SyncDatabase } from "./sync-database.js";
 import { deliverArtifactDeletes } from "./artifact-deletions.js";
+import { POSTGRES_CELL_MARKER, validatePostgresCell } from "./postgres-cell.js";
 import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit, mcpStartWindow } from "./mcp-start-limit.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -1588,6 +1589,9 @@ export interface StoreOptions {
   postgresSchemaMode?: "migration" | "runtime";
   postgresRuntimeRole?: string;
   schemaOnly?: boolean;
+  // Validate an activated cell during offline schema admission without
+  // creating a bucket client or accepting S3 credentials in the migrator.
+  schemaOnlyS3Bucket?: string;
   requirePostgresAdmission?: boolean;
   coordinatorInstanceId?: string;
   region?: string;
@@ -1760,7 +1764,14 @@ export class AgatStore {
     this.artifactObjectPrefix = options.artifactS3
       ? normalizeArtifactObjectPrefix(options.artifactS3.prefix)
       : "agat";
-    this.artifactObjectBucket = options.artifactS3?.bucket ?? "";
+    const admissionBucket = options.schemaOnlyS3Bucket;
+    if (admissionBucket !== undefined && (!this.schemaOnly || this.postgresSchemaMode !== "runtime"
+      || this.stateStoreDriver !== "postgresql" || this.artifactStoreDriver !== "s3"
+      || !options.regionLossDrActivationId?.trim() || options.artifactS3 || options.artifactObjectStore
+      || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(admissionBucket) || admissionBucket.includes(".."))) {
+      throw new Error("Проверка имени корзины без клиента S3 допустима только при допуске восстановленной схемы");
+    }
+    this.artifactObjectBucket = options.artifactS3?.bucket ?? admissionBucket ?? "";
     this.artifactRequireVersioning = options.artifactS3?.requireVersioning ?? false;
     this.artifactObjectLockMode = options.artifactS3?.objectLockMode ?? "none";
     this.artifactObjectStore = options.artifactObjectStore ?? null;
@@ -1770,7 +1781,7 @@ export class AgatStore {
     if (this.artifactStoreDriver === "postgresql" && this.stateStoreDriver !== "postgresql") {
       throw new Error("PostgreSQL Artifact Store требует PostgreSQL state store");
     }
-    if (this.artifactStoreDriver === "s3") {
+    if (this.artifactStoreDriver === "s3" && admissionBucket === undefined) {
       if (this.stateStoreDriver !== "postgresql" || !options.artifactS3) {
         throw new Error("S3 Artifact Store требует PostgreSQL state store и S3 configuration");
       }
@@ -1880,7 +1891,7 @@ export class AgatStore {
         this.configure();
         this.migrateSqlite();
       }
-      if (this.artifactStoreDriver === "s3" && !this.artifactObjectStore) {
+      if (this.artifactStoreDriver === "s3" && admissionBucket === undefined && !this.artifactObjectStore) {
         this.artifactObjectStore = new S3ArtifactObjectStoreSync(options.artifactS3!);
       }
       if (this.schemaOnly) return;
@@ -4091,44 +4102,13 @@ export class AgatStore {
   }
 
   private validatePostgresCellRuntime(): void {
-    const marker = this.db.prepare(`
-      SELECT c.active_region, c.residency_domain, c.write_epoch, c.activation_id,
-        a.status AS activation_status, a.target_region, a.residency_domain AS activation_residency_domain,
-        a.write_epoch AS activation_write_epoch, a.target_bucket
-      FROM agat_cell_runtime c
-      LEFT JOIN region_loss_dr_activations a ON a.id = c.activation_id
-      WHERE c.id = 'current'
-    `).get() as Row | undefined;
-    if (!marker) throw new Error("PostgreSQL cell runtime marker отсутствует");
-    if (marker.active_region !== this.region || marker.residency_domain !== this.residencyDomain) {
-      throw new Error("PostgreSQL cell runtime marker не совпадает с configured region/residency");
-    }
-    const writeEpoch = Number(marker.write_epoch);
-    if (writeEpoch !== this.regionLossDrWriteEpoch) {
-      throw new Error("PostgreSQL cell write epoch не совпадает с configured region-loss DR epoch");
-    }
-    const activationId = typeof marker.activation_id === "string" ? marker.activation_id : "";
-    if (!activationId) {
-      if (this.regionLossDrActivationId || writeEpoch !== 1) {
-        throw new Error("Primary cell marker не допускает region-loss DR activation config");
-      }
-      return;
-    }
-    if (!this.regionLossDrActivationId || activationId !== this.regionLossDrActivationId) {
-      throw new Error("Region-loss recovered cell требует exact activation ID");
-    }
-    if (marker.activation_status !== "active"
-      || marker.target_region !== this.region
-      || marker.activation_residency_domain !== this.residencyDomain
-      || Number(marker.activation_write_epoch) !== writeEpoch) {
-      throw new Error("Region-loss DR activation marker повреждён или superseded");
-    }
-    if (this.artifactStoreDriver !== "s3") {
-      throw new Error("Recovered cell требует S3 Artifact Store из DR activation");
-    }
-    if (marker.target_bucket !== this.artifactObjectBucket) {
-      throw new Error("Recovered cell настроена на object bucket, не совпадающий с DR activation");
-    }
+    validatePostgresCell(this.db.prepare(POSTGRES_CELL_MARKER).get(), {
+      region: this.region,
+      residencyDomain: this.residencyDomain,
+      regionLossDrWriteEpoch: this.regionLossDrWriteEpoch,
+      regionLossDrActivationId: this.regionLossDrActivationId,
+      recoveryBucket: this.artifactStoreDriver === "s3" ? this.artifactObjectBucket : null,
+    });
   }
 
   private installPostgresTenantPolicies(): void {

@@ -10,6 +10,7 @@ import pg from "pg";
 import { AgatStore, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
 import type { ArtifactObjectStore } from "../src/artifact-object-store.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
+import { REGION_LOSS_LOCK_ID } from "../src/postgres-cell.js";
 import {
   applyRegionLossActivation,
   buildRegionLossActivationPlan,
@@ -49,6 +50,79 @@ function databaseOptions(applicationName: string) {
     statementTimeoutMs: 30_000,
     sslMode: "disable" as const,
   };
+}
+
+async function checkReadmission(plan: ReturnType<typeof buildRegionLossActivationPlan>) {
+  const reader = new pg.Client({ connectionString: runtimeUrl, ssl: false });
+  await reader.connect();
+  try {
+    const recovery = {
+      AGAT_REGION: "eu-central-1",
+      AGAT_RESIDENCY_DOMAIN: "eu",
+      AGAT_REGION_LOSS_DR_ACTIVATION_ID: plan.activationId,
+      AGAT_REGION_LOSS_DR_WRITE_EPOCH: String(plan.targetWriteEpoch),
+      AGAT_ARTIFACT_STORE_DRIVER: "s3",
+      AGAT_ARTIFACT_S3_BUCKET: plan.targetBucket,
+    };
+    const admission = async () => (await reader.query(
+      "SELECT applied_at, admission_checked_at, admission_status, admission_report_sha256, manifest_sha256 FROM agat_schema_migrations WHERE version = $1",
+      [POSTGRES_SCHEMA_VERSION],
+    )).rows[0];
+    const before = await admission();
+    assert.equal(before.admission_status, "passed");
+    const saved = process.env;
+    try {
+      const rejected = async (overrides: NodeJS.ProcessEnv, reason: RegExp) => {
+        process.env = { ...saved, ...recovery, ...overrides };
+        await assert.rejects(migratePostgresSchemaAndAdmit(), reason);
+        assert.deepEqual(await admission(), before);
+      };
+      await rejected({ AGAT_REGION: "eu-west-1" }, /cell runtime marker/);
+      await rejected({ AGAT_RESIDENCY_DOMAIN: "other" }, /cell runtime marker/);
+      await rejected({ AGAT_REGION_LOSS_DR_ACTIVATION_ID: "wrong" }, /exact activation ID/);
+      await rejected({ AGAT_REGION_LOSS_DR_WRITE_EPOCH: "1" }, /write epoch/);
+      await rejected({ AGAT_ARTIFACT_STORE_DRIVER: "postgresql" }, /S3 Artifact Store/);
+      await rejected({ AGAT_ARTIFACT_S3_BUCKET: "" }, /S3 Artifact Store/);
+      await rejected({ AGAT_ARTIFACT_S3_BUCKET: "agat-eu-primary" }, /object bucket/);
+      const primary = { AGAT_REGION_LOSS_DR_ACTIVATION_ID: "", AGAT_REGION_LOSS_DR_WRITE_EPOCH: "1" };
+      // Only this disposable fixture uses the migration connection to
+      // simulate an incomplete restore. No DDL should run in admission.
+      const fixture = new pg.Client({ connectionString: migrationUrl, ssl: false });
+      await fixture.connect();
+      try {
+        await fixture.query("ALTER TABLE agat_cell_runtime RENAME TO old_cell_runtime");
+        try {
+          await rejected(primary, /marker или журнал отсутствует/);
+          await fixture.query("ALTER TABLE region_loss_dr_activations RENAME TO old_dr_activations");
+          try {
+            await rejected(primary, /marker и журнал отсутствуют/);
+          } finally { await fixture.query("ALTER TABLE old_dr_activations RENAME TO region_loss_dr_activations"); }
+        } finally { await fixture.query("ALTER TABLE old_cell_runtime RENAME TO agat_cell_runtime"); }
+        await fixture.query("UPDATE agat_cell_runtime SET activation_id = NULL, write_epoch = 1 WHERE id = 'current'");
+        try {
+          await rejected(primary, /Primary cell marker/);
+        } finally {
+          await fixture.query("UPDATE agat_cell_runtime SET activation_id = $1, write_epoch = $2 WHERE id = 'current'",
+            [plan.activationId, plan.targetWriteEpoch]);
+        }
+      } finally { await fixture.end(); }
+      await reader.query("SELECT pg_advisory_lock($1)", [REGION_LOSS_LOCK_ID]);
+      try {
+        await rejected({}, /во время region-loss DR activation/);
+      } finally { await reader.query("SELECT pg_advisory_unlock($1)", [REGION_LOSS_LOCK_ID]); }
+
+      process.env = { ...saved, ...recovery, AGAT_ARTIFACT_STORE_DRIVER: " S3 " };
+      delete process.env.AGAT_ARTIFACT_S3_ENDPOINT;
+      const admitted = await migratePostgresSchemaAndAdmit();
+      assert.equal(admitted.schemaVersion, POSTGRES_SCHEMA_VERSION);
+      const after = await admission();
+      assert.equal(after.admission_status, "passed");
+      assert.equal(after.admission_report_sha256, admitted.admissionReportSha256);
+      assert.notEqual(after.admission_checked_at, before.admission_checked_at);
+      assert.equal(after.manifest_sha256, before.manifest_sha256);
+      assert.equal((await verifyRegionLossActivation(reader, plan)).success, true);
+    } finally { process.env = saved; }
+  } finally { await reader.end(); }
 }
 
 describe("region-loss DR PostgreSQL activation", { skip: !enabled }, () => {
@@ -132,6 +206,7 @@ describe("region-loss DR PostgreSQL activation", { skip: !enabled }, () => {
       runWithPostgresSystemScope(() => source.close());
     }
 
+    let targetPlan: ReturnType<typeof buildRegionLossActivationPlan>;
     const migration = new pg.Client({ connectionString: migrationUrl, ssl: false });
     await migration.connect();
     const evidenceKey = Buffer.alloc(32, 9);
@@ -198,16 +273,31 @@ describe("region-loss DR PostgreSQL activation", { skip: !enabled }, () => {
       )));
       const evidenceEnvelope = sealPostgresEvidence("region-loss-provider-evidence", evidence, evidenceKey);
       const plan = buildRegionLossActivationPlan(policy, evidenceEnvelope, snapshot, baseMs);
+      targetPlan = plan;
       const planEnvelope = sealPostgresEvidence("region-loss-activation-plan", plan, evidenceKey);
-      const activated = await applyRegionLossActivation(
-        migration,
-        policy,
-        evidenceEnvelope,
-        planEnvelope,
-        "incident-commander",
-        "agat-eu-recovery",
-        baseMs,
+      const activate = () => applyRegionLossActivation(
+        migration, policy, evidenceEnvelope, planEnvelope, "incident-commander", "agat-eu-recovery", baseMs,
       );
+      const gate = new pg.Client({ connectionString: runtimeUrl, ssl: false });
+      await gate.connect();
+      try {
+        await gate.query("SELECT pg_advisory_lock($1)", [REGION_LOSS_LOCK_ID]);
+        await migration.query("SET lock_timeout = '2s'");
+        await assert.rejects(activate(), /activation conflicts with schema migration/);
+      } finally {
+        await gate.end();
+        await migration.query("RESET lock_timeout");
+      }
+      await migration.query("UPDATE agat_schema_migrations SET admission_status = 'pending' WHERE version = $1",
+        [POSTGRES_SCHEMA_VERSION]);
+      try {
+        await assert.rejects(activate(), /requires current PostgreSQL schema admission/);
+        assert.deepEqual((await readRegionLossDatabaseSnapshot(migration)).cell, snapshot.cell);
+      } finally {
+        await migration.query("UPDATE agat_schema_migrations SET admission_status = 'passed' WHERE version = $1",
+          [POSTGRES_SCHEMA_VERSION]);
+      }
+      const activated = await activate();
       assert.equal(activated.success, true);
       assert.equal(activated.idempotent, false);
       const verified = await verifyRegionLossActivation(migration, plan);
@@ -280,6 +370,20 @@ describe("region-loss DR PostgreSQL activation", { skip: !enabled }, () => {
         regionLossDrWriteEpoch: plan.targetWriteEpoch,
         artifactStoreDriver: "postgresql",
       }), /S3 Artifact Store/);
+      const admissionOnly = {
+        stateStoreDriver: "postgresql" as const,
+        postgres: databaseOptions("schema-only"),
+        artifactStoreDriver: "s3" as const,
+        regionLossDrActivationId: plan.activationId,
+        regionLossDrWriteEpoch: plan.targetWriteEpoch,
+        schemaOnlyS3Bucket: plan.targetBucket,
+      };
+      // The offline check is never a substitute for a configured runtime
+      // and cannot use an object-store connection, even a custom adapter.
+      assert.throws(() => new AgatStore(":postgresql:", admissionOnly), /при допуске восстановленной схемы/);
+      assert.throws(() => new AgatStore(":postgresql:", {
+        ...admissionOnly, schemaOnly: true, artifactObjectStore: unusedObjectStore,
+      }), /при допуске восстановленной схемы/);
       const target = new AgatStore(":postgresql:", {
         stateStoreDriver: "postgresql",
         postgres: databaseOptions("target-runtime"),
@@ -312,6 +416,7 @@ describe("region-loss DR PostgreSQL activation", { skip: !enabled }, () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
 
+    await checkReadmission(targetPlan);
     const tenant = new pg.Client({ connectionString: tenantUrl, ssl: false });
     await tenant.connect();
     try {
