@@ -973,10 +973,15 @@
 .mcp-call__status--rejected,
 .mcp-call__status--expired { color: var(--danger); }
 
-.mcp-dialog { width: min(720px, calc(100vw - 32px)); }
+@media (min-width: 521px) {
+  .run-dialog.mcp-dialog { width: min(740px, calc(100vw - 32px)); }
+}
+.mcp-dialog .field, .mcp-sandbox-form { min-width: 0; }
+.mcp-sandbox-form .field-hint { overflow-wrap: anywhere; }
 .mcp-dialog__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .mcp-sandbox-form { display: grid; gap: 12px; padding: 12px; border: 1px solid rgb(36 120 129 / 28%); background: rgb(36 120 129 / 4%); }
-.mcp-sandbox-form__json { min-height: 84px; resize: vertical; font-family: var(--mono); font-size: 9px; line-height: 1.5; }
+.mcp-sandbox-form .field textarea.mcp-sandbox-form__json { min-height: 90px; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+.mcp-sandbox-form textarea[aria-invalid="true"] { border-color: var(--amber); }
 .mcp-sandbox-form__limits { grid-template-columns: repeat(3, 1fr); }
 .mcp-sandbox-form textarea { min-width: 0; width: 100%; resize: vertical; overflow-wrap: anywhere; }
 .mcp-review-definition { display: grid; gap: 8px; padding: 12px; color: var(--amber); background: rgb(147 99 19 / 6%); font-size: 12px; line-height: 1.5; }

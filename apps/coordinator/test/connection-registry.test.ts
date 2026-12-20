@@ -652,11 +652,13 @@ test("MCP registration, settings and tool-policy audit use the authenticated act
   // Neither the registration nor an edit may accept two versions of a hint.
   const invalidProfile = '{"sandbox":{"tool":{"annotations":{"readOnlyHint":false,"\\u0072eadOnlyHint":true}}}}';
   for (const path of ["","/"+created.id]) {
-    const result = await fetch(base+"/api/v1/mcp/servers"+path,{method:path?"PATCH":"POST",headers:{
-      "content-type":"application/json","x-agat-admin-token":adminToken,"x-agat-project-id":"default"},
-      body:invalidProfile});
-    assert.equal(result.status,400);
-    assert.match(await result.text(),/Некорректный JSON/);
+    for (const body of [invalidProfile, '{"sandbox":{"tool":{"outputSchema":{"minimum":1e-999}}}}',
+      '{"sandbox":{"tool":{"annotations":{"custom":{"id":9007199254740993}}}}}']) {
+      const result = await fetch(base+"/api/v1/mcp/servers"+path,{method:path?"PATCH":"POST",headers:{
+        "content-type":"application/json","x-agat-admin-token":adminToken,"x-agat-project-id":"default"}, body});
+      assert.equal(result.status,400);
+      assert.match(await result.text(),/Некорректный JSON/);
+    }
   }
   assert.equal(store.listMcpServers().length,1);
   assert.equal(store.listMcpServers()[0]!.settingsRevision,created.settingsRevision);
