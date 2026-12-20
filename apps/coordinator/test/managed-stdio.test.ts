@@ -224,7 +224,7 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
   assert.equal(connector.healthCheck, "stdio-probe");
   assert.equal(connector.cancelRunning, "request-stop");
   const fingerprint = connection().sandbox!.profileSha256;
-  assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
+  assert.equal(connection().catalog[0]?.verifiedStdioProfile, fingerprint);
   const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;
   for (const probe of [undefined, "legacy", "b".repeat(64)]) {
     assert.ok(allowed());
@@ -235,12 +235,12 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
     assert.deepEqual(connection().catalog, []);
     const servers = gateway.listServers("default");
     assert.equal(managedTools(servers).stdio, false);
-    assert.equal(servers[0].lastSyncAt, null);
-    assert.equal(servers[0].catalogExpiresAt, null);
+    assert.equal(servers[0]?.lastSyncAt, null);
+    assert.equal(servers[0]?.catalogExpiresAt, null);
     assert.deepEqual(store.updateMcpServer(id, { name: "Updated" })!.tools, []);
     await gateway.syncServer(id);
-    assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
-    assert.ok(store.listMcpServers()[0].lastSyncAt);
+    assert.equal(connection().catalog[0]?.verifiedStdioProfile, fingerprint);
+    assert.ok(store.listMcpServers()[0]?.lastSyncAt);
     assert.ok(allowed());
   }
   assert.equal(executions.length, 0);
@@ -276,7 +276,7 @@ test("an old STDIO profile cannot promote a truncated description even with an e
   store.db.prepare("UPDATE mcp_servers SET catalog_json = '[]', endpoint = ?, sandbox_blob = ?, sandbox_summary_json = ? WHERE id = ?")
     .run("sandbox://container/" + legacy.profileSha256, encryptCredential({ payload: JSON.stringify(legacy) }, "test-only"),
       JSON.stringify(sandboxSummary(legacy)), id);
-  assert.ok(store.listMcpServers()[0].requiresToolReview);
+  assert.ok(store.listMcpServers()[0]?.requiresToolReview);
   await assert.rejects(gateway.syncServer(id), /заново/);
   assert.ok(store.updateMcpServer(id, { name: "Legacy" })!.requiresToolReview);
   assert.throws(() => store.updateMcpServer(id, { sandbox: input.sandbox }), /подтвердите/);
@@ -284,5 +284,126 @@ test("an old STDIO profile cannot promote a truncated description even with an e
   assert.ok(!edited.requiresToolReview);
   assert.deepEqual(edited.tools, []);
   await gateway.syncServer(id);
-  assert.equal(store.getMcpServerConnection(id)!.catalog[0].description, input.sandbox!.tool.description);
+  assert.equal(store.getMcpServerConnection(id)!.catalog[0]?.description, input.sandbox!.tool.description);
+});
+
+// Produced by developer.workspace.snapshot_manifest and manifest_hash. Python sorts numeric-looking file names lexically.
+const snapshotSha256 = "c0fc237c9b02e83687ce436e765f01ae34728d4ecfbf7c53cdd12c85c655c0c7";
+const snapshot = {
+  contract: "agat.git-snapshot.v1", repository: "demo", baseCommit: commit, editable: ["demo.py"],
+  files: { "2": sha("two\n"), "10": sha("ten\n"), "demo.py": sha("a\n"), "test.py": sha("assert True\n") },
+  runner: {
+    version: "agat.python-test.v1", command: evidence.command, cwd: ".", environment: { LANG: "C.UTF-8" },
+    timeoutSeconds: 10, maxOutputBytes: 8192,
+  },
+};
+const versionedEvidence = { ...evidence, snapshot, snapshotSha256 };
+const versionedArgs = { ...args, snapshotSha256 };
+
+test("workspace receipt matches the Python snapshot including numeric file names and failed test outcomes", () => {
+  assert.deepEqual(checkedWorkspaceEvidence(textResult(versionedEvidence), versionedArgs), versionedEvidence);
+  const failure = { ...versionedEvidence, passed: false, exitCode: 1, stderr: "failed" };
+  assert.deepEqual(checkedWorkspaceEvidence(textResult(failure, true), versionedArgs), failure);
+  assert.deepEqual(checkedWorkspaceEvidence(textResult(evidence), args), evidence);
+  assert.throws(() => checkedWorkspaceEvidence(textResult(versionedEvidence), args));
+  assert.throws(() => checkedWorkspaceEvidence(textResult(evidence), versionedArgs));
+  assert.throws(() => checkedWorkspaceEvidence(textResult(versionedEvidence), { ...args, snapshotSha256: "f".repeat(64) }));
+  assert.equal(workspaceEvidence({ ...textResult(versionedEvidence), content: [{ type: "text",
+    text: '{"snapshotSha\\u003256":"stale",' + JSON.stringify(versionedEvidence).slice(1) }] }), null);
+});
+
+test("snapshot verification rejects drift of runner, files, edits and receipt metadata", () => {
+  const changed = (fields: object) => ({ ...snapshot, ...fields });
+  for (const update of [
+    { snapshot: undefined }, { snapshotSha256: undefined }, { snapshot: null }, { snapshotSha256: "a".repeat(64) },
+    { baseCommit: "f".repeat(40) }, { repository: "another" }, { command: [...evidence.command, "extra"] }, { cwd: "nested" },
+    { changes: { "demo.py": { ...evidence.changes["demo.py"], beforeSha256: sha("different\n") } } },
+    { changes: { "test.py": { beforeSha256: snapshot.files["test.py"], afterSha256: sha("other\n") } } },
+    { changes: { "2": { beforeSha256: snapshot.files["2"], afterSha256: sha("other\n") } } },
+    ...[changed({ files: { ...snapshot.files, "10": sha("different\n") } }), changed({ editable: ["2", "demo.py"] }),
+      changed({ files: { ...snapshot.files, "test.py/child": sha("x") } }), changed({ repository: "another" }),
+      changed({ runner: { ...snapshot.runner, timeoutSeconds: 20 } }), changed({ runner: { ...snapshot.runner, command: [] } }),
+      changed({ runner: { ...snapshot.runner, environment: { LANG: "C.UTF-8", EXTRA: "extra" } } }),
+    ].map(snapshot => ({ snapshot })),
+  ]) assert.equal(workspaceEvidence(textResult({ ...versionedEvidence, ...update })), null);
+});
+
+function versionedProfile() {
+  const input = profile();
+  input.sandbox!.tool.inputSchema = {
+    type: "object", additionalProperties: false, required: ["baseCommit", "edits", "snapshotSha256"],
+    properties: { baseCommit: { type: "string", const: commit }, snapshotSha256: { type: "string", const: snapshotSha256 },
+      edits: { type: "array" } },
+  };
+  return input;
+}
+
+test("approved snapshot is checked on completion and again when reading its stored receipt", async t => {
+  const { gateway, store, lease } = fixture(t, () => textResult(versionedEvidence));
+  const server = await gateway.createServer(versionedProfile(), "default");
+  const request = { ...lease(), arguments: versionedArgs };
+  const pending = await gateway.callLeaseTool(request);
+  assert.equal(pending.status, "waiting_approval");
+  const completed = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(completed.status, "completed");
+  gateway.updateServer(String(server.id), { enabled: false }, "default");
+  const read = () => store.developerWorkspaceEvidence(pending.callId, "default");
+  assert.deepEqual(read()?.evidence, versionedEvidence);
+  // A storage mismatch must not pair a valid result with a different approved input.
+  const payload = JSON.stringify({ ...versionedArgs, snapshotSha256: "e".repeat(64) });
+  store.db.prepare("UPDATE mcp_tool_calls SET arguments_blob = ? WHERE id = ?")
+    .run(encryptCredential({ payload }, "test-only"), pending.callId);
+  assert.throws(read, /патч/);
+});
+
+test("a versioned verifier cannot complete with an older receipt for the same commit", async t => {
+  const { gateway, store, lease } = fixture(t);
+  await gateway.createServer(versionedProfile(), "default");
+  const pending = await gateway.callLeaseTool({ ...lease(), arguments: versionedArgs });
+  assert.equal(pending.status, "waiting_approval");
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(result.status, "failed");
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+});
+
+test("an internally consistent fingerprint cannot authorize a different runner or conflicting paths", () => {
+  // Construct the object in lexical key order for this independent JSON fixture.
+  function report(command: string[], files: Record<string, string>) {
+    const manifest = {
+      baseCommit: commit, contract: snapshot.contract, editable: snapshot.editable, files, repository: "demo",
+      runner: { command, cwd: ".", environment: { LANG: "C.UTF-8" }, maxOutputBytes: 8192,
+        timeoutSeconds: 10, version: "agat.python-test.v1" },
+    };
+    return textResult({ ...evidence, command, snapshot: manifest, snapshotSha256: sha(JSON.stringify(manifest)) });
+  }
+  const files = { "demo.py": sha("a\n"), "test.py": sha("assert True\n") };
+  assert.ok(workspaceEvidence(report(evidence.command, files)));
+  assert.equal(workspaceEvidence(report([...evidence.command, "extra"], files)), null);
+  assert.equal(workspaceEvidence(report(evidence.command, { ...files, "test.py/child": sha("b\n") })), null);
+});
+
+test("malformed failed verification is neither a tool refusal nor a completed action", async t => {
+  const broken = textResult({ ...versionedEvidence, command: ["other"], exitCode: 1, passed: false }, true);
+  assert.throws(() => checkedWorkspaceEvidence(broken, versionedArgs), /результат тестов/);
+  assert.throws(() => checkedWorkspaceEvidence(textResult({}, true), versionedArgs));
+  const { gateway, store, lease } = fixture(t, () => broken);
+  await gateway.createServer(versionedProfile(), "default");
+  const pending = await gateway.callLeaseTool({ ...lease(), arguments: versionedArgs });
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(result.status, "failed");
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+});
+
+test("the runner may reject arguments without reporting that a test ran", async t => {
+  const refusal = (text: string) => ({ content: [{ type: "text", text }], isError: true });
+  const rejected = refusal("Workspace operation rejected. Check base, snapshotSha256, editable paths, hashes and limits.");
+  assert.equal(checkedWorkspaceEvidence(refusal("Workspace operation rejected. Check base, editable paths, hashes and limits."), args), null);
+  assert.equal(checkedWorkspaceEvidence(rejected, versionedArgs), null);
+  const { gateway, store, lease } = fixture(t, () => rejected);
+  await gateway.createServer(versionedProfile(), "default");
+  const pending = await gateway.callLeaseTool({ ...lease(), arguments: versionedArgs });
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.result, rejected);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });

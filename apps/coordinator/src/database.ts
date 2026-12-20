@@ -7326,8 +7326,7 @@ export class AgatStore {
         if (row.transport !== "container" || row.tool_name !== "verify" || row.sandbox_profile_sha256 !== envelope.workspaceProfile) {
           throw new Error("Изменился профиль проверки Git");
         }
-        if (!checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey))
-          && (result as {isError?: boolean} | null)?.isError !== true) throw new Error("Нет протокола проверки Git");
+        checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey));
       }
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
         `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });

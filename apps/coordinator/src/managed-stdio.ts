@@ -1,5 +1,7 @@
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
+import { parseStrictJsonText } from "./strict-json.js";
+import { validWorkspaceSnapshot } from "./workspace-snapshot.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
 import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
 
@@ -95,18 +97,27 @@ export async function executeBridge(
       !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
     throw new Error("Повреждённый результат MCP STDIO");
   }
-  if (isWorkspaceVerifier(profile) && !checkedWorkspaceEvidence(record, operation.args) && !record.isError) {
-    throw new Error("Не подтверждены commit и результат тестов");
-  }
+  if (isWorkspaceVerifier(profile)) checkedWorkspaceEvidence(record, operation.args);
   return result;
 }
 
+// Both generations of the pinned runner return a fixed plain-text refusal before a report exists.
+// A failing test still has a structured receipt and must pass every check.
+function workspaceRefusal(result: unknown): boolean {
+  const record = result as { isError?: unknown; content?: Array<{ type?: unknown; text?: unknown }> } | null;
+  const first = record?.content?.[0];
+  return record?.isError === true && Array.isArray(record.content) && record.content.length === 1 && first?.type === "text"
+    && (first.text === "Workspace operation rejected. Check base, editable paths, hashes and limits."
+      || first.text === "Workspace operation rejected. Check base, snapshotSha256, editable paths, hashes and limits.");
+}
+
 export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
+  if (workspaceRefusal(result)) return null;
   const data = workspaceEvidence(result);
-  if (!data || !args || typeof args !== "object") return null;
-  const { baseCommit, edits } = args as Record<string, unknown>;
+  if (!data || !args || typeof args !== "object") throw new Error("Не подтверждены commit и результат тестов");
+  const { baseCommit, edits, snapshotSha256 } = args as Record<string, unknown>;
   const changes = data.changes as Record<string, { beforeSha256: string; afterSha256: string }>;
-  if (data.baseCommit !== baseCommit || !Array.isArray(edits) || !edits.length || edits.length > 8
+  if (data.baseCommit !== baseCommit || data.snapshotSha256 !== snapshotSha256 || !Array.isArray(edits) || !edits.length || edits.length > 8
     || edits.length !== Object.keys(changes).length || new Set(edits.map(e => e?.path)).size !== edits.length
     || !edits.every(edit => typeof edit?.text === "string" && typeof edit.path === "string"
       && Object.hasOwn(changes, edit.path) && typeof edit.beforeSha256 === "string" && /^[a-f0-9]{64}$/.test(edit.beforeSha256)
@@ -120,9 +131,9 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
 export function workspaceEvidence(result: unknown): Record<string, unknown> | null {
   const record = result as { isError?: boolean; content?: Array<{type?: string; text?: string}> } | null;
   const first = record?.content?.[0];
-  if (first?.type !== "text" || !first.text || record?.content?.length !== 1) return null;
+  if (first?.type !== "text" || typeof first.text !== "string" || record?.content?.length !== 1) return null;
   let data: Record<string, unknown>;
-  try { data = JSON.parse(first.text); } catch { return null; }
+  try { data = parseStrictJsonText(first.text, "round-trip") as Record<string, unknown>; } catch { return null; }
   if (data?.contract !== "agat.git-workspace.v1" || data.operation !== "verify" ||
       typeof data.baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.baseCommit) ||
       typeof data.patch !== "string" || !data.patch.startsWith("--- a/") ||
@@ -132,6 +143,6 @@ export function workspaceEvidence(result: unknown): Record<string, unknown> | nu
       typeof data.stdout !== "string" || typeof data.stderr !== "string" ||
       !Number.isInteger(data.exitCode) || typeof data.timedOut !== "boolean" || typeof data.truncated !== "boolean" ||
       typeof data.passed !== "boolean" || record.isError !== !data.passed ||
-      data.passed !== (data.exitCode === 0 && !data.timedOut && !data.truncated)) return null;
+      data.passed !== (data.exitCode === 0 && !data.timedOut && !data.truncated) || !validWorkspaceSnapshot(data)) return null;
   return data;
 }
