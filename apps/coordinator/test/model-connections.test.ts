@@ -309,6 +309,7 @@ test("approval is bound to the complete set of current external recipients befor
   const run = launch(store, ids, "hello", [pinned(rotated), pinned(a)]);
   const row = store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(run.id);
   const approval = JSON.parse(String(row?.targets_json));
+  assert.equal(approval.version,2);
   assert.deepEqual(approval.targets, [pinned(a), pinned(rotated)]);
   assert.equal(approval.sources.length,2);
   assert.ok(approval.sources.every((s:string)=>/^[0-9a-f]{64}$/.test(s)));
@@ -436,7 +437,7 @@ test("a loopback model cannot acquire an external per-token price", t=>{
   assert.equal(store.modelConnections.resolve("default",pinned(c)).revision,1);
 });
 
-for (const change of ["string","nested","duplicate","invalid","truncated","missing","legacy","extra","no sources"]) {
+for (const change of ["string","nested","duplicate","invalid","truncated","missing","legacy","source only","extra","no sources"]) {
   test("a stored recipient approval must be a set of pinned references: " + change, async t => {
     const store = new AgatStore(":memory:",cloudOptions);
     t.after(() => store.close());
@@ -453,6 +454,7 @@ for (const change of ["string","nested","duplicate","invalid","truncated","missi
       : change === "invalid" ? [ref, c.reference] : [ref];
     const raw = change === "truncated" ? String(record.targets_json).slice(0,-1)
       : change === "legacy" ? JSON.stringify([ref])
+      : change === "source only" ? JSON.stringify({...grant,version:1})
       : change === "extra" ? JSON.stringify({...grant,unexpected:true})
       : change === "no sources" ? JSON.stringify({...grant,sources:[]}) : JSON.stringify({...grant,targets});
     store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(raw,run.id);
@@ -578,6 +580,13 @@ test("real previous results cannot authorize a different task in a sequential ru
   const external=store.modelConnections.create("default",remote,"admin");
   const run=launch(store,[create(store,local.reference),create(store,external.reference,"Editor")],"Public task",[pinned(external)]);
   store.completeLease(EXECUTOR,store.leaseServerModel()!.leaseId,"Prior output");
+  assert.equal(store.leaseServerModel(),null);
+  const next=String(store.db.prepare("SELECT id FROM stages WHERE run_id=? AND position=1").get(run.id)?.id);
+  store.db.prepare("UPDATE stages SET stage_input='Other task' WHERE id=?").run(next);
+  assert.throws(()=>store.reviewModelStage(next,"default","operator"),/Проверьте данные/);
+  store.db.prepare("UPDATE stages SET stage_input=NULL WHERE id=?").run(next);
+  const {reviewSha256}=store.reviewModelStage(next,"default","operator");
+  store.decideApproval(next,true,"default",undefined,{actor:"operator",reviewSha256});
   store.db.prepare("UPDATE stages SET stage_input='Other task' WHERE run_id=? AND position=1").run(run.id);
   const lease=store.leaseServerModel()!;
   assert.equal(lease.run.input,"Other task");

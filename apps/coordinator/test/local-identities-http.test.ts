@@ -148,6 +148,12 @@ test("service principals cannot enter UI, impersonate users, expand scopes or pe
   assert.equal((await f.api("/auth/principals", service.token, "alpha", "POST", { username: "root", kind: "user", roles: ["admin"], projectIds: ["*"] })).status, 403);
   assert.equal((await f.api("/approvals/unknown", service.token, "alpha", "POST", { decision: "approve", subject: f.owner.principal.subject })).status, 403);
   const readOnly = f.issue(f.principals[0]!, { scopes: ["read"] });
+  const review = "/approvals/unknown/model-review";
+  const approvalOnly = f.issue(f.principals[0]!, { scopes:["approve"] });
+  for (const key of [service,readOnly,approvalOnly]) {
+    assert.equal((await f.api(review,key.token,"alpha","POST",{})).status,403);
+  }
+  assert.equal((await f.api(review,f.keys[0]!.token,"alpha","POST",{})).status,409);
   assert.equal((await f.api("/overview", readOnly.token, "alpha")).status, 200);
   assert.equal((await f.api("/runs", readOnly.token, "alpha", "POST", { name: "Forbidden", input: "x", agentIds: [f.agents[0]!.id] })).status, 403);
   assert.equal((await f.api("/credentials", readOnly.token, "alpha", "POST", { name: "Forbidden", type: "api_key", data: { apiKey: "x" } })).status, 403);

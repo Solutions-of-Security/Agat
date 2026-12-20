@@ -22,7 +22,7 @@ import { currentLocalIdentity, identityAudit } from "./local-identity-context.js
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
 import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
-import { modelLeaseContext, modelStageInput } from "./model-approval.js";
+import { modelLeaseContext, modelStageInput, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -13687,15 +13687,16 @@ export class AgatStore {
           return row && isBinding(row.model) ? [{id,systemPrompt:String(row.system_prompt),model:row.model}] : [];
         });
         if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
-        this.modelConnections.approve(project,runId,refs,input.publicModelContext,runInput);
+        const external = this.modelConnections.approve(project,runId,refs,input.publicModelContext,runInput);
         const insertStage = this.db.prepare(`
           INSERT INTO stages(
             id, run_id, agent_id, position, status, requires_approval,
-            agent_snapshot_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            agent_snapshot_json, activity_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         requestedAgentIds.forEach((agentId, index) => {
           const isLast = index === requestedAgentIds.length - 1;
+          const review = index > 0 && external.has(agentId);
           const agentRow = selectedAgentRows.get(agentId);
           if (!agentRow) throw new Error("Не удалось зафиксировать конфигурацию агента");
           insertStage.run(
@@ -13704,8 +13705,9 @@ export class AgatStore {
             agentId,
             index,
             index === 0 ? (initiallyAwaitingApproval ? "waiting_approval" : "queued") : "pending",
-            approvalRequired && isLast ? 1 : 0,
+            review || (approvalRequired && isLast) ? 1 : 0,
             JSON.stringify(this.captureAgentSnapshot(agentRow, "run_creation", project, timestamp)),
+            review ? JSON.stringify({modelReviewRequired:true}) : null,
             timestamp,
             timestamp,
           );
@@ -15109,7 +15111,12 @@ export class AgatStore {
       } : undefined;
       const leaseId = randomUUID();
       const context = this.checkpointContextRows(String(candidate.run_id), Number(candidate.position));
-      const contextSnapshot = this.agentContext(protectedState || sanitization ? [] : context);
+      // A parallel branch may finish after the operator has inspected the
+      // request. Never append its output to an already approved context.
+      const approvedPositions = (rawActivity.modelGrant as ModelGrant | undefined)?.positions;
+      const include = serverModel && Array.isArray(approvedPositions) ? new Set(approvedPositions) : null;
+      const contextSnapshot = this.agentContext(protectedState || sanitization ? []
+        : include ? context.filter(row=>include.has(Number(row.position))) : context);
       const timestamp = nowIso();
       let checkpoint: LeasePayload["checkpoint"];
       let team: TeamTerms | undefined;
@@ -16202,9 +16209,56 @@ export class AgatStore {
     return result;
   }
 
-  decideApproval(stageId: string, approved: boolean, projectId = "default", formData?: unknown): string | null {
+  reviewModelStage(stageId: string, projectId: string, actor: string, formData?: unknown) {
+    const project = this.requireProject(projectId);
+    return this.readSnapshot("Model approval", () => {
+      const stage = this.db.prepare(`SELECT s.*,r.input AS run_input FROM stages s JOIN runs r ON r.id=s.run_id
+        WHERE s.id=? AND s.stage_kind='agent' AND s.status='waiting_approval' AND r.project_id=?`).get(stageId,project);
+      if (!stage) throw new ApprovalConflict("Не найден ожидающий решения этап");
+      return this.prepareModelReview(stage,project,actor,formData).review;
+    });
+  }
+
+  private prepareModelReview(stage: Record<string,unknown>, project: string, actor: string, formData: unknown) {
+    const activity = parseJson<{modelReviewRequired?:boolean; modelInputSha256?:string; form?:ProcessApprovalForm}>(stage.activity_json,{});
+    const agent = parseAgentSnapshot(stage.agent_snapshot_json);
+    const runId = String(stage.run_id), stageId = String(stage.id);
+    const assigned = typeof stage.stage_input === "string" ? stage.stage_input : null;
+    if (!actor || !activity.modelReviewRequired || stage.stage_kind !== "agent" || !agent || !isBinding(agent.model)
+        || agent.id !== stage.agent_id || agent.runtime !== "single"
+        || (!stage.process_node_id && assigned !== null && assigned !== stage.run_input)
+        || (stage.process_node_id && activity.modelInputSha256 !== modelStageInput(stageId,assigned)))
+      throw new ApprovalConflict("Проверьте данные ожидающего решения этапа");
+    const values = validateProcessFormData(activity.form,formData);
+    const base = assigned ?? String(stage.run_input);
+    const input = activity.form ? processFormOutput(base,values) : base;
+    const context = this.processSanitizationState(runId) ? [] : this.checkpointContextRows(runId,Number(stage.position));
+    return this.modelConnections.reviewStage(project,runId,stageId,actor,
+      {id:agent.id,systemPrompt:agent.systemPrompt,model:agent.model},input,
+      this.agentContext(context),context.map(row=>Number(row.position)),activity.form ? values : null);
+  }
+
+  decideApproval(stageId: string, approved: boolean, projectId = "default", formData?: unknown,
+    confirmation?: ModelConfirmation): string | null {
     const project = this.requireProject(projectId);
     return this.transaction(() => {
+      if (this.stateStoreDriver === "postgresql") {
+        // Claims and completions lock a sibling stage before updating the
+        // run or process. Rejections can cancel all such siblings. Take only
+        // this run's active stages first, without waiting on another writer.
+        const guard = this.db.prepare(`WITH active AS MATERIALIZED (
+          SELECT s.id,s.status FROM stages s JOIN stages pending ON pending.run_id=s.run_id
+          JOIN runs r ON r.id=s.run_id
+          WHERE pending.id=? AND pending.status='waiting_approval' AND r.project_id=?
+            AND s.status IN ('pending','queued','running','waiting_approval','waiting_external')
+        ), held AS (
+          SELECT s.id FROM stages s JOIN active ON active.id=s.id AND active.status=s.status
+          ORDER BY s.id FOR UPDATE OF s SKIP LOCKED
+        )
+        SELECT (SELECT COUNT(*) FROM active) AS requested, (SELECT COUNT(*) FROM held) AS acquired`).get(stageId,project);
+        if (!guard || Number(guard.requested) !== Number(guard.acquired))
+          throw new ApprovalConflict("Состояние этапов обновляется. Повторите проверку");
+      }
       const stage = this.db
         .prepare(`
           SELECT s.*, r.input AS run_input FROM stages s JOIN runs r ON r.id = s.run_id
@@ -16213,11 +16267,20 @@ export class AgatStore {
         `)
         .get(stageId, project) as Row | undefined;
       if (!stage) throw new ApprovalConflict("Запрос подтверждения не найден");
-      const processInstance = this.db.prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
+      // A sibling's completion locks the instance before updating its run.
+      // Acquire the same lock here before either row is modified.
+      const processInstance = this.db.prepare(`SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?
+        ${this.stateStoreDriver === "postgresql" ? "FOR NO KEY UPDATE SKIP LOCKED" : ""}`)
         .get(String(stage.run_id)) as Row | undefined;
+      // Cancellation can already own the instance and need these stages.
+      // A skipped instance must not be treated as a plain sequential run.
+      if (!processInstance && this.stateStoreDriver === "postgresql"
+          && this.db.prepare("SELECT id FROM process_instances WHERE run_id=?").get(String(stage.run_id)))
+        throw new ApprovalConflict("Состояние процесса обновляется. Повторите проверку");
       const timestamp = nowIso();
       if (approved) {
-        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown; modelInputSha256?: string }>(stage.activity_json, {});
+        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown; modelInputSha256?: string;
+          modelReviewRequired?: boolean; modelGrant?: ModelGrant }>(stage.activity_json, {});
         if (activity.modelInputSha256 !== undefined
             && activity.modelInputSha256 !== modelStageInput(stageId,typeof stage.stage_input === "string" ? stage.stage_input : null))
           throw new ApprovalConflict("Входные данные этапа изменились");
@@ -16225,9 +16288,15 @@ export class AgatStore {
         const output = activity.form
           ? processFormOutput(typeof stage.stage_input === "string" ? stage.stage_input : String(stage.run_input), values)
           : typeof stage.stage_input === "string" ? stage.stage_input : null;
-        if (activity.form) {
+        if (activity.modelReviewRequired || confirmation) {
+          if (!confirmation || !activity.modelReviewRequired) throw new ApprovalConflict("Сначала проверьте данные внешней передачи");
+          const {grant,review} = this.prepareModelReview(stage,project,confirmation.actor,formData);
+          if (review.reviewSha256 !== confirmation.reviewSha256) throw new ApprovalConflict("Данные передачи изменились. Повторите проверку");
+          activity.modelGrant = grant;
+        }
+        if (activity.form || activity.modelGrant) {
           this.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?")
-            .run(JSON.stringify({ ...activity, formData: values,
+            .run(JSON.stringify({ ...activity, ...(activity.form ? {formData: values} : {}),
               ...(activity.modelInputSha256 ? {modelInputSha256:modelStageInput(stageId,output)} : {}) }), stageId);
         }
         if (stage.stage_kind === "approval") {
@@ -16369,7 +16438,6 @@ export class AgatStore {
           COUNT(*) AS total_runs,
           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_runs,
           SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS active_runs,
-          SUM(CASE WHEN status = 'waiting_approval' THEN 1 ELSE 0 END) AS waiting_approvals,
           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_runs,
           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_runs
         FROM runs
@@ -16425,7 +16493,7 @@ export class AgatStore {
       counts: {
         queued: Number(runCounts.queued_runs),
         activeRuns: Number(runCounts.active_runs),
-        waitingApprovals: Number(runCounts.waiting_approvals) + mcpApprovals.length,
+        waitingApprovals: approvals.length + mcpApprovals.length,
         completedRuns: Number(runCounts.completed_runs),
         failedRuns: Number(runCounts.failed_runs),
         totalRuns: Number(runCounts.total_runs),
@@ -16450,9 +16518,10 @@ export class AgatStore {
       models,
       approvals: [
         ...approvals.map((row) => {
-          const activity = parseJson<{ form?: ProcessApprovalForm; mode?: string; message?: string }>(row.activity_json, {});
+          const activity = parseJson<{ form?: ProcessApprovalForm; mode?: string; message?: string; modelReviewRequired?:boolean }>(row.activity_json, {});
           return {
             kind: "stage",
+            ...(activity.modelReviewRequired ? { modelReviewRequired:true } : {}),
             expiresAt: null,
             stageId: row.stage_id,
             runId: row.run_id,
@@ -19768,15 +19837,17 @@ export class AgatStore {
         .position,
     );
     const timestamp = nowIso();
-    const requiresApproval = node.config.approvalRequired === true;
-    const status = requiresApproval ? "waiting_approval" : "queued";
     const stageId = randomUUID();
     const protectedRun = this.dataPolicies.get(runId);
+    let review = false;
     const effectiveAgent = processAgentForNode(agentRow, node);
     let snapshot: AgentExecutionSnapshot;
     try {
       snapshot = node.type === "agent" && protectedRun ? protectedRun.target
         : this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp);
+      if (isBinding(snapshot.model) && (position > 0 || lastOutput !== null || (node.config.approvalRequired && node.config.approvalForm))) {
+        review = !this.modelConnections.resolve(projectId,snapshot.model).local;
+      }
     } catch (error) {
       // A disabled model at the NEXT step must not roll back the previous
       // worker's completed output and schedule its side effects a second time.
@@ -19784,6 +19855,8 @@ export class AgatStore {
       this.failProcessInstance(instanceId, runId, `Подключение модели шага «${node.name}» недоступно. Проверьте версию и доступ.`);
       return;
     }
+    const requiresApproval = review || node.config.approvalRequired === true;
+    const status = requiresApproval ? "waiting_approval" : "queued";
     if (isBinding(snapshot.model) && (protectedRun || node.config.outputContract)) {
       this.failProcessInstance(instanceId, runId, protectedRun
         ? "Серверное подключение несовместимо с sensitive-v1" : SERVER_REPORT_CONSTRAINT);
@@ -19810,6 +19883,7 @@ export class AgatStore {
         JSON.stringify({
           ...(protectedRun ? { dataPhase: node.type === "data_classification" ? "classify" : "answer" } : {}),
           ...(isBinding(snapshot.model) ? { modelInputSha256:modelStageInput(stageId,lastOutput) } : {}),
+          ...(review ? {modelReviewRequired:true} : {}),
           ...(requiresApproval && node.config.approvalForm ? { form: node.config.approvalForm } : {}),
           ...(node.config.outputContract ? { businessOutputContract: businessOutputContractDescriptor(node.config.outputContract) } : {}),
           ...this.replayDecisionShadow(instanceId, runId, node, stageId, lastOutput),

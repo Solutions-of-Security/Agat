@@ -28,6 +28,7 @@ import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
+import { EXECUTOR } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
@@ -4626,6 +4627,90 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(a.modelConnections.transferPolicy(project),{enabled:true,revision:2,configurable:true});
         assert.equal(a.modelConnections.runOptions(project)[0]?.consentReference,ref+":policy:2");
         assert.equal(a.modelConnections.summary(project).audit.filter(r=>r.target==="policy:external-models").length,2);
+      });
+
+      const sequential=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        return a.createRun({name:"Review subsequent output",input:"Public question",approvalRequired:false,
+          agentIds:[writerId,writerId],publicModelContext:[ref+":policy:2"]},project);
+      });
+      const earlier=b.leaseServerModel()!;
+      assert.equal(earlier.run.id,sequential.id);
+      b.completeLease(EXECUTOR,earlier.leaseId,"Earlier result");
+      const stage=String(a.db.prepare("SELECT id FROM stages WHERE run_id=? AND position=1").get(sequential.id)?.id);
+      assert.equal(a.leaseServerModel(),null);
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const actor="operator";
+        const before=a.reviewModelStage(stage,project,actor);
+        assert.equal(before.historyCount,1);
+        b.db.prepare("UPDATE stages SET output='Corrected result' WHERE id=?").run(earlier.stage.id);
+        assert.throws(()=>b.decideApproval(stage,true,project,undefined,{actor,reviewSha256:before.reviewSha256}),/Данные передачи изменились/);
+        const current=b.reviewModelStage(stage,project,actor);
+        assert.notEqual(before.reviewSha256,current.reviewSha256);
+        a.decideApproval(stage,true,project,undefined,{actor,reviewSha256:current.reviewSha256});
+        assert.throws(()=>b.decideApproval(stage,true,project,undefined,{actor,reviewSha256:current.reviewSha256}),/не найден/);
+      });
+      const next=b.leaseServerModel()!;
+      assert.equal(next.stage.id,stage);
+      assert.equal(next.context[0]?.output,"Corrected result");
+      b.cancelRun(sequential.id,project);
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const position={x:0,y:0};
+        const parallel=a.createAgent({name:"Other",role:"Worker",model:"test-model",systemPrompt:"Local task"},project);
+        const nodes:import("../src/types.js").ProcessGraphNode[]=[
+          {id:"begin",type:"start",name:"Start",position,config:{}},
+          {id:"fork",type:"parallel_fork",name:"Fork",position,config:{}},
+          {id:"other",type:"agent",name:"Other",position,config:{agentId:String(parallel.id)}},
+          {id:"agent",type:"agent",name:"Agent",position,config:{agentId:writerId,approvalRequired:true,
+            approvalForm:{title:"Form",description:"Confirm",fields:[{id:"answer",label:"Answer",type:"text",required:true}]}}},
+          {id:"join",type:"parallel_join",name:"Join",position,config:{forkId:"fork"}},
+          {id:"end",type:"end",name:"End",position,config:{}},
+        ];
+        const edges=["begin fork","fork other","fork agent","other join","agent join","join end"].map((pair,i)=>{
+          const [source,target]=pair.split(" ");
+          return {id:"e"+i,source:source!,target:target!,branch:"default" as const};
+        });
+        const proc=String(a.createProcess({name:"Model review",graph:{nodes,edges}},project).id);
+        a.publishProcess(proc,project);
+        const instance=a.startProcess(proc,{input:"Summary",publicModelContext:[ref+":policy:2"]},project)!;
+        const run=String(instance.runId);
+        const decision=String(b.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(run)?.id);
+        const form={answer:"Ready"},actor="operator";
+        const {reviewSha256}=b.reviewModelStage(decision,project,actor,form);
+        const sibling=String(b.db.prepare("SELECT id FROM stages WHERE run_id=? AND process_node_id='other'").get(run)?.id);
+        b.atomic(()=>{
+          assert.ok(b.db.prepare("SELECT id FROM stages WHERE id=? FOR UPDATE").get(sibling));
+          assert.throws(()=>a.decideApproval(decision,true,project,form,{actor,reviewSha256}),/Состояние этапов обновляется/);
+          assert.throws(()=>a.decideApproval(decision,false,project),/Состояние этапов обновляется/);
+        });
+        b.atomic(()=>{
+          assert.ok(b.db.prepare("SELECT id FROM process_instances WHERE run_id=? FOR UPDATE").get(run));
+          assert.throws(()=>a.decideApproval(decision,true,project,form,{actor,reviewSha256}),/Состояние процесса обновляется/);
+          assert.throws(()=>a.decideApproval(decision,false,project),/Состояние процесса обновляется/);
+        });
+        assert.equal(b.reviewModelStage(decision,project,actor,form).reviewSha256,reviewSha256);
+        const available=()=>b.db.prepare("SELECT id FROM process_instances WHERE run_id=? FOR NO KEY UPDATE SKIP LOCKED").get(run);
+        assert.ok(available());
+        const original=a.db.prepare.bind(a.db);
+        let observed=false;
+        try {
+          a.db.prepare=sql=>{
+            if (!observed && /UPDATE runs SET status/i.test(sql)) {
+              // A second session must see the instance locked already when
+              // approval is about to write the run, as on sibling completion.
+              assert.equal(available(),undefined);
+              assert.equal(b.db.prepare("SELECT id FROM stages WHERE id=? FOR UPDATE SKIP LOCKED").get(sibling),undefined);
+              observed=true;
+            }
+            return original(sql);
+          };
+          a.decideApproval(decision,true,project,form,{actor,reviewSha256});
+        } finally { a.db.prepare=original; }
+        assert.equal(observed,true);
+        assert.ok(available());
+        b.cancelRun(run,project);
       });
     } finally {
       peer.closeAllConnections();

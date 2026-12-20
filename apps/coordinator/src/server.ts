@@ -403,6 +403,17 @@ function safeMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Неизвестная ошибка";
 }
 
+function modelReviewer(request: IncomingMessage, auth: AuthContext & {projectId:string},
+  provider: OidcVerifier | LocalIdentityProvider | null) {
+  if (provider instanceof LocalIdentityProvider) {
+    requireMatchingSession(request,auth,provider,"Сеанс изменился. Повторите проверку.");
+    provider.assertCurrent(auth,auth.projectId,"approve");
+    provider.assertCurrent(auth,auth.projectId,"read");
+    if (auth.principalKind !== "user") throw new HttpError(403,"Нужно решение пользователя");
+  }
+  return sha256Text(JSON.stringify([auth.projectId,auth.identitySource,auth.subject,auth.credentialId]));
+}
+
 function approvalDecision(value: unknown): ParsedApprovalDecision {
   try {
     return parseApprovalDecision(value);
@@ -3452,10 +3463,34 @@ export function createCoordinatorServer(
         return;
       }
 
+      const modelReviewId = routeParam(pathname, /^\/api\/v1\/approvals\/([^/]+)\/model-review$/);
+      if (request.method === "POST" && modelReviewId) {
+        const auth = await authorize(request,config,identityProvider,APPROVE_ROLES,true);
+        const data = await readJson<Record<string,unknown>>(request,JSON_LIMIT_BYTES,true);
+        if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some(key=>key!=="formData"))
+          throw new HttpError(400,"Проверьте состав полей формы");
+        const actor = modelReviewer(request,auth,identityProvider);
+        const review = store.reviewModelStage(modelReviewId,auth.projectId,actor,data.formData);
+        response.setHeader("cache-control","no-store");
+        response.setHeader("content-location",pathname);
+        response.setHeader("x-agat-project-id",auth.projectId);
+        json(response,200,review);
+        return;
+      }
+
       const approvalStageId = routeParam(pathname, /^\/api\/v1\/approvals\/([^/]+)$/);
       if (request.method === "POST" && approvalStageId) {
         const auth = await authorize(request, config, identityProvider, APPROVE_ROLES, true);
-        const body = approvalDecision(await readJson<unknown>(request));
+        const data = await readJson<Record<string,unknown>>(request,JSON_LIMIT_BYTES,true);
+        const reviewed = data && typeof data === "object" && ("request" in data || "modelReviewSha256" in data);
+        if (reviewed && (Object.keys(data).length !== 2 || !("request" in data)
+            || typeof data.modelReviewSha256 !== "string" || !/^[0-9a-f]{64}$/.test(data.modelReviewSha256)))
+          throw new HttpError(400,"Проверьте подтверждение передачи");
+        // A nested decision cannot be mistaken for an ordinary approval on an older replica.
+        const body = approvalDecision(reviewed ? data.request : data);
+        if (reviewed && body.decision !== "approve") throw new HttpError(400,"Для отказа подтверждение не нужно");
+        const confirmation = reviewed ? {actor:modelReviewer(request,auth,identityProvider),
+          reviewSha256:String(data.modelReviewSha256)} : undefined;
         const currentApproval = overviewApprovalItems(store, auth.projectId)
           .find((item) => approvalMatches(item, "stage", "stageId", approvalStageId));
         if (!currentApproval) throw new HttpError(404, "Согласование не найдено или уже обработано");
@@ -3464,7 +3499,7 @@ export function createCoordinatorServer(
           body.formData = validateProcessFormData(form, body.formData);
         }
         const processInstanceId = store.atomic(() => {
-          const instanceId = store.decideApproval(approvalStageId, body.decision === "approve", auth.projectId, body.formData);
+          const instanceId = store.decideApproval(approvalStageId, body.decision === "approve", auth.projectId, body.formData, confirmation);
           store.recordPlatformEvent(
             "approval.decision.recorded",
             body.decision === "reject" ? "Запрос отклонён оператором" : "Запрос согласован оператором",

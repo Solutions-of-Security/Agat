@@ -790,12 +790,30 @@ test("revising the fixed draft fee does not authorize an old approval",async t=>
   assert.deepEqual(summary.calls[0]?.details.reservation,{kind:"fixed",reservedMicros:80});
 });
 
+function pendingTransfer(store: AgatStore, runId: string) {
+  const approval = (store.getOverview("default").approvals as {runId:string;stageId:string;modelReviewRequired?:boolean}[])
+    .find(item=>item.runId===runId);
+  assert.equal(approval?.modelReviewRequired,true);
+  return approval!.stageId;
+}
+
+function confirmTransfer(store:AgatStore, stage:string, fields?:Record<string,string>) {
+  const actor="reviewer";
+  const review=store.reviewModelStage(stage,"default",actor,fields);
+  store.decideApproval(stage,true,"default",fields,{actor,reviewSha256:review.reviewSha256});
+  return review;
+}
+
 test("the next draft cannot reuse a run budget already charged for its first stage", async t => {
   const {registry, store, state, submit} = await paidDraft(t);
   registry.limits("default",{budgetMicros:5000,runMicros:99},"owner");
   state.mode="sync";
   const run=submit("Public",true);
   assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,1);
+  const review=confirmTransfer(store,pendingTransfer(store,run.id));
+  assert.equal(review.historyCount,1);
   assert.equal((await runServerModel(store))?.reason,"lease.failed");
   assert.equal(store.getRun(run.id)?.status,"failed");
   assert.equal(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run.id)?.message,
@@ -1162,8 +1180,8 @@ test("an updated A2A registration invalidates a queued model approval before car
   assert.equal(registry.summary("default").calls.length,0);
 });
 
-for (const parallel of [false,true]) test("a paid model uses the lease history after " +
-    (parallel ? "a parallel branch completes" : "process sanitization"),async t=>{
+for (const phase of ["sanitization","parallel before lease","parallel after send"]) test("a paid model uses the reviewed history: "+phase,async t=>{
+  const parallel=phase!=="sanitization";
   const {store,state,nodeId,writerId,reference}=await paidDraft(t);
   const node=(id:string,type:import("../src/types.js").ProcessGraphNode["type"],
     config:import("../src/types.js").ProcessGraphNode["config"]={})=>({id,name:id,type,config,position:{x:0,y:0}});
@@ -1180,11 +1198,21 @@ for (const parallel of [false,true]) test("a paid model uses the lease history a
   const id=String(store.createProcess({name:"Branch data",graph:{nodes,edges}}).id);
   store.publishProcess(id);
   const run=store.startProcess(id,{input:parallel?"Public input":"Анна Петрова: результат",publicModelContext:[reference]})!;
+  assert.equal(await runServerModel(store),null);
+  const overview=store.getOverview("default");
+  assert.equal((overview.counts as {waitingApprovals:number}).waitingApprovals,1);
+  const review=confirmTransfer(store,pendingTransfer(store,String(run.runId)));
+  assert.equal(state.sends,0);
+  assert.equal(review.historyCount,0);
+  assert.doesNotMatch(JSON.stringify(review),/Анна|Parallel output/);
   if (parallel) {
     store.updateScheduler("sequential",2);
     const other=store.leaseNext(nodeId)!;
     assert.equal(other.run.id,run.runId);
-    state.reply=(contextId)=>{
+    if (phase==="parallel before lease") {
+      store.completeLease(nodeId,other.leaseId,"Parallel output");
+      state.mode="sync";
+    } else state.reply=(contextId)=>{
       store.completeLease(nodeId,other.leaseId,"Parallel output");
       return JSON.stringify({message:{messageId:"answer",contextId,role:"ROLE_AGENT",parts:[{text:"OK"}]}});
     };
@@ -1194,6 +1222,12 @@ for (const parallel of [false,true]) test("a paid model uses the lease history a
   const payload=JSON.parse(state.payload).message.parts[0].text;
   assert.match(payload,parallel?/Public input/:/PERSON_001/);
   assert.doesNotMatch(payload,/Анна|Parallel output/);
+  assert.deepEqual(JSON.parse(payload).messages,review.messages);
+  if (parallel) {
+    const instance=store.db.prepare("SELECT last_output,status FROM process_instances WHERE id=?").get(String(run.id))!;
+    assert.equal(instance.status,"completed");
+    assert.deepEqual(JSON.parse(String(instance.last_output)).map((item:{output:string})=>item.output),["Parallel output","OK"]);
+  }
 });
 
 test("process approval verifies the queued input and binds completed form values for the paid draft",async t=>{
@@ -1221,10 +1255,112 @@ test("process approval verifies the queued input and binds completed form values
   store.decideApproval(changed,false);
   assert.equal(state.sends,0);
   const current=start();
-  store.decideApproval(current,true,"default",values);
+  assert.equal(await runServerModel(store),null);
+  assert.throws(()=>store.decideApproval(current,true,"default",values),/Сначала проверьте/);
+  const checked=store.reviewModelStage(current,"default","reviewer",values);
+  const consent={actor:"reviewer",reviewSha256:checked.reviewSha256};
+  assert.throws(()=>store.decideApproval(current,true,"default",{result:"Changed"},consent),/Данные передачи изменились/);
+  assert.throws(()=>store.decideApproval(current,true,"default",values,{...consent,actor:"other"}),/Данные передачи изменились/);
+  assert.equal(await runServerModel(store),null);
+  assert.equal(state.sends,0);
+  store.decideApproval(current,true,"default",values,consent);
   state.mode="sync";
   assert.equal((await runServerModel(store))?.reason,"lease.completed");
   const draft=JSON.parse(JSON.parse(state.payload).message.parts[0].text);
   assert.equal(state.sends,1);
+  assert.deepEqual(draft.messages,checked.messages);
   assert.deepEqual(JSON.parse(draft.messages[1].content),{input:"Current task",form:values});
 });
+
+async function pendingPaidStep(t:TestContext,output="Reviewed result") {
+  const fixture = await paidDraft(t);
+  const {store,nodeId,writerId,reference}=fixture;
+  const run=store.createRun({name:"Forward result",input:"Original question",approvalRequired:false,
+    agentIds:["collector",writerId],publicModelContext:[reference]});
+  const first=store.leaseNext(nodeId)!;
+  store.completeLease(nodeId,first.leaseId,output);
+  const stage=pendingTransfer(store,run.id);
+  assert.equal(store.leaseServerModel(),null);
+  return {...fixture,first: first.stage.id,stage,run};
+}
+
+test("HTTP review of a paid stage discloses the exact messages and only the bound decision enables dispatch",async t=>{
+  const {store,registry,stage,run,state}=await pendingPaidStep(t);
+  const adminToken="local-review-http-only";
+  const server=createCoordinatorServer({...loadConfig(),host:"127.0.0.1",port:0,serveWeb:false,adminToken,
+    authMode:"legacy",deploymentProfile:"single-user",oidcEnabled:false,a2aEnabled:true,a2aOutboundEnabled:true,
+    a2aAllowLoopbackOutbound:true,temporalEnabled:false,sandboxEnabled:false,localWorkerLauncherEnabled:false},store);
+  const path="/api/v1/approvals/"+stage;
+  const base=await listen(server)+path;
+  const post=(suffix:string,data:unknown,auth=true)=>fetch(base+suffix,{method:"POST",headers:{
+    "content-type":"application/json",...(auth?{"x-agat-admin-token":adminToken}:{})},body:JSON.stringify(data)});
+  try {
+    const route="/model-review";
+    const reads=state.cardReads;
+    assert.equal((await post(route,{},false)).status,401);
+    assert.equal((await post(route,{messages:[]})).status,400);
+    assert.equal((await post("",{decision:"approve"})).status,409);
+    const reply=await post(route,{});
+    assert.equal(reply.status,200);
+    assert.equal(reply.headers.get("content-location"),path+route);
+    assert.equal(reply.headers.get("cache-control"),"no-store");
+    assert.equal(reply.headers.get("x-agat-project-id"),"default");
+    const review=await reply.json() as import("../src/model-review-contract.js").ModelReview;
+    const {modelReviewContent}=await import("../src/model-review-contract.js");
+    assert.equal(review.reviewSha256,createHash("sha256").update(modelReviewContent(review)).digest("hex"));
+    assert.notEqual(review.reviewSha256,createHash("sha256").update(modelReviewContent({...review,recipient:"Other"})).digest("hex"));
+    assert.equal(review.runId,run.id);
+    assert.equal(review.stageId,stage);
+    assert.equal(review.historyCount,1);
+    assert.deepEqual(review.messages.map(m=>m.role),["system","user"]);
+    assert.match(review.messages[1]!.content,/Reviewed result\n\nOriginal question/);
+    assert.doesNotMatch(JSON.stringify(review),/local-review-http-only|controlled-test-peer/);
+    assert.equal(review.contextSha256,createHash("sha256")
+      .update(JSON.stringify(review.messages.map(m=>[m.role,m.content]))).digest("hex"));
+    const request={decision:"approve",comment:"Inspected"};
+    assert.equal((await post("",{request,modelReviewSha256:"0".repeat(64)})).status,409);
+    assert.equal(await runServerModel(store),null);
+    assert.equal(state.sends,0);
+    assert.equal(state.cardReads,reads);
+    assert.equal(registry.summary("default").calls.length,0);
+    const confirm={request,modelReviewSha256:review.reviewSha256};
+    state.mode="sync";
+    assert.equal((await post("",confirm)).status,204);
+    assert.equal((await post("",confirm)).status,404);
+    // Only the coordinator's own executor may take the approved stage.
+    const deadline=Date.now()+8000;
+    while (Date.now()<deadline && store.getRun(run.id)?.status!=="completed")
+      await new Promise(resolve=>setTimeout(resolve,30));
+    assert.equal(store.getRun(run.id)?.status,"completed");
+    assert.equal(state.sends,1);
+    assert.deepEqual(JSON.parse(JSON.parse(state.payload).message.parts[0].text).messages,review.messages);
+    assert.equal(await runServerModel(store),null);
+  } finally { await close(server); }
+});
+
+for (const change of ["before approval","before lease","after lease","protected","rejected"]) {
+  test("a paid stage cannot transmit unapproved earlier output: "+change,async t=>{
+    const {store,registry,stage,first,state}=await pendingPaidStep(t,change==="protected" ? "alice@example.org" : "Draft");
+    const replace=()=>store.db.prepare("UPDATE stages SET output='Replacement' WHERE id=?").run(first);
+    const reads=state.cardReads;
+    const actor="reviewer";
+    if (change==="protected") {
+      assert.throws(()=>store.reviewModelStage(stage,"default",actor),/запрещено/);
+      store.decideApproval(stage,false);
+    } else if (change==="rejected") store.decideApproval(stage,false);
+    else if (change==="before approval") {
+      const {reviewSha256}=store.reviewModelStage(stage,"default",actor);
+      replace();
+      assert.throws(()=>store.decideApproval(stage,true,"default",undefined,{actor,reviewSha256}),/Данные передачи изменились/);
+    } else {
+      confirmTransfer(store,stage);
+      if (change==="before lease") replace();
+      const lease=store.leaseServerModel()!;
+      if (change==="after lease") lease.context[0]!.output="Unreviewed output";
+      await assert.rejects(registry.execute(lease,AbortSignal.timeout(2000)),/Контекст этапа изменился|Не подтверждена/);
+    }
+    assert.equal(state.cardReads,reads);
+    assert.equal(state.sends,0);
+    assert.equal(registry.summary("default").calls.length,0);
+  });
+}
