@@ -48,15 +48,35 @@ export const record = (input: unknown): ObjectRecord =>
   input && typeof input === "object" && !Array.isArray(input) ? input as ObjectRecord : {};
 const positiveId = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 
+// Check integer spelling before JSON rounding can turn a different value
+// into a known sender, event or timestamp. Ignore unrelated fields such as
+// locations and message entities, which may legitimately contain decimals.
+const integerFields = new Set(["id", "update_id", "message_id", "date"]);
+export const telegramNumbers = {
+  child: "message", details: new Set(["from", "chat"]),
+  record(_parent: ObjectRecord, key: string, value: number, source: string) {
+    if (integerFields.has(key) && (!Number.isSafeInteger(value) || source !== String(value))) {
+      throw new SyntaxError("Invalid Telegram integer");
+    }
+  },
+};
+
+// Commands and per-message consent must come directly from the bound user.
+// Ordinary replies may contain a quoted message. Only the new text is used.
+const privateTextFields = new Set([
+  "message_id", "from", "chat", "date", "text", "entities", "link_preview_options", "effect_id", "paid_star_count",
+  "reply_to_message", "external_reply", "quote", "reply_to_story", "reply_to_checklist_task_id", "reply_to_poll_option_id",
+]);
+
 export function telegramInput(body: unknown): TelegramInput | null {
   const update = record(body);
   const message = record(update.message);
   const from = record(message.from);
   const chat = record(message.chat);
-  if (!positiveId(message.date) || !Number.isSafeInteger(update.update_id) || Number(update.update_id) < 0
+  if (Object.keys(update).length !== 2 || !positiveId(update.update_id) || !positiveId(message.date)
       || !positiveId(message.message_id) || chat.type !== "private" || !positiveId(from.id)
-      || from.id !== chat.id || from.is_bot !== false || message.message_thread_id !== undefined
-      || message.business_connection_id !== undefined || message.sender_chat !== undefined
+      || from.id !== chat.id || from.is_bot !== false || chat.is_direct_messages !== undefined
+      || Object.keys(message).some(key => !privateTextFields.has(key))
       || typeof message.text !== "string" || !message.text.trim() || message.text.length > 8192) return null;
   return { userId: String(from.id), updateId: String(update.update_id), messageId: String(message.message_id), date: Number(message.date), text: message.text.trim() };
 }

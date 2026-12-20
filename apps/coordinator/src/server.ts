@@ -6,6 +6,8 @@ import { CheckpointConflict, checkpointCapability } from "./stage-checkpoints.js
 import { parseStrictJson } from "./strict-json.js";
 import { isWorkerContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
+import { telegramNumbers } from "./chat-transport.js";
+import type { NumberMode } from "./strict-json.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -251,7 +253,7 @@ function attachmentDisposition(filename: string): string {
 }
 
 const requestAuthorizationGuards = new WeakMap<IncomingMessage, () => void>();
-async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict: boolean | "unsigned-integer" | "round-trip" = false): Promise<T> {
+async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict: boolean | NumberMode = false): Promise<T> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -1380,7 +1382,7 @@ export function createCoordinatorServer(
         if (request.method === "POST" && pathname === "/api/v1/chat/telegram/webhook") {
           const secret = request.headers["x-telegram-bot-api-secret-token"];
           chat.verifyWebhook(secret);
-          chat.receiveTelegram(secret, await readJson(request, 64 * 1024));
+          chat.receiveTelegram(secret, await readJson(request, 64 * 1024, telegramNumbers));
           json(response, 200, { ok: true });
           return;
         }

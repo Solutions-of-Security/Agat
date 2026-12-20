@@ -3225,3 +3225,109 @@ for (const phase of ["check-receipt", "register-preflight", "register-dispatch"]
     assert.ok(calls.every(call => call.endsWith("/getWebhookInfo")));
   });
 }
+
+async function withTelegramIngress(t: TestContext, f: ReturnType<typeof fixture>,
+  run: (post: (body: string, suppliedSecret?: string) => Promise<Response>) => Promise<void>) {
+  // No network delivery. Tests can explicitly pump the fixture's local sender.
+  const paused = t.mock.method(ChatService.prototype, "pump", async () => {});
+  const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+    deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+  try {
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const address = server.address(); assert.ok(address && typeof address !== "string");
+    await run((body, suppliedSecret = secret) =>
+      fetch("http://127.0.0.1:" + address.port + base + "telegram/webhook", {
+        method: "POST", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": suppliedSecret }, body,
+      }));
+  } finally {
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    paused.mock.restore();
+  }
+}
+
+test("Telegram ingress rejects duplicate fields and rounded identifiers before recording a message", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  const item = update(11, "first");
+  item.message.date += 2;
+  const body = JSON.stringify(item);
+  await withTelegramIngress(t, f, async post => {
+    const ambiguous = [
+      body.replace('"update_id":11', '"update_id":9,"update_id":11'),
+      body.replace('"message":', '"message":{},"message":'),
+      body.replace('"text":"first"', '"te\\u0078t":"/new","text":"first"'),
+      body.replace('"from":', '"from":{"id":1},"from":'),
+      body.replace('"chat":', '"chat":{"id":1},"chat":'),
+      body.replace('"id":23456', '"id":11,"i\\u0064":23456'),
+      body.replace('"update_id":11', '"update_id":11.00000000000000001'),
+      body.replace('"message_id":2011', '"message_id":2011.00000000000001'),
+      body.replace('"id":23456', '"id":23456.00000000000001'),
+      body.replace('"chat":{"id":23456', '"chat":{"id":23456.00000000000001'),
+      body.replace('"id":23456', '"id":2.3456e4'),
+      body.replace('"date":' + item.message.date, '"date":' + item.message.date + '.00000001'),
+      body.replace('"first"', '"\\ud800"'),
+    ];
+    assert.equal((await post(ambiguous[0]!, "wrong")).status, 401);
+    for (const raw of ambiguous) {
+      assert.notEqual(raw, body);
+      const result = await post(raw);
+      assert.equal(result.status, 400);
+      assert.equal(result.headers.get("cache-control"), "no-store");
+      assert.doesNotMatch(await result.text(), /23456|first|\/new/);
+    }
+    assert.equal(f.count(), 0);
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()!.n, 0);
+    // Decimals and quoted text outside the selected fields are not commands or caller identity.
+    const reply = { ...item, message: { ...item.message, reply_to_message: {
+      text: "/new", from: { id: 91 }, location: { longitude: 23.451, latitude: 34.789 },
+    }, quote: { text: "/cancel", position: 0 }, link_preview_options: { is_disabled: true },
+      effect_id: "effect", entities: [{ type: "bold", offset: 0, length: 3 }] } };
+    assert.equal((await post(JSON.stringify(reply))).status, 200);
+    const history = await f.read(url);
+    assert.deepEqual(history.turns.map(turn => turn.prompt), ["first"]);
+    assert.equal(history.deliveries.length, 1);
+    assert.equal((await post(body)).status, 200);
+    assert.deepEqual(await f.read(url), history);
+  });
+});
+
+test("only a single live private Telegram message from the bound user can change the active conversation", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "preserve this");
+  const before = await f.read(url);
+  const item = update(20, "/cancel");
+  item.message.date += 3;
+  await withTelegramIngress(t, f, async post => {
+    const ignore = async (input: unknown) => {
+      const result = await post(JSON.stringify(input));
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), { ok: true });
+    };
+    for (const update_id of [0, -1]) await ignore({ ...item, update_id });
+    await ignore({ ...item, edited_message: item.message });
+    await ignore({ ...item, callback_query: { data: "/new" } });
+    await ignore({ ...item, guest_message: item.message });
+    await ignore({ update_id: 17, edited_message: item.message });
+    await ignore({ ...item, message: { ...item.message, from: { id: 34891, is_bot: false },
+      chat: { id: 34891, type: "private" } } });
+    for (const patch of [
+      { message_thread_id: 1 }, { is_topic_message: true }, { direct_messages_topic: { topic_id: 1 } },
+      { sender_chat: item.message.chat }, { sender_business_bot: item.message.from }, { business_connection_id: "other" },
+      { guest_query_id: "other" }, { guest_bot_caller_user: {} }, { guest_bot_caller_chat: {} },
+      { receiver_user: {} }, { ephemeral_message_id: 1 }, { via_bot: {} }, { is_from_offline: true },
+      { is_automatic_forward: true }, { edit_date: item.message.date }, { forward_origin: { type: "user" } },
+      { forward_from: item.message.from }, { forward_from_chat: {} }, { forward_sender_name: "other" }, { forward_date: 1 },
+      { forward_from_message_id: 13 }, { forward_signature: "other" },
+      { photo: [{}] }, { caption: "text" }, { document: {} }, { poll: {} }, { web_app_data: {} }, { rich_message: {} },
+      { has_protected_content: true }, { future_payload: {} }, { chat: { ...item.message.chat, is_direct_messages: true } },
+      { chat: { id: 23457, type: "private" } }, { chat: { id: -34, type: "supergroup" } },
+      { from: { id: 23456, is_bot: true } }, { from: { id: 23455, is_bot: false } },
+    ]) await ignore({ ...item, message: { ...item.message, ...patch } });
+    assert.deepEqual(await f.read(url), before);
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()!.n, 1);
+    const accepted = await post(JSON.stringify(item));
+    assert.equal(accepted.status, 200);
+    assert.equal((await f.read(url)).turns[0]!.status, "cancelled");
+  });
+});
