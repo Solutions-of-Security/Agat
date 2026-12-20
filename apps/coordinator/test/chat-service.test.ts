@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setModelPolicy } from "../src/model-transfer-policy.js";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import http from "node:http";
@@ -3331,3 +3331,197 @@ test("only a single live private Telegram message from the bound user can change
     assert.equal((await f.read(url)).turns[0]!.status, "cancelled");
   });
 });
+
+async function localChatModel(t: TestContext, marker: string) {
+  const port = process.env.AGAT_TEST_CHAT_OLLAMA_PORT;
+  if (port !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) throw new Error("Invalid local Ollama port");
+  }
+  const model = port ? "qwen3:8b" : "local-fixture";
+  const inputs: unknown[] = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    let body;
+    try {
+      request.setEncoding("utf8");
+      for await (const chunk of request) raw += chunk;
+      body = JSON.parse(raw);
+    } catch { response.writeHead(400).end(); return; }
+    if (request.method !== "POST" || request.url !== "/api/chat" || body?.model !== model ||
+        body.stream !== false || !Array.isArray(body.messages)) {
+      response.writeHead(400).end();
+      return;
+    }
+    inputs.push(body.messages);
+    if (port) {
+      try {
+        // Keep the real model on loopback too and record the same message
+        // boundary as in CI. No headers or connection credentials are copied.
+        const result = await fetch("http://127.0.0.1:" + port + "/api/chat", {
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(55_000),
+          headers: { "content-type": "application/json" }, body: raw,
+        });
+        const answer = await result.text();
+        response.writeHead(result.status, { "content-type": "application/json" }).end(answer);
+      } catch { response.writeHead(502).end(); }
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ model, done: true, done_reason: "stop",
+      message: { role: "assistant", content: marker + " reply " + inputs.length }, prompt_eval_count: 45, eval_count: 4 }));
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { endpoint: "http://127.0.0.1:" + address.port, model, inputs };
+}
+
+// Hold the coordinator's background lease timer until the test explicitly
+// starts the executor. In particular no model response is needed for HTTP 200.
+function controlChatModel(t: TestContext, f: ReturnType<typeof fixture>) {
+  const take = f.store.leaseServerModel.bind(f.store);
+  let permitted = false;
+  t.mock.method(f.store, "leaseServerModel", () => {
+    if (!permitted) return null;
+    permitted = false;
+    return take();
+  });
+  return () => {
+    permitted = true;
+    return runServerModel(f.store);
+  };
+}
+
+test("Telegram HTTP acknowledges two local Ollama turns before inference and keeps commands out of prompts",
+  { timeout: 180_000 }, async t => {
+    const marker = "AGAT-" + randomUUID().slice(0, 8);
+    const { endpoint, model, inputs } = await localChatModel(t, marker);
+    const f = fixture(t, undefined, [endpoint]);
+    const execute = controlChatModel(t, f);
+    const witness = f.newStore();
+    t.after(() => witness.close());
+    const connection = f.store.modelConnections.create("alpha", { name: "Local", provider: "ollama",
+      endpoint, model, maxTokens: 512 }, "admin");
+    const systemPrompt = "Remember the code from the user. Reply with the code only. /no_think";
+    const agent = f.store.createAgent({ name: "Memory", role: "Answers", model: connection.reference,
+      systemPrompt }, "alpha");
+    const url = await f.create({ agentId: agent.id, bindingId: f.binding.id });
+    const prompts = ["Remember this code and repeat it exactly: " + marker + " /no_think",
+      "What was the code in my previous message? Repeat that exact code. /no_think"];
+    const pump = ChatService.prototype.pump;
+    const started = Date.now();
+    await withTelegramIngress(t, f, async post => {
+      const send = async (id: number, text: string) => {
+        const input = update(id, text);
+        input.message.date += 2;
+        const result = await post(JSON.stringify(input));
+        assert.equal(result.status, 200);
+        assert.deepEqual(await result.json(), { ok: true });
+      };
+      const flush = async () => {
+        f.advance(90_000);
+        await pump.call(f.chat);
+      };
+      await send(1, "/help");
+      await flush();
+      assert.match(f.sent[0]!.telegram!.text, /\/status.*\/cancel.*\/new/);
+      assert.equal(await execute(), null);
+      for (const [index, prompt] of prompts.entries()) {
+        const event = 10 + index * 10;
+        await send(event, prompt);
+        // An independent connection must see a committed turn and its
+        // admission notice immediately, before any retry or model execution.
+        const admitted = witness.db.prepare(`SELECT t.run, r.status FROM chat_inbox i
+          JOIN chat_turns t ON t.id = i.turn_id JOIN runs r ON r.id = t.run
+          JOIN chat_outbox o ON o.session = t.session AND json_extract(o.body, '$.turnId') = t.id
+          WHERE t.prompt = ? AND o.status = 'pending' AND json_extract(o.body, '$.type') = 'accepted'`).all(prompt);
+        assert.equal(admitted.length, 1);
+        assert.equal(admitted[0]!.status, "queued");
+        const history = await f.read(url);
+        assert.equal(history.turns.length, index + 1);
+        const turn = history.turns[index]!;
+        assert.equal(turn.status, "queued");
+        assert.equal(turn.answer, null);
+        assert.equal(turn.prompt, prompt);
+        assert.equal(turn.runId, admitted[0]!.run);
+        await send(event, prompt);
+        assert.deepEqual(await f.read(url), history);
+        const run = f.store.getRun(turn.runId, "alpha")!;
+        assert.equal(f.store.getRun(turn.runId, "default"), null);
+        if (!index) assert.equal(run.input, prompt);
+        else {
+          assert.ok(!prompt.includes(marker));
+          const prior = [{ prompt: prompts[0], answer: history.turns[0]!.answer }];
+          assert.equal(run.input, "История диалога (JSON)\n" + JSON.stringify(prior) + "\nТекущий запрос\n" + prompt);
+        }
+        await send(event + 1, "/status");
+        await flush();
+        assert.deepEqual(f.sent.slice(-2).map(x => x.event.type), ["accepted", "status"]);
+        for (const delivery of f.sent.slice(-2)) {
+          assert.equal(delivery.telegram!.recipient, f.binding.externalUserId);
+          assert.equal(delivery.event.runId, turn.runId);
+          assert.ok(delivery.telegram!.text.includes(origin + "/#runs/" + turn.runId));
+        }
+        assert.match(f.sent.at(-1)!.telegram!.text, /queued/);
+        assert.equal((await execute())?.reason, "lease.completed");
+        await flush();
+        const completed = (await f.read(url)).turns[index]!;
+        assert.equal(completed.status, "completed");
+        assert.ok(completed.answer && completed.answer.includes(marker), "The local answer must recover the original code");
+        if (model === "local-fixture") assert.equal(completed.answer, marker + " reply " + (index + 1));
+        assert.deepEqual(inputs[index], [{ role: "system", content: systemPrompt }, { role: "user", content: run.input }]);
+        const delivery = f.sent.at(-1)!;
+        assert.equal(delivery.event.type, "completed");
+        assert.equal(delivery.event.runId, turn.runId);
+        assert.ok(delivery.telegram!.text.includes(completed.answer));
+        assert.ok(delivery.telegram!.text.includes(origin + "/#runs/" + turn.runId));
+      }
+      const cancelTurn = async (id: number, prompt: string, fresh: boolean) => {
+        await send(id, prompt);
+        const queued = await f.read(url);
+        assert.equal(queued.turns.length, fresh ? 1 : 3);
+        const turn = queued.turns.at(-1)!;
+        assert.equal(turn.prompt, prompt);
+        assert.equal(turn.status, "queued");
+        if (fresh) assert.equal(f.store.getRun(turn.runId, "alpha")?.input, prompt);
+        await send(id + 1, "/cancel");
+        await flush();
+        const stopped = (await f.read(url)).turns.at(-1)!;
+        assert.equal(stopped.runId, turn.runId);
+        assert.equal(stopped.status, "cancelled");
+        assert.equal(f.sent.at(-1)!.event.type, "cancelled");
+        assert.equal(f.sent.at(-1)!.event.runId, turn.runId);
+        assert.equal(await execute(), null);
+      };
+      await cancelTurn(30, "Cancel this turn", false);
+      const before = await f.read(url);
+      await send(32, "/new");
+      await flush();
+      const after = await f.read(url);
+      assert.deepEqual(after.turns, []);
+      assert.notEqual(after.historyVersion, before.historyVersion);
+      assert.equal(f.sent.at(-1)!.event.type, "reset");
+      assert.equal(f.store.getRun(before.turns[0]!.runId, "alpha")?.status, "completed");
+      await cancelTurn(33, "A new conversation without context", true);
+      assert.equal(inputs.length, 2);
+      const calls = f.store.db.prepare("SELECT run_id, details_json FROM model_calls WHERE project_id = 'alpha'").all();
+      assert.equal(calls.length, 2);
+      for (const turn of before.turns.slice(0, 2)) {
+        const recorded = calls.find(call => call.run_id === turn.runId);
+        assert.ok(recorded);
+        const details = JSON.parse(String(recorded.details_json));
+        assert.equal(details.provider, "ollama");
+        assert.equal(details.actualModel, model);
+      }
+      assert.deepEqual(f.sent.map(x => x.event.type), [
+        "help", "accepted", "status", "completed", "accepted", "status", "completed",
+        "accepted", "cancelled", "reset", "accepted", "cancelled",
+      ]);
+      assert.ok(f.sent.every(x => x.telegram?.recipient === f.binding.externalUserId && x.event.projectId === "alpha" &&
+        x.event.conversationId === url.split("/").at(-1)));
+      assert.equal(new Set(f.sent.map(entry => entry.event.eventId)).size, f.sent.length);
+      t.diagnostic(JSON.stringify({ model, elapsedMs: Date.now() - started, retained: true,
+        delivery: f.sent.map(x => x.event.type) }));
+    });
+  });
