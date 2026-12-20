@@ -80,6 +80,7 @@ import { activePackRevision, processPackState, ProcessPackHistoryError, type Pro
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
 import { connectionChangeTypes, connectionEventTarget } from "./connection-audit.js";
+import { EVENT_STAGE_SCOPE, projectEventQuery } from "./project-events.js";
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
@@ -271,93 +272,6 @@ const RUN_SELECT = `SELECT runs.*, CASE
       AND e.type = 'identity.run.blocked' AND e.stage_id IS NULL
   ) THEN 'authorization_lost'
   END AS stop_reason`;
-// Run and stage references on historical events are separate foreign keys.
-// Filter before ordering, limiting or advancing the event cursor.
-const EVENT_STAGE_SCOPE = `(e.stage_id IS NULL OR EXISTS (
-  SELECT 1 FROM stages event_stage WHERE event_stage.id = e.stage_id AND event_stage.run_id = e.run_id
-))`;
-
-// "global" is both the historic shared scope and a valid project ID.
-// Keep project routing keys in sync with addEvent below. Look at top-level
-// keys only: a shared notice may include the operator's credential in
-// identityActor. Malformed legacy metadata cannot establish a shared scope.
-const PROJECT_EVENT_KEYS = "'projectId', 'processId', 'agentId', 'credentialId'";
-
-function sharedEventScope(postgres: boolean): string {
-  const unowned = postgres
-    ? `CASE WHEN pg_input_is_valid(e.data_json, 'jsonb') THEN
-        jsonb_typeof(e.data_json::jsonb) = 'object'
-        AND NOT jsonb_exists_any(e.data_json::jsonb, ARRAY[${PROJECT_EVENT_KEYS}])
-      ELSE FALSE END`
-    : `CASE WHEN json_valid(e.data_json) THEN
-        json_type(e.data_json) = 'object'
-        AND NOT EXISTS (SELECT 1 FROM json_each(e.data_json) field WHERE field.key IN (${PROJECT_EVENT_KEYS}))
-      ELSE FALSE END`;
-  return `e.project_id = 'global' AND e.run_id IS NULL AND e.stage_id IS NULL
-    AND (e.type NOT LIKE 'mcp.%' OR e.type IN ('mcp.emergency_deny.enabled', 'mcp.emergency_deny.disabled'))
-    AND e.type NOT IN (${SIEM_ACTIONS})
-    AND (e.data_json IS NULL OR ${unowned})`;
-}
-
-const SIEM_ACTIONS = "'siem.dead_letter.replayed', 'siem.dead_letter.resolved'";
-
-// A dead letter copies the source's scope, including the ambiguous marker.
-// Confirm the original owner instead of treating that copy as independent
-// evidence. If the source has gone, retain the action for audit only.
-function namedGlobalAction(postgres: boolean): string {
-  const sourceId = postgres
-    ? `CASE WHEN jsonb_typeof(e.data_json::jsonb -> 'eventId') = 'number'
-          AND e.data_json::jsonb ->> 'eventId' ~ '^[1-9][0-9]{0,15}$'
-        THEN (e.data_json::jsonb ->> 'eventId')::bigint END`
-    : `CASE WHEN json_type(e.data_json, '$.eventId') = 'integer' THEN json_extract(e.data_json, '$.eventId') END`;
-  return `EXISTS (
-    SELECT 1 FROM events src LEFT JOIN runs sr ON sr.id = src.run_id
-    WHERE src.id = ${sourceId} AND src.id < e.id AND src.project_id = 'global'
-      AND src.type NOT IN (${SIEM_ACTIONS})
-      AND (src.stage_id IS NULL OR EXISTS (
-        SELECT 1 FROM stages ss WHERE ss.id = src.stage_id AND ss.run_id = src.run_id))
-      AND (sr.project_id = 'global' OR (src.run_id IS NULL AND ${namedGlobalEvent(postgres, "src")}))
-  )`;
-}
-
-// Early databases backfilled every event without a run as 'global'.
-// A project using that name may only claim an explicit match or a
-// historical reference that still resolves to an object it owns.
-function namedGlobalEvent(postgres: boolean, alias: "e" | "src" = "e"): string {
-  const data = `${alias}.data_json`;
-  const valid = postgres
-    ? `pg_input_is_valid(${data}, 'jsonb') AND ${data} IS JSON OBJECT WITH UNIQUE KEYS`
-    : `CASE WHEN json_valid(${data}) THEN json_type(${data}) = 'object'
-        AND NOT EXISTS (SELECT 1 FROM json_tree(${data}) field
-          WHERE typeof(field.key) = 'text' GROUP BY field.parent, field.key HAVING COUNT(*) > 1)
-       ELSE FALSE END`;
-  const has = (key: string) => postgres
-    ? `jsonb_exists(${data}::jsonb, '${key}')`
-    : `EXISTS (SELECT 1 FROM json_each(${data}) field WHERE field.key = '${key}')`;
-  const value = (key: string) => postgres
-    ? `CASE WHEN jsonb_typeof(${data}::jsonb -> '${key}') = 'string' THEN ${data}::jsonb ->> '${key}' END`
-    : `(SELECT field.value FROM json_each(${data}) field WHERE field.key = '${key}' AND field.type = 'text')`;
-  const belongs = (key: string, table: string) => `EXISTS (
-    SELECT 1 FROM ${table} owner_row WHERE owner_row.id = ${value(key)} AND owner_row.project_id = 'global'
-  )`;
-  const action = alias === "e"
-    ? `WHEN e.type IN (${SIEM_ACTIONS}) THEN ${value("projectId")} = 'global' AND ${namedGlobalAction(postgres)}` : "";
-  return `CASE WHEN ${valid} THEN CASE ${action}
-    WHEN ${has("projectId")} THEN ${value("projectId")} = 'global'
-    WHEN ${has("processId")} THEN ${belongs("processId", "processes")}
-    WHEN ${has("agentId")} THEN ${belongs("agentId", "agents")}
-    WHEN ${has("credentialId")} THEN ${belongs("credentialId", "credentials")}
-    ELSE FALSE END ELSE FALSE END`;
-}
-
-function projectEventScope(postgres: boolean, project: string): string {
-  const ownership = project === "global" ? `AND (e.run_id IS NOT NULL OR ${namedGlobalEvent(postgres)})` : "";
-  return `(
-    (e.project_id = ? AND (e.run_id IS NULL OR r.project_id = e.project_id) AND ${EVENT_STAGE_SCOPE} ${ownership})
-    OR (${sharedEventScope(postgres)})
-  )`;
-}
-
 const RUN_LIST_ORDER = `CASE status
     WHEN 'running' THEN 0
     WHEN 'compensating' THEN 1
@@ -3111,6 +3025,9 @@ export class AgatStore {
         (${connectionEventTarget(true)}) STORED`);
     }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_events_project_stream ON events(project_id, id);
+      CREATE INDEX IF NOT EXISTS idx_events_shared_stream ON events(id)
+      WHERE project_id = 'global' AND run_id IS NULL AND stage_id IS NULL;
       CREATE INDEX IF NOT EXISTS idx_connection_setting_events ON events(project_id, ${postgresEvents ? "connection_target" : connectionEventTarget(false)}, id DESC)
       WHERE type IN (${connectionChangeTypes});
       CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
@@ -17201,12 +17118,8 @@ export class AgatStore {
       .all(project) as Row[];
     const inspect = this.queueInspector(project, workerRows, schedulerMode);
     const runs = runRows.map((run) => this.runDto(run, inspect, false));
-    const events = this.eventDtos(this.overviewRows(`
-      SELECT e.* FROM events e
-      LEFT JOIN runs r ON r.id = e.run_id
-      WHERE ${projectEventScope(this.stateStoreDriver === "postgresql", project)}
-      ORDER BY e.id DESC LIMIT 80
-    `, [project]).reverse());
+    const eventQuery = projectEventQuery(this.stateStoreDriver === "postgresql", project);
+    const events = this.eventDtos(this.overviewRows(eventQuery.sql, eventQuery.params).reverse());
     // The inbox may include runs outside the overview window. Read just the
     // saved agent name so large prompts stay out of the approval query.
     const savedAgentName = this.stateStoreDriver === "postgresql"
@@ -18735,11 +18648,10 @@ export class AgatStore {
 
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {
     const project = normalizeProjectId(projectId);
-    return this.eventDtos(this.overviewRows(`
-      SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
-      WHERE e.id > ? AND ${projectEventScope(this.stateStoreDriver === "postgresql", project)}
-      ORDER BY e.id ASC LIMIT ?
-    `, [afterId, project, clampInteger(limit, 1, 1_000, 200)]));
+    const { sql, params } = projectEventQuery(this.stateStoreDriver === "postgresql", project, {
+      afterId, limit: clampInteger(limit, 1, 1_000, 200),
+    });
+    return this.eventDtos(this.overviewRows(sql, params));
   }
 
   listIdentityAudit(afterId = 0, limit = 200): EventRecord[] {

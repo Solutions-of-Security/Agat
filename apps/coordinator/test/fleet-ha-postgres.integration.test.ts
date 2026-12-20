@@ -531,7 +531,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           await changeSchema("ALTER TABLE events ALTER COLUMN connection_target DROP EXPRESSION");
           assert.throws(() => open().close(), /unexpected generation of events.connection_target/i);
         } finally {
-          await changeSchema(`DROP INDEX idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history,
+          await changeSchema(`DROP INDEX idx_events_project_stream, idx_events_shared_stream,
+            idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history,
             idx_connection_setting_events, idx_model_setting_changes;
             ALTER TABLE events DROP COLUMN connection_target`);
         }
@@ -553,8 +554,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       try {
         const indexes = restored.db.prepare(`SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
           AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_mcp_calls_starts','idx_a2a_outbound_history',
-            'idx_connection_setting_events','idx_model_setting_changes')`).all();
-        assert.equal(indexes.length,6);
+            'idx_connection_setting_events','idx_model_setting_changes','idx_events_project_stream','idx_events_shared_stream')`).all();
+        assert.equal(indexes.length,8);
         checkLegacy(restored);
       } finally { restored.close(); }
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
@@ -4912,6 +4913,32 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         action(verified.id);
         assert.deepEqual(reader.listEvents(owned.id, 200, "global").map(e => e.id), [verified.id]);
       });
+      const localAgain = reader.recordPlatformEvent("fixture.owned", "next", { projectId: project });
+      const sharedAgain = reader.recordPlatformEvent("system.ready", "next");
+      assert.deepEqual(reader.listEvents(cursor, 3, project).map(e => e.id), [first.id, second.id, owned.id]);
+      assert.deepEqual(reader.listEvents(owned.id, 3, project).map(e => e.id), [localAgain.id, sharedAgain.id]);
+      const tail = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+      assert.deepEqual(tail.slice(-5).map(e => e.id), [first.id, second.id, owned.id, localAgain.id, sharedAgain.id]);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.deepEqual(reader.listEvents(cursor, 3, project).map(e => e.id), [owned.id, localAgain.id]);
+      });
+      // Exercise each branch limit and the final limit, then roll back the
+      // shared notices so other integration tests see their own fixtures.
+      const rollback = new Error("fixture complete");
+      assert.throws(() => reader.atomic(() => {
+        const batch = reader.db.prepare(`INSERT INTO events (project_id, type, level, message, created_at)
+          SELECT CASE WHEN n % 2 = 0 THEN ? ELSE 'global' END, 'fixture.merge', 'info', 'notice', ?
+          FROM generate_series(1, 210) AS series(n) ORDER BY n RETURNING id`).all(project, now);
+        const expected = batch.map(e => Number(e.id)).sort((a, b) => a - b);
+        assert.equal(expected.length, 210);
+        const events = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+        assert.deepEqual(events.map(e => e.id), expected.slice(-80));
+        assert.deepEqual(reader.listEvents(sharedAgain.id, 81, project).map(e => e.id), expected.slice(0, 81));
+        assert.deepEqual(reader.listEvents(expected[80]!, 81, project).map(e => e.id), expected.slice(81, 162));
+        throw rollback;
+      }), error => error === rollback);
+      assert.deepEqual(reader.listEvents(sharedAgain.id, 1, project), []);
     } finally {
       await releaseResources(() => opened?.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
     }

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
 import { AgatStore, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
+import { projectEventQuery } from "../src/project-events.js";
 import type { AgentRuntime, AgentRuntimeProfile, ProcessGraph } from "../src/types.js";
 
 const stores: AgatStore[] = [];
@@ -328,6 +329,55 @@ describe("scheduler", () => {
     store.completeLease(nodeId, editor!.leaseId, "final");
 
     assert.equal(store.getRun(run.id)?.status, "completed");
+  });
+
+  it("restores event indexes and merges both streams in id order after reopening SQLite", () => {
+    const directory = fs.mkdtempSync("/tmp/agat-event-stream-");
+    temporaryDirectories.push(directory);
+    const file = directory + "/state.db";
+    const original = new AgatStore(file, { seedDemo: false });
+    const shared: number[] = [], named: number[] = [], local: number[] = [];
+    let cursor: number;
+    try {
+      original.createProject({ id: "global", name: "Team" });
+      const record = (projectId?: string) =>
+        original.recordPlatformEvent("fixture.merge", "notice", projectId ? { projectId } : null).id;
+      cursor = record();
+      original.atomic(() => {
+        for (let i = 0; i < 105; i++) {
+          shared.push(record());
+          named.push(record("global"));
+          if (i % 3 === 0) local.push(record("default"));
+        }
+      });
+      original.db.exec("DROP INDEX idx_events_project_stream; DROP INDEX idx_events_shared_stream");
+    } finally { original.close(); }
+    for (let pass = 0; pass < 2; pass++) {
+      const reader = new AgatStore(file, { seedDemo: false });
+      try {
+        for (const project of ["default", "global"]) {
+          const expected = shared.concat(project === "default" ? local : named).sort((a, b) => a - b);
+          const actual: number[] = [];
+          let after = cursor;
+          while (actual.length < expected.length) {
+            const page = reader.listEvents(after, 17, project).map(event => event.id);
+            assert.deepEqual(page, expected.slice(actual.length, actual.length + 17));
+            actual.push(...page);
+            after = page.at(-1)!;
+          }
+          assert.deepEqual(reader.listEvents(after, 17, project), []);
+          const overview = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+          assert.deepEqual(overview.map(event => event.id), expected.slice(-80));
+        }
+        for (const page of [undefined, { afterId: cursor, limit: 17 }]) {
+          const { sql, params } = projectEventQuery(false, "default", page);
+          const plan = reader.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...params).map(row => row.detail).join("\n");
+          assert.match(plan, /idx_events_project_stream/, plan);
+          assert.match(plan, /idx_events_shared_stream/, plan);
+          assert.doesNotMatch(plan, /TEMP B-TREE FOR ORDER BY/, plan);
+        }
+      } finally { reader.close(); }
+    }
   });
 
   it("keeps project metadata separate from shared notices even for a project named global", () => {
