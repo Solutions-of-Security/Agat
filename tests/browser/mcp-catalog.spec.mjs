@@ -79,6 +79,7 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
 });
 
 test("managed STDIO recovery requires an administrator probe and refreshes after a failed handshake", async ({ page }, info) => {
+  const updatedImage = "example.invalid/runner@sha256:" + "c".repeat(64);
   let probes = 0;
   const sandbox = {
     snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "test", wasiImage: "test",
@@ -86,7 +87,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     execute: async request => {
       expect(request.arguments.mode).toBe("catalog");
       if (++probes === 1) throw new Error("Нет ответа от инструмента");
-      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true };
+      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true, ...(request.profile.image === updatedImage && { directCall: true }) };
     },
   };
   await withCatalog(async ({ store, origin }) => {
@@ -116,9 +117,28 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
     await page.screenshot({ path: info.outputPath("stdio-probe.png") });
     await probe.click();
+    await expect(page.locator(".mcp-server__error")).toContainText("Обновите образ");
+    await expect(status).toHaveText("ошибка");
+    await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
+    await page.getByRole("button", { name: "Настроить сервер" }).click();
+    await dialog.getByRole("textbox", { name: "OCI image digest" }).fill(updatedImage);
+    await dialog.getByRole("button", { name: "Сохранить" }).click();
+    await expect(status).toHaveText("нужна проверка");
+    await probe.click();
     await expect(status).toHaveText("готов");
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("1");
-    expect(probes).toBe(2);
+    expect(probes).toBe(3);
+    const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id);
+    const entries = JSON.parse(row.catalog_json);
+    delete entries[0].verifiedStdioProfile;
+    store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(JSON.stringify(entries), id);
+    await page.reload();
+    await expect(status).toHaveText("нужна проверка");
+    await expect(status).not.toHaveClass(/mcp-health--ok/);
+    await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
+    await probe.click();
+    await expect(status).toHaveText("готов");
+    expect(probes).toBe(4);
     const previous=store.getMcpServerConnection(id).settingsRevision;
     const pending = page.waitForResponse(response => response.url().endsWith("/"+id+"/sync"));
     await page.route("**/mcp/servers/"+id+"/sync",async route=>{
@@ -130,7 +150,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     expect(rejected.request().postDataJSON()).toEqual({expectedTransport:"stdio",expectedSettingsRevision:previous});
     expect(rejected.status()).toBe(409);
     await expect(page.locator(".mcp-page__error")).toContainText("Синхронизация отклонена");
-    expect(probes).toBe(2);
+    expect(probes).toBe(4);
   }, { sandbox });
 });
 

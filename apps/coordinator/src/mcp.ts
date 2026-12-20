@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { assertCatalogText, assertToolName, checkMcpCatalogStream, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
+import { assertCatalogText, assertToolName, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
-import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
+import { executeBridge, hasStdioProbe, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
 import {
   Client,
@@ -364,6 +364,7 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
   for (const raw of tools) {
     assertCatalogText(raw);
     assertToolName(raw?.name);
+    requireDirectExecution(raw);
     if (seenNames.has(raw.name)) throw new Error("Каталог MCP содержит повторяющееся имя инструмента");
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
       throw new Error("Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16");
@@ -593,7 +594,10 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         if (server.credentialId || server.credential) throw new Error("Credentials не разрешены для MCP STDIO");
         await executeBridge(this.sandbox, server.sandbox, randomUUID(), { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes);
         return {
-          tools: [sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name))],
+          tools: [{
+            ...sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name)),
+            verifiedStdioProfile: server.sandbox.profileSha256,
+          }],
           ttlMs: 86_400_000, cacheScope: "private",
         };
       }
@@ -617,11 +621,12 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     callId?: string,
     dispatch?: HttpDispatch,
   ): Promise<CallToolResult> {
+    requireDirectExecution(tool);
     if ((server.transport ?? "http") !== "http") {
       if (!this.sandbox) throw new Error("Sandbox executor не настроен");
       if (!server.sandbox || !callId) throw new Error("Sandbox execution context неполон");
       if (isManagedStdio(server.sandbox)) {
-        if (!assertAllowed || server.credential || server.credentialId || tool.name !== server.sandbox.tool.name) {
+        if (!assertAllowed || server.credential || server.credentialId || !hasStdioProbe(server.sandbox, tool)) {
           throw new Error("Некорректный контекст MCP STDIO");
         }
         return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },

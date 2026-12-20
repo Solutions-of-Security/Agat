@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { encodeMcpCatalog } from "../src/mcp-catalog.js";
 import fs from "node:fs";
 import { afterEach, describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -483,6 +484,24 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(paged.ttlMs, 30_000);
     pages.push({ nextCursor: "next" }, { tools: [readTool("second")], invalidate: true });
     await assert.rejects(sdk.listTools(connection), /изменился/);
+    for (const taskSupport of ["forbidden","optional"] as const) {
+      pages.push({tools:[{...readTool("direct"),execution:{taskSupport}}]});
+      const direct = (await sdk.listTools(connection)).tools[0]!;
+      assert.equal(direct.name,"direct");
+      await sdk.callTool(connection,direct,{id:"42"});
+      assert.equal(requests.at(-1)?.body.method,"tools/call");
+    }
+    pages.push({nextCursor:"more"},{tools:[{...readTool("async"),execution:{taskSupport:"required"}}]});
+    const beforeAsync = requests.length;
+    await assert.rejects(sdk.listTools(connection),/режим задач/);
+    assert.deepEqual(requests.slice(beforeAsync).map(r=>r.body.method),["server/discover","tools/list","tools/list"]);
+    pages.push({wireType:"text/event-stream",resume:{},tools:[
+      {...readTool("job"),execution:{taskSupport:"required"}}]});
+    await assert.rejects(sdk.listTools(connection),/режим задач/);
+    const incompatible = {...catalog.tools[0]!,execution:{taskSupport:"required"}};
+    const beforeCall = requests.length;
+    await assert.rejects(sdk.callTool(connection,incompatible,{id:"42"}),/режим задач/);
+    assert.equal(requests.length,beforeCall);
     for (const wireType of ["application/json","text/event-stream"]) {
       const tools = [{...readTool("unicode"),description:"Поиск 🔍"}];
       pages.push({wireType,tools});
@@ -651,6 +670,31 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(upstream.calls.length, 1);
   });
 
+  it("refreshes a v1 catalog and keeps a required task from reaching an existing lease", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const server = await gateway.createServer({name:"Tasks",namespace:"tasks",endpoint:"https://tasks.invalid",
+      defaultPolicy:"auto",trustAnnotations:true},"default");
+    const id = String(server.id);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = {nodeId,leaseId:lease.leaseId,publicName:"tasks__find_customer",
+      clientCallId:"direct-only",arguments:{id:"1"}};
+    const legacy = normalizeCatalogTools("tasks",upstream.tools).map(tool=>({catalogFormat:"complete.v1",...tool}));
+    store.db.prepare("UPDATE mcp_servers SET catalog_json=? WHERE id=?").run(JSON.stringify(legacy),id);
+    assert.ok(store.dueMcpServerIds().includes(id));
+    assert.deepEqual(store.listMcpServers()[0].tools,[]);
+    await assert.rejects(gateway.callLeaseTool(call),/не разрешён/);
+    upstream.tools = [readTool(),{...readTool("background"),execution:{taskSupport:"required"}}];
+    await assert.rejects(gateway.syncServer(id),/режим задач/);
+    await assert.rejects(gateway.callLeaseTool(call),/не разрешён/);
+    assert.equal(upstream.calls.length,0);
+    upstream.tools = [{...readTool(),execution:{taskSupport:"optional"}}];
+    await gateway.syncServer(id);
+    assert.equal(store.dueMcpServerIds().includes(id),false);
+    assert.equal((await gateway.callLeaseTool(call)).status,"completed");
+    assert.equal(upstream.calls.length,1);
+  });
+
   it("refreshes unmarked HTTP caches before expiry and refuses stale concurrent refresh results", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];
@@ -658,7 +702,8 @@ describe("MCP gateway and risk policy", () => {
       defaultPolicy: "auto", trustAnnotations: true }, "default");
     const id = String(server.id);
     store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
-      .run(JSON.stringify([{ ...normalizeCatalogTools("legacy", upstream.tools)[0], catalogFormat: "complete.v1", name: "bad\0name" }]), id);
+      .run(encodeMcpCatalog(normalizeCatalogTools("legacy", upstream.tools))
+        .replace('"name":"find_customer"', '"name":"bad\\u0000name"'), id);
     assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
     store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
       .run(JSON.stringify(normalizeCatalogTools("legacy", upstream.tools)), id);

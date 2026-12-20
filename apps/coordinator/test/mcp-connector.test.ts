@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 import {AjvJsonSchemaValidator} from "@modelcontextprotocol/client/validators/ajv";
 import type {Tool} from "@modelcontextprotocol/client";
-import {encodeMcpCatalog,readMcpCatalog} from "../src/mcp-catalog.js";
+import {checkMcpCatalogStream,encodeMcpCatalog,readMcpCatalog} from "../src/mcp-catalog.js";
 import {normalizeCatalogTools,normalizeMcpServerInput} from "../src/mcp.js";
 import type {McpCatalogTool} from "../src/types.js";
 
@@ -93,4 +93,41 @@ test("reading an isolated catalog checks the stored profile even when the cache 
     assert.match(snapshot.issue!,/заново/);
     assert.deepEqual(snapshot.tools,[]);
   }
+});
+
+test("only direct-call compatible definitions can be saved or restored",()=>{
+  const [tool] = normalizeCatalogTools("stock",[read]);
+  const [cached] = JSON.parse(encodeMcpCatalog([tool!]));
+  const local = normalizeMcpServerInput({name:"Local",namespace:"stock",transport:"wasi",
+    sandbox:{tool:read,moduleBase64:"AGFzbQEAAAA="}});
+  for (const execution of [{taskSupport:"required"},{taskSupport:"PRIVATE"},{taskSupport:false},null,[]]) {
+    const raw = {...read,execution};
+    assert.throws(()=>normalizeCatalogTools("stock",[raw as unknown as Tool]),error =>
+      error instanceof Error && /режим/.test(error.message) && !error.message.includes("PRIVATE"));
+    assert.throws(()=>normalizeMcpServerInput({name:"Local",namespace:"stock",transport:"wasi",
+      sandbox:{tool:raw,moduleBase64:"AGFzbQEAAAA="}}));
+    const incompatible = {...tool!,execution};
+    assert.throws(()=>encodeMcpCatalog([incompatible]));
+    const text = JSON.stringify([{...cached,execution}]);
+    assert.deepEqual(readMcpCatalog(text,"http").tools,[]);
+    assert.deepEqual(readMcpCatalog(text,"wasi",local.sandbox).tools,[]);
+  }
+});
+
+test("the HTTP catalog upgrade leaves verified local tools at the description limit available",()=>{
+  const local = normalizeMcpServerInput({name:"Local",namespace:"stock",transport:"wasi",
+    sandbox:{tool:{...read,description:"x".repeat(8000)},moduleBase64:"AGFzbQEAAAA="}});
+  const legacy = JSON.stringify(local.catalog.map(tool=>({catalogFormat:"complete.v1",...tool})));
+  assert.deepEqual(readMcpCatalog(legacy,"wasi",local.sandbox).tools,local.catalog);
+  assert.match(readMcpCatalog(legacy,"http").issue!,/обновите каталог/);
+});
+
+test("task-only execution on a second JSON-RPC result is rejected before SDK normalization",()=>{
+  const control = new AbortController();
+  const check = checkMcpCatalogStream("application/json",control);
+  const messages = [read,{...other,execution:{taskSupport:"required"}}].map((tool,id)=>
+    ({jsonrpc:"2.0",id,result:{tools:[tool]}}));
+  check(Buffer.from(JSON.stringify(messages)));
+  assert.throws(()=>check(),/режим задач/);
+  assert.equal(control.signal.aborted,true);
 });

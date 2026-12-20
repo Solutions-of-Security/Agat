@@ -860,6 +860,8 @@ export interface UpdateMcpServerInput extends Partial<CreateMcpServerInput> {
 }
 
 export interface McpCatalogTool {
+  /** Pinned managed STDIO profile that passed a direct-call probe. */
+  verifiedStdioProfile?: string;
   name: string;
   publicName: string;
   title: string | null;
