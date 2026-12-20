@@ -44,6 +44,8 @@ export function modelCharge(reservation: ModelReservation, receipt?: ModelReceip
   if (reservation.kind === "local") return 0;
   if (!receipt) return null;
   if (receipt.costMicros !== undefined) return count(receipt.costMicros) ? receipt.costMicros : null;
+  // Token counters cannot settle a receipt that may include other fees.
+  if (receipt.serverTools) return null;
   if (reservation.kind !== "tokens" || !count(receipt.inputTokens) || !count(receipt.outputTokens)) return null;
   const charge = receipt.inputTokens * reservation.inputMicros + receipt.outputTokens * reservation.outputMicros;
   return count(charge) ? charge : null;

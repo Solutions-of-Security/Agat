@@ -74,7 +74,9 @@ export function checkGenerationUsage(budget: GenerationBudget, usage: {
 class ReceiptDecimal {
   constructor(readonly source:string) {}
 }
-const receiptNames = new Set(["cost","prompt_tokens","input_tokens","completion_tokens","output_tokens","total_tokens",
+const serverUseFields = new Set(["server_tool_use","server_tool_use_details"]);
+const serverCounts = new Set(["tool_calls_executed","tool_calls_requested","web_search_requests"]);
+const receiptNames = new Set([...serverCounts,"cost","prompt_tokens","input_tokens","completion_tokens","output_tokens","total_tokens",
   "cache_creation_input_tokens","cache_read_input_tokens","prompt_eval_count","eval_count"]);
 function rememberNumber(parent:Record<string,unknown>, key:string, value:number, source:string) {
   if (receiptNames.has(key) && source!==String(value)) parent[key]=Object.freeze(new ReceiptDecimal(source));
@@ -110,13 +112,44 @@ export function reportedCount(fields:Record<string,unknown>, ...keys:string[]) {
   return checkedCount(...keys.map(key=>receiptUnits(fields,key,0)));
 }
 
+// A duplicate key or a partial response can defeat normal decoding. In that
+// case a field name alone may tighten reconciliation, never authorize a
+// charge. Match bounded JSON keys, including escaped ASCII spellings.
+export function hasServerToolMarker(body:Buffer) {
+  const source=body.toString("utf8");
+  for (const match of source.matchAll(/("(?:[a-z_]|\\u00[0-9a-fA-F]{2}){15,23}")\s*:/g)) {
+    if (serverUseFields.has(JSON.parse(match[1]!))) return true;
+  }
+  return false;
+}
+
+// A reported request alone is unexpected in the text-only profile. Counts
+// can overlap and must not be summed. Never treat malformed usage as zero.
+export function serverToolActivity(usage:Record<string,unknown>) {
+  let uncertain=false;
+  for (const name of serverUseFields) {
+    const value=usage[name];
+    if (value==null) continue;
+    if (typeof value!=="object" || Array.isArray(value)) { uncertain=true; continue; }
+    const fields=value as Record<string,unknown>;
+    for (const key of Object.keys(fields)) {
+      if (!serverCounts.has(key)) { uncertain=true; continue; }
+      try {
+        const count=reportedCount(fields,key);
+        if (count!==undefined && count>0) return "reported" as const;
+      } catch { uncertain=true; }
+    }
+  }
+  return uncertain ? "unverified" as const : undefined;
+}
+
 export function reportedCostMicros(usage:Record<string,unknown>) {
   return receiptUnits(usage,"cost",6);
 }
 
 export function parseModelJson(body: Uint8Array, receipt=true): unknown {
   try {
-    return parseStrictJson(body,receipt ? {child:"usage",record:rememberNumber} : undefined);
+    return parseStrictJson(body,receipt ? {child:"usage",details:serverUseFields,record:rememberNumber} : undefined);
   } catch {
     return incomplete();
   }
