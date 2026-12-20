@@ -155,7 +155,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
 });
 
 test("HTTP failure blocks existing tools and a second editor cannot overwrite a newer change", async ({ page, context }) => {
-  const upstream = { listTools: async () => { throw new Error(""); } };
+  const upstream = { listTools: async () => { throw new Error("PRIVATE upstream details"); } };
   await withCatalog(async ({ store, origin }) => {
     const id = store.createMcpServer({ name: "Каталог", namespace: "sales", endpoint: "https://sales.invalid", defaultPolicy: "approval" }).id;
     const tools = normalizeCatalogTools("sales", [{ name: "list", inputSchema: { type: "object" } }]);
@@ -187,8 +187,14 @@ test("HTTP failure blocks existing tools and a second editor cannot overwrite a 
       await expect(page.locator(".mcp-health")).toHaveText("готов");
       const count = page.locator(".mcp-summary strong").nth(2);
       await expect(count).toHaveText("1");
+      const failure = page.waitForResponse(res => res.url().endsWith("/mcp/servers/" + id + "/sync"));
       await page.getByRole("button", { name: "Синхронизировать", exact: true }).click();
+      const rejected = await failure;
+      expect(rejected.ok()).toBe(false);
+      expect(await rejected.text()).not.toContain("PRIVATE");
       await expect(page.locator(".mcp-server__error")).toContainText("Инструменты приостановлены");
+      await expect(page.locator(".mcp-server__error")).toContainText("Ошибка синхронизации MCP");
+      await expect(page.locator("body")).not.toContainText("PRIVATE");
       await expect(count).toHaveText("0");
       await expect(page.locator(".mcp-tool code")).toHaveText("sales__list");
     } finally {

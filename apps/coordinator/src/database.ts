@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
-import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
+import { McpCatalogError, catalogPrefix, encodeMcpCatalog, httpCatalogDiagnostic, readMcpCatalog } from "./mcp-catalog.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-failure.js";
@@ -5960,7 +5960,8 @@ export class AgatStore {
         catalogScope: row.catalog_scope,
         catalogExpiresAt: needsProbe ? null : row.catalog_expires_at,
         lastSyncAt: needsProbe ? null : row.last_sync_at,
-        lastError: row.last_error != null ? String(row.last_error).trim() || "Ошибка синхронизации MCP" : issue ?? null,
+        lastError: row.last_error == null ? issue ?? null : row.transport === "http"
+          ? httpCatalogDiagnostic(row.last_error) : String(row.last_error).trim() || "Ошибка синхронизации MCP",
         tools,
         totalCalls: Number(row.total_calls),
         waitingCalls: Number(row.waiting_calls),
@@ -6326,14 +6327,14 @@ export class AgatStore {
       const revision = requireTransfer(this,server.projectId,"mcp",expected," FOR SHARE");
       this.lockMcpEmergency("read");
       const emergency = storedMcpJson(this.getSetting("mcp_emergency_deny") ?? "") as {enabled?: unknown} | null;
-      if (emergency?.enabled !== false) throw new Error("MCP emergency-deny");
+      if (emergency?.enabled !== false) throw new McpCatalogError("emergency");
       const pg = this.db.dialect === "postgresql";
       // Credentials precede the server, matching key rotation.
       if (server.credentialId) {
         const credential = this.db.prepare("SELECT updated_at FROM credentials WHERE id=? AND project_id=?" +
           (pg ? " FOR SHARE" : "")).get(server.credentialId,server.projectId);
         if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt) {
-          throw new Error("Ключ MCP изменён или недоступен");
+          throw new McpCatalogError("rotated");
         }
       }
       const current = this.db.prepare(`SELECT * FROM mcp_servers WHERE id=? AND project_id=?
@@ -6341,7 +6342,7 @@ export class AgatStore {
       if (!current || server.transport !== "http" || mcpSettingsRevision(current) !== server.settingsRevision ||
           (!callId && current.updated_at !== server.updatedAt) || current.endpoint !== server.endpoint ||
           (current.credential_id ?? null) !== server.credentialId) {
-        throw new Error("MCP-сервер удалён или изменён во время операции");
+        throw new McpCatalogError("staleServer");
       }
       // Catalog writes require the exact snapshot. A tool call may span a
       // refresh as long as its pinned contract and approvals are still valid.
@@ -6382,7 +6383,7 @@ export class AgatStore {
         catalog_expires_at = ?, last_sync_at = ?, last_error = NULL, updated_at = ?
       WHERE id = ?${guard.sql}
     `).run(encodeMcpCatalog(tools), cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id, ...guard.args);
-    if (Number(result.changes) === 0) throw new Error("MCP-сервер удалён или изменён во время синхронизации");
+    if (Number(result.changes) === 0) throw new McpCatalogError("settings");
     const server = this.getMcpServerConnection(id);
     this.addEvent(null, null, null, "info", "mcp.catalog.synced", `Каталог MCP «${server?.name ?? id}» синхронизирован`, {
       projectId: server?.projectId ?? "global",
@@ -6397,7 +6398,8 @@ export class AgatStore {
     const guard = catalogWriteGuard(expected);
     const timestamp = connectionRevisionTime(expected?.updatedAt);
     // PostgreSQL TEXT rejects NUL. A malformed error must still revoke the catalog.
-    const safe = message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
+    const safe = (expected?.transport ?? "http") === "http" ? httpCatalogDiagnostic(message)
+      : message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
       .replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD") || "Ошибка синхронизации MCP";
     const result = this.db.prepare(`UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?${guard.sql}`).run(safe, timestamp, id, ...guard.args);
     if (Number(result.changes) === 0) return;

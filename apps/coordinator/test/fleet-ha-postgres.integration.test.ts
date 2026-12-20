@@ -3343,7 +3343,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       second.saveMcpCatalog(id, tools, 600_000, "private", updated);
       assert.throws(() => first.saveMcpCatalog(id, [], 600_000, "private", updated), /изменён/);
       second.saveMcpCatalogError(id, "broken\0response", first.getMcpServerConnection(id, project)!);
-      assert.equal(currentServer().lastError, "broken\uFFFDresponse");
+      assert.equal(currentServer().lastError, "Ошибка синхронизации MCP");
+      assert.equal(first.db.prepare("SELECT last_error FROM mcp_servers WHERE id=?").get(id)!.last_error,
+        "Ошибка синхронизации MCP");
       assert.equal(first.getMcpServerConnection(id, project)!.catalogFailed, true);
       first.saveMcpCatalog(id, tools, 60_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.getMcpServerConnection(id, project)!.catalogFailed, false);
@@ -3360,7 +3362,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return snapshot;
       };
       assert.throws(() => first.updateMcpServer(id, { name: "Stale" }, project), /изменились/);
-      assert.equal(currentServer().lastError, "New failure");
+      assert.equal(currentServer().lastError, "Ошибка синхронизации MCP");
       assert.equal(currentServer().name, project);
     } finally {
       first.close(); second.close();

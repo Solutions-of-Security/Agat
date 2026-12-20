@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { assertCatalogText, assertToolName, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
+import { McpCatalogError, assertCatalogText, assertToolName, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -365,12 +365,12 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     assertCatalogText(raw);
     assertToolName(raw?.name);
     requireDirectExecution(raw);
-    if (seenNames.has(raw.name)) throw new Error("Каталог MCP содержит повторяющееся имя инструмента");
+    if (seenNames.has(raw.name)) throw new McpCatalogError("duplicate");
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
-      throw new Error("Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16");
+      throw new McpCatalogError("longTitle");
     }
     const publicName = publicMcpToolName(namespace, raw.name);
-    if (seenPublicNames.has(publicName)) throw new Error(`Коллизия public tool name для ${raw.name}`);
+    if (seenPublicNames.has(publicName)) throw new McpCatalogError("collision");
     seenNames.add(raw.name);
     seenPublicNames.add(publicName);
     normalized.push({
@@ -402,10 +402,10 @@ export function scopedMcpServerCredential(
   };
   if (scope.kind === "mcp") {
     if (scope.expiresAt && scope.expiresAt <= new Date().toISOString()) {
-      throw new Error("Scope credentials MCP истёк");
+      throw new McpCatalogError("scope");
     }
     if (!scope.serverNamespaces.includes(server.namespace)) {
-      throw new Error(`Scope credentials не разрешает MCP namespace ${server.namespace}`);
+      throw new McpCatalogError("namespace");
     }
     if (operation === "catalog" && !scope.allowCatalog) return { ...server, credential: null };
     if (operation === "tool") {
@@ -428,19 +428,19 @@ function credentialHeaders(server: McpServerConnection, operation: "catalog" | "
   if (!scoped.credential) return {};
   if (scoped.credential.type === "api_key") {
     const apiKey = scoped.credential.data.apiKey;
-    if (!apiKey) throw new Error("API key MCP-сервера отсутствует");
+    if (!apiKey) throw new McpCatalogError("key");
     return { Authorization: `Bearer ${apiKey}` };
   }
   if (scoped.credential.type === "http_header") {
     const headerName = scoped.credential.data.headerName;
     const headerValue = scoped.credential.data.headerValue;
-    if (!headerName || !headerValue) throw new Error("HTTP header credentials MCP-сервера неполны");
+    if (!headerName || !headerValue) throw new McpCatalogError("header");
     if (isReservedMcpCredentialHeader(headerName)) {
-      throw new Error("Этот HTTP-заголовок управляется MCP gateway и не может быть credentials");
+      throw new McpCatalogError("reserved");
     }
     return { [headerName]: headerValue };
   }
-  throw new Error("Тип credentials MCP-сервера не поддерживается");
+  throw new McpCatalogError("credentials");
 }
 
 const RESERVED_MCP_HEADERS = new Set([
@@ -488,7 +488,8 @@ function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: Ht
     if (new Headers(init?.headers).get("mcp-method") === "tools/list") phase = pages;
     const counter = inspection ? phase : { bytes: 0 };
     const oversized = () => {
-      const error = new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
+      const error = inspection ? new McpCatalogError("oversized")
+        : new Error(`MCP response превышает лимит ${maxResponseBytes} байт`);
       inspection?.abort(error);
       return error;
     };
@@ -564,6 +565,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     }
     // During discovery the pinned SDK awaits transport.onclose and has
     // not yet installed the regular request cancellation handler.
+    let connected = false;
     const closeProbe = () => { void transport.close().catch(() => undefined); };
     inspection?.signal.addEventListener("abort", closeProbe, { once: true });
     try {
@@ -573,15 +575,17 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         inspection?.signal.removeEventListener("abort", closeProbe);
       }
       inspection?.signal.throwIfAborted();
+      connected = true;
       return await operation(client, (count) => {
         inspection?.signal.throwIfAborted();
-        if (invalidated) throw new Error("Каталог MCP изменился во время синхронизации");
-        if (!complete || count !== entries) throw new Error("SDK вернул неполный каталог MCP");
+        if (invalidated) throw new McpCatalogError("changed");
+        if (!complete || count !== entries) throw new McpCatalogError("incomplete");
         return { ttlMs, cacheScope: privateCatalog ? "private" : "public" };
       }, inspection?.signal);
     } catch (error) {
       inspection?.signal.throwIfAborted();
-      throw error;
+      if (!inspection || error instanceof McpCatalogError || error instanceof TransferPolicyError) throw error;
+      throw new McpCatalogError(connected ? "list" : "discover");
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -747,7 +751,9 @@ export class McpGateway {
       const save = () => this.store.saveMcpCatalog(id,result.tools,result.ttlMs,result.cacheScope,server);
       if (dispatch) dispatch(save);
       else { assertCurrent(); save(); }
-    } catch (error) {
+    } catch (cause) {
+      const error = server.transport !== "http" || cause instanceof McpCatalogError || cause instanceof TransferPolicyError
+        ? cause : new McpCatalogError("sync");
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
         const fail = () => this.store.saveMcpCatalogError(id,error instanceof Error ? error.message : "Ошибка синхронизации MCP",server);

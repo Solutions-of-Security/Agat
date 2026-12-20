@@ -7,6 +7,58 @@ import { hasStdioProbe, isManagedStdio } from "./managed-stdio.js";
 import { parseStrictJsonText } from "./strict-json.js";
 import type { McpCatalogTool, McpIsolatedToolDefinition, McpSandboxSummary } from "./types.js";
 
+// The SDK may include response bodies, headers or schema values in an
+// exception. Only fixed local text may cross the HTTP catalog boundary.
+const diagnostics = {
+  name: "Имя инструмента MCP должно содержать до 256 символов без управляющих знаков",
+  description: "Описание инструмента MCP должно быть строкой до 8000 единиц UTF-16 без повреждённых символов",
+  number: "Некорректное число в описании инструмента MCP",
+  invalidText: "Определение инструмента MCP содержит повреждённые символы",
+  inputObject: "Для инструмента MCP обязательна входная схема с type object",
+  inputProperties: "Поле properties входной схемы MCP должно быть объектом",
+  required: "Поле required входной схемы MCP должно быть списком уникальных строк",
+  inputSchema: "Некорректная входная схема MCP",
+  outputSchema: "Некорректная выходная схема MCP",
+  annotations: "Некорректные аннотации инструмента MCP",
+  execution: "Некорректный режим исполнения инструмента MCP",
+  taskRequired: "Инструменту MCP необходим неподдерживаемый режим задач",
+  unknownMode: "Неизвестный режим исполнения инструмента MCP",
+  title: "Некорректный заголовок инструмента MCP",
+  wire: "Некорректный UTF-8 или JSON каталога MCP",
+  duplicate: "Каталог MCP содержит повторяющееся имя инструмента",
+  longTitle: "Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16",
+  collision: "Коллизия public tool name в каталоге MCP",
+  oversized: "Ответ каталога MCP превышает лимит размера",
+  changed: "Каталог MCP изменился во время синхронизации",
+  incomplete: "SDK вернул неполный каталог MCP",
+  discover: "Не удалось согласовать протокол с HTTP-сервером MCP",
+  list: "Не удалось получить список инструментов HTTP-сервера MCP",
+  sync: "Ошибка синхронизации MCP",
+  settings: "MCP-сервер удалён или изменён во время синхронизации",
+  staleServer: "MCP-сервер удалён или изменён во время операции",
+  rotated: "Ключ MCP изменён или недоступен",
+  emergency: "MCP emergency-deny",
+  scope: "Scope credentials MCP истёк",
+  namespace: "Scope credentials не разрешает MCP namespace",
+  key: "API key MCP-сервера отсутствует",
+  header: "HTTP header credentials MCP-сервера неполны",
+  reserved: "Этот HTTP-заголовок управляется MCP gateway и не может быть credentials",
+  credentials: "Тип credentials MCP-сервера не поддерживается",
+} as const;
+
+export class McpCatalogError extends Error {
+  constructor(code: keyof typeof diagnostics) {
+    super(diagnostics[code]);
+  }
+}
+
+const allowedDiagnostics = new Set<string>(Object.values(diagnostics));
+
+// Existing databases may contain free-form upstream errors.
+export function httpCatalogDiagnostic(message: unknown): string {
+  return typeof message === "string" && allowedDiagnostics.has(message) ? message : diagnostics.sync;
+}
+
 const descriptionLimit = 8_000;
 // v1 discarded execution.taskSupport before caching HTTP tools.
 const previousFormat = "complete.v1";
@@ -15,14 +67,14 @@ export const catalogPrefix = '[{"catalogFormat":"' + format + '",';
 
 export function assertToolName(name: unknown): asserts name is string {
   if (typeof name !== "string" || !name.trim() || name.length > 256 || /[\u0000-\u001F\u007F-\u009F\uD800-\uDFFF]/u.test(name)) {
-    throw new Error("Имя инструмента MCP должно содержать до 256 символов без управляющих знаков");
+    throw new McpCatalogError("name");
   }
 }
 
 export function toolDescription(value: unknown): string {
   if (value === undefined) return "";
   if (typeof value !== "string" || value.length > descriptionLimit || /[\uD800-\uDFFF]/u.test(value)) {
-    throw new Error("Описание инструмента MCP должно быть строкой до 8000 единиц UTF-16 без повреждённых символов");
+    throw new McpCatalogError("description");
   }
   return value;
 }
@@ -60,9 +112,9 @@ function validSchema(schema: Record<string, unknown>): boolean {
 }
 
 export function assertCatalogText(value: unknown): void {
-  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Некорректное число в описании инструмента MCP");
+  if (typeof value === "number" && !Number.isFinite(value)) throw new McpCatalogError("number");
   if (typeof value === "string" && /[\uD800-\uDFFF]/u.test(value)) {
-    throw new Error("Определение инструмента MCP содержит повреждённые символы");
+    throw new McpCatalogError("invalidText");
   }
   if (value && typeof value === "object") {
     for (const [key, part] of Object.entries(value)) {
@@ -74,18 +126,18 @@ export function assertCatalogText(value: unknown): void {
 
 export function toolInputSchema(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || (value as { type?: unknown }).type !== "object") {
-    throw new Error("Для инструмента MCP обязательна входная схема с type object");
+    throw new McpCatalogError("inputObject");
   }
   const schema = value as Record<string, unknown>;
   if (schema.properties !== undefined && (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties))) {
-    throw new Error("Поле properties входной схемы MCP должно быть объектом");
+    throw new McpCatalogError("inputProperties");
   }
   if (schema.required !== undefined && (!Array.isArray(schema.required) ||
     !schema.required.every((key) => typeof key === "string") || new Set(schema.required).size !== schema.required.length)) {
-    throw new Error("Поле required входной схемы MCP должно быть списком уникальных строк");
+    throw new McpCatalogError("required");
   }
   assertCatalogText(schema);
-  if (!validSchema(schema)) throw new Error("Некорректная входная схема MCP");
+  if (!validSchema(schema)) throw new McpCatalogError("inputSchema");
   return schema;
 }
 
@@ -96,7 +148,7 @@ function catalogObject(value: unknown): value is Record<string, unknown> {
 // The MCP SDK also accepts output schemas with a non-object root.
 // Validate the declaration against its meta-schema, not a generated result.
 export function toolOutputSchema(value: unknown): Record<string, unknown> {
-  if (!catalogObject(value) || !validSchema(value)) throw new Error("Некорректная выходная схема MCP");
+  if (!catalogObject(value) || !validSchema(value)) throw new McpCatalogError("outputSchema");
   assertCatalogText(value);
   return value;
 }
@@ -106,23 +158,21 @@ export function toolAnnotations(value: unknown): Record<string, unknown> {
       || (value.title !== undefined && typeof value.title !== "string")
       || ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"].some(
         key => value[key] !== undefined && typeof value[key] !== "boolean")) {
-    throw new Error("Некорректные аннотации инструмента MCP");
+    throw new McpCatalogError("annotations");
   }
   assertCatalogText(value);
   return value;
 }
 
-class UnsupportedExecution extends Error {}
-
 // The gateway only dispatches a regular tools/call. Approval and local
 // scheduling never start, poll or cancel an upstream MCP task.
 export function requireDirectExecution(tool: object): void {
   if (!("execution" in tool) || tool.execution === undefined) return;
-  if (!catalogObject(tool.execution)) throw new UnsupportedExecution("Некорректный режим исполнения инструмента MCP");
+  if (!catalogObject(tool.execution)) throw new McpCatalogError("execution");
   const mode = tool.execution.taskSupport;
-  if (mode === "required") throw new UnsupportedExecution("Инструменту MCP необходим неподдерживаемый режим задач");
+  if (mode === "required") throw new McpCatalogError("taskRequired");
   if (mode !== undefined && mode !== "forbidden" && mode !== "optional") {
-    throw new UnsupportedExecution("Неизвестный режим исполнения инструмента MCP");
+    throw new McpCatalogError("unknownMode");
   }
 }
 
@@ -130,7 +180,7 @@ function checkStoredTool(tool: McpIsolatedToolDefinition): void {
   requireDirectExecution(tool);
   assertToolName(tool.name);
   if (tool.title != null && (typeof tool.title !== "string" || tool.title.length > 200)) {
-    throw new Error("Некорректный заголовок инструмента MCP");
+    throw new McpCatalogError("title");
   }
   assertCatalogText(tool.title);
   toolDescription(tool.description);
@@ -211,7 +261,7 @@ export function checkMcpCatalogStream(contentType: string | null, abort: AbortCo
     } catch (cause) {
       // A broken SSE response must not be resumed after a priming event.
       // Keep all upstream data and JSON parser excerpts out of diagnostics.
-      const error = cause instanceof UnsupportedExecution ? cause : new Error("Некорректный UTF-8 или JSON каталога MCP");
+      const error = cause instanceof McpCatalogError ? cause : new McpCatalogError("wire");
       abort.abort(error);
       throw error;
     }
