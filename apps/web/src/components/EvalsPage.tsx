@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import type {
   Agent,
   AgatRole,
@@ -14,6 +14,8 @@ import type {
   KnowledgeCollection,
   PromptRegistryEntry,
 } from "../types";
+import { EvalModelNotice, EvalModelScore } from "./EvalModelStatus";
+import { missingJudgeResult, withLatestEval } from "../lib/evalSnapshot";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
@@ -135,12 +137,14 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
   const [selectedDatasetId, setSelectedDatasetId] = useState<string | null>(datasetTarget);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [writing, setBusy] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const busy = writing || selecting;
   const [error, setError] = useState<string | null>(null);
   const [promptEditor, setPromptEditor] = useState<{ promptId: string | null; content: string; note: string; name: string } | null>(null);
   const [datasetEditor, setDatasetEditor] = useState<DatasetDraft | null>(null);
   const [experimentEditor, setExperimentEditor] = useState<CreateEvalExperimentRequest | null>(null);
-  const [reviewItem, setReviewItem] = useState<GoldenEvalItem | null>(null);
+  const [reviewItem, setReviewItem] = useState<(GoldenEvalItem & {rubric: EvalRubricCriterion[]}) | null>(null);
   const [reviewScores, setReviewScores] = useState<Record<string, number>>({});
   const [reviewRationale, setReviewRationale] = useState("");
   const [judgeModel, setJudgeModel] = useState("");
@@ -163,16 +167,25 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
     { id: "prompts", label: <>Prompt registry <span>{snapshot?.counts.prompts ?? 0}</span></> },
   ];
 
-  const load = useCallback(async (signal?: AbortSignal, requestedExperimentId: string | null = selectedExperimentId) => {
+  const currentLoad = useRef<AbortController | null>(null);
+  const target = useRef<string | null>(null);
+  const load = useCallback(async (requestedExperimentId: string | null = target.current) => {
+    currentLoad.current?.abort();
+    const controller = new AbortController();
+    currentLoad.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
     try {
-      const snapshotPromise = api.evals(signal);
-      const detailPromise = requestedExperimentId ? api.evalExperiment(requestedExperimentId, signal) : Promise.resolve(null);
-      const [next, selectedDetail] = await Promise.all([snapshotPromise, detailPromise]);
-      if (signal?.aborted) return;
+      const next = await api.evals(signal);
+      if (controller.signal.aborted) return;
       const targetId = requestedExperimentId && next.experiments.some((item) => item.id === requestedExperimentId)
         ? requestedExperimentId
         : next.experiments[0]?.id ?? null;
-      setSnapshot(next);
+      const selected = targetId ? await api.evalExperiment(targetId, signal) : null;
+      if (controller.signal.aborted) return;
+      if (targetId && selected?.id !== targetId) throw new Error("Не удалось сверить результаты эксперимента.");
+      target.current = targetId;
+      setSnapshot(withLatestEval(next, selected));
+      setDetail(selected);
       setSelectedExperimentId(targetId);
       setSelectedPromptId((current) => next.prompts.some((prompt) => prompt.id === current)
         ? current
@@ -180,34 +193,45 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
       setSelectedDatasetId((current) => next.datasets.some((dataset) => dataset.id === current)
         ? current
         : next.datasets[0]?.id ?? null);
-      if (selectedDetail && selectedDetail.id === targetId) setDetail(selectedDetail);
-      else if (targetId) setDetail(await api.evalExperiment(targetId, signal));
-      else setDetail(null);
       setError(null);
     } catch (requestError) {
-      if (requestError instanceof DOMException && requestError.name === "AbortError") return;
+      if (controller.signal.aborted) return;
+      if (requestError instanceof ApiError && [401, 403].includes(requestError.status)) {
+        setReviewItem(null);
+        setExperimentEditor(null);
+        setPromptEditor(null);
+        setDatasetEditor(null);
+      }
+      setSnapshot(null);
+      setDetail(null);
       setError(requestError instanceof Error ? requestError.message : "Не удалось загрузить golden eval");
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (currentLoad.current === controller) {
+        setSelecting(false);
+        currentLoad.current = null;
+        setLoading(false);
+      }
     }
-  }, [selectedExperimentId]);
+  }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
+    target.current = null;
     setLoading(true);
     setSnapshot(null);
     setDetail(null);
     setSelectedExperimentId(null);
-    void load(controller.signal, null);
-    return () => controller.abort();
-  }, [projectId]); // eslint-disable-line react-hooks/exhaustive-deps
+    void load(null);
+    return () => currentLoad.current?.abort();
+  }, [projectId, load]);
 
   useEffect(() => {
     const active = snapshot?.experiments.some((experiment) =>
       ["queued", "running", "scoring"].includes(experiment.status),
     );
     if (!active) return;
-    const timer = window.setInterval(() => void load(), 4_000);
+    const timer = window.setInterval(() => {
+      if (!currentLoad.current) void load();
+    }, 4_000);
     return () => window.clearInterval(timer);
   }, [load, snapshot?.experiments]);
 
@@ -226,16 +250,12 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   }
 
   async function selectExperiment(id: string) {
+    target.current = id;
     setSelectedExperimentId(id);
-    setBusy(true);
-    try {
-      setDetail(await api.evalExperiment(id));
-      setError(null);
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось открыть experiment");
-    } finally {
-      setBusy(false);
-    }
+    setDetail(null);
+    setJudgeModel("");
+    setSelecting(true);
+    await load(id);
   }
 
   const selectedPrompt = snapshot?.prompts.find((prompt) => prompt.id === selectedPromptId) ?? null;
@@ -335,6 +355,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
     if (!experimentEditor) return;
     void mutate(async () => {
       const created = await api.createEvalExperiment(experimentEditor);
+      target.current = created.id;
       setSelectedExperimentId(created.id);
       setDetail(created);
       return created;
@@ -345,13 +366,13 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
     const scores = Object.fromEntries((detailDatasetVersion?.rubric ?? []).map((criterion) => [criterion.id, 80]));
     setReviewScores(scores);
     setReviewRationale("");
-    setReviewItem(item);
+    setReviewItem({...item, rubric: detailDatasetVersion?.rubric ?? []});
   }
 
   function saveReview(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!reviewItem) return;
-    const rubric = detailDatasetVersion?.rubric ?? [];
+    const rubric = reviewItem.rubric;
     void mutate(() => api.reviewEvalItem(reviewItem.id, {
       ...(rubric.length > 0 ? { scores: reviewScores } : { overallScore: reviewScores.overall ?? 80 }),
       rationale: reviewRationale,
@@ -386,7 +407,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   const passingByPromptVersion = useMemo(() => {
     const result = new Map<string, GoldenEvalExperiment>();
     for (const experiment of snapshot?.experiments ?? []) {
-      if (experiment.gates.overall !== "pass") continue;
+      if (experiment.gates.overall !== "pass" || experiment.status !== "completed") continue;
       result.set(`${experiment.promptId}:${experiment.promptVersion}`, experiment);
     }
     return result;
@@ -411,13 +432,15 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
         </div>
       </div>
 
-      {error ? <button className="evals-error" type="button" onClick={() => setError(null)}><Icon name="warning" size={16} />{error}</button> : null}
+      {error ? <button className="evals-error" type="button" onClick={() => snapshot ? setError(null) : void load()}>
+        <Icon name="warning" size={16} />{error}{!snapshot && " Обновить историю"}
+      </button> : null}
 
       <section className="evals-summary" aria-label="Сводка golden eval">
         <div><span>Prompt versions</span><strong>{snapshot?.counts.promptVersions ?? 0}</strong><small>{snapshot?.counts.prompts ?? 0} registries</small></div>
         <div><span>Golden examples</span><strong>{snapshot?.datasets.reduce((sum, dataset) => sum + (dataset.versions[0]?.examples.length ?? 0), 0) ?? 0}</strong><small>{snapshot?.counts.datasetVersions ?? 0} dataset versions</small></div>
-        <div><span>Experiments</span><strong>{snapshot?.counts.experiments ?? 0}</strong><small>{snapshot?.counts.passingExperiments ?? 0} прошли gate</small></div>
-        <div><span>Активный gate</span><strong>{detail?.qualityScore === null || detail?.qualityScore === undefined ? "N/A" : `${detail.qualityScore}`}</strong><small>порог {detail?.minQualityScore ?? 80}/100</small></div>
+        <div><span>Experiments</span><strong>{snapshot?.counts.experiments ?? 0}</strong><small>{snapshot?.counts.passingExperiments ?? 0} {snapshot?.counts.passingExperiments===1 ? "прошёл" : "прошли"} проверку допуска</small></div>
+        <div><span>{(detail?.staleCandidate || detail?.staleJudge) && detail.qualityScore != null ? "Прежний балл" : "Результат проверки"}</span><strong>{detail?.qualityScore === null || detail?.qualityScore === undefined ? "N/A" : `${detail.qualityScore}`}</strong><small>порог {detail?.minQualityScore ?? 80}/100</small></div>
       </section>
 
       <PackReleasePanel key={projectId} projectId={projectId} />
@@ -441,7 +464,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
               <>
                 <header className="eval-detail__head">
                   <div><span>EXPERIMENT · {statusCopy[detail.status] ?? detail.status}</span><h2>{detail.name}</h2><p>{detail.datasetName} v{detail.datasetVersion} · {detail.promptName} v{detail.promptVersion} · {detail.model ?? "model auto"}</p></div>
-                  <div className="eval-detail__score"><strong>{detail.qualityScore ?? "N/A"}</strong><small>quality / 100</small></div>
+                  <EvalModelScore score={detail.qualityScore} historical={!!(detail.staleCandidate || detail.staleJudge)} />
                 </header>
                 <div className="eval-gates">
                   <Gate name="completion" value={detail.gates.completion} />
@@ -456,6 +479,8 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
                   <span><small>Judge</small>{detail.counts.judgeReviewed}</span>
                   <span><small>Создан</small>{formatDate(detail.createdAt)}</span>
                 </div>
+                <EvalModelNotice candidate={detail.staleCandidate} judge={detail.staleJudge} manual
+                  unverified={detail.items.some(item=>!!item.candidateError)} missingJudge={missingJudgeResult(detail)} />
                 <div className="eval-judge-bar">
                   <div><strong>Optional model judge</strong><small>Запускается как отдельный локальный run; raw output hash остаётся в audit trail.</small></div>
                   <input value={judgeModel} list="eval-model-options" placeholder="judge model" onChange={(event) => setJudgeModel(event.target.value)} disabled={!canRun || detail.gates.completion !== "pass"} />
@@ -476,7 +501,8 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
                         <div><span>OUTPUT</span><p>{item.output || "Output ещё не получен"}</p></div>
                       </div>
                       {item.deterministicDetails.length ? <div className="eval-checks">{item.deterministicDetails.map((check, index) => <span className={check.pass ? "is-pass" : "is-fail"} key={`${check.kind}-${check.term}-${index}`}>{check.pass ? "✓" : "×"} {check.kind === "required_term" ? "must" : "must not"}: {check.term}</span>)}</div> : null}
-                      {item.judgeError ? <p className="eval-item__error">Judge: {item.judgeError}</p> : null}
+                      {item.candidateError && <p className="eval-item__error">{item.candidateError}</p>}
+                      {item.judgeError && <p className="eval-item__error">Модель-судья. {item.judgeError}</p>}
                       {item.reviews?.length ? <details className="eval-audit"><summary>Audit trail · {item.reviews.length}</summary>{item.reviews.map((review) => <div key={review.id}><strong>{review.kind} · {review.overallScore}</strong><span>{review.reviewer} · {formatDate(review.createdAt)}</span><p>{review.rationale}</p></div>)}</details> : null}
                     </article>
                   ))}
@@ -523,7 +549,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
 
       {experimentEditor ? <Modal title="Новый golden experiment" subtitle="Каждый run получает exact dataset, prompt version и model pin." onClose={() => setExperimentEditor(null)}><form className="eval-form" onSubmit={saveExperiment}><label className="field"><span>Название</span><input required maxLength={120} autoFocus value={experimentEditor.name} onChange={(event) => setExperimentEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label><div className="eval-form__grid"><label className="field"><span>Dataset</span><select required value={experimentEditor.datasetId} onChange={(event) => { const dataset = snapshot?.datasets.find((item) => item.id === event.target.value); setExperimentEditor((current) => current ? { ...current, datasetId: event.target.value, datasetVersion: dataset?.currentVersion ?? 1 } : current); }}>{snapshot?.datasets.map((dataset) => <option value={dataset.id} key={dataset.id}>{dataset.name} · v{dataset.currentVersion}</option>)}</select></label><label className="field"><span>Prompt version</span><select required value={`${experimentEditor.promptId}:${experimentEditor.promptVersion}`} onChange={(event) => { const [promptId, rawVersion] = event.target.value.split(":"); const prompt = snapshot?.prompts.find((item) => item.id === promptId); setExperimentEditor((current) => current && promptId ? { ...current, promptId, promptVersion: Number(rawVersion), agentId: prompt?.agentId ?? current.agentId, model: prompt?.activeModel ?? current.model } : current); }}>{snapshot?.prompts.flatMap((prompt) => prompt.versions.map((version) => <option value={`${prompt.id}:${version.version}`} key={`${prompt.id}:${version.version}`}>{prompt.name} · v{version.version}{version.active ? " · active" : ""}</option>))}</select></label></div><div className="eval-form__grid"><label className="field"><span>Agent runtime</span><select required value={experimentEditor.agentId} onChange={(event) => setExperimentEditor((current) => current ? { ...current, agentId: event.target.value } : current)}>{agents.map((agent) => <option value={agent.id} key={agent.id}>{agent.name}</option>)}</select></label><label className="field"><span>Model pin</span><input list="eval-model-options" maxLength={200} value={experimentEditor.model ?? ""} placeholder="auto" onChange={(event) => setExperimentEditor((current) => current ? { ...current, model: event.target.value || null } : current)} /></label></div><label className="field"><span>Quality threshold · {experimentEditor.minQualityScore}/100</span><input type="range" min={0} max={100} step={1} value={experimentEditor.minQualityScore} onChange={(event) => setExperimentEditor((current) => current ? { ...current, minQualityScore: Number(event.target.value) } : current)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setExperimentEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Запустить batch</button></div></form></Modal> : null}
 
-      {reviewItem ? <Modal title={`Human rubric · ${reviewItem.name}`} subtitle="Оценка добавляется в audit trail; прежние review не перезаписываются." onClose={() => setReviewItem(null)}><form className="eval-form" onSubmit={saveReview}>{(detailDatasetVersion?.rubric ?? []).length ? detailDatasetVersion?.rubric.map((criterion) => <label className="field eval-score-field" key={criterion.id}><span>{criterion.label} · weight {criterion.weight}<b>{reviewScores[criterion.id] ?? 80}</b></span><small>{criterion.description}</small><input type="range" min={0} max={100} step={1} value={reviewScores[criterion.id] ?? 80} onChange={(event) => setReviewScores((current) => ({ ...current, [criterion.id]: Number(event.target.value) }))} /></label>) : <label className="field eval-score-field"><span>Итоговая оценка<b>{reviewScores.overall ?? 80}</b></span><input type="range" min={0} max={100} step={1} value={reviewScores.overall ?? 80} onChange={(event) => setReviewScores({ overall: Number(event.target.value) })} /></label>}<label className="field"><span>Обоснование</span><textarea required rows={5} maxLength={4_000} value={reviewRationale} onChange={(event) => setReviewRationale(event.target.value)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setReviewItem(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Сохранить review</button></div></form></Modal> : null}
+      {reviewItem ? <Modal title={`Human rubric · ${reviewItem.name}`} subtitle="Оценка добавляется в audit trail; прежние review не перезаписываются." onClose={() => setReviewItem(null)}><form className="eval-form" onSubmit={saveReview}>{reviewItem.rubric.length ? reviewItem.rubric.map((criterion) => <label className="field eval-score-field" key={criterion.id}><span>{criterion.label} · weight {criterion.weight}<b>{reviewScores[criterion.id] ?? 80}</b></span><small>{criterion.description}</small><input type="range" min={0} max={100} step={1} value={reviewScores[criterion.id] ?? 80} onChange={(event) => setReviewScores((current) => ({ ...current, [criterion.id]: Number(event.target.value) }))} /></label>) : <label className="field eval-score-field"><span>Итоговая оценка<b>{reviewScores.overall ?? 80}</b></span><input type="range" min={0} max={100} step={1} value={reviewScores.overall ?? 80} onChange={(event) => setReviewScores({ overall: Number(event.target.value) })} /></label>}<label className="field"><span>Обоснование</span><textarea required rows={5} maxLength={4_000} value={reviewRationale} onChange={(event) => setReviewRationale(event.target.value)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setReviewItem(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Сохранить review</button></div></form></Modal> : null}
     </main>
   );
 }

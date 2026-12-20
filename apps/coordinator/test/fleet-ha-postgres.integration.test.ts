@@ -4018,10 +4018,13 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
   it("verifies a local evaluation receipt on another coordinator before allowing promotion", async t=>{
     const suffix=randomUUID().slice(0,8),project="receipt-"+suffix;
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-eval-"));
-    const peer=http.createServer((req,res)=>{
-      req.resume();
+    const peer=http.createServer(async (req,res)=>{
+      let body="";
+      for await (const data of req) body+=data;
+      const {model}=JSON.parse(body);
+      const content=model==="judge" ? JSON.stringify({overallScore:93,rationale:"Checked"}) : "approved";
       res.setHeader("content-type","application/json");
-      res.end(JSON.stringify({done:true,done_reason:"stop",model:"writer",message:{content:"approved"}}));
+      res.end(JSON.stringify({done:true,done_reason:"stop",model,message:{content}}));
     });
     peer.listen(0,"127.0.0.1");
     await once(peer,"listening");
@@ -4042,21 +4045,95 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const {id,promptId}=runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope(project);
         const c=a.modelConnections.create(project,{provider:"ollama",model:"writer",endpoint,name:"Writer"},"admin");
-        const agentId=String(a.createAgent({name:"Writer",role:"Editor",systemPrompt:"Check.",model:c.reference},project).id);
+        const writer={name:"Writer",role:"Editor",systemPrompt:"Check.",model:c.reference};
+        const freeProject = ()=>b.modelCostWrite(()=>b.db.prepare(
+          "SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").all(project).length);
+        assert.equal(freeProject(),1);
+        const agentId=a.modelCostWrite(()=>{
+          const agent=String(a.createAgent(writer,project).id);
+          assert.equal(freeProject(),0);
+          return agent;
+        });
+        a.modelCostWrite(()=>{
+          assert.ok(a.updateAgent(agentId,{...writer,role:"Editor 2"},project));
+          assert.equal(freeProject(),0);
+        });
+        assert.equal(freeProject(),1);
         const promptId=String(a.listPromptRegistry(project).find(p=>p.agentId===agentId)!.id);
-        const datasetId=String(a.createEvalDataset({name:"Test",examples:[{input:"Question",requiredTerms:["approved"]}]},project).id);
+        const datasetId=String(a.createEvalDataset({name:"Test",examples:["One","Two"].map(input=>({input,requiredTerms:["approved"]}))},project).id);
         const id=String(a.createEvalExperiment({name:"Test",promptId,datasetId,promptVersion:1,agentId,model:c.reference},project).id);
         return {id,promptId};
       });
-      assert.equal((await runServerModel(b))?.reason,"lease.completed");
+      for (let i=0;i<2;i++) assert.equal((await runServerModel(b))?.reason,"lease.completed");
+      const judge=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const target=a.modelConnections.create(project,{provider:"ollama",model:"judge",endpoint,name:"Judge"},"admin");
+        a.judgeEvalExperiment(id,{model:target.reference},project);
+        return target;
+      });
+      for (let i=0;i<2;i++) assert.equal((await runServerModel(b))?.reason,"lease.completed");
       runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope(project);
         const overall=()=> (a.getEvalExperiment(id,project)!.gates as Record<string,unknown>).overall;
         assert.equal(overall(),"pass");
-        assert.equal(b.db.prepare("UPDATE model_calls SET status='failed_settled' WHERE project_id=?").run(project).changes,1);
+        const available = () => b.modelCostWrite(()=>[
+          b.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").all(project).length,
+          b.db.prepare("SELECT id FROM model_connections WHERE project_id=? FOR UPDATE SKIP LOCKED").all(project).length,
+          b.db.prepare("SELECT id FROM model_calls WHERE project_id=? FOR UPDATE SKIP LOCKED").all(project).length,
+          b.db.prepare("SELECT id FROM eval_experiment_items WHERE experiment_id=? FOR UPDATE SKIP LOCKED").all(id).length,
+        ]);
+        assert.deepEqual(available(),[1,2,4,2]);
+        a.modelCostWrite(()=>{
+          assert.ok(a.promotePrompt(promptId,{version:1,experimentId:id},project));
+          assert.deepEqual(available(),[0,0,0,0]);
+        });
+        assert.deepEqual(available(),[1,2,4,2]);
+        assert.equal(b.db.prepare("UPDATE model_calls SET status='failed_settled' WHERE project_id=? AND connection_id<>?")
+          .run(project,judge.id).changes,2);
         assert.notEqual(overall(),"pass");
         assert.throws(()=>a.promotePrompt(promptId,{version:1,experimentId:id},project),/quality gate/);
+        assert.equal(b.db.prepare("UPDATE model_calls SET status='settled' WHERE project_id=? AND connection_id<>?")
+          .run(project,judge.id).changes,2);
+        assert.equal(overall(),"pass");
+        b.modelConnections.update(project,judge.id,{revision:1,enabled:true},"admin");
+        assert.notEqual(overall(),"pass");
+        assert.throws(()=>a.promotePrompt(promptId,{version:1,experimentId:id},project),/судьи изменились/);
+        assert.equal(a.db.prepare("SELECT id FROM events WHERE type='prompt.promoted' AND project_id=?").all(project).length,1);
       });
+      // Hold the first item as an activation would. A review of the last
+      // one must wait before it takes that row, otherwise the two can deadlock.
+      const locker=new pg.Client({connectionString:systemUrl,statement_timeout:10_000});
+      let worker:Worker|undefined;
+      try {
+        await locker.connect();
+        const {rows}=await locker.query("SELECT id FROM eval_experiment_items WHERE experiment_id=$1 ORDER BY id",[id]);
+        assert.equal(rows.length,2);
+        await locker.query("BEGIN");
+        await locker.query("SELECT id FROM eval_experiment_items WHERE id=$1 FOR UPDATE",[rows[0].id]);
+        const instance="grade-review-"+suffix;
+        worker=new Worker(new URL("./eval-item-review-replica.mjs",import.meta.url),{
+          execArgv:[],workerData:{options:{...storeOptions(instance,dir),modelEndpoints:[endpoint]},project,item:rows[1].id},
+        });
+        const done=Promise.all([once(worker,"message"),once(worker,"exit")]);
+        let failure:unknown;
+        void done.catch(error=>{failure=error;});
+        await eventually(async()=>{
+          if (failure) throw failure;
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          return (await locker.query(`SELECT pid FROM pg_stat_activity WHERE application_name=$1
+            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`,[instance+"-tenant"])).rowCount;
+        },"a manual review should be waiting on the first item");
+        assert.equal((await locker.query("SELECT id FROM eval_experiment_items WHERE id=$1 FOR UPDATE NOWAIT",
+          [rows[1].id])).rowCount,1);
+        await locker.query("COMMIT");
+        const [[ok],[exit]]=await done;
+        assert.equal(exit,0);
+        assert.equal(ok,true);
+        assert.equal((await locker.query("SELECT id FROM eval_reviews WHERE item_id=$1 AND kind='human'",
+          [rows[1].id])).rowCount,1);
+      } finally {
+        await releaseResources(()=>locker.end(),()=>worker?.terminate());
+      }
     } finally { a.close(); b.close(); }
   });
 

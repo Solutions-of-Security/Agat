@@ -1589,6 +1589,7 @@ export interface GoldenEvalItem {
   judgeRunId: string | null;
   judgeStatus: RunStatus | null;
   judgeError: string | null;
+  candidateError?: string;
   humanScore: number | null;
   judgeScore: number | null;
   qualityScore: number | null;
@@ -1597,6 +1598,8 @@ export interface GoldenEvalItem {
 }
 
 export interface GoldenEvalExperiment {
+  staleCandidate?: boolean;
+  staleJudge?: boolean;
   id: string;
   name: string;
   status: "queued" | "running" | "scoring" | "completed" | "failed";
