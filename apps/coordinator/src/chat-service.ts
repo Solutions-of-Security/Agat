@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { APPROVE_ROLES, hasAllowedRole } from "./access-policy.js";
 import { deliveryId, readRunDeliverySource } from "./chat-run-events.js";
 import { migrateSubscriptions, observeSubscription, SubscriptionRecovery, subscriptionEvent, targetVersion,
   type Subscription } from "./chat-run-subscriptions.js";
@@ -29,6 +30,14 @@ type DeliveryState = {
   seq: number; body: string; text: string | null;
 };
 const deliveryFields = "id AS eventId, status, attempts, replays, due, attempt_id AS attemptId, seq, body, text";
+
+function mayApprove(actor: AuthContext) {
+  return actor.scopes?.has("approve") === true && hasAllowedRole(actor.roles, APPROVE_ROLES);
+}
+
+function approvalNotice(event: ChatEvent | undefined) {
+  return event?.subscriptionId != null && (event.type === "approval-requested" || event.type === "mcp-approval-requested");
+}
 
 function deliveryScope(session: Session) {
   return session.watch_run != null ? { subscriptionId: session.id } : { conversationId: session.id };
@@ -265,7 +274,7 @@ export class ChatService {
   private readonly saveNotice = (sessionId: string, id: string, build: (sequence: number) => object) =>
     this.persistEvent(sessionId, id, null, build);
 
-  private retireObsoleteActions(sessionId: string) {
+  private retireObsoleteActions(sessionId: string, canApprove: boolean) {
     // A resolved request with a long Retry-After must not keep the next
     // live action or final event behind it. Preserve in-flight/unknown sends.
     const earlier = this.db.prepare(`SELECT * FROM chat_outbox WHERE session = ? AND status IN ('pending','retry')`)
@@ -273,12 +282,17 @@ export class ChatService {
     if (earlier.length) {
       const session = this.db.prepare("SELECT * FROM chat_sessions WHERE id = ?").get(sessionId) as Session;
       for (const row of earlier) {
-        if (this.currentNotice(session, row)) continue;
+        if (this.canRetryNotice(session, row, canApprove)) continue;
         const stopped = this.db.prepare("UPDATE chat_outbox SET status = 'dead-letter' WHERE id = ? AND session = ?")
           .run(row.id, sessionId);
         if (Number(stopped.changes) !== 1) throw new ChatError(503, "Не удалось остановить доставку устаревшего уведомления");
       }
     }
+  }
+
+  private canRetryNotice(session: Session, row: Outgoing, canApprove?: boolean) {
+    const event = this.currentNotice(session, row);
+    return !!event && (!approvalNotice(event) || (canApprove ?? this.subscriptionMayApprove(session)));
   }
 
   private currentNotice(session: Session, row: Outgoing) {
@@ -541,7 +555,16 @@ export class ChatService {
     });
   }
 
-  private deliveryPage(session: Session, limit: number, before?: unknown, filter?: unknown) {
+  private subscriptionMayApprove(session: Pick<Session, "subject" | "credential" | "project">) {
+    try {
+      return mayApprove(this.auth.chatActor(session.subject, session.credential, session.project, null));
+    } catch (error) {
+      if (error instanceof AuthenticationError) return false;
+      throw error;
+    }
+  }
+
+  private deliveryPage(session: Session, limit: number, before?: unknown, filter?: unknown, canApprove = false) {
     if (filter !== undefined && filter !== "all" && filter !== "attention") {
       throw new ChatError(400, "Некорректный фильтр уведомлений");
     }
@@ -568,10 +591,18 @@ export class ChatService {
         !storedEvent(session, row.eventId, seq, body, text, { db: this.db, now });
       return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: saved?.type ?? "invalid",
         ...(obsolete && { obsolete: true }),
+        ...(!canApprove && approvalNotice(saved) && { approvalRestricted: true }),
         ...(saved?.telegramPart && { telegramPart: saved.telegramPart }), ...(!saved && { invalidContent: true }),
         ageSeconds: Math.max(0, Math.floor((now - row.created) / 1000)) };
     });
     return { ...deliveryScope(session), deliveries, nextBefore };
+  }
+
+  hasRunSubscriptions(actor: Actor): boolean {
+    // A removed callback must not hide the owner's existing stop control.
+    return actor.principalKind === "user" && Boolean(this.db.prepare(`SELECT 1 FROM chat_sessions
+      WHERE project = ? AND subject = ? AND deadline > ? AND watch_run IS NOT NULL LIMIT 1`)
+      .get(actor.projectId, actor.subject, this.clock()));
   }
 
   private deliveryMetrics(actor: Actor) {
@@ -732,8 +763,12 @@ export class ChatService {
     if (!prior || data.deliveryVersion !== deliveryVersion(session.id, prior)) {
       throw new ChatError(409, "Обновите состояние уведомления перед повторной отправкой.");
     }
-    if (!storedEvent(session, eventId, prior.seq, prior.body, prior.text, { db: this.db, now: this.clock() })) {
+    const event = storedEvent(session, eventId, prior.seq, prior.body, prior.text, { db: this.db, now: this.clock() });
+    if (!event) {
       throw new ChatError(409, "Содержимое уведомления не подтверждено. Повтор недоступен.");
+    }
+    if (approvalNotice(event) && (!mayApprove(actorNow) || !this.subscriptionMayApprove(session))) {
+      throw new AuthenticationError(403, "Нет прав на согласование");
     }
     if (prior.status !== "dead-letter" && !(prior.status === "unknown" && data.confirmNotDelivered === true)) {
       throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
@@ -836,12 +871,14 @@ export class ChatService {
         .get(id, project, actor.subject, current.credentialId!, digest(callback.url), Math.floor(now / 1000),
           now + RETENTION, runId, source.instanceId) as Subscription | undefined;
       if (!created) throw new ChatError(503, "Не удалось сохранить подписку");
-      observeSubscription(this.db, created, now, this.saveNotice);
+      observeSubscription(this.db, created, now, this.saveNotice, mayApprove(current));
       audit(id, true);
       return { subscriptionId: id, runId, closed: false };
     }
     if (!session) throw new ChatError(404, "Подписка не найдена");
-    if (method === "GET" && operation === "deliveries") return this.deliveryPage(session, 50, data.before, data.filter);
+    if (method === "GET" && operation === "deliveries") {
+      return this.deliveryPage(session, 50, data.before, data.filter, mayApprove(current) && this.subscriptionMayApprove(session));
+    }
     if (method === "POST" && operation === "replay") {
       exact("subscriptionId", "eventId", "deliveryVersion", "confirmNotDelivered");
       if (data.subscriptionId !== session.id) throw new ChatError(409, "Обновите сведения о подписке");
@@ -855,11 +892,12 @@ export class ChatService {
       WHERE session = ? AND status IN ('unknown','dead-letter')`).get(id)!.n);
   }
 
-  private validateTarget(session: Session) {
+  private validateTarget(session: Session, event?: ChatEvent) {
     this.enabled();
     if (session.closed || session.deadline <= this.clock()) throw new ChatError(409, "Диалог закрыт");
     try {
-      this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+      const recipient = this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+      if (approvalNotice(event) && !mayApprove(recipient)) throw new AuthenticationError(403, "Нет прав на согласование");
       if (session.watch_run != null) this.auth.assertRunAllowed(session.watch_run, session.project);
     } catch (error) {
       // The delegation may be revoked independently of a valid browser login.
@@ -931,8 +969,9 @@ export class ChatService {
     if (!this.subscriptions.recover(this.store, this.clock, (session, observedAt) => {
       // Resolving the first of two parallel approvals may emit no new
       // action. Recheck any delayed blocker even when both are queued.
-      this.retireObsoleteActions(session.id);
-      observeSubscription(this.db, session, observedAt, this.saveNotice);
+      const canApprove = this.subscriptionMayApprove(session);
+      this.retireObsoleteActions(session.id, canApprove);
+      observeSubscription(this.db, session, observedAt, this.saveNotice, canApprove);
     })) failed = true;
     if (cleanup) this.lastCleanup = now;
 
@@ -996,7 +1035,7 @@ export class ChatService {
       if (!session) throw new ChatError(409, "Событие уже отозвано");
       const event = this.currentNotice(session, row);
       if (!event) throw new ChatError(409, "Содержимое уведомления не подтверждено");
-      return { session, recipient: this.validateTarget(session), event };
+      return { session, recipient: this.validateTarget(session, event), event };
     };
     let active = true, started = false;
     try {
@@ -1043,7 +1082,7 @@ export class ChatService {
       // earlier action is already in flight. Do not reactivate it on 429.
       const watch = this.db.prepare("SELECT * FROM chat_sessions WHERE id = ? AND watch_run IS NOT NULL")
         .get(row.session) as Session | undefined;
-      save(watch && (watch.deadline <= this.clock() + retry * 1000 || !this.currentNotice(watch, row))
+      save(watch && (watch.deadline <= this.clock() + retry * 1000 || !this.canRetryNotice(watch, row))
         ? "dead-letter" : "retry");
     });
   }

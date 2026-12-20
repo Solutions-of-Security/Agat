@@ -118,7 +118,12 @@ export async function accessToken(): Promise<string | null> {
 // a new tab, then keep reads and writes bound to that tab's own selection.
 let selectedProject: string | undefined;
 let projectRevision = 0;
+const projectListeners = new Set<() => void>();
 export function activeProjectRevision() { return projectRevision; }
+export function subscribeActiveProject(listener: () => void) {
+  projectListeners.add(listener);
+  return () => { projectListeners.delete(listener); };
+}
 export function activeProjectId(): string {
   if (selectedProject) return selectedProject;
   try {
@@ -131,8 +136,12 @@ export function activeProjectId(): string {
 }
 
 export function setActiveProjectId(projectId: string): void {
-  if (activeProjectId() !== projectId) projectRevision++;
+  const changed = activeProjectId() !== projectId;
   selectedProject = projectId;
+  if (changed) {
+    projectRevision++;
+    for (const listener of projectListeners) listener();
+  }
   try {
     window.sessionStorage.setItem(PROJECT_KEY, projectId);
     window.localStorage.setItem(PROJECT_KEY, projectId);

@@ -535,8 +535,24 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
   );
 }
 
+const RunSubscription = lazy(() => import("./RunSubscription"));
+
+function SubscriptionButton({ project, run }: { project: string; run: Run }) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button className="button button--secondary" type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      <Icon name="bell" size={17} />Уведомления о запуске
+    </button>
+    {open && <Suspense fallback={<span role="status">Загрузка…</span>}>
+      <RunSubscription project={project} runId={run.id} instanceId={run.process?.instanceId ?? null}
+        name={run.name} onClose={() => setOpen(false)} />
+    </Suspense>}
+  </>;
+}
+
 interface RunDetailProps {
   visible: boolean;
+  subscriptionsEnabled?: boolean;
   collections: KnowledgeCollection[];
   canManageSources: boolean;
   canOpenProcesses: boolean;
@@ -579,6 +595,7 @@ function ReportOpening({ artifactId, project }: { artifactId: string; project: s
 
 export function RunDetail({
   visible,
+  subscriptionsEnabled,
   collections,
   canManageSources,
   canOpenProcesses,
@@ -1015,6 +1032,9 @@ export function RunDetail({
               <Icon name="repeat" size={17} />Повторить
             </button>
           ) : null}
+          {visible && subscriptionsEnabled && !detailedRun.dataPolicy && !staleMessage &&
+            <SubscriptionButton key={JSON.stringify([projectId, detailedRun.id, detailedRun.process?.instanceId])}
+              project={projectId} run={detailedRun} />}
           {cancellable && canCancelRuns && !useIntentCancel ? (
             <button className="button button--danger" type="button" disabled={busy} onClick={() => setConfirmCancel(true)}>
               <Icon name="close" size={17} />Остановить

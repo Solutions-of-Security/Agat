@@ -220,6 +220,8 @@ export function RunsPage({
           </section>
         ) : <RunDetail
           visible={!mobile || detailOpen}
+          subscriptionsEnabled={canCreateRuns && (overview.hasRunSubscriptions === true ||
+            !!overview.deployment?.capabilities.some(item => item.operation === "callbacks" && item.available))}
           projectId={projectId}
           collections={overview.project?.id === projectId ? overview.knowledge.collections : []}
           canManageSources={access.canDesign}

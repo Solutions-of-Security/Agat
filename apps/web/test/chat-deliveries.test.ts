@@ -54,3 +54,33 @@ test("part labels require a Telegram conversation and a possible position", asyn
   for (const value of [null, {}, { index: 1, total: 1 }, { index: "1", total: 2 }, { index: 0, total: 2 },
     { index: 3, total: 2 }, { index: 1, total: 100 }]) await assert.rejects(readParts(value));
 });
+
+test("run notices accept only the selected subscription, notice types and consistent obsolete flags", async () => {
+  const subscriptionId = "2516b75e-2e2a-49c6-b4ff-2eeceae0a479";
+  const receipt = { eventId: item.eventId, subscriptionId, replayedVersion: item.deliveryVersion, replays: 1, status: "pending" };
+  const notice = { ...page, subscriptionId, conversationId: undefined };
+  const load = (data: unknown) => readDeliveryPage(Response.json(data), subscriptionId, "all", undefined, false, "subscription");
+  const stale = { ...item, obsolete: true };
+  assert.deepEqual((await load({ ...notice, deliveries: [stale] })).deliveries, [stale]);
+  await readReplayReceipt(Response.json(receipt), subscriptionId, item, "subscription");
+  await assert.rejects(readReplayReceipt(Response.json(receipt), subscriptionId, item));
+  await assert.rejects(readReplayReceipt(Response.json({ ...receipt, conversationId: id }), subscriptionId, item, "subscription"));
+  await assert.rejects(readDeliveryPage(Response.json(notice), subscriptionId, "all"));
+  for (const mixed of [{ conversationId: id }, { subscriptionId: item.eventId }, { subscriptionId: undefined, conversationId: subscriptionId },
+    { deliveries: [{ ...item, type: "reset" }] }, { deliveries: [{ ...item, obsolete: "true" }] },
+    { deliveries: [{ ...stale, status: "pending" }] }, { deliveries: [{ ...item, telegramPart: { index: 1, total: 2 } }] }]) {
+    await assert.rejects(load({ ...notice, ...mixed }));
+  }
+  await assert.rejects(read({ ...page, deliveries: [stale] }));
+});
+
+test("MCP notices can flag restricted replay only for a subscription approval", async () => {
+  const subscriptionId = "55f5d26a-4025-4a73-b85e-567fc251f886";
+  const approve = { ...item, type: "mcp-approval-requested", approvalRestricted: true };
+  const load = (entry: object) => readDeliveryPage(Response.json({ subscriptionId, deliveries: [entry], nextBefore: null }),
+    subscriptionId, "attention", undefined, false, "subscription");
+  assert.deepEqual((await load(approve)).deliveries, [approve]);
+  await assert.rejects(load({ ...item, approvalRestricted: true }));
+  await assert.rejects(load({ ...approve, approvalRestricted: "false" }));
+  await assert.rejects(read({ ...page, deliveries: [approve] }));
+});

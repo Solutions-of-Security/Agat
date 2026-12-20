@@ -24,7 +24,7 @@ function fixture(t: TestContext) {
   const worker = store.registerNode({ name: "fixture", enrollmentToken: "unused", platform: "test", models: ["synthetic"] });
   store.setRunIdentityGuard(identities);
   const read = (runId: string, cursor = 0, now = Date.now()) => store.atomic(() =>
-    readRunDeliverySource(store.db, { project: "default", subject: owner.subject, runId }, cursor, now));
+    readRunDeliverySource(store.db, { project: "default", subject: owner.subject, runId }, cursor, now, true));
   const start = (approvalRequired = true) => asOwner(() => store.createRun({
     name: "Private name", input: "Private request", agentIds: [String(agent.id)], approvalRequired, resultDestination: "artifacts",
   })).id;

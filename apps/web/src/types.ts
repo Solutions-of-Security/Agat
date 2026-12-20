@@ -1756,6 +1756,7 @@ export interface Overview {
   reportOpeningEnabled?: boolean;
   modelConnections?: ModelConnection[];
   deployment?: import("../../coordinator/src/deployment-contract").DeploymentSnapshot;
+  hasRunSubscriptions?: boolean;
   generatedAt: string;
   project: ProjectSummary | null;
   processRuntime: {
