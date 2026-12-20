@@ -149,17 +149,20 @@ export async function dispatchA2A(
   if (!auth || auth.mode !== remote.authMode || auth.mode === "oauth2_token_exchange") {
     throw new Error("Подключение A2A не допускает делегирование токена пользователя");
   }
-  const current = () => {
+  const check = () => {
     signal.throwIfAborted();
     const live = requireA2AAgent(store, project, c);
     if (live.updatedAt !== remote.updatedAt || live.skillId !== remote.skillId ||
         live.authMode !== auth.mode || store.getA2ARemoteAuth(remote.id, project)?.bearerToken !== auth.bearerToken) {
       throw new Error("Подключение A2A изменилось");
     }
+    // Reading the current credentials can wait on the database. Validate
+    // the active lease, consent and hold after the last of those reads.
+    beforeSend();
     signal.throwIfAborted();
     if (Date.now() >= assignment.deadlineMs) invalidDraft();
   };
-  const card = await discoverA2ARemote(remote.agentCardUrl, remote.skillId, policy, { beforeSend: current, signal });
+  const card = await discoverA2ARemote(remote.agentCardUrl, remote.skillId, policy, { beforeSend: check, signal });
   if (card.cardSha256 !== c.upstream || card.skillId !== remote.skillId || card.interfaceUrl !== c.endpoint ||
       !card.inputModes.includes("text/plain") || !card.outputModes.includes("text/plain") ||
       card.tenant !== remote.tenant) throw new Error("Подключение A2A изменило Agent Card или skill");
@@ -173,7 +176,6 @@ export async function dispatchA2A(
   let localId = "";
   // Reserve immediately before the POST, after DNS validation. A crash after
   // this commit leaves an explicit unknown outcome, never a resubmission.
-  const check = () => { beforeSend(); current(); };
   const reserve = () => {
     check();
     localId = reserveDraft(() => String(store.recordA2AOutboundTask(remote, request, {},

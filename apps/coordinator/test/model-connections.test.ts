@@ -431,3 +431,22 @@ test("a loopback model cannot acquire an external per-token price", t=>{
   assert.throws(()=>store.modelConnections.update("default",c.id,{revision:1,inputMicros:2,outputMicros:5},"admin"),/локального/);
   assert.equal(store.modelConnections.resolve("default",pinned(c)).revision,1);
 });
+
+for (const change of ["string","nested","duplicate","invalid","truncated","missing"]) {
+  test("a stored recipient approval must be a set of pinned references: " + change, async t => {
+    const store = new AgatStore(":memory:",cloudOptions);
+    t.after(() => store.close());
+    const c = store.modelConnections.create("default",remote,"admin");
+    const ref = pinned(c);
+    const run = launch(store,[create(store,c.reference)],"Hello",[ref]);
+    const lease = store.leaseServerModel()!;
+    const raw = change === "string" ? JSON.stringify(ref + "0")
+      : change === "nested" ? JSON.stringify([ref, [ref]])
+      : change === "duplicate" ? JSON.stringify([ref,ref])
+      : change === "truncated" ? JSON.stringify([ref]).slice(0,-1)
+      : change === "missing" ? JSON.stringify([ref + "0"]) : JSON.stringify([ref, c.reference]);
+    store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(raw,run.id);
+    await assert.rejects(store.modelConnections.execute(lease,AbortSignal.timeout(2000)), /Нет разрешения/);
+    assert.equal(store.modelConnections.summary("default").calls.length,0);
+  });
+}

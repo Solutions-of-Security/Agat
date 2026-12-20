@@ -4212,6 +4212,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     const policy = { allowLoopback:true, timeoutMs:3000, maxResponseBytes:65536 };
     let base = "";
     let cardReads = 0;
+    let onCard: (() => void) | undefined;
     const pending: Array<Record<string,unknown> | undefined> = [];
     const sends: Array<{skill:string;tenant:string;price:number}> = [];
     let contextId = "";
@@ -4222,6 +4223,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       res.setHeader("content-type","application/json");
       if (req.url === "/card") {
         cardReads++;
+        onCard?.();
         res.end(JSON.stringify({name:"Editorial",defaultInputModes:["text/plain"],defaultOutputModes:["text/plain"], skills:[{id:"outline",name:"Draft"},{id:"article",name:"Draft"}],
           supportedInterfaces:[{protocolBinding:"HTTP+JSON",protocolVersion:"1.0",tenant:"editor",url:base+"/a2a"}]}));
       } else if (req.method==="POST" && req.url==="/a2a/editor/message:send") {
@@ -4390,6 +4392,19 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.deepEqual(foreign.remotes,[]);
         assert.deepEqual(foreign.calls,[]);
       });
+      const revoked = submit("Approved until the peer card is read");
+      let removed = 0;
+      onCard = () => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        removed = Number(b.db.prepare("DELETE FROM model_approvals WHERE project_id=? AND run_id=?").run(project,revoked.id).changes);
+      });
+      assert.equal((await runServerModel(a))?.reason,"lease.failed");
+      assert.equal(removed,1);
+      assert.equal(sends.length,2);
+      const afterRevocation = b.modelConnections.summary(project);
+      assert.equal(afterRevocation.calls.find(call=>"run_id" in call && call.run_id===revoked.id)?.status,"blocked");
+      assert.equal(afterRevocation.spentMicros,100);
+      assert.equal(afterRevocation.heldMicros,0);
     } finally {
       peer.closeAllConnections();
       await new Promise<void>(resolve=>peer.close(()=>resolve()));
