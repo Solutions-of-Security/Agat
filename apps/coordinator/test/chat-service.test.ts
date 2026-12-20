@@ -2407,17 +2407,18 @@ test("the Telegram webhook check rejects incomplete or contradictory responses w
   }
 });
 
-function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup = () => {},
-  trace: (phase: string) => void = () => {}) {
+function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup: (name: string) => void = () => {},
+  trace: (phase: string) => void = () => {}, opened?: (options: https.RequestOptions) => void) {
   const calls: string[] = [];
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  t.mock.method(dns, "lookup", async () => {
+  t.mock.method(dns, "lookup", async (name: string) => {
     trace("dns");
-    lookup();
+    lookup(name);
     return [{ address: "2001:4860:abcd::1", family: 6 }];
   });
   t.mock.method(https, "request", (options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
     trace("open");
+    opened?.(options);
     const path = String(options.path);
     calls.push(path);
     let body = "";
@@ -2427,9 +2428,16 @@ function telegramStub(t: TestContext, response: (route: string, body: string) =>
       write(bytes: Buffer) { trace("write"); body += bytes.toString(); },
       end() {
         trace("end");
-        queueMicrotask(() => {
+        queueMicrotask(async () => {
           trace("ack");
-          const payload = response(path, body);
+          let payload: unknown;
+          try {
+            const pending = response(path, body);
+            payload = pending instanceof Promise ? await pending : pending;
+          } catch (error) {
+            request.emit("error", error);
+            return;
+          }
           if (payload instanceof Error) {
             request.emit("error", payload);
             return;
@@ -3227,9 +3235,10 @@ for (const phase of ["check-receipt", "register-preflight", "register-dispatch"]
 }
 
 async function withTelegramIngress(t: TestContext, f: ReturnType<typeof fixture>,
-  run: (post: (body: string, suppliedSecret?: string) => Promise<Response>) => Promise<void>) {
-  // No network delivery. Tests can explicitly pump the fixture's local sender.
-  const paused = t.mock.method(ChatService.prototype, "pump", async () => {});
+  run: (post: (body: string, suppliedSecret?: string) => Promise<Response>) => Promise<void>,
+  delivery: "local" | "mock-https" = "local") {
+  // Only the in-process HTTPS fixture exercises the background delivery timer.
+  const paused = delivery === "local" ? t.mock.method(ChatService.prototype, "pump", async () => {}) : undefined;
   const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
     deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
   try {
@@ -3237,11 +3246,12 @@ async function withTelegramIngress(t: TestContext, f: ReturnType<typeof fixture>
     const address = server.address(); assert.ok(address && typeof address !== "string");
     await run((body, suppliedSecret = secret) =>
       fetch("http://127.0.0.1:" + address.port + base + "telegram/webhook", {
+        signal: AbortSignal.any([t.signal, AbortSignal.timeout(12_000)]),
         method: "POST", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": suppliedSecret }, body,
       }));
   } finally {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
-    paused.mock.restore();
+    paused?.mock.restore();
   }
 }
 
@@ -3524,4 +3534,162 @@ test("Telegram HTTP acknowledges two local Ollama turns before inference and kee
       t.diagnostic(JSON.stringify({ model, elapsedMs: Date.now() - started, retained: true,
         delivery: f.sent.map(x => x.event.type) }));
     });
+  });
+
+test("background Telegram delivery and OpenRouter inference respect per-turn consent across HTTP",
+  { timeout: 60_000 }, async t => {
+    const f = fixture(t);
+    const connection = f.store.modelConnections.create("alpha", { provider: "openrouter", name: "Chat writer",
+      model: "org/writer", upstream: "vendor", inputMicros: 1, outputMicros: 1, contextWindow: 4096, maxTokens: 256,
+      budgetMicros: 20_000, apiKey: "synthetic-chat-key" }, "admin");
+    f.store.modelConnections.limits("alpha", { revision: 0, budgetMicros: 20_000, runMicros: 5_000 }, "admin");
+    const systemPrompt = "Short answers only.";
+    const agent = f.store.createAgent({ name: "Assistant", role: "Answers", systemPrompt, model: connection.reference }, "alpha");
+    const url = await f.create({ agentId: agent.id, bindingId: f.binding.id });
+    const deliveries: { chat_id: string; text: string; protect_content: boolean; link_preview_options: unknown }[] = [];
+    const requests: { model: string; messages: unknown[]; provider: { only: string[]; allow_fallbacks: boolean } }[] = [];
+    const answers = ["Первый ответ", "Уточнённый ответ"];
+    const prompts = ["Открытый вопрос", "Уточните первый ответ"];
+    const release: (() => void)[] = [];
+    const gates = answers.map(() => new Promise<void>(ready => release.push(ready)));
+    const resolved: string[] = [];
+    const connections: boolean[] = [];
+    const charges = [71, 83];
+    const routes = telegramStub(t, (route, raw) => {
+      const body = JSON.parse(raw);
+      if (route === "/bot" + token + "/sendMessage") {
+        deliveries.push(body);
+        return { ok: true, result: { message_id: 3000 + deliveries.length, date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(body.chat_id), type: "private" }, from: { id: 123456, is_bot: true }, text: body.text } };
+      }
+      if (route === "/api/v1/chat/completions") {
+        const index = requests.length;
+        requests.push(body);
+        return gates[index]?.then(() => ({ model: "org/writer", provider: "vendor",
+          usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101, cost: charges[index]! / 1_000_000 },
+          choices: [{ message: { role: "assistant", content: answers[index] }, finish_reason: "stop" }],
+        })) ?? new Error("Extra model request");
+      }
+      return new Error("Unexpected request");
+    }, host => resolved.push(host), undefined, options => {
+      const model = options.path === "/api/v1/chat/completions";
+      const expected = model ? "openrouter.ai" : "api.telegram.org";
+      const headers = options.headers as Record<string, string>;
+      connections.push(options.method === "POST" && options.hostname === "2001:4860:abcd::1" &&
+        options.servername === expected && options.rejectUnauthorized === true &&
+        headers.host === expected && headers.authorization === (model ? "Bearer synthetic-chat-key" : undefined));
+    });
+    const waitFor = async (reason: string, check: () => boolean) => {
+      const deadline = Date.now() + 12_000;
+      while (!check()) {
+        t.signal.throwIfAborted();
+        assert.ok(Date.now() < deadline, reason);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+    const events = () => f.store.db.prepare("SELECT id, status, body FROM chat_outbox ORDER BY seq").all();
+    const delivered = (count: number) => waitFor("Expected " + count + " confirmed notifications", () => {
+      const rows = events();
+      return rows.length >= count && rows.every(row => row.status === "delivered");
+    });
+    const runIds: string[] = [];
+    await withTelegramIngress(t, f, async post => {
+      const send = async (id: number, text: string) => {
+        const input = update(id, text);
+        input.message.date += 2;
+        const body = JSON.stringify(input);
+        const submit = async () => {
+          const response = await post(body);
+          assert.equal(response.status, 200);
+          assert.deepEqual(await response.json(), { ok: true });
+        };
+        await submit();
+        return submit;
+      };
+      try {
+        let previous = "";
+        for (const [index, prompt] of prompts.entries()) {
+          const n = 1 + index * 4;
+          await send(n, index ? "/public " + previous + " Stale consent" : "Unapproved input");
+          await delivered(n);
+          assert.equal(requests.length, index);
+          assert.equal(f.count(), index);
+          const challenge = deliveries[n - 1]!.text;
+          assert.match(challenge, /openrouter/);
+          const code = /\/public ([0-9a-f]{12})/.exec(challenge)?.[1];
+          assert.ok(code && code !== previous);
+          previous = code;
+          const message = "/public " + code + " " + prompt;
+          const repeat = await send(n + 1, message);
+          assert.equal(f.count(), index + 1);
+          await waitFor("Expected model start without a manual lease", () => {
+            const failed = f.store.db.prepare("SELECT id FROM runs WHERE project_id = 'alpha' AND status = 'failed'").get();
+            assert.ok(!failed, "A model run failed before dispatch");
+            return requests.length > index;
+          });
+          await repeat();
+          await send(n + 2, "/status");
+          await delivered(n + 2);
+          assert.equal(requests.length, index + 1);
+          const active = f.store.db.prepare("SELECT run FROM chat_turns WHERE status='active'").all();
+          assert.equal(active.length, 1);
+          const runId = String(active[0]!.run);
+          runIds.push(runId);
+          const link = origin + "/#runs/" + runId;
+          assert.ok(deliveries[n]!.text.includes(link));
+          assert.ok(deliveries[n + 1]!.text.includes(link));
+          assert.match(deliveries[n + 1]!.text, /running/);
+          const sent = requests[index]!;
+          assert.equal(sent.model, "org/writer");
+          assert.deepEqual(sent.provider.only, ["vendor"]);
+          assert.equal(sent.provider.allow_fallbacks, false);
+          const prior = [{ prompt: prompts[0], answer: answers[0] }];
+          const input = index === 0 ? prompt :
+            "История диалога (JSON)\n" + JSON.stringify(prior) + "\nТекущий запрос\n" + prompt;
+          assert.deepEqual(sent.messages, [{ role: "system", content: systemPrompt }, { role: "user", content: input }]);
+          assert.ok(!JSON.stringify(sent).includes(code));
+          release[index]!();
+          // No owner GET or manual pump should be needed to join the final answer.
+          await delivered(n + 3);
+          assert.ok(deliveries[n + 2]!.text.includes(answers[index]!));
+          assert.ok(deliveries[n + 2]!.text.includes(link));
+        }
+      } finally { for (const ready of release) ready(); }
+    }, "mock-https");
+    const history = await f.read(url);
+    assert.deepEqual(history.turns.map(turn => turn.runId), runIds);
+    assert.deepEqual(history.turns.map(turn => turn.prompt), prompts);
+    assert.deepEqual(history.turns.map(turn => turn.answer), answers);
+    const durable = events();
+    assert.deepEqual(durable.map(row => {
+      const event = JSON.parse(String(row.body));
+      assert.equal(event.eventId, row.id);
+      assert.equal(event.projectId, "alpha");
+      assert.equal(event.conversationId, url.split("/").at(-1));
+      return [event.type, event.runId, event.turnId];
+    }), history.turns.flatMap(turn => [
+      ["blocked", null, null],
+      ...["accepted", "status", "completed"].map(type => [type, turn.runId, turn.id]),
+    ]));
+    assert.equal(deliveries.length, 8);
+    assert.equal(requests.length, 2);
+    assert.equal(routes.length, 10);
+    assert.deepEqual(connections, Array(10).fill(true));
+    assert.deepEqual(resolved.sort(), [...Array(8).fill("api.telegram.org"), "openrouter.ai", "openrouter.ai"]);
+    for (const delivery of deliveries) {
+      assert.equal(delivery.chat_id, f.binding.externalUserId);
+      assert.equal(delivery.protect_content, true);
+      assert.deepEqual(delivery.link_preview_options, { is_disabled: true });
+      assert.doesNotMatch(delivery.text, /synthetic-chat-key|Stale consent|Unapproved input/);
+    }
+    const calls = f.store.db.prepare("SELECT run_id, status, charged_micros, details_json FROM model_calls WHERE project_id='alpha'").all();
+    assert.equal(calls.length, 2);
+    for (const [index, id] of runIds.entries()) {
+      const call = calls.find(item => item.run_id === id);
+      assert.equal(call?.status, "settled");
+      assert.equal(call.charged_micros, charges[index]);
+      const details = JSON.parse(String(call.details_json));
+      assert.equal(details.actualProvider, "vendor");
+      assert.equal(details.actualModel, "org/writer");
+    }
   });
