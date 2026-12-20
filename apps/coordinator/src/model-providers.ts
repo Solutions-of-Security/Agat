@@ -1,4 +1,5 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
+import { disabledOpenRouterPlugins, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
@@ -114,8 +115,13 @@ export const adapters: Record<Provider, Adapter> = {
   "openai-compatible": compatible,
   openrouter: {
     ...compatible, endpoint: "https://openrouter.ai/api/v1",
-    request: (c, messages) => ({ ...compatible.request(c, messages),
-      provider: { only: [c.upstream], order: [c.upstream], data_collection: "deny", allow_fallbacks: false, require_parameters: true } }),
+    request: (c, messages) => {
+      requireOpenRouterTextModel(c.model);
+      return { ...compatible.request(c, messages),
+        plugins:disabledOpenRouterPlugins(),
+        provider: { only:[c.upstream], order:[c.upstream], data_collection:"deny",
+          allow_fallbacks:false, require_parameters:true } };
+    },
     ...parseAnswer(body => {
       return { ...compatibleUsage(body), costMicros: reportedCostMicros(obj(body.usage)) };
     }, compatibleText),
@@ -166,6 +172,7 @@ export function approvedEndpoint(provider: Provider, value: string, allowlist: s
   const endpoint = modelEndpoint(value || fixed);
   if (fixed && fixed !== endpoint) throw new Error("Адрес этого провайдера фиксирован");
   if (!allowlist.includes(endpoint)) throw new Error("Адрес не разрешён в AGAT_MODEL_ENDPOINTS");
+  requireOpenRouterAdapter(provider,endpoint);
   if (!isLocal(endpoint) && new URL(endpoint).protocol !== "https:") throw new Error("Для внешнего адреса требуется HTTPS");
   return endpoint;
 }

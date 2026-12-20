@@ -12,6 +12,7 @@ import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model
 import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
+import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpoints } from "./openrouter-endpoints.js";
 import { type CatalogRequest, approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
@@ -164,8 +165,9 @@ export class ModelConnections {
   }
   runOptions(project: string) {
     const policy = this.transferPolicy(project);
-    return this.list(project).map(({reference,name,provider,model,enabled,local,revision,recipient}) => ({
-      reference,name,provider,model,local,revision,recipient,enabled:enabled && (local || policy.enabled),
+    return this.list(project).map(({reference,name,provider,endpoint,model,enabled,local,revision,recipient}) => ({
+      reference,name,provider,model,local,revision,recipient,
+      enabled:enabled && (local || policy.enabled) && allowedTextProfile(provider,endpoint,model),
       ...(!local && policy.enabled && policy.revision ? { consentReference:approvedReference(policy,reference + ":" + revision) } : {}),
     }));
   }
@@ -227,6 +229,7 @@ export class ModelConnections {
     const model = required(body.model), name = required(body.name,80);
     const upstream = provider === "openrouter" || a2a ? required(body.upstream,100) : "";
     if (!/^[a-z0-9._/@:+-]+$/i.test(model) || upstream && !/^[a-z0-9._/-]+$/i.test(upstream)) throw new Error("Некорректный идентификатор модели или поставщика");
+    if (provider==="openrouter") requireOpenRouterTextModel(model);
     if (a2a && body.contextWindow !== undefined) throw new Error("Окно контекста задаётся на стороне агента A2A");
     const config: ModelConfig = { provider, endpoint, model, upstream,
       ...(a2a ? { maxTokens: integer(body.maxTokens ?? 1024,1,32768) } : generationSettings(body)),
@@ -299,6 +302,10 @@ export class ModelConnections {
       if (c.archive) return this.restore(project,c,String(row.config_json),body,actor);
       if (Object.keys(body).some(k=>!["revision","enabled","apiKey","budgetMicros","contextWindow","maxTokens","inputMicros","outputMicros","priceMicros"].includes(k))
         || body.enabled !== undefined && typeof body.enabled !== "boolean") throw new Error("Проверьте версию и параметры подключения");
+      if (body.enabled===true) {
+        requireOpenRouterAdapter(c.provider,c.endpoint);
+        if (c.provider==="openrouter") requireOpenRouterTextModel(c.model);
+      }
       if (c.provider==="a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
       let config = String(row.config_json);
       if (body.contextWindow !== undefined || body.maxTokens !== undefined) {
@@ -331,6 +338,7 @@ export class ModelConnections {
   resolve(project: string, reference: string) {
     const c = decode(this.row(project,reference.split(":")[1] ?? ""));
     if (c.archive || !c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
+    if (c.provider==="openrouter") requireOpenRouterTextModel(c.model);
     if (c.provider==="a2a") {
       if (!this.a2aPolicy) throw new Error("A2A выключен");
       const peer = requireA2AAgent(this.store,project,c);

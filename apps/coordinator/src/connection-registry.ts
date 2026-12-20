@@ -2,6 +2,7 @@ import { connectionChanges, eventCursor } from "./connection-audit.js";
 import { isA2ATaskState } from "./a2a.js";
 import type { CoordinatorConfig } from "./config.js";
 import { mcpSettingsRevision, type AgatStore } from "./database.js";
+import { allowedTextProfile } from "./openrouter-profile.js";
 import { adapters, approvedEndpoint, type Provider } from "./model-providers.js";
 
 const kinds = ["model", "a2a", "mcp"] as const;
@@ -53,7 +54,8 @@ export function modelLabel(raw: unknown, channels: Channels, allowlist: string[]
       const model = c.model as string;
       try {
         approvedEndpoint(provider === "a2a" ? "openai-compatible" : provider, c.endpoint, allowlist);
-        const channelEnabled = provider !== "a2a" || channels.a2aEnabled && channels.a2aOutboundEnabled;
+        const channelEnabled = allowedTextProfile(provider,c.endpoint,model)
+          && (provider !== "a2a" || channels.a2aEnabled && channels.a2aOutboundEnabled);
         return { provider, model, channelEnabled, ...archive };
       } catch {
         return { provider, model, channelEnabled: false, ...archive };

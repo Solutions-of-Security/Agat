@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/model-openrouter-profile.test.ts",
     "test/model-endpoints.test.ts",
     "test/model-catalog.test.ts",
     "test/mcp-http-arguments.test.ts",
