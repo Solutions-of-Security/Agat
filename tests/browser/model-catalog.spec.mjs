@@ -252,3 +252,160 @@ test("provider checks clear old results on empty, unrelated and late catalogs",a
     await expect(inspect).toBeDisabled();
   });
 });
+
+async function newFormat(page,name) {
+  const panel=page.getByRole("region",{name:"Подключения проекта"});
+  await button(panel,"Добавить подключение").click();
+  const form=panel.getByRole("form",{name:"Новое подключение"});
+  await form.getByLabel("Провайдер").selectOption("openrouter");
+  await form.getByLabel("Название подключения").fill(name);
+  await form.getByLabel("Идентификатор модели").fill(model);
+  await form.getByLabel("Поставщик OpenRouter").fill("vendor");
+  await form.getByLabel("Вход, $ за миллион токенов").fill("2");
+  await form.getByLabel("Ответ, $ за миллион токенов").fill("8");
+  await form.getByLabel("Лимит подключения").fill("5");
+  return {form,choice:form.getByLabel("Формат ответа"),save:button(form,"Сохранить подключение")};
+}
+
+for (const format of ["json_schema","answer_tool",""]) test("save and verify an OpenRouter answer format "+(format||"plain"),async ({page},info)=>{
+  await withCatalog(page,async ({registry,calls})=>{
+    const name="Сводка за день";
+    const {form,choice,save}=await newFormat(page,name);
+    await expect(choice).toHaveValue("");
+    await choice.selectOption("answer_tool");
+    await form.getByLabel("Провайдер").selectOption("ollama");
+    await expect(choice).toHaveCount(0);
+    await form.getByLabel("Провайдер").selectOption("openrouter");
+    await expect(choice).toHaveValue("");
+    await form.getByLabel("Поставщик OpenRouter").fill("vendor");
+    await form.getByLabel("Вход, $ за миллион токенов").fill("2");
+    await form.getByLabel("Ответ, $ за миллион токенов").fill("8");
+    await form.getByLabel("Лимит подключения").fill("5");
+    await choice.selectOption(format);
+    if (format==="answer_tool") {
+      await expect(choice).toHaveAccessibleDescription(/возвращает только текст и не выполняет действий/);
+      expect(await form.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+      const size=page.viewportSize();
+      const box=await form.boundingBox();
+      if (box.height>size.height) {
+        await page.setViewportSize({...size,height:Math.ceil(box.height)+160});
+        await form.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+      }
+      await form.screenshot({path:info.outputPath("answer-format.png"),animations:"disabled",scale:"css"});
+      if (box.height>size.height) await page.setViewportSize(size);
+    }
+    await form.getByLabel("Ключ API").fill(synthetic);
+    await save.click();
+    await expect(page.getByText(/Подключение добавлено/)).toBeVisible();
+    await expect(form).toHaveCount(0);
+    const row=page.locator(".connection-row").filter({hasText:name});
+    await expect(row).toContainText("Формат · "+(format==="answer_tool"?"Функция return_answer":format?"JSON-схема":"Обычный текст"));
+    const stored=registry.summary("default").connections.filter(c=>c.name===name);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].answerFormat).toBe(format||undefined);
+    expect(calls).toEqual([]);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+  });
+});
+
+test("losing server support does not silently change a draft to plain text",async ({page})=>{
+  await withCatalog(page,async ({registry})=>{
+    const {choice,save}=await newFormat(page,"Смена формата");
+    await choice.selectOption("json_schema");
+    const summary=registry.summary.bind(registry);
+    registry.summary=(...args)=>({...summary(...args),openRouterFormats:undefined});
+    const history=page.locator(".connection-history");
+    await history.locator("summary").click();
+    await button(history,"Обновить журнал").click();
+    await expect(choice).toHaveAccessibleDescription(/Формат больше недоступен/);
+    await expect(choice).toHaveValue("json_schema");
+    await expect(save).toBeDisabled();
+    await choice.selectOption("");
+    await expect(choice).toHaveCount(0);
+    await expect(save).toBeEnabled();
+  });
+});
+
+for (const format of ["json_schema",""]) for (const stale of ["create","refresh"]) {
+  test("a conflicting format on "+stale+" does not confirm creation of "+(format||"plain text"),async ({page})=>{
+    await withCatalog(page,async ({registry})=>{
+      const name="Проверка формата";
+      const {form,choice,save}=await newFormat(page,name);
+      const create=registry.create.bind(registry);
+      const summary=registry.summary.bind(registry);
+      const mismatch=value=>value.name===name ? {...value,answerFormat:format?undefined:"answer_tool"} : value;
+      if (stale==="create") registry.create=(...args)=>mismatch(create(...args));
+      else registry.summary=(...args)=>{
+        const result=summary(...args);
+        return {...result,connections:result.connections.map(mismatch)};
+      };
+      await choice.selectOption("json_schema");
+      if (!format) await choice.selectOption("");
+      await form.getByLabel("Ключ API").fill(synthetic);
+      await save.click();
+      await expect(page.getByText(/Сервер не подтвердил выбранный формат/)).toBeVisible();
+      await expect(page.getByText(/Подключение добавлено/)).toHaveCount(0);
+      await expect(form).toHaveCount(0);
+      expect(summary("default").connections.filter(c=>c.name===name)).toHaveLength(1);
+    });
+  });
+}
+
+for (const mismatch of [false,true]) test("a repeated registry read still checks the chosen format, mismatch="+mismatch,async ({page})=>{
+  await withCatalog(page,async ({registry})=>{
+    const name="Проверка после сбоя";
+    const {form,choice,save}=await newFormat(page,name);
+    let posts=0, reads=0;
+    await page.route("**/api/v1/model-connections",async route=>{
+      if (route.request().method()==="POST") { posts++;return route.continue(); }
+      if (!posts) return route.continue();
+      if (++reads===1) return route.fulfill({status:503,json:{error:"Unavailable"}});
+      if (!mismatch) return route.continue();
+      const response=await route.fetch();
+      const json=await response.json();
+      json.connections.find(c=>c.name===name).answerFormat="answer_tool";
+      return route.fulfill({response,json});
+    });
+    await choice.selectOption("json_schema");
+    await form.getByLabel("Ключ API").fill(synthetic);
+    await save.click();
+    await expect(form).toHaveCount(0);
+    await expect(page.getByText(/Подключение добавлено/)).toHaveCount(0);
+    await button(page,"Повторить загрузку").click();
+    if (mismatch) {
+      await expect(page.getByText(/Сервер не подтвердил выбранный формат/)).toBeVisible();
+      await expect(page.getByText(/Подключение добавлено/)).toHaveCount(0);
+    } else await expect(page.getByText("Подключение добавлено. Формат · JSON-схема")).toBeVisible();
+    expect(posts).toBe(1);
+    expect(registry.summary("default").connections.filter(c=>c.name===name)).toHaveLength(1);
+  });
+});
+
+for (const issue of ["prior","status","empty","unavailable"]) test("creation requires a new connection and a complete response, case "+issue,async ({page})=>{
+  await withCatalog(page,async ({registry,saved})=>{
+    const {form,save}=await newFormat(page,issue==="prior"?saved.name:"Нет подтверждения");
+    const create=registry.create.bind(registry);
+    let posts=0;
+    if (issue==="prior") registry.create=()=>saved;
+    await page.route("**/api/v1/model-connections",async route=>{
+      if (route.request().method()!=="POST") return route.continue();
+      posts++;
+      if (issue==="unavailable") return route.fulfill({status:503,json:{error:"Unavailable"}});
+      const response=await route.fetch();
+      expect(response.status()).toBe(201);
+      if (issue==="empty") return route.fulfill({status:204});
+      return route.fulfill({response,status:issue==="status"?200:201});
+    });
+    await form.getByLabel("Ключ API").fill(synthetic);
+    await save.click();
+    await expect(page.getByText(/Сервер не подтвердил выбранный формат/)).toBeVisible();
+    await expect(page.getByText(/Подключение добавлено/)).toHaveCount(0);
+    await expect(form).toHaveCount(0);
+    expect(posts).toBe(1);
+    if (issue==="unavailable") {
+      await expect(page.getByText(/Проверьте, появилось ли подключение в списке/)).toBeVisible();
+      expect(registry.summary("default").connections).toHaveLength(1);
+    }
+    registry.create=create;
+  });
+});

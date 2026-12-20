@@ -1,4 +1,4 @@
-import { callStatus } from "../lib/connectionLabels";
+import { answerFormatLabel, callStatus } from "../lib/connectionLabels";
 import { useId, useState } from "react";
 import { canSettle } from "./model-settlement";
 import { ModelSettlementForm } from "./ModelSettlementForm";
@@ -82,6 +82,8 @@ export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
         <div className="connection-call__main">
           <strong>{connection?.name ?? info.model ?? "Подключение"} · версия {call.revision}</strong>
           <time dateTime={call.created_at}>{date.format(new Date(call.created_at))}</time>
+          {(info.provider ?? connection?.provider)==="openrouter" &&
+            <small>Формат · {answerFormatLabel(info.answerFormat)}</small>}
           {failure && <span className="connection-call__failure">{failure}</span>}
           {Object.hasOwn(info,"serverTools") && <span className="connection-call__failure">
             {info.serverTools==="reported" ? "Поставщик сообщил о запросе или выполнении серверных инструментов"

@@ -196,7 +196,8 @@ export class ModelConnections {
       return [{ id:r.id, name:r.name, skill:r.skillName, skillId:r.skillId, tenant:r.tenant,
         endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
-    return { connections, remotes, budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
+    return { connections, remotes, openRouterFormats:["json_schema","answer_tool"] as const,
+      budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
       ...modelSpend(this.db.prepare(`SELECT ${costColumns} FROM model_calls WHERE project_id=?`).get(project)!),
       audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC,id DESC LIMIT 30").all(project),
       ...modelCallPage(this.db,project,query) };

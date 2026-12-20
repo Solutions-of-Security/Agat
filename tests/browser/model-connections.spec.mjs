@@ -541,7 +541,7 @@ async function openStatement(page,{interrupted=false,serverTools,costMicros=55})
   const call={id:"93ee39f9-b92e-4100-b6ad-b8fc90d59ccc",run_id:"6aef5de2-c7d4-4ef8-94d3-f1457b72faaf",
     connection_id:"d824cb55-7b48-40af-a8f8-068284505a43",revision:3,status:"failed_unknown",charged_micros:2748,
     created_at:"2026-12-01T00:00:00.000Z",details:{...(!interrupted && {inputTokens:10,totalTokens:15,requestId:"old-call"}),
-      ...(serverTools && {serverTools,outputTokens:5}),
+      ...(serverTools && {serverTools,outputTokens:5,answerFormat:"answer_tool"}),
       budget:{contextWindow:1024,maxTokens:100,estimatedInputTokens:700,requestBytes:156},
       reservation:{kind:"tokens",inputMicros:2,outputMicros:7,inputLimit:1024,outputLimit:100,reservedMicros:2748}}};
   const writes=[];
@@ -550,7 +550,7 @@ async function openStatement(page,{interrupted=false,serverTools,costMicros=55})
   const digest=createHash("sha256").update(identifier,"utf8").digest("hex"),recordedAt="2026-12-18T12:00:00.000Z";
   await page.route("**"+path+"*",route=>{
     const totals=paid?{confirmedMicros:costMicros,heldMicros:0,spentMicros:costMicros}:{confirmedMicros:0,heldMicros:2748,spentMicros:2748};
-    const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,
+    const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,answerFormat:"json_schema",
       enabled:false,local:false,contextWindow:1024,maxTokens:100,inputMicros:100,outputMicros:200,budgetMicros:500000,...totals};
     const result=paid ? {...call,status:"failed_settled",charged_micros:costMicros,details:{...call.details,
       reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,
@@ -582,6 +582,7 @@ for (const serverTools of ["reported","unverified"]) test("settle the entire inv
     :"Не удалось проверить сведения о серверных инструментах";
   await expect(history.getByText(warning)).toBeVisible();
   await expect(history).toContainText("Вход 10 · ответ 5");
+  await expect(history).toContainText("Формат · Функция return_answer");
   await expect(form.getByLabel("Способ сверки")).toHaveCount(0);
   await expect(form.getByLabel(/Входных токенов|Токенов ответа/)).toHaveCount(0);
   await expect(form.getByLabel("Подтверждённый расход")).toHaveAccessibleDescription(/Сверьте полную сумму за вызов/);
@@ -620,6 +621,7 @@ for (const serverTools of ["reported","unverified"]) test("settle the entire inv
 for (const interrupted of [false,true]) test("a late token statement uses the original tariff after "+
   (interrupted?"interruption":"a failed generation"),async ({page},info)=>{
   const {call,history,edit,form,writes,digest,identifier}=await openStatement(page,{interrupted});
+  await expect(history).toContainText("Формат · Обычный текст");
   if (!interrupted) {
     const line=form.getByLabel("Идентификатор строки счёта");
     await line.fill(identifier);
