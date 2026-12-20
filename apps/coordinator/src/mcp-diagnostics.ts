@@ -5,6 +5,7 @@ import { MCP_DATA_DENIED } from "./mcp-http-arguments.js";
 const diagnostics = {
   call: "Не удалось подтвердить результат HTTP-вызова MCP",
   callLimit: "Ответ HTTP-инструмента MCP превышает лимит размера",
+  deadline: "Истекло время ожидания HTTP-операции MCP",
   toolScope: "Scope credentials не разрешает вызов инструмента MCP",
   riskScope: "Scope credentials не разрешает класс риска инструмента MCP",
   data: MCP_DATA_DENIED,

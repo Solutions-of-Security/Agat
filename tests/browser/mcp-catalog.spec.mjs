@@ -44,7 +44,7 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
     await page.getByRole("button", { name: "Настроить сервер" }).click();
     const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
     const text = dialog.getByRole("textbox", { name: /^Описание/ });
-    const approve = dialog.getByRole("checkbox", { name: "Описание и схема сверены с оригиналом" });
+    const approve = dialog.getByRole("checkbox", { name: "Описание, схемы и аннотации сверены с оригиналом" });
     const save = dialog.getByRole("button", { name: "Сохранить" });
     await expect(text).toHaveValue(old);
     await dialog.getByRole("checkbox", { name: /Сервер включён/ }).check();
@@ -59,7 +59,7 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
     await save.click();
     await expect(dialog.getByRole("alert")).toContainText("Сверьте");
     await approve.check();
-    await dialog.getByRole("textbox", { name: /Input schema/ }).fill('{"type":"object","additionalProperties":false}');
+    await dialog.getByRole("textbox", { name: /Входная схема/ }).fill('{"type":"object","additionalProperties":false}');
     await expect(approve).not.toBeChecked();
     expect(writes).toEqual([]);
     await approve.scrollIntoViewIfNeeded();
@@ -75,6 +75,145 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
     expect(current.catalog[0].description).toBe(definition);
     expect(current.catalog[0].inputSchema.additionalProperties).toBe(false);
     expect(current.catalogIssue).toBeFalsy();
+  });
+});
+
+test("repair output, annotations and risk without losing custom fields or reusing an old confirmation", async ({ page }, info) => {
+  await withCatalog(async ({ store, origin }) => {
+    const tool = { name: "lookup", title: "Поиск", inputSchema: { type: "object" },
+      outputSchema: { type: "object" }, annotations: { readOnlyHint: true, title: "Отдел", custom: { tag: "A" } } };
+    const id = store.createMcpServer({ name: "Поиск", namespace: "match", transport: "wasi",
+      defaultPolicy: "approval", sandbox: { tool, moduleBase64: "AGFzbQEAAAA=" } }).id;
+    const stale = store.getMcpServerConnection(id).sandbox;
+    stale.tool.inputSchema = null;
+    stale.tool.outputSchema = { type: "bad" };
+    stale.tool.annotations.openWorldHint = "false";
+    store.db.prepare("UPDATE mcp_servers SET sandbox_blob=?, sandbox_summary_json=? WHERE id=?")
+      .run(encryptCredential({ payload: JSON.stringify(stale) }, "mcp-browser-only"), JSON.stringify(sandboxSummary(stale)), id);
+    const patches = [];
+    page.on("request", req => {
+      if (req.method() === "PATCH" && req.url().endsWith("/mcp/servers/" + id)) patches.push(req.postDataJSON());
+    });
+    await page.goto(origin + "/#tools");
+    const status = page.locator(".mcp-health");
+    await expect(status).toHaveText("нужна сверка");
+    const edit = page.getByRole("button", { name: "Настроить сервер" });
+    await edit.click();
+    const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+    const confirm = dialog.getByRole("checkbox", { name: /сверены с оригиналом/ });
+    const output = dialog.getByRole("textbox", { name: /^Выходная схема/ });
+    const annotations = dialog.getByRole("textbox", { name: /^Аннотации/ });
+    const risk = dialog.getByRole("combobox", { name: /^Риск по аннотациям/ });
+    const title = dialog.getByRole("textbox", { name: "Заголовок инструмента" });
+    const save = dialog.getByRole("button", { name: "Сохранить" });
+    const error = dialog.getByRole("alert");
+    expect(JSON.parse(await output.inputValue())).toEqual(stale.tool.outputSchema);
+    expect(JSON.parse(await annotations.inputValue())).toEqual(stale.tool.annotations);
+    await expect(risk).toBeDisabled();
+    const input = dialog.getByRole("textbox", { name: /^Входная схема/ });
+    await expect(input).toHaveValue("null");
+    await confirm.check();
+    await save.click();
+    await expect(error).toContainText("Входная схема");
+    await input.fill('{"type":"object"}');
+    await expect(confirm).not.toBeChecked();
+    await confirm.check();
+    await save.click();
+    await expect(error).toContainText("openWorldHint");
+    await output.fill('{"minimum":1e-999}');
+    await confirm.check();
+    await save.click();
+    await expect(error).toContainText("без потери точности");
+    await output.fill('{"type":"object","\\u0074ype":"array"}');
+    await expect(confirm).not.toBeChecked();
+    await confirm.check();
+    await save.click();
+    await expect(error).toContainText("не повторяются");
+    const next = { type: "object", properties: { name: { type: "string" } }, required: ["name"] };
+    await output.fill(JSON.stringify(next, null, 2));
+    await expect(confirm).not.toBeChecked();
+    await confirm.check();
+    const metadata = { ...tool.annotations, openWorldHint: false };
+    await annotations.fill(JSON.stringify(metadata, null, 2));
+    await expect(confirm).not.toBeChecked();
+    await expect(risk).toHaveValue("read");
+    await confirm.check();
+    await risk.selectOption("write");
+    await expect(confirm).not.toBeChecked();
+    const expected = { title: "Отдел", custom: { tag: "A" }, openWorldHint: false, idempotentHint: true };
+    expect(JSON.parse(await annotations.inputValue())).toEqual(expected);
+    await confirm.check();
+    await title.fill("Поиск по отделу");
+    await expect(confirm).not.toBeChecked();
+    await save.click();
+    await expect(error).toContainText("Сверьте");
+    expect(patches).toHaveLength(0);
+    await confirm.check();
+    await annotations.evaluate(el => el.scrollIntoView({ block: "center" }));
+    expect(await dialog.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await dialog.evaluate(el => Math.abs(el.getBoundingClientRect().left * 2 + el.offsetWidth - innerWidth))).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: info.outputPath("mcp-definition.png") });
+    await save.click();
+    await expect(dialog).toBeHidden();
+    expect(patches).toHaveLength(1);
+    expect(patches[0].confirmToolDefinition).toBe(true);
+    expect(patches[0].sandbox.tool.annotations).toEqual(expected);
+    const saved = store.getMcpServerConnection(id);
+    expect(saved.sandbox.profileSha256).not.toBe(stale.profileSha256);
+    expect(saved.catalog[0]).toMatchObject({ title: "Поиск по отделу", outputSchema: next, annotations: expected });
+    await page.reload();
+    await edit.click();
+    await expect(confirm).toHaveCount(0);
+    expect(JSON.parse(await output.inputValue())).toEqual(next);
+    expect(JSON.parse(await annotations.inputValue())).toEqual(expected);
+    await output.fill("");
+    await annotations.fill("");
+    await expect(risk).toHaveValue("unknown");
+    await save.click();
+    await expect(dialog).toBeHidden();
+    const cleared = store.getMcpServerConnection(id);
+    expect(cleared.catalog[0]).toMatchObject({ outputSchema: null, annotations: null });
+  });
+});
+
+test("switching transports restores the HTTP draft without sharing credentials or trusting hints", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const key = store.createCredential({ name: "HTTP only", type: "api_key", data: { apiKey: "mock-token" } });
+    const id = store.createMcpServer({ name: "Список", namespace: "lookup", endpoint: "https://service.invalid/mcp",
+      enabled: false, trustAnnotations: false, credentialId: key.id }).id;
+    await page.goto(origin + "/#tools");
+    await page.getByRole("button", { name: "Настроить сервер" }).click();
+    const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+    const transport = dialog.getByRole("combobox", { name: /^Transport/ });
+    const credentials = dialog.getByRole("combobox", { name: /^Credentials/ });
+    const trust = dialog.getByRole("checkbox", { name: /Доверять annotations/ });
+    const url = dialog.getByRole("textbox", { name: /Streamable HTTP/ });
+    await expect(trust).not.toBeChecked();
+    await url.fill("https://other.invalid/mcp");
+    await expect(credentials).toHaveValue(key.id);
+    await transport.selectOption("wasi");
+    await expect(trust).toBeChecked();
+    await expect(credentials).toHaveValue("");
+    const output = dialog.getByRole("textbox", { name: /^Выходная схема/ });
+    await output.fill('{"type":"array"}');
+    await transport.selectOption("http");
+    await expect(url).toHaveValue("https://other.invalid/mcp");
+    await expect(trust).not.toBeChecked();
+    await expect(credentials).toHaveValue(key.id);
+    await transport.selectOption("container");
+    await expect(credentials).toHaveValue("");
+    await expect(output).toHaveValue('{"type":"array"}');
+    await transport.selectOption("http");
+    await expect(trust).not.toBeChecked();
+    const request = page.waitForRequest(req => req.url().endsWith("/mcp/servers/" + id) && req.method() === "PATCH");
+    await dialog.getByRole("button", { name: "Сохранить" }).click();
+    const payload = (await request).postDataJSON();
+    expect(payload).not.toHaveProperty("sandbox");
+    expect(payload).toMatchObject({ endpoint: "https://other.invalid/mcp", credentialId: key.id,
+      trustAnnotations: false, enabled: false });
+    await expect(dialog).toBeHidden();
+    expect(store.getMcpServerConnection(id)).toMatchObject({ transport: "http", endpoint: "https://other.invalid/mcp",
+      trustAnnotations: false, credentialId: key.id });
   });
 });
 
@@ -104,7 +243,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     await page.getByRole("button", { name: "Настроить сервер" }).click();
     const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
     await dialog.getByRole("textbox", { name: /^Описание/ }).fill("Проверка условий");
-    await dialog.getByRole("checkbox", { name: "Описание и схема сверены с оригиналом" }).check();
+    await dialog.getByRole("checkbox", { name: "Описание, схемы и аннотации сверены с оригиналом" }).check();
     await dialog.getByRole("button", { name: "Сохранить" }).click();
     await expect(status).toHaveText("нужна проверка");
     expect(probes).toBe(0);
@@ -235,5 +374,77 @@ test("removing a used server preserves the journal and refuses a stale confirmat
     await expect(page.locator(".mcp-health")).toHaveText("выключен");
     expect(store.getMcpServerConnection(id).enabled).toBe(false);
     expect(store.db.prepare("SELECT status FROM mcp_tool_calls WHERE server_id=?").get(id).status).toBe("completed");
+  });
+});
+
+for (const transport of ["wasi", "container"]) {
+  test("editing " + transport + " keeps untrusted hints from granting automatic access", async ({ page }) => {
+    await withCatalog(async ({ store, origin }) => {
+      const tool = { name: "lookup", title: "До", inputSchema: { type: "object" },
+        annotations: { readOnlyHint: true, openWorldHint: false } };
+      const id = store.createMcpServer({ name: "Поиск", namespace: "local", transport, defaultPolicy: "auto",
+        trustAnnotations: false, sandbox: { tool, ...(transport === "wasi" ? { moduleBase64: "AGFzbQEAAAA=" }
+          : { image: "example.invalid/tool@sha256:" + "a".repeat(64), command: ["/opt/tool"] }) } }).id;
+      const expected = { risk: "unknown", legacyPolicy: "approval", policy: "approval" };
+      expect(store.listMcpServers()[0].tools[0]).toMatchObject(expected);
+      await page.goto(origin + "/#tools");
+      await page.getByRole("button", { name: "Настроить сервер" }).click();
+      const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+      const trust = dialog.getByRole("checkbox", { name: /Доверять annotations/ });
+      const select = dialog.getByRole("combobox", { name: /^Transport/ });
+      await expect(trust).toBeDisabled();
+      await expect(trust).not.toBeChecked();
+      await select.selectOption("http");
+      await trust.check();
+      await select.selectOption(transport);
+      await expect(trust).not.toBeChecked();
+      await dialog.getByRole("textbox", { name: "Заголовок инструмента" }).fill("После");
+      const sent = page.waitForRequest(req => req.url().endsWith("/mcp/servers/" + id) && req.method() === "PATCH");
+      await dialog.getByRole("button", { name: "Сохранить" }).click();
+      expect((await sent).postDataJSON()).toMatchObject({ trustAnnotations: false, transport, defaultPolicy: "auto" });
+      await expect(dialog).toBeHidden();
+      expect(store.getMcpServerConnection(id)).toMatchObject({ trustAnnotations: false,
+        sandbox: { tool: { ...tool, title: "После" } } });
+      expect(store.listMcpServers()[0].tools[0]).toMatchObject(expected);
+    });
+  });
+}
+
+test("new WASI draft keeps the latest valid upload when transports change", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    await page.addInitScript(() => {
+      const arrayBuffer = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () {
+        if (this.name !== "slow.wasm") return arrayBuffer.call(this);
+        return new Promise(resolve => { window.finishRead = () => resolve(arrayBuffer.call(this)); });
+      };
+    });
+    await page.goto(origin + "/#tools");
+    await page.getByRole("button", { name: "Добавить сервер" }).click();
+    const dialog = page.getByRole("dialog", { name: "Новый MCP-сервер" });
+    await dialog.getByPlaceholder("Внутренний CRM").fill("Чтение");
+    await dialog.getByPlaceholder("crm", { exact: true }).fill("files");
+    const select = dialog.getByRole("combobox", { name: /^Transport/ });
+    await select.selectOption("wasi");
+    await dialog.getByPlaceholder("render_report").fill("read");
+    const file = dialog.locator('input[type="file"]');
+    const save = dialog.getByRole("button", { name: "Сохранить" });
+    const upload = (name, content) => file.setInputFiles({ name, mimeType: "application/wasm", buffer: Buffer.from(content, "base64") });
+    await upload("slow.wasm", "AAECAwQFBgc=");
+    await expect(save).toBeDisabled();
+    await upload("short.wasm", "AA==");
+    await expect(dialog.getByRole("alert")).toContainText("от 8 байт");
+    await expect(save).toBeDisabled();
+    await upload("ready.wasm", "AGFzbQEAAAA=");
+    await expect(dialog.getByText("ready.wasm", { exact: true })).toBeVisible();
+    await page.evaluate(() => window.finishRead());
+    await select.selectOption("http");
+    await select.selectOption("wasi");
+    await expect(dialog.getByText("ready.wasm", { exact: true })).toBeVisible();
+    await expect(file).not.toHaveAttribute("required", "");
+    await save.click();
+    await expect(dialog).toBeHidden();
+    const { id } = store.listMcpServers()[0];
+    expect(store.getMcpServerConnection(id).sandbox.moduleBase64).toBe("AGFzbQEAAAA=");
   });
 });

@@ -797,6 +797,194 @@ describe("MCP gateway and risk policy", () => {
     assert.doesNotMatch(JSON.stringify(store.listEvents()), /PRIVATE/);
   });
 
+  it("limits discovery, HTTP tool responses and resumed SSE by operation", { timeout: 10_000 }, async () => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({ name: "Test", namespace: "test", endpoint: "https://service.invalid" }).id);
+    const server = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("test", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 3, maxResponseBytes: 640 });
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const methods: string[] = [];
+    const sse = (body: string) => new Response(body, { headers: { "content-type": "text/event-stream" } });
+    let response = "";
+    let callId: unknown;
+    let cancelled = 0;
+    const stalled = () => new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled++; } }),
+      { headers: { "content-length": "500", "content-type": "text/event-stream" } });
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method === "GET") {
+        methods.push("GET");
+        if (response === "resume-length") return stalled();
+        const frame = JSON.stringify({ jsonrpc: "2.0", id: callId, result: {
+          resultType: "complete", content: [{ type: "text", text: "x".repeat(300) }],
+        } });
+        return sse("data: " + frame + "\n\n");
+      }
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      if (method === "server/discover" && response !== "discovery") {
+        return Response.json({ jsonrpc: "2.0", id, result: {
+          resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+          capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } },
+        } });
+      }
+      callId = id;
+      if (response === "catalog-page") {
+        if (methods.length === 3) return stalled();
+        return Response.json({ jsonrpc: "2.0", id, result: {
+          resultType: "complete", cacheScope: "private", ttlMs: 60_000, nextCursor: "next", tools: [readTool()],
+        } });
+      }
+      if (response.startsWith("resume") || response === "allowed") {
+        return sse(":" + "x".repeat(response === "allowed" ? 20 : 350) + "\nretry: 2\nid: first\ndata:\n\n");
+      }
+      if (response === "http") return new Response("x".repeat(641), { status: 500 });
+      if (response === "length") return new Response("x", { headers: { "content-length": "641" } });
+      return sse("retry: 2\nid: first\ndata:\n\n:" + "x".repeat(641) + "\n\n");
+    };
+    for (response of ["discovery", "http", "length", "sse", "resume", "resume-length"]) {
+      methods.length = 0;
+      await assert.rejects(sdk.callTool(server, tool, { id: "42" }), /лимит размера/);
+      assert.deepEqual(methods, response === "discovery" ? ["server/discover"]
+        : response.startsWith("resume") ? ["server/discover", "tools/call", "GET"] : ["server/discover", "tools/call"]);
+    }
+    response = "catalog-page";
+    methods.length = 0;
+    await assert.rejects(sdk.listTools(server), /лимит размера/);
+    assert.deepEqual(methods, ["server/discover", "tools/list", "tools/list"]);
+    assert.equal(cancelled, 2);
+    response = "allowed";
+    methods.length = 0;
+    const result = await sdk.callTool(server, tool, { id: "42" });
+    assert.equal(result.content[0]?.text, "x".repeat(300));
+    assert.deepEqual(methods, ["server/discover", "tools/call", "GET"]);
+  });
+
+  it("checks the common MCP deadline after permission checks and on every page", async t => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({ name: "Clock", namespace: "clock", endpoint: "https://service.invalid" }).id);
+    const server = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("clock", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+    let now = 100;
+    t.mock.method(performance, "now", () => now);
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const methods: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      now += 800;
+      const result = method === "server/discover"
+        ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+          _meta: { "io.modelcontextprotocol/serverInfo": { name: "clock", version: "1" } } }
+        : { tools: [readTool("page" + methods.length)], nextCursor: String(methods.length) };
+      return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", ttlMs: 60_000, cacheScope: "private", ...result,
+      } });
+    };
+    await assert.rejects(sdk.listTools(server), /Истекло время/);
+    assert.deepEqual(methods, ["server/discover", "tools/list", "tools/list"]);
+    methods.length = 0;
+    await assert.rejects(sdk.callTool(server, tool, { id: "42" }, undefined, undefined, start => {
+      now += 700;
+      start();
+    }), /Истекло время/);
+    assert.deepEqual(methods, ["server/discover"]);
+    methods.length = 0;
+    const gateway = new McpGateway(store,
+      new CoordinatorTelemetry({ enabled: false, serviceName: "clock", exporterEndpoint: "" }),
+      { enabled: true, requestTimeoutSeconds: 2, maxResponseBytes: 65_536, approvalTtlSeconds: 60 });
+    const check = store.withMcpHttp.bind(store);
+    let delayFirstCheck = true;
+    store.withMcpHttp = (...args) => {
+      if (delayFirstCheck) {
+        now += 2_001;
+        delayFirstCheck = false;
+      }
+      return check(...args);
+    };
+    await assert.rejects(gateway.syncServer(id), /Истекло время/);
+    assert.deepEqual(methods, []);
+    store.updateMcpServer(id, { defaultPolicy: "auto", trustAnnotations: true });
+    store.saveMcpCatalog(id, [tool], 60_000, "private");
+    const { nodeId, lease } = addWorkerAndLease(store);
+    delayFirstCheck = true;
+    const refused = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "clock__find_customer",
+      clientCallId: "delayed", arguments: { id: "42" } });
+    assert.match(refused.error ?? "", /Истекло время/);
+    assert.deepEqual(methods, []);
+  });
+
+  it("stops after a local denial during discovery or resumption without retrying", { timeout: 5_000 }, async () => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({ name: "Denied", namespace: "denied", endpoint: "https://service.invalid" }).id);
+    const server = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("denied", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const methods: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      if (method === "server/discover") return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } },
+      } });
+      return new Response("retry: 2\nid: first\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
+    };
+    for (const denyAt of [1, 3]) {
+      for (const catalog of [true, false]) {
+        methods.length = 0;
+        let checks = 0;
+        const refusal = new TransferPolicyError("mcp", 403, "Передача данных серверам MCP по HTTP запрещена в этом проекте");
+        const dispatch = (start: () => void) => {
+          if (++checks >= denyAt) throw refusal;
+          start();
+        };
+        await assert.rejects(catalog ? sdk.listTools(server, undefined, dispatch)
+          : sdk.callTool(server, tool, { id: "42" }, undefined, undefined, dispatch), error => error === refusal);
+        assert.equal(checks, denyAt);
+        assert.deepEqual(methods, denyAt === 1 ? [] : ["server/discover", catalog ? "tools/list" : "tools/call"]);
+      }
+    }
+  });
+
+  it("aborts idle discovery and SSE reads at the MCP deadline", { timeout: 5_000 }, async () => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({ name: "Idle", namespace: "idle", endpoint: "https://service.invalid" }).id);
+    const server = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("idle", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 0.15, maxResponseBytes: 65_536 });
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    let stall = "";
+    let cancelled = 0;
+    const methods: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      if (method === stall) return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(Buffer.from("retry: 2\nid: first\ndata:\n\n")); },
+        cancel() { cancelled++; },
+      }), { headers: { "content-type": "text/event-stream" } });
+      return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "idle", version: "1" } },
+      } });
+    };
+    for (stall of ["server/discover", "tools/list", "tools/call"]) {
+      methods.length = 0;
+      const pending = stall === "tools/list" ? sdk.listTools(server) : sdk.callTool(server, tool, { id: "42" });
+      await assert.rejects(pending, /Истекло время/);
+      assert.deepEqual(methods, stall === "server/discover" ? [stall] : ["server/discover", stall]);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(cancelled, 3);
+  });
+
   it("counts late SSE bytes from the prior catalog page even after the next response has opened", async () => {
     const { store } = setup();
     const id = String(store.createMcpServer({name:"Stream",namespace:"stream",endpoint:"https://stream.invalid"}).id);

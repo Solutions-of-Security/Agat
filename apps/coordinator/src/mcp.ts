@@ -185,7 +185,7 @@ export interface McpCatalogResult {
   cacheScope: string;
 }
 
-type HttpDispatch = (start: () => void) => void;
+type HttpDispatch = ((start: () => void) => void) & { readonly startedAt?: number };
 
 export interface McpUpstreamClient {
   listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult>;
@@ -465,39 +465,50 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
   return RESERVED_MCP_HEADERS.has(name.toLowerCase());
 }
 
-function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: HttpDispatch,
-  inspection?: AbortController): FetchLike {
-  // Discovery and tools/list have separate byte limits. The SDK may
-  // resume either response with GET, without a new mcp-method header.
-  const pages = { bytes: 0 };
+function boundedFetch(maxResponseBytes: number, dispatch: HttpDispatch | undefined,
+  stop: AbortController, checkDeadline: () => void, catalog: boolean): FetchLike {
+  // Discovery has its own byte limit. The following operation shares one
+  // limit across all pages and resumption GETs, including overlapping reads.
+  const operation = { bytes: 0 };
   let phase = { bytes: 0 };
   return async (url, init) => {
-    inspection?.signal.throwIfAborted();
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = init?.signal
-      ? AbortSignal.any([init.signal, timeoutSignal])
-      : timeoutSignal;
+    checkDeadline();
+    const signal = init?.signal ? AbortSignal.any([init.signal, stop.signal]) : stop.signal;
+    const method = new Headers(init?.headers).get("mcp-method");
+    if (method === "tools/list" || method === "tools/call") phase = operation;
+    const counter = phase;
     // The SDK can issue discovery and several catalog requests for a single
     // operation. Check each handoff separately, before sending credentials.
     const response = await new Promise<Response>((resolve,reject) => {
-      const start = () => { void fetch(url,{ ...init,signal,redirect:"error" }).then(resolve,reject); };
-      if (dispatch) dispatch(start);
-      else start();
+      const start = () => {
+        // The permission check may have waited for a concurrent edit.
+        checkDeadline();
+        signal.throwIfAborted();
+        void fetch(url,{ ...init,signal,redirect:"error" }).then(resolve,reject);
+      };
+      if (!dispatch) return start();
+      try {
+        dispatch(start);
+      } catch (error) {
+        // A local denial also ends SSE resumption. Otherwise the SDK
+        // retries the GET until the deadline and hides the original cause.
+        stop.abort(error instanceof McpDiagnosticError || error instanceof TransferPolicyError
+          ? error : new McpDiagnosticError(catalog ? "sync" : "call"));
+        throw error;
+      }
     });
     // A resumption GET is parsed as SSE by the SDK for every successful
     // status, including 202, regardless of the response Content-Type.
-    const resume = !!inspection && init?.method === "GET";
-    if (new Headers(init?.headers).get("mcp-method") === "tools/list") phase = pages;
-    const counter = inspection ? phase : { bytes: 0 };
+    const resume = init?.method === "GET";
     const oversized = () => {
-      const error = new McpDiagnosticError(inspection ? "oversized" : "callLimit");
-      inspection?.abort(error);
+      const error = new McpDiagnosticError(catalog ? "oversized" : "callLimit");
+      stop.abort(error);
       return error;
     };
     const contentLength = Number.parseInt(response.headers.get("content-length") ?? "", 10);
-    if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
+    if (contentLength > maxResponseBytes - counter.bytes) {
       const error = oversized();
-      await response.body?.cancel().catch(() => undefined);
+      void response.body?.cancel().catch(() => undefined);
       throw error;
     }
     if (!response.body) return response;
@@ -505,16 +516,17 @@ function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: Ht
     // fatal UTF-8 check. Only parse payloads that it will treat as JSON/SSE.
     const contentType = !response.ok || (!resume && response.status === 202) ? null
       : resume ? "text/event-stream" : response.headers.get("content-type");
-    const inspect = inspection ? checkMcpCatalogStream(contentType, inspection) : null;
+    const inspect = catalog ? checkMcpCatalogStream(contentType, stop) : null;
     const boundedBody = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
+        checkDeadline();
         counter.bytes += chunk.byteLength;
         if (counter.bytes > maxResponseBytes) throw oversized();
         inspect?.(chunk);
         controller.enqueue(chunk);
       },
       flush() { inspect?.(); },
-    }));
+    }), { signal });
     return new Response(boundedBody, {
       status: response.status,
       statusText: response.statusText,
@@ -535,17 +547,27 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     tool: McpCatalogTool | undefined,
     dispatch: HttpDispatch | undefined,
     operation: (client: Client, verifyList: (count: number) => Pick<McpCatalogResult, "cacheScope" | "ttlMs">,
-      signal?: AbortSignal) => Promise<T>,
+      signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     const client = new Client({ name: "agat-mcp-gateway", version: MCP_CLIENT_VERSION }, {
       versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } },
       inputRequired: { autoFulfill: false },
       enforceStrictCapabilities: true,
     });
-    const inspection = credentialOperation === "catalog" ? new AbortController() : undefined;
+    // Fetch, discovery, paging, and SSE retries must all finish within
+    // one deadline. The SDK's own request timers are per exchange.
+    const catalog = credentialOperation === "catalog";
+    const timeoutMs = this.options.requestTimeoutSeconds * 1_000;
+    const until = (dispatch?.startedAt ?? performance.now()) + timeoutMs;
+    const stop = new AbortController();
+    const expire = () => stop.abort(new McpDiagnosticError("deadline"));
+    const checkDeadline = () => {
+      if (performance.now() >= until) expire();
+      stop.signal.throwIfAborted();
+    };
     const transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
-      fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes, dispatch, inspection),
+      fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline, catalog),
     });
     // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
     // header declarations. Reject partial results instead of publishing them.
@@ -554,7 +576,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     let invalidated = false;
     let ttlMs = 86_400_000;
     let privateCatalog = false;
-    if (credentialOperation === "catalog") {
+    if (catalog) {
       transport.onmessage = (message) => {
         if ("method" in message && message.method === "notifications/tools/list_changed") invalidated = true;
         if (!("result" in message) || !Array.isArray(message.result.tools)) return;
@@ -568,27 +590,33 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     // not yet installed the regular request cancellation handler.
     let connected = false;
     const closeProbe = () => { void transport.close().catch(() => undefined); };
-    inspection?.signal.addEventListener("abort", closeProbe, { once: true });
+    checkDeadline();
+    const timer = setTimeout(expire, Math.max(0, until - performance.now()));
+    stop.signal.addEventListener("abort", closeProbe, { once: true });
     try {
       try {
-        await client.connect(transport, inspection ? { timeout: this.options.requestTimeoutSeconds * 1_000 } : undefined);
+        await client.connect(transport, { timeout: timeoutMs, signal: stop.signal });
       } finally {
-        inspection?.signal.removeEventListener("abort", closeProbe);
+        stop.signal.removeEventListener("abort", closeProbe);
       }
-      inspection?.signal.throwIfAborted();
+      checkDeadline();
       connected = true;
-      return await operation(client, (count) => {
-        inspection?.signal.throwIfAborted();
+      const result = await operation(client, (count) => {
+        checkDeadline();
         if (invalidated) throw new McpDiagnosticError("changed");
         if (!complete || count !== entries) throw new McpDiagnosticError("incomplete");
         return { ttlMs, cacheScope: privateCatalog ? "private" : "public" };
-      }, inspection?.signal);
+      }, stop.signal);
+      checkDeadline();
+      return result;
     } catch (error) {
-      inspection?.signal.throwIfAborted();
+      checkDeadline();
       if (error instanceof McpDiagnosticError || error instanceof TransferPolicyError) throw error;
       if (!connected) throw new McpDiagnosticError("discover");
-      throw new McpDiagnosticError(inspection ? "list" : "call");
+      throw new McpDiagnosticError(catalog ? "list" : "call");
     } finally {
+      clearTimeout(timer);
+      stop.abort();
       await client.close().catch(() => undefined);
     }
   }
@@ -611,7 +639,9 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       return { tools: server.catalog, ttlMs: 86_400_000, cacheScope: "private" };
     }
     return this.useClient(server, "catalog", undefined, dispatch, async (client, verifyList, signal) => {
-      const result = await client.listTools(undefined, { cacheMode: "refresh", signal });
+      const result = await client.listTools(undefined, {
+        cacheMode: "refresh", signal, timeout: this.options.requestTimeoutSeconds * 1_000,
+      });
       return {
         ...verifyList(result.tools.length),
         tools: normalizeCatalogTools(server.namespace, result.tools),
@@ -652,12 +682,13 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     // Keep the checked snapshot while the SDK negotiates the connection.
     const snapshot = callArguments(argumentsValue);
     requireMcpHttpArguments(server, snapshot);
-    return this.useClient(server, "tool", tool, dispatch, (client) => {
+    return this.useClient(server, "tool", tool, dispatch, (client, _verifyList, signal) => {
       assertAllowed?.();
       return client.callTool({
         name: tool.name,
         arguments: snapshot,
       }, {
+        signal, timeout: this.options.requestTimeoutSeconds * 1_000,
         toolDefinition: {
           name: tool.name,
           ...(tool.title ? { title: tool.title } : {}),
@@ -716,10 +747,12 @@ export class McpGateway {
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
-  private httpDispatch(server: McpServerConnection, callId?: string, expected?: number): HttpDispatch | undefined {
+  private httpDispatch(server: McpServerConnection, startedAt: number, callId?: string, expected?: number): HttpDispatch | undefined {
     if (server.transport !== "http") return undefined;
     const revision = this.store.withMcpHttp(server,expected,() => {},callId);
-    return start => { this.store.withMcpHttp(server,revision,start,callId); };
+    return Object.assign((start: () => void) => {
+      this.store.withMcpHttp(server,revision,start,callId);
+    }, { startedAt });
   }
 
   async syncServer(id: string, projectId?: string, expected?: {
@@ -728,6 +761,7 @@ export class McpGateway {
     expectedTransport?: "http" | "stdio";
   }, authorize?: (server: McpServerConnection) => void): Promise<Record<string, unknown> | null> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
+    const startedAt = performance.now();
     const server = this.store.getMcpServerConnection(id, projectId);
     if (!server) return null;
     authorize?.(server);
@@ -737,7 +771,7 @@ export class McpGateway {
         (expected.expectedTransport === "stdio" && (server.transport === "http" || !isManagedStdio(server.sandbox))))) {
       throw new TransferPolicyError("mcp",409,"Настройки MCP изменились. Проверьте адрес сервера заново.");
     }
-    const dispatch = this.httpDispatch(server,undefined,expected?.expectedPolicyRevision);
+    const dispatch = this.httpDispatch(server,startedAt,undefined,expected?.expectedPolicyRevision);
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {
@@ -821,10 +855,11 @@ export class McpGateway {
   }
 
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
+    const startedAt = performance.now();
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
       requireMcpHttpArguments(execution.server, execution.arguments);
-      const dispatch = this.httpDispatch(execution.server,execution.callId);
+      const dispatch = this.httpDispatch(execution.server,startedAt,execution.callId);
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
       const result = await this.telemetry.withMcpRequest({
         serverName: execution.server.name,

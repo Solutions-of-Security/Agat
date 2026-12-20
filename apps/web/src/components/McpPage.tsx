@@ -1,5 +1,6 @@
 import { mcpStatus as statusCopy } from "../lib/connectionLabels";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { annotationRisk, readAnnotations, readSchema, sandboxJson, setAnnotationRisk } from "../lib/mcpToolDefinition";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { checkedPermission, type TransferPermission } from "../lib/modelTransfer";
 import { subscribeLocalSession } from "../lib/auth";
 import { TransferPermissionButton } from "./ModelTransferPermission";
@@ -51,37 +52,23 @@ function serverForm(server: McpServer | null): SaveMcpServerRequest {
     name: server.name,
     namespace: server.namespace,
     transport: server.transport,
-    endpoint: server.transport === "http" ? server.endpoint : "",
+    endpoint: server.transport === "http" ? server.endpoint : "https://",
     sandbox: server.sandbox ? { ...server.sandbox } : undefined,
     credentialId: server.credentialId,
     enabled: server.enabled,
-    trustAnnotations: server.trustAnnotations,
-    allowInsecureHttp: server.allowInsecureHttp,
+    trustAnnotations: server.transport === "http" && server.trustAnnotations,
+    allowInsecureHttp: server.transport === "http" && server.allowInsecureHttp,
     defaultPolicy: server.defaultPolicy,
     catalogTtlSeconds: server.catalogTtlSeconds,
   } : emptyServer;
 }
 
-function isolatedRisk(server: SaveMcpServerRequest): keyof typeof riskCopy {
-  const annotations = server.sandbox?.tool.annotations;
-  if (annotations?.destructiveHint === true) return "destructive";
-  if (annotations?.readOnlyHint === true) return "read";
-  if (annotations?.idempotentHint === true) return "write";
-  return "unknown";
-}
-
-function riskAnnotations(
-  risk: keyof typeof riskCopy,
-  current: Record<string, unknown> | null | undefined,
-): Record<string, unknown> {
-  const next = { ...(current ?? {}) };
-  delete next.destructiveHint;
-  delete next.readOnlyHint;
-  delete next.idempotentHint;
-  if (risk === "destructive") next.destructiveHint = true;
-  if (risk === "read") next.readOnlyHint = true;
-  if (risk === "write") next.idempotentHint = true;
-  return next;
+function definitionFields(tool?: NonNullable<SaveMcpServerRequest["sandbox"]>["tool"]) {
+  return {
+    input: JSON.stringify(tool ? tool.inputSchema : { type: "object", properties: {} }, null, 2) ?? "",
+    output: tool?.outputSchema == null ? "" : JSON.stringify(tool.outputSchema, null, 2),
+    annotations: tool?.annotations == null ? "" : JSON.stringify(tool.annotations, null, 2),
+  };
 }
 
 function fileBase64(file: File): Promise<string> {
@@ -134,10 +121,16 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
   stalePermission, onClose, onSubmit }: McpServerDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<SaveMcpServerRequest>(emptyServer);
-  const [schemaText, setSchemaText] = useState('{"type":"object","properties":{}}');
+  const credentialDrafts = useRef<Partial<Record<SaveMcpServerRequest["transport"], string | null>>>({});
+  const [definition, setDefinition] = useState(() => definitionFields());
+  const risk = useMemo(() => annotationRisk(definition.annotations), [definition.annotations]);
   const [commandText, setCommandText] = useState('["/opt/tool","run"]');
   const [egressText, setEgressText] = useState("[]");
   const [moduleName, setModuleName] = useState("");
+  const moduleInput = useRef<HTMLInputElement>(null);
+  const moduleRead = useRef(0);
+  const [readingModule, setReadingModule] = useState(false);
+  const [moduleError, setModuleError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -145,9 +138,14 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     if (!dialog) return;
     if (open && !dialog.open) {
       const next = serverForm(server);
+      credentialDrafts.current = {};
+      moduleRead.current++;
+      if (moduleInput.current) moduleInput.current.value = "";
+      setReadingModule(false);
+      setModuleError(null);
       setForm(next);
-      setSchemaText(JSON.stringify(next.sandbox?.tool.inputSchema ?? { type: "object", properties: {} }, null, 2));
-      setCommandText(JSON.stringify(next.sandbox?.command ?? ["/opt/tool", "run"], null, 2));
+      setDefinition(definitionFields(next.sandbox?.tool));
+      setCommandText(JSON.stringify(next.transport === "container" ? next.sandbox?.command ?? [] : ["/opt/tool", "run"], null, 2));
       setEgressText(JSON.stringify(next.sandbox?.egress ?? [], null, 2));
       setModuleName(next.sandbox?.moduleSha256 ? `Сохранён · ${next.sandbox.moduleSha256.slice(0, 16)}` : "");
       setValidationError(null);
@@ -156,8 +154,11 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     if (!open && dialog.open) dialog.close();
   }, [open, server]);
 
+  const trustAnnotations = form.transport === "http" ? form.trustAnnotations
+    : server && server.transport !== "http" ? server.trustAnnotations : true;
   const missingVersion = !!server && !/^[0-9a-f]{64}$/.test(server.settingsRevision ?? "");
-  const blocked = missingVersion || (form.transport === "http" && form.enabled && stalePermission);
+  const blocked = missingVersion || (form.transport === "http" && form.enabled && stalePermission)
+    || (form.transport === "wasi" && (readingModule || !!moduleError));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (blocked || busy) return;
@@ -167,24 +168,31 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         name: form.name.trim(),
         namespace: form.namespace.trim().toLowerCase(),
         endpoint: form.transport === "http" ? form.endpoint?.trim() : undefined,
+        trustAnnotations,
+        allowInsecureHttp: form.transport === "http" && form.allowInsecureHttp,
+        sandbox: undefined,
       };
       if (form.transport !== "http") {
         if ((form.sandbox?.tool.description?.length ?? 0) > 8_000) {
           throw new Error("Описание длиннее 8000 единиц UTF-16. Сократите его, сохранив ограничения инструмента.");
         }
         if (server?.requiresToolReview && !form.confirmToolDefinition) {
-          throw new Error("Сверьте полное описание и схему с исходным определением инструмента.");
+          throw new Error("Сверьте описание, обе схемы и аннотации с исходным определением инструмента.");
         }
-        const inputSchema = JSON.parse(schemaText) as unknown;
-        const command = form.transport === "container" ? JSON.parse(commandText) as unknown : [];
-        const egress = form.transport === "container" ? JSON.parse(egressText) as unknown : [];
-        if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) throw new Error("Input schema должна быть JSON-объектом");
+        const inputSchema = readSchema(definition.input, "input");
+        const outputSchema = definition.output.trim() ? readSchema(definition.output, "output") : null;
+        const annotations = readAnnotations(definition.annotations);
+        const command = form.transport === "container" ? sandboxJson(commandText, "Команда") : [];
+        const egress = form.transport === "container" ? sandboxJson(egressText, "Сетевой доступ") : [];
         if (!Array.isArray(command) || !command.every((part) => typeof part === "string") || !Array.isArray(egress)) {
           throw new Error("Command должен быть массивом строк, egress — JSON-массивом");
         }
         payload.sandbox = {
           ...form.sandbox!,
-          tool: { ...form.sandbox!.tool, inputSchema: inputSchema as Record<string, unknown> },
+          image: form.transport === "container" ? form.sandbox?.image : undefined,
+          moduleBase64: form.transport === "wasi" ? form.sandbox?.moduleBase64 : undefined,
+          moduleSha256: form.transport === "wasi" ? form.sandbox?.moduleSha256 : undefined,
+          tool: { ...form.sandbox!.tool, inputSchema, outputSchema, annotations },
           command: command.map(String),
           egress: egress as Array<{ ip: string; port: number }>,
         };
@@ -196,15 +204,22 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     }
   }
 
+  function updateDefinition(field: keyof typeof definition, text: string) {
+    setDefinition(current => ({ ...current, [field]: text }));
+    setValidationError(null);
+    setForm(current => ({ ...current, confirmToolDefinition: false }));
+  }
+
   function selectTransport(transport: SaveMcpServerRequest["transport"]) {
+    credentialDrafts.current[form.transport] = form.credentialId ?? null;
+    const credentialId = credentialDrafts.current[transport] ?? null;
+    setValidationError(null);
     setForm((current) => ({
       ...current,
       confirmToolDefinition: false,
       transport,
-      endpoint: transport === "http" ? current.endpoint || "https://" : "",
-      trustAnnotations: transport === "http" ? current.trustAnnotations : true,
-      allowInsecureHttp: transport === "http" ? current.allowInsecureHttp : false,
-      sandbox: transport === "http" ? undefined : current.sandbox ?? {
+      credentialId,
+      sandbox: current.sandbox ?? {
         tool: {
           name: "",
           description: "",
@@ -222,6 +237,26 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
 
   function updateSandbox(patch: Partial<NonNullable<SaveMcpServerRequest["sandbox"]>>) {
     setForm((current) => ({ ...current, sandbox: { ...current.sandbox!, ...patch } }));
+  }
+
+  async function readModule(file?: File) {
+    if (!file) return;
+    const read = ++moduleRead.current;
+    setValidationError(null);
+    setModuleError(null);
+    setReadingModule(true);
+    try {
+      const moduleBase64 = await fileBase64(file);
+      if (read !== moduleRead.current) return;
+      updateSandbox({ moduleBase64 });
+      setModuleName(file.name);
+    } catch (error) {
+      if (read === moduleRead.current) {
+        setModuleError(error instanceof Error ? error.message : "Не удалось прочитать WASI module");
+      }
+    } finally {
+      if (read === moduleRead.current) setReadingModule(false);
+    }
   }
 
   function updateSandboxTool(patch: Partial<NonNullable<SaveMcpServerRequest["sandbox"]>["tool"]>) {
@@ -271,7 +306,11 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
           <section className="mcp-sandbox-form" aria-label="Профиль изолированного tool">
             <div className="mcp-dialog__grid">
               <label className="field"><span>Tool name</span><input required maxLength={128} pattern="[A-Za-z0-9][A-Za-z0-9_-]*" value={form.sandbox?.tool.name ?? ""} placeholder="render_report" onChange={(event) => updateSandboxTool({ name: event.target.value })} /></label>
-              <label className="field"><span>Risk annotation</span><select value={isolatedRisk(form)} onChange={(event) => updateSandboxTool({ annotations: riskAnnotations(event.target.value as keyof typeof riskCopy, form.sandbox?.tool.annotations) })}><option value="read">Read only</option><option value="write">Write / idempotent</option><option value="destructive">Destructive · four-eyes</option><option value="unknown">Unknown</option></select></label>
+              <label className="field">
+                <span>Заголовок инструмента</span>
+                <input value={form.sandbox?.tool.title ?? ""} maxLength={200} placeholder="Необязательно"
+                  onChange={event => updateSandboxTool({ title: event.target.value || null })} />
+              </label>
             </div>
             <label className="field">
               <span>Описание</span>
@@ -280,23 +319,61 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
                 onChange={(event) => updateSandboxTool({ description: event.target.value })} />
               <small>{form.sandbox?.tool.description?.length ?? 0} из 8000 единиц UTF-16</small>
             </label>
-            <label className="field"><span>Input schema · JSON</span><textarea className="mcp-sandbox-form__json" spellCheck={false} value={schemaText}
-              onChange={(event) => {
-                setSchemaText(event.target.value);
-                setForm((current) => ({ ...current, confirmToolDefinition: false }));
-              }} /></label>
+            <div className="mcp-dialog__grid">
+              <label className="field">
+                <span>Входная схема · JSON</span>
+                <textarea className="mcp-sandbox-form__json" required rows={6} spellCheck={false} value={definition.input}
+                  onChange={event => updateDefinition("input", event.target.value)} />
+                <small className="field-hint">Для поля type укажите object.</small>
+              </label>
+              <label className="field">
+                <span>Выходная схема · JSON</span>
+                <textarea className="mcp-sandbox-form__json" rows={6} spellCheck={false} value={definition.output}
+                  placeholder="Без выходной схемы" onChange={event => updateDefinition("output", event.target.value)} />
+                <small className="field-hint">Очистите поле, чтобы убрать схему.</small>
+              </label>
+            </div>
+            <div className="mcp-dialog__grid">
+              <label className="field">
+                <span>Аннотации · JSON</span>
+                <textarea className="mcp-sandbox-form__json" rows={5} spellCheck={false} value={definition.annotations}
+                  aria-invalid={risk === "invalid"} placeholder="Без аннотаций"
+                  onChange={event => updateDefinition("annotations", event.target.value)} />
+              </label>
+              <label className="field">
+                <span>Риск по аннотациям</span>
+                <select value={risk} disabled={risk === "invalid"}
+                  onChange={event => updateDefinition("annotations",
+                    setAnnotationRisk(definition.annotations, event.target.value as keyof typeof riskCopy))}>
+                  {risk === "invalid" && <option value="invalid">Проверьте аннотации</option>}
+                  <option value="read">Только чтение</option>
+                  <option value="write">Идемпотентная запись</option>
+                  <option value="destructive">Опасное действие</option>
+                  <option value="unknown">Неизвестно</option>
+                </select>
+                <small className="field-hint">{risk === "invalid"
+                  ? "Исправьте JSON аннотаций, чтобы выбрать риск."
+                  : "Выбор меняет признаки риска в JSON. Остальные поля сохранятся."}</small>
+              </label>
+            </div>
             {server?.requiresToolReview ? (
               <div className="mcp-review-definition">
-                <p>В сохранённом описании может отсутствовать конец текста. До проверки инструмент недоступен.</p>
+                <p>До проверки инструмент недоступен. Сравните описание, схемы и аннотации с исходным определением. Исправьте неполные или неверные поля.</p>
                 <label>
                   <input type="checkbox" checked={!!form.confirmToolDefinition} onChange={(event) =>
                     setForm({ ...form, confirmToolDefinition: event.target.checked })} />
-                  Описание и схема сверены с оригиналом
+                  Описание, схемы и аннотации сверены с оригиналом
                 </label>
               </div>
             ) : null}
             {form.transport === "wasi" ? (
-              <label className="field"><span>WASI module</span><input required={!server?.sandbox?.moduleSha256} type="file" accept=".wasm,application/wasm" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; setValidationError(null); void fileBase64(file).then((moduleBase64) => { updateSandbox({ moduleBase64 }); setModuleName(file.name); }).catch((uploadError: unknown) => setValidationError(uploadError instanceof Error ? uploadError.message : "Не удалось прочитать WASI module")); }} /><small className="field-hint">{moduleName || "До 512 KiB; filesystem и network capabilities не выдаются."}</small></label>
+              <label className="field">
+                <span>WASI module</span>
+                <input ref={moduleInput} required={!form.sandbox?.moduleSha256 && !form.sandbox?.moduleBase64}
+                  type="file" accept=".wasm,application/wasm" onChange={event => readModule(event.target.files?.[0])} />
+                {moduleError ? <small className="form-error" role="alert">{moduleError}</small>
+                  : <small className="field-hint">{readingModule ? "Читаем модуль…" : moduleName || "До 512 KiB. Доступ к файлам и сети отключён."}</small>}
+              </label>
             ) : (
               <>
                 <label className="field"><span>OCI image digest</span><input required maxLength={512} value={form.sandbox?.image ?? ""} placeholder={`registry.example/tool@sha256:${"a".repeat(64)}`} onChange={(event) => updateSandbox({ image: event.target.value })} /></label>
@@ -336,10 +413,10 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         </label> : null}
         <div className="mcp-dialog__checks">
           <label><input type="checkbox" checked={form.enabled} onChange={(event) => setForm((current) => ({ ...current, enabled: event.target.checked }))} /><span><strong>Сервер включён</strong><small>Каталог участвует в lease</small></span></label>
-          <label><input type="checkbox" checked={form.trustAnnotations} disabled={form.transport !== "http"} onChange={(event) => setForm((current) => ({ ...current, trustAnnotations: event.target.checked }))} /><span><strong>Доверять annotations</strong><small>{form.transport === "http" ? "Разрешает risk-классификацию сервера" : "Isolated manifest утверждает admin"}</small></span></label>
+          <label><input type="checkbox" checked={trustAnnotations} disabled={form.transport !== "http"} onChange={(event) => setForm((current) => ({ ...current, trustAnnotations: event.target.checked }))} /><span><strong>Доверять annotations</strong><small>{form.transport === "http" ? "Разрешает risk-классификацию сервера" : trustAnnotations ? "Аннотации сверяет администратор" : "Шлюз считает риск неизвестным"}</small></span></label>
           {form.transport === "http" ? <label><input type="checkbox" checked={form.allowInsecureHttp} onChange={(event) => setForm((current) => ({ ...current, allowInsecureHttp: event.target.checked }))} /><span><strong>Разрешить HTTP</strong><small>Только для контролируемой локальной сети</small></span></label> : <label><input type="checkbox" checked readOnly /><span><strong>Read-only root</strong><small>Non-root, seccomp и drop ALL capabilities</small></span></label>}
         </div>
-        {form.trustAnnotations ? <p className="mcp-trust-warning"><Icon name="warning" size={17} /> {form.transport === "http" ? "Аннотации задаёт MCP-сервер. Включайте доверие только после проверки владельца и транспорта." : "Risk annotation входит в исполняемый profile и фиксируется его SHA-256; изменение требует нового approval."}</p> : null}
+        {trustAnnotations ? <p className="mcp-trust-warning"><Icon name="warning" size={17} /> {form.transport === "http" ? "Аннотации задаёт MCP-сервер. Включайте доверие только после проверки владельца и транспорта." : "Изменение определения инструмента меняет хеш профиля и требует нового согласования."}</p> : null}
         {missingVersion ? <p className="form-error" role="alert">Не удалось подтвердить версию настроек сервера. Обновите страницу.</p>
           : form.transport === "http" && form.enabled && <p className="mcp-trust-warning" role="status">
           {blocked ? "Разрешение изменилось или не подтверждено. Откройте форму заново или выключите сервер."
@@ -702,7 +779,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
               <div className="mcp-tools">
                 <div className="mcp-tools__head"><strong>Tools · {server.tools.length}</strong><span>Effective policy применяется до передачи схемы worker</span></div>
                 {server.tools.length === 0 ? <p className="mcp-tools__empty">
-                  {server.requiresToolReview ? "Администратору нужно сверить описание и схему в настройках сервера."
+                  {server.requiresToolReview ? "Администратору нужно сверить описание, схемы и аннотации в настройках сервера."
                     : server.managedStdio ? "Для допуска инструмента администратору нужно проверить подключение STDIO."
                     : "Каталог пуст. Проверьте адрес сервера и реквизиты, затем синхронизируйте каталог."}
                 </p> : server.tools.map((tool) => (
