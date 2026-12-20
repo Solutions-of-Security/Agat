@@ -3945,10 +3945,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
-  it("isolates server model revisions and usage across project roles and coordinator replicas", async () => {
+  it("isolates server model revisions and usage across project roles and coordinator replicas", async t => {
     const suffix = randomUUID().slice(0,8), project = "models-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-models-"));
-    const endpoint = "http://127.0.0.1:11434";
+    const peer=http.createServer((req,res)=>{
+      req.resume();
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify({done:true,done_reason:"stop",model:"diagnostic-assistant:latest",message:{content:"Done"}}));
+    });
+    peer.listen(0,"127.0.0.1");
+    await once(peer,"listening");
+    t.after(async()=>{
+      peer.closeAllConnections();
+      await new Promise<void>(resolve=>peer.close(()=>resolve()));
+    });
+    const address=peer.address();
+    assert.ok(address && typeof address==="object");
+    const endpoint="http://127.0.0.1:"+address.port;
     const replica = (id: string) => new AgatStore(":postgresql:",{
       ...storeOptions(id + suffix,artifacts),modelEndpoints:[endpoint],
     });
@@ -3987,8 +4000,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(JSON.parse(String(rejected?.data_json)).contextLimit, "model_input");
       assert.equal(a.modelConnections.summary(project).calls.length, 0);
       assert.equal(a.leaseServerModel(), null);
+      const configured=a.modelConnections.create(project,{name:"Edited",endpoint,provider:"ollama",
+        model:"diagnostic-assistant:latest"},"owner");
+      const local=a.createAgent({name:"Editor",role:"Writer",systemPrompt:"Draft",model:configured.reference},project);
+      const run=a.createRun({name:"Short",input:"Hello",agentIds:[String(local.id)],approvalRequired:false},project);
+      assert.equal((await runServerModel(b))?.reason,"lease.completed");
+      const manifest=a.getRunTrace(run.id,project)!.manifest as {stages:Array<{serverModel?:unknown}>};
+      assert.deepEqual(manifest.stages[0]?.serverModel,{
+        version:1,connectionId:configured.id,revision:1,adapter:"ollama",local:true,requestedModel:configured.model,
+        reportedModel:"diagnostic-assistant:latest",reportedProvider:null,answerFormat:"text",routing:null,
+      });
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        assert.deepEqual(b.getRunTrace(run.id,project)?.manifest,manifest);
+      });
       runWithPostgresSystemScope(() => {
         enterPostgresTenantScope("default");
+        assert.equal(b.getRunTrace(run.id,project),null);
         assert.deepEqual(b.modelConnections.list(project), []);
         assert.equal(b.modelConnections.summary(project).budgetMicros,0);
         assert.equal(b.modelConnections.summary(project).audit.length,0);

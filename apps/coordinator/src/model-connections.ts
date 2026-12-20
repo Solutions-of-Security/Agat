@@ -15,6 +15,7 @@ import type { AgatStore } from "./database.js";
 import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpoints, openRouterEndpointsPath } from "./openrouter-endpoints.js";
 import { ModelProviderError } from "./model-provider-error.js";
+import { modelRequestProfile } from "./model-manifest.js";
 import { configuredFormat } from "./openrouter-output.js";
 import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
@@ -242,10 +243,16 @@ export class ModelConnections {
       return { budgetMicros: budget, runMicros: run, budgetRevision };
     });
   }
-  private secret(apiKey: unknown, needed: boolean) {
+  private checkPublicFields(key:string,fields:Pick<ModelConfig,"model"|"upstream">) {
+    if (key && (fields.model.includes(key) || fields.upstream?.includes(key))) {
+      throw new Error("Подключение содержит ключ в идентификаторе модели или поставщика");
+    }
+  }
+  private secret(apiKey: unknown, needed: boolean,fields:Pick<ModelConfig,"model"|"upstream">) {
     if (!needed && !apiKey) return "";
     const key = required(apiKey,4096);
     if (key.length < 8 || !/^[!-~]+$/.test(key)) throw new Error("Недопустимый ключ провайдера");
+    this.checkPublicFields(key,fields);
     if (!providerCredentialsKey(this.key)) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
     return encryptCredential({ key },this.key);
   }
@@ -287,7 +294,7 @@ export class ModelConnections {
         config.tenant = remote.tenant;
       }
       this.db.prepare(`INSERT INTO model_connections(id,project_id,revision,name,config_json,secret_blob,enabled,budget_micros,updated_at)
-        VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a),
+        VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a,config),
           local ? 0 : integer(body.budgetMicros,1),new Date().toISOString());
       this.audit(project,actor,"create",id,1);
       return this.present(project, [this.row(project,id)])[0]!;
@@ -320,7 +327,7 @@ export class ModelConnections {
       throw new Error("Подключение в архиве. Сначала восстановите его отдельно.");
     }
     if (c.provider === "a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
-    const blob = this.secret(body.apiKey, c.provider !== "a2a" && (!c.local || c.archive.requiresKey));
+    const blob = this.secret(body.apiKey, c.provider !== "a2a" && (!c.local || c.archive.requiresKey),c);
     if (c.provider === "a2a") this.lockRegistration(project,c.model);
     const config = JSON.parse(rawConfig);
     delete config.archive;
@@ -361,7 +368,7 @@ export class ModelConnections {
           : {inputMicros:integer(body.inputMicros,1,1_000_000),outputMicros:integer(body.outputMicros,1,1_000_000)};
         config = JSON.stringify({...JSON.parse(config),...prices});
       }
-      const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local);
+      const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local,c);
       const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,config_json=?,updated_at=?
         WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),config,
           new Date().toISOString(),id,project,c.revision);
@@ -395,7 +402,9 @@ export class ModelConnections {
   }
   private keyFor(project: string, c: Connection) {
     const blob = this.row(project,c.id).secret_blob;
-    return blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
+    const key=blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
+    this.checkPublicFields(key,c);
+    return key;
   }
   async catalog(project: string, id: string) {
     return (await this.catalogSnapshot(project,id)).models;
@@ -658,13 +667,15 @@ export class ModelConnections {
     });
   }
   private settle(project: string, lease: LeasePayload, c: Connection, budget: GenerationBudget | undefined,
-    reservation: ModelReservation, receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked", failure?: unknown) {
+    reservation: ModelReservation, receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked",
+    failure?: unknown, route?:unknown) {
     const known = outcome === "blocked" ? 0 : modelCharge(reservation, receipt);
     const status = outcome === "blocked" ? "blocked"
       : outcome === "failed" ? known === null || !receipt ? "failed_unknown" : "failed_settled"
       : known === null ? "unknown" : "settled";
     const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
+      execution:outcome==="completed" ? modelRequestProfile(c.provider,c.local,route) : undefined,
       serverTools: receipt?.serverTools, answerFormat:c.answerFormat,
       providerFailure:failure instanceof ModelProviderError ? failure.diagnostic : undefined,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
@@ -752,7 +763,7 @@ export class ModelConnections {
         : generation!.parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
-      this.settle(project,lease,c,generation?.budget,reservation,answer,"completed");
+      this.settle(project,lease,c,generation?.budget,reservation,answer,"completed",undefined,generation?.route);
       return { answer, c };
     } catch(error) {
       // Once sent, a missing, ambiguous or rejected draft requires manual

@@ -487,6 +487,15 @@ for (const budget of ["project","connection"] as const) test(
       assert.equal(sent.length,2);
     } finally {release();await active;}
     assert.equal((await f.read(a)).turns[0]?.answer,"First answer");
+    const manifest=f.store.getRunTrace(first.runId!,"alpha")!.manifest as {
+      stages:Array<{serverModel?:Record<string,unknown>}>;
+    };
+    assert.deepEqual(manifest.stages[0]?.serverModel,{
+      version:1,connectionId:connection.id,revision:1,adapter:"openrouter",local:false,requestedModel:"org/writer",
+      reportedModel:"org/writer",reportedProvider:"vendor",answerFormat:"text",
+      routing:{upstream:"vendor",allowFallbacks:false,requireParameters:true,dataCollection:"deny"},
+    });
+    assert.equal(f.store.getRunTrace(first.runId!,"default"),null);
     assert.equal(summary().confirmedMicros,2*initialCost);
     assert.equal(summary().heldMicros,0);
     const nextCode=await code(a);

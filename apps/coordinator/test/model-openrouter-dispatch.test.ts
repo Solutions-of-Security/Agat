@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
+import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { EventEmitter } from "node:events";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
@@ -19,6 +21,15 @@ const listing={data:{id:options.model,architecture:{input_modalities:["text"],ou
 const answer=JSON.stringify({answer:"Verified output"});
 const tool={id:"call_01",type:"function",function:{name:"return_answer",arguments:answer}};
 const statement={prompt_tokens:100,completion_tokens:12,total_tokens:112,cost:0.000203};
+
+function execution(store:AgatStore,runId:string) {
+  const manifest=store.getRunTrace(runId)!.manifest as {
+    manifestSha256:string;stages:Array<{serverModel?:Record<string,unknown>}>;
+  };
+  const {manifestSha256,...content}=manifest;
+  assert.equal(manifestSha256,createHash("sha256").update(JSON.stringify(content)).digest("hex"));
+  return manifest;
+}
 
 function failure(store:AgatStore,runId:string) {
   return String(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(runId)?.message);
@@ -100,6 +111,13 @@ for (const format of formats) test(format+" checks every stage before reserving,
   assert.equal(charged.details.actualModel,"org/actual");
   assert.equal(charged.details.actualProvider,"Selected");
   assert.equal(charged.details.requestId,"reply-id");
+  const manifest=execution(store,run.id);
+  assert.deepEqual(manifest.stages[0]!.serverModel,{
+    version:1,connectionId:connection.id,revision:1,adapter:"openrouter",local:false,
+    requestedModel:sent.model,reportedModel:"org/actual",reportedProvider:"Selected",answerFormat:format,
+    routing:{upstream:sent.provider.only[0],allowFallbacks:false,requireParameters:true,dataCollection:"deny"},
+  });
+  assert.doesNotMatch(JSON.stringify(manifest),/synthetic-format-key|reply-id|openrouter\.ai|charged_micros|Verified output/);
   assert.equal(charged.charged_micros,203);
   assert.equal(charged.details.budget.requestBytes,Buffer.byteLength(requests[1]!.body));
 
@@ -305,4 +323,116 @@ test("unusable saved prices stop a model before route lookup and explain the mis
   assert.match(failure(store,run.id),/Подключение OpenRouter не позволяет подтвердить верхнюю границу тарифа/);
   assert.deepEqual(requests,[]);
   assert.deepEqual(registry.summary("default").calls,[]);
+});
+
+test("the completed model snapshot survives a later bill, registry changes and loss of catalog access",async t=>{
+  const {store,registry,connection,submit,state}=fixture(t,"json_schema");
+  state.reply={choices:[{finish_reason:"stop",message:{role:"assistant",content:answer}}]};
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const before=execution(store,run.id);
+  const selected=before.stages[0]?.serverModel;
+  assert.equal(selected?.requestedModel,options.model);
+  assert.equal(selected?.reportedModel,null);
+  assert.equal(selected?.reportedProvider,null);
+  const call=registry.summary("default").calls[0]!;
+  assert.equal(call.status,"unknown");
+  reconcileModelCall(store,"default",String(call.id),{connectionId:connection.id,runId:run.id,revision:1,
+    receiptSha256:"7".repeat(64),reservedMicros:call.charged_micros,costMicros:42},"admin");
+  assert.equal(registry.summary("default").calls[0]?.status,"settled");
+  registry.update("default",connection.id,{revision:1,enabled:false,inputMicros:5,outputMicros:6},"admin");
+  setModelPolicy(store,"default","admin",{revision:0,enabled:false});
+  assert.deepEqual(execution(store,run.id),before);
+});
+
+test("traces never inherit another call or fill missing legacy information from live settings",async t=>{
+  const {store,registry,submit}=fixture(t,"json_schema");
+  const first=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const second=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const call=registry.summary("default").calls.find(c=>c.run_id===first.id)!;
+  const stage=()=>execution(store,first.id).stages[0]!;
+  assert.equal(stage().serverModel?.reportedModel,"org/actual");
+  const write=store.db.prepare("UPDATE model_calls SET details_json=? WHERE id=?");
+  const details=call.details;
+  for (const value of [{...details,execution:undefined},{...details,execution:{version:1,local:false}},
+    {...details,execution:{version:2,local:false}},null]) {
+    write.run(JSON.stringify(value),String(call.id));
+    assert.equal("serverModel" in stage(),false);
+  }
+  write.run("{",String(call.id));
+  assert.equal("serverModel" in stage(),false);
+  for (const [model,provider] of [["org/reported",null],[null,"Example Host"]] as const) {
+    write.run(JSON.stringify({...details,actualModel:model,actualProvider:provider}),String(call.id));
+    assert.equal(stage().serverModel?.reportedModel,model);
+    assert.equal(stage().serverModel?.reportedProvider,provider);
+  }
+  write.run(JSON.stringify({...details,actualModel:"user@example.org",actualProvider:"sk-syntheticfixture12345",
+    extra:"not-a-manifest-field"}),String(call.id));
+  assert.equal(stage().serverModel?.reportedModel,null);
+  assert.equal(stage().serverModel?.reportedProvider,null);
+  assert.doesNotMatch(JSON.stringify(stage()),/example.org|syntheticfixture|not-a-manifest-field/);
+  write.run(JSON.stringify(details),String(call.id));
+  store.createProject({id:"other",name:"Other"});
+  store.db.prepare("UPDATE model_calls SET status='failed_settled' WHERE id=?").run(String(call.id));
+  assert.equal("serverModel" in stage(),false);
+  store.db.prepare("UPDATE model_calls SET status='settled' WHERE id=?").run(String(call.id));
+  for (const [key,other] of [["run_id",second.id],["revision",2],["project_id","other"],["id","different-lease"]] as const) {
+    const id=String(call.id);
+    store.db.prepare("UPDATE model_calls SET "+key+"=? WHERE id=?").run(other,id);
+    assert.equal("serverModel" in stage(),false);
+    const original=key==="id" ? id : key==="project_id" ? "default" : key==="revision" ? 1 : first.id;
+    store.db.prepare("UPDATE model_calls SET "+key+"=? WHERE id=?").run(original,key==="id"?other:id);
+    assert.equal(stage().serverModel?.reportedModel,"org/actual");
+  }
+});
+
+test("public labels cannot repeat the provider key on creation, rotation or a legacy call",async t=>{
+  const {store,registry,connection,requests,submit}=fixture(t,"json_schema");
+  const conflict=/ключ в идентификаторе/;
+  assert.throws(()=>registry.create("default",{...options,name:"Other",upstream:options.apiKey},"admin"),conflict);
+  assert.throws(()=>registry.create("default",{...options,name:"Other",model:"org/"+options.apiKey},"admin"),conflict);
+  assert.throws(()=>registry.update("default",connection.id,{revision:1,apiKey:options.model},"admin"),conflict);
+  const saved=registry.summary("default");
+  assert.equal(saved.connections.length,1);
+  assert.equal(saved.connections[0]?.revision,1);
+  const run=submit();
+  const row=store.db.prepare("SELECT config_json FROM model_connections WHERE id=?").get(connection.id)!;
+  const config=JSON.parse(String(row.config_json));
+  store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?")
+    .run(JSON.stringify({...config,upstream:options.apiKey}),connection.id);
+  await assert.rejects(registry.catalogSnapshot("default",connection.id),conflict);
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.match(failure(store,run.id),conflict);
+  assert.doesNotMatch(JSON.stringify(execution(store,run.id)),/synthetic-format-key/);
+  assert.equal(requests.length,0);
+  assert.equal(registry.summary("default").calls.length,0);
+});
+
+test("a pre-profile receipt keeps the original version-three manifest hash across settlement and rotation",async t=>{
+  const {store,registry,connection,submit,state}=fixture(t,"json_schema");
+  state.reply={provider:"Old provider",model:"org/old",choices:[{finish_reason:"stop",message:{role:"assistant",content:answer}}]};
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const call=registry.summary("default").calls[0]!;
+  const {execution:profile,...legacy}=call.details;
+  assert.ok(profile);
+  const prior=store.getRunTrace(run.id)!.manifest as Record<string,unknown>;
+  // Reproduce the ordered v3 projection before removing the new field.
+  // A change in key order is observable to clients comparing these hashes.
+  const pick=(row:Record<string,unknown>,names:string)=>
+    Object.fromEntries(names.split(" ").map(key=>[key,row[key]]));
+  const stages=(prior.stages as Array<Record<string,unknown>>).map(stage=>
+    pick(stage,"stageId position kind processNodeId stageInputSha256 agent worker routing metrics"));
+  const original={...pick(prior,"schemaVersion runId traceId sourceRunId inputSha256 executionMode knowledgeCollectionIds createdAt"),
+    stages,guarantees:prior.guarantees};
+  const digest=createHash("sha256").update(JSON.stringify(original)).digest("hex");
+  assert.notEqual(prior.manifestSha256,digest);
+  store.db.prepare("UPDATE model_calls SET details_json=? WHERE id=?").run(JSON.stringify(legacy),String(call.id));
+  assert.equal(execution(store,run.id).manifestSha256,digest);
+  reconcileModelCall(store,"default",String(call.id),{connectionId:connection.id,runId:run.id,revision:1,
+    receiptSha256:"9".repeat(64),reservedMicros:call.charged_micros,costMicros:25},"admin");
+  registry.update("default",connection.id,{revision:1,apiKey:"replacement-synthetic-key"},"admin");
+  assert.equal(execution(store,run.id).manifestSha256,digest);
 });

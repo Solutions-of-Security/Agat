@@ -182,6 +182,14 @@ test("one process moves between a worker and a server connection and back", asyn
   assert.match(last.run.input, /server draft/);
   store.completeLease(worker, last.leaseId, "final draft");
   assert.equal(store.getProcessInstance(String(instance.id))?.status, "completed");
+  const manifest=store.getRunTrace(first.run.id)!.manifest as {
+    stages:Array<{processNodeId:string;serverModel?:unknown}>;
+  };
+  const connected=manifest.stages.filter(s=>s.serverModel);
+  assert.equal(connected.length,1);
+  assert.equal(connected[0]!.processNodeId,"agent-1");
+  assert.deepEqual(connected[0]!.serverModel,{version:1,connectionId:c.id,revision:1,adapter:"ollama",
+    requestedModel:"alpha",reportedModel:null,reportedProvider:null,local:true,answerFormat:"text",routing:null});
 });
 
 test("disabling a future connection commits the completed worker output and fails the process once", t => {

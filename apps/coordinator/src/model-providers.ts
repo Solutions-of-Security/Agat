@@ -207,12 +207,14 @@ export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]
   const adapter=adapters[c.provider];
   const request=adapter.request(c,messages);
   const parameters=output===undefined ? {} : outputParameters(c,output);
-  const body=JSON.stringify({...request,...parameters});
+  const payload:ObjectMap={...request,...parameters};
+  const body=JSON.stringify(payload);
   // Bind the decoder to the exact output format included in the budgeted body.
   const format=output?.format;
   const parse=format===undefined ? adapter.parse
     : parseAnswer(adapter.receipt, data=>compatibleText(data,format)).parse;
-  return { body, budget:generationBudget(body,messages.length,c.maxTokens,c.contextWindow), parse };
+  return { body, budget:generationBudget(body,messages.length,c.maxTokens,c.contextWindow), parse,
+    route:c.provider==="openrouter" ? payload.provider : undefined };
 }
 
 export type CatalogRequest = null | {catalog:"endpoints"};

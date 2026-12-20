@@ -24,6 +24,7 @@ import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js
 import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
 import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
+import { manifestModel } from "./model-manifest.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
@@ -17166,10 +17167,13 @@ export class AgatStore {
   private executionManifest(run: Row): Record<string, unknown> {
     const stages = (this.db.prepare(`
       SELECT s.*, a.name AS fallback_name, a.role AS fallback_role,
-        a.system_prompt, a.model, a.runtime, a.runtime_config_json
+        a.system_prompt, a.model, a.runtime, a.runtime_config_json,
+        m.connection_id AS call_connection, m.revision AS call_revision, m.details_json AS call_details
       FROM stages s JOIN agents a ON a.id = s.agent_id
+      LEFT JOIN model_calls m ON m.stage_id=s.id AND m.id=s.lease_id AND m.run_id=s.run_id
+        AND m.project_id=? AND m.status IN ('settled','unknown')
       WHERE s.run_id = ? ORDER BY s.position
-    `).all(String(run.id)) as Row[]).map((stage) => {
+    `).all(String(run.project_id),String(run.id)) as Row[]).map((stage) => {
       const snapshot = parseAgentSnapshot(stage.agent_snapshot_json)
         ?? agentSnapshot({
           id: stage.agent_id,
@@ -17185,6 +17189,7 @@ export class AgatStore {
       const routing = parseJson<ModelRoutingDecision | null>(stage.routing_json, null);
       const activity = parseJson<Record<string, unknown>>(stage.activity_json, {});
       const shadowLease = activity.decisionShadowLease as DecisionShadowLease | undefined;
+      const serverModel=manifestModel(stage,snapshot.model,EXECUTOR);
       return {
         stageId: stage.id,
         position: Number(stage.position),
@@ -17195,6 +17200,7 @@ export class AgatStore {
         worker,
         routing,
         metrics,
+        ...(serverModel ? {serverModel} : {}),
         ...(activity.businessOutputContract ? { businessOutputContract: activity.businessOutputContract } : {}),
         ...(activity.decisionShadowConfig ? { decisionShadow: {
           profileSha256: shadowLease?.profileSha256 ?? null,
