@@ -57,6 +57,7 @@ import {
   S3ArtifactObjectStoreSync,
   artifactObjectKey,
   normalizeArtifactObjectPrefix,
+  type ArtifactObjectMetadata,
   type ArtifactObjectStore,
   type ArtifactObjectStoreOptions,
 } from "./artifact-object-store.js";
@@ -18334,6 +18335,19 @@ export class AgatStore {
     return { artifact: this.artifactDto(row), filePath: candidate };
   }
 
+  private verifyArtifactLock(actual: ArtifactObjectMetadata, expected: {
+    key: string; sizeBytes: number; sha256: string; versionId?: string; retentionUntil: string; legalHold: boolean;
+  }): void {
+    if (this.artifactObjectLockMode === "none") return;
+    const until = Date.parse(actual.retentionUntil ?? "");
+    if (actual.key !== expected.key || actual.sha256 !== expected.sha256 || actual.sizeBytes !== expected.sizeBytes
+      || !actual.versionId || (expected.versionId !== undefined && actual.versionId !== expected.versionId)
+      || actual.objectLockMode !== this.artifactObjectLockMode || actual.legalHold !== expected.legalHold
+      || !Number.isFinite(until) || until < Date.parse(expected.retentionUntil)) {
+      throw new Error("S3 Object Lock не подтвердил версию и условия хранения файла");
+    }
+  }
+
   private artifactObjectScope(): [string, string, number] {
     return [this.artifactObjectBucket, this.artifactObjectPrefix, this.artifactRequireVersioning ? 1 : 0];
   }
@@ -18365,16 +18379,13 @@ export class AgatStore {
       if (!row) throw new Error("Активный S3 artifact не найден");
       if (retentionTimestamp.getTime() <= Date.now()) throw new Error("Artifact retentionUntil должен быть в будущем");
       if (this.artifactObjectLockMode !== "none") {
-        const protectedObject = objectStore.setProtection(
-          String(row.object_key),
-          typeof row.object_version_id === "string" ? row.object_version_id : null,
-          normalizedRetention,
-          legalHold,
-        );
-        if (!protectedObject.retentionUntil || !Number.isFinite(Date.parse(protectedObject.retentionUntil))
-          || Date.parse(protectedObject.retentionUntil) < retentionTimestamp.getTime() || protectedObject.legalHold !== legalHold) {
-          throw new Error("S3 Object Lock не подтвердил retention/legal hold");
-        }
+        if (typeof row.object_version_id !== "string" || !row.object_version_id) throw new Error("Нет версии объекта S3");
+        const key = String(row.object_key);
+        const protectedObject = objectStore.setProtection(key, row.object_version_id, normalizedRetention, legalHold);
+        this.verifyArtifactLock(protectedObject, {
+          key, versionId: row.object_version_id, sizeBytes: Number(row.size_bytes), sha256: String(row.sha256),
+          retentionUntil: normalizedRetention, legalHold,
+        });
       }
       const updated = this.db.prepare(`
         UPDATE artifacts SET retention_until = ?, legal_hold = ?, last_storage_error = NULL
@@ -18461,9 +18472,10 @@ export class AgatStore {
           mediaType: String(row.media_type),
           sha256,
           projectHash: sha256Text(String(row.project_id)),
-          ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
+          ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil, extendExistingRetention: true }),
         });
         if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии перенесённого объекта S3");
+        this.verifyArtifactLock(stored, { key: objectKey, sizeBytes: payload.byteLength, sha256, retentionUntil, legalHold: false });
         const updated = this.db.prepare(`
           UPDATE artifacts SET
             storage_backend = 's3', object_bucket = ?, object_key = ?, object_version_id = ?,
@@ -21614,6 +21626,7 @@ export class AgatStore {
       );
       retentionUntil = new Date(Date.parse(createdAt) + this.artifactRetentionDays * 86_400_000).toISOString();
       const objectStore = this.artifactObjectStore;
+      const until = retentionUntil;
       const input = {
         key: objectKey,
         body: buffer,
@@ -21626,6 +21639,7 @@ export class AgatStore {
       const upload = () => {
         const stored = objectStore.put(input);
         if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии записанного объекта S3");
+        this.verifyArtifactLock(stored, { key: input.key, sizeBytes: buffer.byteLength, sha256, retentionUntil: until, legalHold: false });
         return stored.versionId;
       };
       if (exportKey === null) objectVersionId = upload();

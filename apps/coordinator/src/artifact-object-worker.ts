@@ -95,11 +95,12 @@ function metadata(key: string, output: HeadObjectCommandOutput): ArtifactObjectM
     etag: output.ETag ?? null,
     lastModified: output.LastModified?.toISOString() ?? null,
     retentionUntil: output.ObjectLockRetainUntilDate?.toISOString() ?? null,
+    objectLockMode: output.ObjectLockMode ?? null,
     legalHold: output.ObjectLockLegalHoldStatus === "ON",
   };
 }
 
-async function head(key: string, versionId?: string): Promise<ArtifactObjectMetadata> {
+async function head(key: string, versionId?: string, expectedHold?: boolean): Promise<ArtifactObjectMetadata> {
   const current = configured();
   const output = await current.client.send(new HeadObjectCommand({
     Bucket: current.options.bucket,
@@ -107,6 +108,10 @@ async function head(key: string, versionId?: string): Promise<ArtifactObjectMeta
     ...(versionId ? { VersionId: versionId } : {}),
     ChecksumMode: "ENABLED",
   }));
+  if (versionId && output.VersionId !== versionId) throw new Error("S3 не подтвердил запрошенную версию");
+  if (expectedHold !== undefined && output.ObjectLockLegalHoldStatus !== (expectedHold ? "ON" : "OFF")) {
+    throw new Error("S3 не подтвердил состояние запрета удаления");
+  }
   return metadata(key, output);
 }
 
@@ -130,6 +135,9 @@ async function put(input: Record<string, unknown>): Promise<ArtifactObjectMetada
   const retentionUntil = typeof input.retentionUntil === "string" && input.retentionUntil
     ? new Date(input.retentionUntil)
     : undefined;
+  const locked = current.options.objectLockMode !== "none";
+  if (locked && (!retentionUntil || !Number.isFinite(retentionUntil.getTime()))) throw new Error("Нет срока S3 Object Lock");
+  let versionId: string | undefined;
   try {
     const output = await current.client.send(new PutObjectCommand({
       Bucket: current.options.bucket,
@@ -154,19 +162,38 @@ async function put(input: Record<string, unknown>): Promise<ArtifactObjectMetada
       ...(current.options.objectLockMode !== "none" && retentionUntil ? {
         ObjectLockMode: current.options.objectLockMode,
         ObjectLockRetainUntilDate: retentionUntil,
+        ObjectLockLegalHoldStatus: "OFF" as const,
       } : {}),
     }));
-    const actual = await head(key, output.VersionId);
-    assertExact(actual, { sizeBytes: body.byteLength, sha256 });
-    return actual;
+    versionId = output.VersionId;
   } catch (error) {
     const row = error && typeof error === "object" ? error as Record<string, unknown> : {};
     const metadata = row.$metadata && typeof row.$metadata === "object" ? row.$metadata as Record<string, unknown> : {};
     if (metadata.httpStatusCode !== 412 && row.name !== "PreconditionFailed") throw error;
-    const actual = await head(key);
+    // Only a rejected conditional PUT may resolve an existing object by key.
+    let actual = await head(key, undefined, locked ? false : undefined);
     assertExact(actual, { sizeBytes: body.byteLength, sha256 });
+    if (input.extendExistingRetention === true && current.options.objectLockMode !== "none" && retentionUntil && actual.versionId
+      && actual.objectLockMode === current.options.objectLockMode && actual.retentionUntil
+      && Date.parse(actual.retentionUntil) < retentionUntil.getTime()) {
+      // An old PostgreSQL file gets a fresh retention period on migration.
+      // A lost acknowledgement can leave this version with an earlier
+      // deadline. Never rewrite the object or change its legal hold.
+      await current.client.send(new PutObjectRetentionCommand({
+        Bucket: current.options.bucket, Key: key, VersionId: actual.versionId,
+        Retention: { Mode: current.options.objectLockMode, RetainUntilDate: retentionUntil },
+      }));
+      actual = await head(key, actual.versionId, false);
+      assertExact(actual, { sizeBytes: body.byteLength, sha256 });
+    }
     return actual;
   }
+  if ((locked || current.options.requireVersioning) && !versionId) {
+    throw new Error("S3 не подтвердил версию записанного объекта");
+  }
+  const actual = await head(key, versionId, locked ? false : undefined);
+  assertExact(actual, { sizeBytes: body.byteLength, sha256 });
+  return actual;
 }
 
 async function get(key: string, versionId?: string): Promise<{ metadata: ArtifactObjectMetadata; bodyBase64: string }> {
@@ -209,7 +236,7 @@ async function setProtection(
     ...(versionId ? { VersionId: versionId } : {}),
     LegalHold: { Status: legalHold ? "ON" : "OFF" },
   }));
-  return head(key, versionId);
+  return head(key, versionId, legalHold);
 }
 
 async function list(prefix: string, maximum: number): Promise<ArtifactObjectListEntry[]> {

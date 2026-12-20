@@ -12,11 +12,12 @@ import {
   HeadObjectCommand,
   ListObjectVersionsCommand,
   PutBucketVersioningCommand,
+  PutObjectLegalHoldCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 
 import { AgatStore } from "../src/database.js";
-import { S3ArtifactObjectStoreSync, type ArtifactObjectPutInput } from "../src/artifact-object-store.js";
+import { S3ArtifactObjectStoreSync, type ArtifactObjectMetadata, type ArtifactObjectPutInput } from "../src/artifact-object-store.js";
 import { BusinessReportOfficeError } from "../src/business-report-office-document.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { enterPostgresTenantScope, runWithPostgresSystemScope } from "../src/postgres-database.js";
@@ -32,7 +33,7 @@ const tenantUrl = process.env.AGAT_POSTGRES_TENANT_URL ?? "";
 const enabled = Boolean(endpoint && accessKeyId && secretAccessKey && bucket && systemUrl && tenantUrl
   && process.env.AGAT_POSTGRES_MIGRATION_URL);
 
-function database(instanceId: string, artifactsDir: string, artifactStoreDriver: "postgresql" | "s3"): AgatStore {
+function database(instanceId: string, artifactsDir: string, artifactStoreDriver: "postgresql" | "s3", lockedBucket?: string): AgatStore {
   return new AgatStore(":postgresql:", {
     stateStoreDriver: "postgresql",
     postgres: {
@@ -62,7 +63,7 @@ function database(instanceId: string, artifactsDir: string, artifactStoreDriver:
       artifactS3: {
         endpoint,
         region: "us-east-1",
-        bucket,
+        bucket: lockedBucket ?? bucket,
         prefix: "agat-test",
         forcePathStyle: true,
         accessKeyId,
@@ -70,7 +71,7 @@ function database(instanceId: string, artifactsDir: string, artifactStoreDriver:
         requestTimeoutMs: 10_000,
         maximumObjectBytes: 1_048_576,
         serverSideEncryption: "none" as const,
-        objectLockMode: "none" as const,
+        objectLockMode: lockedBucket ? "GOVERNANCE" as const : "none" as const,
         requireVersioning: true,
       },
     } : {}),
@@ -188,6 +189,121 @@ function checkExpiredScope(store: AgatStore, project: string, id: string, otherS
     assert.equal(restored.stageId, null);
     assert.ok(store.getArtifactDownload(id, project));
   };
+}
+
+async function checkLockedRetry(s3: S3Client, root: string, store: AgatStore, retry: AgatStore, lockedBucket: string) {
+  const old = database("old-file", path.join(root, "old-file"), "postgresql");
+  try {
+    const file = createArtifact(old, randomUUID().slice(0, 8));
+    old.db.prepare("UPDATE artifacts SET created_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", file.artifactId);
+    const stored = () => old.db.prepare(`SELECT storage_backend, object_version_id, retention_until,
+      content_blob IS NOT NULL AS has_content FROM artifacts WHERE id = ?`).get(file.artifactId)!;
+    const original = stored();
+    const receipts: ArtifactObjectMetadata[] = [];
+    const put = S3ArtifactObjectStoreSync.prototype.put;
+    const missed = mock.method(S3ArtifactObjectStoreSync.prototype, "put", function (
+      this: S3ArtifactObjectStoreSync, input: ArtifactObjectPutInput
+    ) {
+      const receipt = put.call(this, input);
+      receipts.push(receipt);
+      return { ...receipt, versionId: null };
+    });
+    try { assert.throws(() => store.migratePostgresArtifactsToS3(1), /Нет версии/); }
+    finally { missed.mock.restore(); }
+    assert.deepEqual(stored(), original);
+    const first = receipts[0]!;
+    assert.ok(first.versionId && first.retentionUntil);
+    const object = { Bucket: lockedBucket, Key: first.key, VersionId: first.versionId };
+    // A hold applied independently between attempts must stay in effect.
+    await s3.send(new PutObjectLegalHoldCommand({ ...object, LegalHold: { Status: "ON" } }));
+    assert.throws(() => retry.migratePostgresArtifactsToS3(1), /запрета удаления/);
+    assert.deepEqual(stored(), original);
+    assert.equal((await s3.send(new HeadObjectCommand(object))).ObjectLockLegalHoldStatus, "ON");
+    await s3.send(new PutObjectLegalHoldCommand({ ...object, LegalHold: { Status: "OFF" } }));
+    assert.equal(retry.migratePostgresArtifactsToS3(1).migrated, 1);
+    const confirmed = stored();
+    assert.equal(confirmed.storage_backend, "s3");
+    assert.equal(confirmed.object_version_id, first.versionId);
+    const remote = await s3.send(new HeadObjectCommand(object));
+    assert.ok(remote.ObjectLockRetainUntilDate && remote.ObjectLockRetainUntilDate.getTime() >= Date.parse(String(confirmed.retention_until)));
+    assert.equal(remote.ObjectLockLegalHoldStatus, "OFF");
+    assert.equal((await s3.send(new ListObjectVersionsCommand({ Bucket: lockedBucket, Prefix: first.key }))).Versions?.length, 1);
+  } finally { old.close(); }
+}
+
+// This exercise is only called for the disposable loopback MinIO. It
+// creates a separate bucket with versioning and provider-side protection.
+async function checkObjectLock(s3: S3Client, root: string) {
+  const lockedBucket = "agat-locked-" + randomUUID();
+  await s3.send(new CreateBucketCommand({ Bucket: lockedBucket, ObjectLockEnabledForBucket: true }));
+  const writer = database("locked-writer", path.join(root, "locked-writer"), "s3", lockedBucket);
+  const reader = database("locked-reader", path.join(root, "locked-reader"), "s3", lockedBucket);
+  try {
+    assert.equal(writer.inspectArtifactBucket().objectLockEnabled, true);
+    const { artifactId, projectId, content } = createArtifact(writer, randomUUID().slice(0, 8));
+    const read = () => reader.db.prepare(`SELECT object_key, object_version_id, retention_until, legal_hold
+      FROM artifacts WHERE id = ?`).get(artifactId)!;
+    const row = read();
+    assert.ok(row.object_key && row.object_version_id);
+    const check = async (until: string, held: boolean) => {
+      const remote = await s3.send(new HeadObjectCommand({
+        Bucket: lockedBucket, Key: String(row.object_key), VersionId: String(row.object_version_id),
+      }));
+      assert.equal(remote.VersionId, row.object_version_id);
+      assert.equal(remote.ObjectLockMode, "GOVERNANCE");
+      assert.ok(remote.ObjectLockRetainUntilDate && remote.ObjectLockRetainUntilDate.getTime() >= Date.parse(until));
+      assert.equal(remote.ObjectLockLegalHoldStatus, held ? "ON" : "OFF");
+      const local = read();
+      assert.equal(local.retention_until, until);
+      assert.equal(Number(local.legal_hold), held ? 1 : 0);
+      assert.equal(local.object_version_id, row.object_version_id);
+    };
+    await check(String(row.retention_until), false);
+    const extend = (days: number) => new Date(Date.parse(String(row.retention_until)) + days * 86_400_000).toISOString();
+    const set = (until: string, hold: boolean) => writer.setArtifactRetention(artifactId, projectId, until, hold, "operator");
+    const updates = () => reader.listEvents(0, 1000, projectId).filter(event => event.type === "artifact.retention.updated").length;
+    const prior = updates();
+    const expected = { key: String(row.object_key), versionId: String(row.object_version_id),
+      sizeBytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"),
+      objectLockMode: "GOVERNANCE" as const, retentionUntil: extend(1), legalHold: true, lastModified: null, etag: null };
+    for (const changes of [
+      { versionId: null }, { versionId: "other" }, { key: expected.key + "-other" }, { sha256: "0".repeat(64) },
+      { sizeBytes: expected.sizeBytes + 1 }, { retentionUntil: "invalid" }, { retentionUntil: row.retention_until },
+      { objectLockMode: null }, { objectLockMode: "COMPLIANCE" }, { legalHold: false },
+    ]) {
+      const mockProtection = mock.method(S3ArtifactObjectStoreSync.prototype, "setProtection", () => ({ ...expected, ...changes }));
+      try {
+        assert.throws(() => set(extend(1), true), /Object Lock не подтвердил/);
+        assert.equal(mockProtection.mock.callCount(), 1);
+      } finally { mockProtection.mock.restore(); }
+      assert.deepEqual(read(), row);
+      assert.equal(updates(), prior);
+    }
+    // An interrupted acknowledgement can leave the provider stricter than
+    // the database. A second explicit request confirms the same version.
+    const protect = S3ArtifactObjectStoreSync.prototype.setProtection;
+    const missed = mock.method(S3ArtifactObjectStoreSync.prototype, "setProtection", function (
+      this: S3ArtifactObjectStoreSync, ...args: Parameters<typeof protect>
+    ) {
+      const actual = protect.apply(this, args);
+      return { ...actual, versionId: null };
+    });
+    try { assert.throws(() => set(extend(1), true), /Object Lock не подтвердил/); }
+    finally { missed.mock.restore(); }
+    assert.deepEqual(read(), row);
+    assert.equal(updates(), prior);
+    const remote = await s3.send(new HeadObjectCommand({ Bucket: lockedBucket, Key: expected.key, VersionId: expected.versionId }));
+    assert.equal(remote.ObjectLockLegalHoldStatus, "ON");
+    assert.equal(remote.VersionId, expected.versionId);
+    set(extend(1), true);
+    await check(extend(1), true);
+    set(extend(2), false);
+    await check(extend(2), false);
+    assert.equal(updates(), prior + 2);
+    const download = reader.getArtifactDownload(artifactId, projectId)!;
+    assert.equal(fs.readFileSync(download.filePath, "utf8"), content);
+    await checkLockedRetry(s3, root, writer, reader, lockedBucket);
+  } finally { reader.close(); writer.close(); }
 }
 
 describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
@@ -366,6 +482,7 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
         // Only the disposable container created by the integration shell script.
         assert.match(restartContainer, /^agat-artifact-minio-[0-9]+-[0-9]+$/);
         assert.equal(new URL(endpoint).hostname, "127.0.0.1");
+        await runWithPostgresSystemScope(() => checkObjectLock(s3, root));
         const survivor = runWithPostgresSystemScope(() => createArtifact(first, randomUUID().slice(0, 8)));
         const saved = runWithPostgresSystemScope(() => first.db.prepare(`
           SELECT storage_backend, storage_state, object_key, object_version_id
