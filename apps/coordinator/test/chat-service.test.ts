@@ -77,7 +77,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
     advance(ms: number) { now += ms; },
     read: (url: string) => chat.request(actor, "GET", url) as Promise<{
       historyVersion: string;
-      turns: { id: string; runId: string; status: string; answer: string }[];
+      turns: { id: string; runId: string; prompt: string; status: string; answer: string | null }[];
       deliveries: { eventId: string; type: string; status: string; attempts: number }[];
     }>,
   };
@@ -123,6 +123,119 @@ test("Telegram recovers a completed run after restart, ignores duplicate update 
   f.receive(11, "/status");
   await f.chat.pump();
   assert.match(f.sent.at(-1)!.telegram!.text, /queued/);
+});
+
+test("late Telegram cancel, reset and text cannot overtake a newer turn or cross a reset", async t => {
+  const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
+  const sent = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened);
+  const deliver = (id: number, text: string, date = sent, messageId = id + 2000) => {
+    const body = update(id, text);
+    body.message.date = date;
+    body.message.message_id = messageId;
+    f.chat.receiveTelegram(secret, body);
+  };
+  deliver(10, "Первая");
+  f.finish("Ответ");
+  deliver(20, "Вторая");
+  const before = await f.read(url);
+  const second = before.turns.at(-1)!;
+  assert.equal(second.status, "queued");
+  f.restart();
+  deliver(19, "/cancel");
+  assert.equal(f.store.getRun(second.runId, "alpha")?.status, "queued");
+  deliver(18, "/new");
+  deliver(17, "Запоздалое сообщение");
+  deliver(19, "/cancel");
+  deliver(21, "/new", sent, 2018);
+  const after = await f.read(url);
+  assert.deepEqual(after.turns, before.turns);
+  assert.equal(after.historyVersion, before.historyVersion);
+  assert.equal(after.deliveries.filter(item => item.type === "late").length, 3);
+  await f.chat.pump();
+  const late = f.sent.filter(item => item.event.type === "late");
+  assert.equal(late.length, 3);
+  for (const notice of late) {
+    assert.equal(notice.event.turnId, null);
+    assert.equal(notice.event.runId, null);
+    assert.doesNotMatch(notice.telegram!.text, /Вторая|Запоздалое сообщение|\/new|\/cancel/);
+  }
+  deliver(22, "/new", sent + 1);
+  f.restart();
+  deliver(23, "Старая реплика с большим номером", sent);
+  assert.equal(f.count(), 0);
+  deliver(24, "Третья", sent + 1);
+  deliver(21, "/cancel", sent + 2);
+  const current = (await f.read(url)).turns;
+  assert.equal(current.length, 1);
+  assert.equal(current[0]?.status, "queued");
+  assert.equal(f.store.getRun(current[0]!.runId, "alpha")?.input, "Третья");
+  deliver(25, "/cancel", sent + 2);
+  assert.equal((await f.read(url)).turns[0]?.status, "cancelled");
+});
+
+test("Telegram ordering survives upgrade, rolls back with the inbox and resets the counter after a week", async t => {
+  const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
+  const opened = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened);
+  const deliver = (id: number, text: string, seconds: number) => {
+    const body = update(id, text);
+    body.message.date = opened + seconds;
+    f.chat.receiveTelegram(secret, body);
+  };
+  const position = () => f.store.db.prepare("SELECT sent_at, update_id FROM chat_telegram_positions").get();
+  const inbox = () => f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()?.n;
+  deliver(50, "На старой версии", 0);
+  const initial = (await f.read(url)).turns[0]!;
+  f.store.db.exec("DROP TABLE chat_telegram_positions");
+  f.restart();
+  deliver(49, "/cancel", 0);
+  assert.equal(f.store.getRun(initial.runId, "alpha")?.status, "queued");
+  f.advance(1000);
+  deliver(51, "/cancel", 1);
+  assert.equal(f.store.getRun(initial.runId, "alpha")?.status, "cancelled");
+  const before = position();
+  assert.equal(before?.update_id, 51);
+  f.store.db.exec("CREATE TRIGGER interrupt_turn BEFORE INSERT ON chat_turns BEGIN SELECT RAISE(ABORT,'abort turn'); END;");
+  assert.throws(() => deliver(52, "Новая", 1), /abort turn/);
+  f.store.db.exec("DROP TRIGGER interrupt_turn");
+  assert.deepEqual(position(), before);
+  assert.equal(inbox(), 3);
+  f.store.db.exec("CREATE TRIGGER block_position BEFORE UPDATE ON chat_telegram_positions BEGIN SELECT RAISE(IGNORE); END;");
+  assert.throws(() => deliver(52, "Новая", 1), (e: unknown) => e instanceof ChatError && e.status === 503);
+  f.store.db.exec("DROP TRIGGER block_position");
+  assert.equal(inbox(), 3);
+  assert.equal(f.count(), 1);
+  assert.throws(() => deliver(53, "/new", 62), (e: unknown) => e instanceof ChatError && e.status === 503);
+  assert.deepEqual(position(), before);
+  assert.equal(inbox(), 3);
+  f.restart();
+  deliver(52, "Новая", 1);
+  f.finish("Готово");
+  const week = 7 * 86_400;
+  f.advance(week * 1000);
+  deliver(1, "До недели", week);
+  assert.equal(f.count(), 2);
+  deliver(2, "Через неделю", week + 1);
+  const current = (await f.read(url)).turns.at(-1)!;
+  assert.equal(current.prompt, "Через неделю");
+  assert.equal(position()?.update_id, 2);
+  deliver(90, "/new", 2);
+  assert.equal((await f.read(url)).turns.length, 3);
+  assert.equal(f.store.getRun(current.runId, "alpha")?.status, "queued");
+  await f.chat.request(f.actor, "DELETE", url, {turnId:current.id});
+  assert.equal(position(), undefined);
+});
+
+test("a later busy refusal prevents an older Telegram command from cancelling the active run", async t => {
+  const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Один");
+  f.receive(3, "Два");
+  f.receive(2, "/cancel");
+  const state = await f.read(url);
+  assert.equal(state.turns.length, 1);
+  assert.equal(state.turns[0]?.status, "queued");
+  assert.deepEqual(state.deliveries.map(item => item.type), ["late", "busy", "accepted"]);
+  f.receive(4, "/cancel");
+  assert.equal((await f.read(url)).turns[0]?.status, "cancelled");
 });
 
 test("a failed transaction rolls back inbox, run and turn; session owner, cross-project and cancel guards", async t => {
@@ -471,7 +584,38 @@ test("Telegram reset invalidates earlier delete requests and does not block life
   assert.equal(f.count(),0);
   assert.equal(f.sent.length,0);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions").get()?.n,0);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_telegram_positions").get()?.n,0);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_outbox").get()?.n,0);
+});
+
+test("a web reset rejects delayed Telegram messages through the reset second and keeps the last update ID", async t => {
+  const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
+  const opened = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened);
+  const deliver = (id: number, seconds: number) => {
+    const body = update(id, "Сообщение " + id);
+    body.message.date = opened + seconds;
+    f.chat.receiveTelegram(secret, body);
+  };
+  deliver(10, 0);
+  const first = (await f.read(url)).turns[0]!;
+  f.advance(10000);
+  const reset = () => f.chat.request(f.actor, "POST", url + "/reset", { turnId: first.id });
+  f.store.db.exec("CREATE TRIGGER interrupt_reset BEFORE UPDATE OF accept_after ON chat_telegram_positions BEGIN SELECT RAISE(IGNORE); END;");
+  await assert.rejects(reset(), (e: unknown) => e instanceof ChatError && e.status === 503);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "queued");
+  assert.equal(f.count(), 1);
+  f.store.db.exec("DROP TRIGGER interrupt_reset");
+  await reset();
+  f.restart();
+  deliver(11, 5);
+  deliver(12, 10);
+  deliver(9, 11);
+  assert.equal(f.count(), 0);
+  assert.deepEqual((await f.read(url)).deliveries.map(d => d.type), ["late", "late", "late"]);
+  deliver(13, 11);
+  const current = (await f.read(url)).turns;
+  assert.equal(current.length, 1);
+  assert.equal(f.store.getRun(current[0]!.runId, "alpha")?.input, "Сообщение 13");
 });
 
 test("a retried reset or stale close cannot cancel a newer turn or erase its pending delivery", async t => {
@@ -482,7 +626,10 @@ test("a retried reset or stale close cannot cancel a newer turn or erase its pen
   const first = (await f.read(url)).turns[0]!;
   await post("reset", first.id);
   assert.equal(f.store.getRun(first.runId, "alpha")?.status, "cancelled");
-  f.receive(2, "Second");
+  f.advance(1000);
+  const next = update(2, "Second");
+  next.message.date = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened) + 1;
+  f.chat.receiveTelegram(secret, next);
   const before = await f.read(url);
   assert.equal(before.turns.length, 1);
   assert.equal(before.turns[0]?.status, "queued");

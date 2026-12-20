@@ -8,7 +8,7 @@ import { approvedReference } from "./model-transfer-policy.js";
 import { tokensEqual } from "./security.js";
 import {
   createChatSender, digest, record, registerWebhook, splitTelegram, telegramInput,
-  type ChatConfig, type ChatEvent, type ChatSender, type Outcome,
+  type ChatConfig, type ChatEvent, type ChatSender, type Outcome, type TelegramInput,
 } from "./chat-transport.js";
 
 type Actor = AuthContext & { projectId: string };
@@ -68,6 +68,10 @@ export class ChatService {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_binding ON chat_sessions(binding) WHERE closed = 0;
         CREATE INDEX IF NOT EXISTS idx_chat_owner ON chat_sessions(project, subject, deadline);
+        CREATE TABLE IF NOT EXISTS chat_telegram_positions (
+          session TEXT PRIMARY KEY NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+          sent_at INTEGER NOT NULL, update_id INTEGER NOT NULL, accept_after INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS chat_inbox (
           event_hash TEXT PRIMARY KEY, message_hash TEXT UNIQUE NOT NULL, payload_hash TEXT NOT NULL,
           turn_id TEXT, deadline INTEGER NOT NULL, receipt_sha256 TEXT
@@ -89,6 +93,12 @@ export class ChatService {
         CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
         CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
       `);
+      // Legacy sessions have no reliable order in the hashed inbox. Resume
+      // with the next full second instead of acting on queued old commands.
+      this.db.prepare(`INSERT INTO chat_telegram_positions(session, sent_at, update_id)
+        SELECT s.id, ?, -1 FROM chat_sessions s WHERE s.binding IS NOT NULL AND s.closed = 0
+        AND NOT EXISTS (SELECT 1 FROM chat_telegram_positions p WHERE p.session = s.id)`)
+        .run(Math.floor(this.clock() / 1000) + 1);
       if (!this.db.prepare("PRAGMA table_info(chat_sessions)").all().some(row => row.name === "history_epoch")) {
         this.db.exec("ALTER TABLE chat_sessions ADD COLUMN history_epoch TEXT NOT NULL DEFAULT ''");
       }
@@ -150,6 +160,8 @@ export class ChatService {
     }
     this.db.prepare("INSERT INTO chat_sessions(id,project,subject,credential,agent,definition,external,binding,callback,opened,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
       .run(session.id, session.project, session.subject, session.credential, agent, session.definition, session.external, binding, session.callback, session.opened, session.deadline);
+    if (binding) this.db.prepare("INSERT INTO chat_telegram_positions(session, sent_at, update_id) VALUES(?, ?, -1)")
+      .run(session.id, session.opened);
     return { id: session.id, agentId: agent, bindingId: binding, callback: Boolean(session.callback) };
   }
 
@@ -220,7 +232,34 @@ export class ChatService {
     if (Number(renewed.changes) !== 1) throw new ChatError(409, "Не удалось обновить историю диалога");
   }
 
-  private append(session: Session, actor: AuthContext, eventId: string, messageId: string, text: string, consent?: unknown, expectedHistory?: string) {
+  private advanceTelegram(session: Session, input: TelegramInput): boolean {
+    const previous = this.db.prepare("SELECT sent_at, update_id, accept_after FROM chat_telegram_positions WHERE session = ?").get(session.id);
+    if (!previous) throw new ChatError(503, "Нет отметки порядка сообщений Telegram");
+    const sent = Number(previous.sent_at), last = Number(previous.update_id);
+    const next = Number(input.updateId);
+    // Telegram can deliver webhooks out of order and choose a new update_id
+    // after a week of inactivity. message_id identifies a duplicate, not an
+    // ordering guarantee. Do not let a future date disable later commands.
+    if (input.date > Math.floor(this.clock() / 1000) + 60) {
+      throw new ChatError(503, "Проверьте дату сообщения и часы координатора");
+    }
+    if (input.date <= Number(previous.accept_after) || input.date < sent ||
+        (input.date - sent < 7 * DAY / 1000 && next <= last)) return false;
+    const advanced = this.db.prepare("UPDATE chat_telegram_positions SET sent_at = ?, update_id = ? WHERE session = ?")
+      .run(input.date, next, session.id);
+    if (Number(advanced.changes) !== 1) throw new ChatError(503, "Не удалось зафиксировать порядок сообщений Telegram");
+    return true;
+  }
+
+  private append(session: Session, actor: AuthContext, input: TelegramInput | {
+    eventId: string; text: string; consent: unknown; expectedHistory?: string;
+  }) {
+    const telegram = "updateId" in input;
+    const eventId = telegram ? input.updateId : input.eventId;
+    const messageId = telegram ? input.messageId : input.eventId;
+    const consent = telegram ? undefined : input.consent;
+    const expectedHistory = telegram ? undefined : input.expectedHistory;
+    let text = input.text;
     this.enabled();
     if (session.closed) throw new ChatError(409, "Диалог закрыт");
     const recipient = this.recipient(session);
@@ -249,8 +288,13 @@ export class ChatService {
       }
       return { duplicate: true, turnId: receipt.id, runId: receipt.run };
     }
-    this.db.prepare("INSERT INTO chat_inbox(event_hash,message_hash,payload_hash,deadline) VALUES(?,?,?,?)")
+    const recorded = this.db.prepare("INSERT INTO chat_inbox(event_hash,message_hash,payload_hash,deadline) VALUES(?,?,?,?)")
       .run(eventKey, messageKey, payloadHash, this.clock() + RETENTION);
+    if (Number(recorded.changes) !== 1) throw new ChatError(503, "Не удалось сохранить событие диалога");
+    if (telegram && !this.advanceTelegram(session, input)) {
+      this.enqueue(session, "late", "Сообщение пришло с опозданием и пропущено. Проверьте состояние командой /status.");
+      return { late: true };
+    }
     this.db.prepare("UPDATE chat_sessions SET deadline = ? WHERE id = ?").run(this.clock() + RETENTION, session.id);
     this.settle(session);
     const last = this.latest(session);
@@ -305,15 +349,15 @@ export class ChatService {
       }
     }
     if (history.some(item => !item.answer)) return reject("Предыдущий ответ пуст или слишком велик. Начните новый диалог.");
-    const input = history.length === 0 ? text : "История диалога (JSON)\n" + JSON.stringify(history) + "\nТекущий запрос\n" + text;
-    if (input.length > 48_000) {
+    const prompt = history.length === 0 ? text : "История диалога (JSON)\n" + JSON.stringify(history) + "\nТекущий запрос\n" + text;
+    if (prompt.length > 48_000) {
       if (!recipient) throw new ChatError(409, "История слишком велика. Начните новый диалог.");
       this.enqueue(session, "overflow", "История слишком велика. Начните новый диалог командой /new.");
       return { overflow: true };
     }
     const run = withLocalIdentityScope(() => {
       enterLocalIdentity(actor);
-      return this.store.createRun({ name: "Диалог", input, agentIds: [session.agent], approvalRequired: false,
+      return this.store.createRun({ name: "Диалог", input: prompt, agentIds: [session.agent], approvalRequired: false,
         publicModelContext: current.recipient ? [current.recipient] : undefined }, session.project);
     });
     const turn: Turn = { id: randomUUID(), run: run.id, status: "active", prompt: text, answer: null };
@@ -353,7 +397,7 @@ export class ChatService {
         if (error instanceof AuthenticationError) return;
         throw error;
       }
-      this.append(session, actor, input.updateId, input.messageId, input.text);
+      this.append(session, actor, input);
     });
   }
 
@@ -424,7 +468,9 @@ export class ChatService {
           if (expected !== undefined && (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))) {
             throw new ChatError(400, "Некорректная версия истории диалога");
           }
-          const receipt = this.append(session, current, eventId, eventId, required(data.text, 8192), data.publicContextCode, expected);
+          const receipt = this.append(session, current, {
+            eventId, text: required(data.text, 8192), consent: data.publicContextCode, expectedHistory: expected,
+          });
           return expected === undefined ? receipt : { ...receipt, conversationId: session.id, eventId };
         }
         case "cancel": {
@@ -439,6 +485,13 @@ export class ChatService {
           const last = this.confirmedLastTurn(session, data.turnId);
           if (match[2] === "reset") {
             this.eraseHistory(session);
+            if (session.binding) {
+              // The UI has no Telegram update_id. Reject the ambiguous second,
+              // but preserve the real update timestamp for the one-week rule.
+              const barrier = this.db.prepare(`UPDATE chat_telegram_positions
+                SET accept_after = MAX(accept_after, ?) WHERE session = ?`).run(Math.floor(this.clock() / 1000), session.id);
+              if (Number(barrier.changes) !== 1) throw new ChatError(503, "Не удалось обновить границу диалога Telegram");
+            }
             return { reset: true };
           }
           if (last?.status === "active") this.store.cancelRun(last.run, session.project);
