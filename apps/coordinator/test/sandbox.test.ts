@@ -182,11 +182,9 @@ describe("isolated MCP tool sandbox", () => {
 
   it("retains the network boundary until an emergency-aborted Pod is confirmed gone", async () => {
     const requests: Array<{ method: string; path: string; body?: JsonObject }> = [];
-    let checks = 0;
     const input = execution("wasi");
-    input.assertAllowed = () => {
-      checks += 1;
-      if (checks >= 3) throw new Error("emergency deny");
+    input.assertAllowed = phase => {
+      if (phase === "submitted") throw new Error("emergency deny");
     };
     const transport: KubernetesTransport = {
       async request<T>(method: string, path: string, body?: JsonObject): Promise<T> {
@@ -386,6 +384,154 @@ describe("isolated MCP tool sandbox", () => {
       assert.equal(logs, accepted || scenario.startsWith("after-") ? 1 : 0, scenario);
       if (accepted) assert.equal(jobReads, scenario === "count-first" ? 3 : 2);
     }
+  });
+
+  it("charges setup to the same deadline and never starts a late Job", async () => {
+    let elapsed = 0;
+    const input = execution();
+    input.profile.timeoutSeconds = 1;
+    const calls: string[] = [];
+    const transport: KubernetesTransport = {
+      async request<T>(method: string, path: string, body?: JsonObject): Promise<T> {
+        calls.push(method + " " + path.split("/").at(method === "POST" ? -1 : -2));
+        if (method === "POST") {
+          elapsed += 3_000;
+          return created(path, body) as T;
+        }
+        return {} as T;
+      },
+    };
+    const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined, () => elapsed);
+    await assert.rejects(executor.execute(input), /срок/);
+    assert.deepEqual(calls, ["POST secrets", "POST networkpolicies", "DELETE secrets", "DELETE networkpolicies"]);
+  });
+
+  it("bounds stalled API requests, stops a revoked read early, and reserves time for cleanup", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
+    for (const stalled of ["secret", "submit", "status", "log", "revoke", "delete-job", "delete-secret"]) {
+      const input = execution("container");
+      input.profile.timeoutSeconds = stalled === "secret" ? 30 : 1;
+      let revoked = false;
+      input.assertAllowed = () => { if (revoked) throw new Error("revoked"); };
+      let pending!: (signal: AbortSignal) => void;
+      const waiting = new Promise<AbortSignal>(resolve => { pending = resolve; });
+      const deleted: string[] = [];
+      let submissions = 0;
+      const transport: KubernetesTransport = {
+        async request<T>(method: string, path: string, body?: JsonObject, _type?: string, signal?: AbortSignal): Promise<T> {
+          const isJob = path.includes("/jobs/");
+          if (method === "POST" && path.endsWith("/jobs")) submissions++;
+          if (method === "DELETE") deleted.push(path.split("/").at(-2)!);
+          const block = method === "POST" && ((stalled === "secret" && path.endsWith("/secrets")) || (stalled === "submit" && path.endsWith("/jobs")))
+            || method === "GET" && !deleted.length && ((stalled === "status" && isJob) || (["log", "revoke"].includes(stalled) && path.includes("/log?")))
+            || method === "DELETE" && ((stalled === "delete-job" && isJob) || (stalled === "delete-secret" && path.includes("/secrets/")));
+          if (block) {
+            assert.ok(signal);
+            pending(signal);
+            // A custom transport can ignore abort. Waiting must still end.
+            return new Promise<T>(() => undefined);
+          }
+          if (method === "POST") return created(path, body) as T;
+          if (method === "GET" && isJob) {
+            if (deleted.length) throw missing(path);
+            return jobStatus(path) as T;
+          }
+          if (method === "GET" && path.includes("/pods?")) return podList(deleted.length ? [] : ["task"]) as T;
+          if (method === "GET" && path.includes("/log?")) return { ok: true } as T;
+          return {} as T;
+        },
+      };
+      const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined, Date.now);
+      const result = executor.execute(input);
+      const signal = await waiting;
+      const budget = stalled === "secret" ? 8_000 : stalled === "revoke" ? 200 : stalled.startsWith("delete") ? 5_000 : 6_000;
+      revoked = stalled === "revoke";
+      t.mock.timers.tick(budget - 1);
+      assert.equal(signal.aborted, false, stalled);
+      t.mock.timers.tick(1);
+      assert.equal(signal.aborted, true, stalled);
+      if (stalled.startsWith("delete")) assert.deepEqual(await result, { ok: true });
+      else await assert.rejects(result, revoked ? /revoked/ : /срок/, stalled);
+      assert.equal(submissions, stalled === "secret" ? 0 : 1);
+      assert.deepEqual(deleted, stalled === "secret" ? [] : stalled === "submit" ? ["secrets"] :
+        ["jobs", "secrets", ...(stalled === "delete-job" ? [] : ["networkpolicies"])], stalled);
+    }
+  });
+
+  it("checks monotonic time on delivery even when the timeout callback has not run", async () => {
+    for (const late of ["secrets", "networkpolicies", "jobs", "log"]) {
+      let elapsed = 0;
+      let readsBeforeCleanup = 0;
+      const posted: string[] = [];
+      const deleted: string[] = [];
+      const transport: KubernetesTransport = {
+        async request<T>(method: string, path: string, body?: JsonObject): Promise<T> {
+          if (method === "GET" && !deleted.length) readsBeforeCleanup++;
+          if (method === "POST") {
+            posted.push(path.split("/").at(-1)!);
+            if (posted.at(-1) === late) elapsed += 8_001;
+            return created(path, body) as T;
+          }
+          if (method === "DELETE") {
+            const resource = path.split("/").at(-2)!;
+            assert.deepEqual(body?.preconditions, { uid: "uid-" + resource });
+            deleted.push(resource);
+          }
+          if (method === "GET" && path.includes("/jobs/")) {
+            if (deleted.length) throw missing(path);
+            return jobStatus(path) as T;
+          }
+          if (method === "GET" && path.includes("/pods?")) return podList(deleted.length ? [] : ["task"]) as T;
+          if (late === "log" && path.includes("/log?")) elapsed += 8_000;
+          return { ok: true } as T;
+        },
+      };
+      const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined, () => elapsed);
+      await assert.rejects(executor.execute(execution()), /срок/, late);
+      assert.equal(posted.at(-1), late === "log" ? "jobs" : late);
+      assert.equal(readsBeforeCleanup, late === "log" ? 3 : 0);
+      assert.deepEqual(deleted.sort(), posted.sort());
+    }
+  });
+
+  it("shares five seconds across Job deletion and polling, then separately bounds Secret removal", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
+    const input = execution();
+    input.assertAllowed = phase => { if (phase === "submitted") throw new Error("revoked"); };
+    const deleted: string[] = [];
+    let pods!: (signal: AbortSignal) => void;
+    let secret!: (signal: AbortSignal) => void;
+    const listing = new Promise<AbortSignal>(resolve => { pods = resolve; });
+    const removing = new Promise<AbortSignal>(resolve => { secret = resolve; });
+    const transport: KubernetesTransport = {
+      async request<T>(method: string, path: string, body?: JsonObject, _type?: string, signal?: AbortSignal): Promise<T> {
+        if (method === "POST") return created(path, body) as T;
+        if (method === "DELETE") deleted.push(path.split("/").at(-2)!);
+        if (path.includes("/jobs/")) {
+          if (method === "GET") throw missing(path);
+          t.mock.timers.tick(4_000);
+          return {} as T;
+        }
+        assert.ok(signal);
+        if (path.includes("/pods?")) pods(signal);
+        else if (path.includes("/secrets/")) secret(signal);
+        return new Promise<T>(() => undefined);
+      },
+    };
+    const result = new KubernetesSandboxExecutor(options, transport, async () => undefined, Date.now).execute(input);
+    const first = await listing;
+    t.mock.timers.tick(999);
+    assert.equal(first.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(first.aborted, true);
+    const second = await removing;
+    t.mock.timers.tick(4_999);
+    assert.equal(second.aborted, false);
+    t.mock.timers.tick(1);
+    assert.equal(second.aborted, true);
+    await assert.rejects(result, /revoked/);
+    assert.deepEqual(deleted, ["jobs", "secrets"]);
+    assert.equal(Date.now(), 110_000);
   });
 
   it("fails closed for native containers without confirmed NetworkPolicy enforcement", async () => {

@@ -43,7 +43,7 @@ interface KubernetesDeploymentList {
 }
 
 export interface KubernetesTransport {
-  request<T>(method: string, path: string, body?: JsonObject, contentType?: string): Promise<T>;
+  request<T>(method: string, path: string, body?: JsonObject, contentType?: string, signal?: AbortSignal): Promise<T>;
 }
 
 export interface LocalWorkerLauncher {
@@ -347,7 +347,7 @@ export class InClusterKubernetesTransport implements KubernetesTransport {
     this.caPath = `${SERVICE_ACCOUNT_DIR}/ca.crt`;
   }
 
-  async request<T>(method: string, requestPath: string, body?: JsonObject, contentType = "application/json"): Promise<T> {
+  async request<T>(method: string, requestPath: string, body?: JsonObject, contentType = "application/json", signal?: AbortSignal): Promise<T> {
     const token = fs.readFileSync(this.tokenPath, "utf8").trim();
     const ca = fs.readFileSync(this.caPath);
     const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
@@ -355,6 +355,7 @@ export class InClusterKubernetesTransport implements KubernetesTransport {
     return new Promise<T>((resolve, reject) => {
       const request = httpsRequest(new URL(requestPath, this.baseUrl), {
         method,
+        signal,
         ca,
         headers: {
           accept: "application/json",

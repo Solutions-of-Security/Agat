@@ -474,6 +474,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     private readonly options: SandboxOptions,
     private readonly transport: KubernetesTransport,
     private readonly wait: (milliseconds: number) => Promise<void> = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+    private readonly now: () => number = () => performance.now(),
   ) {}
 
   snapshot(): SandboxSnapshot {
@@ -488,27 +489,71 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     };
   }
 
+  // Socket inactivity timeouts are insufficient for a slow response that
+  // continues to deliver bytes. The same budget covers setup and all reads.
+  private async request<T>(deadline: number, method: string, url: string, body?: JsonObject,
+    hooks: { observe?: () => void; submitting?: () => void; remember?: (value: T) => void } = {}): Promise<T> {
+    const { observe, submitting, remember } = hooks;
+    const start = this.now();
+    const expires = Math.min(deadline, start + 8_000);
+    const remaining = expires - start;
+    if (remaining <= 0) throw new Error("Sandbox Job не завершился в установленный срок");
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const stopped = new Promise<never>((_, reject) => {
+      const cancel = (error: unknown) => {
+        reject(error);
+        controller.abort();
+      };
+      timer = setTimeout(() => cancel(new Error("Истёк срок запроса sandbox к Kubernetes API")), Math.ceil(remaining));
+      if (observe) {
+        poll = setInterval(() => {
+          try { observe(); } catch (error) { cancel(error); }
+        }, 200);
+      }
+    });
+    try {
+      submitting?.();
+      const response = this.transport.request<T>(method, url, body, undefined, controller.signal);
+      const value = await Promise.race([response, stopped]);
+      // A delayed event loop can deliver the response before an overdue
+      // timer. Retain confirmed object IDs for cleanup only in that case.
+      remember?.(value);
+      if (this.now() >= expires) throw new Error("Истёк срок запроса sandbox к Kubernetes API");
+      return value;
+    } finally {
+      clearTimeout(timer);
+      clearInterval(poll);
+    }
+  }
+
+  private async pause(deadline: number): Promise<void> {
+    const remaining = deadline - this.now();
+    if (remaining > 0) await this.wait(Math.min(200, remaining));
+  }
+
   private async stopJob(jobUrl: string, podsUrl: string, name: string, uid: string): Promise<boolean> {
+    const deadline = this.now() + 5_000;
     // A successful foreground DELETE only starts deletion. A Pod count alone
     // is also inconclusive while the Job can still create a replacement.
     try {
-      await this.transport.request("DELETE", jobUrl, {
+      await this.request(deadline, "DELETE", jobUrl, {
         ...deleteOptions(uid), propagationPolicy: "Foreground", gracePeriodSeconds: 0,
       });
     } catch (error) {
       if (!jobAbsent(error, name)) return false;
     }
-    const deadline = Date.now() + 5_000;
-    for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt += 1) {
+    for (let attempt = 0; attempt < 25 && this.now() < deadline; attempt += 1) {
       try {
-        const job = await this.transport.request<JobStatus>("GET", jobUrl);
+        const job = await this.request<JobStatus>(deadline, "GET", jobUrl);
         if (confirmedUid(job, this.options.namespace, name) !== uid) return false;
       } catch (error) {
         if (!jobAbsent(error, name)) return false;
-        const pods = await this.transport.request<PodList>("GET", podsUrl);
-        if (completeList(pods).length === 0) return true;
+        const pods = await this.request<PodList>(deadline, "GET", podsUrl);
+        if (completeList(pods).length === 0 && this.now() < deadline) return true;
       }
-      await this.wait(200);
+      await this.pause(deadline);
     }
     return false;
   }
@@ -518,6 +563,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     if (input.transport === "container" && !this.options.networkPolicyEnforced) {
       throw new Error("Container sandbox заблокирован: CNI enforcement NetworkPolicy не подтверждён оператором");
     }
+    const deadline = this.now() + (input.profile.timeoutSeconds + 5) * 1_000;
     input.assertAllowed("before-submit");
     const name = resourceName(input.callId);
     const namespace = encodeURIComponent(this.options.namespace);
@@ -526,31 +572,33 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     const jobPath = `/apis/batch/v1/namespaces/${namespace}/jobs`;
     const jobUrl = `${jobPath}/${encodeURIComponent(name)}`;
     const podsUrl = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
-    const create = async (path: string, spec: JsonObject) =>
-      confirmedUid(await this.transport.request<ObjectIdentity>("POST", path, spec), this.options.namespace, name);
-    let secretUid: string | undefined;
-    let policyUid: string | undefined;
-    let jobUid: string | undefined;
+    const installed: Partial<Record<"secret" | "policy" | "job", string>> = {};
     let submissionStarted = false;
+    const create = async (key: keyof typeof installed, path: string, spec: JsonObject) => {
+      await this.request<ObjectIdentity>(deadline, "POST", path, spec, {
+        submitting: () => { if (key === "job") submissionStarted = true; },
+        remember: resource => { installed[key] = confirmedUid(resource, this.options.namespace, name); },
+      });
+    };
     try {
-      secretUid = await create(secretPath, buildSandboxSecret(input, this.options.namespace));
-      policyUid = await create(networkPolicyPath, buildSandboxNetworkPolicy(input, this.options.namespace));
+      await create("secret", secretPath, buildSandboxSecret(input, this.options.namespace));
       input.assertAllowed("before-submit");
-      const jobSpec = buildSandboxJob(input, this.options);
-      submissionStarted = true;
-      const uid = await create(jobPath, jobSpec);
-      jobUid = uid;
-      const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
+      await create("policy", networkPolicyPath, buildSandboxNetworkPolicy(input, this.options.namespace));
+      input.assertAllowed("before-submit");
+      await create("job", jobPath, buildSandboxJob(input, this.options));
+      const uid = installed.job!;
+      const observe = () => {
+        input.assertAllowed("submitted");
+        if (this.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
+      };
       const read = async <T>(url: string) => {
-        input.assertAllowed("submitted");
-        if (Date.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
-        const response = await this.transport.request<T>("GET", url);
-        input.assertAllowed("submitted");
-        if (Date.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
+        observe();
+        const response = await this.request<T>(deadline, "GET", url, undefined, { observe });
+        observe();
         return response;
       };
       const complete = async () => jobComplete(await read<JobStatus>(jobUrl), this.options.namespace, name, uid);
-      while (!await complete()) await this.wait(200);
+      while (!await complete()) await this.pause(deadline);
       const source = async () => resultPod(await read<PodList>(podsUrl), this.options.namespace, name, uid);
       const pod = await source();
       const result = await read<unknown>(
@@ -566,17 +614,21 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       if (encoded === undefined || Buffer.byteLength(encoded, "utf8") > input.maxResponseBytes) {
         throw new Error(`Sandbox output превышает ${input.maxResponseBytes} байт`);
       }
+      observe();
       return result;
     } finally {
       // A lost POST response is not permission to delete by name. Keep
       // the network boundary if submission or termination is uncertain.
+      const { job: jobUid, secret: secretUid, policy: policyUid } = installed;
       const stopped = !submissionStarted || (!!jobUid && await this.stopJob(jobUrl, podsUrl, name, jobUid).catch(() => false));
-      if (secretUid) {
-        await this.transport.request("DELETE", `${secretPath}/${encodeURIComponent(name)}`, deleteOptions(secretUid)).catch(() => undefined);
-      }
-      if (policyUid && stopped) {
-        await this.transport.request("DELETE", `${networkPolicyPath}/${encodeURIComponent(name)}`, deleteOptions(policyUid)).catch(() => undefined);
-      }
+      // Give cleanup its own finite budget even if the execution ran out of time.
+      const cleanupDeadline = this.now() + 5_000;
+      const remove = (path: string, uid: string) =>
+        this.request(cleanupDeadline, "DELETE", `${path}/${encodeURIComponent(name)}`, deleteOptions(uid)).catch(() => undefined);
+      await Promise.all([
+        secretUid && remove(secretPath, secretUid),
+        policyUid && stopped && remove(networkPolicyPath, policyUid),
+      ]);
     }
   }
 }
