@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { McpVoteLimited } from "../lib/api";
 
 import {
   buildApprovalInboxItems,
@@ -147,7 +148,9 @@ export function ApprovalsPage({
       if (activeDecision.current === item.id) {
         // A lost receipt does not undo a decision already visible via SSE.
         if (decision.modelConfirmation) setFilters(current => ({...current, state: "all"}));
-        else clearTarget();
+        // Keep the request and draft selected across an overview refresh
+        // when another item moves to the front of the queue.
+        else if (!(error instanceof McpVoteLimited && item.approval.kind === "mcp_tool" && decision.decision === "approve")) clearTarget();
       }
       throw error;
     }

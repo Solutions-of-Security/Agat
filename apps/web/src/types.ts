@@ -1075,6 +1075,7 @@ export interface McpTool {
 }
 
 export interface McpServer {
+  connector?: { rateLimit?: { scope: string; windowSeconds: number; starts: number } } | null;
   settingsRevision?: string;
   removalRevision?: string;
   managedStdio?: boolean;

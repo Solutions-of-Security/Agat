@@ -891,6 +891,21 @@
 .mcp-health--ok { color: var(--lime); }
 .mcp-health--error { color: var(--danger); }
 
+.mcp-server__limit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted-strong);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.mcp-server__limit strong { color: var(--text); }
+.mcp-server__limit strong span { margin-left: 5px; font-family: var(--mono); color: var(--cyan); white-space: nowrap; }
+
 .mcp-server__meta {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -6914,6 +6929,17 @@ p {
   gap: 8px;
 }
 
+.approval-decision__limit {
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--amber);
+  background: rgb(255 185 70 / 6%);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .approval-decision__error {
   color: var(--danger);
 }
@@ -7315,6 +7341,11 @@ p {
     background: rgb(245 247 248 / 96%);
     box-shadow: 0 -12px 30px rgb(0 0 0 / 28%);
     grid-template-columns: minmax(0, .9fr) minmax(0, 1.2fr);
+  }
+
+  .approval-decision__limit ~ .approval-decision__actions {
+    position: static;
+    box-shadow: none;
   }
 
   .approval-decision__actions .button {

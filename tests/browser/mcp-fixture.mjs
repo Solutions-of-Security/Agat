@@ -9,9 +9,9 @@ import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { McpGateway } from "../../apps/coordinator/dist/mcp.js";
 import { CoordinatorTelemetry } from "../../apps/coordinator/dist/telemetry.js";
 
-export async function withCatalog(run, { upstream, sandbox, adminToken = "", local = false } = {}) {
+export async function withCatalog(run, { upstream, sandbox, adminToken = "", local = false, mcpToolStartsPerMinute } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-mcp-catalog-"));
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "mcp-browser-only", artifactsDir: directory });
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "mcp-browser-only", mcpToolStartsPerMinute, artifactsDir: directory });
   const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const owner = local ? new LocalIdentityProvider(store.db, origin).bootstrap("owner") : undefined;
