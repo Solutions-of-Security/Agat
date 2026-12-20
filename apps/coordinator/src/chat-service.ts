@@ -762,14 +762,31 @@ export class ChatService {
       if (!session) throw new ChatError(409, "Событие уже отозвано");
       const event = storedEvent(session, row.id, row.seq, row.body, row.text);
       if (!event) throw new ChatError(409, "Содержимое уведомления не подтверждено");
-      return { recipient: this.validateTarget(session), event };
+      return { session, recipient: this.validateTarget(session), event };
     };
+    let active = true, started = false;
     try {
-      const { recipient, event } = check();
-      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, check);
+      const { session, recipient, event } = check();
+      const token = recipient ? this.config.telegram?.token : this.config.callback?.secret;
+      const verify = () => {
+        if (!active || started) throw new ChatError(409, "Попытка отправки завершена");
+        const current = check();
+        const currentToken = recipient ? this.config.telegram?.token : this.config.callback?.secret;
+        if (current.recipient !== recipient || currentToken !== token || current.session.subject !== session.subject ||
+            current.session.credential !== session.credential || current.session.binding !== session.binding ||
+            current.session.callback !== session.callback) throw new ChatError(409, "Получатель или подключение изменились");
+      };
+      // DNS and waiting for the response stay outside the SQLite write lock.
+      // A second connection cannot revoke the grant between this check and end().
+      const dispatch = (start: () => void) => this.store.atomic(() => {
+        verify();
+        started = true;
+        start();
+      });
+      outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, verify, dispatch);
     } catch (error) {
-      outcome = { status: error instanceof AuthenticationError || error instanceof ChatError ? "dead-letter" : "unknown" };
-    }
+      outcome = { status: !started && (error instanceof AuthenticationError || error instanceof ChatError) ? "dead-letter" : "unknown" };
+    } finally { active = false; }
     if (this.stopped) return;
     const retry = Math.max(2 ** row.attempts, outcome.delaySeconds ?? 0);
     const status = outcome.status === "retry" && (row.attempts >= MAX_ATTEMPTS || retry > RETENTION / 1000)

@@ -1787,6 +1787,198 @@ test("an interrupted delivery is visible as unknown on reopen and is never sent 
   assert.equal((await disabled.request(f.actor, "GET", url) as { id: string }).id, url.split("/").at(-1));
 });
 
+for (const channel of ["telegram", "callback"] as const) {
+  test(`chat ${channel} holds SQLite admission through HTTP handoff, never through the response`, async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    peer.db.exec("PRAGMA busy_timeout = 0");
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); peer.close(); });
+    const writable = () => {
+      try { peer.db.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if (error instanceof Error && /locked|busy/i.test(error.message)) return false;
+        throw error;
+      }
+      peer.db.exec("ROLLBACK");
+      return true;
+    };
+    const trace: [string, boolean][] = [];
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const service = new ChatService(f.store, f.ids, config, undefined, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    let signalSent!: () => void;
+    const sent = new Promise<void>(resolve => { signalSent = resolve; });
+    let reply: (() => void) | undefined;
+    t.mock.method(dns, "lookup", async () => {
+      trace.push(["dns", writable()]);
+      return [{ address: "2001:4860:abcd::1", family: 6 }];
+    });
+    t.mock.method(https, "request", (_options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
+      trace.push(["open", writable()]);
+      let body = "";
+      return Object.assign(new EventEmitter(), {
+        setTimeout() {},
+        write(bytes: Buffer) { trace.push(["write", writable()]); body += bytes.toString(); },
+        end() {
+          trace.push(["end", writable()]);
+          reply = () => {
+            const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { "content-type": "application/json" } });
+            receive(response);
+            response.emit("data", Buffer.from(JSON.stringify({ ok: true, result: {
+              message_id: 8, date: 1, chat: { id: 23456, type: "private" }, from: { id: 123456, is_bot: true }, text: JSON.parse(body).text,
+            } })));
+            response.emit("end");
+          };
+          signalSent();
+        },
+      });
+    });
+    syncBuiltinESMExports();
+    const work = service.pump();
+    await Promise.race([work, sent]);
+    assert.ok(reply);
+    trace.push(["awaiting", writable()]);
+    reply();
+    await work;
+    assert.deepEqual(trace, [["dns", true], ["open", false], ["write", false], ["end", false], ["awaiting", true]]);
+    assert.equal((await f.read(url)).deliveries[0]?.status, "delivered");
+  });
+
+  test(`chat ${channel} discards the prepared request if the destination or key changes during DNS`, async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); peer.close(); });
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const current = structuredClone(config);
+    const service = new ChatService(f.store, f.ids, current, undefined, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    let changed = false, opened = false;
+    t.mock.method(dns, "lookup", async () => {
+      if (channel === "telegram") {
+        changed = peer.db.prepare("UPDATE local_channel_bindings SET external_user_id = '67890' WHERE id = ?").run(f.binding.id).changes === 1;
+      } else {
+        current.callback!.secret = "rotated".repeat(8);
+        changed = true;
+      }
+      return [{ address: "2001:4860:abcd::1", family: 6 }];
+    });
+    t.mock.method(https, "request", () => { opened = true; throw new Error("Unexpected HTTP handoff"); });
+    syncBuiltinESMExports();
+    await service.pump();
+    assert.equal(changed, true);
+    assert.equal(opened, false);
+    assert.equal((await f.read(url)).deliveries[0]?.status, "dead-letter");
+  });
+}
+
+for (const channel of ["telegram", "callback"] as const) {
+  test(`a manually replayed ${channel} notification uses the rotated key and the original event`, async t => {
+    const f = fixture(t);
+    const url = await f.create(channel === "telegram" ? { bindingId: f.binding.id } : { callback: true });
+    if (channel === "telegram") f.receive(1, "/help");
+    else {
+      await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "test", text: "question" });
+      f.finish("private result");
+    }
+    const current = structuredClone(config);
+    const newToken = "123456:" + "B".repeat(32);
+    const newKey = "t".repeat(48);
+    const prepared: { url: string; body: string; headers: Record<string, string> }[] = [];
+    const starts: number[] = [];
+    const send = createChatSender(current, async (url, body, headers, before, dispatch) => {
+      const index = prepared.push({ url, body, headers });
+      before();
+      if (index === 1) {
+        if (channel === "telegram") current.telegram!.token = newToken;
+        else current.callback!.secret = newKey;
+      }
+      dispatch!(() => starts.push(index));
+      return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({
+        ok: true, result: { message_id: 10, date: 1, chat: { id: 23456, type: "private" },
+          from: { id: 123456, is_bot: true }, text: JSON.parse(body).text },
+      })) };
+    });
+    const service = new ChatService(f.store, f.ids, current, send, () => Date.now() + 5000);
+    t.after(() => service.stop());
+    await service.pump();
+    const first = (await f.read(url)).deliveries[0]!;
+    assert.equal(first.status, "dead-letter");
+    assert.deepEqual([...starts], []);
+    await service.request(f.actor, "POST", url + "/replay", { eventId: first.eventId, deliveryVersion: first.deliveryVersion });
+    await service.pump();
+    const last = (await f.read(url)).deliveries[0]!;
+    assert.equal(last.status, "delivered");
+    assert.equal(last.eventId, first.eventId);
+    assert.equal(last.replays, 1);
+    assert.equal(prepared.length, 2);
+    assert.deepEqual(starts, [2]);
+    const [old, sent] = prepared;
+    assert.equal(old!.body, sent!.body);
+    if (channel === "telegram") {
+      assert.equal(old!.url, "https://api.telegram.org/bot" + token + "/sendMessage");
+      assert.equal(sent!.url, "https://api.telegram.org/bot" + newToken + "/sendMessage");
+    } else {
+      assert.equal(sent!.headers["idempotency-key"], first.eventId);
+      const signed = sent!.headers["x-agat-timestamp"] + "." + sent!.body;
+      const signature = (key: string) => "sha256=" + createHmac("sha256", key).update(signed).digest("hex");
+      assert.equal(sent!.headers["x-agat-signature"], signature(newKey));
+      assert.notEqual(sent!.headers["x-agat-signature"], signature(callbackKey));
+    }
+  });
+}
+
+for (const change of ["revoke", "expire", "credential", "conversation", "stop", "replace", "double", "after-start", "finish"] as const) {
+  test(`a chat send revalidates at dispatch and cannot reuse its handoff after ${change}`, async t => {
+    const f = fixture(t);
+    const url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    const peer = f.newStore();
+    t.after(() => peer.close());
+    let now = Date.now() + 5000, starts = 0;
+    let later: (() => void) | undefined;
+    const sender: ChatSender = async (_, beforeSend, dispatch) => {
+      beforeSend();
+      if (!dispatch) throw new Error("Missing dispatch guard");
+      const start = () => dispatch(() => { starts++; });
+      later = start;
+      if (change === "revoke") peer.db.prepare("DELETE FROM local_channel_bindings WHERE id = ?").run(f.binding.id);
+      if (change === "expire") now += 60_000;
+      if (change === "credential") peer.db.prepare("UPDATE local_identity_credentials SET expires_at = 0 WHERE id = ?")
+        .run(f.principal.credential.id);
+      if (change === "conversation") peer.db.prepare("UPDATE chat_sessions SET deadline = ?").run(now);
+      if (change === "stop") service.stop();
+      if (change === "replace") peer.db.exec("UPDATE chat_outbox SET attempt_id = 'other-attempt'");
+      if (change === "finish") return { status: "unknown" };
+      start();
+      if (change === "double") start();
+      if (change === "after-start") throw new ChatError(409, "Lost confirmation");
+      return { status: "delivered" };
+    };
+    const service = new ChatService(f.store, f.ids, config, sender, () => now);
+    t.after(() => service.stop());
+    await service.pump();
+    assert.ok(later);
+    assert.throws(later, ChatError);
+    const started = change === "double" || change === "after-start";
+    assert.equal(starts, started ? 1 : 0);
+    const status = change === "stop" || change === "replace" ? "sending"
+      : started || change === "finish" ? "unknown" : "dead-letter";
+    assert.equal((await f.read(url)).deliveries[0]!.status, status);
+    await service.pump();
+    assert.equal(starts, started ? 1 : 0);
+  });
+}
+
 test("outbound admission rechecks authorization even when credentials change during DNS", async t => {
   let effect = false;
   const f = fixture(t, async (_, verify) => {
