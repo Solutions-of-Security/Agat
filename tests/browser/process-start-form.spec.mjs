@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { launchReviewContent } from "../../apps/coordinator/dist/model-review-contract.js";
 import { expect } from "@playwright/test";
 import { routedTest, test } from "./isolated-coordinator.mjs";
 
@@ -147,28 +149,45 @@ routedTest("only the selected version's readiness can show recipients and editin
   await dialog.getByLabel("Источник проверен").check();
   const submit = dialog.getByRole("button", {name: "Выполнить сейчас"});
   const consent = dialog.getByLabel("Разрешаю передачу публичного контекста");
+  const check = dialog.getByRole("button", {name:"Проверить передачу", exact:true});
+  const hash = text => createHash("sha256").update(text).digest("hex");
+  await page.route("**/processes/" + id + "/start/model-review", async route => {
+    // Keep the preview consistent with the synthetic recipient above.
+    const request = route.request();
+    const projectId = request.headers()["x-agat-project-id"];
+    const preview = {projectId, processId:id, version:1, policyRevision:0,
+      input:request.postDataJSON().input, requestSha256:hash(request.postData()), reviewId:hash("fixture"),
+      recipients:[{agentId:"sample", agentName:"Пример", systemPrompt:"Проверить", recipient:"Приёмник",
+        reference:"sample", endpoint:"https://provider.invalid/v1", provider:"openai-compatible", model:"test"}]};
+    await route.fulfill({headers:{"content-location":new URL(request.url()).pathname, "x-agat-project-id":projectId},
+      json:{...preview, reviewSha256:hash(launchReviewContent(preview))}});
+  });
   for (const count of [1, 2]) {
     await expect.poll(() => requests.length).toBe(count);
     await expect(dialog.getByRole("alert")).toContainText("другому процессу или версии");
     await expect(submit).toBeDisabled();
     await expect(consent).toHaveCount(0);
+    await expect(check).toHaveCount(0);
     await dialog.getByRole("button", {name: "Проверить снова", exact: true}).click();
   }
+  await check.click();
   await consent.check();
   await expect(consent).toBeChecked();
   await dialog.getByLabel("Пояснения").fill("Другой ответ");
-  await expect(consent).not.toBeChecked();
+  await expect(consent).toHaveCount(0);
   const attachment = dialog.locator('input[type="file"]');
   for (const contents of ["a,b", "c,d"]) {
+    await check.click();
     await consent.check();
     await attachment.setInputFiles({name: "table.csv", mimeType: "text/csv", buffer: Buffer.from(contents)});
-    await expect(consent).not.toBeChecked();
-    await expect(consent).toBeEnabled();
+    await expect(consent).toHaveCount(0);
+    await expect(check).toBeEnabled();
   }
+  await check.click();
   await consent.check();
   await dialog.getByRole("button", {name: "Убрать файл из поля «Таблица»"}).click();
-  await expect(consent).not.toBeChecked();
-  await expect(consent).toBeEnabled();
+  await expect(consent).toHaveCount(0);
+  await expect(check).toBeEnabled();
   expect(requests).toHaveLength(3);
   for (const payload of requests) expect(payload).toMatchObject({version: 1, knowledgeCollectionIds: ["published-source"]});
   expect(store.listProcessInstances()).toHaveLength(0);

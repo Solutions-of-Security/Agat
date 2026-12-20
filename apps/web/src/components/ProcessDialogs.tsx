@@ -16,6 +16,9 @@ import { ScenarioPreflightPanel } from "./ScenarioPreflightPanel";
 import { useScenarioPreflight } from "../hooks/useScenarioPreflight";
 import { recoveryTarget, scenarioStartAllowed } from "../scenarioPreflight";
 
+import { LaunchReviewPanel, useLaunchReview } from "./LaunchReviewPanel";
+import type { LaunchConfirmation } from "../lib/launchReview";
+
 interface DialogStateProps {
   roles: AgatRole[];
   open: boolean;
@@ -179,15 +182,16 @@ export function NewProcessDialog({ open, busy, error, processes, agents, onClose
 }
 
 interface StartProcessDialogProps extends DialogStateProps {
+  projectId: string;
   shareProjectId?: string;
   onInputChange: () => void;
   showProcessId?: boolean;
   process: Pick<ProcessDefinition, "id" | "publishedVersion"> | null;
   collections: KnowledgeCollection[];
-  onSubmit: (payload: StartProcessRequest) => void;
+  onSubmit: (payload: StartProcessRequest, confirmation?: LaunchConfirmation) => Promise<void>;
 }
 
-export function StartProcessDialog({ process, showProcessId, shareProjectId, onInputChange, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
+export function StartProcessDialog({ projectId, process, showProcessId, shareProjectId, onInputChange, collections, open, busy, error, onClose, onSubmit, roles }: StartProcessDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const [priority, setPriority] = useState(50);
@@ -205,13 +209,7 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
   const [inputReady, setInputReady] = useState(false);
   const [inputFiles, setInputFiles] = useState<ProcessInputFile[]>([]);
   const [publicConfirmed, setPublicConfirmed] = useState(false);
-  const [consent, setConsent] = useState("");
-  const changeFiles = useCallback((files: ProcessInputFile[]) => {
-    setInputFiles(files);
-    setConsent("");
-    setPublicConfirmed(false);
-    onInputChange();
-  }, [onInputChange]);
+
   const draftOnly = !process?.publishedVersion;
   const check = useScenarioPreflight("processes", process?.id ?? null, { version: pinnedVersion, knowledgeCollectionIds: selectedCollections }, open && versionReady && !draftOnly);
   const preflight = check.result && (check.result.version !== pinnedVersion || check.result.processId !== process?.id)
@@ -219,8 +217,19 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
     : check;
   const external = preflight.result?.externalModels ?? [];
   const recipients = [...new Set(external.map(c => c.reference))].sort();
-  const consentKey = JSON.stringify([pinnedVersion, recipients]);
   const protectedStart = preflight.result?.dataPolicy === "sensitive-v1" && preflight.result.version === pinnedVersion;
+  const needsReview = external.length > 0 && !protectedStart;
+  const review = useLaunchReview(projectId, process?.id ?? null, open && needsReview ? JSON.stringify([
+    pinnedVersion, recipients, selectedCollections, startMode, priority, resultDestination, artifactPath,
+  ]) : null);
+  const valid = !busy && !!process && !draftOnly && versionReady && inputReady && scenarioStartAllowed(preflight.result, startMode);
+  const resetReview = review.reset;
+  const changeFiles = useCallback((files: ProcessInputFile[]) => {
+    setInputFiles(files);
+    resetReview();
+    setPublicConfirmed(false);
+    onInputChange();
+  }, [onInputChange, resetReview]);
   useEffect(() => { if (error) preflight.refresh(); }, [error]);
 
   useEffect(() => {
@@ -242,9 +251,17 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || draftOnly || !versionReady || !inputReady || !scenarioStartAllowed(preflight.result, startMode)) return;
-    const data = new FormData(event.currentTarget);
-    onSubmit({
+    if (valid && review.ready) void review.submit(request(event.currentTarget), onSubmit);
+  }
+
+  function preview() {
+    const form = formRef.current;
+    if (valid && form?.reportValidity()) void review.preview(request(form));
+  }
+
+  function request(form: HTMLFormElement): StartProcessRequest {
+    const data = new FormData(form);
+    return {
       input: String(data.get("input") ?? ""),
       ...(inputFiles.length ? { files: inputFiles } : {}),
       priority,
@@ -252,18 +269,18 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
       artifactPath: resultDestination === "artifacts" ? artifactPath : "",
       knowledgeCollectionIds: selectedCollections,
       version: pinnedVersion,
-      ...(external.length && !protectedStart && consent === consentKey ? {publicModelContext: recipients} : {}),
+      ...(needsReview ? {publicModelContext: recipients} : {}),
       ...(protectedStart ? {
         inputIsPublic: data.get("inputIsPublic") === "on",
         dataCategories: DATA_CATEGORIES.filter(category => data.getAll("dataCategories").includes(category)),
       } : {}),
       startMode,
-    });
+    };
   }
 
   return (
     <dialog className="run-dialog process-dialog" ref={dialogRef} aria-labelledby="start-process-dialog-title" onCancel={onClose} onClose={onClose}>
-      <form ref={formRef} onSubmit={submit}>
+      <form ref={formRef} onChangeCapture={review.edited} onSubmit={submit}>
         <div className="dialog-head">
           <div>
             <h2 id="start-process-dialog-title">{draftOnly ? "Входные данные процесса" : "Запустить процесс"}</h2>
@@ -278,13 +295,7 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
           <CopyProjectLink kind="form" path={publishedFormRoute({projectId: shareProjectId, processId: process.id, version: pinnedVersion})} />}
         <ProcessInputField processId={process?.id ?? null} version={pinnedVersion ?? "draft"} onVersionLoaded={versionLoaded}
           open={open} busy={busy} onReadyChange={setInputReady} onFilesChange={changeFiles}
-          onTextChange={() => { setPublicConfirmed(false); setConsent(""); onInputChange(); }} />
-        {!protectedStart && external.length>0 && <label className="approval-toggle">
-          <input type="checkbox" required name="publicModelContext" checked={consent === consentKey} disabled={busy || !inputReady}
-            onChange={event => setConsent(event.target.checked ? consentKey : "")}/>
-          <span><strong>Разрешаю передачу публичного контекста</strong>
-          <small>Инструкции и исходные данные получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Перед передачей новых результатов и ответов из форм Агат запросит отдельное согласие. Вызов может быть платным.</small></span>
-        </label>}
+          onTextChange={() => { setPublicConfirmed(false); resetReview(); onInputChange(); }} />
         <fieldset className="data-policy-fields" hidden={!protectedStart} disabled={!protectedStart}>
           <legend>Публичность и чувствительность</legend>
           <label><input name="inputIsPublic" type="checkbox" checked={publicConfirmed} disabled={busy || !inputReady}
@@ -301,7 +312,7 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
           collections={collections}
           selectedIds={selectedCollections}
           onToggle={collectionId => {
-            setConsent("");
+            resetReview();
             setPublicConfirmed(false);
             setSelectedCollections(current => current.includes(collectionId)
               ? current.filter(id => id !== collectionId)
@@ -318,10 +329,12 @@ export function StartProcessDialog({ process, showProcessId, shareProjectId, onI
         <label className="field"><span>Способ запуска</span><select value={startMode} onChange={(event) => setStartMode(event.target.value as "queue" | "now")} disabled={busy}>
           <option value="now">Выполнить сейчас</option><option value="queue">Поставить в очередь и ждать готовности</option>
         </select></label>
+        {needsReview && <LaunchReviewPanel review={review} disabled={!valid} onPreview={preview}
+          destinations={external.map(c => c.name + " (" + c.recipient + ")")} />}
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy || !process || draftOnly || !versionReady || !inputReady || !scenarioStartAllowed(preflight.result, startMode)}>
+          <button className="button button--primary" type="submit" disabled={!valid || !review.ready}>
             <Icon name="play" size={17} />{busy ? "Запускаем…" : startMode === "queue" ? "Поставить в очередь" : "Выполнить сейчас"}
           </button>
         </div>

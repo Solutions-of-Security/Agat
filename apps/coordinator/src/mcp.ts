@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { assertCatalogText, assertToolName, toolDescription, toolInputSchema } from "./mcp-catalog.js";
+import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
@@ -615,11 +616,14 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         assertAllowed: assertAllowed ?? (() => undefined),
       }) as Promise<CallToolResult>;
     }
+    // Keep the checked snapshot while the SDK negotiates the connection.
+    const snapshot = callArguments(argumentsValue);
+    requireMcpHttpArguments(server, snapshot);
     return this.useClient(server, "tool", tool, dispatch, (client) => {
       assertAllowed?.();
       return client.callTool({
         name: tool.name,
-        arguments: argumentsValue,
+        arguments: snapshot,
       }, {
         toolDefinition: {
           name: tool.name,
@@ -784,6 +788,7 @@ export class McpGateway {
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
+      requireMcpHttpArguments(execution.server, execution.arguments);
       const dispatch = this.httpDispatch(execution.server,execution.callId);
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
       const result = await this.telemetry.withMcpRequest({

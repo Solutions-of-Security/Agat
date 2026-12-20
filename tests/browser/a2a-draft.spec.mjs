@@ -117,9 +117,14 @@ for (const statusOnly of [false,true]) test(statusOnly
     await dialog.getByRole("button",{name:"Далее: проверка"}).click();
     await expect(dialog).toContainText("abstract · reports");
     expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
-    await dialog.getByLabel("Разрешаю передачу публичного контекста").check();
     await dialog.locator("summary").filter({hasText:"Расширенные настройки"}).click();
     await dialog.getByLabel("Подтверждать финальный этап").uncheck();
+    await dialog.getByRole("button", {name:"Проверить передачу", exact:true}).click();
+    const preview = dialog.getByRole("region", {name:"Передача внешней модели"});
+    await expect(preview).toContainText("abstract · reports");
+    await expect(preview).toContainText("Составь краткую сводку");
+    await expect(preview).toContainText("Пиши кратко");
+    await dialog.getByLabel("Разрешаю передачу публичного контекста").check();
     expect(sent).toEqual([]);
     const started = page.waitForResponse(r=>r.url()===origin+"/api/v1/runs" && r.request().method()==="POST");
     await dialog.getByRole("button",{name:"Запустить",exact:true}).click();

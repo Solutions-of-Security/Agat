@@ -5,6 +5,7 @@ import { createAgentRequestFromTemplate, type AgentMarketplaceTemplate } from ".
 import { LinkedApproval, linkedApproval } from "./components/LinkedApproval";
 import { approvalIdentity } from "./approvalInbox";
 import { ReportRecoveryAccess } from "./reportRecovery";
+import type { LaunchConfirmation } from "./lib/launchReview";
 import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
@@ -254,6 +255,8 @@ export default function App() {
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     setActiveProjectId(projectId);
+    setRunDialogOpen(false);
+    setRunFormError(null);
     closeStartProcessDialog();
     setCurrentProjectId(projectId);
     setOutboundTaskId(undefined);
@@ -504,16 +507,20 @@ export default function App() {
     void refresh();
   }
 
-  async function createRun(payload: CreateRunRequest) {
+  async function createRun(payload: CreateRunRequest, confirmation?: LaunchConfirmation) {
+    if (!canCreateRuns || currentProjectId !== activeProjectId()) return;
+    const current = connectionIsCurrent();
     const route = window.location.hash;
     setBusy(true);
     setRunFormError(null);
     try {
-      const created = await api.createRun(payload);
+      const created = await api.createRun(payload, confirmation);
+      if (!current()) return;
       setRunDialogOpen(false);
       await refresh();
-      if (currentProjectId === activeProjectId() && window.location.hash === route) await openRun(created.id);
+      if (current() && currentProjectId === activeProjectId() && window.location.hash === route) await openRun(created.id);
     } catch (requestError) {
+      if (!current()) return;
       setRunFormError(requestError instanceof Error ? requestError.message : "Не удалось создать запуск");
     } finally {
       setBusy(false);
@@ -644,18 +651,19 @@ export default function App() {
     }
   }
 
-  async function startProcess(payload: StartProcessRequest) {
+  async function startProcess(payload: StartProcessRequest, confirmation?: LaunchConfirmation) {
     if (!startingProcess || !canCreateRuns || startingProcess.projectId !== activeProjectId()
       || currentProjectId !== startingProcess.projectId || payload.version !== startingProcess.publishedVersion) return;
     const route = window.location.hash;
     const visit = processVisit.current;
-    const left = () => visit !== processVisit.current || currentProjectId !== activeProjectId()
+    const current = connectionIsCurrent();
+    const left = () => !current() || visit !== processVisit.current || currentProjectId !== activeProjectId()
       || (localSubject.current && !localSessionAuthenticated());
     setBusy(true);
     setProcessError(null);
     clearStartInputError();
     try {
-      const instance = await api.startProcess(startingProcess.id, payload);
+      const instance = await api.startProcess(startingProcess.id, payload, confirmation);
       if (left()) return;
       setStartingProcess(null);
       if (startingProcess.openResult) {
@@ -1085,6 +1093,7 @@ export default function App() {
       </div>
       <BottomNav activeView={activeView} roles={roles} onNavigate={navigate} />
       <NewRunDialog
+        projectId={currentProjectId}
         connections={overview.modelConnections}
         open={canCreateRuns && runDialogOpen}
         agents={overview.agents}
@@ -1093,7 +1102,7 @@ export default function App() {
         busy={busy}
         error={runFormError}
         onClose={() => { setRunDialogOpen(false); setRunFormError(null); }}
-        onSubmit={(payload) => void createRun(payload)}
+        onSubmit={createRun}
       />
       <AdminTokenDialog
         open={adminTokenDialogOpen}
@@ -1144,6 +1153,7 @@ export default function App() {
         onSubmit={(payload) => void createProcess(payload)}
       />
       <StartProcessDialog
+        projectId={currentProjectId}
         roles={user?.roles ?? []}
         key={startingProcess?.id ?? "closed"}
         open={startingProcess?.projectId === currentProjectId && (canCreateRuns || startingProcess.publishedVersion === 0)}
@@ -1158,7 +1168,7 @@ export default function App() {
         error={startInputError ?? processError}
         onInputChange={clearStartInputError}
         onClose={closeStartProcessDialog}
-        onSubmit={(payload) => void startProcess(payload)}
+        onSubmit={startProcess}
       />
       {activeView !== "processes" && error ? <button className="connection-toast" type="button" onClick={retryOverview}>{error}</button> : null}
     </div>

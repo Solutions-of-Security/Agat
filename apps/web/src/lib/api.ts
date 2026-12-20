@@ -8,6 +8,8 @@ import type { SanitizationRequest, SanitizationResult } from "../dataSanitizatio
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
+import { checkedLaunchReview, type LaunchRequest, type LaunchConfirmation } from "./launchReview";
+import { launchReviewLimit } from "../../../coordinator/src/model-review-contract";
 import { checkedModelReview } from "./modelReview";
 import { checkedDirectReview, type DirectReview } from "./directReview";
 import { checkedPermission, readPermissionBody, type PermissionChannel, type TransferPermission } from "./modelTransfer";
@@ -402,7 +404,45 @@ function checkedActionReceipt(value: unknown, expected?: ActionReconciliation): 
   return {outcome: receipt.outcome, evidence: receipt.evidence, actor: receipt.actor, recordedAt: receipt.recordedAt};
 }
 
+const launchPath = (processId: string | null) =>
+  processId === null ? "/runs" : `/processes/${encodeURIComponent(processId)}/start`;
+
+async function reviewLaunch(projectId: string, processId: string | null, input: LaunchRequest, signal: AbortSignal) {
+  const path = launchPath(processId) + "/model-review";
+  const checkContext = connectionContext(signal);
+  if (projectId !== activeProjectId() || !input.publicModelContext?.length) throw new Error("Условия запуска изменились");
+  const body = JSON.stringify(input);
+  const response = await authorizedFetch(path, {
+    method: "POST", body, signal, checkContext, attemptTimeoutMs: 30_000, redirect: "error", cache: "no-store",
+  }, true, projectId);
+  if (!response.ok) return parseResponse<never>(response);
+  if (response.status !== 200 || response.redirected || response.headers.has("content-range")
+      || response.headers.get("x-agat-project-id") !== projectId
+      || response.headers.get("content-location") !== API_ROOT + path) {
+    void response.body?.cancel().catch(() => {});
+    throw new ApiError(response.status, "Не удалось проверить передачу");
+  }
+  return checkedLaunchReview(await readPermissionBody(response, launchReviewLimit), projectId, processId, body, checkContext);
+}
+
+async function submitLaunch<T>(processId: string | null, input: LaunchRequest, confirmation?: LaunchConfirmation) {
+  const path = launchPath(processId);
+  const body = JSON.stringify(input);
+  if (!confirmation && input.publicModelContext === undefined) return request<T>(path, {method: "POST", body});
+  if (!confirmation || confirmation.projectId !== activeProjectId() || confirmation.processId !== processId
+      || confirmation.request !== body) throw new Error("Данные изменились. Проверьте передачу заново.");
+  const {checkContext, reviewSha256, projectId} = confirmation;
+  checkContext();
+  const response = await authorizedFetch(path, {
+    method: "POST", beforeFetch: checkContext, checkContext: connectionContext(),
+    attemptTimeoutMs: 30_000, redirect: "error", cache: "no-store",
+    body: JSON.stringify({request: JSON.parse(body), modelReviewSha256: reviewSha256}),
+  }, false, projectId);
+  return parseResponse<T>(response);
+}
+
 export const api = {
+  reviewLaunch,
   packReleaseSession,
   chat: <T>(path: string, init?: RequestInit) => request<T>(`/chat/${path}`, init),
   localPrincipals: () => request<{ principals: LocalPrincipal[] }>("/auth/principals"),
@@ -625,11 +665,8 @@ export const api = {
     await memoryRequest(target, "", {method: "DELETE"}, 204);
   },
   exportKnowledge: () => requestBlob("/knowledge/export"),
-  createRun: (payload: CreateRunRequest) =>
-    request<{ id: string; status: string }>("/runs", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  createRun: (payload: CreateRunRequest, confirmation?: LaunchConfirmation) =>
+    submitLaunch<{ id: string; status: string }>(null, payload, confirmation),
   getRun: (runId: string, signal?: AbortSignal) =>
     request<Run>(`/runs/${encodeURIComponent(runId)}`, { signal }),
   reconcileHttpAction: (runId: string, stageId: string, observation: ActionReconciliation, signal: AbortSignal) =>
@@ -936,11 +973,8 @@ export const api = {
     `/processes/${encodeURIComponent(processId)}/signals/${encodeURIComponent(signalName)}`,
     { method: "POST", body: JSON.stringify(payload) },
   ),
-  startProcess: (processId: string, payload: StartProcessRequest) =>
-    request<ProcessInstance>(`/processes/${encodeURIComponent(processId)}/start`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  startProcess: (processId: string, payload: StartProcessRequest, confirmation?: LaunchConfirmation) =>
+    submitLaunch<ProcessInstance>(processId, payload, confirmation),
   testProcessNode: (processId: string, node: ProcessGraphNode, input: string) =>
     request<TestProcessNodeResult>(`/processes/${encodeURIComponent(processId)}/test-node`, {
       method: "POST",

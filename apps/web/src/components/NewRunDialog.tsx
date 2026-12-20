@@ -13,7 +13,11 @@ import type { Agent, CreateRunRequest, KnowledgeCollection, ResultDestination, S
 import { Icon } from "./Icon";
 import { KnowledgeCollectionPicker } from "./KnowledgeCollectionPicker";
 
+import { LaunchReviewPanel, useLaunchReview } from "./LaunchReviewPanel";
+import type { LaunchConfirmation } from "../lib/launchReview";
+
 interface NewRunDialogProps {
+  projectId: string;
   connections?: import("../types").ModelConnection[];
   open: boolean;
   agents: Agent[];
@@ -22,7 +26,7 @@ interface NewRunDialogProps {
   busy: boolean;
   error: string | null;
   onClose: () => void;
-  onSubmit: (payload: CreateRunRequest) => void;
+  onSubmit: (payload: CreateRunRequest, confirmation?: LaunchConfirmation) => Promise<void>;
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -59,7 +63,7 @@ function collectionCountLabel(count: number) {
   return `${count} коллекций`;
 }
 
-export function NewRunDialog({ connections = [], open, agents, collections, initialAgentIds, busy, error, onClose, onSubmit }: NewRunDialogProps) {
+export function NewRunDialog({ projectId, connections = [], open, agents, collections, initialAgentIds, busy, error, onClose, onSubmit }: NewRunDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -91,14 +95,18 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
   const knowledgeFailed = selectedCollectionRecords.some(collection => (collection.failedDocuments ?? 0) > 0);
   const knowledgeReady = !knowledgeFailed && selectedCollectionRecords.length === selectedCollections.length
     && selectedCollectionRecords.every((collection) => collection.chunkCount > 0 && collection.embeddedChunks === collection.chunkCount);
-  const [consent, setConsent] = useState("");
   const agentModel = (agent:Agent) => connections.find(c=>c.reference===agent.model)?.name ?? agent.model ?? "Автовыбор модели";
   const selectedConnections = connections.filter(c=>selectedAgentRecords.some(agent=>agent.model===c.reference));
   const external = selectedConnections.filter(c=>!c.local);
   const recipients = external.map(c => c.consentReference ?? c.reference + ":" + c.revision);
-  const consentKey = JSON.stringify([input, selectedAgents, recipients]);
-  const canLaunch = (!external.length || consent === consentKey) && !selectedConnections.some(c=>!c.enabled)
-    && !(selectedConnections.length && selectedCollections.length) && Boolean(name.trim() && input.trim() && agentDefinitionsReady && knowledgeReady);
+  const review = useLaunchReview(projectId, null, open && step === 3 && external.length ? JSON.stringify([
+    recipients, selectedAgentRecords.map(a => [a.id, a.model, a.updatedAt, a.name, a.systemPrompt]),
+    selectedConnections.map(c => [c.reference, c.enabled, c.revision]), selectedCollections,
+    priority, approvalRequired, resultDestination, artifactPath,
+  ]) : null);
+  const valid = !selectedConnections.some(c => !c.enabled) && !(selectedConnections.length && selectedCollections.length)
+    && Boolean(name.trim() && input.trim() && agentDefinitionsReady && knowledgeReady);
+  const canLaunch = valid && review.ready;
   const priorityPreset = priorityPresetForValue(priority);
   const finalAgentName = selectedAgentRecords.at(-1)?.name ?? "Финальный агент";
   const chainSummary = selectedAgentRecords.map((agent) => agent.name).join(" → ") || "Цепочка не собрана";
@@ -159,7 +167,6 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
       return;
     }
     setFieldErrors({});
-    setConsent("");
     setStep(3);
   }
 
@@ -173,9 +180,11 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
       continueFromChain();
       return;
     }
-    if (!canLaunch) return;
+    if (!busy && canLaunch) void review.submit(request(), onSubmit);
+  }
 
-    onSubmit({ ...buildCreateRunRequest({
+  function request(): CreateRunRequest {
+    return { ...buildCreateRunRequest({
       name,
       input,
       executionMode: mode,
@@ -185,7 +194,7 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
       resultDestination,
       artifactPath,
       knowledgeCollectionIds: selectedCollections,
-    }), ...(external.length && consent === consentKey ? {publicModelContext: recipients} : {}) });
+    }), ...(external.length ? {publicModelContext: recipients} : {}) };
   }
 
   function addAgent(agentId: string) {
@@ -221,7 +230,7 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
       }}
       onClose={onClose}
     >
-      <form className="run-wizard" onSubmit={submit} noValidate>
+      <form className="run-wizard" onChangeCapture={review.edited} onSubmit={submit} noValidate>
         <div className="dialog-head run-wizard__head">
           <div>
             <h2 id="new-run-dialog-title">Новый запуск</h2>
@@ -429,12 +438,9 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
 
               {selectedConnections.some(c=>!c.enabled) && <p className="form-error">Подключение отключено. Выберите другого агента.</p>}
               {selectedConnections.length > 0 && selectedCollections.length > 0 && <p className="form-error">Для поиска по знаниям нужен воркер с моделью эмбеддингов. Уберите коллекции или смените агента.</p>}
-              {external.length > 0 && <label className="approval-toggle">
-                <input type="checkbox" checked={consent===consentKey} onChange={event=>setConsent(event.target.checked ? consentKey : "")}/>
-                <span><strong>Разрешаю передачу публичного контекста</strong>
-                  <small>Задачу и инструкции получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Перед передачей результатов других шагов Агат запросит отдельное согласие. Вызов может быть платным.</small>
-                </span>
-              </label>}
+              {external.length > 0 && <LaunchReviewPanel review={review}
+                destinations={external.map(c => c.name + " (" + c.recipient + ")")}
+                disabled={busy || !valid} onPreview={() => void review.preview(request())} />}
               <details className="run-wizard__advanced">
                 <summary>
                   <Icon name="layers" size={19} />
@@ -464,13 +470,15 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
               <div className={`run-wizard__readiness${canLaunch ? " is-ready" : ""}`} role="status">
                 <Icon name={canLaunch ? "check" : "warning"} size={20} />
                 <span>
-                  <strong>{canLaunch ? "Готово к запуску" : "Нужно исправить настройки"}</strong>
+                  <strong>{canLaunch ? "Готово к запуску" : valid ? "Проверьте передачу внешней модели" : "Нужно исправить настройки"}</strong>
                   <small>{!agentDefinitionsReady
                     ? "Выбранный агент больше недоступен — вернитесь к цепочке."
                     : knowledgeFailed
                       ? "В выбранной коллекции есть документы с ошибкой. Проверьте их в разделе «Знания» или измените выбор источников."
                     : !knowledgeReady
                       ? "Выбранная коллекция ещё не готова — дождитесь индексации или отключите её."
+                    : valid && !review.ready
+                      ? "Сверьте получателей и данные, затем подтвердите согласие."
                       : "Проверьте настройки и запустите цепочку."}</small>
                 </span>
               </div>
