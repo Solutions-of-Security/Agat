@@ -18,6 +18,7 @@ type Session = {
 };
 type Turn = { id: string; run: string; prompt: string; status: string; answer: string | null };
 type Outgoing = { id: string; session: string; body: string; text: string | null; attempts: number };
+type Claimed = Outgoing & { attemptId: string };
 const DAY = 86400_000;
 const RETENTION = 30 * DAY;
 const MAX_ATTEMPTS = 5;
@@ -89,7 +90,7 @@ export class ChatService {
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
           session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
           body TEXT NOT NULL, text TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-          created INTEGER NOT NULL, due INTEGER NOT NULL
+          created INTEGER NOT NULL, due INTEGER NOT NULL, attempt_id TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
         CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
@@ -107,6 +108,10 @@ export class ChatService {
         // No independent evidence exists for older receipts. Keep them
         // readable via the session, project, prompt and turn checks below.
         this.db.exec("ALTER TABLE chat_inbox ADD COLUMN receipt_sha256 TEXT");
+      }
+      if (!this.db.prepare("PRAGMA table_info(chat_outbox)").all().some(row => row.name === "attempt_id")) {
+        // Legacy in-flight sends remain unresolved until their original deadline.
+        this.db.exec("ALTER TABLE chat_outbox ADD COLUMN attempt_id TEXT");
       }
     });
   }
@@ -516,7 +521,7 @@ export class ChatService {
           this.enabled();
           const eventId = required(data.eventId);
           this.validateTarget(session);
-          const replayed = this.db.prepare(`UPDATE chat_outbox SET status = 'pending', attempts = 0, due = ?
+          const replayed = this.db.prepare(`UPDATE chat_outbox SET status = 'pending', attempts = 0, attempt_id = NULL, due = ?
             WHERE id = ? AND session = ? AND (status = 'dead-letter' OR (status = 'unknown' AND ? = 1))`)
             .run(this.clock(), eventId, session.id, data.confirmNotDelivered === true ? 1 : 0);
           if (!replayed.changes) throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
@@ -576,7 +581,7 @@ export class ChatService {
     return !failed;
   }
 
-  private claim(): Outgoing | undefined {
+  private claim(): Claimed | undefined {
     const now = this.clock();
     const next = this.db.prepare(`
       SELECT o.* FROM chat_outbox o WHERE o.status IN ('pending','retry') AND o.due <= ?
@@ -584,17 +589,22 @@ export class ChatService {
           AND p.status IN ('pending','retry','sending'))
       ORDER BY o.due, o.seq LIMIT 1`).get(now) as Outgoing | undefined;
     if (!next) return;
-    this.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = attempts + 1, due = ? WHERE id = ?")
-      .run(now + 60_000, next.id);
-    return { ...next, attempts: next.attempts + 1 };
+    // A manual replay keeps the event ID but restarts the retry budget.
+    // A late sender must not inherit the next attempt with the same count.
+    const attemptId = randomUUID();
+    const started = this.db.prepare(`UPDATE chat_outbox SET status = 'sending', attempts = attempts + 1,
+      attempt_id = ?, due = ? WHERE id = ? AND status IN ('pending','retry')`).run(attemptId, now + 60_000, next.id);
+    if (Number(started.changes) !== 1) throw new ChatError(503, "Не удалось начать доставку");
+    return { ...next, attemptId, attempts: next.attempts + 1 };
   }
 
-  private async deliver(row: Outgoing) {
+  private async deliver(row: Claimed) {
     let outcome: Outcome;
     const check = () => {
       this.enabled();
       const session = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_outbox o ON s.id = o.session
-        WHERE o.id = ? AND o.status = 'sending' AND o.due > ?`).get(row.id, this.clock()) as Session | undefined;
+        WHERE o.id = ? AND o.attempt_id = ? AND o.status = 'sending' AND o.due > ?`)
+        .get(row.id, row.attemptId, this.clock()) as Session | undefined;
       if (!session) throw new ChatError(409, "Событие уже отозвано");
       return this.validateTarget(session);
     };
@@ -609,8 +619,13 @@ export class ChatService {
     const retry = Math.max(2 ** row.attempts, outcome.delaySeconds ?? 0);
     const status = outcome.status === "retry" && (row.attempts >= MAX_ATTEMPTS || retry > RETENTION / 1000)
       ? "dead-letter" : outcome.status;
-    this.db.prepare(`UPDATE chat_outbox SET status = ?, due = ? WHERE id = ? AND status = 'sending' AND attempts = ?`)
-      .run(status, this.clock() + (status === "retry" ? retry * 1000 : 0), row.id, row.attempts);
+    const saved = this.db.prepare(`UPDATE chat_outbox SET status = ?, due = ?
+      WHERE id = ? AND status = 'sending' AND attempt_id = ?`)
+      .run(status, this.clock() + (status === "retry" ? retry * 1000 : 0), row.id, row.attemptId);
+    if (Number(saved.changes) !== 1 && this.db.prepare(`SELECT 1 FROM chat_outbox
+      WHERE id = ? AND status = 'sending' AND attempt_id = ?`).get(row.id, row.attemptId)) {
+      throw new ChatError(503, "Не удалось сохранить результат доставки");
+    }
   }
 
   async pump() {

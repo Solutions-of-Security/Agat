@@ -13,7 +13,7 @@ import { runServerModel } from "../src/model-executor.js";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { ChatService, ChatError } from "../src/chat-service.js";
-import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery } from "../src/chat-transport.js";
+import { chatConfig, createChatSender, registerWebhook, splitTelegram, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
@@ -67,7 +67,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
   };
   t.after(() => { chat.stop(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return {
-    create, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
+    create, start, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
     receive: (id: number, text: string) => {
       const body = update(id, text);
       body.message.date = Math.floor(now / 1000);
@@ -1085,15 +1085,86 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   assert.equal(registry.summary("alpha").calls.length, 0);
 });
 
+test("a late sender cannot use or acknowledge the next manual attempt at the same event", async t => {
+  const pending: { check: () => void; resolve: (value: Outcome) => void }[] = [];
+  const f = fixture(t, (_, check) => new Promise(resolve => pending.push({ check, resolve })));
+  const peer = f.start();
+  t.after(() => peer.stop());
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "question");
+  const first = f.chat.pump();
+  assert.equal(pending.length, 1);
+  const eventId = f.sent[0]!.event.eventId;
+  f.advance(60_000);
+  await peer.pump();
+  const state = async () => (await f.read(url)).deliveries[0]!;
+  assert.equal((await state()).status, "unknown");
+  await peer.request(f.actor, "POST", url + "/replay", { eventId, confirmNotDelivered: true });
+  const second = peer.pump();
+  assert.equal(pending.length, 2);
+  assert.deepEqual(f.sent[1], f.sent[0]);
+  assert.equal((await state()).attempts, 1);
+  assert.doesNotThrow(pending[1]!.check);
+  assert.throws(pending[0]!.check, ChatError);
+  pending[0]!.resolve({ status: "delivered" });
+  await first;
+  assert.equal((await state()).status, "sending");
+  assert.doesNotThrow(pending[1]!.check);
+  pending[1]!.resolve({ status: "unknown" });
+  await second;
+  assert.equal((await state()).status, "unknown");
+  f.advance(600_000);
+  await peer.pump();
+  assert.equal(f.sent.length, 2);
+});
+
+test("a missed claim never sends and a missed acknowledgement never retries automatically", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "question");
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER no_claim BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 0);
+  const ready = (await f.read(url)).deliveries[0]!;
+  assert.equal(ready.attempts, 0);
+  assert.equal(ready.status, "pending");
+  db.exec(`DROP TRIGGER no_claim;
+    CREATE TRIGGER no_ack BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'delivered' BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), /сохранить результат доставки/);
+  assert.equal((await f.read(url)).deliveries[0]!.status, "sending");
+  db.exec("DROP TRIGGER no_ack");
+  f.restart();
+  f.advance(60_000);
+  await f.chat.pump();
+  const current = (await f.read(url)).deliveries[0]!;
+  assert.equal(current.eventId, ready.eventId);
+  assert.equal(current.status, "unknown");
+  assert.equal(current.attempts, 1);
+  assert.deepEqual(f.sent.map(entry => entry.event.eventId), [ready.eventId]);
+});
+
 test("an interrupted delivery is visible as unknown on reopen and is never sent automatically", async t => {
   const f = fixture(t);
   const url = await f.create({ bindingId: f.binding.id });
   f.receive(1, "Delivery");
-  f.store.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = 1, due = 0").run();
+  f.store.db.exec("ALTER TABLE chat_outbox DROP COLUMN attempt_id");
+  f.store.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = 1, due = created + 60000").run();
   f.restart();
+  f.advance(59_999);
+  await f.chat.pump();
+  assert.equal((await f.read(url)).deliveries[0]?.status, "sending");
+  f.advance(1);
   await f.chat.pump();
   assert.equal(f.sent.length, 0);
-  assert.equal((await f.read(url)).deliveries[0]?.status, "unknown");
+  const delivery = (await f.read(url)).deliveries[0]!;
+  assert.equal(delivery.status, "unknown");
+  await f.chat.request(f.actor, "POST", url + "/replay", { eventId: delivery.eventId, confirmNotDelivered: true });
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.eventId), [delivery.eventId]);
+  assert.equal((await f.read(url)).deliveries[0]?.status, "delivered");
   const disabled = new ChatService(f.store, f.ids, { enabled: false });
   assert.throws(() => disabled.receiveTelegram(secret, update(2, "/status")), ChatError);
   assert.equal((await disabled.request(f.actor, "GET", url) as { id: string }).id, url.split("/").at(-1));
