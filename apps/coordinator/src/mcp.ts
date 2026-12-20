@@ -3,7 +3,7 @@ import { assertCatalogText, assertToolName, checkMcpCatalogStream, requireDirect
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
-import { executeBridge, isManagedStdio, validateBridge } from "./managed-stdio.js";
+import { executeBridge, hasStdioProbe, isManagedStdio, validateBridge } from "./managed-stdio.js";
 
 import {
   Client,
@@ -594,7 +594,10 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         if (server.credentialId || server.credential) throw new Error("Credentials не разрешены для MCP STDIO");
         await executeBridge(this.sandbox, server.sandbox, randomUUID(), { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes);
         return {
-          tools: [sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name))],
+          tools: [{
+            ...sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name)),
+            verifiedStdioProfile: server.sandbox.profileSha256,
+          }],
           ttlMs: 86_400_000, cacheScope: "private",
         };
       }
@@ -623,7 +626,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       if (!this.sandbox) throw new Error("Sandbox executor не настроен");
       if (!server.sandbox || !callId) throw new Error("Sandbox execution context неполон");
       if (isManagedStdio(server.sandbox)) {
-        if (!assertAllowed || server.credential || server.credentialId || tool.name !== server.sandbox.tool.name) {
+        if (!assertAllowed || server.credential || server.credentialId || !hasStdioProbe(server.sandbox, tool)) {
           throw new Error("Некорректный контекст MCP STDIO");
         }
         return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },

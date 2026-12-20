@@ -5906,6 +5906,9 @@ export class AgatStore {
       const defaultPolicy = String(row.default_policy) as McpServerConnection["defaultPolicy"];
       const sandbox = parseJson<NonNullable<McpServerConnection["sandbox"]> | null>(row.sandbox_summary_json, null);
       const { tools: catalog, issue } = readMcpCatalog(row.catalog_json, row.transport, sandbox);
+      const managedStdio = isManagedStdio(sandbox);
+      // A probe made by an older bridge does not attest to this profile.
+      const needsProbe = managedStdio && !catalog.length;
       const tools = catalog.map((tool) => {
         const risk = mcpToolRisk(tool.annotations, trustAnnotations);
         const override = policyMap.get(`${String(row.id)}\0${tool.name}`) ?? null;
@@ -5944,7 +5947,7 @@ export class AgatStore {
         requiresToolReview: row.transport !== "http" && !!issue,
         settingsRevision: mcpSettingsRevision(row),
         removalRevision: mcpRemovalRevision(row, rules.get(String(row.id)) ?? []),
-        managedStdio: isManagedStdio(sandbox),
+        managedStdio,
         credentialId: row.credential_id,
         credentialUpdatedAt: row.credential_revision ?? null,
         hasCredential: typeof row.credential_id === "string" && Boolean(row.credential_id),
@@ -5955,8 +5958,8 @@ export class AgatStore {
         defaultPolicy,
         catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
         catalogScope: row.catalog_scope,
-        catalogExpiresAt: row.catalog_expires_at,
-        lastSyncAt: row.last_sync_at,
+        catalogExpiresAt: needsProbe ? null : row.catalog_expires_at,
+        lastSyncAt: needsProbe ? null : row.last_sync_at,
         lastError: row.last_error != null ? String(row.last_error).trim() || "Ошибка синхронизации MCP" : issue ?? null,
         tools,
         totalCalls: Number(row.total_calls),

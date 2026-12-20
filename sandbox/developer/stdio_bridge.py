@@ -60,11 +60,16 @@ def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
     hits = [tool for tool in tools if tool["name"] == expected["name"]]
     if len(hits) != 1:
         raise ValueError("tool missing or ambiguous")
+    # Each tool call starts a new child. Check the selected tool again even
+    # when an earlier catalog session allowed a regular tools/call.
+    execution = hits[0].get("execution", {})
+    if not isinstance(execution, dict) or execution.get("taskSupport", "forbidden") not in ("forbidden", "optional"):
+        raise ValueError("expected direct MCP tool")
     for key in ["inputSchema", "outputSchema", "annotations"]:
         if json.dumps(expected.get(key), sort_keys=True) != json.dumps(hits[0].get(key), sort_keys=True):
             raise ValueError("contract changed")
     if envelope["mode"] == "catalog":
-        return {"protocolVersion": PROTOCOL, "profile": envelope["profile"], "verified": True}
+        return {"protocolVersion": PROTOCOL, "profile": envelope["profile"], "verified": True, "directCall": True}
     if envelope["mode"] != "call":
         raise ValueError("invalid action")
     response = exchange(child, {"id": 3, "method": "tools/call",

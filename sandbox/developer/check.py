@@ -46,7 +46,8 @@ def main() -> None:
                                       "arguments": args, "timeoutSeconds": 25})
                 result = json.loads(subprocess.check_output(docker, input=payload.encode(), timeout=35))
                 if mode == "catalog":
-                    assert result["verified"] and result["protocolVersion"] == "2025-11-25"
+                    assert result["verified"] is True and result["protocolVersion"] == "2025-11-25"
+                    assert result["directCall"] is True and result["profile"] == "check"
                     return result
                 assert result["isError"] is failure
                 return json.loads(result["content"][0]["text"])

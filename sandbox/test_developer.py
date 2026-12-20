@@ -8,9 +8,47 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from developer import stdio_bridge, workspace
 from developer.prepare import profiles, snapshot
+
+
+class DirectToolTest(unittest.TestCase):
+    def session(self, mode, changes):
+        tool = {"name": "inspect", "inputSchema": {"type": "object"}}
+        envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {}}
+        replies = [
+            {"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
+             "serverInfo": {"name": "local", "version": "1"}},
+            None,
+            {"tools": [{"name": "other", "execution": {"taskSupport": "required"}}, {**tool, **changes}]},
+            {"content": [{"type": "text", "text": "OK"}]},
+        ]
+        with patch.object(stdio_bridge, "exchange", side_effect=replies) as exchange:
+            try:
+                result = stdio_bridge.session(None, envelope, 65536)
+            finally:
+                self.methods = [call.args[1]["method"] for call in exchange.call_args_list]
+        return result
+
+    def test_direct_modes_in_catalog_and_call(self):
+        for changes in ({}, {"execution": {}}, {"execution": {"taskSupport": "optional"}},
+                        {"execution": {"taskSupport": "forbidden"}}):
+            with self.subTest(changes=changes):
+                self.assertIs(self.session("catalog", changes)["directCall"], True)
+                self.assertEqual(self.methods[-1], "tools/list")
+                self.assertEqual(self.session("call", changes)["content"][0]["text"], "OK")
+                self.assertEqual(self.methods[-1], "tools/call")
+
+    def test_required_or_invalid_mode_stops_before_call(self):
+        for execution in (None, [], "optional", *({"taskSupport": value} for value in
+                                                  ("required", "future", False, None, {}, []))):
+            for mode in ("catalog", "call"):
+                with self.subTest(mode=mode, execution=execution):
+                    with self.assertRaisesRegex(ValueError, "direct MCP"):
+                        self.session(mode, {"execution": execution})
+                    self.assertEqual(self.methods, ["initialize", "notifications/initialized", "tools/list"])
 
 
 class GitWorkspaceTest(unittest.TestCase):
@@ -73,6 +111,9 @@ class GitWorkspaceTest(unittest.TestCase):
         tool = profiles(self.manifest, "r/image@sha256:" + "a" * 64)[0]["sandbox"]["tool"]
         command = [sys.executable, "-I", "-B", str(self.repo / "workspace.py")]
         envelope = {"mode": "call", "tool": tool, "arguments": {"baseCommit": self.commit, "path": "lib.py"}}
+        probe = stdio_bridge.invoke(command, {**envelope, "mode": "catalog", "profile": "a" * 64}, 65536, 3)
+        self.assertEqual(probe, {"profile": "a" * 64, "protocolVersion": "2025-11-25",
+                                 "verified": True, "directCall": True})
         result = stdio_bridge.invoke(command, envelope, 65536, 3)
         self.assertEqual(json.loads(result["content"][0]["text"])["text"], "value = 1\n")
         tool["inputSchema"]["required"] = []

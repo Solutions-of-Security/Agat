@@ -40,7 +40,7 @@ function profile(name = "verify"): CreateMcpServerInput {
   };
 }
 
-function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, badHandshake = false) {
+function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, badHandshake = false, directCall = true) {
   const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "test-only" });
   t.after(() => store.close());
   const executions: SandboxExecution[] = [];
@@ -51,7 +51,7 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
       request.assertAllowed();
       assert.equal(request.credential, null);
       if (request.arguments.mode === "catalog") return { protocolVersion: badHandshake ? "other" : "2025-11-25",
-        profile: request.profile.profileSha256, verified: true };
+        profile: request.profile.profileSha256, verified: true, ...(directCall && { directCall }) };
       executions.push(request);
       return run ? run(request) : textResult(evidence);
     },
@@ -185,6 +185,40 @@ test("failed tests, absent evidence and invalid hashes cannot produce a passing 
   assert.equal(workspaceEvidence(textResult({ ...evidence, timedOut: true })), null);
   assert.equal(workspaceEvidence(textResult({ ...evidence, passed: false, exitCode: 1 }, true))?.passed, false);
   assert.equal(workspaceEvidence({}), null);
+});
+
+test("managed STDIO requires a direct-call probe for the pinned profile before publishing a tool", async t => {
+  const legacy = fixture(t, undefined, false, false);
+  const failed = await legacy.gateway.createServer(profile(), "default");
+  assert.deepEqual(failed.tools, []);
+  assert.match(String(failed.lastError), /Обновите образ/);
+
+  const { gateway, store, lease, executions } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const allowed = () => store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName);
+  const connection = () => store.getMcpServerConnection(id)!;
+  const fingerprint = connection().sandbox!.profileSha256;
+  assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
+  const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;
+  for (const probe of [undefined, "legacy", "b".repeat(64)]) {
+    assert.ok(allowed());
+    const entries = JSON.parse(String(row.catalog_json));
+    entries[0].verifiedStdioProfile = probe;
+    store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(JSON.stringify(entries), id);
+    assert.equal(allowed(), null);
+    assert.deepEqual(connection().catalog, []);
+    const servers = gateway.listServers("default");
+    assert.equal(managedTools(servers).stdio, false);
+    assert.equal(servers[0].lastSyncAt, null);
+    assert.equal(servers[0].catalogExpiresAt, null);
+    assert.deepEqual(store.updateMcpServer(id, { name: "Updated" })!.tools, []);
+    await gateway.syncServer(id);
+    assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
+    assert.ok(store.listMcpServers()[0].lastSyncAt);
+    assert.ok(allowed());
+  }
+  assert.equal(executions.length, 0);
 });
 
 test("a failed STDIO handshake remains blocking across edits until a successful probe", async t => {

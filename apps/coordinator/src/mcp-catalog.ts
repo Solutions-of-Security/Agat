@@ -3,6 +3,7 @@ import { createParser } from "eventsource-parser";
 import { Ajv } from "ajv";
 import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import { hasStdioProbe, isManagedStdio } from "./managed-stdio.js";
 import { parseStrictJsonText } from "./strict-json.js";
 import type { McpCatalogTool, McpIsolatedToolDefinition, McpSandboxSummary } from "./types.js";
 
@@ -165,6 +166,11 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
           tool.description.length >= descriptionLimit) return { tools: [], issue };
       checkStoredTool(tool);
       tools.push(tool);
+    }
+    // A stale probe needs a fresh handshake, not a tool-definition edit.
+    if (!http && profile && isManagedStdio(profile) &&
+        (tools.length !== 1 || !hasStdioProbe(profile, tools[0]!))) {
+      return { tools: [] };
     }
     return { tools };
   } catch {
