@@ -356,6 +356,34 @@ class ModelBudgetTests(unittest.TestCase):
             self.model._parse_supervisor_decision(
                 '{"action":"finish","action":"delegate","task":"run","specialistId":"first"}', {"first"})
 
+    def test_specialist_ids_must_be_exact_strings_in_decisions_and_history(self):
+        allowed = {"first", "1"}
+        state = {"schema_version": 1, "task": "Review", "next_node": "end", "next_specialist_id": "",
+                 "assignment": "", "specialist_outputs": {"first": "Checked"}, "final_output": "Done",
+                 "visited_specialists": ["first"], "handoff_count": 1}
+        check = self.model._validate_specialist_team_state
+        self.assertEqual(check(state, allowed, 1), state)
+        for value in ([], ["first"], {}, {"id": "first"}, None, True, 1, " first ", "other"):
+            with self.subTest(value=value):
+                decision = json.dumps({"action": "delegate", "specialistId": value, "task": "Review"})
+                with self.assertRaisesRegex(RuntimeError, "unknown specialist"):
+                    self.model._parse_supervisor_decision(decision, allowed)
+            with self.subTest(visited=value):
+                with self.assertRaisesRegex(RuntimeError, "invalid handoff history"):
+                    check({**state, "visited_specialists": [value]}, allowed, 1)
+
+    @unittest.skipUnless("langgraph" in supported_agent_runtimes(), "LangGraph is optional")
+    def test_invalid_specialist_never_starts_a_handoff_or_another_model_call(self):
+        task = lease("langgraph", "specialist_team_v1")
+        for bad in (["first"], {"id": "first"}):
+            delegate = response(content=json.dumps({"action": "delegate", "specialistId": bad, "task": "Review"}))
+            observer = Mock()
+            with self.subTest(bad=bad), patch("agat_worker.request_model_response", return_value=delegate) as send:
+                with self.assertRaisesRegex(RuntimeError, "unknown specialist"):
+                    self.model.complete(task, "local", tool_observer=observer)
+                send.assert_called_once()
+                observer.assert_not_called()
+
     def test_supervisor_fences_must_not_conceal_additional_decisions(self):
         delegate = '{"action":"delegate","specialistId":"first","task":"test"}'
         finish = '{"action":"finish","answer":"B"}'
