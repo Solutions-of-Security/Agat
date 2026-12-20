@@ -513,7 +513,13 @@ async function submitLaunch<T>(processId: string | null, input: LaunchRequest, c
 export const api = {
   reviewLaunch,
   packReleaseSession,
-  chat: <T>(path: string, init?: RequestInit) => request<T>(`/chat/${path}`, init),
+  chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`, init, false),
+  chatTurn: async (id: string, init: RequestOptions) => {
+    const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/turns`,
+      { ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   localPrincipals: () => request<{ principals: LocalPrincipal[] }>("/auth/principals"),
   createLocalPrincipal: (input: CreateLocalPrincipal) => request<LocalPrincipal>("/auth/principals", { method: "POST", body: JSON.stringify(input) }),
   updateLocalPrincipal: (subject: string, input: Partial<CreateLocalPrincipal> & { disabled?: boolean }) => request<LocalPrincipal>(`/auth/principals/${encodeURIComponent(subject)}`, { method: "PATCH", body: JSON.stringify(input) }),

@@ -9,18 +9,26 @@ import { loadConfig } from "../../apps/coordinator/dist/config.js";
 import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 
-test("owner starts a chat, reads a worker response and cancels the follow-up", async ({ page }, testInfo) => {
+async function withChat(page, scenario, expectedError, external = false) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("console", event => {
-    if (["warning", "error"].includes(event.type()) && !/server responded with a status of 401/.test(event.text())) errors.push(event.text());
+    if (["warning", "error"].includes(event.type()) && !/server responded with a status of 401/.test(event.text()) &&
+        !expectedError?.test(event.text())) errors.push(event.text());
   });
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-chat-browser-"));
   const port = fixturePort("chat");
   const origin = `http://127.0.0.1:${port}`;
-  const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: directory });
+  // Exercise the real external consent contract without running a provider.
+  const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: directory,
+    credentialsKey: "synthetic-chat-browser-only-test", modelEndpoints: external ? ["https://openrouter.ai/api/v1"] : [] });
+  store.leaseServerModel = () => null;
   const owner = new LocalIdentityProvider(store.db, origin).bootstrap("chat-owner");
-  const agent = store.createAgent({ name: "Справочная служба", model: "chat-fixture", role: "Ответы", systemPrompt: "Answer." });
+  const model = external ? store.modelConnections.create("default", {
+    provider: "openrouter", name: "Synthetic", model: "vendor/synthetic", upstream: "vendor",
+    inputMicros: 1, outputMicros: 1, maxTokens: 100, budgetMicros: 10000, apiKey: "synthetic-only",
+  }, "admin").reference : "chat-fixture";
+  const agent = store.createAgent({ name: "Справочная служба", model, role: "Ответы", systemPrompt: "Answer." });
   const worker = store.registerNode({ name: "fixture", platform: "test", models: ["chat-fixture"], enrollmentToken: "unused" });
   const shutdown = new AbortController();
   const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
@@ -40,6 +48,23 @@ test("owner starts a chat, reads a worker response and cancels the follow-up", a
     const box = page.getByRole("dialog", { name: "Диалоги" });
     await box.getByLabel("Агент диалога").selectOption(agent.id);
     await box.getByRole("button", { name: "Начать диалог" }).click();
+    await scenario({ box, store, worker, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
+      send: box.getByRole("button", { name: "Отправить", exact: true }),
+      retry: box.getByRole("button", { name: "Повторить отправку", exact: true }),
+      runs: () => store.db.prepare("SELECT COUNT(*) AS n FROM runs").get().n });
+    await expect(page.locator("vite-error-overlay")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  } finally {
+    shutdown.abort();
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("owner starts a chat, reads a worker response and cancels the follow-up", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store, worker }) => {
     await box.getByLabel("Сообщение", { exact: true }).fill("Какие документы требуются?");
     await box.getByRole("button", { name: "Отправить" }).click();
     await expect(box.getByText("Открыть запуск · В очереди")).toBeVisible();
@@ -59,13 +84,178 @@ test("owner starts a chat, reads a worker response and cancels the follow-up", a
     await box.getByText("Открыть запуск · Завершён").click();
     await expect(box).toHaveCount(0);
     await expect(page).toHaveURL(/#runs\//);
-    await expect(page.locator("vite-error-overlay")).toHaveCount(0);
-    expect(errors).toEqual([]);
-  } finally {
-    shutdown.abort();
-    server.closeAllConnections();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    store.close();
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
+});
+
+test("a lost chat response and a mismatched receipt preserve one frozen message and one run", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, text, send, retry, runs }) => {
+    const bodies = [], receipts = [];
+    const prompt = "Есть ли ответ на мой вопрос?";
+    await page.route("**/api/v1/chat/conversations/*/turns", async route => {
+      bodies.push(route.request().postData());
+      const response = await route.fetch();
+      const receipt = await response.json();
+      receipts.push(receipt);
+      if (bodies.length === 1) return route.abort("failed");
+      if (bodies.length === 2) return route.fulfill({ response, json: { ...receipt, eventId: "unrelated" } });
+      return route.fulfill({ response });
+    });
+    await text.fill(prompt);
+    // Two submit events in one task must not race React's pending state.
+    await send.evaluate(button => { button.form.requestSubmit(); button.form.requestSubmit(); });
+    await expect(retry).toBeEnabled();
+    await expect(text).toHaveValue(prompt);
+    await expect(text).not.toBeEditable();
+    await expect(box.getByRole("combobox")).toBeDisabled();
+    await expect(box.getByRole("log").getByText(prompt)).toBeVisible();
+    expect(bodies).toHaveLength(1);
+    expect(JSON.parse(bodies[0]).historyVersion).toMatch(/^[0-9a-f]{64}$/);
+    expect(runs()).toBe(1);
+    expect(await box.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("chat-retry.png") });
+    await retry.click();
+    await expect.poll(() => receipts.length).toBe(2);
+    await expect(retry).toBeEnabled();
+    await expect(text).toHaveValue(prompt);
+    await retry.click();
+    await expect(retry).toHaveCount(0);
+    await expect(text).toHaveValue("");
+    await expect(box.getByRole("button", {name: "Отменить запуск"})).toBeEnabled();
+    expect(receipts.map(entry => entry.duplicate)).toEqual([false, true, true]);
+    expect(new Set(receipts.map(entry => entry.runId)).size).toBe(1);
+    expect(new Set(bodies).size).toBe(1);
+    expect(runs()).toBe(1);
+  }, /net::ERR_FAILED/);
+});
+
+test("a chat request lost before delivery starts only after an explicit retry", async ({ page }) => {
+  await withChat(page, async ({ text, send, retry, runs }) => {
+    const bodies = [];
+    await page.route("**/api/v1/chat/conversations/*/turns", async route => {
+      bodies.push(route.request().postData());
+      return bodies.length === 1 ? route.abort("failed") : route.continue();
+    });
+    await text.fill("Начать расчёт");
+    await send.click();
+    await expect(retry).toBeEnabled();
+    expect(runs()).toBe(0);
+    await retry.click();
+    await expect(text).toHaveValue("");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toBe(bodies[1]);
+    expect(runs()).toBe(1);
+  }, /net::ERR_FAILED/);
+});
+
+test("a concurrent history reset keeps the chat draft until the owner reviews it", async ({ page }) => {
+  await withChat(page, async ({ box, text, send, runs }) => {
+    const bodies = [];
+    await page.route("**/api/v1/chat/conversations/*/turns", async route => {
+      bodies.push(route.request().postDataJSON());
+      if (bodies.length === 1) {
+        const reset = await route.fetch({ url: route.request().url().replace(/turns$/, "reset"), postData: {} });
+        expect(reset.status()).toBe(200);
+      }
+      await route.continue();
+    });
+    await text.fill("Подготовить отчёт");
+    await send.click();
+    const review = box.getByRole("button", { name: "Использовать текущую историю" });
+    await expect(review).toBeEnabled();
+    await expect(send).toBeDisabled();
+    await expect(text).toHaveValue("Подготовить отчёт");
+    await text.fill("Подготовить отчёт за март");
+    await expect(send).toBeDisabled();
+    expect(runs()).toBe(0);
+    await review.click();
+    await expect(send).toBeEnabled();
+    expect(bodies).toHaveLength(1);
+    await send.click();
+    await expect(text).toHaveValue("");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].historyVersion).not.toEqual(bodies[0].historyVersion);
+    expect(runs()).toBe(1);
+  }, /server responded with a status of 409/);
+});
+
+test("reset in this window preserves unsent text and requires history review", async ({ page }) => {
+  await withChat(page, async ({ box, text, send, runs }) => {
+    await text.fill("Первая реплика");
+    await send.click();
+    await box.getByRole("button", { name: "Отменить запуск" }).click();
+    await expect(box.getByRole("button", { name: "Очистить историю" })).toBeEnabled();
+    await text.fill("Новый черновик");
+    await box.getByRole("button", { name: "Очистить историю" }).click();
+    await box.getByRole("button", { name: "Подтвердить очистку" }).click();
+    const review = box.getByRole("button", { name: "Использовать текущую историю" });
+    await expect(review).toBeEnabled();
+    await expect(text).toHaveValue("Новый черновик");
+    await expect(send).toBeDisabled();
+    await review.click();
+    await expect(send).toBeEnabled();
+    expect(runs()).toBe(1);
+  });
+});
+
+test("chat closed from a second window leaves an unsent draft available to copy", async ({ page }) => {
+  await withChat(page, async ({ box, text, send, runs }) => {
+    await page.route("**/api/v1/chat/conversations/*/turns", async route => {
+      const closed = await route.fetch({ url: route.request().url().replace(/turns$/, "close"), postData: {} });
+      expect(closed.status()).toBe(200);
+      await route.continue();
+    });
+    await text.fill("Не отправлять автоматически");
+    await send.click();
+    await expect(box.getByText("Диалог закрыт. Скопируйте черновик перед выходом.")).toBeVisible();
+    await expect(text).toHaveValue("Не отправлять автоматически");
+    await expect(text).not.toBeEditable();
+    await expect(text).toBeEnabled();
+    await expect(send).toHaveCount(0);
+    expect(runs()).toBe(0);
+  }, /server responded with a status of 409/);
+});
+
+test("an external chat needs fresh consent after reset and sends the original approval on retry", async ({ page }) => {
+  await withChat(page, async ({ box, store, text, send, retry, runs }) => {
+    const bodies = [];
+    await page.route("**/api/v1/chat/conversations/*/turns", async route => {
+      bodies.push(route.request().postDataJSON());
+      if (bodies.length === 1) {
+        const reset = await route.fetch({ url: route.request().url().replace(/turns$/, "reset"), postData: {} });
+        expect(reset.status()).toBe(200);
+        return route.continue();
+      }
+      if (bodies.length === 2) {
+        const accepted = await route.fetch();
+        expect(accepted.status()).toBe(200);
+        return route.abort("failed");
+      }
+      return route.continue();
+    });
+    const consent = box.getByRole("checkbox", { name: /Разрешаю передать.*openrouter/i });
+    await text.fill("Тестовое сообщение");
+    await expect(send).toBeDisabled();
+    await consent.check();
+    await text.fill("Тестовое сообщение 2");
+    await expect(consent).not.toBeChecked();
+    await consent.check();
+    await send.click();
+    await box.getByRole("button", { name: "Использовать текущую историю" }).click();
+    await expect(consent).not.toBeChecked();
+    await expect(send).toBeDisabled();
+    expect(runs()).toBe(0);
+    await consent.check();
+    await send.click();
+    await expect(retry).toBeEnabled();
+    await expect(box.getByText(/Повтор сохранит ваше согласие.*openrouter/i)).toBeVisible();
+    await retry.click();
+    await expect(text).toHaveValue("");
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0].publicContextCode).toMatch(/^[a-f0-9]{12}$/);
+    expect(bodies[1].publicContextCode).toMatch(/^[a-f0-9]{12}$/);
+    expect(bodies[0].publicContextCode).not.toBe(bodies[1].publicContextCode);
+    expect(bodies[2]).toEqual(bodies[1]);
+    expect(runs()).toBe(1);
+    expect(store.modelConnections.summary("default").calls).toEqual([]);
+  }, /net::ERR_FAILED|server responded with a status of 409/, true);
 });
