@@ -76,3 +76,18 @@
   .connection-receipt-line { grid-template-columns: minmax(0,1fr); }
   .connection-settlement .connection-actions .button { flex: 1 1 auto; }
 }
+
+.connection-call__receipt {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px 16px;
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--surface-raised);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.connection-call__receipt dt { color: var(--muted-strong); }
+.connection-call__receipt dd { margin: 0; font-weight: 600; }

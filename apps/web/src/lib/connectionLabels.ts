@@ -1,5 +1,13 @@
 import type { A2AOutboundTaskSummary as Receipt } from "../types";
 
+export function receiptIdentifier(value:unknown) {
+  return typeof value==="string" && value.trim() && /^[a-z0-9./_:@+ -]{1,200}$/i.test(value) ? value : null;
+}
+
+export function receiptLabel(value:unknown) {
+  return receiptIdentifier(value) ?? "Нет данных";
+}
+
 export function answerFormatLabel(format:unknown) {
   if (format===undefined) return "Обычный текст";
   if (format==="json_schema") return "JSON-схема";

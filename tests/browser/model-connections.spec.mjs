@@ -232,6 +232,7 @@ test("truncated generation shows a failed receipt without returning partial text
   const receipt = history.locator(".connection-call").filter({has:page.locator('a[href="#runs/'+id+'"]')});
   await expect(receipt).toContainText("Исчерпан лимит ответа");
   await expect(receipt).toContainText("Вход 59 · ответ 1");
+  await expect(receipt.locator(".connection-call__receipt")).toHaveCount(0);
   await expect(receipt).toContainText("Ошибка");
   await expect(receipt).not.toContainText("резерв");
   await expect(history).not.toContainText(/unfinished-smoke-answer|Сверь число/);
@@ -536,12 +537,16 @@ test("a project admin previews the reservation and confirms the exact tariff rev
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
 });
 
-async function openStatement(page,{interrupted=false,serverTools,costMicros=55}) {
+async function openStatement(page,{interrupted=false,serverTools,costMicros=55,provider="openrouter",details={}}) {
   const path="/api/v1/model-connections";
   const call={id:"93ee39f9-b92e-4100-b6ad-b8fc90d59ccc",run_id:"6aef5de2-c7d4-4ef8-94d3-f1457b72faaf",
     connection_id:"d824cb55-7b48-40af-a8f8-068284505a43",revision:3,status:"failed_unknown",charged_micros:2748,
     created_at:"2026-12-01T00:00:00.000Z",details:{...(!interrupted && {inputTokens:10,totalTokens:15,requestId:"old-call"}),
-      ...(serverTools && {serverTools,outputTokens:5,answerFormat:"answer_tool"}),
+      ...details,
+      ...(serverTools && {serverTools,outputTokens:5,answerFormat:"answer_tool",
+        ...serverTools==="reported" ? {actualModel:"org/resolved:fast",actualProvider:"Vendor EU",
+          providerFailure:{httpStatus:429,kind:"rate_limit",message:"internal note"}}
+          : {providerFailure:{code:402,kind:"in_flight"},requestId:"a".repeat(200)}}),
       budget:{contextWindow:1024,maxTokens:100,estimatedInputTokens:700,requestBytes:156},
       reservation:{kind:"tokens",inputMicros:2,outputMicros:7,inputLimit:1024,outputLimit:100,reservedMicros:2748}}};
   const writes=[];
@@ -550,7 +555,8 @@ async function openStatement(page,{interrupted=false,serverTools,costMicros=55})
   const digest=createHash("sha256").update(identifier,"utf8").digest("hex"),recordedAt="2026-12-18T12:00:00.000Z";
   await page.route("**"+path+"*",route=>{
     const totals=paid?{confirmedMicros:costMicros,heldMicros:0,spentMicros:costMicros}:{confirmedMicros:0,heldMicros:2748,spentMicros:2748};
-    const connection={id:call.connection_id,name:"Обзор",provider:"openrouter",model:"writer",revision:5,answerFormat:"json_schema",
+    const connection={id:call.connection_id,name:"Обзор",provider,model:"writer",revision:5,
+      ...(provider==="openrouter" && {answerFormat:"json_schema"}),
       enabled:false,local:false,contextWindow:1024,maxTokens:100,inputMicros:100,outputMicros:200,budgetMicros:500000,...totals};
     const result=paid ? {...call,status:"failed_settled",charged_micros:costMicros,details:{...call.details,
       reconciliation:{recordedAt,receiptSha256:digest,reservedMicros:2748,
@@ -583,6 +589,15 @@ for (const serverTools of ["reported","unverified"]) test("settle the entire inv
   await expect(history.getByText(warning)).toBeVisible();
   await expect(history).toContainText("Вход 10 · ответ 5");
   await expect(history).toContainText("Формат · Функция return_answer");
+  const fields=history.locator(".connection-call__receipt dd");
+  const expected=serverTools==="reported" ? ["org/resolved:fast","Vendor EU","old-call"]
+    : ["Нет данных","Нет данных","a".repeat(200)];
+  await expect(fields).toHaveText(expected);
+  const diagnosis=serverTools==="reported" ? "HTTP 429 · лимит запросов"
+    : "Код поставщика 402 · лимит расходов на незавершённые запросы";
+  await expect(history.getByText(diagnosis)).toBeVisible();
+  await expect(history).not.toContainText("internal note");
+  expect(await history.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
   await expect(form.getByLabel("Способ сверки")).toHaveCount(0);
   await expect(form.getByLabel(/Входных токенов|Токенов ответа/)).toHaveCount(0);
   await expect(form.getByLabel("Подтверждённый расход")).toHaveAccessibleDescription(/Сверьте полную сумму за вызов/);
@@ -599,12 +614,16 @@ for (const serverTools of ["reported","unverified"]) test("settle the entire inv
     // are actually outside the visible area. Keep the tested width.
     const size=page.viewportSize();
     const box=await history.boundingBox();
-    if (box.height>size.height) {
-      await page.setViewportSize({...size,height:Math.ceil(box.height)+160});
-      await history.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
-    }
+    const expand=box.height+300>size.height;
+    if (expand) await page.setViewportSize({...size,height:Math.ceil(box.height)+300});
+    await history.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    const heading=history.locator("summary");
+    await expect.poll(()=>heading.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(rect.left+12,rect.top+rect.height/2));
+    })).toBe(true);
     await history.screenshot({path:info.outputPath("tool-receipt.png"),animations:"disabled",scale:"css"});
-    if (box.height>size.height) await page.setViewportSize(size);
+    if (expand) await page.setViewportSize(size);
   } else await expect(form.getByRole("checkbox")).toHaveAccessibleName(/нулевой расход/);
   await form.getByRole("checkbox").check();
   await submit.click();
@@ -612,6 +631,8 @@ for (const serverTools of ["reported","unverified"]) test("settle the entire inv
   await expect(edit).toHaveCount(0);
   await expect(history.getByText(warning)).toBeVisible();
   await expect(history).toContainText("по сумме");
+  await expect(fields).toHaveText(expected);
+  await expect(history.getByText(diagnosis)).toBeVisible();
   await expect(history).toContainText("Ошибка, расход учтён");
   expect(writes).toEqual([{revision:3,connectionId:call.connection_id,runId:call.run_id,reservedMicros:2748,
     costMicros,receiptSha256:digest}]);
@@ -680,7 +701,7 @@ test("a reserved call requires server proof of interruption and the final statem
   const path="/api/v1/model-connections";
   const call={id:"f43db72c-7466-43db-a556-0423947281bd",run_id:"093e262e-2bad-43bb-90a5-b90b67b8d836",
     connection_id:"136d0e6e-36ef-4c58-a970-977cd5ab20fc",revision:2,status:"reserved",charged_micros:200,
-    created_at:"2026-12-01T00:00:00.000Z",details:{provider:"a2a",model:"Черновик",
+    created_at:"2026-12-01T00:00:00.000Z",details:{skillId:"Подготовить текст",model:"Черновик",
       reservation:{kind:"fixed",reservedMicros:200},requestId:"outbound-draft-42"}};
   const digest="d".repeat(64),recordedAt="2026-12-18T12:00:00.000Z";
   let eligible=false,paid=false;
@@ -706,6 +727,10 @@ test("a reserved call requires server proof of interruption and the final statem
   await history.locator("summary").click();
   const edit=history.getByRole("button",{name:"Сверить расход "+call.id});
   await expect(history).toContainText("Средства зарезервированы");
+  await expect(history).toContainText("Навык Подготовить текст");
+  await expect(history).toContainText("Исходящий вызов outbound-draft-42");
+  await expect(history.getByRole("link",{name:/Сверить вызов/})).toHaveCount(0);
+  await expect(history.locator(".connection-call__receipt")).toHaveCount(0);
   await expect(edit).toHaveCount(0);
   eligible=true;
   await history.getByRole("button",{name:"Обновить журнал"}).click();
@@ -736,3 +761,13 @@ test("a reserved call requires server proof of interruption and the final statem
   expect(writes).toEqual([{revision:2,connectionId:call.connection_id,runId:call.run_id,reservedMicros:200,
     costMicros:0,interrupted:true,receiptSha256:digest}]);
 });
+
+for (const requestId of [{value:"unconfirmed"},"<invalid>"]) {
+  test("remote Ollama rejects a malformed request ID in the journal and form, type "+typeof requestId,async ({page})=>{
+    const {history,form}=await openStatement(page,{provider:"ollama",details:{provider:"ollama",actualModel:"remote:8b",requestId}});
+    await expect(history.locator(".connection-call__receipt dd")).toHaveText(["remote:8b","Нет данных","Нет данных"]);
+    await expect(form).toBeVisible();
+    await expect(form.getByLabel("Подтверждённый расход")).toBeEnabled();
+    await expect(history).not.toContainText(/unconfirmed|invalid|Формат ·/);
+  });
+}

@@ -1702,6 +1702,7 @@ export interface ModelCallSummary {
     skillId?: string;
     actualProvider?: string;
     requestId?: string;
+    providerFailure?: import("../../coordinator/src/model-provider-error").ProviderFailure;
     serverTools?: "reported" | "unverified";
     answerFormat?: OpenRouterFormat;
     reservation?: {kind:"local"|"fixed"; reservedMicros:number} | {

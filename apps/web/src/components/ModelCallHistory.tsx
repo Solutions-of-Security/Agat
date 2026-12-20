@@ -1,8 +1,9 @@
-import { answerFormatLabel, callStatus } from "../lib/connectionLabels";
+import { providerFailureLabel } from "../../../coordinator/src/model-provider-error";
+import { answerFormatLabel, callStatus, receiptIdentifier, receiptLabel } from "../lib/connectionLabels";
 import { useId, useState } from "react";
 import { canSettle } from "./model-settlement";
 import { ModelSettlementForm } from "./ModelSettlementForm";
-import { outboundTaskRoute } from "../navigation";
+import { isOutboundTaskId, outboundTaskRoute } from "../navigation";
 import type { ModelRegistry } from "../types";
 import { microsAsInteger, splitSpend, usd } from "./model-cost";
 
@@ -70,6 +71,13 @@ export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
         : call.status === "failed_settled" && info.reconciliation?.priorStatus === "reserved" ? "Этап прерван, расход учтён" : null;
       const editing = editor?.registry===registry && editor.id===call.id;
       const payable = !local && canSettle(call);
+      const provider=info.provider ?? connection?.provider;
+      const outboundId=provider==="a2a" ? receiptIdentifier(info.requestId) : null;
+      const skill=provider==="a2a" && [info.actualModel,info.skillId].find(value=>typeof value==="string" && value.trim());
+      const external=local===false || (local==null && (provider==="openrouter" || provider==="anthropic"));
+      const showReceipt=external
+        && ["openrouter","anthropic","openai-compatible","ollama"].includes(provider ?? "")
+        && call.status!=="reserved" && call.status!=="blocked";
       const run = call.runSpend;
       const tokensIn = info.reconciliation?.inputTokens ?? info.inputTokens;
       const tokensOut = info.reconciliation?.outputTokens ?? info.outputTokens;
@@ -82,9 +90,11 @@ export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
         <div className="connection-call__main">
           <strong>{connection?.name ?? info.model ?? "Подключение"} · версия {call.revision}</strong>
           <time dateTime={call.created_at}>{date.format(new Date(call.created_at))}</time>
-          {(info.provider ?? connection?.provider)==="openrouter" &&
+          {provider==="openrouter" &&
             <small>Формат · {answerFormatLabel(info.answerFormat)}</small>}
           {failure && <span className="connection-call__failure">{failure}</span>}
+          {info.providerFailure!==undefined &&
+            <span className="connection-call__failure">{providerFailureLabel(info.providerFailure)}</span>}
           {Object.hasOwn(info,"serverTools") && <span className="connection-call__failure">
             {info.serverTools==="reported" ? "Поставщик сообщил о запросе или выполнении серверных инструментов"
               : "Не удалось проверить сведения о серверных инструментах"}
@@ -106,19 +116,24 @@ export function ModelCallHistory({registry, page, go, busy, outdated, submit}:{
             : tokensIn != null || tokensOut != null
             ? <span>Вход {tokensIn == null ? "—" : number.format(tokensIn)} · ответ {tokensOut == null ? "—" : number.format(tokensOut)}</span>
             : info.totalTokens == null && <span>Нет данных о токенах</span>}
-          {info.provider === "a2a" && (info.actualModel ?? info.skillId) && <small>Навык {info.actualModel ?? info.skillId}</small>}
-          {info.provider === "a2a" && info.requestId && <small>Исходящий вызов {info.requestId}</small>}
+          {skill && <small>Навык {skill}</small>}
+          {outboundId && <small>Исходящий вызов {outboundId}</small>}
           {info.totalTokens != null && <span>Всего {number.format(info.totalTokens)} токенов</span>}
           {info.budget && <small>Окно {number.format(info.budget.contextWindow)} · лимит ответа {number.format(info.budget.maxTokens)}</small>}
         </div>
         <div>
-          {info.provider === "a2a" && info.requestId &&
-            <a href={outboundTaskRoute(info.requestId)} aria-label={"Сверить вызов " + info.requestId}>Сверить вызов</a>}
+          {isOutboundTaskId(outboundId) &&
+            <a href={outboundTaskRoute(outboundId)} aria-label={"Сверить вызов " + outboundId}>Сверить вызов</a>}
           <a href={"#runs/" + encodeURIComponent(call.run_id)} aria-label={"К запуску " + call.run_id}>К запуску</a>
           {payable && <button type="button" className="button button--secondary"
             disabled={busy || outdated} aria-expanded={editing} aria-label={"Сверить расход " + call.id}
             onClick={()=>setEditor(editing ? null : {registry,id:call.id})}>Сверить расход</button>}
         </div>
+        {showReceipt && <dl className="connection-call__receipt" aria-label="Сведения из ответа поставщика">
+          <div><dt>Модель в ответе</dt><dd>{receiptLabel(info.actualModel)}</dd></div>
+          <div><dt>Поставщик в ответе</dt><dd>{receiptLabel(info.actualProvider)}</dd></div>
+          <div><dt>Идентификатор запроса</dt><dd>{receiptLabel(info.requestId)}</dd></div>
+        </dl>}
         {run && (!local || (microsAsInteger(run.spentMicros) ?? 0n) > 0n) && <div className="connection-call__run">
           <span>Весь запуск · {usd(run.spentMicros)} из {usd(registry.runMicros)}</span>
           {splitSpend(run) && <small>{splitSpend(run)}</small>}

@@ -23,6 +23,24 @@ function responseKind(code:number,routerError:unknown):Kind {
   }
 }
 
+// The journal may also contain older or incomplete rows. Never interpolate
+// arbitrary strings from a saved diagnostic into the operator message.
+export function providerFailureLabel(value:unknown):string {
+  const {kind,httpStatus,code}=object(value);
+  const unknown="Не удалось проверить причину отказа";
+  if (typeof kind!=="string" || !Object.hasOwn(labels,kind)) return unknown;
+  if (httpStatus===undefined && code===undefined) {
+    if (kind==="transport") return "Соединение недоступно";
+    if (kind==="aborted") return "Вызов прерван";
+    return kind==="timeout" ? "Истекло время ожидания" : unknown;
+  }
+  if (httpStatus!==undefined && code!==undefined) return unknown;
+  const number=httpStatus===undefined ? code : httpStatus;
+  if (typeof number!=="number" || !Number.isInteger(number) || number<(httpStatus===undefined?400:300) || number>599
+    || (kind!==responseKind(number,undefined) && !(kind==="in_flight" && number===402))) return unknown;
+  return (httpStatus===undefined ? "Код поставщика " : "HTTP ")+number+" · "+labels[kind as Kind];
+}
+
 // Keep transport status and a code in a successful HTTP envelope distinct.
 // Never forward provider messages, metadata, headers or arbitrary error codes.
 export class ModelProviderError extends Error {
