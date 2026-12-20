@@ -722,6 +722,38 @@ describe("scheduler", () => {
     }
   });
 
+  it("restores a missing project for legacy files but keeps unrelated stage references out", () => {
+    const directory = fs.mkdtempSync("/tmp/agat-file-owner-");
+    temporaryDirectories.push(directory);
+    const file = directory + "/state.db";
+    const options = { seedDemo: false, artifactsDir: directory + "/files" };
+    const writer = new AgatStore(file, options);
+    let runId: string, id: string, stage: string;
+    try {
+      const node = addNode(writer, "artifact-node");
+      const run = writer.createRun({ name: "Report", input: "input", agentIds: ["editor"],
+        approvalRequired: false, resultDestination: "artifacts" });
+      runId = run.id;
+      const lease = writer.leaseNext(node)!;
+      writer.completeLease(node, lease.leaseId, "saved");
+      const result = writer.listRunArtifacts(runId).find(row => row.kind === "result")!;
+      id = String(result.id);
+      const sibling = writer.createRun({ name: "Other", input: "input", agentIds: ["editor"], approvalRequired: true });
+      stage = String(writer.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(sibling.id)!.id);
+      writer.db.prepare("UPDATE artifacts SET project_id = NULL, stage_id = NULL WHERE id = ?").run(id);
+      assert.equal(writer.getArtifactDownload(id), null);
+    } finally { writer.close(); }
+    const reader = new AgatStore(file, options);
+    stores.push(reader);
+    assert.equal(fs.readFileSync(reader.getArtifactDownload(id)!.filePath, "utf8"), "saved");
+    assert.equal(reader.listRunArtifacts(runId).find(row => row.id === id)!.stageId, null);
+    reader.db.prepare("UPDATE artifacts SET stage_id = ? WHERE id = ?").run(stage, id);
+    assert.equal(reader.getArtifactDownload(id), null);
+    assert.ok(!reader.listRunArtifacts(runId).some(row => row.id === id));
+    assert.deepEqual(reader.listRunArtifacts(runId, "other"), []);
+    assert.deepEqual(reader.getRunTrace(runId)!.artifacts, reader.getRunArtifacts(runId)!.artifacts);
+  });
+
   it("rejects artifact paths that can escape the configured store", () => {
     const store = createStore();
     assert.throws(

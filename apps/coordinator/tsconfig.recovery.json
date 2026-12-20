@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/artifact-store-postgres.integration.test.ts",
     "test/sandbox.test.ts",
     "test/managed-stdio.test.ts",
     "test/chat-run-subscriptions.test.ts",

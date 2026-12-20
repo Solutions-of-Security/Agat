@@ -81,6 +81,7 @@ import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./proces
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
 import { connectionChangeTypes, connectionEventTarget } from "./connection-audit.js";
 import { EVENT_STAGE_SCOPE, projectEventQuery } from "./project-events.js";
+import { artifactOwnership } from "./artifact-ownership.js";
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
@@ -532,6 +533,7 @@ const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.ru
 
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
+const ARTIFACT_METADATA_SELECT = ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ");
 
 class IncompatibleServerModel extends Error {}
 export class ProcessDraftConflict extends Error {}
@@ -17476,7 +17478,7 @@ export class AgatStore {
     `, [runId, project]);
     const truncated = eventRows.length > 10_000;
     const events = this.eventDtos(eventRows.slice(0, 10_000));
-    const artifacts = this.listRunArtifacts(runId);
+    const artifacts = this.listRunArtifacts(runId, project);
     const goldenEvaluation = this.goldenEvaluationForRun(runId, project);
     const decisionStageRows = this.db.prepare("SELECT id, status, attempt, lease_id, lease_expires_at, activity_json FROM stages WHERE run_id = ? ORDER BY position")
       .all(runId) as Row[];
@@ -17863,15 +17865,18 @@ export class AgatStore {
     };
   }
 
-  listRunArtifacts(runId: string): Array<Record<string, unknown>> {
-    return (this.db
-      .prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.join(", ")} FROM artifacts WHERE run_id = ? ORDER BY created_at ASC, name ASC`)
-      .all(runId) as Row[]).map((row) => this.artifactDto(row));
+  listRunArtifacts(runId: string, projectId?: string): Array<Record<string, unknown>> {
+    const params = projectId === undefined ? [runId] : [runId, normalizeProjectId(projectId)];
+    const rows = this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT} ${artifactOwnership(this.stateStoreDriver).files}
+      WHERE a.run_id = ? ${projectId === undefined ? "" : "AND r.project_id = ?"}
+      ORDER BY a.created_at ASC, a.name ASC`).all(...params) as Row[];
+    return rows.map(row => this.artifactDto(row));
   }
 
   getRunArtifacts(runId: string, projectId = "default") {
-    if (!this.db.prepare("SELECT id FROM runs WHERE id = ? AND project_id = ?").get(runId, normalizeProjectId(projectId))) return null;
-    return { artifacts: this.listRunArtifacts(runId) };
+    const project = normalizeProjectId(projectId);
+    if (!this.db.prepare("SELECT id FROM runs WHERE id = ? AND project_id = ?").get(runId, project)) return null;
+    return { artifacts: this.listRunArtifacts(runId, project) };
   }
 
   private legacyBusinessReportReceipt(row: Row): Record<string, unknown> | null {
@@ -17902,9 +17907,9 @@ export class AgatStore {
   }
 
   private businessReportArtifactSource(artifactId: string, projectId: string, lock = false): Row | undefined {
-    const row = this.db.prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")}, r.status AS run_status, r.artifact_path
-      FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE a.id = ? AND r.project_id = ? AND a.project_id = ?
-      ${lock && this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF a" : ""}`).get(artifactId, projectId, projectId) as Row | undefined;
+    const row = this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT}, r.status AS run_status, r.artifact_path
+      ${artifactOwnership(this.stateStoreDriver).reports} WHERE a.id = ? AND r.project_id = ?
+      ${lock && this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF a" : ""}`).get(artifactId, projectId) as Row | undefined;
     if (!row) return undefined;
     if (row.run_status !== "completed" || row.storage_state !== "ready" || row.deleted_at || row.kind !== "process_artifact" || !row.stage_id) {
       throw new BusinessReportOfficeError("report_not_ready", "Действие доступно для сохранённого проверенного отчёта завершённого запуска", 409);
@@ -17923,8 +17928,8 @@ export class AgatStore {
 
   getBusinessReportDecisions(artifactId: string, projectId = "default", beforeRevision: number | null = null) {
     const project = this.requireProject(projectId);
-    const source = this.db.prepare(`SELECT a.sha256, a.storage_state, a.deleted_at FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.id = ? AND a.project_id = ? AND r.project_id = ?`).get(artifactId, project, project) as Row | undefined;
+    const source = this.db.prepare(`SELECT a.sha256, a.storage_state, a.deleted_at ${artifactOwnership(this.stateStoreDriver).reports}
+      WHERE a.id = ? AND r.project_id = ?`).get(artifactId, project) as Row | undefined;
     if (!source) return null;
     if (beforeRevision !== null && (!Number.isInteger(beforeRevision) || beforeRevision < 1 || beforeRevision > BUSINESS_REPORT_DECISION_LIMIT + 1)) {
       throw new BusinessReportDecisionError("invalid_cursor", "Некорректная ревизия истории");
@@ -17949,8 +17954,9 @@ export class AgatStore {
   getBusinessReportReworkTask(taskId: string, projectId = "default") {
     const project = this.requireProject(projectId);
     const row = this.db.prepare(`SELECT d.*, t.id AS task_id, a.storage_state, a.deleted_at, a.sha256 AS current_sha256
-      FROM business_report_rework_tasks t JOIN business_report_decisions d ON d.id = t.decision_id
-      JOIN artifacts a ON a.id = d.artifact_id JOIN runs r ON r.id = d.run_id
+      ${artifactOwnership(this.stateStoreDriver).reports}
+      JOIN business_report_decisions d ON d.artifact_id = a.id AND d.run_id = a.run_id AND d.artifact_sha256 = a.sha256
+      JOIN business_report_rework_tasks t ON d.id = t.decision_id
       WHERE t.id = ? AND t.project_id = ? AND d.project_id = ? AND r.project_id = ?`)
       .get(taskId, project, project, project) as Row | undefined;
     if (!row) return null;
@@ -17975,6 +17981,8 @@ export class AgatStore {
         if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
           throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
         }
+        if (!this.db.prepare(`SELECT 1 ${artifactOwnership(this.stateStoreDriver).reports}
+          WHERE a.id = ? AND r.project_id = ?`).get(artifactId, project)) return null;
         return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
       }
       return null;
@@ -18174,9 +18182,16 @@ export class AgatStore {
     if (!source) return null;
     if (source.sha256 !== input.expectedSha256) throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился. Обновите список артефактов", 409);
     const exportKey = sha256Text(JSON.stringify({ artifactId, sha256: source.sha256, format, origin, renderer: BUSINESS_REPORT_OFFICE_RENDERER_SHA256 }));
-    const cached = () => this.db.prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.join(", ")} FROM artifacts WHERE export_key = ? AND project_id = ?`).get(exportKey, project) as Row | undefined;
+    // A mismatched row still occupies the unique export key. Return an
+    // unavailable result instead of rendering or uploading a duplicate.
+    const cached = () => this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT} FROM artifacts occupied
+      LEFT JOIN artifacts a ON a.id = occupied.id AND a.project_id = ?
+      WHERE occupied.export_key = ?`).get(project, exportKey) as Row | undefined;
     const available = (row: Row) => {
-      if (row.storage_state !== "ready" || row.deleted_at || !this.getArtifactDownload(String(row.id), project)) throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+      if (row.source_artifact_id !== source.id || row.run_id !== source.run_id || row.stage_id !== source.stage_id
+        || row.storage_state !== "ready" || row.deleted_at || !this.getArtifactDownload(String(row.id), project)) {
+        throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+      }
       return { artifact: this.artifactDto(row), created: false };
     };
     const existing = cached(); if (existing) return available(existing);
@@ -18187,7 +18202,9 @@ export class AgatStore {
     const rendered = await renderBusinessReportOffice({ format, markdown, canonicalSha256: input.expectedSha256, canonicalArtifactId: artifactId, origin, createdAt: String(source.created_at) });
     return this.transaction(() => {
       const current = this.businessReportArtifactSource(artifactId, project, true);
-      if (!current || current.sha256 !== input.expectedSha256) throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился во время экспорта", 409);
+      if (!current || current.sha256 !== input.expectedSha256 || current.run_id !== source.run_id || current.stage_id !== source.stage_id) {
+        throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился во время экспорта", 409);
+      }
       const prior = cached(); if (prior) return available(prior);
       // Preserve an exact historical receipt recovered from the original stage and audit event.
       this.db.prepare("UPDATE artifacts SET rendering_json = ? WHERE id = ? AND rendering_json IS NULL").run(String(current.rendering_json), artifactId);
@@ -18212,7 +18229,7 @@ export class AgatStore {
     const size = Number(row.size_bytes);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Некорректный размер артефакта");
     const read = this.db.prepare(`
-      SELECT substr(a.content_blob, ?, ?) AS chunk FROM artifacts a JOIN runs r ON r.id = a.run_id
+      SELECT substr(a.content_blob, ?, ?) AS chunk ${artifactOwnership(this.stateStoreDriver).files}
       WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 'postgresql'
         AND a.storage_state = 'ready' AND a.sha256 = ? AND a.size_bytes = ?
     `);
@@ -18231,9 +18248,9 @@ export class AgatStore {
 
   getArtifactDownload(artifactId: string, projectId = "default"): { artifact: Record<string, unknown>; filePath: string } | null {
     const row = this.db.prepare(`
-      SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")},
+      SELECT ${ARTIFACT_METADATA_SELECT},
              a.object_bucket, a.object_key, a.object_version_id, r.project_id AS run_project_id
-      FROM artifacts a JOIN runs r ON r.id = a.run_id
+      ${artifactOwnership(this.stateStoreDriver).files}
       WHERE a.id = ? AND r.project_id = ?
     `).get(artifactId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || row.storage_state !== "ready") return null;
@@ -21554,6 +21571,7 @@ export class AgatStore {
     let objectVersionId: string | null = null;
     let retentionUntil: string | null = null;
     let local: {file: string; temporary: string} | undefined;
+    let uploadExport: (() => string | null) | undefined;
 
     if (this.artifactStoreDriver === "s3") {
       if (!this.artifactObjectStore) throw new Error("S3 Artifact Store недоступен");
@@ -21565,16 +21583,18 @@ export class AgatStore {
         sha256,
       );
       retentionUntil = new Date(Date.parse(createdAt) + this.artifactRetentionDays * 86_400_000).toISOString();
-      const stored = this.artifactObjectStore.put({
+      const objectStore = this.artifactObjectStore;
+      const input = {
         key: objectKey,
         body: buffer,
         mediaType,
         sha256,
         projectHash: sha256Text(String(artifactRun.project_id)),
         ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
-      });
+      };
       objectBucket = this.artifactObjectBucket;
-      objectVersionId = stored.versionId;
+      if (exportKey === null) objectVersionId = objectStore.put(input).versionId;
+      else uploadExport = () => objectStore.put(input).versionId;
       contentBlob = null;
     } else {
       fs.mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });
@@ -21602,7 +21622,9 @@ export class AgatStore {
 
     this.transaction(() => {
       try {
-        if (local) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
+        // The tenant may not see an occupied global export key. Claim its
+        // unique row before publishing a local file or uploading an object.
+        if (local && exportKey === null) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
         const inserted = this.db.prepare(`
             INSERT INTO artifacts(
               id, run_id, stage_id, name, kind, media_type, relative_path,
@@ -21610,6 +21632,7 @@ export class AgatStore {
               object_bucket, object_key, object_version_id, retention_until,
               legal_hold, deleted_at, last_storage_error, project_id, created_at, rendering_json, source_artifact_id, export_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, ?)
+            ${exportKey === null ? "" : "ON CONFLICT DO NOTHING"}
           `).run(
             artifactId,
             String(stage.run_id),
@@ -21632,7 +21655,17 @@ export class AgatStore {
             sourceArtifactId,
             exportKey,
           );
-        if (Number(inserted.changes) !== 1) throw new Error("Метаданные артефакта не записаны");
+        if (Number(inserted.changes) !== 1) {
+          if (exportKey !== null) throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+          throw new Error("Метаданные артефакта не записаны");
+        }
+        if (local && exportKey !== null) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
+        if (uploadExport && exportKey !== null) {
+          const version = uploadExport();
+          const updated = this.db.prepare(`UPDATE artifacts SET object_version_id = ?
+            WHERE id = ? AND export_key = ? AND storage_backend = 's3'`).run(version, artifactId, exportKey);
+          if (Number(updated.changes) !== 1) throw new Error("Версия объекта экспорта не сохранена");
+        }
         this.addEvent(
           String(stage.run_id),
           stage.id === null || stage.id === undefined ? null : String(stage.id),

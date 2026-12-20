@@ -6817,6 +6817,21 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal((await post(0, "pdf", foreign)).status, 404);
       assert.equal(first.listRunArtifacts(runId).filter(row => row.kind === "business_report_export").length, 2);
       assert.equal(first.listEvents(0, 1000, project).filter(event => event.type === "business.report.exported").length, 2);
+      const exportedId = String(exported.id);
+      const change = first.db.prepare("UPDATE artifacts SET project_id = ?, rendering_json = ? WHERE id = ?");
+      const metadata = exported.rendering as Record<string, unknown>;
+      try {
+        change.run(foreign, JSON.stringify(metadata), exportedId);
+        assert.equal((await post(1)).status, 503);
+        for (const bad of ["{", null, "{}", JSON.stringify({ ...metadata, sourceSha256: "0".repeat(64) }),
+          `{"sourceSha256":null,${JSON.stringify(metadata).slice(1)}`]) {
+          change.run(project, bad, exportedId);
+          assert.equal((await post(0)).status, 503);
+          assert.equal(first.getArtifactDownload(exportedId, project), null);
+          assert.ok(!first.listRunArtifacts(runId).some(row => row.id === exportedId));
+        }
+      } finally { change.run(project, JSON.stringify(metadata), exportedId); }
+      assert.equal((await post(1)).status, 200);
       enterPostgresTenantScope(foreign);
       assert.equal(first.db.prepare("SELECT rendering_json, content_blob FROM artifacts WHERE run_id = ?").all(runId).length, 0);
       assert.equal(first.db.prepare("UPDATE artifacts SET rendering_json = rendering_json WHERE run_id = ?").run(runId).changes, 0);
@@ -6888,6 +6903,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         expectedRevision: index === 0 ? 2 : 0, decision: "accepted" }, report)));
       assert.deepEqual(acrossArtifacts.map(response => response.status).sort(), [201, 409], (await Promise.all(acrossArtifacts.map(response => response.text()))).join("\n"));
       assert.equal((await post(1, input, reports[0], foreign)).status, 404);
+      const original = reports[0]!, other = reports[1]!;
+      const rebind = first.db.prepare("UPDATE artifacts SET run_id = ?, stage_id = ? WHERE id = ?");
+      try {
+        rebind.run(other.runId, String(other.canonical.stageId), String(original.canonical.id));
+        runWithPostgresSystemScope(() => {
+          enterPostgresTenantScope(project);
+          assert.equal(first.getBusinessReportDecisions(String(original.canonical.id), project), null);
+          assert.equal(first.getBusinessReportReworkTask(receipts[0]!.reworkTask.id, project), null);
+        });
+      } finally { rebind.run(original.runId, String(original.canonical.stageId), String(original.canonical.id)); }
+      assert.ok(first.getBusinessReportDecisions(String(original.canonical.id), project)!.sourceReady);
       const task = `http://127.0.0.1:${children[1]!.port}/api/v1/report-rework-tasks/${receipts[0]!.reworkTask.id}`;
       assert.equal((await fetch(task, { headers: headers(foreign) })).status, 404);
       assert.equal(first.listEvents(0, 1000, project).filter(event => event.type === "business.report.decision.recorded").length, 3);
@@ -10591,6 +10617,31 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.ok(download);
       assert.equal(download.filePath.startsWith(secondArtifacts), true);
       assert.equal(fs.readFileSync(download.filePath, "utf8").length > 0, true);
+      const stage = first.db.prepare("SELECT stage_id FROM artifacts WHERE id = ?").get(artifact.id)!.stage_id;
+      assert.ok(stage === null || typeof stage === "string");
+      const adjacent = String(first.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(secondRun.id)!.id);
+      const update = first.db.prepare("UPDATE artifacts SET project_id = ?, stage_id = ? WHERE id = ?");
+      const hidden = () => {
+        const list = second.getRunArtifacts(firstRun.id, projectId)!.artifacts;
+        assert.ok(list.length > 0 && list.every(row => row.id !== artifact.id));
+        assert.deepEqual(second.getRunTrace(firstRun.id, projectId)!.artifacts, list);
+        assert.equal(second.getArtifactDownload(artifact.id, projectId), null);
+      };
+      try {
+        for (const [owner, stageId] of [[foreignProjectId, stage], [projectId, adjacent]] as const) {
+          update.run(owner, stageId, artifact.id);
+          hidden();
+          runWithPostgresSystemScope(() => { enterPostgresTenantScope(projectId); hidden(); });
+          assert.equal(second.getArtifactDownload(artifact.id, foreignProjectId), null);
+        }
+      } finally { update.run(projectId, stage, artifact.id); }
+      fs.unlinkSync(download.filePath);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(projectId);
+        const restored = second.getArtifactDownload(artifact.id, projectId)!;
+        assert.equal(restored.filePath, download.filePath);
+        assert.ok(fs.readFileSync(restored.filePath).length > 0);
+      });
 
       const snapshot = first.getFleetSnapshot(projectId);
       assert.equal((snapshot.cell as Record<string, unknown>).haReady, true);

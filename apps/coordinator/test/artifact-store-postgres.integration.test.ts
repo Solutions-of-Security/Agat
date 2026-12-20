@@ -10,11 +10,13 @@ import {
   CreateBucketCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectVersionsCommand,
   PutBucketVersioningCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 
 import { AgatStore } from "../src/database.js";
+import { BusinessReportOfficeError } from "../src/business-report-office-document.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { enterPostgresTenantScope, runWithPostgresSystemScope } from "../src/postgres-database.js";
 import { completedOfficeReport } from "./business-report-office-fixtures.js";
@@ -180,6 +182,24 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
           const metadata = first.db.prepare("SELECT storage_backend, object_version_id, content_blob, rendering_json FROM artifacts WHERE id = ?").get(String(exported.artifact.id))!;
           assert.equal(metadata.storage_backend, "s3"); assert.equal(metadata.content_blob, null);
           assert.ok(metadata.object_version_id); assert.equal(JSON.parse(String(metadata.rendering_json)).sourceArtifactId, office.canonical.id);
+          const versions = async () => {
+            const page = await s3.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: "agat-test/objects/" }));
+            assert.ok(!page.IsTruncated && page.Versions?.length);
+            return page.Versions.map(row => [row.Key, row.VersionId]);
+          };
+          const before = await versions();
+          const move = first.db.prepare("UPDATE artifacts SET run_id = ? WHERE id = ?");
+          try {
+            move.run(legacy.runId, String(exported.artifact.id));
+            await runWithPostgresSystemScope(async () => {
+              enterPostgresTenantScope(officeProject);
+              assert.equal(second.db.prepare("SELECT id FROM artifacts WHERE id = ?").get(String(exported.artifact.id)), undefined);
+              await assert.rejects(second.exportBusinessReportArtifact(String(office.canonical.id), input, officeProject),
+                (error: unknown) => error instanceof BusinessReportOfficeError && error.code === "export_unavailable" && error.status === 503);
+            });
+            assert.deepEqual(await versions(), before);
+          } finally { move.run(office.runId, String(exported.artifact.id)); }
+          assert.equal((await second.exportBusinessReportArtifact(String(office.canonical.id), input, officeProject))!.created, false);
         }
       } finally { runWithPostgresSystemScope(() => first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(office.worker.id)); }
       const officeFiles = first.listRunArtifacts(office.runId).length;
