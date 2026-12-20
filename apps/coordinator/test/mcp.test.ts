@@ -1500,6 +1500,74 @@ describe("MCP gateway and risk policy", () => {
     assert.deepEqual(store.getMcpServerConnection(id)!.catalog.map(({ name }) => name), ["new_search"]);
   });
 
+  it("keeps an inherited expiry until the editor explicitly clears it", t => {
+    const now = Date.parse("2032-02-29T08:59:59Z");
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store } = setup();
+    const key = { name: "Clock", type: "api_key" as const, data: { apiKey: "local" } };
+    const id = String(store.createCredential({ ...key,
+      scope: { kind: "mcp", serverNamespaces: ["time"], risks: ["read"],
+        expiresAt: "2032-02-29T12:00:00+03:00", allowCatalog: false } }).id);
+    const scope = () => store.listCredentials()[0]!.scope as { expiresAt: string | null; risks: string[]; allowCatalog: boolean };
+    t.mock.timers.tick(1_000);
+    store.updateCredential(id, key);
+    assert.equal(scope().expiresAt, "2032-02-29T09:00:00.000Z");
+    store.updateCredential(id, { ...key, scope: { kind: "mcp", toolPatterns: ["time"] } });
+    assert.equal(scope().expiresAt, "2032-02-29T09:00:00.000Z");
+    store.updateCredential(id, { ...key, scope: { kind: "mcp", expiresAt: null } });
+    assert.equal(scope().expiresAt, null);
+    assert.deepEqual(scope().risks, ["read"]);
+    assert.equal(scope().allowCatalog, false);
+  });
+
+  it("rolls back a nested credential edit and catalog invalidation after an audit error", async () => {
+    const { store, gateway, upstream } = setup();
+    upstream.tools = [readTool()];
+    const key = { name: "Contacts", type: "api_key" as const, data: { apiKey: "fixture" } };
+    const credentialId = String(store.createCredential(key).id);
+    const id = String((await gateway.createServer({ name: "Contacts", namespace: "contacts",
+      endpoint: "https://contacts.invalid", credentialId }, "default")).id);
+    const prior = store.getMcpServerConnection(id)!;
+    assert.equal(prior.catalog.length, 1);
+    store.db.exec(`CREATE TRIGGER stop_audit BEFORE INSERT ON events WHEN NEW.type = 'credential.updated'
+      BEGIN SELECT RAISE(ABORT, 'synthetic audit error'); END`);
+    assert.throws(() => store.atomic(() => {
+      assert.throws(() => store.updateCredential(credentialId, { ...key, data: { apiKey: "replacement" } }),
+        /synthetic audit error/);
+    }), /synthetic audit error/);
+    assert.deepEqual(store.getMcpServerConnection(id), prior);
+  });
+
+  it("requires a fresh HTTP catalog and lease after repairing a credential", async () => {
+    const { store, gateway, upstream } = setup();
+    upstream.tools = [readTool()];
+    const key = { name: "Contacts", type: "api_key" as const, data: { apiKey: "test-key" },
+      scope: { kind: "mcp" as const, serverNamespaces: ["crm"], risks: ["read" as const],
+        allowCatalog: true, toolPatterns: ["find*"], expiresAt: null } };
+    const credentialId = String(store.createCredential(key).id);
+    const server = await gateway.createServer({ name: "Contacts", namespace: "crm", endpoint: "https://crm.invalid",
+      defaultPolicy: "auto", trustAnnotations: true, credentialId }, "default");
+    const id = String(server.id);
+    for (const column of ["scope_json", "secret_blob"]) {
+      const { nodeId, lease } = addWorkerAndLease(store);
+      assert.ok(store.resolveMcpLeaseTool(nodeId, lease.leaseId, "crm__find_customer"));
+      const prior = store.getMcpServerConnection(id)!;
+      const expectedUpdatedAt = String(prior.credential!.updatedAt);
+      store.db.prepare(`UPDATE credentials SET ${column} = ? WHERE id = ?`).run("damaged", credentialId);
+      assert.equal(store.getMcpServerConnection(id)!.credentialUnavailable, true);
+      assert.throws(() => store.updateCredential(credentialId, key), /Реквизиты изменились/);
+      store.updateCredential(credentialId, { ...key, expectedUpdatedAt });
+      assert.throws(() => store.saveMcpCatalog(id, prior.catalog, 60_000, "private", prior), /изменён/);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      assert.ok(store.dueMcpServerIds().includes(id));
+      await gateway.syncServer(id);
+      assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+      assert.equal(store.resolveMcpLeaseTool(nodeId, lease.leaseId, "crm__find_customer"), null);
+      store.cancelRun(lease.run.id);
+    }
+    assert.equal(addWorkerAndLease(store).lease.mcpTools[0]?.publicName, "crm__find_customer");
+  });
+
   it("invalidates a catalog and in-flight sync on credential rotation but preserves it on rename", async () => {
     const { store, gateway, upstream } = setup();
     upstream.tools = [readTool()];
@@ -3044,6 +3112,9 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(server.transport, "wasi");
     assert.equal(JSON.stringify(server).includes(moduleBase64), false);
     assert.equal(JSON.stringify(server).includes("wasi-scoped-secret"), false);
+    assert.throws(() => store.updateCredential(String(credential.id), {
+      name: "WASI", type: "api_key", data: { apiKey: "replacement" }, scope: { kind: "project" },
+    }), /только credentials со scope kind=mcp/);
     const persisted = store.db.prepare("SELECT sandbox_blob, sandbox_summary_json FROM mcp_servers WHERE id = ?")
       .get(String(server.id)) as { sandbox_blob: string; sandbox_summary_json: string };
     assert.equal(persisted.sandbox_blob.includes(moduleBase64), false);

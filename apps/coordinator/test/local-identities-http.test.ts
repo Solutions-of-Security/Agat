@@ -51,6 +51,73 @@ async function setup() {
   return { directory, store, identities, server, shutdown, runtime, base, api, principals, keys, owner, issue, agents, gateway, effects: () => effects };
 }
 
+test("scoped credential edits preserve omitted restrictions and require an explicit repair on the current version", async () => fixture(async f => {
+  const token = f.keys[0]!.token;
+  const key = { name: "Fixture", type: "api_key", data: { apiKey: "fixture-key-1" } };
+  const scope = { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["lookup_*"], risks: ["read"],
+    allowCatalog: false, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const create = await f.api("/credentials", token, "alpha", "POST", { ...key, scope });
+  assert.equal(create.status, 201);
+  const first = await create.json();
+  const path = "/credentials/" + first.id;
+  const patch = (extra: Record<string, unknown>) => f.api(path, token, "alpha", "PATCH",
+    { ...key, data: { apiKey: "fixture-key-2" }, ...extra });
+  const settings = async () => {
+    const response = await f.api("/credentials", token, "alpha");
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.doesNotMatch(text, /fixture-key-|damaged-text/);
+    return JSON.parse(text).credentials.find((item: {id: string}) => item.id === first.id);
+  };
+  for (const invalid of [null, [], {}, { kind: "project", expiresAt: scope.expiresAt },
+    { kind: "mcp", risks: false }, { kind: "mcp", allowCatalog: "no" },
+    { kind: "mcp", toolPatterns: null }, { kind: "mcp", toolPattern: ["other"] },
+    { kind: "mcp", expiresAt: "" }, { kind: "mcp", expiresAt: "2099-02-29T12:00:00Z" },
+    { kind: "mcp", expiresAt: "9999-12-31T23:59:59-01:00" },
+    { kind: "mcp", expiresAt: "2099-01-01T09:00" }]) {
+    assert.equal((await patch({ scope: invalid })).status, 400, JSON.stringify(invalid));
+  }
+  for (const method of ["POST", "PATCH"]) {
+    const result = await fetch(f.base + (method === "POST" ? "/credentials" : path), {
+      method, headers: { authorization: "Bearer " + token, "x-agat-project-id": "alpha", "content-type": "application/json" },
+      body: JSON.stringify({ ...key, name: "Duplicate", scope })
+        .replace('"allowCatalog":false', '"allowCatalog":false,"allowCatal\\u006fg":true'),
+    });
+    assert.equal(result.status, 400);
+    assert.match(await result.text(), /Некорректный JSON/);
+  }
+  assert.deepEqual(await settings(), first);
+  const edited = await patch({ expectedUpdatedAt: first.updatedAt, scope: { kind: "mcp", toolPatterns: ["get"] } });
+  assert.equal(edited.status, 200);
+  const current = await edited.json();
+  assert.deepEqual(current.scope, { ...scope, toolPatterns: ["get"] });
+  assert.notEqual(current.updatedAt, first.updatedAt);
+  const stale = await patch({ expectedUpdatedAt: first.updatedAt, scope: { kind: "project" } });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, "CREDENTIAL_REVISION_CONFLICT");
+  assert.deepEqual(await settings(), current);
+  f.store.db.prepare("UPDATE credentials SET scope_json = ? WHERE id = ?")
+    .run('{"kind":"project","damaged-text":true}', first.id);
+  const broken = await settings();
+  assert.equal(broken.invalidScope, true);
+  assert.equal(broken.scope.kind, "mcp");
+  assert.equal(broken.scope.allowCatalog, false);
+  assert.deepEqual(broken.scope.serverNamespaces, []);
+  assert.deepEqual(broken.scope.risks, []);
+  assert.equal((await patch({ scope })).status, 409);
+  assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt, expectedInvalidScope: false, scope })).status, 409);
+  assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt })).status, 400);
+  assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt,
+    scope: { kind: "mcp", serverNamespaces: ["crm"] } })).status, 400);
+  assert.deepEqual(await settings(), broken);
+  const restored = await patch({ expectedUpdatedAt: broken.updatedAt, expectedInvalidScope: true, scope });
+  assert.equal(restored.status, 200);
+  assert.equal((await settings()).invalidScope, undefined);
+  assert.equal((await patch({ expectedUpdatedAt: (await settings()).updatedAt, expectedInvalidScope: true, scope })).status, 409);
+  assert.deepEqual((await settings()).scope, scope);
+  assert.equal((await patch({ expectedUpdatedAt: broken.updatedAt, scope })).status, 409);
+}));
+
 test("SQLite lite isolates two users/projects across runs, history, artifacts, credentials, approvals and bindings", async () => fixture(async f => {
   assert.equal((await f.api("/overview")).status, 401);
   assert.equal((await f.api("/overview", undefined, "alpha", "GET", undefined, { "x-agat-admin-token": "unused-legacy-token" })).status, 401);

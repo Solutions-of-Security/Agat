@@ -283,6 +283,45 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
   return parseResponse<T>(response);
 }
 
+type UpdatedCredential = CreateCredentialRequest & { expectedUpdatedAt: string; expectedInvalidScope: boolean };
+
+function savedCredentialMatches(saved: CredentialSummary, payload: CreateCredentialRequest | UpdatedCredential, id?: string) {
+  if (typeof saved?.id !== "string" || !saved.id || saved.invalidScope || !saved.scope
+    || typeof saved.updatedAt !== "string" || !Number.isFinite(Date.parse(saved.updatedAt))
+    || saved.name !== payload.name.trim() || saved.type !== payload.type) return false;
+  if (id && (saved.id !== id || !("expectedUpdatedAt" in payload)
+    || !(Date.parse(saved.updatedAt) > Date.parse(payload.expectedUpdatedAt)))) return false;
+  const exact = (received: string[], sent: string[]) => {
+    const expected = new Set(sent);
+    return Array.isArray(received) && received.length === expected.size && received.every(item => expected.delete(item));
+  };
+  const { scope } = payload;
+  return exact(saved.fields, Object.keys(payload.data)) && saved.scope.kind === scope.kind
+    && saved.scope.allowCatalog === scope.allowCatalog && saved.scope.expiresAt === scope.expiresAt
+    && exact(saved.scope.serverNamespaces, scope.serverNamespaces.map(value => value.toLowerCase()))
+    && exact(saved.scope.toolPatterns, scope.toolPatterns) && exact(saved.scope.risks, scope.risks);
+}
+
+async function credentialResponse<T>(response: Response) {
+  if (response.status === 403 && localAuthEnabled()) expireLocalSession();
+  return parseResponse<T>(response);
+}
+
+async function saveCredential(path: string, payload: CreateCredentialRequest | UpdatedCredential, signal: AbortSignal, id?: string) {
+  const checkContext = connectionContext(signal);
+  const response = await authorizedFetch(path, {
+    method: id ? "PATCH" : "POST", body: JSON.stringify(payload), signal, checkContext,
+    redirect: "error", cache: "no-store", attemptTimeoutMs: 15_000,
+  }, false);
+  const saved = await credentialResponse<CredentialSummary>(response);
+  checkContext();
+  if (response.status !== (id ? 200 : 201) || response.headers.has("content-range")
+    || !savedCredentialMatches(saved, payload, id)) {
+    throw new Error("Не удалось подтвердить сохранение реквизитов.");
+  }
+  return saved;
+}
+
 function sessionReadHeaders(): Record<string,string> {
   const token = localAuthEnabled() && csrfToken();
   return token ? {"x-agat-csrf-token":token} : {};
@@ -911,19 +950,27 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  credentials: () => request<{ credentials: CredentialSummary[] }>("/credentials"),
-  createCredential: (payload: CreateCredentialRequest) =>
-    request<CredentialSummary>("/credentials", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  updateCredential: (credentialId: string, payload: CreateCredentialRequest) =>
-    request<CredentialSummary>(`/credentials/${encodeURIComponent(credentialId)}`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    }),
-  deleteCredential: (credentialId: string) =>
-    request<void>(`/credentials/${encodeURIComponent(credentialId)}`, { method: "DELETE" }),
+  credentials: async (signal?: AbortSignal, interactive = false) => {
+    const checkContext = connectionContext(signal);
+    if (localAuthEnabled() && !csrfToken()) throw new ApiError(401, "Нет активного сеанса.");
+    const response = await authorizedFetch("/credentials", {
+      signal, headers: sessionReadHeaders(), checkContext, cache: "no-store", redirect: "error", attemptTimeoutMs: 15_000,
+    }, interactive);
+    const result = await credentialResponse<{ credentials: CredentialSummary[] }>(response);
+    checkContext();
+    if (response.status !== 200 || response.headers.has("content-range") || !Array.isArray(result?.credentials)) {
+      throw new Error("Не удалось подтвердить список реквизитов.");
+    }
+    return result;
+  },
+  createCredential: (payload: CreateCredentialRequest, signal: AbortSignal) =>
+    saveCredential("/credentials", payload, signal),
+  updateCredential: (credentialId: string, payload: UpdatedCredential, signal: AbortSignal) =>
+    saveCredential(`/credentials/${encodeURIComponent(credentialId)}`, payload, signal, credentialId),
+  deleteCredential: (credentialId: string, signal: AbortSignal) =>
+    authorizedFetch(`/credentials/${encodeURIComponent(credentialId)}`, {
+      method: "DELETE", signal, checkContext: connectionContext(signal), redirect: "error", attemptTimeoutMs: 15_000,
+    }, false).then(credentialResponse<void>),
   remoteWipeNode: (nodeId: string, reason: string) =>
     request<EdgeControlCommand>(`/nodes/${encodeURIComponent(nodeId)}/remote-wipe`, {
       method: "POST",

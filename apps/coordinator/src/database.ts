@@ -173,6 +173,7 @@ import type {
   SpecialistExecutionSnapshot,
   ToolLoopAgentRuntimeConfig,
   CreateCredentialInput,
+  UpdateCredentialInput,
   CredentialScope,
   CreateAgentInput,
   CreateA2AEndpointInput,
@@ -1381,14 +1382,20 @@ function parseJudgeOutput(value: string): Record<string, unknown> | null {
   return null;
 }
 
+const credentialScopeFields = ["kind", "serverNamespaces", "toolPatterns", "risks", "allowCatalog", "expiresAt"] as const;
+
 function normalizeCredentialScope(
   value: CreateCredentialInput["scope"] | undefined,
   fallback?: CredentialScope,
   allowExpired = false,
 ): CredentialScope {
   if (value === undefined && fallback) return fallback;
-  if (!value || value.kind === undefined || value.kind === "project") {
-    return {
+  if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value)
+    || Object.keys(value).some(key => !(credentialScopeFields as readonly string[]).includes(key)))) {
+    throw new Error("Некорректная область действия credentials");
+  }
+  if (value === undefined || value.kind === "project") {
+    const project: CredentialScope = {
       kind: "project",
       serverNamespaces: [],
       toolPatterns: [],
@@ -1396,42 +1403,68 @@ function normalizeCredentialScope(
       allowCatalog: true,
       expiresAt: null,
     };
+    if (value && credentialScopeFields.some(key => value[key] !== undefined && !isDeepStrictEqual(value[key], project[key]))) {
+      throw new Error("Для ограничения области действия credentials выберите MCP");
+    }
+    return project;
   }
   if (value.kind !== "mcp") throw new Error("Неизвестный scope credentials");
-  const namespaces = Array.isArray(value.serverNamespaces)
-    ? [...new Set(value.serverNamespaces.map((item) => typeof item === "string" ? item.trim().toLowerCase() : ""))]
+  if ((value.toolPatterns !== undefined && !Array.isArray(value.toolPatterns))
+    || (value.risks !== undefined && !Array.isArray(value.risks))
+    || (value.allowCatalog !== undefined && typeof value.allowCatalog !== "boolean")) {
+    throw new Error("Некорректные ограничения MCP scope");
+  }
+  // PATCH may omit individual restrictions. Never widen an existing MCP
+  // grant because a field was absent from the submitted scope.
+  const prior = fallback?.kind === "mcp" ? fallback : undefined;
+  const source = {
+    serverNamespaces: value.serverNamespaces === undefined ? prior?.serverNamespaces : value.serverNamespaces,
+    toolPatterns: value.toolPatterns ?? prior?.toolPatterns,
+    risks: value.risks ?? prior?.risks,
+    allowCatalog: value.allowCatalog ?? prior?.allowCatalog,
+    expiresAt: value.expiresAt === undefined ? prior?.expiresAt : value.expiresAt,
+  };
+  const namespaces = Array.isArray(source.serverNamespaces)
+    ? [...new Set(source.serverNamespaces.map((item) => typeof item === "string" ? item.trim().toLowerCase() : ""))]
     : [];
   if (namespaces.length === 0 || namespaces.length > 50
     || namespaces.some((item) => !/^[a-z][a-z0-9_]{0,23}$/.test(item))) {
     throw new Error("MCP scope требует от 1 до 50 точных server namespaces");
   }
-  const toolPatterns = Array.isArray(value.toolPatterns)
-    ? [...new Set(value.toolPatterns.map((item) => typeof item === "string" ? item.trim() : ""))]
+  const toolPatterns = Array.isArray(source.toolPatterns)
+    ? [...new Set(source.toolPatterns.map((item) => typeof item === "string" ? item.trim() : ""))]
     : ["*"];
   if (toolPatterns.length === 0 || toolPatterns.length > 100
     || toolPatterns.some((item) => !/^[A-Za-z0-9_.*?-]{1,256}$/.test(item))) {
     throw new Error("MCP scope toolPatterns содержит недопустимый шаблон");
   }
-  const risks: McpToolRisk[] = Array.isArray(value.risks)
-    ? [...new Set(value.risks)]
+  const risks: McpToolRisk[] = Array.isArray(source.risks)
+    ? [...new Set(source.risks)]
     : ["read", "write", "destructive", "unknown"];
   if (risks.length === 0 || risks.some((risk) => !(["read", "write", "destructive", "unknown"] as const).includes(risk))) {
     throw new Error("MCP scope risks содержит недопустимый класс риска");
   }
   let expiresAt: string | null = null;
-  if (value.expiresAt !== undefined && value.expiresAt !== null && value.expiresAt !== "") {
-    if (typeof value.expiresAt !== "string" || !Number.isFinite(Date.parse(value.expiresAt))) {
-      throw new Error("MCP scope expiresAt должен быть ISO timestamp");
+  if (source.expiresAt !== undefined && source.expiresAt !== null) {
+    const instant = source.expiresAt;
+    const day = typeof instant === "string"
+      ? /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(instant)?.[1]
+      : undefined;
+    if (!day || !Number.isFinite(Date.parse(instant))
+      || new Date(day + "T00:00:00Z").toISOString().slice(0, 10) !== day) {
+      throw new Error("MCP scope expiresAt требует корректную дату и время с часовым поясом");
     }
-    expiresAt = new Date(value.expiresAt).toISOString();
-    if (!allowExpired && expiresAt <= nowIso()) throw new Error("MCP scope expiresAt должен быть в будущем");
+    expiresAt = new Date(instant).toISOString();
+    // An offset can move a four-digit local year outside the stored format.
+    if (expiresAt.length !== 24) throw new Error("MCP scope expiresAt: год UTC вне диапазона 0000–9999");
+    if (!allowExpired && value.expiresAt !== undefined && Date.parse(expiresAt) <= Date.now()) throw new Error("MCP scope expiresAt должен быть в будущем");
   }
   return {
     kind: "mcp",
     serverNamespaces: namespaces.sort(),
     toolPatterns: toolPatterns.sort(),
     risks: risks as McpToolRisk[],
-    allowCatalog: value.allowCatalog !== false,
+    allowCatalog: source.allowCatalog !== false,
     expiresAt,
   };
 }
@@ -1446,6 +1479,24 @@ function storedCredentialScope(raw: unknown): CredentialScope | null {
     return isDeepStrictEqual(value, normalized) ? normalized : null;
   } catch {
     return null;
+  }
+}
+
+// Keep an unreadable entry visible for repair but exclude it from the
+// project picker and every MCP namespace. Do not expose the damaged JSON.
+function credentialScopeSummary(raw: unknown) {
+  const scope = storedCredentialScope(raw);
+  if (scope) return { scope };
+  return {
+    invalidScope: true,
+    scope: { kind: "mcp", serverNamespaces: [], toolPatterns: [], risks: [],
+      allowCatalog: false, expiresAt: null } satisfies CredentialScope,
+  };
+}
+
+export class CredentialRevisionConflict extends Error {
+  constructor() {
+    super("Реквизиты изменились. Откройте текущие настройки перед заменой ключа.");
   }
 }
 
@@ -5490,14 +5541,29 @@ export class AgatStore {
       name: row.name,
       type: row.type,
       fields: parseJson<string[]>(row.fields_json, []),
-      scope: normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(row.scope_json, { kind: "project" }), undefined, true),
+      ...credentialScopeSummary(row.scope_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
   }
 
+  private credentialWrite<T>(write: () => T): T {
+    try {
+      // A committed binding leaves the credential row unchanged. Read its
+      // references on a fresh snapshot after acquiring the credential lock.
+      return this.guardedWrite(write, "read_committed");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "40001") throw new CredentialRevisionConflict();
+      throw error;
+    }
+  }
+
   createCredential(input: CreateCredentialInput, projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.guardedWrite(() => this.insertCredential(input, project));
+  }
+
+  private insertCredential(input: CreateCredentialInput, project: string): Record<string, unknown> {
     const credential = normalizeCredentialInput(input);
     const id = randomUUID();
     const timestamp = nowIso();
@@ -5530,17 +5596,39 @@ export class AgatStore {
     return this.listCredentials(project).find((item) => item.id === id)!;
   }
 
-  updateCredential(id: string, input: CreateCredentialInput, projectId = "default"): Record<string, unknown> | null {
+  updateCredential(id: string, input: UpdateCredentialInput, projectId = "default"): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.credentialWrite(() => {
       const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
       const existing = this.db.prepare("SELECT id, scope_json, type, secret_blob, updated_at FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
         .get(id, project) as Row | undefined;
       if (!existing) return null;
-      const currentScope = normalizeCredentialScope(parseJson<CreateCredentialInput["scope"]>(existing.scope_json, { kind: "project" }), undefined, true);
-      const credential = normalizeCredentialInput(input, currentScope);
+      const currentScope = storedCredentialScope(existing.scope_json);
+      // A damaged scope may appear without a change to the row timestamp.
+      if ((input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updated_at)
+        || (input.expectedInvalidScope !== undefined && input.expectedInvalidScope !== !currentScope)) {
+        throw new CredentialRevisionConflict();
+      }
+      if (!currentScope) {
+        if (input.expectedUpdatedAt === undefined) throw new CredentialRevisionConflict();
+        const scope = input.scope;
+        if (!scope || (scope.kind !== "project" && credentialScopeFields.some(field => scope[field] === undefined))) {
+          throw new Error("Для восстановления явно задайте область действия credentials и все ограничения");
+        }
+      }
+      const credential = normalizeCredentialInput(input, currentScope ?? undefined);
+      let previousData: Record<string, string> | null = null;
+      try {
+        previousData = decryptCredential(String(existing.secret_blob), this.credentialsKey);
+      } catch {
+        // Repairs always target the version that the operator inspected.
+        if (input.expectedUpdatedAt === undefined) throw new CredentialRevisionConflict();
+      }
       const bindings = this.db.prepare("SELECT id, namespace, transport, updated_at FROM mcp_servers WHERE credential_id = ? AND project_id = ? ORDER BY id" + lockClause)
         .all(id, project) as Row[];
+      if (credential.scope.kind !== "mcp" && bindings.some(row => row.transport !== "http")) {
+        throw new Error("Изолированный MCP tool принимает только credentials со scope kind=mcp");
+      }
       const boundNamespaces = bindings.map((row) => String(row.namespace));
       if (credential.scope.kind === "mcp") {
         const invalidNamespace = boundNamespaces.find((namespace) => !credential.scope.serverNamespaces.includes(namespace));
@@ -5567,11 +5655,12 @@ export class AgatStore {
         }
         throw error;
       }
-      const sendsCatalogCredential = (scope: typeof currentScope) => scope.kind !== "mcp" || scope.allowCatalog;
+      const sendsCatalogCredential = (scope: CredentialScope) => scope.kind !== "mcp" || scope.allowCatalog;
       const http = bindings.filter((row) => row.transport === "http");
-      if (http.length && (existing.type !== credential.type ||
-          sendsCatalogCredential(currentScope) !== sendsCatalogCredential(credential.scope) ||
-          !isDeepStrictEqual(decryptCredential(String(existing.secret_blob), this.credentialsKey), credential.data))) {
+      const preserveCatalog = currentScope && existing.type === credential.type &&
+        sendsCatalogCredential(currentScope) === sendsCatalogCredential(credential.scope) &&
+        isDeepStrictEqual(previousData, credential.data);
+      if (!preserveCatalog) {
         for (const row of http) {
           this.db.prepare(`UPDATE mcp_servers SET catalog_json = '[]', last_sync_at = NULL, catalog_expires_at = NULL,
             last_error = NULL, updated_at = ? WHERE id = ? AND project_id = ?`)
@@ -5589,7 +5678,12 @@ export class AgatStore {
 
   deleteCredential(id: string, projectId = "default"): boolean {
     const project = this.requireProject(projectId);
-    if (!this.db.prepare("SELECT id FROM credentials WHERE id = ? AND project_id = ?").get(id, project)) return false;
+    return this.credentialWrite(() => this.removeCredential(id, project));
+  }
+
+  private removeCredential(id: string, project: string): boolean {
+    const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
+    if (!this.db.prepare("SELECT id FROM credentials WHERE id = ? AND project_id = ?" + lockClause).get(id, project)) return false;
     const mcpReference = this.db.prepare("SELECT name FROM mcp_servers WHERE credential_id = ? AND project_id = ? LIMIT 1")
       .get(id, project) as Row | undefined;
     if (mcpReference) throw new Error(`Credentials используются MCP-сервером «${String(mcpReference.name)}»`);
@@ -5616,14 +5710,18 @@ export class AgatStore {
     return false;
   }
 
-  private credentialData(id: string, projectId?: string): {
+  private credentialData(id: string, projectId?: string, binding = false): {
     type: string;
     data: Record<string, string>;
     scope: CredentialScope;
     updatedAt: string;
   } | null {
+    // Take the credential lock before creating or changing a server. A
+    // rotation or deletion must see the new reference after this commit.
+    const lock = binding && this.stateStoreDriver === "postgresql" ? " FOR SHARE" : "";
     const row = projectId
-      ? this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
+      ? this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ? AND project_id = ?" + lock)
+        .get(id, normalizeProjectId(projectId)) as Row | undefined
       : this.db.prepare("SELECT type, secret_blob, scope_json, updated_at FROM credentials WHERE id = ?").get(id) as Row | undefined;
     if (!row) return null;
     const scope = storedCredentialScope(row.scope_json);
@@ -5656,7 +5754,7 @@ export class AgatStore {
     projectId: string,
     isolated = false,
   ): void {
-    const credential = this.credentialData(credentialId, projectId);
+    const credential = this.credentialData(credentialId, projectId, true);
     if (!credential) throw new Error("Credentials MCP-сервера не найдены");
     if (isolated && credential.scope.kind !== "mcp") {
       throw new Error("Изолированный MCP tool принимает только credentials со scope kind=mcp");
@@ -12968,7 +13066,7 @@ export class AgatStore {
         for (const credentialId of [node.config.credentialId, node.config.compensation?.credentialId].filter((id): id is string => Boolean(id))) {
           const credential = this.db.prepare("SELECT id, type, updated_at, scope_json FROM credentials WHERE id = ? AND project_id = ?").get(credentialId, project) as Row | undefined;
           httpCredentials.push(credential ?? { id: credentialId });
-          if (!credential || parseJson<{ kind: string }>(credential.scope_json, { kind: "project" }).kind !== "project") add(`http_scope:${owner}:${node.id}:${credentialId}`, "scopes", "queue", `«${node.name}»: HTTP credentials недоступны или имеют неподходящий scope.`, "processes", stepTarget, "Исправить credentials шага");
+          if (!credential || storedCredentialScope(credential.scope_json)?.kind !== "project") add(`http_scope:${owner}:${node.id}:${credentialId}`, "scopes", "queue", `«${node.name}»: HTTP credentials недоступны или имеют неподходящий scope.`, "processes", stepTarget, "Исправить credentials шага");
         }
         if (node.type === "http" && !nodes.some((item) => item.row.trust_kind !== "hardware_attested")) add(`http_worker:${owner}:${node.id}`, "runtime", "run", `«${node.name}»: нет доступного worker для HTTP-запроса.`, "nodes", {}, "Подключить worker");
         if (node.type !== "agent" && node.type !== "data_classification") continue;

@@ -6,7 +6,6 @@ import { LinkedApproval, linkedApproval } from "./components/LinkedApproval";
 import { approvalIdentity } from "./approvalInbox";
 import { ReportRecoveryAccess } from "./reportRecovery";
 import type { LaunchConfirmation } from "./lib/launchReview";
-import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
 import type { CheckedAgent } from "./lib/agentModelCheck";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
@@ -39,8 +38,6 @@ import type {
   ApprovalDecisionResult,
   AuthUser,
   CreateAgentRequest,
-  CreateCredentialRequest,
-  CredentialSummary,
   CreateProcessRequest,
   CreateRunRequest,
   ModelRouterPolicy,
@@ -77,7 +74,6 @@ function routeFromLocation() {
 }
 
 export default function App() {
-  const requestAction = useActionDialog();
   const [overview, setOverview] = useState<Overview | null>(null);
   const [checkedInstance, setCheckedInstance] = useState<{id: string; stale: boolean}>();
   const [processRoute, setProcessRoute] = useState(() => window.location.hash);
@@ -122,11 +118,10 @@ export default function App() {
   const [currentProjectId, setCurrentProjectId] = useState(activeProjectId);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
-  const [credentialsDialogOpen, setCredentialsDialogOpen] = useState(false);
+  const [credentialTarget, setCredentialTarget] = useState<{ project: string; revision: number; session: number } | null>(null);
   const [mcpCreateRequest, setMcpCreateRequest] = useState<string | null>(null);
   const consumeMcpRequest = useCallback(() => setMcpCreateRequest(null),[]);
   const [a2aCreateRequest, setA2ACreateRequest] = useState(0);
-  const [credentialsError, setCredentialsError] = useState<string | null>(null);
   const [localAccessOpen, setLocalAccessOpen] = useState(false);
   const refreshSequence = useRef(0);
   const localSubject = useRef<string | null>(null);
@@ -258,6 +253,7 @@ export default function App() {
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
     closeAgentDialog();
+    setCredentialTarget(null);
     setActiveProjectId(projectId);
     setRunDialogOpen(false);
     setRunFormError(null);
@@ -575,42 +571,9 @@ export default function App() {
     }
   }
 
-  async function saveCredential(id: string | null, payload: CreateCredentialRequest) {
-    setBusy(true);
-    setCredentialsError(null);
-    try {
-      if (id) await api.updateCredential(id, payload);
-      else await api.createCredential(payload);
-      await refresh();
-    } catch (requestError) {
-      setCredentialsError(requestError instanceof Error ? requestError.message : "Не удалось сохранить credentials");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function deleteCredential(credential: CredentialSummary) {
-    const decision = await requestAction({
-      title: "Удалить credential?",
-      description: "Интеграции, которые используют этот секрет, перестанут проходить аутентификацию.",
-      subject: credential.name,
-      subjectLabel: "Credential",
-      impact: "Зашифрованное значение и его scope будут удалены из проекта. Существующий секрет нельзя прочитать или вернуть.",
-      recovery: "Создайте новый credential и заново привяжите его к затронутым интеграциям.",
-      confirmLabel: "Удалить credential",
-      tone: "danger",
-    });
-    if (!decision.confirmed) return;
-    setBusy(true);
-    setCredentialsError(null);
-    try {
-      await api.deleteCredential(credential.id);
-      await refresh();
-    } catch (requestError) {
-      setCredentialsError(requestError instanceof Error ? requestError.message : "Не удалось удалить credentials");
-    } finally {
-      setBusy(false);
-    }
+  function openCredentials() {
+    if (currentProjectId !== activeProjectId()) return;
+    setCredentialTarget({ project: currentProjectId, revision: activeProjectRevision(), session: localSessionRevision() });
   }
 
   async function createProcess(payload: CreateProcessRequest) {
@@ -994,7 +957,7 @@ export default function App() {
                 onCancel={(instanceId) => void cancelProcessInstance(instanceId)}
                 onReplay={replayProcessInstance}
                 onOpenRun={(runId) => void openRun(runId)}
-                onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
+                onManageCredentials={access.canManageCredentials ? openCredentials : undefined}
                 onChanged={refresh}
               />
             </Suspense>
@@ -1016,7 +979,7 @@ export default function App() {
                 createRequest={mcpCreateRequest===currentProjectId}
                 onCreateHandled={consumeMcpRequest}
                 onChanged={refresh}
-                onManageCredentials={access.canManageCredentials ? () => { setCredentialsError(null); setCredentialsDialogOpen(true); } : undefined}
+                onManageCredentials={access.canManageCredentials ? openCredentials : undefined}
               />
             </Suspense>
           ) : null}
@@ -1144,15 +1107,18 @@ export default function App() {
         clearError={()=>setAgentFormError(null)}
         onSubmit={(payload,checked) => void saveAgent(payload,checked)}
       />
-      <CredentialsDialog
-        open={access.canManageCredentials && credentialsDialogOpen}
-        credentials={overview.credentials}
-        busy={busy}
-        error={credentialsError}
-        onClose={() => { setCredentialsDialogOpen(false); setCredentialsError(null); }}
-        onSave={(id, payload) => void saveCredential(id, payload)}
-        onDelete={(credential) => void deleteCredential(credential)}
-      />
+      {access.canManageCredentials && credentialTarget?.project === currentProjectId
+        && credentialTarget.revision === activeProjectRevision() && credentialTarget.session === localSessionRevision() && (
+        <CredentialsDialog
+          credentials={overview.credentials}
+          projectId={currentProjectId}
+          onClose={() => setCredentialTarget(null)}
+          onChanged={items => {
+            if (items) setOverview(previous => previous && { ...previous, credentials: items });
+            void refresh();
+          }}
+        />
+      )}
       {canManageAccess && localAccessOpen ? <Suspense fallback={null}><LocalAccessDialog projects={projects} onClose={() => setLocalAccessOpen(false)} /></Suspense> : null}
       <ProjectDialog
         open={canManageGlobal && projectDialogOpen}

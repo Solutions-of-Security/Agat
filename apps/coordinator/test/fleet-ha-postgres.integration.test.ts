@@ -3304,6 +3304,83 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("holds the credential through MCP binding, re-binding and the last deletion check", () => {
+    const project = "cred-lock-" + randomUUID().slice(0, 8);
+    const credentialsKey = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-binding-"));
+    const open = (side: string) => new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+    const first = open("-a"), second = open("-b");
+    const prepare = first.db.prepare.bind(first.db);
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const key = { name: "Contacts", type: "api_key" as const, data: { apiKey: "fixture" } };
+      const credentialId = String(first.createCredential(key, project).id);
+      const rotate = () => second.updateCredential(credentialId, { ...key,
+        scope: { kind: "mcp", serverNamespaces: ["other"] } }, project);
+      const compete = (operation: () => unknown) => assert.throws(() => second.atomic(() => {
+        second.db.exec("SET LOCAL lock_timeout = '200ms'");
+        operation();
+      }), (error: unknown) => (error as { code?: string }).code === "55P03");
+      const input = { name: "Contacts", namespace: "contacts", endpoint: "https://contacts.invalid", credentialId };
+      let attempts = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("INSERT INTO mcp_servers(")) {
+          attempts++;
+          compete(rotate);
+        }
+        return prepare(sql);
+      };
+      const id = String(first.createMcpServer(input, project).id);
+      assert.throws(rotate, /namespace/);
+      first.db.prepare = prepare;
+      first.updateMcpServer(id, { credentialId: null }, project);
+      assert.equal(first.getMcpServerConnection(id, project)!.credentialId, null);
+      first.db.prepare = sql => {
+        if (/UPDATE mcp_servers SET\s+name = \?, namespace/.test(sql)) {
+          attempts++;
+          compete(rotate);
+        }
+        return prepare(sql);
+      };
+      first.updateMcpServer(id, { credentialId }, project);
+      assert.equal(attempts, 2);
+      assert.throws(rotate, /namespace/);
+      first.db.prepare = prepare;
+      first.updateMcpServer(id, { credentialId: null }, project);
+      // The other replica commits after a repeatable snapshot. Its shared
+      // credential lock has already gone away, without changing the key row.
+      for (const action of ["rotate", "remove"]) {
+        assert.throws(() => second.packDecisionWrite(() => {
+          assert.equal(second.getMcpServerConnection(id, project)!.credentialId, null);
+          first.updateMcpServer(id, { credentialId }, project);
+          assert.equal(second.getMcpServerConnection(id, project)!.credentialId, null);
+          if (action === "rotate") rotate();
+          else second.deleteCredential(credentialId, project);
+        }), /READ COMMITTED/);
+        assert.equal(second.getMcpServerConnection(id, project)!.credentialId, credentialId);
+        assert.throws(rotate, /namespace/);
+        assert.throws(() => second.deleteCredential(credentialId, project), /MCP/);
+        first.updateMcpServer(id, { credentialId: null }, project);
+      }
+      first.db.prepare = sql => {
+        if (sql.includes("DELETE FROM credentials WHERE id")) {
+          attempts++;
+          compete(() => second.updateMcpServer(id, { credentialId }, project));
+        }
+        return prepare(sql);
+      };
+      assert.equal(first.deleteCredential(credentialId, project), true);
+      assert.equal(attempts, 3);
+      assert.throws(() => second.updateMcpServer(id, { credentialId }, project), /не найдены/);
+    } finally {
+      first.db.prepare = prepare;
+      second.close();
+      first.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("blocks stale MCP catalog writes on another PostgreSQL replica until an explicit refresh", () => {
     const project = "catalog-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-catalog-"));
@@ -3366,7 +3443,12 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       });
       const scoped = { kind: "mcp" as const, serverNamespaces: ["remote"], toolPatterns: ["read"] };
       assert.equal(liveTool().policy, "approval");
-      first.updateCredential(credentialId, { ...credential, scope: { ...scoped, risks: ["read"] } }, project);
+      const version = () => String(second.listCredentials(project).find(item => item.id === credentialId)!.updatedAt);
+      const openedAt = version();
+      first.updateCredential(credentialId, { ...credential, expectedUpdatedAt: openedAt, scope: { ...scoped, risks: ["read"] } }, project);
+      assert.notEqual(version(), openedAt);
+      assert.throws(() => second.updateCredential(credentialId, { ...credential, expectedUpdatedAt: openedAt,
+        scope: { kind: "project" } }, project), /Реквизиты изменились/);
       assert.equal(liveTool().policy, "deny");
       assert.equal(liveTool().credentialBlocked, true);
       assert.doesNotMatch(JSON.stringify(liveTool()), /toolPatterns|serverNamespaces|fixture/);

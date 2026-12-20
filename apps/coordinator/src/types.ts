@@ -692,7 +692,13 @@ export interface CreateCredentialInput {
   scope?: Partial<CredentialScope>;
 }
 
+export interface UpdateCredentialInput extends CreateCredentialInput {
+  expectedUpdatedAt?: string;
+  expectedInvalidScope?: boolean;
+}
+
 export interface CredentialSummary {
+  invalidScope?: boolean;
   id: string;
   name: string;
   type: CredentialType;
