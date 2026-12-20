@@ -195,8 +195,12 @@ describe("MCP gateway and risk policy", () => {
       store.failMcpToolCall(result.call.callId, "failed");
       t.mock.timers.tick(10_000);
     }
+    // Simulate a populated database admitted before the optional index.
+    store.db.exec("DROP INDEX idx_mcp_calls_starts");
     stores.pop()!.close();
     const reopened = open(2);
+    assert.equal(reopened.db.prepare("SELECT partial FROM pragma_index_list('mcp_tool_calls') WHERE name='idx_mcp_calls_starts'")
+      .get()?.partial, 1);
     assert.equal(start(reopened).call.error, MCP_START_DENIED);
     t.mock.timers.tick(39_999);
     assert.equal(start(reopened).call.error, MCP_START_DENIED);
@@ -633,6 +637,15 @@ describe("MCP gateway and risk policy", () => {
     });
     const version = migrated.db.prepare("PRAGMA user_version").get() as { user_version: number };
     assert.equal(version.user_version, POSTGRES_SCHEMA_VERSION);
+    // Some archives have a server binding but no timestamp for starts.
+    migrated.db.exec("ALTER TABLE mcp_tool_calls ADD COLUMN server_id TEXT");
+    stores.pop()!.close();
+    const bound = new AgatStore(dbPath, { seedDemo: false, credentialsKey: "migration-key" });
+    stores.push(bound);
+    const indexes = bound.db.prepare("PRAGMA index_list(mcp_tool_calls)").all().map(row => row.name);
+    assert.ok(indexes.includes("idx_mcp_calls_history"));
+    assert.ok(!indexes.includes("idx_mcp_calls_starts"));
+    assert.equal(bound.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = 'legacy-call'").get()?.status, "completed");
   });
 
   it("upgrades a v41 database without minting permissions for in-flight attempts", async () => {
