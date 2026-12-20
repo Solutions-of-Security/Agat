@@ -4870,6 +4870,46 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps run events scoped by project and stage on PostgreSQL before paging", async () => {
+    const project = "events-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-events-"));
+    const cleanup: (() => unknown)[] = [];
+    try {
+      const writer = store(project + "-writer", dir);
+      cleanup.push(() => writer.close());
+      const reader = store(project + "-reader", dir);
+      cleanup.push(() => reader.close());
+      writer.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const agent = writer.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const create = () => {
+        const run = writer.createRun({ name: project, input: "fixture", agentIds: [String(agent.id)], approvalRequired: true }, project);
+        assert.equal(writer.cancelRun(run.id, project), true);
+        const stage = writer.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run.id)!;
+        return { id: run.id, stage: String(stage.id) };
+      };
+      const owner = create(), other = create();
+      const insert = writer.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at)
+        VALUES (?, ?, ?, 'info', 'fixture.history', ?, ?) RETURNING id`);
+      const now = new Date().toISOString();
+      const cursor = Number(insert.get(owner.id, owner.stage, "global", "wrong scope", now)!.id) - 1;
+      insert.get(owner.id, other.stage, project, "wrong stage", now);
+      insert.get(owner.id, owner.stage, project, "visible", now);
+      const verify = () => {
+        const trace = reader.getRunTrace(owner.id, project)!;
+        for (const events of [reader.listEvents(cursor, 1, project), trace.events, reader.getOverview(project).events]) {
+          const fixture = (events as ReturnType<typeof reader.listEvents>).filter(e => e.type === "fixture.history");
+          assert.deepEqual(fixture.map(e => e.message), ["visible"]);
+        }
+      };
+      verify();
+      assert.equal(reader.listEvents(cursor, 200, "default").some(e => e.runId === owner.id), false);
+      runWithPostgresSystemScope(() => { enterPostgresTenantScope(project); verify(); });
+    } finally {
+      await releaseResources(...cleanup.reverse(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
   it("keeps MCP probe cleanup in the original tenant after another replica removes the server", async () => {
     // Catalog probes do not need a worker. Reserving a lease in this test
     // would block the next project under the shared sequential scheduler.

@@ -49,6 +49,39 @@ test("legacy report receipts are recovered only from the exact generated stage; 
   try {
     const { canonical, runId } = completedOfficeReport(store);
     store.db.prepare("UPDATE artifacts SET rendering_json = NULL WHERE id = ?").run(String(canonical.id));
+    const reassign = store.db.prepare("UPDATE events SET project_id = ? WHERE run_id = ? AND type = 'business.report.rendered'");
+    reassign.run("global", runId);
+    assert.equal(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering, null);
+    const changeOwner = store.db.prepare("UPDATE artifacts SET project_id = ? WHERE id = ?");
+    store.createProject({ id: "other", name: "Other" });
+    reassign.run("other", runId);
+    changeOwner.run("other", String(canonical.id));
+    assert.ok(!store.listRunArtifacts(runId).find(row => row.id === canonical.id)?.rendering);
+    changeOwner.run("default", String(canonical.id));
+    reassign.run("default", runId);
+    const wrongStage = store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND id <> ? LIMIT 1")
+      .get(runId, String(canonical.stageId))!;
+    const move = store.db.prepare("UPDATE events SET stage_id = ? WHERE run_id = ? AND type = 'business.report.rendered'");
+    move.run(String(wrongStage.id), runId);
+    assert.equal(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering, null);
+    move.run(String(canonical.stageId), runId);
+    assert.ok(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering);
+    move.run(null, runId);
+    const duplicates = store.db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+      INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at, data_json)
+      SELECT ?, run_id, ?, type, level, 'duplicate', created_at, data_json FROM
+        (SELECT * FROM events WHERE run_id = ? AND type = 'business.report.rendered' ORDER BY id LIMIT 1) original
+        CROSS JOIN seq`);
+    reassign.run("other", runId);
+    duplicates.run(201, "other", null, runId);
+    duplicates.run(201, "default", String(wrongStage.id), runId);
+    duplicates.run(200, "default", null, runId);
+    const rendering = () => store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering;
+    assert.ok(rendering());
+    duplicates.run(1, "default", String(canonical.stageId), runId);
+    assert.equal(rendering(), null);
+    store.db.prepare("DELETE FROM events WHERE run_id = ? AND type = 'business.report.rendered' AND message = 'duplicate'").run(runId);
+    reassign.run("default", runId);
     assert.equal((store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering as { contentSha256: string }).contentSha256, canonical.sha256);
     const input = { format: "pdf", expectedSha256: canonical.sha256, origin: "https://agat.example" };
     assert.equal((await store.exportBusinessReportArtifact(String(canonical.id), input))!.created, true);

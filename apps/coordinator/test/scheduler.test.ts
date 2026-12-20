@@ -330,6 +330,69 @@ describe("scheduler", () => {
     assert.equal(store.getRun(run.id)?.status, "completed");
   });
 
+  it("keeps run history with its project and stage before applying limits or advancing the stream", () => {
+    const store = createStore();
+    store.createProject({ id: "global", name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, "global");
+    const other = store.createRun({ name: "Other", input: "Other", agentIds: [String(agent.id)], approvalRequired: false }, "global");
+    const own = store.createRun({ name: "Own", input: "Own", agentIds: ["collector"], approvalRequired: false });
+    const stage = (id: string) => String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(id)!.id);
+    const timestamp = new Date().toISOString();
+    const insert = store.db.prepare(`INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      VALUES (?, ?, ?, 'fixture.run', 'info', ?, ?)`);
+    const cursor = Number(store.db.prepare("SELECT MAX(id) n FROM events").get()!.n);
+    insert.run("default", other.id, stage(other.id), "wrong project", timestamp);
+    insert.run("global", own.id, stage(own.id), "wrong scope", timestamp);
+    insert.run("default", null, stage(other.id), "missing run", timestamp);
+    insert.run("global", null, stage(other.id), "not a notice", timestamp);
+    // If these rows count towards a page, both the first stream item and
+    // the tail of the 10,000-event trace can be lost.
+    store.db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 10001)
+      INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      SELECT 'default', ?, ?, 'fixture.run', 'info', 'wrong stage', ? FROM seq`).run(own.id, stage(other.id), timestamp);
+    insert.run("global", other.id, stage(other.id), "team", timestamp);
+    insert.run("default", own.id, stage(own.id), "own", timestamp);
+    for (const [project, run, message, hidden] of [
+      ["global", other, "team", own], ["default", own, "own", other],
+    ] as const) {
+      const trace = store.getRunTrace(run.id, project)!;
+      assert.equal(trace.truncated, false);
+      assert.equal(store.getRunTrace(hidden.id, project), null);
+      const first = store.listEvents(cursor, 1, project);
+      assert.equal(first[0]?.message, message);
+      assert.deepEqual(store.listEvents(first[0]!.id, 1, project), []);
+      for (const events of [trace.events, store.getOverview(project).events, store.listEvents(0, 200, project)]) {
+        const items = events as ReturnType<typeof store.listEvents>;
+        assert.equal(items.some(e => e.runId === hidden.id), false);
+        assert.deepEqual(items.filter(e => e.type === "fixture.run").map(e => e.message), [message]);
+      }
+    }
+  });
+
+  it("only a run-level event of the same project attributes a cancellation to loss of access", () => {
+    const store = createStore();
+    const create = () => {
+      const run = store.createRun({ name: "History", input: "Input", agentIds: ["collector"], approvalRequired: false });
+      assert.equal(store.cancelRun(run.id), true);
+      return { id: run.id, stage: String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run.id)!.id) };
+    };
+    const run = create(), other = create();
+    const insert = store.db.prepare(`INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      VALUES (?, ?, ?, 'identity.run.blocked', 'warn', 'fixture', ?)`);
+    const now = new Date().toISOString();
+    const check = (reason?: string) => {
+      const listed = (store.getOverview().runs as Array<Record<string, unknown>>).find(r => r.id === run.id)!;
+      const trace = store.getRunTrace(run.id)!.run as Record<string, unknown>;
+      for (const row of [listed, trace, store.getRun(run.id)!]) assert.equal(row.stopReason, reason);
+    };
+    insert.run("global", run.id, null, now);
+    insert.run("default", run.id, other.stage, now);
+    insert.run("default", run.id, run.stage, now);
+    check();
+    insert.run("default", run.id, null, now);
+    check("authorization_lost");
+  });
+
   it("persists a full run trace with exact input and observable worker calls", () => {
     const store = createStore();
     const nodeId = addNode(store, "trace-node");

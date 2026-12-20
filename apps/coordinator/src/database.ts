@@ -268,15 +268,24 @@ type Row = Record<string, SqlScalar>;
 const RUN_SELECT = `SELECT runs.*, CASE
   WHEN runs.status = 'cancelled' AND EXISTS (
     SELECT 1 FROM events e WHERE e.run_id = runs.id AND e.project_id = runs.project_id
-      AND e.type = 'identity.run.blocked'
+      AND e.type = 'identity.run.blocked' AND e.stage_id IS NULL
   ) THEN 'authorization_lost'
   END AS stop_reason`;
+// Run and stage references on historical events are separate foreign keys.
+// Filter before ordering, limiting or advancing the event cursor.
+const EVENT_STAGE_SCOPE = `(e.stage_id IS NULL OR EXISTS (
+  SELECT 1 FROM stages event_stage WHERE event_stage.id = e.stage_id AND event_stage.run_id = e.run_id
+))`;
+
 // "global" is both the historic shared scope and a valid project ID.
-// Only the central switch is shared. Its effects on individual MCP calls
-// and the lifecycle of servers, probes and tools belong to their project.
-const PROJECT_EVENT_SCOPE = `(e.project_id = ? OR (e.project_id = 'global' AND (
-  e.type NOT LIKE 'mcp.%' OR e.type IN ('mcp.emergency_deny.enabled', 'mcp.emergency_deny.disabled')
-)))`;
+// An event tied to a run is never a shared notice. The central MCP
+// switch is shared, while its effects on individual calls are local.
+const PROJECT_EVENT_SCOPE = `(
+  (e.project_id = ? AND (e.run_id IS NULL OR r.project_id = e.project_id) AND ${EVENT_STAGE_SCOPE})
+  OR (e.project_id = 'global' AND e.run_id IS NULL AND e.stage_id IS NULL AND (
+    e.type NOT LIKE 'mcp.%' OR e.type IN ('mcp.emergency_deny.enabled', 'mcp.emergency_deny.disabled')
+  ))
+)`;
 
 const RUN_LIST_ORDER = `CASE status
     WHEN 'running' THEN 0
@@ -17478,7 +17487,10 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const run = this.db.prepare(`${RUN_SELECT} FROM runs WHERE id = ? AND project_id = ?`).get(runId, project) as Row | undefined;
     if (!run) return null;
-    const eventRows = this.overviewRows("SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 10001", [runId]);
+    const eventRows = this.overviewRows(`
+      SELECT e.* FROM events e WHERE e.run_id = ? AND e.project_id = ? AND ${EVENT_STAGE_SCOPE}
+      ORDER BY e.id ASC LIMIT 10001
+    `, [runId, project]);
     const truncated = eventRows.length > 10_000;
     const events = this.eventDtos(eventRows.slice(0, 10_000));
     const artifacts = this.listRunArtifacts(runId);
@@ -17882,13 +17894,19 @@ export class AgatStore {
   private legacyBusinessReportReceipt(row: Row): Record<string, unknown> | null {
     if (row.kind !== "process_artifact" || !String(row.media_type).startsWith("text/markdown") || !row.stage_id || row.source_artifact_id) return null;
     const stage = this.db.prepare(`SELECT s.output, s.process_node_id, pi.graph_json FROM stages s
-      JOIN process_instances pi ON pi.run_id = s.run_id WHERE s.id = ? AND s.run_id = ? AND s.stage_kind = 'artifact' AND s.status = 'completed'`)
-      .get(String(row.stage_id), String(row.run_id)) as Row | undefined;
+      JOIN process_instances pi ON pi.run_id = s.run_id
+      JOIN runs r ON r.id = s.run_id AND r.project_id = ?
+      WHERE s.id = ? AND s.run_id = ? AND s.stage_kind = 'artifact' AND s.status = 'completed'`)
+      .get(String(row.project_id), String(row.stage_id), String(row.run_id)) as Row | undefined;
     if (!stage || sha256Text(String(stage.output)) !== row.sha256) return null;
     const graph = parseJson<ProcessGraph>(stage.graph_json, { nodes: [], edges: [] });
     if (!graph.nodes.some(node => node.id === stage.process_node_id && node.type === "artifact" && node.config.reportFormat === "business-report-markdown.v1")) return null;
-    const candidates = (this.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'business.report.rendered' ORDER BY id LIMIT 201")
-      .all(String(row.run_id)) as Row[]);
+    const candidates = (this.db.prepare(`
+      SELECT e.data_json FROM events e
+      WHERE e.run_id = ? AND e.project_id = ? AND e.type = 'business.report.rendered'
+        AND (e.stage_id IS NULL OR e.stage_id = ?)
+      ORDER BY e.id LIMIT 201
+    `).all(String(row.run_id), String(row.project_id), String(row.stage_id)) as Row[]);
     if (candidates.length > 200) return null;
     const receipts = candidates.map(event => parseJson<Record<string, unknown>>(event.data_json, {})).filter(receipt => this.validBusinessReportReceipt(receipt, row));
     return receipts.length && new Set(receipts.map(receipt => receipt.inputSha256)).size === 1 ? receipts[0]! : null;
