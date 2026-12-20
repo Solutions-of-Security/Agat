@@ -84,6 +84,7 @@ describe("SQLite to PostgreSQL migration integration", {
       const noticeTask = source.createA2ATask(noticeEndpoint,notice,null,0);
       assert.equal(source.cancelA2ATask(noticeEndpoint.id,String(noticeTask.id)).kind,"cancelled");
       setProjectPolicy(source,"names-a","push","admin",{enabled:false,revision:0});
+      setProjectPolicy(source,"names-b","mcp","owner",{enabled:false,revision:0});
       const release = getInternalReportPack();
       const previousKey = process.env.AGAT_REPORT_PILOT_KEY, previousSample = process.env.AGAT_REPORT_USAGE_SAMPLE;
       try {
@@ -297,16 +298,18 @@ describe("SQLite to PostgreSQL migration integration", {
           WHERE p.name = 'Same process' AND c.name = 'Same credentials' ORDER BY p.project_id
         `);
         assert.deepEqual(names.rows, byProject);
-        const permissions = await client.query(`SELECT id,external_models_enabled,external_models_revision,direct_agents_enabled,direct_agents_revision,a2a_push_enabled,a2a_push_revision FROM projects
+        const permissions = await client.query(`SELECT id,external_models_enabled,external_models_revision,direct_agents_enabled,direct_agents_revision,a2a_push_enabled,a2a_push_revision,mcp_http_enabled,mcp_http_revision FROM projects
           WHERE id IN ('names-a','names-b') ORDER BY id`);
         assert.deepEqual(permissions.rows,[
-          {id:"names-a",external_models_enabled:0,external_models_revision:1,direct_agents_enabled:1,direct_agents_revision:0,a2a_push_enabled:0,a2a_push_revision:1},
-          {id:"names-b",external_models_enabled:1,external_models_revision:0,direct_agents_enabled:0,direct_agents_revision:1,a2a_push_enabled:1,a2a_push_revision:0},
+          {id:"names-a",external_models_enabled:0,external_models_revision:1,direct_agents_enabled:1,direct_agents_revision:0,a2a_push_enabled:0,a2a_push_revision:1,mcp_http_enabled:1,mcp_http_revision:0},
+          {id:"names-b",external_models_enabled:1,external_models_revision:0,direct_agents_enabled:0,direct_agents_revision:1,a2a_push_enabled:1,a2a_push_revision:0,mcp_http_enabled:0,mcp_http_revision:1},
         ]);
         const notice = await client.query("SELECT project_id,policy_revision FROM a2a_push_configs WHERE id='old-notice'");
         assert.deepEqual(notice.rows,[{project_id:"names-a",policy_revision:0}]);
         const push = await client.query("SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:a2a-push'");
         assert.deepEqual(push.rows,[{project_id:"names-a",actor:"admin",action:"deny-a2a-push",revision:1}]);
+        const httpPolicy = await client.query("SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:mcp-http'");
+        assert.deepEqual(httpPolicy.rows,[{project_id:"names-b",actor:"owner",action:"deny-mcp-http",revision:1}]);
         const direct = await client.query("SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:direct-agents'");
         assert.deepEqual(direct.rows,[{project_id:"names-b",actor:"owner",action:"deny-direct-agents",revision:1}]);
         const decisions = await client.query(`SELECT project_id,actor,action,revision FROM model_audit WHERE target='policy:external-models'`);

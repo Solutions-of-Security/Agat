@@ -1137,6 +1137,7 @@ export interface McpToolCall {
 }
 
 export interface McpOverview {
+  httpAccess?: { projectId: string; enabled: boolean; revision: number };
   enabled: boolean;
   sandbox: {
     enabled: boolean;
@@ -1153,6 +1154,7 @@ export interface McpOverview {
 }
 
 export interface SaveMcpServerRequest {
+  expectedPolicyRevision?: number;
   expectedSettingsRevision?: string;
   confirmToolDefinition?: boolean;
   name: string;

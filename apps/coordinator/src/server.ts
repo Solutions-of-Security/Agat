@@ -611,6 +611,11 @@ async function streamA2ATask(
   if (!response.destroyed) response.end();
 }
 
+function mcpHttpAccess(store: AgatStore, projectId: string) {
+  const policy = store.mcpHttpPermission(projectId);
+  return policy && {projectId,enabled:policy.enabled,revision:policy.revision};
+}
+
 function a2aStoreError(error: unknown): A2AProtocolError {
   if (error instanceof TransferPolicyError && error.channel === "push") {
     return new A2AProtocolError(400,"FAILED_PRECONDITION","PUSH_NOTIFICATION_NOT_SUPPORTED","Уведомления A2A недоступны");
@@ -1458,7 +1463,8 @@ export function createCoordinatorServer(
           reportUsageEnabled: reportUsageEnabled(auth),
           reportExampleAllowed: reportExampleAllowed(auth.projectId),
           reportOpeningEnabled: reportOpeningEnabled(auth.projectId),
-          mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot() },
+          mcp: { ...mcp, enabled: config.mcpEnabled, sandbox: mcpGateway.sandboxSnapshot(),
+            httpAccess:mcpHttpAccess(store,auth.projectId) },
           processRuntime: runtime,
           deployment: deploymentStatus(auth.projectId, runtime),
         });
@@ -1894,6 +1900,7 @@ export function createCoordinatorServer(
           enabled: config.mcpEnabled,
           sandbox: mcpGateway.sandboxSnapshot(),
           servers: mcpGateway.listServers(auth.projectId),
+          httpAccess:mcpHttpAccess(store,auth.projectId),
           policy: store.getMcpPolicySnapshot(auth.projectId),
         });
         return;
@@ -1948,10 +1955,25 @@ export function createCoordinatorServer(
       const syncMcpServerId = routeParam(pathname, /^\/api\/v1\/mcp\/servers\/([^/]+)\/sync$/);
       if (request.method === "POST" && syncMcpServerId) {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
-        if (!hasInstallationAdminAccess(auth) && isManagedStdio(store.getMcpServerConnection(syncMcpServerId, auth.projectId)?.sandbox)) {
-          throw new HttpError(403, "Запуск проверки MCP STDIO доступен только администратору установки");
+        const body = await readJson<Record<string,unknown>>(request,1024,"unsigned-integer");
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400,"Проверьте параметры синхронизации MCP");
+        const {expectedPolicyRevision,expectedSettingsRevision,expectedTransport} = body;
+        let expected;
+        if (Object.keys(body).length) {
+          if (Object.keys(body).length !== 2 || typeof expectedSettingsRevision !== "string" ||
+              !/^[0-9a-f]{64}$/.test(expectedSettingsRevision)) {
+            throw new HttpError(400,"Укажите версию настроек сервера MCP");
+          }
+          if (expectedTransport === "stdio") expected = {expectedSettingsRevision,expectedTransport:"stdio" as const};
+          else if (typeof expectedPolicyRevision === "number") {
+            expected = {expectedSettingsRevision,expectedPolicyRevision,expectedTransport:"http" as const};
+          } else throw new HttpError(400,"Укажите версию разрешения HTTP или проверку STDIO");
         }
-        const synced = await mcpGateway.syncServer(syncMcpServerId, auth.projectId);
+        const synced = await mcpGateway.syncServer(syncMcpServerId,auth.projectId,expected,server => {
+          if (!hasInstallationAdminAccess(auth) && isManagedStdio(server.sandbox)) {
+            throw new HttpError(403, "Запуск проверки MCP STDIO доступен только администратору установки");
+          }
+        });
         if (!synced) throw new HttpError(404, "MCP-сервер не найден");
         json(response, 200, synced);
         return;
@@ -2130,7 +2152,8 @@ export function createCoordinatorServer(
 
       const policyChannel = pathname === "/api/v1/connections/model-policy" ? "model"
         : pathname === "/api/v1/connections/agent-policy" ? "agent"
-        : pathname === "/api/v1/connections/push-policy" ? "push" : null;
+        : pathname === "/api/v1/connections/push-policy" ? "push"
+        : pathname === "/api/v1/connections/mcp-policy" ? "mcp" : null;
       if (policyChannel && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
         requireMatchingSession(request,auth,identityProvider,"Сессия изменилась. Проверьте разрешение заново.");
