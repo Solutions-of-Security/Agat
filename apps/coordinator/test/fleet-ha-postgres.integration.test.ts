@@ -4396,12 +4396,119 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.ok(second.approveMcpToolCall(call.callId, project, "reviewer", 60)!.execution);
         return call.callId;
       };
-      return { first, second, project, id, nodeId: worker.id, lease, begin, close };
+      const options = { ...storeOptions(project + "-finish", dir), credentialsKey };
+      return { first, second, project, id, nodeId: worker.id, lease, begin, close, options };
     } catch (error) {
       close();
       throw error;
     }
   }
+
+  it("rechecks the MCP execution and lease windows after both PostgreSQL row locks", async () => {
+    const { first, second, project, lease, begin, close, options } = isolatedMcpLease();
+    const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10000 });
+    const worker = new Worker(new URL("./mcp-completion-replica.mjs", import.meta.url), {
+      execArgv: [], workerData: options,
+    });
+    const ready = once(worker, "message");
+    try {
+      await locker.connect();
+      assert.deepEqual(await ready, ["ready"]);
+      for (const scenario of ["execution", "failure", "cancelled", "renewed", "update", "audit", "lease"] as const) {
+        const id = begin();
+        const stageLock = scenario === "lease" || scenario === "renewed";
+        const fail = scenario === "failure" || scenario === "audit";
+        const tableLock = scenario === "update" || scenario === "audit";
+        const until = Date.now() + 1200;
+        if (scenario === "renewed") {
+          first.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?")
+            .run(new Date(until).toISOString(), lease.leaseId);
+        } else if (tableLock) {
+          first.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?").run(new Date(until).toISOString(), id);
+        }
+        await locker.query("BEGIN");
+        if (scenario === "renewed") {
+          const renewal = await locker.query("UPDATE stages SET lease_expires_at = $1 WHERE lease_id = $2 AND lease_expires_at > $3",
+            [new Date(Date.now() + 60000).toISOString(), lease.leaseId, new Date().toISOString()]);
+          assert.equal(renewal.rowCount, 1);
+        } else if (tableLock) {
+          await locker.query(scenario === "update" ? "LOCK TABLE mcp_tool_calls IN SHARE MODE" : "LOCK TABLE events IN SHARE MODE");
+        } else if (stageLock) {
+          await locker.query("SELECT id FROM stages WHERE lease_id = $1 FOR UPDATE", [lease.leaseId]);
+        } else {
+          await locker.query("SELECT id FROM mcp_tool_calls WHERE id = $1 FOR UPDATE", [id]);
+        }
+        const response = once(worker, "message");
+        worker.postMessage({ callId: id, fail });
+        await eventually(async () => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          return (await locker.query(`SELECT 1 FROM pg_stat_activity a
+            WHERE a.application_name = $1 AND pg_backend_pid() = ANY(pg_blocking_pids(a.pid))`,
+            [project + "-finish-system"])).rows.length > 0;
+        }, "completion never waited for " + scenario);
+        // This instant is later than a timestamp taken before the wait.
+        // An early sample would mistakenly admit the response.
+        const past = new Date().toISOString();
+        if (scenario === "renewed" || tableLock) {
+          // The only deadline the worker could see before the wait expires
+          // while its transaction is blocked. Only the renewal is timely.
+          assert.ok(Date.now() < until);
+          await delay(Math.max(0, until - Date.now() + 20));
+        } else if (stageLock) {
+          await locker.query("UPDATE stages SET lease_expires_at = $1 WHERE lease_id = $2", [past, lease.leaseId]);
+        } else if (scenario === "cancelled") {
+          await locker.query("UPDATE mcp_tool_calls SET status = 'expired', error = 'cancelled' WHERE id = $1", [id]);
+          // The cancelling replica owns the call. Its event needs KEY SHARE
+          // on the stage even though the finishing replica is waiting on us.
+          await locker.query(`INSERT INTO events(run_id, stage_id, node_id, project_id, level, type, message, created_at)
+            SELECT run_id, stage_id, node_id, project_id, 'warn', 'mcp.call.cancelled', 'cancelled', $2
+            FROM mcp_tool_calls WHERE id = $1`, [id, past]);
+        } else {
+          await locker.query("UPDATE mcp_tool_calls SET expires_at = $1 WHERE id = $2", [past, id]);
+        }
+        await locker.query("COMMIT");
+        const [reply] = await response;
+        assert.equal(reply.ok, fail || scenario === "renewed", JSON.stringify(reply));
+        if (!reply.ok) assert.match(reply.error, /Активный MCP-вызов не найден/);
+        const row = second.db.prepare("SELECT status, result_blob, error FROM mcp_tool_calls WHERE id = ?").get(id)!;
+        assert.equal(row.status, scenario === "renewed" ? "completed" : "expired");
+        if (scenario !== "renewed") assert.equal(row.result_blob, null);
+        if (scenario === "cancelled") assert.equal(row.error, "cancelled");
+      }
+      const eventCount = (type: string) => first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = ?")
+        .all(lease.run.id, type).length;
+      assert.equal(eventCount("mcp.call.completed"), 1);
+      assert.equal(eventCount("mcp.call.failed"), 0);
+      assert.equal(eventCount("mcp.call.outcome_unknown"), 5);
+    } finally {
+      await locker.end();
+      await worker.terminate();
+      close();
+    }
+  });
+
+  it("expires MCP calls under tenant privileges after a managed node is removed", () => {
+    const { first, second, project, nodeId, lease, begin, close } = isolatedMcpLease();
+    try {
+      const before = begin(), after = begin();
+      const finish = (id: string) => runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.throws(() => second.completeMcpToolCall(id, { content: [] }), /Активный/);
+        assert.equal(second.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(id)?.status, "expired");
+      });
+      const events = () => first.db.prepare(`SELECT node_id FROM events
+        WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.outcome_unknown' ORDER BY id`).all(project, lease.run.id);
+      first.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?").run(new Date().toISOString(), before);
+      finish(before);
+      assert.deepEqual(events().map(e => e.node_id), [nodeId]);
+      first.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+        .run(JSON.stringify({ managed: "local-launcher", pool: project }), nodeId);
+      assert.equal(first.cancelRun(lease.run.id, project), true);
+      assert.equal(first.deleteWorkerPoolNodes(project), 1);
+      finish(after);
+      assert.deepEqual(events().map(e => e.node_id), [null, null]);
+    } finally { close(); }
+  });
 
   it("preserves uncertain MCP outcomes across revocation and cancellation on separate replicas", () => {
     const { first, second, project, id, nodeId, lease, begin, close } = isolatedMcpLease();

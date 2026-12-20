@@ -2083,6 +2083,99 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'mcp.call.outcome_unknown'").get()?.n, 1);
   });
 
+  for (const scenario of ["slow audit", "retired worker"] as const) {
+    it(`keeps an unknown MCP outcome after a ${scenario}`, async t => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [{ name: "write", inputSchema: { type: "object" } }];
+      await gateway.createServer({ name: "Storage", namespace: "storage", endpoint: "https://service.invalid",
+        defaultPolicy: "approval" }, "default");
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const callId = store.beginMcpToolCall({ nodeId, leaseId: lease.leaseId, publicName: "storage__write",
+        clientCallId: "present", arguments: {}, approvalTtlSeconds: 180, executionTtlSeconds: 90 })!.call.callId;
+      assert.ok(store.approveMcpToolCall(callId, "default", "operator", 90)?.execution);
+      if (scenario === "retired worker") {
+        store.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+          .run(JSON.stringify({ managed: "local-launcher", pool: "gone" }), nodeId);
+        assert.equal(store.cancelRun(lease.run.id, "default"), true);
+        assert.equal(store.deleteWorkerPoolNodes("gone"), 1);
+      } else {
+        const { DatabaseSync } = await import("node:sqlite");
+        assert.ok(store.db instanceof DatabaseSync);
+        store.db.function("advance_mcp_time", () => {
+          t.mock.timers.tick(90_000);
+          return 1;
+        });
+        store.db.exec(`CREATE TRIGGER slow_audit AFTER INSERT ON events WHEN NEW.type = 'mcp.call.completed'
+          BEGIN SELECT advance_mcp_time(); END`);
+      }
+      assert.throws(() => store.completeMcpToolCall(callId, { content: [] }), /Активный/);
+      const row = store.db.prepare("SELECT status, result_blob FROM mcp_tool_calls WHERE id = ?").get(callId)!;
+      assert.equal(row.status, "expired");
+      assert.equal(row.result_blob, null);
+      const audit = store.db.prepare("SELECT type, node_id FROM events WHERE run_id = ? AND type IN ('mcp.call.outcome_unknown', 'mcp.call.completed')")
+        .all(lease.run.id);
+      assert.equal(audit.length, 1);
+      assert.equal(audit[0]!.type, "mcp.call.outcome_unknown");
+      assert.equal(audit[0]!.node_id, scenario === "retired worker" ? null : nodeId);
+    });
+  }
+
+  for (const field of ["execution", "lease", "invalid", "reassigned"] as const) {
+    for (const reply of ["completed", "failed"] as const) {
+      it(`expires a late MCP ${reply} reply without a worker poll (${field})`, async () => {
+        const { store, upstream, gateway } = setup();
+        upstream.tools = [{ name: "save", inputSchema: { type: "object" } }];
+        await gateway.createServer({ name: "Remote", namespace: "remote", endpoint: "https://test.invalid",
+          defaultPolicy: "approval" }, "default");
+        const { nodeId, lease } = addWorkerAndLease(store);
+        const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "remote__save",
+          clientCallId: "late", arguments: {} });
+        const getCall = store.getMcpToolCallForLease.bind(store);
+        let stateBeforeRead: unknown;
+        store.getMcpToolCallForLease = (...args) => {
+          stateBeforeRead ??= store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(pending.callId)?.status;
+          return getCall(...args);
+        };
+        const send = upstream.callTool.bind(upstream);
+        upstream.callTool = async (...args) => {
+          const result = await send(...args);
+          const deadline = new Date(Date.now() - 100).toISOString();
+          if (field === "lease") {
+            store.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE lease_id = ?").run(deadline, lease.leaseId);
+          } else if (field === "reassigned") {
+            store.db.prepare("UPDATE stages SET lease_id = ? WHERE lease_id = ?").run("reassigned-" + lease.leaseId, lease.leaseId);
+          } else {
+            store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?")
+              .run(field === "invalid" ? "unknown" : deadline, pending.callId);
+          }
+          if (reply === "failed") throw new Error("late upstream details");
+          return result;
+        };
+        const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        assert.equal(stateBeforeRead, "expired");
+        assert.equal(result.status, "expired");
+        assert.equal(result.result, undefined);
+        assert.equal(upstream.calls.length, 1);
+        const row = store.db.prepare("SELECT status, result_blob, result_sha256, result_bytes FROM mcp_tool_calls WHERE id=?")
+          .get(pending.callId)!;
+        assert.equal(row.status, "expired");
+        assert.equal(row.result_blob, null);
+        assert.equal(row.result_sha256, null);
+        assert.equal(row.result_bytes, null);
+        assert.throws(() => store.completeMcpToolCall(pending.callId, { text: "late retry" }), /Активный/);
+        store.failMcpToolCall(pending.callId, "late retry");
+        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, "expired");
+        const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
+        assert.equal(events.filter(e => e.type === "mcp.call.outcome_unknown").length, 1);
+        assert.ok(!events.some(e => e.type === "mcp.call.completed" || e.type === "mcp.call.failed"));
+        assert.doesNotMatch(JSON.stringify([result, events]), /late upstream details|ok:save|late retry/);
+        assert.equal(store.listRunMcpActions(lease.run.id, "default")!.actions[0]!.outcome, "unknown");
+        if (field === "execution") assert.equal(store.failLease(nodeId, lease.leaseId, "lost response").retrying, false);
+      });
+    }
+  }
+
   it("shows possible MCP writes per run without exposing arguments, results or other projects", async () => {
     const {store, upstream, gateway} = setup();
     upstream.tools = [readTool("read"), {name: "send", description: "Write", inputSchema: {type: "object", properties: {}}}];

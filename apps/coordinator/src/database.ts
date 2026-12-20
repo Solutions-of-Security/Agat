@@ -7070,9 +7070,25 @@ export class AgatStore {
     });
   }
 
+  private settleMcpExecution(callId: string, write: (row: Row, timestamp: string) => void): boolean {
+    return this.guardedWrite(() => {
+      const active = this.lockMcpCallWindow(callId);
+      if (!active || active.row.status !== "executing") return false;
+      // The UPDATE or its audit INSERT may wait even after both row locks.
+      // Retain those locks while withdrawing a result that arrived too late.
+      this.db.exec("SAVEPOINT agat_mcp_result");
+      write(active.row, active.timestamp);
+      const afterWrite = nowIso();
+      const valid = this.mcpWindowsValidAt(active.row, afterWrite);
+      if (!valid) this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_result");
+      this.db.exec("RELEASE SAVEPOINT agat_mcp_result");
+      if (!valid) this.expireMcpCalls(afterWrite, active.row);
+      return valid;
+    }, this.transactionDepth ? "default" : "read_committed");
+  }
+
   completeMcpToolCall(callId: string, result: unknown, profile?: ResolvedMcpLeaseTool["server"]["sandbox"]): void {
     const serialized = JSON.stringify(result);
-    const timestamp = nowIso();
     const resultSha256 = sha256Text(serialized), resultBytes = Buffer.byteLength(serialized);
     const envelope: Record<string, string> = { payload: serialized };
     if (isWorkspaceVerifier(profile)) {
@@ -7080,7 +7096,7 @@ export class AgatStore {
       envelope.workspaceProfile = profile.profileSha256;
     }
     const blob = encryptCredential(envelope, this.credentialsKey);
-    this.transaction(() => {
+    const completed = this.settleMcpExecution(callId, (_active, timestamp) => {
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
           result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'
@@ -7097,13 +7113,13 @@ export class AgatStore {
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
         `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });
     });
+    // A late response is an error to the gateway. Throw after committing
+    // expiry so subsequent failure handling cannot replace that outcome.
+    if (!completed) throw new Error("Активный MCP-вызов не найден");
   }
 
   failMcpToolCall(callId: string, message: string): void {
-    const timestamp = nowIso();
-    this.transaction(() => {
-      const current = this.db.prepare("SELECT transport FROM mcp_tool_calls WHERE id = ? AND status = 'executing'").get(callId);
-      if (!current) return;
+    this.settleMcpExecution(callId, (current, timestamp) => {
       const safe = current.transport === "wasi" || current.transport === "container"
         ? message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000)
         : httpToolDiagnostic(message);
@@ -19074,47 +19090,90 @@ export class AgatStore {
     }
   }
 
+  // Lock the lease before the call, just as for approval and cancellation.
+  // Sample time only after both waits. A renewal or a terminal transition
+  // on another replica may have committed while this caller was blocked.
+  private lockMcpCallWindow(callId: string) {
+    const pg = this.stateStoreDriver === "postgresql";
+    if (pg) {
+      // Cancellation may already hold the call lock and need KEY SHARE
+      // on the stage for its event. Do not obstruct that foreign key check.
+      this.db.prepare(`SELECT id FROM stages WHERE id = (
+        SELECT stage_id FROM mcp_tool_calls WHERE id = ? AND status IN ('waiting_approval','executing')
+      ) FOR NO KEY UPDATE`).get(callId);
+    }
+    const row = this.db.prepare(`
+      SELECT c.id, c.status, c.transport, c.expires_at, s.lease_expires_at AS lease_end
+      FROM mcp_tool_calls c LEFT JOIN stages s ON s.id = c.stage_id AND s.node_id = c.node_id
+        AND s.run_id = c.run_id AND s.lease_id = c.lease_id AND s.status = 'running'
+      WHERE c.id = ? AND c.status IN ('waiting_approval','executing')
+      ${pg ? "FOR UPDATE OF c" : ""}
+    `).get(callId) as Row | undefined;
+    if (!row) return null;
+    const timestamp = nowIso();
+    if (this.mcpWindowsValidAt(row, timestamp)) return { row, timestamp };
+    this.expireMcpCalls(timestamp, row);
+    return null;
+  }
+
   private cleanupExpiredMcpCalls(target?: Row): void {
     this.transaction(() => {
-      // Batch maintenance runs after cleanupExpiredLeases. A still-running stage
-      // may be locked by a timely renewal and must not expire from a stale read.
-      // A worker poll can arrive before maintenance. Wait for that lease first.
-      if (target && this.stateStoreDriver === "postgresql") {
-        this.db.prepare("SELECT id FROM stages WHERE id = ? FOR UPDATE").get(String(target.stage_id));
-      }
-      const timestamp = nowIso();
-      // A single conditional transition also rechecks the predicate when
-      // another replica has already claimed, cancelled or completed the call.
-      for (const status of ["waiting_approval", "executing"]) {
-        const wasExecuting = status === "executing";
-        const error = wasExecuting
-          ? "Lease или execution window истёк; результат upstream неизвестен"
-          : "Lease или approval истёк";
-        const expired = this.db.prepare(`
-          UPDATE mcp_tool_calls SET status = 'expired', error = ?, completed_at = ?, updated_at = ?
-          WHERE status = ? ${target ? "AND id = ?" : ""} AND (expires_at <= ? OR NOT EXISTS (
-            SELECT 1 FROM stages s
-            WHERE s.id = mcp_tool_calls.stage_id AND s.lease_id = mcp_tool_calls.lease_id
-              AND s.node_id = mcp_tool_calls.node_id AND s.status = 'running'
-              ${target ? "AND s.lease_expires_at > ?" : ""}
-          ))
-          RETURNING id, run_id, stage_id, node_id, public_name
-        `).all(error, timestamp, timestamp, status, ...(target ? [String(target.id), timestamp, timestamp] : [timestamp])) as Row[];
-        for (const call of expired) {
-          this.addEvent(
-            String(call.run_id),
-            String(call.stage_id),
-            typeof call.node_id === "string" ? call.node_id : null,
-            wasExecuting ? "error" : "warn",
-            wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
-            wasExecuting
-              ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
-              : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
-            { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
-          );
+      if (target) this.lockMcpCallWindow(String(target.id));
+      else this.expireMcpCalls(nowIso());
+    }, this.transactionDepth ? "default" : "read_committed");
+  }
+
+  private expireMcpCalls(timestamp: string, locked?: Row): void {
+    // A single call has already failed the locked deadline check. Batch
+    // maintenance follows lease cleanup and must not race a timely renewal.
+    const condition = locked ? "id = ?" : `(expires_at <= ? OR NOT EXISTS (
+      SELECT 1 FROM stages s
+      WHERE s.id = mcp_tool_calls.stage_id AND s.lease_id = mcp_tool_calls.lease_id
+        AND s.node_id = mcp_tool_calls.node_id AND s.status = 'running'
+    ))`;
+    for (const status of ["waiting_approval", "executing"]) {
+      if (locked && locked.status !== status) continue;
+      const wasExecuting = status === "executing";
+      const error = wasExecuting
+        ? "Lease или execution window истёк; результат upstream неизвестен"
+        : "Lease или approval истёк";
+      const expired = this.db.prepare(`
+        UPDATE mcp_tool_calls SET status = 'expired', error = ?, completed_at = ?, updated_at = ?
+        WHERE status = ? AND ${condition}
+        RETURNING id, run_id, stage_id, node_id, public_name
+      `).all(error, timestamp, timestamp, status, locked ? String(locked.id) : timestamp) as Row[];
+      for (const call of expired) {
+        const nodeId = String(call.node_id);
+        const record = (node: string | null) => this.addEvent(
+          String(call.run_id),
+          String(call.stage_id),
+          node,
+          wasExecuting ? "error" : "warn",
+          wasExecuting ? "mcp.call.outcome_unknown" : "mcp.call.expired",
+          wasExecuting
+            ? `Окно MCP-вызова ${String(call.public_name)} истекло; результат upstream неизвестен`
+            : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
+          { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
+        );
+        // Calls keep historical node IDs after managed pool removal.
+        // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
+        // node explicitly, so let the FK arbitrate a concurrent deletion.
+        if (this.stateStoreDriver !== "postgresql") {
+          record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
+          continue;
         }
+        this.db.exec("SAVEPOINT agat_mcp_event");
+        try {
+          record(nodeId);
+        } catch (error) {
+          const failure = error as { code?: string; constraint?: string };
+          if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
+          this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
+          record(null);
+        }
+        this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
       }
-    });
+    }
   }
 
   // Frequent reads (including empty event polls) normally fit one round
