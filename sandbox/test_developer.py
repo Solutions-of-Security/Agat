@@ -56,7 +56,7 @@ class GitWorkspaceTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name)
-        self.git("init", "-q")
+        self.git("init", "--object-format=sha1", "-q")
         (self.repo / "lib.py").write_text("value = 1\n")
         (self.repo / "test.py").write_text("assert True\n")
         (self.repo / "link").symlink_to("test.py")
@@ -95,6 +95,98 @@ class GitWorkspaceTest(unittest.TestCase):
         self.git("apply", "--cached", "-", input=result["patch"].encode())
         self.assertEqual(self.git("show", ":lib.py"), text.encode())
         self.assertEqual((self.repo / "lib.py").read_text(), "value = 1\n")
+
+    def test_exact_commit_for_both_git_object_formats(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "project"
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
+                                                "-c", "commit.gpgsign=false", *args], timeout=10)
+
+            repo.mkdir()
+            git("init", "--object-format=sha256", "-q")
+            (repo / "lib.py").write_text("value = 2\n")
+            (repo / "test.py").write_text("assert True\n")
+            git("add", "lib.py", "test.py")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+            commit = git("rev-parse", "HEAD").decode().strip()
+            self.assertEqual(len(commit), 64)
+            self.assertEqual(snapshot(repo, "demo", commit, ["lib.py"], "test.py", [])["baseCommit"], commit)
+            with self.assertRaisesRegex(ValueError, "full commit"):
+                snapshot(repo, "demo", commit[:40], ["lib.py"], "test.py", [])
+
+    def test_paths_are_relative_to_the_repository_root(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "lib.py").write_text("value = 3\n")
+        (nested / "test.py").write_text("assert True\n")
+        self.git("add", "nested")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c",
+                 "commit.gpgsign=false", "commit", "-qm", "nested")
+        commit = self.git("rev-parse", "HEAD").decode().strip()
+        with self.assertRaisesRegex(ValueError, "repository root"):
+            snapshot(nested, "demo", commit, ["lib.py"], "test.py", [])
+        pinned = snapshot(self.repo, "demo", commit, ["nested/lib.py"], "nested/test.py", [])
+        self.assertEqual(pinned["files"]["nested/lib.py"], "value = 3\n")
+        self.assertEqual(snapshot(self.repo, "demo", self.commit, ["lib.py"], "test.py", []), self.manifest)
+
+    def test_build_context_outside_checkout_and_git_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            outside = Path(temporary)
+            alias = outside / "alias"
+            alias.symlink_to(self.repo, target_is_directory=True)
+            linked = outside / "linked"
+            self.git("worktree", "add", "-q", "--detach", str(linked), self.commit)
+            self.assertEqual(snapshot(linked, "demo", self.commit, ["lib.py"], "test.py", []), self.manifest)
+            bare = outside / "bare.git"
+            self.git("clone", "--bare", "--quiet", str(self.repo), str(bare))
+            self.assertEqual(snapshot(bare, "demo", self.commit, ["lib.py"], "test.py", []), self.manifest)
+            cases = [(self.repo, self.repo), (self.repo, alias), (bare, bare), (self.repo, linked),
+                     (linked, linked), (linked, self.repo / ".git"), (linked, self.repo)]
+            alternate = linked.with_name(linked.name.upper())
+            if alternate.exists() and alternate.samefile(linked):
+                cases.append((linked, alternate))
+            for source, folder in cases:
+                output = folder / "build"
+                with self.subTest(folder=folder):
+                    command = [sys.executable, "-B", str(workspace.ROOT / "prepare.py"), str(output),
+                               "--repo", str(source), "--name", "demo", "--commit", self.commit,
+                               "--test", "test.py", "--edit", "lib.py"]
+                    result = subprocess.run(command, capture_output=True, timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"outside", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_only_commits_are_revisions(self):
+        self.assertEqual(len(self.commit), 40)
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "tag.gpgsign=false",
+                 "tag", "-a", "v-test", "-m", "release", self.commit)
+        for ref in ("v-test", "HEAD^{tree}"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "full commit"):
+                snapshot(self.repo, "demo", self.git("rev-parse", ref).decode().strip(), ["lib.py"], "test.py", [])
+
+    def test_cli_avoids_bytecode_in_source_and_allows_external_contexts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            outside = Path(temporary)
+            linked = outside / "linked checkout"
+            bare = outside / "mirror" / ".git"
+            bare.parent.mkdir()
+            self.git("worktree", "add", "-q", "--detach", str(linked), self.commit)
+            self.git("clone", "--quiet", "--bare", str(self.repo), str(bare))
+            # Run the CLI without -B as if the tool itself lived in the chosen repository.
+            for name in ("prepare.py", "workspace.py", "stdio_bridge.py", "Dockerfile"):
+                (self.repo / name).write_bytes((workspace.ROOT / name).read_bytes())
+            before = self.git("status", "--porcelain", "--untracked-files=all")
+            for source, output in [(self.repo, outside / "context"), (linked, outside / "other"),
+                                   (bare, bare.parent / "context")]:
+                with self.subTest(source=source):
+                    subprocess.run([sys.executable, str(self.repo / "prepare.py"), str(output), "--repo", str(source),
+                                    "--name", "demo", "--commit", self.commit, "--test", "test.py", "--edit", "lib.py"],
+                                   check=True, timeout=20)
+                    self.assertEqual(workspace.load_snapshot(output / "workspace.json"), self.manifest)
+            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), before)
+            self.assertFalse((self.repo / "__pycache__").exists())
 
     def test_commit_path_and_file_guards(self):
         for path in ["../src", "/tmp/file", "folder/../x", ".git/config", "folder//x", "link", "missing"]:
