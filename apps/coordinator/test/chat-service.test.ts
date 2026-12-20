@@ -1079,7 +1079,9 @@ test("two HTTP coordinators on independent SQLite connections admit just one rep
     });
     const replies = await Promise.all(addresses.map(submit));
     assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409]);
-    assert.deepEqual(await replies.find(reply => reply.status === 200)!.json(), { eventId, status: "pending" });
+    assert.deepEqual(await replies.find(reply => reply.status === 200)!.json(), {
+      conversationId: url.split("/").at(-1), eventId, replayedVersion: deliveryVersion, replays: 1, status: "pending",
+    });
     assert.match((await replies.find(reply => reply.status === 409)!.json()).error, /обновите/i);
     assert.equal((await submit(addresses[1]!)).status, 409);
     const refreshed = await fetch(addresses[0] + "/deliveries?filter=attention", { headers });

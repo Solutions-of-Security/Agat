@@ -388,3 +388,153 @@ test("an external chat needs fresh consent after reset and sends the original ap
     expect(store.modelConnections.summary("default").calls).toEqual([]);
   }, /net::ERR_FAILED|server responded with a status of 409/, true);
 });
+
+test("delivery confirmation follows one attempt, preserves drafts and cannot run twice", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store, text, runs }) => {
+    const { ids, section } = await seedDeliveries(box, store, 2);
+    const eventId = ids[0];
+    const calls = [];
+    const gate = Promise.withResolvers();
+    const committed = Promise.withResolvers();
+    await page.route("**/chat/conversations/*/replay", async route => {
+      calls.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      if (response.ok()) {
+        committed.resolve();
+        await gate.promise;
+      }
+      await route.fulfill({ response });
+    });
+    await text.fill("Мой черновик");
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    const open = section.getByRole("listitem").filter({ hasText: eventId }).getByRole("button", { name: "Сверить и повторить" });
+    const confirm = page.getByRole("dialog", { name: "Повторить доставку?" });
+    const check = confirm.getByRole("checkbox");
+    const accept = confirm.getByRole("button", { name: "Поставить в очередь" });
+    await open.click();
+    await expect(confirm).toContainText(eventId);
+    await expect(accept).toBeDisabled();
+    await check.check();
+    await expect(accept).toBeEnabled();
+    await page.screenshot({ path: testInfo.outputPath("chat-delivery-replay.png"), animations: "disabled" });
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    await expect(open).toBeFocused();
+    expect(calls).toHaveLength(0);
+    await open.click();
+    await expect(check).not.toBeChecked();
+    await check.check();
+    // The attempt was replaced by another coordinator during review.
+    store.db.prepare("UPDATE chat_outbox SET attempt_id = ? WHERE id = ?").run(randomUUID(), eventId);
+    await accept.click();
+    await expect(box.getByRole("alert")).toContainText("Повтор отклонён");
+    expect(calls).toHaveLength(1);
+    await open.click();
+    await expect(accept).toBeDisabled();
+    await check.check();
+    try {
+      await accept.evaluate(button => { button.click(); button.click(); });
+      await committed.promise;
+      await expect(text).toBeDisabled();
+      await expect(box.getByText("Запрашиваем повтор", { exact: false })).toBeVisible();
+    } finally { gate.resolve(); }
+    await expect(box.getByText("Повтор поставлен в очередь", { exact: false })).toContainText(eventId);
+    await expect(text).toBeEnabled();
+    await expect(text).toHaveValue("Мой черновик");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual({ eventId, confirmNotDelivered: true, deliveryVersion: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(calls[0].deliveryVersion).not.toBe(calls[1].deliveryVersion);
+    expect(store.db.prepare("SELECT replays FROM chat_outbox WHERE id = ?").get(eventId).replays).toBe(1);
+    expect(store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get().n).toBe(1);
+    expect(runs()).toBe(0);
+  }, /server responded with a status of 409/, false, true);
+});
+
+test("lost and unrelated acknowledgements of committed replays require a new manual review", async ({ page }) => {
+  await withChat(page, async ({ box, store, runs }) => {
+    const { ids, section } = await seedDeliveries(box, store, 2);
+    const calls = [];
+    await page.route("**/chat/conversations/*/replay", async route => {
+      calls.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      if (calls.length === 1) return route.abort("failed");
+      return route.fulfill({ response, json: { ...await response.json(), eventId: ids[1] } });
+    });
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    await section.getByRole("button", { name: "Все", exact: true }).click();
+    for (const eventId of [ids[1], ids[0]]) {
+      const item = section.getByRole("listitem").filter({ hasText: eventId });
+      await item.getByRole("button", { name: "Сверить и повторить" }).click();
+      const confirm = page.getByRole("dialog", { name: "Повторить доставку?" });
+      if (eventId === ids[0]) await confirm.getByRole("checkbox").check();
+      else await expect(confirm.getByRole("checkbox")).toHaveCount(0);
+      await confirm.getByRole("button", { name: "Поставить в очередь" }).click();
+      const alert = box.getByRole("alert");
+      await expect(alert).toContainText("Постановка в очередь не подтверждена");
+      await expect(alert).toContainText(eventId);
+      await expect(item).toContainText("повторов вручную 1");
+      await expect(box.getByText("Повтор поставлен в очередь", { exact: false })).toHaveCount(0);
+    }
+    await section.getByRole("button", { name: "Обновить уведомления" }).click();
+    await expect(section.getByRole("listitem")).toHaveCount(2);
+    expect(calls.map(item => item.eventId)).toEqual([ids[1], ids[0]]);
+    expect(calls[0]).not.toHaveProperty("confirmNotDelivered");
+    expect(store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get().n).toBe(2);
+    expect(runs()).toBe(0);
+  }, /net::ERR_FAILED/, false, true);
+});
+
+test("a live review survives a neighbouring change but not a replacement of the selected attempt", async ({ page }) => {
+  await withChat(page, async ({ box, store }) => {
+    const { ids, session, section, select } = await seedDeliveries(box, store, 3);
+    const due = Date.now() + 600_000;
+    const update = store.db.prepare("UPDATE chat_outbox SET status = 'retry', due = ? WHERE id = ?");
+    update.run(due, ids[2]);
+    await select.selectOption("");
+    await select.selectOption(session);
+    await section.getByRole("button", { name: /К проверке · 2/ }).click();
+    const calls = [];
+    await page.route("**/chat/conversations/*/replay", async route => {
+      calls.push(route.request().postDataJSON());
+      return route.continue();
+    });
+    const open = section.getByRole("listitem").filter({ hasText: ids[0] }).getByRole("button", { name: "Сверить и повторить" });
+    const confirm = page.getByRole("dialog", { name: "Повторить доставку?" });
+    await open.click();
+    await confirm.getByRole("checkbox").check();
+    const refreshed = page.waitForResponse("**/chat/conversations/*/deliveries?filter=attention");
+    update.run(due + 1, ids[2]);
+    await refreshed;
+    await expect(confirm.getByRole("checkbox")).toBeChecked();
+    store.db.prepare("UPDATE chat_outbox SET attempt_id = ? WHERE id = ?").run(randomUUID(), ids[0]);
+    await expect(confirm).toHaveCount(0);
+    const interrupted = section.getByRole("alert").filter({ hasText: "Повтор не отправлен" });
+    const results = section.getByRole("group", { name: "Страница уведомлений" });
+    for (const replace of [true, false]) {
+      await expect(interrupted).toContainText(ids[0]);
+      await expect(results).toBeFocused();
+      expect(calls).toHaveLength(0);
+      await open.click();
+      await expect(confirm.getByRole("checkbox")).not.toBeChecked();
+      await confirm.getByRole("checkbox").check();
+      const gate = Promise.withResolvers();
+      const reading = Promise.withResolvers();
+      await page.route("**/chat/conversations/*/deliveries?filter=attention", async route => {
+        reading.resolve();
+        await gate.promise;
+        await route.continue();
+      }, { times: 1 });
+      update.run(due + (replace ? 2 : 3), ids[2]);
+      try {
+        await reading.promise;
+        await confirm.getByRole("button", { name: "Поставить в очередь" }).click();
+        await expect(section.getByText("Проверяем состояние…")).toBeVisible();
+        expect(calls).toHaveLength(0);
+        if (replace) store.db.prepare("UPDATE chat_outbox SET attempt_id = ? WHERE id = ?").run(randomUUID(), ids[0]);
+      } finally { gate.resolve(); }
+    }
+    await expect(box.getByText("Повтор поставлен в очередь", { exact: false })).toContainText(ids[0]);
+    expect(calls).toHaveLength(1);
+  }, undefined, false, true);
+});

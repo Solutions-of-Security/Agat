@@ -3213,6 +3213,17 @@ p {
   gap: 7px;
 }
 
+.action-dialog__check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  font-size: 14px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.action-dialog__check input { flex: none; width: 18px; height: 18px; margin: 1px 0; }
+
 .action-dialog__field > span {
   display: flex;
   align-items: baseline;

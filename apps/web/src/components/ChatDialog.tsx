@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { api, ApiError } from "../lib/api";
 import { activeProjectId, activeProjectRevision, localSessionRevision } from "../lib/auth";
 import { readChatReceipt, validHistoryVersion, type ChatMessage } from "../lib/chatTurns";
+import { needsReview, readReplayReceipt, type ChatDelivery } from "../lib/chatDeliveries";
 import type { Agent } from "../types";
 import { Icon } from "./Icon";
 import { ChatDeliveries } from "./ChatDeliveries";
@@ -14,7 +15,7 @@ interface History extends Conversation {
   deliveryIssues?: number;
   deliveries: { eventId: string; status: string; type: string; attempts: number; deliveryVersion?: string }[];
 }
-interface Settings { callback: boolean; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
+interface Settings { enabled: boolean; callback: boolean; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
 const states: Record<string, string> = {
   queued: "В очереди", running: "В работе", waiting_approval: "Нужно согласование", completed: "Завершён",
   cancelled: "Отменён", failed: "Ошибка", pending: "Ожидает отправки", sending: "Отправка", retry: "Повтор",
@@ -47,6 +48,9 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const writing = useRef<AbortController | null>(null);
   const [readError, setReadError] = useState("");
   const [resetTurn, setResetTurn] = useState<string | null>(null);
+  const [replayRevision, setReplayRevision] = useState(0);
+  const [receipt, setReceipt] = useState<{ eventId: string; text: string; error?: boolean }>();
+  const receiptLabel = useRef<HTMLParagraphElement>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -57,6 +61,8 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const ready = !!current && current.request === reload && !readError;
   const versioned = validHistoryVersion(current?.historyVersion);
   const changed = !!text.trim() && draftVersion !== current?.historyVersion;
+  const canReplay = current && !readError && !pending && !retry && resetTurn !== last?.id && !current.closed && !!settings?.enabled &&
+    (current.bindingId ? settings.telegram?.bindings.some(item => item.id === current.bindingId) : settings.callback);
   const canSend = ready && versioned && !busy && !current.closed && !current.bindingId &&
     !!text.trim() && !changed && !pending && !retry && (!current.external || (!!consent && consent === current.consentCode));
   const agentName = (agent: string) => agents.find(item => item.id === agent)?.name ?? agent;
@@ -105,7 +111,12 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [id, last?.id, last?.status]);
 
+  useEffect(() => {
+    if (receipt) receiptLabel.current?.focus();
+  }, [receipt]);
+
   function clearDraft() {
+    setReceipt(undefined);
     setConsent(null);
     setText("");
     setDraftVersion(null);
@@ -128,12 +139,43 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     const operation = new AbortController();
     writing.current = operation;
     setPending(true);
+    setReceipt(undefined);
     setError("");
     return { signal: operation.signal, checkContext };
   }
   function endWrite() {
     writing.current = null;
     setPending(false);
+  }
+  async function replay(item: ChatDelivery) {
+    if (!canReplay || !ready || !needsReview(item.status)) return;
+    const request = beginWrite();
+    if (!request) return;
+    const { eventId, deliveryVersion } = item;
+    setReceipt({ eventId, text: "Запрашиваем повтор доставки…" });
+    try {
+      const response = await api.chatReplay(id, { ...request, body: JSON.stringify({
+        eventId, deliveryVersion, ...(item.status === "unknown" && { confirmNotDelivered: true }),
+      }) });
+      await readReplayReceipt(response, id, item);
+      checkContext();
+      setReceipt({ eventId, text: "Повтор поставлен в очередь. Результат доставки проверьте в списке уведомлений." });
+    } catch (reason) {
+      if (request.signal.aborted) return;
+      const message = reason instanceof ApiError && reason.status === 409
+        ? "Повтор отклонён. Проверьте текущее состояние уведомления и канала."
+        : reason instanceof ApiError && [401, 403, 404].includes(reason.status)
+          ? "Нет доступа к повтору. Проверьте диалог и права в проекте."
+          : "Постановка в очередь не подтверждена. Перед новым повтором проверьте уведомление в списке и у получателя.";
+      setReceipt({ eventId, text: message, error: true });
+    } finally {
+      if (!request.signal.aborted) {
+        // Refresh an older page even when the latest hundred rows have not changed.
+        setReplayRevision(value => value + 1);
+        refresh();
+      }
+      endWrite();
+    }
   }
   async function send(message: ChatMessage) {
     const request = beginWrite();
@@ -236,11 +278,14 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         {current.deliveries[0] && (typeof current.deliveryIssues === "number" && current.deliveries[0].deliveryVersion ?
           <ChatDeliveries key={id} id={id} channel={current.bindingId ? "Telegram" : "HTTPS"} issues={current.deliveryIssues}
             latest={states[current.deliveries[0].status] ?? "Последнее событие"}
-            revision={current.deliveries.map(item => item.deliveryVersion).join(":") + ":" + current.deliveryIssues}
+            refreshing={!ready} onReplay={canReplay ? replay : undefined}
+            revision={replayRevision + ":" + current.deliveries.map(item => item.deliveryVersion).join(":") + ":" + current.deliveryIssues}
             checkContext={checkContext} onRefresh={refresh} /> : <details>
           <summary>Доставка · {states[current.deliveries[0]!.status]}</summary>
           {current.deliveries.slice(0, 8).map(item => <p key={item.eventId}>{item.eventId.slice(0, 8)} · {states[item.status]} · попыток {item.attempts}</p>)}
         </details>)}
+        {receipt && <p className={"chat-dialog__receipt" + (receipt.error ? " form-error" : "")} tabIndex={-1}
+          ref={receiptLabel} role={receipt.error ? "alert" : "status"}>{receipt.text} <code>{receipt.eventId}</code></p>}
         {!current.closed && !current.bindingId && !versioned &&
           <p role="alert" className="form-error">Обновите координатор, чтобы отправлять сообщения с проверкой истории.</p>}
         {current.closed && !!text && <p role="status">Диалог закрыт. Скопируйте черновик перед выходом.</p>}

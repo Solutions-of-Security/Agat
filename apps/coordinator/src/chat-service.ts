@@ -630,7 +630,8 @@ export class ChatService {
               eventSha256: digest(eventId), priorStatus: prior.status, attempts: prior.attempts, replays: prior.replays + 1,
             });
           });
-          return { eventId, status: "pending" };
+          return { conversationId: session.id, eventId, replayedVersion: data.deliveryVersion,
+            replays: prior.replays + 1, status: "pending" };
         }
         default: throw new ChatError(404, "Неизвестное действие диалога");
       }

@@ -55,3 +55,12 @@ export async function readDeliveryPage(response: Response, id: string, filter: D
   if (nextBefore !== null && (!validChatId(nextBefore) || nextBefore !== deliveries.at(-1)?.eventId)) throw invalid;
   return { deliveries, nextBefore };
 }
+
+export async function readReplayReceipt(response: Response, id: string, item: ChatDelivery) {
+  const value = await chatJson(response);
+  if (!object(value) || value.conversationId !== id || value.eventId !== item.eventId ||
+      value.replayedVersion !== item.deliveryVersion || value.status !== "pending" ||
+      !count(value.replays) || value.replays !== item.replays + 1) {
+    throw new Error("Не удалось проверить постановку уведомления в очередь.");
+  }
+}
