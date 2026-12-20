@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { expect, test } from "@playwright/test";
 import { withRemote } from "./remote-fixture.mjs";
 import http from "node:http";
@@ -14,7 +15,7 @@ for (const statusOnly of [false,true]) test(statusOnly
   ? "a status-only A2A result retains the reserve and displays the outbound id"
   : "the operator selects the exact A2A skill, confirms its recipient and sees one paid draft", async ({page,request},info) => {
   const directory = await mkdtemp(path.join(tmpdir(),"agat-a2a-browser-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:"+port;
   const shutdown = new AbortController();
   const sent = [];

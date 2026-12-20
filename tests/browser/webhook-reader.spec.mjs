@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import {test, expect} from "@playwright/test";
 import {mkdtemp, rm} from "node:fs/promises";
 import os from "node:os";
@@ -11,7 +12,7 @@ import {createCoordinatorServer} from "../../apps/coordinator/dist/server.js";
 
 test("a project reader finds a historical webhook without process editor access", async ({page}) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-hook-reader-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const store = new AgatStore(":memory:", {seedDemo: false, credentialsKey: "fixture-only", artifactsDir: directory});
   const shutdown = new AbortController();

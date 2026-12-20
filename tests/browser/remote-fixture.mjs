@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { createCoordinatorServer } from "../../apps/coordinator/dist/server.js";
 
 export async function withRemote(run, {adminToken = "", modelEndpoints = [], inputModes = ["text/plain"], outputModes = ["text/plain"]} = {}) {
   const directory = await mkdtemp(path.join(tmpdir(),"agat-a2a-registration-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const endpoint = "https://peer.invalid/agent";
   const store = new AgatStore(":memory:",{ seedDemo:false, artifactsDir:directory, credentialsKey:"test-local-only-a2a-browser",
