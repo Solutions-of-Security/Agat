@@ -102,11 +102,12 @@ test("changing the recipient revision during submit does not transfer consent", 
   const launch = run.getByRole("button",{name:"Запустить",exact:true});
   await expect(launch).toBeDisabled();
   await expect(run).toContainText("provider.invalid");
+  await run.getByRole("button",{name:"Проверить передачу", exact:true}).click();
   await run.getByLabel("Разрешаю передачу публичного контекста").check();
   await expect(launch).toBeEnabled();
   await page.route("**/api/v1/runs", async route => {
     if (route.request().method() === "POST") {
-      expect(route.request().postDataJSON().publicModelContext).toEqual([model.reference + ":1"]);
+      expect(route.request().postDataJSON().request.publicModelContext).toEqual([model.reference + ":1"]);
       const change = await request.patch("/api/v1/model-connections/"+model.id, { data:{revision:1, budgetMicros:2000} });
       expect(change.ok()).toBe(true);
     }

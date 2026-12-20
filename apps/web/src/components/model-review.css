@@ -33,3 +33,8 @@
   .model-review { padding: 12px; gap: 10px; }
   .approval-decision:has(.model-review__notice, .model-review) .approval-decision__actions { grid-template-columns: minmax(0, 1fr); }
 }
+
+.launch-review .approval-toggle small { font-size: 13px; line-height: 1.45; }
+.launch-review .approval-toggle strong { font-size: 14px; }
+.launch-review .form-error { color: var(--danger); }
+.launch-review > button { justify-self: start; }

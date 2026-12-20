@@ -25,11 +25,12 @@ test("the launch dialog binds consent to a project permission even after reopeni
     await run.getByRole("button",{name:"Далее: проверка"}).click();
     const launch = run.getByRole("button",{name:"Запустить",exact:true});
     await expect(launch).toBeDisabled();
+    await run.getByRole("button",{name:"Проверить передачу", exact:true}).click();
     await run.getByLabel("Разрешаю передачу публичного контекста").check();
     const submitted = [];
     await page.route("**/api/v1/runs",async route => {
       if (route.request().method()==="POST") {
-        submitted.push(route.request().postDataJSON().publicModelContext);
+        submitted.push(route.request().postDataJSON().request.publicModelContext);
         await policy(false,2);
         await policy(true,3);
       }
