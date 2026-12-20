@@ -1,5 +1,12 @@
 import type { A2AOutboundTaskSummary as Receipt } from "../types";
 
+export function answerFormatLabel(format:unknown) {
+  if (format===undefined) return "Обычный текст";
+  if (format==="json_schema") return "JSON-схема";
+  if (format==="answer_tool") return "Функция return_answer";
+  return "Неизвестный формат";
+}
+
 export const callStatus = {
   settled: "Расход учтён", unknown: "Стоимость неизвестна", reserved: "Средства зарезервированы",
   failed_settled: "Ошибка, расход учтён", failed_unknown: "Ошибка, стоимость неизвестна", blocked: "Отправка отменена",

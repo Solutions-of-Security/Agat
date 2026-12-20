@@ -1673,6 +1673,7 @@ export interface CreateEvalExperimentRequest {
   minQualityScore: number;
 }
 
+export type OpenRouterFormat = "json_schema" | "answer_tool";
 export interface ModelConnection {
   recipient: string;
   consentReference?: string;
@@ -1702,6 +1703,7 @@ export interface ModelCallSummary {
     actualProvider?: string;
     requestId?: string;
     serverTools?: "reported" | "unverified";
+    answerFormat?: OpenRouterFormat;
     reservation?: {kind:"local"|"fixed"; reservedMicros:number} | {
       kind:"tokens"; reservedMicros:number; inputMicros:number; outputMicros:number;
       inputLimit:number; outputLimit:number;
@@ -1720,6 +1722,7 @@ export interface ModelCallSummary {
 }
 export type ModelArchiveChange = { restore: false } | { restore: true; apiKey?: string };
 export interface ModelRegistry extends ModelSpend {
+  openRouterFormats?: OpenRouterFormat[];
   calls: ModelCallSummary[];
   callFilter?: "all"|"held";
   nextBefore?: string|null;
@@ -1727,6 +1730,7 @@ export interface ModelRegistry extends ModelSpend {
   endpoints: string[]; budgetMicros: number; runMicros: number;
   connections: Array<ModelConnection & ModelSpend & {
     id: string; endpoint: string; upstream?: string; hasKey: boolean; budgetMicros: number;
+    answerFormat?: OpenRouterFormat;
     archive?: {at:string; requiresKey:boolean};
     skillId?: string; tenant?: string | null; priceMicros?: number;
     inputMicros?: number; outputMicros?: number;

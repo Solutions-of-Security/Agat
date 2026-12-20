@@ -4,8 +4,10 @@ import { ConnectionDirectoryButton } from "./ConnectionDirectory";
 import { ModelPermissionButton } from "./ModelTransferPermission";
 import { ModelCallHistory, ProjectSpend, type JournalPage } from "./ModelCallHistory";
 import { splitSpend, usd } from "./model-cost";
+import { useModelEditContext } from "./model-edit-context";
 import { ModelTariffEditor } from "./ModelTariffEditor";
-import type { ModelArchiveChange, ModelRegistry } from "../types";
+import type { ModelArchiveChange, ModelRegistry, OpenRouterFormat } from "../types";
+import { answerFormatLabel } from "../lib/connectionLabels";
 import { ArchiveButton, RestoreModel } from "./ModelArchive";
 import { connectionIsCurrent } from "../lib/connectionDirectory";
 import type { CatalogCheck } from "../lib/modelCatalog";
@@ -17,6 +19,29 @@ const micros = (data:FormData,name:string) => Math.round(Number(data.get(name))*
 const failure = (e:unknown) => e instanceof Error ? e.message : "Не удалось выполнить запрос";
 
 type Connection = ModelRegistry["connections"][number];
+type FormatConfirmation={
+  id:string|null; name:string; model:string; upstream:string; format:OpenRouterFormat|undefined;
+};
+const formats=["json_schema","answer_tool"] as const;
+function matchesFormat(c:Partial<Connection>,expected:FormatConfirmation) {
+  return c.provider==="openrouter" && c.name===expected.name && c.endpoint===fixed.openrouter
+    && c.model===expected.model && c.upstream===expected.upstream && c.revision===1
+    && c.answerFormat===expected.format && c.enabled===true && c.hasKey===true && !c.archive
+    && c.id===expected.id && c.reference==="connection:"+expected.id;
+}
+
+// Retain only the expected public fields for a subsequent registry refresh.
+function confirmation(result:unknown,data:FormData,format:OpenRouterFormat|undefined,previous:ModelRegistry) {
+  const created=result as Partial<Connection>|null;
+  const id=created?.id;
+  const expected:FormatConfirmation={
+    id:null,name:String(data.get("name")).trim(),model:String(data.get("model")).trim(),
+    upstream:String(data.get("upstream")).trim(),format,
+  };
+  if (created && typeof id==="string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+      && !previous.connections.some(c=>c.id===id) && matchesFormat(created,{...expected,id})) expected.id=id;
+  return expected;
+}
 type KnownRevision = {
   revision: number;
   expected?: { enabled: boolean; hasKey: boolean; requiresKey?: boolean };
@@ -83,10 +108,16 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
   const [catalog,setCatalog] = useState<CatalogCheck>();
   const [needsReload,setNeedsReload] = useState(false);
   const [currentSession] = useState(connectionIsCurrent);
+  const checkCreation=useModelEditContext();
+  const pendingFormat=useRef<FormatConfirmation|null>(null);
   const catalogRequest = useRef<AbortController | null>(null);
   const minimumRevisions = useRef(new Map<string,KnownRevision>());
   const [page,setPage] = useState<JournalPage>({held:false,cursors:[]});
   const [provider,setProvider] = useState("ollama");
+  const [answerFormat,setAnswerFormat]=useState<OpenRouterFormat|"">("");
+  const formatHint=useId();
+  const supportedFormats=formats.filter(f=>Array.isArray(registry?.openRouterFormats) && registry.openRouterFormats.includes(f));
+  const formatLost=answerFormat!=="" && !supportedFormats.includes(answerFormat);
   // null marks a lost selection. Reappearing after a refresh requires explicit selection.
   const [endpoint,setEndpoint] = useState<string | null>("");
   const [open,setOpen] = useState(false);
@@ -108,6 +139,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     return ()=>{controller.abort(); catalogRequest.current?.abort();};
   },[]);
   function catalogAccessLost() {
+    pendingFormat.current=null;
     setRegistry(undefined);
     setEditor(null);
     setOpen(false);
@@ -160,16 +192,26 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       return false;
     }
   }
-  async function perform(action?:()=>Promise<string>,target = page, costChange = false) {
+  async function perform(action?:()=>Promise<string|FormatConfirmation>,target = page, costChange = false) {
     if (busy || (action && outdated)) return;
     setCatalog(undefined);
     setBusy(true);setNotice("");setError("");
     try {
-      if (action) setNotice(await action());
-      const updated = await reloadRegistry(target);
-      if (!action && updated) setNotice("Журнал вызовов обновлён.");
+      const result=await action?.();
+      if (typeof result==="string") setNotice(result);
+      if (result && typeof result==="object") pendingFormat.current=result;
+      const expected=pendingFormat.current;
+      const updated=expected ? await reloadRegistry(target,checkCreation,AbortSignal.timeout(15000)) : await reloadRegistry(target);
+      if (updated && expected) {
+        pendingFormat.current=null;
+        const matches=updated.connections.filter(c=>c.id===expected.id);
+        if (expected.id && matches.length===1 && matchesFormat(matches[0]!,expected)) {
+          setNotice("Подключение добавлено. Формат · "+answerFormatLabel(expected.format));
+        } else setError("Сервер не подтвердил выбранный формат. Проверьте, появилось ли подключение в списке и какой формат указан.");
+      } else if (!action && updated) setNotice("Журнал вызовов обновлён.");
       if (action) await onChanged();
     } catch(e) {
+      if (!currentSession()) {catalogAccessLost(); return;}
       setError(failure(e));
       if (e instanceof ApiError && e.code === "MODEL_REVISION_CONFLICT") {
         if (!await reloadRegistry()) setError("Настройки изменились. Не удалось получить текущую версию. Повторите загрузку и сверьте значения.");
@@ -211,7 +253,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       const latest=matches[0];
       if (matches.length!==1 || !latest?.enabled || latest.archive || latest.revision!==c.revision
           || latest.provider!==c.provider || latest.model!==c.model || latest.endpoint!==c.endpoint
-          || latest.upstream!==c.upstream || latest.consentReference!==c.consentReference) {
+          || latest.upstream!==c.upstream || latest.answerFormat!==c.answerFormat || latest.consentReference!==c.consentReference) {
         setError("Настройки изменились. Проверьте подключение заново.");
       } else if (result) setCatalog(result);
       else setError(problem || "Не удалось проверить каталог.");
@@ -285,6 +327,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
   const a2a = provider==="a2a";
   function chooseProvider(next: string) {
     setProvider(next);
+    setAnswerFormat("");
     setEndpoint(next === "a2a" ? "" : addresses(registry, next)[0] ?? "");
   }
   const endpoints = addresses(registry, provider);
@@ -293,18 +336,22 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
   const external = a2a || address && !["localhost","127.0.0.1","[::1]"].includes(new URL(address).hostname);
   function submit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (locked || !address) return;
+    if (locked || !address || formatLost || !registry) return;
     const form=event.currentTarget;
     const data=new FormData(form);
     void perform(async()=>{
-      await api.saveModelConnection({name:data.get("name"),provider,model:a2a ? remote?.id : data.get("model"),endpoint:address,
+      const payload={name:data.get("name"),provider,model:a2a ? remote?.id : data.get("model"),endpoint:address,
         apiKey:data.get("key"),upstream:a2a ? remote?.cardSha256 : data.get("upstream"),
+        ...(provider==="openrouter" && answerFormat ? {answerFormat} : {}),
         ...(a2a && remote ? {skillId:remote.skillId, tenant:remote.tenant} : {}),
         contextWindow:a2a?undefined:Number(data.get("contextWindow")),
         maxTokens:a2a?undefined:Number(data.get("maxTokens")),priceMicros:micros(data,"price"),
-        inputMicros:Number(data.get("input")),outputMicros:Number(data.get("output")),budgetMicros:micros(data,"budget")});
+        inputMicros:Number(data.get("input")),outputMicros:Number(data.get("output")),budgetMicros:micros(data,"budget")};
+      const result=provider==="openrouter" ? await api.createOpenRouterConnection(payload,checkCreation)
+        : await api.saveModelConnection(payload);
       form.reset();setOpen(false);
-      return "Подключение добавлено. Теперь его можно выбрать при создании агента.";
+      return provider==="openrouter" ? confirmation(result,data,answerFormat || undefined,registry)
+        : "Подключение добавлено. Теперь его можно выбрать при создании агента.";
     });
   }
   return <section className="data-model-policies model-connections" aria-labelledby="connections-title">
@@ -338,7 +385,23 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       <label className="field"><span>Название подключения</span><input name="name" maxLength={80} required /></label>
       {!a2a && <>
       <label className="field"><span>Идентификатор модели</span><input name="model" maxLength={160} required /></label>
-      {provider==="openrouter" && <label className="field"><span>Поставщик OpenRouter</span><input name="upstream" required /></label>}
+      {provider==="openrouter" && <>
+        <label className="field"><span>Поставщик OpenRouter</span><input name="upstream" required /></label>
+        {(supportedFormats.length>0 || answerFormat) && <>
+          <label className="field"><span>Формат ответа</span>
+            <select value={answerFormat} disabled={busy} aria-describedby={formatHint}
+              onChange={event=>setAnswerFormat(formats.find(value=>value===event.target.value) ?? "")}>
+              <option value="">{answerFormatLabel(undefined)}</option>
+              {formats.filter(f=>f===answerFormat || supportedFormats.includes(f)).map(f=>
+                <option key={f} value={f} disabled={!supportedFormats.includes(f)}>{answerFormatLabel(f)}</option>)}
+            </select>
+          </label>
+          <p id={formatHint}>{formatLost ? "Формат больше недоступен. Выберите другой."
+            : answerFormat ? "Перед каждым вызовом Агат проверит все маршруты поставщика. При несовместимости отправки не будет."
+            : "Формат сохраняется при создании. Чтобы сменить его, добавьте другое подключение."}
+            {answerFormat==="answer_tool" && !formatLost && " Функция возвращает только текст и не выполняет действий."}</p>
+        </>}
+      </>}
       <label className="field"><span>Ключ API{external?"":" (необязательно)"}</span><input key={provider+address} name="key" type="password" autoComplete="new-password" required={Boolean(external)} minLength={8} /></label>
       <TokenLimits/>
       </>}
@@ -350,7 +413,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         <label className="field"><span>Лимит подключения, $</span><input name="budget" type="number" min={0.01} step="0.01" required/></label>
         <p>{a2a ? "Только черновики по фиксированной цене." : "Укажите верхние границы тарифа с округлением вверх."} До первого вызова задайте лимиты проекта и запуска.</p>
       </>}
-      <button className="button button--primary" disabled={locked || !address}>Сохранить подключение</button>
+      <button className="button button--primary" disabled={locked || !address || formatLost}>Сохранить подключение</button>
     </form>}
     {error && <p className="form-error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -358,6 +421,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       : (!registry || outdated) && error && <button className="button button--secondary" disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>}
     {registry?.connections.map(c=><div className="connection-row" key={c.id}>
       <div><strong>{c.name}</strong><small>{c.provider === "a2a" ? "A2A · " + (c.skillId ? c.endpoint : c.model) : c.provider + " · " + c.model} · версия {c.revision} · {c.archive?"в архиве":c.enabled?"включено":"отключено"}</small>
+        {c.provider==="openrouter" && <small>Формат · {answerFormatLabel(c.answerFormat)}</small>}
         {c.provider === "a2a" && c.skillId && <small>Навык {c.skillId}{c.tenant ? " · "+c.tenant : ""}</small>}
         {c.provider === "a2a" && c.priceMicros != null && <small>Цена за черновик {usd(c.priceMicros)}</small>}
         {c.provider !== "a2a" && <small>Окно {number.format(c.contextWindow ?? 16384)} · лимит ответа {number.format(c.maxTokens)} токенов</small>}

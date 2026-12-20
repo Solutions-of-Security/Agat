@@ -3996,6 +3996,47 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { a.close(); b.close(); fs.rmSync(artifacts,{recursive:true,force:true}); }
   });
 
+  it("locks a stage catalog lookup before the generation reservation on separate replicas",()=>{
+    const suffix=randomUUID().slice(0,8),project="routes-"+suffix;
+    const artifacts=fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-routes-"));
+    const credentialsKey=randomUUID();
+    const replica=(id:string)=>new AgatStore(":postgresql:",{
+      ...storeOptions(id+suffix,artifacts),credentialsKey,modelEndpoints:["https://openrouter.ai/api/v1"],
+    });
+    const a=replica("catalog-a-"),b=replica("catalog-b-");
+    try {
+      a.createProject({id:project,name:project});
+      const {c,run}=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const c=a.modelConnections.create(project,{name:"Routes",model:"org/writer",provider:"openrouter",upstream:"vendor",
+          budgetMicros:50000,apiKey:"synthetic-catalog-key",answerFormat:"json_schema",inputMicros:1,outputMicros:1},"owner");
+        a.modelConnections.limits(project,{budgetMicros:50000,runMicros:25000},"owner");
+        const agent=a.createAgent({name:"writer",role:"editor",systemPrompt:"Edit",model:c.reference},project);
+        const run=a.createRun({name:"draft",input:"Hello",agentIds:[String(agent.id)],approvalRequired:false,
+          publicModelContext:[c.reference+":1"]},project);
+        return {c,run};
+      });
+      const lease=b.leaseServerModel()!;
+      assert.equal(lease.run.id,run.id);
+      const unlocked=()=>[
+        a.db.prepare("SELECT id FROM model_connections WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(c.id),
+        a.db.prepare("SELECT id FROM stages WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(lease.stage.id),
+        a.db.prepare("SELECT run_id FROM model_approvals WHERE run_id=? FOR NO KEY UPDATE SKIP LOCKED").get(run.id),
+      ].map(Boolean);
+      assert.deepEqual(unlocked(),[true,true,true]);
+      let observed=false;
+      b.withModelHttp(project,c,lease,()=>{
+        assert.deepEqual(unlocked(),[false,false,false]);
+        observed=true;
+      },"catalog");
+      assert.equal(observed,true);
+      assert.deepEqual(unlocked(),[true,true,true]);
+      assert.throws(()=>b.withModelHttp(project,c,lease,()=>assert.fail("missing reservation")),/подтвердить условия/);
+      assert.equal(a.modelConnections.summary(project).calls.length,0);
+      b.failLease(EXECUTOR,lease.leaseId,"test");
+    } finally {a.close();b.close();fs.rmSync(artifacts,{recursive:true,force:true});}
+  });
+
   it("isolates server model archival from concurrent rotation and restoration", async () => {
     const project = "archive-" + randomUUID().slice(0,8), token = randomUUID(), key = randomUUID();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-model-archive-"));

@@ -792,6 +792,21 @@ export const api = {
       throw new Error("Не удалось подтвердить состояние подключения");
     }
   },
+  createOpenRouterConnection: async (payload:Record<string,unknown>,checkContext:()=>void) => {
+    checkContext();
+    try {
+      const response=await authorizedFetch("/model-connections",{
+        method:"POST",body:JSON.stringify(payload),redirect:"error",cache:"no-store",checkContext,attemptTimeoutMs:15_000,
+      },false);
+      checkContext();
+      if (response.ok && (response.status!==201 || response.redirected || response.headers.has("content-range"))) return null;
+      return await parseResponse<unknown>(response);
+    } catch (error) {
+      if (error instanceof ApiError && error.status>=400 && error.status<500) throw error;
+      // A lost response can follow a commit. Reload without replaying the POST.
+      return null;
+    } finally { checkContext(); }
+  },
   saveModelConnection: (payload: Record<string,unknown>, id?: string) =>
     request("/model-connections" + (id ? "/" + encodeURIComponent(id) : ""), {method:id ? "PATCH" : "POST", body:JSON.stringify(payload)}),
   settleModelCall: async (expected:ModelSettlement,checkContext:()=>void) => {

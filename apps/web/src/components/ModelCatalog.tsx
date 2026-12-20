@@ -3,6 +3,7 @@ import type { OpenRouterCatalogEntry } from "../../../coordinator/src/openrouter
 import { catalogPrice, type CatalogCheck, type ProviderResult } from "../lib/modelCatalog";
 import "./model-catalog.css";
 
+const coverage={all:"Все маршруты",some:"Часть маршрутов",none:"Ни один маршрут",unknown:"Недостаточно данных"};
 const tokens=new Intl.NumberFormat("ru-RU");
 const time=new Intl.DateTimeFormat("ru-RU",{dateStyle:"medium",timeStyle:"medium"});
 const count=(value:number|null)=>value===null ? "Нет данных" : tokens.format(value);
@@ -80,6 +81,17 @@ function ProviderRoutes({result,contextWindow,maxTokens}:{
   const smallerWindow=route.contextLength!==null && route.contextLength<contextWindow;
   const smallerResponse=route.maxCompletionTokens!==null && route.maxCompletionTokens<maxTokens;
   return <>
+    <div className="model-catalog__grid">
+      <div>
+        <h4>Возможности поставщика · {result.upstream}</h4>
+        <dl>
+          <Data label="Ответ по JSON-схеме" value={coverage[result.coverage.jsonSchema]}/>
+          <Data label="Выбор конкретной функции" value={coverage[result.coverage.namedTool]}/>
+        </dl>
+      </div>
+      <p>Сравниваем текстовый вход, выход и заявленные параметры всех маршрутов.
+        Проверка не вызывает модель и не даёт ей доступа к инструментам.</p>
+    </div>
     <div className="model-catalog__route">
       <label className="field">
         <span>Маршрут для просмотра</span>

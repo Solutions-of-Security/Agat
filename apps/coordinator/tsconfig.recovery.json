@@ -7,6 +7,8 @@
     "checkJs": true
   },
   "include": [
+    "test/model-openrouter-dispatch.test.ts",
+    "test/model-openrouter-output.test.ts",
     "test/model-server-tools.test.ts",
     "test/model-openrouter-profile.test.ts",
     "test/model-endpoints.test.ts",

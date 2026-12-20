@@ -13,8 +13,9 @@ import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
 import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
-import { openRouterEndpoints } from "./openrouter-endpoints.js";
-import { type CatalogRequest, approvedEndpoint, isLocal, adapters, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
+import { openRouterEndpoints, openRouterEndpointsPath } from "./openrouter-endpoints.js";
+import { configuredFormat } from "./openrouter-output.js";
+import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
 import type { LeasePayload, ProcessGraph } from "./types.js";
 import {
@@ -81,7 +82,9 @@ function generationSettings(body: Fields, previous?: Pick<ProviderConfig, "maxTo
 }
 function describeRecipient(config: ModelConfig) {
   const skill = config.provider === "a2a" ? [config.skillId, config.tenant] : [];
-  return [config.provider, ...skill, config.upstream, config.model, new URL(config.endpoint).host].filter(Boolean).join(" · ");
+  const format=config.answerFormat==="json_schema" ? "ответ по JSON-схеме"
+    : config.answerFormat==="answer_tool" ? "ответ через return_answer" : undefined;
+  return [config.provider, ...skill, config.upstream, config.model, new URL(config.endpoint).host,format].filter(Boolean).join(" · ");
 }
 
 function decode(row: Fields) {
@@ -108,7 +111,8 @@ type DispatchGuard = { approval: string | null; peerRevision: string | null; con
 
 function destination(c: Connection, peerRevision: string | null) {
   return [c.provider,c.endpoint,c.model,c.upstream ?? null,
-    c.provider === "a2a" ? c.skillId ?? null : null,c.provider === "a2a" ? c.tenant ?? null : null,peerRevision];
+    c.provider === "a2a" ? c.skillId ?? null : null,c.provider === "a2a" ? c.tenant ?? null : null,peerRevision,
+    ...(c.answerFormat!==undefined ? [c.answerFormat] : [])];
 }
 
 export class ModelConnections {
@@ -192,7 +196,8 @@ export class ModelConnections {
       return [{ id:r.id, name:r.name, skill:r.skillName, skillId:r.skillId, tenant:r.tenant,
         endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
-    return { connections, remotes, budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
+    return { connections, remotes, openRouterFormats:["json_schema","answer_tool"] as const,
+      budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
       ...modelSpend(this.db.prepare(`SELECT ${costColumns} FROM model_calls WHERE project_id=?`).get(project)!),
       audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC,id DESC LIMIT 30").all(project),
       ...modelCallPage(this.db,project,query) };
@@ -231,11 +236,13 @@ export class ModelConnections {
     if (!/^[a-z0-9._/@:+-]+$/i.test(model) || upstream && !/^[a-z0-9._/-]+$/i.test(upstream)) throw new Error("Некорректный идентификатор модели или поставщика");
     if (provider==="openrouter") requireOpenRouterTextModel(model);
     if (a2a && body.contextWindow !== undefined) throw new Error("Окно контекста задаётся на стороне агента A2A");
-    const config: ModelConfig = { provider, endpoint, model, upstream,
+    const answerFormat=configuredFormat(provider,body.answerFormat);
+    const config: ModelConfig = { provider, endpoint, model, upstream,...(answerFormat && {answerFormat}),
       ...(a2a ? { maxTokens: integer(body.maxTokens ?? 1024,1,32768) } : generationSettings(body)),
       priceMicros: a2a ? integer(body.priceMicros,1) : 0,
       inputMicros: local || a2a ? 0 : integer(body.inputMicros,1,1000000),
       outputMicros: local || a2a ? 0 : integer(body.outputMicros,1,1000000) };
+    if (answerFormat && config.provider==="openrouter") openRouterEndpointsPath(config);
     const id = randomUUID();
     return this.store.modelSettingsWrite(()=>{
       if (config.provider === "a2a") {
@@ -338,7 +345,11 @@ export class ModelConnections {
   resolve(project: string, reference: string) {
     const c = decode(this.row(project,reference.split(":")[1] ?? ""));
     if (c.archive || !c.enabled || reference !== c.reference && reference !== pinned(c)) throw new Error("Подключение отключено или версия изменилась");
-    if (c.provider==="openrouter") requireOpenRouterTextModel(c.model);
+    configuredFormat(c.provider,c.answerFormat);
+    if (c.provider==="openrouter") {
+      requireOpenRouterTextModel(c.model);
+      if (c.answerFormat) openRouterEndpointsPath(c);
+    }
     if (c.provider==="a2a") {
       if (!this.a2aPolicy) throw new Error("A2A выключен");
       const peer = requireA2AAgent(this.store,project,c);
@@ -371,20 +382,29 @@ export class ModelConnections {
     if (c.provider!=="openrouter") throw new Error("Проверка маршрутов доступна только для OpenRouter");
     return this.readCatalog(project,c,{catalog:"endpoints"},body=>openRouterEndpoints(c,body));
   }
-  private async readCatalog<T>(project:string, c:Connection & ProviderConfig, request:CatalogRequest, read:(body:Fields)=>T) {
+  private async readCatalog<T>(project:string, c:Connection & ProviderConfig, request:CatalogRequest, read:(body:Fields)=>T,
+    stage?:{lease:LeasePayload; signal:AbortSignal}) {
     const reference = pinned(c);
     const permission = () => c.local ? reference : approvedReference(this.transferPolicy(project),reference);
     const initial = permission();
     const deadline=Date.now()+15000;
-    const signal=AbortSignal.timeout(15000);
+    const timeout=AbortSignal.timeout(15000);
+    const signal=stage ? AbortSignal.any([stage.signal,timeout]) : timeout;
     const verify=()=>{
-      this.resolve(project,reference);
+      if (stage) {
+        stage.signal.throwIfAborted();
+        this.authorize(project,stage.lease,c);
+      } else this.resolve(project,reference);
       if (permission() !== initial) throw new ModelRevisionConflict();
       if (signal.aborted || Date.now()>=deadline) throw new Error("Таймаут запроса каталога модели");
     };
     try {
+      if (stage) {
+        this.store.enforceRunIdentities();
+        verify();
+      }
       const body = await providerRequest(c,this.keyFor(project,c),request,verify,signal,undefined,
-        start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
+        start=>this.store.withModelHttp(project,c,stage?.lease ?? null,()=>{verify(); start();},"catalog"));
       return {revision:c.revision, ...read(body)};
     } finally {
       // A delayed authentication failure is just as stale as a successful list.
@@ -516,7 +536,8 @@ export class ModelConnections {
   }
   private authorize(project: string, lease: LeasePayload, c: Connection, guard?: DispatchGuard) {
     const recipient = pinned(c);
-    this.resolve(project,recipient);
+    const current=this.resolve(project,recipient);
+    if (current.answerFormat!==c.answerFormat) throw new ModelRevisionConflict();
     // Read the lease, recipient approval and dispatch record in one snapshot.
     const active = this.db.prepare(`SELECT policy.*, s.agent_snapshot_json, s.lease_expires_at, COALESCE(s.stage_input,r.input) AS input,
         r.input AS source_input, s.agent_id, s.worker_snapshot_json, pi.id AS process_instance,
@@ -590,7 +611,7 @@ export class ModelConnections {
       }
       this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)
         VALUES(?,?,?,?,?,?,?,'reserved',?,?,?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,
-          context,amount,JSON.stringify({ budget, reservation }),new Date().toISOString());
+          context,amount,JSON.stringify({ budget, reservation, answerFormat:c.answerFormat }),new Date().toISOString());
       return { reservation, guard: { ...authority, context, amount } };
     });
   }
@@ -613,7 +634,7 @@ export class ModelConnections {
       : known === null ? "unknown" : "settled";
     const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
-      serverTools: receipt?.serverTools,
+      serverTools: receipt?.serverTools, answerFormat:c.answerFormat,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, reservation, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=?,details_json=?
@@ -647,7 +668,21 @@ export class ModelConnections {
       throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
     const key = this.keyFor(project,c);
     if (key && messages.some(m=>m.content.includes(key))) throw new Error("Контекст содержит ключ подключения");
-    const generation = c.provider === "a2a" ? null : prepareGeneration(c, messages);
+    // Only a model identifier is used in the catalog path. Never take a
+    // capability snapshot from a client, another run or a previous attempt.
+    const format=c.answerFormat;
+    const output=c.provider==="openrouter" && format
+      ? await this.readCatalog(project,c,{catalog:"endpoints"},data=>({
+          format, expires:performance.now()+15000, routes:openRouterEndpoints(c,data),
+        }),{lease,signal})
+      : undefined;
+    const checkRoutes=()=>{
+      if (output && performance.now()>=output.expires) {
+        throw new Error("Таймаут проверки маршрутов. Сведения устарели до отправки запроса");
+      }
+    };
+    checkRoutes();
+    const generation = c.provider === "a2a" ? null : prepareGeneration(c, messages,output);
     const draft = c.provider === "a2a" ? prepareA2ADraft(c.skillId, messages) : null;
     const { reservation, guard } = this.reserve(project,lease,c,messages,generation?.budget);
     let sent = false;
@@ -663,6 +698,7 @@ export class ModelConnections {
           // A waiter may have lost its lease, approval or priced reservation.
           this.authorize(project,lease,c,guard);
           signal.throwIfAborted();
+          checkRoutes();
           start();
         });
       };
@@ -680,7 +716,7 @@ export class ModelConnections {
             receipt = { provider:"a2a", requestId };
             return requestId;
           },sending,handoff)
-        : adapters[c.provider].parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
+        : generation!.parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
       this.settle(project,lease,c,generation?.budget,reservation,answer,"completed");

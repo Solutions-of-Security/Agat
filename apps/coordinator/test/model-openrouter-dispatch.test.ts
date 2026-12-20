@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+import { EventEmitter } from "node:events";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+import { test, type TestContext } from "node:test";
+import { AgatStore } from "../src/database.js";
+import { pinned } from "../src/model-connections.js";
+import { runServerModel } from "../src/model-executor.js";
+import { setModelPolicy } from "../src/model-transfer-policy.js";
+
+const endpoint="https://openrouter.ai/api/v1";
+const options={name:"Writer",provider:"openrouter",model:"org/writer",upstream:"vendor",apiKey:"synthetic-format-key",
+  budgetMicros:100000,contextWindow:4096,maxTokens:256,inputMicros:1,outputMicros:1};
+const formats=["json_schema","answer_tool"] as const;
+const params=["tools","tool_choice","response_format","structured_outputs"];
+const listing={data:{id:options.model,architecture:{input_modalities:["text"],output_modalities:["text"]},
+  endpoints:[{tag:"vendor",supported_parameters:params},{tag:"vendor/us",supported_parameters:params}]}};
+const answer=JSON.stringify({answer:"Verified output"});
+const tool={id:"call_01",type:"function",function:{name:"return_answer",arguments:answer}};
+const statement={prompt_tokens:100,completion_tokens:12,total_tokens:112,cost:0.000203};
+
+function failure(store:AgatStore,runId:string) {
+  return String(store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(runId)?.message);
+}
+
+function fixture(t:TestContext,answerFormat:typeof formats[number]) {
+  const store=new AgatStore(":memory:",{seedDemo:false,credentialsKey:"synthetic-format-store-test-key",
+    modelEndpoints:[endpoint,"http://127.0.0.1:11434"]});
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();store.close();});
+  const registry=store.modelConnections;
+  const connection=registry.create("default",{...options,answerFormat},"admin");
+  registry.limits("default",{budgetMicros:100000,runMicros:10000},"admin");
+  const agent=store.createAgent({name:"Writer",role:"Test",model:connection.reference,systemPrompt:"Reply concisely"});
+  const submit=()=>store.createRun({name:"Draft",agentIds:[String(agent.id)],input:"Prepared input",approvalRequired:false,
+    publicModelContext:[pinned(connection)]});
+  const named=answerFormat==="answer_tool";
+  const state={catalog:listing as object,code:200,lookup:()=>{},afterLookup:()=>{},malformed:false};
+  const requests:{method?:string|undefined;path?:string|null|undefined;body:string;calls:number}[]=[];
+  t.mock.method(dns,"lookup",async (host:string)=>{
+    assert.equal(host,"openrouter.ai");
+    state.lookup();
+    return [{address:"2001:4860:abcd::1",family:6}];
+  });
+  t.mock.method(https,"request",(options:https.RequestOptions,callback:(response:EventEmitter)=>void)=>{
+    const request={method:options.method,path:options.path,body:"",calls:Number(store.db.prepare("SELECT COUNT(*) AS n FROM model_calls").get()!.n)};
+    requests.push(request);
+    const metadata=request.method==="GET";
+    return Object.assign(new EventEmitter(),{
+      setTimeout(){},write(bytes:Buffer){request.body+=bytes.toString();},
+      end(){
+        const response=Object.assign(new EventEmitter(),{statusCode:metadata?state.code:200,headers:{}});
+        callback(response);
+        queueMicrotask(()=>{
+          if (metadata) state.afterLookup();
+          const message=named ? {content:null,tool_calls:state.malformed?[tool,tool]:[tool]}
+            : {content:state.malformed?"unstructured":answer};
+          const body=metadata ? state.catalog : {usage:statement,model:"org/actual",provider:"Selected",id:"reply-id",
+            choices:[{finish_reason:named?"tool_calls":"stop",message:{role:"assistant",...message}}]};
+          response.emit("data",Buffer.from(JSON.stringify(body)));
+          response.emit("end");
+        });
+      },
+    });
+  });
+  syncBuiltinESMExports();
+  return {store,registry,connection,submit,state,requests};
+}
+
+for (const format of formats) test(format+" checks every stage before reserving, then returns only the final text",async t=>{
+  const {store,registry,connection,submit,state,requests}=fixture(t,format);
+  assert.equal(registry.runOptions("default")[0]?.recipient.includes(format==="answer_tool"?"return_answer":"JSON"),true);
+  assert.equal(registry.summary("default").connections[0]?.answerFormat,format);
+  const run=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed",failure(store,run.id));
+  assert.deepEqual(requests.map(r=>[r.method,r.path,r.calls]),[
+    ["GET","/api/v1/models/org/writer/endpoints",0],["POST","/api/v1/chat/completions",1]]);
+  assert.equal(requests[0]?.body,"");
+  const sent=JSON.parse(requests[1]!.body);
+  assert.equal(sent.model,connection.model);
+  assert.deepEqual(sent.provider,{order:["vendor"],only:["vendor"],allow_fallbacks:false,require_parameters:true,data_collection:"deny"});
+  assert.equal(sent.tool_choice?.function.name,format==="answer_tool"?"return_answer":undefined);
+  assert.equal(sent.response_format?.type,format==="json_schema"?"json_schema":undefined);
+  assert.equal(store.db.prepare("SELECT output FROM stages WHERE run_id=?").get(run.id)?.output,"Verified output");
+  const charged=registry.summary("default").calls[0]!;
+  assert.equal(charged.details.answerFormat,format);
+  assert.equal(charged.details.actualModel,"org/actual");
+  assert.equal(charged.details.actualProvider,"Selected");
+  assert.equal(charged.details.requestId,"reply-id");
+  assert.equal(charged.charged_micros,203);
+  assert.equal(charged.details.budget.requestBytes,Buffer.byteLength(requests[1]!.body));
+
+  state.catalog={data:{...listing.data,endpoints:[...listing.data.endpoints,{tag:"vendor/new",supported_parameters:[]}]}};
+  const incompatible=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.match(failure(store,incompatible.id),/не подтвердил параметры формата ответа для всех маршрутов/);
+  assert.deepEqual(requests.map(r=>r.method),["GET","POST","GET"]);
+  assert.equal(registry.summary("default").calls.length,1);
+  state.catalog=listing;
+  state.malformed=true;
+  const failed=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  const receipt=registry.summary("default").calls.find(c=>c.run_id===failed.id)!;
+  assert.equal(receipt.status,"failed_settled");
+  assert.equal(receipt.charged_micros,203);
+  assert.equal(receipt.details.answerFormat,format);
+  assert.equal(await runServerModel(store),null);
+  assert.deepEqual(requests.map(r=>r.method),["GET","POST","GET","GET","POST"]);
+});
+
+test("the format is immutable, validated for the selected provider and survives rotation and archival",t=>{
+  const {registry,connection}=fixture(t,"answer_tool");
+  for (const change of [{answerFormat:null},{answerFormat:"text"},{answerFormat:{}},{answerFormat:"dynamic"},
+    {answerFormat:"json_schema",upstream:"vendor//eu"},{answerFormat:"answer_tool",model:"test"},
+    {answerFormat:"json_schema",provider:"ollama",endpoint:"http://127.0.0.1:11434"}]) {
+    assert.throws(()=>registry.create("default",{...options,name:"Other",...change},"admin"));
+  }
+  const id=connection.id;
+  assert.throws(()=>registry.update("default",id,{revision:1,answerFormat:"json_schema"},"admin"));
+  const rotated=registry.update("default",id,{revision:1,apiKey:"rotated-test-key"},"admin");
+  assert.equal(rotated.answerFormat,"answer_tool");
+  registry.retire("default",id,2,"admin");
+  assert.equal(registry.update("default",id,{revision:3,restore:true,apiKey:"restored-test-key"},"admin").answerFormat,"answer_tool");
+});
+
+for (const point of ["dns","catalog","rotate","policy","before-send","rate-limit","abort","format","expiry","slow-review","budget"]) {
+  test("the profile cannot dispatch after a change during "+point,async t=>{
+    const {store,registry,connection,submit,state,requests}=fixture(t,"json_schema");
+    const run=submit();
+    const revoke=()=>{store.db.prepare("DELETE FROM model_approvals WHERE run_id=?").run(run.id);};
+    if (point==="dns") state.lookup=revoke;
+    if (point==="catalog") state.afterLookup=revoke;
+    if (point==="rotate") state.afterLookup=()=>{registry.update("default",connection.id,{revision:1,apiKey:"changed-key"},"admin");};
+    if (point==="policy") state.afterLookup=()=>{setModelPolicy(store,"default","owner",{enabled:false,revision:0});};
+    if (point==="before-send") state.afterLookup=()=>{state.lookup=revoke;};
+    if (point==="rate-limit") state.code=429;
+    if (point==="budget") state.afterLookup=()=>{registry.limits("default",{budgetMicros:1,runMicros:1},"admin");};
+    if (point==="slow-review") {
+      const now=performance.now.bind(performance);
+      const resolve=registry.resolve.bind(registry);
+      state.afterLookup=()=>{
+        let elapsed=0;
+        t.mock.method(performance,"now",()=>now()+elapsed);
+        t.mock.method(registry,"resolve",(...args:Parameters<typeof resolve>)=>{
+          elapsed=16000;
+          return resolve(...args);
+        });
+      };
+    }
+    if (point==="expiry") {
+      const now=performance.now.bind(performance);
+      state.afterLookup=()=>{state.lookup=()=>{t.mock.method(performance,"now",()=>now()+16000);};};
+    }
+    if (point==="abort") {
+      const lease=store.leaseServerModel()!;
+      const controller=new AbortController();
+      state.afterLookup=()=>controller.abort();
+      await assert.rejects(registry.execute(lease,controller.signal));
+    } else {
+      if (point==="format") {
+        const row=store.db.prepare("SELECT config_json FROM model_connections WHERE id=?").get(connection.id)!;
+        const config=JSON.parse(String(row.config_json));
+        config.answerFormat="answer_tool";
+        store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?").run(JSON.stringify(config),connection.id);
+      }
+      assert.equal((await runServerModel(store))?.reason,"lease.failed");
+    }
+    assert.deepEqual(requests.map(r=>r.method),point==="dns"||point==="format"?[]:["GET"]);
+    if (point==="expiry" || point==="slow-review") assert.match(failure(store,run.id),/Сведения устарели до отправки запроса/);
+    if (point==="budget") assert.match(failure(store,run.id),/Недостаточный бюджет/);
+    const summary=registry.summary("default");
+    assert.equal(summary.spentMicros,0);
+    assert.deepEqual(summary.calls.map(c=>c.status),point==="before-send"||point==="expiry"?["blocked"]:[]);
+  });
+}
