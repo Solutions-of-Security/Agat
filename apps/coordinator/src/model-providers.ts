@@ -16,6 +16,7 @@ export interface ProviderConfig {
   upstream: string;
   maxTokens: number;
   contextWindow?: number;
+  answerFormat?: OpenRouterFormat;
 }
 export interface Answer {
   text: string;
@@ -195,6 +196,9 @@ export function approvedEndpoint(provider: Provider, value: string, allowlist: s
   return endpoint;
 }
 export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[], output?: OpenRouterOutput) {
+  if (c.answerFormat!==undefined && c.answerFormat!==output?.format) {
+    throw new Error("Не подтверждён формат ответа подключения");
+  }
   const adapter=adapters[c.provider];
   const request=adapter.request(c,messages);
   const parameters=output===undefined ? {} : outputParameters(c,output);

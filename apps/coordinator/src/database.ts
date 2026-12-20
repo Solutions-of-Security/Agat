@@ -21325,7 +21325,7 @@ export class AgatStore {
   // Take these locks only after DNS and any durable reservations. The caller
   // verifies current versions and starts the request inside this transaction.
   withModelHttp(project: string, binding: {id:string;local:boolean;provider:string;model:string},
-    lease: LeasePayload | null, verifyAndStart: () => void) {
+    lease: LeasePayload | null, verifyAndStart: () => void, purpose:"generation"|"catalog"="generation") {
     this.guardedWrite(() => {
       if (this.db.dialect === "postgresql") {
         const lock = (sql: string,...values: string[]) => {
@@ -21340,7 +21340,9 @@ export class AgatStore {
           lock("SELECT id FROM stages WHERE id=? AND run_id=?",stage.id,run.id);
           lock("SELECT id FROM runs WHERE project_id=? AND id=?",project,run.id);
           if (!binding.local) lock("SELECT run_id FROM model_approvals WHERE project_id=? AND run_id=?",project,run.id);
-          lock("SELECT id FROM model_calls WHERE project_id=? AND id=?",project,leaseId);
+          // A route lookup is authorized under the lease before a billable
+          // request exists. Generation must still lock the reservation row.
+          if (purpose!=="catalog") lock("SELECT id FROM model_calls WHERE project_id=? AND id=?",project,leaseId);
         }
       }
       if (lease) this.runIdentityGuard?.assertRunAllowed(lease.run.id,project);

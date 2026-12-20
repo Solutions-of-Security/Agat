@@ -6,6 +6,14 @@ import { parseStrictJsonText } from "./strict-json.js";
 export type OpenRouterFormat = "json_schema" | "answer_tool";
 export type OpenRouterOutput = {format:OpenRouterFormat; routes:OpenRouterEndpoints};
 
+export function configuredFormat(provider:string,value:unknown):OpenRouterFormat|undefined {
+  if (value===undefined) return undefined;
+  if (provider!=="openrouter" || value!=="json_schema" && value!=="answer_tool") {
+    throw new Error("Проверьте формат ответа OpenRouter");
+  }
+  return value;
+}
+
 type Fields=Record<string,unknown>;
 const functionName="return_answer";
 
@@ -19,7 +27,7 @@ export function outputParameters(c:ProviderConfig, output:OpenRouterOutput) {
   if (!routes || routes.model!==c.model || routes.upstream!==c.upstream
     || routes.routes.some(r=>r.tag!==c.upstream && !r.tag.startsWith(c.upstream+"/"))
     || routes.coverage?.[key]!=="all" || openRouterCoverage(routes)[key]!=="all") {
-    throw new Error("Не все маршруты поставщика подтвердили параметры формата ответа");
+    throw new Error("Провайдер не подтвердил параметры формата ответа для всех маршрутов");
   }
   const schema={type:"object",properties:{answer:{type:"string"}},required:["answer"],additionalProperties:false};
   if (format==="json_schema") {
