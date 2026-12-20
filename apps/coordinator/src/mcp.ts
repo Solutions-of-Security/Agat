@@ -22,6 +22,9 @@ import type { CoordinatorTelemetry } from "./telemetry.js";
 import {
   normalizeSandboxProfile,
   sandboxCatalogTool,
+  sandboxCleanup,
+  type SandboxCleanup,
+  type SandboxExecution,
   type McpExecutionCheck,
   type McpExecutionPhase,
   type SandboxExecutor,
@@ -188,6 +191,7 @@ export interface McpGatewayStore {
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
   completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
   failMcpToolCall(callId: string, message: string): void;
+  recordMcpSandboxCleanup?(callId: string, report: SandboxCleanup): void;
   assertMcpToolCallExecutable(callId: string, phase?: McpExecutionPhase): void;
 }
 
@@ -208,6 +212,7 @@ export interface McpUpstreamClient {
     assertAllowed?: McpExecutionCheck,
     callId?: string,
     dispatch?: HttpDispatch,
+    onCleanup?: SandboxExecution["onCleanup"],
   ): Promise<unknown>;
 }
 
@@ -650,6 +655,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     assertAllowed?: McpExecutionCheck,
     callId?: string,
     dispatch?: HttpDispatch,
+    onCleanup?: SandboxExecution["onCleanup"],
   ): Promise<CallToolResult> {
     requireDirectExecution(tool);
     if ((server.transport ?? "http") !== "http") {
@@ -660,7 +666,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
           throw new Error(isolatedCallText.context);
         }
         return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },
-          assertAllowed, this.options.maxResponseBytes) as Promise<CallToolResult>;
+          assertAllowed, this.options.maxResponseBytes, onCleanup) as Promise<CallToolResult>;
       }
       return this.sandbox.execute({
         callId,
@@ -670,6 +676,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         credential: server.credential ? { type: server.credential.type, data: server.credential.data } : null,
         maxResponseBytes: this.options.maxResponseBytes,
         assertAllowed: assertAllowed ?? (() => undefined),
+        onCleanup,
       }) as Promise<CallToolResult>;
     }
     checkHttpParameterHeaders(tool.inputSchema);
@@ -867,6 +874,9 @@ export class McpGateway {
 
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
     const startedAt = performance.now();
+    let cleanup: SandboxCleanup | undefined;
+    let submitted = false;
+    let blockedBeforeSubmit = false;
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
       requireMcpHttpArguments(execution.server, execution.arguments);
@@ -875,14 +885,12 @@ export class McpGateway {
       const isolated = execution.server.transport === "wasi" || execution.server.transport === "container";
       // Older sandbox implementations do not identify their checkpoint.
       // Treat a check from inside such an executor as possibly dispatched.
-      let submitted = false;
-      let blockedBeforeSubmit = false;
       const check: McpExecutionCheck = (phase = isolated ? "submitted" : "before-submit") => {
         submitted ||= phase === "submitted";
         try {
           this.store.assertMcpToolCallExecutable(execution.callId, submitted ? "submitted" : "before-submit");
         } catch (error) {
-          blockedBeforeSubmit = isolated && !submitted;
+          blockedBeforeSubmit ||= isolated && !submitted;
           throw error;
         }
       };
@@ -903,6 +911,7 @@ export class McpGateway {
           const response = await this.upstream.callTool(
             scopedServer, execution.tool, execution.arguments,
             check, execution.callId, dispatch,
+            isolated ? report => { cleanup = sandboxCleanup(cleanup ? undefined : report); } : undefined,
           );
           // Reading logs and cleanup may outlive the last poll. Include
           // this check in the reported outcome of the adapter request.
@@ -924,6 +933,16 @@ export class McpGateway {
       this.store.failMcpToolCall(execution.callId, message);
       return this.store.getMcpToolCallForLease(execution.nodeId, execution.leaseId, execution.callId)
         ?? { callId: execution.callId, status: "failed", error: message };
+    } finally {
+      // Settle the tool first. Audit latency or a failed event insert must
+      // never turn a completed write into a repeatable tool failure.
+      if (cleanup) {
+        if ((submitted && cleanup.job === "not_submitted") || (blockedBeforeSubmit && cleanup.job !== "not_submitted")) {
+          cleanup = sandboxCleanup();
+        }
+        try { this.store.recordMcpSandboxCleanup?.(execution.callId, cleanup); }
+        catch { console.warn("Не удалось записать состояние очистки sandbox"); }
+      }
     }
   }
 }

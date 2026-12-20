@@ -61,6 +61,32 @@ export interface SandboxSnapshot {
 export type McpExecutionPhase = "before-submit" | "submitted";
 export type McpExecutionCheck = (phase?: McpExecutionPhase) => void;
 
+type ResourceCleanup = "not_submitted" | "delete_requested" | "unconfirmed";
+
+export interface SandboxCleanup {
+  job: "not_submitted" | "stopped" | "unconfirmed";
+  secret: ResourceCleanup;
+  networkPolicy: ResourceCleanup | "retained";
+}
+
+// A transport can report only the lifecycle facts, never a name, UID,
+// response body or exception. Treat conflicting observations as unknown.
+export function sandboxCleanup(report?: SandboxCleanup): SandboxCleanup {
+  try {
+    if (report) {
+      const { job, secret, networkPolicy } = report;
+      const deletion = (value: unknown) => value === "delete_requested" || value === "unconfirmed";
+      const known = job === "not_submitted"
+        ? (networkPolicy === "not_submitted" && secret === "not_submitted") ||
+          (deletion(secret) && (networkPolicy === "not_submitted" || deletion(networkPolicy)))
+        : deletion(secret) && ((job === "stopped" && deletion(networkPolicy)) ||
+          (job === "unconfirmed" && networkPolicy === "retained"));
+      if (known) return { job, secret, networkPolicy };
+    }
+  } catch { /* invalid report */ }
+  return { job: "unconfirmed", secret: "unconfirmed", networkPolicy: "unconfirmed" };
+}
+
 export interface SandboxExecution {
   callId: string;
   transport: Exclude<McpTransport, "http">;
@@ -69,6 +95,7 @@ export interface SandboxExecution {
   credential: null | { type: string; data: Record<string, string> };
   maxResponseBytes: number;
   assertAllowed: McpExecutionCheck;
+  onCleanup?: (report: SandboxCleanup) => void;
 }
 
 export interface SandboxExecutor {
@@ -574,10 +601,10 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     const jobUrl = `${jobPath}/${encodeURIComponent(name)}`;
     const podsUrl = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
     const installed: Partial<Record<"secret" | "policy" | "job", string>> = {};
-    let submissionStarted = false;
+    const attempted = new Set<keyof typeof installed>();
     const create = async (key: keyof typeof installed, path: string, spec: JsonObject) => {
       await this.request<ObjectIdentity>(deadline, "POST", path, spec, {
-        submitting: () => { if (key === "job") submissionStarted = true; },
+        submitting: () => { attempted.add(key); },
         remember: resource => { installed[key] = confirmedUid(resource, this.options.namespace, name); },
       });
     };
@@ -621,15 +648,23 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       // A lost POST response is not permission to delete by name. Keep
       // the network boundary if submission or termination is uncertain.
       const { job: jobUid, secret: secretUid, policy: policyUid } = installed;
-      const stopped = !submissionStarted || (!!jobUid && await this.stopJob(jobUrl, podsUrl, name, jobUid).catch(() => false));
+      const job = !attempted.has("job") ? "not_submitted"
+        : jobUid && await this.stopJob(jobUrl, podsUrl, name, jobUid).catch(() => false) ? "stopped" : "unconfirmed";
       // Give cleanup its own finite budget even if the execution ran out of time.
       const cleanupDeadline = this.now() + 5_000;
-      const remove = (path: string, uid: string) =>
-        this.request(cleanupDeadline, "DELETE", `${path}/${encodeURIComponent(name)}`, deleteOptions(uid)).catch(() => undefined);
-      await Promise.all([
-        secretUid && remove(secretPath, secretUid),
-        policyUid && stopped && remove(networkPolicyPath, policyUid),
+      const remove = async (key: "secret" | "policy", path: string, uid?: string): Promise<ResourceCleanup> => {
+        if (!uid) return attempted.has(key) ? "unconfirmed" : "not_submitted";
+        try {
+          await this.request(cleanupDeadline, "DELETE", `${path}/${encodeURIComponent(name)}`, deleteOptions(uid));
+          return "delete_requested";
+        } catch { return "unconfirmed"; }
+      };
+      const [secret, networkPolicy] = await Promise.all([
+        remove("secret", secretPath, secretUid),
+        job === "unconfirmed" ? "retained" as const : remove("policy", networkPolicyPath, policyUid),
       ]);
+      try { input.onCleanup?.({ job, secret, networkPolicy }); }
+      catch { console.warn("Не удалось передать состояние очистки sandbox"); }
     }
   }
 }

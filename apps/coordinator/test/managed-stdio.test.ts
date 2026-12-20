@@ -63,7 +63,7 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
     snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "isolated", wasiImage: "test",
       runtimeClass: "gvisor", networkPolicyEnforced: true }),
     execute: async (request) => {
-      request.assertAllowed();
+      request.assertAllowed("before-submit");
       assert.equal(request.credential, null);
       if (request.arguments.mode === "catalog") return { protocolVersion: badHandshake ? "other" : "2025-11-25",
         profile: request.profile.profileSha256, verified: true, ...(directCall && { directCall }) };
@@ -173,7 +173,8 @@ test("a failed handshake publishes no tools and wrong input never reaches the ex
 });
 
 test("an STDIO write can have run when access is revoked after the job starts", async t => {
-  const { gateway, store, lease, executions } = fixture(t, () => {
+  const { gateway, store, lease, executions } = fixture(t, req => {
+    req.assertAllowed("submitted");
     store.updateMcpServer(id, { enabled: false });
     return textResult(evidence);
   });
@@ -190,9 +191,106 @@ test("an STDIO write can have run when access is revoked after the job starts", 
   assert.equal(store.failLease(request.nodeId, request.leaseId, "worker stopped").retrying, false);
 });
 
+test("a retired worker leaves its cleanup event on the original run", async t => {
+  const { gateway, store, lease } = fixture(t, req => {
+    assert.equal(store.cancelRun(runId, "default"), true);
+    assert.equal(store.deleteWorkerPoolNodes("gone"), 1);
+    req.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+    return textResult(evidence);
+  });
+  await gateway.createServer(profile(), "default");
+  const request = lease();
+  const runId = store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName)!.runId;
+  store.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+    .run(JSON.stringify({ managed: "local-launcher", pool: "gone" }), request.nodeId);
+  const pending = await gateway.callLeaseTool(request);
+  await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(pending.callId)?.status, "expired");
+  const audit = store.db.prepare("SELECT node_id, data_json FROM events WHERE run_id = ? AND type = 'mcp.sandbox.cleanup'").all(runId);
+  assert.deepEqual(audit.map(e => [e.node_id, JSON.parse(String(e.data_json)).callId]), [[null, pending.callId]]);
+});
+
+test("cleanup distinguishes a local refusal from an unconfirmed Job POST", async t => {
+  for (const started of [false, true]) {
+    const { gateway, store, lease } = fixture(t, req => {
+      req.onCleanup?.(started
+        ? { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" }
+        : { job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" });
+      throw new Error("private transport detail");
+    });
+    await gateway.createServer(profile(), "default");
+    const pending = await gateway.callLeaseTool(lease());
+    assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "failed");
+    const audit = store.listEvents().filter(e => e.type === "mcp.sandbox.cleanup");
+    assert.deepEqual(audit.map(e => [e.data?.status, e.data?.networkPolicy]), [
+      started ? ["review", "retained"] : ["not_started", "not_submitted"],
+    ]);
+  }
+});
+
+test("a denied submit cannot report a stopped job", async t => {
+  for (const ignoreDenial of [false, true]) {
+    const { gateway, store, lease } = fixture(t, req => {
+      store.updateMcpServer(id, { enabled: false });
+      try { req.assertAllowed("before-submit"); }
+      catch (error) { if (!ignoreDenial) throw error; }
+      finally { req.onCleanup?.({ job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" }); }
+      return textResult(evidence);
+    });
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const pending = await gateway.callLeaseTool(lease());
+    assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "rejected");
+    const audit = store.listEvents().filter(e => e.type === "mcp.sandbox.cleanup");
+    assert.deepEqual(audit.map(e => [e.data?.status, e.data?.job]), [["review", "unconfirmed"]]);
+  }
+});
+
+test("a cleanup report cannot change a managed tool result or carry adapter fields", async t => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  for (const mode of ["retained", "extra", "contradiction", "not-started", "duplicate", "unreadable", "write-error"]) {
+    const { gateway, store, executions, lease } = fixture(t, req => {
+      const report = { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested",
+        status: "private-field", callId: "private-id" } as const;
+      if (mode === "retained") req.onCleanup?.({ ...report, job: "unconfirmed", networkPolicy: "retained" });
+      else if (mode === "not-started") req.onCleanup?.({ job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" });
+      else if (mode === "contradiction") req.onCleanup?.({ ...report, secret: "not_submitted" });
+      else if (mode === "unreadable") req.onCleanup?.({ ...report, get job(): never { throw new Error("private-error"); } });
+      else {
+        req.onCleanup?.(report);
+        if (mode === "duplicate") req.onCleanup?.(report);
+      }
+      return textResult(evidence);
+    });
+    await gateway.createServer(profile(), "default");
+    if (mode === "write-error") {
+      store.db.exec(`CREATE TRIGGER audit_error BEFORE INSERT ON events WHEN NEW.type='mcp.sandbox.cleanup'
+        BEGIN SELECT RAISE(ABORT, 'private-db-error'); END;`);
+    }
+    const request = lease();
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "completed", mode);
+    assert.equal((await gateway.callLeaseTool(request)).callId, pending.callId);
+    assert.equal(executions.length, 1);
+    assert.deepEqual(store.developerWorkspaceEvidence(pending.callId, "default")?.evidence, evidence);
+    const events = store.listEvents();
+    const reports = events.filter(e => e.type === "mcp.sandbox.cleanup");
+    assert.equal(events.filter(e => e.type === "mcp.call.completed").length, 1);
+    assert.equal(reports.length, mode === "write-error" ? 0 : 1, mode);
+    assert.doesNotMatch(JSON.stringify(events), /private-(field|id|error|db-error)/);
+    if (mode !== "write-error") {
+      assert.equal(reports[0]?.data?.callId, pending.callId);
+      assert.equal(reports[0]?.data?.status, mode === "extra" ? "requested" : "review");
+      assert.equal(reports[0]?.data?.networkPolicy, mode === "extra" ? "delete_requested" :
+        mode === "retained" ? "retained" : "unconfirmed");
+    }
+  }
+  assert.deepEqual(warnings.mock.calls.map(c => c.arguments), [["Не удалось записать состояние очистки sandbox"]]);
+});
+
 test("a changed image invalidates approval, cancellation prevents late completion and replay", async (t) => {
   const { gateway, lease, executions, store } = fixture(t, (req) => {
     assert.equal(gateway.cancelLeaseCall(nextRequest.nodeId, nextRequest.leaseId, req.callId)?.status, "expired");
+    req.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
     return textResult(evidence);
   });
   const server = await gateway.createServer(profile(), "default");
@@ -209,6 +307,8 @@ test("a changed image invalidates approval, cancellation prevents late completio
   assert.equal((await gateway.decideCall(next.callId, "approve", "default", "operator")).status, "expired");
   assert.equal((await gateway.callLeaseTool(nextRequest)).status, "expired");
   assert.equal(store.developerWorkspaceEvidence(next.callId, "default"), null);
+  const cleanup = store.listEvents().filter(e => e.type === "mcp.sandbox.cleanup" && e.data?.callId === next.callId);
+  assert.deepEqual(cleanup.map(e => e.data?.status), ["review"]);
   assert.equal(executions.length, 1);
 });
 

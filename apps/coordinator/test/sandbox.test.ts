@@ -204,6 +204,18 @@ describe("isolated MCP tool sandbox", () => {
     assert.equal(requests.some((entry) => entry.method === "DELETE" && entry.path.includes("/networkpolicies/")), false);
   });
 
+  it("reports a local input refusal before any API request", async () => {
+    const reports: unknown[] = [];
+    let requests = 0;
+    const executor = new KubernetesSandboxExecutor(options, {
+      async request<T>(): Promise<T> { requests++; throw new Error("unexpected request"); },
+    });
+    await assert.rejects(executor.execute({ ...execution(), arguments: { text: "я".repeat(65_536) },
+      onCleanup: report => reports.push(report) }), /128 КиБ/);
+    assert.equal(requests, 0);
+    assert.deepEqual(reports, [{ job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" }]);
+  });
+
   it("never deletes an unconfirmed object by name after a conflict or lost creation response", async () => {
     for (const step of ["secrets", "networkpolicies", "jobs"]) {
       for (const reason of ["lost", "conflict", "no-uid", "other-name"]) {
@@ -224,7 +236,14 @@ describe("isolated MCP tool sandbox", () => {
           },
         };
         const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined);
-        await assert.rejects(executor.execute(execution()), /lost response|conflict|идентификатор/);
+        const reports: unknown[] = [];
+        await assert.rejects(executor.execute({ ...execution(), onCleanup: report => reports.push(report) }),
+          /lost response|conflict|идентификатор/);
+        assert.deepEqual(reports, [{
+          secret: step === "secrets" ? "unconfirmed" : "delete_requested",
+          networkPolicy: step === "secrets" ? "not_submitted" : step === "jobs" ? "retained" : "unconfirmed",
+          job: step === "jobs" ? "unconfirmed" : "not_submitted",
+        }]);
         assert.equal(posted.at(-1), step);
         assert.deepEqual(deleted, step === "secrets" ? [] : ["secrets"]);
       }
@@ -267,9 +286,13 @@ describe("isolated MCP tool sandbox", () => {
         },
       };
       const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined);
+      const reports: unknown[] = [];
+      input.onCleanup = report => reports.push(report);
       await assert.rejects(executor.execute(input), /revoked/);
       const confirmed = scenario === "drained" || scenario === "gone-before-delete";
       assert.deepEqual(deleted, ["jobs", "secrets", ...(confirmed ? ["networkpolicies"] : [])], scenario);
+      assert.deepEqual(reports, [{ job: confirmed ? "stopped" : "unconfirmed",
+        secret: "delete_requested", networkPolicy: confirmed ? "delete_requested" : "retained" }], scenario);
       assert.ok(jobReads <= 25 && podReads <= 25);
       if (scenario === "drained") assert.deepEqual([jobReads, podReads], [3, 2]);
     }
@@ -411,7 +434,7 @@ describe("isolated MCP tool sandbox", () => {
 
   it("bounds stalled API requests, stops a revoked read early, and reserves time for cleanup", async t => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: 100_000 });
-    for (const stalled of ["secret", "submit", "status", "log", "revoke", "delete-job", "delete-secret"]) {
+    for (const stalled of ["secret", "submit", "status", "log", "revoke", "delete-job", "delete-secret", "delete-policy", "delete-both"]) {
       const input = execution("container");
       input.profile.timeoutSeconds = stalled === "secret" ? 30 : 1;
       let revoked = false;
@@ -427,7 +450,8 @@ describe("isolated MCP tool sandbox", () => {
           if (method === "DELETE") deleted.push(path.split("/").at(-2)!);
           const block = method === "POST" && ((stalled === "secret" && path.endsWith("/secrets")) || (stalled === "submit" && path.endsWith("/jobs")))
             || method === "GET" && !deleted.length && ((stalled === "status" && isJob) || (["log", "revoke"].includes(stalled) && path.includes("/log?")))
-            || method === "DELETE" && ((stalled === "delete-job" && isJob) || (stalled === "delete-secret" && path.includes("/secrets/")));
+            || method === "DELETE" && ((stalled === "delete-job" && isJob) || (stalled === "delete-secret" && path.includes("/secrets/")) ||
+              (stalled === "delete-policy" && path.includes("/networkpolicies/")) || (stalled === "delete-both" && !isJob));
           if (block) {
             assert.ok(signal);
             pending(signal);
@@ -445,8 +469,13 @@ describe("isolated MCP tool sandbox", () => {
         },
       };
       const executor = new KubernetesSandboxExecutor(options, transport, async () => undefined, Date.now);
+      const reports: unknown[] = [];
+      input.onCleanup = report => reports.push(report);
       const result = executor.execute(input);
       const signal = await waiting;
+      // The two DELETEs run concurrently. Process an immediate sibling
+      // response before advancing the shared clock by five seconds.
+      await new Promise<void>(resolve => setImmediate(resolve));
       const budget = stalled === "secret" ? 8_000 : stalled === "revoke" ? 200 : stalled.startsWith("delete") ? 5_000 : 6_000;
       revoked = stalled === "revoke";
       t.mock.timers.tick(budget - 1);
@@ -455,6 +484,13 @@ describe("isolated MCP tool sandbox", () => {
       assert.equal(signal.aborted, true, stalled);
       if (stalled.startsWith("delete")) assert.deepEqual(await result, { ok: true });
       else await assert.rejects(result, revoked ? /revoked/ : /срок/, stalled);
+      const incomplete = stalled === "submit" || stalled === "delete-job";
+      assert.deepEqual(reports, [{
+        secret: ["secret", "delete-secret", "delete-both"].includes(stalled) ? "unconfirmed" : "delete_requested",
+        networkPolicy: stalled === "secret" ? "not_submitted" : incomplete ? "retained" :
+          ["delete-policy", "delete-both"].includes(stalled) ? "unconfirmed" : "delete_requested",
+        job: stalled === "secret" ? "not_submitted" : incomplete ? "unconfirmed" : "stopped",
+      }], stalled);
       assert.equal(submissions, stalled === "secret" ? 0 : 1);
       assert.deepEqual(deleted, stalled === "secret" ? [] : stalled === "submit" ? ["secrets"] :
         ["jobs", "secrets", ...(stalled === "delete-job" ? [] : ["networkpolicies"])], stalled);

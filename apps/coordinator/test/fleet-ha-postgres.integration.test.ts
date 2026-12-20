@@ -4890,6 +4890,13 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.deleteWorkerPoolNodes(project), 1);
       finish(after);
       assert.deepEqual(events().map(e => e.node_id), [null, null]);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        second.recordMcpSandboxCleanup(after, { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+      });
+      const cleanup = first.db.prepare(`SELECT node_id, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type = 'mcp.sandbox.cleanup'`).all(project, lease.run.id);
+      assert.deepEqual(cleanup.map(e => [e.node_id, JSON.parse(String(e.data_json)).callId]), [[null, after]]);
     } finally { close(); }
   });
 

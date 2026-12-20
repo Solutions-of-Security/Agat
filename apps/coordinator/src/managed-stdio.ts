@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
 import { matchesEditedSize, validWorkspaceSnapshot, workspaceProfileKey } from "./workspace-snapshot.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
-import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
+import type { McpExecutionCheck, SandboxExecution, SandboxExecutor } from "./sandbox.js";
 
 // This is an explicit, pinned OCI entrypoint. The coordinator never spawns
 // a host process or forwards a caller-selected command to the bridge.
@@ -71,6 +71,7 @@ export async function executeBridge(
   operation: BridgeOperation,
   assertAllowed: McpExecutionCheck,
   maxResponseBytes: number,
+  onCleanup?: SandboxExecution["onCleanup"],
 ): Promise<unknown> {
   const state = sandbox.snapshot();
   if (!state.available || !state.networkPolicyEnforced) throw new Error(sandboxText.stdioUnavailable);
@@ -78,7 +79,7 @@ export async function executeBridge(
   const validate = validateBridge(profile, null);
   if (operation.mode === "call" && !validate(operation.args)) throw new Error(isolatedCallText.input);
   const result = await sandbox.execute({
-    transport: "container", profile, callId, maxResponseBytes, credential: null, assertAllowed,
+    transport: "container", profile, callId, maxResponseBytes, credential: null, assertAllowed, onCleanup,
     arguments: {
       mode: operation.mode, profile: profile.profileSha256, tool: profile.tool,
       timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args } : {}),

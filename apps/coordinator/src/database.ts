@@ -138,7 +138,7 @@ import {
   type ResolvedMcpLeaseTool,
   type StoredMcpCall,
 } from "./mcp.js";
-import { type McpExecutionPhase, sandboxSummary } from "./sandbox.js";
+import { type McpExecutionPhase, type SandboxCleanup, sandboxCleanup, sandboxSummary } from "./sandbox.js";
 import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier, STDIO_PROTOCOL } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
@@ -7348,6 +7348,30 @@ export class AgatStore {
       if (!row) return;
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed",
         `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, transport: current.transport, error: safe });
+    });
+  }
+
+  recordMcpSandboxCleanup(callId: string, report: SandboxCleanup): void {
+    this.transaction(() => {
+      // Keep the original run and profile even if the server has since been
+      // disabled, the lease expired or the call was cancelled during cleanup.
+      const row = this.db.prepare(`
+        SELECT run_id, stage_id, node_id, transport, sandbox_profile_sha256 FROM mcp_tool_calls
+        WHERE id = ? AND transport IN ('container', 'wasi')
+      `).get(callId) as Row | undefined;
+      if (!row) return;
+      const { job, secret, networkPolicy } = sandboxCleanup(report);
+      const uncertain = job === "unconfirmed" || secret === "unconfirmed" ||
+        networkPolicy === "unconfirmed" || networkPolicy === "retained";
+      const status = uncertain ? "review" : secret === "not_submitted" ? "not_started" : "requested";
+      const message = uncertain ? "Требуется проверить очистку ресурсов sandbox"
+        : status === "not_started" ? "Создание ресурсов sandbox не начато" : "Запросы на удаление ресурсов sandbox приняты";
+      this.withMcpEventNode(String(row.node_id), node => this.addEvent(
+        String(row.run_id), String(row.stage_id), node, uncertain ? "warn" : "info", "mcp.sandbox.cleanup", message, {
+          callId, transport: row.transport, sandboxProfileSha256: row.sandbox_profile_sha256,
+          status, uncertain, job, secret, networkPolicy,
+        },
+      ));
     });
   }
 
@@ -19373,6 +19397,26 @@ export class AgatStore {
     }, this.transactionDepth ? "default" : "read_committed");
   }
 
+  private withMcpEventNode(nodeId: string, record: (node: string | null) => void): void {
+    // Calls keep historical node IDs after managed pool removal.
+    // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
+    // node explicitly, so let the FK arbitrate a concurrent deletion.
+    if (this.stateStoreDriver !== "postgresql") {
+      record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
+      return;
+    }
+    this.db.exec("SAVEPOINT agat_mcp_event");
+    try {
+      record(nodeId);
+    } catch (error) {
+      const failure = error as { code?: string; constraint?: string };
+      if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
+      this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
+      record(null);
+    }
+    this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
+  }
+
   private expireMcpCalls(timestamp: string, locked?: Row): void {
     // A single call has already failed the locked deadline check. Batch
     // maintenance follows lease cleanup and must not race a timely renewal.
@@ -19405,23 +19449,7 @@ export class AgatStore {
             : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
           { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
         );
-        // Calls keep historical node IDs after managed pool removal.
-        // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
-        // node explicitly, so let the FK arbitrate a concurrent deletion.
-        if (this.stateStoreDriver !== "postgresql") {
-          record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
-          continue;
-        }
-        this.db.exec("SAVEPOINT agat_mcp_event");
-        try {
-          record(nodeId);
-        } catch (error) {
-          const failure = error as { code?: string; constraint?: string };
-          if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
-          this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
-          record(null);
-        }
-        this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
+        this.withMcpEventNode(nodeId, record);
       }
     }
   }

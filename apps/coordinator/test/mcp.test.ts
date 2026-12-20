@@ -2763,7 +2763,10 @@ describe("MCP gateway and risk policy", () => {
               if (when === "log") revoke();
               return { content: [{ type: "text", text: "private late reply" }] } as T;
             }
-            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") revoke();
+            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") {
+              revoke();
+              throw new Error("private cleanup failure");
+            }
             return {} as T;
           },
         };
@@ -2785,7 +2788,17 @@ describe("MCP gateway and risk policy", () => {
         assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, result.status);
         assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId)!.result_blob, null);
         const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
-        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply/);
+        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply|private cleanup failure/);
+        const reports = events.filter(e => e.type === "mcp.sandbox.cleanup");
+        assert.equal(reports.length, 1);
+        const report = reports[0]!;
+        assert.equal(report.runId, lease.run.id);
+        assert.equal(report.level, when === "cleanup" ? "warn" : "info");
+        assert.equal(report.data?.transport, transport);
+        assert.equal(report.data?.job, sent ? "stopped" : "not_submitted");
+        assert.equal(report.data?.secret, when === "cleanup" ? "unconfirmed" : "delete_requested");
+        assert.equal(report.data?.networkPolicy, "delete_requested");
+        assert.equal(report.data?.status, when === "cleanup" ? "review" : "requested");
         assert.equal(events.filter(e => e.type === "mcp.call.failed").length, sent ? 1 : 0);
         assert.equal(events.filter(e => e.type === "mcp.call.execution_blocked").length, sent ? 0 : 1);
         const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
