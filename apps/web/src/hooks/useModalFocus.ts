@@ -12,7 +12,8 @@ const FOCUSABLE_SELECTOR = [
 
 function focusableElements(container: HTMLElement): HTMLElement[] {
   return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)]
-    .filter((element) => !element.hidden && element.getClientRects().length > 0);
+    // Controls may be disabled through a fieldset without an attribute of their own.
+    .filter((element) => !element.hidden && !element.matches(":disabled") && element.getClientRects().length > 0);
 }
 
 export function useModalFocus<T extends HTMLElement>(
@@ -74,7 +75,10 @@ export function useModalFocus<T extends HTMLElement>(
 
       const first = focusable[0];
       const last = focusable.at(-1) ?? first;
-      if (event.shiftKey && document.activeElement === first) {
+      if (document.activeElement === container || document.activeElement === document.body) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {

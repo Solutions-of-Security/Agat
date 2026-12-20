@@ -2,37 +2,75 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import { api, ApiError } from "../lib/api";
 import { activeProjectId, activeProjectRevision, subscribeLocalSession } from "../lib/auth";
-import { checkedPermission, type ModelPermission } from "../lib/modelTransfer";
+import { checkedPermission, type TransferPermission, type PermissionChannel } from "../lib/modelTransfer";
 import { Icon } from "./Icon";
 import { ModalLayer } from "./ModalLayer";
 import "./model-transfer.css";
 
 type Changed = () => Promise<void>;
-type KnownPermission = { minimum: number; latest?: ModelPermission };
+type Observed = (policy: TransferPermission | undefined, minimum: number) => void;
+type KnownPermission = { minimum: number; latest?: TransferPermission };
+type Props = {
+  channel: PermissionChannel;
+  onChanged?: Changed;
+  onObserved?: Observed;
+  minimumRevision?: number;
+};
+
+const labels = {
+  model: {
+    title:"Внешние модели",
+    scope:"Настройка действует на запросы к внешним моделям, их каталоги и черновики A2A через модель.",
+    separate:"Локальные модели, прямые обращения к агентам и инструменты MCP работают по своим правилам.",
+    deny:"Запросы из очереди не будут отправлены. Уже переданные данные останутся у получателя.",
+    allow:"Пользователи смогут отправлять публичные данные внешним моделям. Вызовы могут быть платными.",
+    next:"Для новых запусков потребуется заново подтвердить получателей.",
+    saved:"Разрешение обновлено. Перед новым запуском проверьте получателей.",
+  },
+  agent: {
+    title:"Прямые обращения A2A",
+    scope:"Настройка действует на регистрацию внешних агентов, обмен OAuth, отправку поручений, проверку статуса и отмену у агента.",
+    separate:"Для черновиков через модель, входящих задач и уведомлений действуют отдельные правила.",
+    deny:"Если нужно отменить поручения, сделайте это до запрета. После запрета нельзя будет запросить статус или отменить их у агента.",
+    allow:"Пользователи с правом запуска смогут передавать данные внешним агентам. Проверьте получателей.",
+    next:"Локальные записи вызовов останутся доступны.",
+    saved:"Разрешение обновлено. Откройте форму заново перед отправкой.",
+  },
+} as const;
 
 export function ModelPermissionButton({onChanged}: {onChanged?: Changed}) {
+  return <TransferPermissionButton channel="model" onChanged={onChanged}/>;
+}
+
+export function TransferPermissionButton(props: Props) {
+  return <PermissionControl key={props.channel} {...props}/>;
+}
+
+function PermissionControl(props: Props) {
   const [open,setOpen] = useState(false);
   const known = useRef<KnownPermission>({minimum:0});
-  // ModelsPage is keyed by project and principal. A renewed local
-  // session with the same principal also invalidates this dialog.
+  // Session renewal invalidates remembered decisions even for the same principal.
   useEffect(() => subscribeLocalSession(() => {
     known.current = {minimum:0};
     setOpen(false);
   }), []);
   return <>
     <button type="button" className="button button--secondary" aria-haspopup="dialog" onClick={() => setOpen(true)}>
-      <Icon name="shield" size={17}/>Внешние модели
+      <Icon name="shield" size={17}/>{labels[props.channel].title}
     </button>
-    {open && <PermissionDialog known={known} onClose={() => setOpen(false)} onChanged={onChanged}/>}
+    {open && <PermissionDialog {...props} known={known} onClose={() => setOpen(false)}/>}
   </>;
 }
 
-function PermissionDialog({known,onClose,onChanged}: {
-  known: {current: KnownPermission}; onClose: () => void; onChanged?: Changed;
+function PermissionDialog({channel,known,onClose,onChanged,onObserved,minimumRevision=0}: Props & {
+  known: {current: KnownPermission}; onClose: () => void;
 }) {
   const [project] = useState(activeProjectId);
   const [revision] = useState(activeProjectRevision);
-  const [policy,setPolicy] = useState<ModelPermission>();
+  const copy = labels[channel];
+  const [currentPolicy,setPolicy] = useState<TransferPermission>();
+  const stale = !!currentPolicy && currentPolicy.revision < minimumRevision;
+  const policy = stale ? undefined : currentPolicy;
   const [error,setError] = useState("");
   const [notice,setNotice] = useState("");
   const [busy,setBusy] = useState<"read"|"write"|null>("read");
@@ -42,7 +80,7 @@ function PermissionDialog({known,onClose,onChanged}: {
   const action = useRef<HTMLButtonElement>(null);
   const reload = useRef<HTMLButtonElement>(null);
   const restore = useRef(false);
-  const request = useCallback(async (prior?: ModelPermission, refresh?: Changed) => {
+  const request = useCallback(async (prior?: TransferPermission, refresh?: Changed) => {
     if (current.current) return;
     const ctrl = new AbortController();
     current.current = ctrl;
@@ -51,13 +89,14 @@ function PermissionDialog({known,onClose,onChanged}: {
     setNotice("");
     try {
       if (revision !== activeProjectRevision()) throw new DOMException("Проект изменился","AbortError");
-      const result = await api.modelPermission(ctrl.signal,project,prior);
+      const result = await api.transferPermission(channel,ctrl.signal,project,prior);
       if (ctrl.signal.aborted) return;
       const verified = checkedPermission(result,known.current.latest);
       if (verified.revision < known.current.minimum) throw new Error("Настройка уже изменилась");
       known.current = {minimum:verified.revision, latest:verified};
       setPolicy(verified);
-      if (prior) setNotice("Разрешение обновлено. Перед новым запуском проверьте получателей.");
+      onObserved?.(verified,verified.revision);
+      if (prior) setNotice(labels[channel].saved);
       if (refresh) void refresh().catch(() => {
         if (!ctrl.signal.aborted && known.current.latest === verified)
           setNotice("Настройка подтверждена. Обновите страницу перед запуском.");
@@ -66,6 +105,7 @@ function PermissionDialog({known,onClose,onChanged}: {
       if (ctrl.signal.aborted) return;
       const status = reason instanceof ApiError ? reason.status : 0;
       if (prior && status === 409) known.current.minimum = Math.max(known.current.minimum,prior.revision+1);
+      onObserved?.(undefined,known.current.minimum);
       setPolicy(undefined);
       setError(status === 401 || status === 403 ? "Для этой операции нужны права администратора проекта."
         : prior && status === 409 ? "Настройку уже изменили. Обновите данные и проверьте разрешение."
@@ -78,7 +118,7 @@ function PermissionDialog({known,onClose,onChanged}: {
         setConfirm(false);
       }
     }
-  },[project,revision,known]);
+  },[channel,project,revision,known,onObserved]);
   useEffect(() => {
     void request();
     return () => {
@@ -100,29 +140,29 @@ function PermissionDialog({known,onClose,onChanged}: {
   return createPortal(<ModalLayer className="eval-modal model-permission" labelledBy="model-permission-title" onClose={close}>
     <div className="eval-modal__surface">
       <header>
-        <div><h2 id="model-permission-title">Внешние модели</h2>
+        <div><h2 id="model-permission-title">{copy.title}</h2>
           <p>Проект <bdi>{project}</bdi></p></div>
         <button type="button" className="icon-button" aria-label="Закрыть окно" disabled={busy==="write"} onClick={close}>
           <Icon name="close"/>
         </button>
       </header>
       <div className="model-permission__body">
-        {busy === "read" ? <p role="status">Проверяем разрешение…</p> : error ? <p role="alert">{error}</p> : policy && <>
+        {busy === "read" ? <p role="status">Проверяем разрешение…</p> : stale
+          ? <p role="alert">Настройка изменилась. Обновите данные и проверьте разрешение.</p>
+          : error ? <p role="alert">{error}</p> : policy && <>
           <div className="model-permission__status" data-enabled={policy.enabled}>
             <span><Icon name="shield" size={19}/>Передача {policy.enabled ? "разрешена" : "запрещена"}</span>
             <small>Версия {policy.revision}</small>
           </div>
-          <p>Настройка действует на запросы к внешним моделям, их каталоги и черновики A2A через модель.</p>
-          <p>Локальные модели, прямые обращения к агентам и инструменты MCP работают по своим правилам.</p>
+          <p>{copy.scope}</p>
+          <p>{copy.separate}</p>
           {!policy.configurable ? <p role="status">Для изменения разрешения обновите схему координатора.</p> :
             !onChanged && <p role="status">Доступно только чтение.</p>}
           {notice && <p role="status">{notice}</p>}
           {confirm && <div className="model-permission__confirm" id="transfer-consequences">
             <strong>{policy.enabled ? "Запретить передачу в этом проекте?" : "Разрешить передачу в этом проекте?"}</strong>
-            <p>{policy.enabled
-              ? "Запросы из очереди не будут отправлены. Уже переданные данные останутся у получателя."
-              : "Пользователи смогут отправлять публичные данные внешним моделям. Вызовы могут быть платными."}</p>
-            <p>Для новых запусков потребуется заново подтвердить получателей.</p>
+            <p>{policy.enabled ? copy.deny : copy.allow}</p>
+            <p>{copy.next}</p>
           </div>}
         </>}
       </div>

@@ -403,6 +403,21 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(store.listEvents(0,1000).filter(e=>e.type==="a2a.outbound.blocked").length,1);
     permission(true,1);
     const remote = store.getA2ARemoteConnection(id)!;
+    const root = url.slice(0,url.indexOf("/remotes/"));
+    const view = await fetch(root);
+    assert.equal(view.headers.get("cache-control"),"no-store");
+    assert.deepEqual((await view.json() as {directAccess:unknown}).directAccess,{enabled:true,revision:2,projectId:"default"});
+    for (const expectedPolicyRevision of [0,null,"2",2.5]) {
+      for (const [endpoint,payload] of [[root+"/remotes",input],[url+"/message:send",{
+        message:{messageId:"second",role:"ROLE_USER",parts:[{text:"example"}]},
+      }]] as const) {
+        const result = await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},
+          body:JSON.stringify({...payload,expectedPolicyRevision})});
+        assert.equal(result.status,409);
+        assert.equal((await result.json() as {code:string}).code,"AGENT_TRANSFER_POLICY");
+      }
+    }
+    assert.equal(store.listRecentA2AOutboundTasks().length,1);
     assert.throws(()=>store.checkA2ATransfer(remote,"agent",0),/изменилось/);
     assert.throws(()=>store.createA2ARemote(input,card,"default","owner",0),/изменилось/);
     assert.throws(()=>store.updateA2ARemote(id,{auth:{mode:"oauth2_token_exchange",

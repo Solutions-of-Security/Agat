@@ -25,19 +25,21 @@ export async function readPermissionBody(response: Response) {
   } finally { reader.releaseLock(); }
 }
 
-export type ModelPermission = {
+export type PermissionChannel = "model" | "agent";
+
+export type TransferPermission = {
   enabled: boolean;
   revision: number;
   configurable: boolean;
 };
 
-export function checkedPermission(raw: unknown, previous?: ModelPermission, writing = false): ModelPermission {
+export function checkedPermission(raw: unknown, previous?: TransferPermission, writing = false): TransferPermission {
   const invalid = () => new Error("Не удалось проверить версию разрешения.");
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length !== 3) throw invalid();
-  const { enabled, revision, configurable } = raw as Partial<ModelPermission>;
+  const { enabled, revision, configurable } = raw as Partial<TransferPermission>;
   if (typeof enabled !== "boolean" || typeof configurable !== "boolean" || typeof revision !== "number"
     || !Number.isInteger(revision) || revision < 0 || revision > 2_147_483_647
-    || (!enabled && revision === 0) || (!configurable && revision !== 0)) throw invalid();
+    || (enabled !== (revision % 2 === 0)) || (!configurable && revision !== 0)) throw invalid();
   if (previous && (revision < previous.revision || revision === previous.revision && enabled !== previous.enabled
     || previous.configurable && !configurable)) throw invalid();
   if (writing && (!previous?.configurable || !configurable || revision !== previous.revision+1 || enabled === previous.enabled))

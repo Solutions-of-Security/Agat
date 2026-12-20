@@ -8,7 +8,7 @@ import type { SanitizationRequest, SanitizationResult } from "../dataSanitizatio
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
-import { checkedPermission, readPermissionBody, type ModelPermission } from "./modelTransfer";
+import { checkedPermission, readPermissionBody, type PermissionChannel, type TransferPermission } from "./modelTransfer";
 import type {
   A2AEndpoint,
   A2AEndpointSecret,
@@ -275,9 +275,9 @@ async function requestAction<T>(path: string, init: RequestOptions, retryAuth = 
   return parseResponse<T>(response);
 }
 
-async function modelPermission(signal: AbortSignal, project: string, previous?: ModelPermission) {
+async function transferPermission(channel: PermissionChannel, signal: AbortSignal, project: string, previous?: TransferPermission) {
   const checkContext = connectionContext(signal);
-  const path = "/connections/model-policy";
+  const path = "/connections/" + channel + "-policy";
   const response = await authorizedFetch(path, {
     ...(previous && {method:"PUT",body:JSON.stringify({enabled:!previous.enabled,revision:previous.revision})}),
     signal, checkContext, attemptTimeoutMs:15_000, redirect:"error", cache:"no-store",
@@ -446,7 +446,9 @@ export const api = {
     }),
   overview: (signal?: AbortSignal, instanceId?: string) =>
     request<Overview>(instanceId ? "/overview?instanceId=" + encodeURIComponent(instanceId) : "/overview", { signal }, false),
-  a2a: (signal?: AbortSignal) => request<A2ASnapshot>("/a2a", { signal }),
+  a2a: (signal: AbortSignal) => requestAction<A2ASnapshot>("/a2a", {
+    signal, checkContext:connectionContext(signal), attemptTimeoutMs:15_000,
+  }),
   localOutboundTask: async (id: string, signal: AbortSignal): Promise<A2AOutboundTaskSummary> => {
     const response = await authorizedFetch("/a2a/outbound-tasks/" + encodeURIComponent(id),
       { signal, redirect: "error", cache: "no-store" });
@@ -466,8 +468,26 @@ export const api = {
     request<void>(`/a2a/endpoints/${encodeURIComponent(endpointId)}`, { method: "DELETE" }),
   rotateA2AEndpointToken: (endpointId: string) =>
     request<A2AEndpointSecret>(`/a2a/endpoints/${encodeURIComponent(endpointId)}/token/rotate`, { method: "POST" }),
-  createA2ARemote: (payload: SaveA2ARemoteRequest) =>
-    request<A2ARemote>("/a2a/remotes", { method: "POST", body: JSON.stringify(payload) }),
+  createA2ARemote: async (payload: SaveA2ARemoteRequest,project: string,signal: AbortSignal) => {
+    const checkContext = connectionContext(signal);
+    const response = await authorizedFetch("/a2a/remotes", {
+      method:"POST", body:JSON.stringify(payload), signal, checkContext,
+      redirect:"error", cache:"no-store", attemptTimeoutMs:65_000,
+    },false,project);
+    if (!response.ok) return parseResponse<A2ARemote>(response);
+    if (response.status !== 201 || response.redirected || response.headers.has("content-range")) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("Не удалось подтвердить регистрацию");
+    }
+    const created = await parseResponse<A2ARemote>(response);
+    checkContext();
+    if (created?.projectId !== project || typeof created.id !== "string" || !created.id ||
+        new URL(created.agentCardUrl).href !== new URL(payload.agentCardUrl).href ||
+        (payload.skillId !== undefined && created.skillId !== payload.skillId)) {
+      throw new Error("Не удалось подтвердить регистрацию");
+    }
+    return created;
+  },
   updateA2ARemote: (remoteId: string, payload: UpdateA2ARemoteRequest) =>
     request<A2ARemote>(`/a2a/remotes/${encodeURIComponent(remoteId)}`, {
       method: "PATCH",
@@ -671,7 +691,7 @@ export const api = {
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}/stop`, { method: "POST" }),
   deleteLocalWorkerPool: (poolId: string) =>
     request<LocalWorkerPool>(`/local-workers/${encodeURIComponent(poolId)}`, { method: "DELETE" }),
-  modelPermission,
+  transferPermission,
   connectionStatus: (kind: ConnectionKind, id:string, signal:AbortSignal) =>
     connectionRead<LocalStatus>(`/connections/${kind}/${encodeURIComponent(id)}/status`,signal,true),
   connectionUsage: (kind: ConnectionKind, id: string, section: UsageSection, after: string | undefined, signal: AbortSignal) => {

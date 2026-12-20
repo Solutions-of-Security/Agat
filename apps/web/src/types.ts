@@ -2053,6 +2053,7 @@ export interface A2ATaskSummary {
 }
 
 export interface A2ASnapshot {
+  directAccess: { projectId: string; enabled: boolean; revision: number };
   enabled: boolean;
   outboundEnabled: boolean;
   loopbackOutboundAllowed: boolean;
@@ -2151,6 +2152,7 @@ export interface A2AOutboundTaskSummary {
 }
 
 export interface SaveA2ARemoteRequest {
+  expectedPolicyRevision?: number;
   agentCardUrl: string;
   name?: string;
   skillId?: string;
@@ -2178,6 +2180,7 @@ export interface UpdateA2ARemoteRequest {
 }
 
 export interface InvokeA2ARemoteRequest {
+  expectedPolicyRevision: number;
   expectedUpdatedAt?: string;
   message: {
     messageId: string;

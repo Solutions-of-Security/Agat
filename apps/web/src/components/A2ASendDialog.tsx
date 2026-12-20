@@ -10,6 +10,7 @@ import "./a2a-send.css";
 type Props = {
   remote: A2ARemote;
   canSend: boolean;
+  policyRevision: number | null;
   previous?: string;
   remember: (id: string | null) => void;
   onClose: () => void;
@@ -45,7 +46,7 @@ function matchesAnswer(response: unknown, receipt: Receipt) {
     });
 }
 
-export function A2ASendDialog({ remote, canSend, previous, remember, onClose, onRecorded }: Props) {
+export function A2ASendDialog({ remote, canSend, policyRevision, previous, remember, onClose, onRecorded }: Props) {
   const [input, setInput] = useState("");
   const [messageId, setMessageId] = useState<string | null>(previous ?? null);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
@@ -90,7 +91,7 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (active.current || messageId || !canSend || rejection || !input.trim()) return;
+    if (active.current || messageId || !canSend || policyRevision === null || rejection || !input.trim()) return;
     const id = crypto.randomUUID();
     const controller = new AbortController();
     active.current = controller;
@@ -100,7 +101,7 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
     remember(id);
     try {
       const result = await api.invokeA2ARemote(remote.id, {
-        expectedUpdatedAt: remote.updatedAt,
+        expectedUpdatedAt: remote.updatedAt, expectedPolicyRevision:policyRevision,
         message: { messageId: id, role: "ROLE_USER", parts: [{ text: input.trim(), mediaType: "text/plain" }] },
         configuration: { acceptedOutputModes: remote.outputModes, historyLength: 1, returnImmediately: true },
       }, signal);

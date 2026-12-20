@@ -58,9 +58,13 @@ export function requireTransfer(store: AgatStore, project: string, channel: Chan
   return checkTransfer(projectPolicy(store,project,channel,lock),channel,expected);
 }
 
+export function checkTransferRevision(channel: Channel, revision: number, expected: unknown) {
+  if (expected !== undefined && revision !== expected) throw conflict(channel);
+}
+
 export function checkTransfer(policy: TransferPolicy, channel: Channel, expected?: number) {
   if (!policy.enabled) throw new TransferPolicyError(channel,403,channels[channel].denied);
-  if (expected !== undefined && policy.revision !== expected) throw conflict(channel);
+  checkTransferRevision(channel,policy.revision,expected);
   return policy.revision;
 }
 

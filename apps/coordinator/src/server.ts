@@ -80,7 +80,7 @@ import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
-import { projectPolicy, requireTransfer, setProjectPolicy, TransferPolicyError } from "./project-transfer-policy.js";
+import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { A2AOutboundConflict } from "./database.js";
@@ -1476,6 +1476,8 @@ export function createCoordinatorServer(
       if (request.method === "GET" && pathname === "/api/v1/a2a") {
         const auth = await authorize(request, config, identityProvider, READ_ROLES, false);
         const snapshot = store.getA2ASnapshot(auth.projectId);
+        const {enabled,revision} = projectPolicy(store,auth.projectId,"agent");
+        response.setHeader("cache-control","no-store");
         const endpoints = Array.isArray(snapshot.endpoints)
           ? snapshot.endpoints.map((item) => {
             const endpoint = item as Record<string, unknown>;
@@ -1491,6 +1493,7 @@ export function createCoordinatorServer(
           ...snapshot,
           enabled: config.a2aEnabled,
           outboundEnabled: config.a2aOutboundEnabled,
+          directAccess: {projectId:auth.projectId, enabled, revision},
           loopbackOutboundAllowed: config.a2aAllowLoopbackOutbound,
           publicBaseUrl: a2aPublicBaseUrl,
           endpoints,
@@ -1562,6 +1565,7 @@ export function createCoordinatorServer(
         const revision = requireTransfer(store,auth.projectId,"agent");
         const check = () => requireTransfer(store,auth.projectId,"agent",revision);
         const body = await readJson<CreateA2ARemoteInput>(request);
+        checkTransferRevision("agent",revision,body?.expectedPolicyRevision);
         if (typeof body.agentCardUrl !== "string" || !body.auth) throw new HttpError(400, "agentCardUrl и auth обязательны");
         if (body.auth.mode === "oauth2_token_exchange") {
           if (!auth.roles.has("admin")) {
@@ -1588,6 +1592,7 @@ export function createCoordinatorServer(
         const remoteAuth = store.getA2ARemoteAuth(invokeA2ARemoteId, auth.projectId);
         if (!remote || !remoteAuth) throw new HttpError(404, "Outbound A2A peer не найден или выключен");
         const body = await readJson<A2AOutboundInvocationInput>(request, A2A_JSON_LIMIT_BYTES);
+        checkTransferRevision("agent",revision,body?.expectedPolicyRevision);
         if (body?.expectedUpdatedAt !== undefined && body.expectedUpdatedAt !== remote.updatedAt) {
           throw A2AOutboundConflict.registrationChanged();
         }
@@ -1708,6 +1713,7 @@ export function createCoordinatorServer(
             throw new HttpError(403, "Delegated OAuth A2A peer может настраивать только admin");
           }
           revision = requireTransfer(store,auth.projectId,"agent");
+          checkTransferRevision("agent",revision,body.expectedPolicyRevision);
           if (typeof body.auth.tokenUrl === "string") {
             await validateA2AOutboundTarget(body.auth.tokenUrl, a2aOutboundPolicy);
           }
