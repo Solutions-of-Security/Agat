@@ -14,7 +14,9 @@ import {
   type McpServerConnection,
   type McpUpstreamClient,
 } from "../src/mcp.js";
-import { setProjectPolicy } from "../src/project-transfer-policy.js";
+import { encryptCredential } from "../src/credentials.js";
+import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
+import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
 
@@ -403,7 +405,14 @@ describe("MCP gateway and risk policy", () => {
 
     const catalog = await sdk.listTools(connection);
     assert.equal(catalog.tools[0]?.publicName, "sdk__echo");
-    const result = await sdk.callTool(connection, catalog.tools[0]!, { id: "42" });
+    const count = requests.length;
+    await assert.rejects(sdk.callTool(connection, catalog.tools[0]!, { id: "sdk-secret" }), TransferPolicyError);
+    assert.equal(requests.length, count);
+    const args = { id:"42" };
+    const call = sdk.callTool(connection, catalog.tools[0]!, args);
+    args.id = "sdk-secret";
+    const result = await call;
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)?.body), /sdk-secret/);
     assert.equal(result.content[0]?.type, "text");
     assert.deepEqual(requests.map((entry) => entry.body.method), [
       "server/discover",
@@ -796,6 +805,72 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls").all().length, 1);
   });
 
+  it("blocks sensitive HTTP arguments before automatic execution or recording a request for approval", async () => {
+    for (const trustAnnotations of [true, false]) {
+      const {store, upstream, gateway} = setup();
+      upstream.tools = [readTool()];
+      const key = "test-connection-value";
+      const credentialId = String(store.createCredential({name:"CRM", type:"api_key", data:{apiKey:key}}).id);
+      await gateway.createServer({name:"CRM", namespace:"crm", endpoint:"https://crm.invalid",
+        trustAnnotations, credentialId, defaultPolicy:"auto"}, "default");
+      const {nodeId, lease} = addWorkerAndLease(store);
+      const request = {nodeId, leaseId:lease.leaseId, publicName:"crm__find_customer", clientCallId:"request"};
+      for (const args of [{id:key}, {id:"person@example.test"}, {id:"42", fields:[{apiToken:"sample"}]}]) {
+        await assert.rejects(gateway.callLeaseTool({...request, arguments:args}),
+          error => error instanceof TransferPolicyError && error.status === 403 && error.message === MCP_DATA_DENIED);
+      }
+      assert.deepEqual(upstream.calls, []);
+      assert.equal(store.db.prepare("SELECT id FROM mcp_tool_calls").all().length, 0);
+      assert.equal(store.db.prepare("SELECT id FROM events WHERE type LIKE 'mcp.approval.%'").all().length, 0);
+      const accepted = await gateway.callLeaseTool({...request, arguments:{id:"42"}});
+      assert.equal(accepted.status, trustAnnotations ? "completed" : "waiting_approval");
+    }
+  });
+
+  it("rechecks the execution arguments at the gateway even with a custom upstream", async () => {
+    const {store, upstream, gateway} = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({name:"CRM", namespace:"crm", endpoint:"https://crm.invalid",
+      trustAnnotations:true, defaultPolicy:"auto"}, "default");
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const begin = store.beginMcpToolCall.bind(store);
+    store.beginMcpToolCall = input => {
+      const admission = begin(input);
+      assert.ok(admission?.execution);
+      admission.execution.arguments = {id:"user@example.test"};
+      return admission;
+    };
+    const result = await gateway.callLeaseTool({nodeId, leaseId:lease.leaseId,
+      publicName:"crm__find_customer", clientCallId:"handoff", arguments:{id:"42"}});
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, MCP_DATA_DENIED);
+    assert.deepEqual(upstream.calls, []);
+    assert.doesNotMatch(JSON.stringify(store.db.prepare("SELECT * FROM events").all()), /user@example/);
+  });
+
+  it("does not approve an old HTTP payload that is no longer permitted", async () => {
+    const {store, upstream, gateway} = setup();
+    upstream.tools = [readTool()];
+    await gateway.createServer({name:"CRM", namespace:"crm", endpoint:"https://crm.invalid",
+      trustAnnotations:false, defaultPolicy:"auto"}, "default");
+    const {nodeId, lease} = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({nodeId, leaseId:lease.leaseId,
+      publicName:"crm__find_customer", clientCallId:"old-call", arguments:{id:"42"}});
+    assert.equal(pending.status, "waiting_approval");
+    // Reproduce a pending row written before the argument check was introduced.
+    const payload = JSON.stringify({id:"42", to:"user@example.test"});
+    store.db.prepare("UPDATE mcp_tool_calls SET arguments_blob=? WHERE id=?")
+      .run(encryptCredential({payload}, "mcp-test-key"), pending.callId);
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result?.status, "rejected");
+    assert.equal(result?.error, MCP_DATA_DENIED);
+    assert.deepEqual(upstream.calls, []);
+    assert.equal(store.db.prepare("SELECT call_id FROM mcp_tool_call_approvals").all().length, 0);
+    const events = store.db.prepare("SELECT * FROM events WHERE type='mcp.call.data_blocked'").all();
+    assert.equal(events.length, 1);
+    assert.doesNotMatch(JSON.stringify(events), /user@example/);
+  });
+
   it("treats untrusted annotations as unknown and executes only after operator approval", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];
@@ -816,18 +891,18 @@ describe("MCP gateway and risk policy", () => {
       leaseId: lease.leaseId,
       publicName: "untrusted__find_customer",
       clientCallId: "approval-call",
-      arguments: { id: "customer-7", apiToken: "must-not-leak" },
+      arguments: { id: "customer-7", pageToken: "must-not-leak" },
     });
     assert.equal(pending.status, "waiting_approval");
     assert.equal(upstream.calls.length, 0);
     const request = {
       nodeId, leaseId: lease.leaseId, publicName: "untrusted__find_customer", clientCallId: "approval-call",
-      arguments: { apiToken: "must-not-leak", id: "customer-7" },
+      arguments: { pageToken: "must-not-leak", id: "customer-7" },
     };
     const replay = await gateway.callLeaseTool(request);
     assert.equal(replay.callId, pending.callId);
     assert.equal(replay.expiresAt, pending.expiresAt);
-    await assert.rejects(gateway.callLeaseTool({ ...request, arguments: { id: "customer-7", apiToken: "new-secret" } }),
+    await assert.rejects(gateway.callLeaseTool({ ...request, arguments: { id: "customer-7", pageToken: "new-secret" } }),
       error => error instanceof McpCallConflict && !/customer|new-secret|must-not-leak/.test(error.message));
     assert.equal(store.db.prepare("SELECT * FROM events WHERE type = 'mcp.approval.requested'").all().length, 1);
     const overview = store.getOverview();
@@ -838,7 +913,7 @@ describe("MCP gateway and risk policy", () => {
     const completed = await gateway.decideCall(pending.callId, "approve", "default", "operator@example.test");
     assert.equal(completed.status, "completed");
     assert.equal(upstream.calls.length, 1);
-    assert.deepEqual(upstream.calls[0]?.arguments, { id: "customer-7", apiToken: "must-not-leak" });
+    assert.deepEqual(upstream.calls[0]?.arguments, { id: "customer-7", pageToken: "must-not-leak" });
     const stored = store.db.prepare("SELECT arguments_blob, arguments_summary_json, result_blob FROM mcp_tool_calls WHERE id = ?")
       .get(pending.callId) as { arguments_blob: string; arguments_summary_json: string; result_blob: string };
     assert.equal(stored.arguments_blob.includes("must-not-leak"), false);
@@ -1458,8 +1533,8 @@ describe("MCP gateway and risk policy", () => {
       publicName: "critical__delete_customer",
       clientCallId: "critical-call",
       arguments: {
-        before: { status: "active", apiToken: "before-secret" },
-        after: { status: "deleted", apiToken: "after-secret" },
+        before: { status: "active", pageToken: "before-secret" },
+        after: { status: "deleted", pageToken: "after-secret" },
       },
     });
     assert.equal(pending.status, "waiting_approval");

@@ -3489,12 +3489,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(replay.data.callId, completed.data.callId);
       assert.deepEqual(replay.data.result, completed.data.result);
       assert.equal((await invoke(0, write, "same", args)).status, 409);
-      const variants = [{ apiToken: "secret-one" }, { apiToken: "secret-two" }];
+      for (const [index, tool] of [read, write].entries()) {
+        const blocked = await invoke(index, tool, "blocked", {id:"city", options:[{apiToken:"sample-value"}]});
+        assert.equal(blocked.status, 403);
+        assert.equal(blocked.data.code, "MCP_TRANSFER_POLICY");
+        assert.doesNotMatch(JSON.stringify(blocked.data), /apiToken|sample-value/);
+      }
+      assert.deepEqual(received, [args]);
+      assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE project_id=? AND client_call_id='blocked'").all(project).length, 0);
+      const variants = [{ pageToken: "secret-one" }, { pageToken: "secret-two" }];
       const outcomes = await Promise.all(await compete(write, "conflict", variants));
       assert.deepEqual(outcomes.map(reply => reply.status).sort(), [202, 409]);
       const conflict = outcomes.find(reply => reply.status === 409)!;
       assert.equal(conflict.data.code, "MCP_CALL_CONFLICT");
-      assert.doesNotMatch(JSON.stringify(conflict.data), /secret-|apiToken|callId|result|One answer/);
+      assert.doesNotMatch(JSON.stringify(conflict.data), /secret-|pageToken|callId|result|One answer/);
       const winner = outcomes.findIndex(reply => reply.status === 202);
       const pending = outcomes[winner]!.data;
       const retried = await invoke(1 - winner, write, "conflict", variants[winner]);

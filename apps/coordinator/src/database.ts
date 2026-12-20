@@ -77,6 +77,7 @@ import { connectionChangeTypes, connectionEventTarget } from "./connection-audit
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
+import { MCP_DATA_DENIED, mcpHttpArgumentsDenied, requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { decryptCredential, encryptCredential } from "./credentials.js";
 import { normalizeKnowledgeUpload, parseKnowledgeFile, KnowledgeParserBusyError } from "./knowledge-files.js";
 import { extractionReport, extractionReportSha256, validateExtractionReview, type KnowledgeExtractionReport, type KnowledgeExtractionReview, type KnowledgeExtractionReviewInput, type KnowledgeExtractionProvenance } from "./knowledge-extraction.js";
@@ -6550,6 +6551,8 @@ export class AgatStore {
         WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ? FOR SHARE`)
         .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "")) return null;
       if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
+      // Inspect before any arguments, previews or approval events are persisted.
+      requireMcpHttpArguments(resolved.server, input.arguments);
       const status = resolved.decision.effect === "deny" ? "rejected"
         : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
       const traceparent = input.traceparent ?? resolved.traceparent;
@@ -6789,13 +6792,18 @@ export class AgatStore {
       this.ensureNewMcpVote(callId, actor);
       const timestamp = nowIso();
       if (!this.mcpWindowsValidAt(row, timestamp)) return null;
-      if (current.replayBlocked) {
+      // A pending approval may predate the HTTP check or a credential change.
+      const inspect = !current.replayBlocked && (resolved.server.transport ?? "http") === "http";
+      const args = inspect ? decryptJson(row.arguments_blob, this.credentialsKey) : undefined;
+      if (current.replayBlocked || (inspect && mcpHttpArgumentsDenied(resolved.server, args))) {
+        const reason = current.replayBlocked ? MCP_REPLAY_DENIED : MCP_DATA_DENIED;
         this.db.prepare(`
           UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
           WHERE id = ? AND status = 'waiting_approval'
-        `).run(MCP_REPLAY_DENIED, timestamp, timestamp, callId);
-        this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "error", "mcp.call.replay_blocked",
-          MCP_REPLAY_DENIED, { callId, tool: resolved.publicName });
+        `).run(reason, timestamp, timestamp, callId);
+        this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "error",
+          current.replayBlocked ? "mcp.call.replay_blocked" : "mcp.call.data_blocked",
+          reason, { callId, tool: resolved.publicName });
         const rejected = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
         return { call: this.mcpCallResponse(rejected, false), execution: null };
       }
@@ -6893,7 +6901,7 @@ export class AgatStore {
       const execution = {
         ...resolved,
         callId,
-        arguments: (decryptJson(row.arguments_blob, this.credentialsKey) ?? {}) as Record<string, unknown>,
+        arguments: (args ?? decryptJson(row.arguments_blob, this.credentialsKey) ?? {}) as Record<string, unknown>,
         traceparent: typeof row.traceparent === "string" ? row.traceparent : resolved.traceparent,
       };
       return { call: this.finishMcpVote(row, executing, recordDecision), execution };
