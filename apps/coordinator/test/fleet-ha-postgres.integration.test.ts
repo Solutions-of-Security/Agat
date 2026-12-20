@@ -374,7 +374,7 @@ async function releaseResources(...steps: Array<() => unknown>) {
   for (const release of steps) {
     try { await release(); } catch (error) { errors.push(error); }
   }
-  if (errors.length) throw new AggregateError(errors, "Embedding fixture cleanup failed");
+  if (errors.length) throw new AggregateError(errors, "PostgreSQL fixture cleanup failed");
 }
 
 async function closeWorkerFixture(
@@ -4410,10 +4410,18 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     const worker = new Worker(new URL("./mcp-completion-replica.mjs", import.meta.url), {
       execArgv: [], workerData: options,
     });
-    const ready = once(worker, "message");
+    // Keep listening for errors while no response is pending, including
+    // errors from store.close(). Report them through fixture teardown.
+    const exited = once(worker, "exit").then(([code]) => ({ code }), (error: unknown) => ({ error }));
+    // Attach the rejection handler before awaiting a lock or connection.
+    const receive = () => Promise.race([
+      once(worker, "message").then(([message]) => ({ message }), (error: unknown) => ({ error })),
+      exited,
+    ]);
+    const ready = receive();
     try {
       await locker.connect();
-      assert.deepEqual(await ready, ["ready"]);
+      assert.deepEqual(await within(ready, 30_000, "MCP replica did not start"), { message: "ready" });
       for (const scenario of ["execution", "failure", "cancelled", "renewed", "update", "audit", "lease"] as const) {
         const id = begin();
         const stageLock = scenario === "lease" || scenario === "renewed";
@@ -4438,7 +4446,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         } else {
           await locker.query("SELECT id FROM mcp_tool_calls WHERE id = $1 FOR UPDATE", [id]);
         }
-        const response = once(worker, "message");
+        const response = receive();
         worker.postMessage({ callId: id, fail });
         await eventually(async () => {
           await locker.query("SELECT pg_stat_clear_snapshot()");
@@ -4467,7 +4475,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           await locker.query("UPDATE mcp_tool_calls SET expires_at = $1 WHERE id = $2", [past, id]);
         }
         await locker.query("COMMIT");
-        const [reply] = await response;
+        const result = await within(response, 30_000, "MCP replica did not answer");
+        if ("error" in result) throw result.error;
+        assert.ok("message" in result, "MCP replica exited before answering");
+        const reply = result.message;
         assert.equal(reply.ok, fail || scenario === "renewed", JSON.stringify(reply));
         if (!reply.ok) assert.match(reply.error, /Активный MCP-вызов не найден/);
         const row = second.db.prepare("SELECT status, result_blob, error FROM mcp_tool_calls WHERE id = ?").get(id)!;
@@ -4481,9 +4492,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(eventCount("mcp.call.failed"), 0);
       assert.equal(eventCount("mcp.call.outcome_unknown"), 5);
     } finally {
-      await locker.end();
-      await worker.terminate();
-      close();
+      // Terminating the thread directly leaves its coordinator registered
+      // as ready and correctly prevents the next migration from starting.
+      await releaseResources(
+        () => locker.end(),
+        async () => {
+          worker.postMessage({ stop: true });
+          const result = await within(exited, 10_000, "MCP replica did not shut down");
+          if ("error" in result) throw result.error;
+          assert.equal(result.code, 0);
+          assert.ok(options.coordinatorInstanceId);
+          assert.equal(first.db.prepare("SELECT status FROM coordinator_replicas WHERE instance_id = ?")
+            .get(options.coordinatorInstanceId)?.status, "stopped");
+        },
+        () => worker.terminate(),
+        close,
+      );
     }
   });
 
