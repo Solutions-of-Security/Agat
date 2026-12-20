@@ -1364,3 +1364,21 @@ for (const change of ["before approval","before lease","after lease","protected"
     assert.equal(registry.summary("default").calls.length,0);
   });
 }
+
+test("an A2A launch preview performs no I/O and binds the exact registration", async t => {
+  const {store,registry,writerId,reference,state} = await paidDraft(t);
+  const reads = state.cardReads;
+  const request = {name:"Task",input:"Public text",agentIds:[writerId],publicModelContext:[reference]};
+  const who = {actor:"user",requestSha256:"a".repeat(64)};
+  const review = store.reviewRunLaunch(request,"default",who);
+  const remote = registry.resolve("default",reference);
+  assert.equal(review.recipients[0]?.recipient,remote.recipient);
+  assert.equal(review.recipients[0]?.reference,reference);
+  assert.equal(review.recipients[0]?.provider,"a2a");
+  store.updateA2ARemote(remote.model,{name:"Changed after preview"});
+  assert.throws(()=>store.createRun(request,"default",null,{...who,reviewSha256:review.reviewSha256}),/Данные запуска изменились/);
+  assert.notEqual(store.reviewRunLaunch(request,"default",who).reviewSha256,review.reviewSha256);
+  assert.equal(state.cardReads,reads);
+  assert.equal(state.sends,0);
+  assert.equal(registry.summary("default").calls.length,0);
+});

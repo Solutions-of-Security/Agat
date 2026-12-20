@@ -1,9 +1,10 @@
 import { dispatchA2A, prepareA2ADraft, requireA2AAgent, supportsDraft } from "./a2a-agent.js";
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { createHash, randomUUID } from "node:crypto";
-import { modelReviewContent } from "./model-review-contract.js";
+import { launchReviewContent, launchReviewLimit, modelReviewContent, type LaunchReview } from "./model-review-contract.js";
 import { externalMessages, modelGrantDigest, modelLeaseContext, modelReviewDigest, modelStageInput,
-  readApproval, sourceDigest, type ModelHistory, type ModelSource } from "./model-approval.js";
+  readApproval, sourceDigest, type LaunchActor, type LaunchConfirmation, type LaunchProcess,
+  type ModelHistory, type ModelSource } from "./model-approval.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { approvedReference, decodeModelPolicy, modelPolicy } from "./model-transfer-policy.js";
 import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
@@ -94,6 +95,12 @@ type Connection = ReturnType<typeof decode>;
 export const SERVER_REPORT_CONSTRAINT = "Серверная модель и внешний агент работают без доступа к коллекциям. Для отчёта с проверяемыми ссылками выберите модель на воркере.";
 export const isBinding = (model: unknown): model is string => typeof model === "string" && model.startsWith("connection:");
 export const pinned = (c: Connection) => c.reference + ":" + c.revision;
+
+type LaunchTargets = {
+  targets: string[];
+  external: {agent: ModelSource; c: Connection; reference: string; peer: string | null}[];
+  policyRevision: number;
+};
 
 type DispatchGuard = { approval: string | null; peerRevision: string | null; context: string; amount: number };
 
@@ -357,22 +364,102 @@ export class ModelConnections {
       start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
     return modelCatalog(c,body);
   }
-  approve(project: string, runId: string, agents: ModelSource[], consent: unknown, input: string) {
-    const external = agents.map(agent => ({agent, c:this.resolve(project, agent.model)})).filter(({c})=>!c.local);
-    if (!external.length && consent === undefined) return new Set<string>();
+  private lockLaunchBindings(project: string, bindings: Connection[]) {
+    if (this.db.dialect !== "postgresql") return;
+    // Same order as restore and dispatch. A revision may change while a
+    // registration lock is pending. Never silently resolve the new version.
+    const peers = bindings.filter(c => c.provider === "a2a").map(c => c.model);
+    // A writer can hold a connection while waiting for the project row
+    // to record its audit. Fail closed without waiting in the other order.
+    for (const id of [...new Set(peers)].sort()) {
+      if (!this.db.prepare(`SELECT id FROM a2a_remotes WHERE project_id=? AND id=?
+        AND enabled=1 FOR SHARE SKIP LOCKED`).get(project, id))
+        throw new ApprovalConflict("Не удалось закрепить регистрацию агента. Повторите просмотр");
+    }
+    const lock = this.db.prepare(`SELECT id FROM model_connections
+      WHERE project_id=? AND id=? AND revision=? FOR SHARE SKIP LOCKED`);
+    for (const c of bindings.sort((a, b) => a.id.localeCompare(b.id))) {
+      if (!lock.get(project, c.id, c.revision)) throw new ApprovalConflict("Не удалось закрепить версию подключения. Повторите просмотр");
+    }
+  }
+
+  private launchTargets(project: string, agents: ModelSource[], consent: unknown,
+    mode: "preview" | "confirm" | "programmatic"): LaunchTargets | null {
+    const reviewed = mode !== "programmatic";
+    const bindings = new Map<string, Connection>();
+    const remote = agents.flatMap(agent => {
+      const c = bindings.get(agent.model) ?? this.resolve(project, agent.model);
+      bindings.set(agent.model, c);
+      return c.local ? [] : [{agent, c}];
+    });
+    if (!remote.length && consent === undefined && !reviewed) return null;
+    if (mode === "confirm") this.lockLaunchBindings(project, [...bindings.values()]);
     const policy = this.transferPolicy(project);
-    const targets = [...new Set(external.map(({c}) => approvedReference(policy,pinned(c))))];
+    const targets = [...new Set(remote.map(({c}) => approvedReference(policy, pinned(c))))];
     if (!Array.isArray(consent) || !consent.length)
       throw new Error("Для внешней модели подтвердите публичность контекста запуска и укажите версии подключений");
-    if (targets.length !== consent.length || !targets.every(target => consent.includes(target)))
-      throw new Error("Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.");
-    const sources = [...new Set(external.map(({c,agent}) => {
-      const peer = c.provider === "a2a" ? requireA2AAgent(this.store,project,c).updatedAt : null;
-      return sourceDigest(project,runId,input,agent,targets,approvedReference(policy,pinned(c)),destination(c,peer));
-    }))];
+    if (targets.length !== consent.length || !targets.every(target => consent.includes(target))) {
+      const message = "Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.";
+      throw reviewed ? new ApprovalConflict(message) : new Error(message);
+    }
+    const external = remote.map(({agent, c}) => ({
+      agent, c, reference: approvedReference(policy, pinned(c)),
+      peer: c.provider === "a2a" ? requireA2AAgent(this.store, project, c).updatedAt : null,
+    }));
+    return {targets, external, policyRevision: policy.revision};
+  }
+
+  private checkedLaunch(project: string, input: string, process: LaunchProcess, who: LaunchActor,
+    launch: LaunchTargets): LaunchReview {
+    if (!who.actor || !launch.external.length) throw new ApprovalConflict("Нет данных для внешней передачи");
+    const blocked = () => new ApprovalConflict("Данные запуска запрещено передавать внешней модели");
+    const tooLarge = () => new ApprovalConflict("Слишком много данных для проверки. Сократите задание или цепочку.");
+    const checked = new Set<string>();
+    let bytes = 0;
+    const recipients = launch.external.map(({agent, c, reference}) => {
+      const item = {agentId:agent.id, agentName:agent.name ?? agent.id, systemPrompt:agent.systemPrompt,
+        reference, recipient:c.recipient, endpoint:c.endpoint, provider:c.provider, model:c.model};
+      bytes += Buffer.byteLength(JSON.stringify(item));
+      if (bytes > launchReviewLimit) throw tooLarge();
+      const source = JSON.stringify([agent.id, reference, agent.systemPrompt]);
+      if (!checked.has(source)) {
+        const messages = externalMessages(agent.systemPrompt, input, []);
+        const key = this.keyFor(project, c);
+        if (detectDataCategories(messages).length || (key && messages.some(message => message.content.includes(key)))) throw blocked();
+        checked.add(source);
+      }
+      return item;
+    });
+    const reviewId = createHash("sha256").update(JSON.stringify(["model-launch-actor-v1", who.actor,
+      who.requestSha256, launch.external.map(({c, peer}) => destination(c, peer))])).digest("hex");
+    const content = {projectId:project, processId:process?.processId ?? null, version:process?.version ?? null,
+      policyRevision:launch.policyRevision, input, recipients, requestSha256:who.requestSha256, reviewId};
+    const reviewSha256 = createHash("sha256").update(launchReviewContent(content)).digest("hex");
+    const review = {...content, reviewSha256};
+    if (Buffer.byteLength(JSON.stringify(review)) > launchReviewLimit) throw tooLarge();
+    return review;
+  }
+
+  reviewLaunch(project: string, agents: ModelSource[], consent: unknown, input: string, process: LaunchProcess, who: LaunchActor) {
+    const launch = this.launchTargets(project, agents, consent, "preview");
+    if (!launch) throw new ApprovalConflict("Нет получателя для проверки");
+    return this.checkedLaunch(project, input, process, who, launch);
+  }
+
+  approve(project: string, runId: string, agents: ModelSource[], consent: unknown, input: string,
+    confirmation?: LaunchConfirmation, process: LaunchProcess = null) {
+    const launch = this.launchTargets(project, agents, consent, confirmation ? "confirm" : "programmatic");
+    if (!launch) return new Set<string>();
+    // Use the same resolved connections and registrations for the preview
+    // comparison and the immutable sources stored with this run.
+    if (confirmation && this.checkedLaunch(project, input, process, confirmation, launch).reviewSha256 !== confirmation.reviewSha256)
+      throw new ApprovalConflict("Данные запуска изменились. Сверьте их и подтвердите передачу заново.");
+    const {targets, external} = launch;
+    const sources = [...new Set(external.map(({agent, c, reference, peer}) =>
+      sourceDigest(project, runId, input, agent, targets, reference, destination(c, peer))))];
     this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)")
-      .run(project,runId,JSON.stringify({version:2,targets,sources}));
-    return new Set(external.map(({agent})=>agent.id));
+      .run(project, runId, JSON.stringify({version:2, targets, sources}));
+    return new Set(external.map(({agent}) => agent.id));
   }
 
   reviewStage(project: string, runId: string, stageId: string, actor: string, agent: ModelSource, input: string,

@@ -22,7 +22,7 @@ import { currentLocalIdentity, identityAudit } from "./local-identity-context.js
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
 import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
-import { modelLeaseContext, modelStageInput, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
+import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -810,6 +810,20 @@ function parseAgentSnapshot(value: unknown): AgentExecutionSnapshot | null {
   } catch {
     return null;
   }
+}
+
+const effectiveAgentSelect = `
+      SELECT a.*,
+        CASE WHEN pr.id IS NOT NULL THEN pv.content ELSE a.system_prompt END AS effective_system_prompt,
+        CASE WHEN pr.id IS NOT NULL THEN pr.active_model ELSE a.model END AS effective_model,
+        pr.id AS registry_prompt_id,
+        pr.active_version AS registry_prompt_version
+      FROM agents a
+      LEFT JOIN prompt_registry pr ON pr.project_id = ? AND pr.agent_id = a.id
+      LEFT JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version`;
+
+function applyActivePrompt(row: Row): Row {
+  return {...row, system_prompt: row.effective_system_prompt ?? row.system_prompt ?? "", model: row.effective_model ?? null};
 }
 
 function processAgentForNode(agent: Row, node: ProcessGraphNode): Row {
@@ -12851,28 +12865,122 @@ export class AgatStore {
     return result;
   }
 
+  private lockLaunchProject(project: string) {
+    // Wait for any editor or prompt promotion before loading instructions.
+    // Queue placement later takes the same lock. SQLite serializes writers.
+    if (this.db.dialect === "postgresql" &&
+        !this.db.prepare("SELECT id FROM projects WHERE id=? FOR UPDATE").get(project)) {
+      throw new ApprovalConflict("Проект больше недоступен");
+    }
+  }
+
+  private validateLaunchDestination(input: CreateRunInput | StartProcessInput) {
+    if (normalizeResultDestination(input.resultDestination) === "artifacts") normalizeArtifactPath(input.artifactPath);
+  }
+
+  private validateReviewedProcess(graph: ProcessGraph, input: StartProcessInput) {
+    this.validateLaunchDestination(input);
+    if (input.startMode !== undefined && input.startMode !== "queue" && input.startMode !== "now")
+      throw new Error("startMode должен быть queue или now");
+    if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined))
+      throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
+    const start = input.startNodeId;
+    if (start !== undefined && (typeof start !== "string" || !graph.nodes.some(node => node.id === start.trim())))
+      throw new Error("Выбранный стартовый шаг отсутствует в опубликованной версии");
+    if (input.startNodeId && graph.allowPartialStart === false) throw new Error("Процесс требует полного запуска");
+  }
+
+  private launchAgents(project: string) {
+    // Listing agents may initialize the registry. A preview must only read it.
+    const rows = this.db.prepare(`${effectiveAgentSelect} WHERE a.is_builtin = 1 OR a.project_id = ?`)
+      .all(project, project) as Row[];
+    return new Map(rows.map(row => [String(row.id), applyActivePrompt(row)]));
+  }
+
+  private processModelSources(graph: ProcessGraph, project: string, knowledgeCollectionIds: string[]) {
+    const agents = this.launchAgents(project);
+    const providerTargets = graph.nodes.flatMap(node => {
+      if (node.type !== "agent" && node.type !== "data_classification") return [];
+      const row = agents.get(node.config.agentId ?? "");
+      if (!row || !isBinding(row.model)) return [];
+      if (node.config.outputContract) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+      return [{id:String(row.id), name:String(row.name), systemPrompt:String(row.system_prompt), model:row.model}];
+    });
+    if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
+      throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
+    return providerTargets;
+  }
+
+  private processLaunchInput(graph: ProcessGraph, input: StartProcessInput, options: {
+    files?: PreparedSanitizationFiles; formFiles?: PreparedFormFiles; replayOfInstanceId?: string | null;
+  }) {
+    if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
+    let processInput = input.input.trim();
+    if (!processInput) throw new Error("Входные данные процесса обязательны");
+    if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
+    checkStoredText(processInput, "Входные данные процесса");
+    if (options.files) {
+      const sanitizer = fileSanitizationNode(graph);
+      if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
+        || options.files.inputSha256 !== fileInputSha256(processInput)
+        || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
+        throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
+      }
+    }
+    const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
+    const inputContract = startConfig?.inputContract;
+    if (options.formFiles && !startConfig?.inputForm) throw new Error("Версия не принимает файлы формы");
+    if (startConfig?.inputForm !== undefined) {
+      if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без отдельных вложений");
+      processInput = processStartFormInput(startConfig.inputForm, processInput,
+        options.replayOfInstanceId ? "stored" : options.formFiles);
+    }
+    const inputReceipt = inputContract === undefined ? null : (() => {
+      const contract = normalizeBusinessInputContract(inputContract);
+      if (input.startNodeId) throw new BusinessInputValidationError("partial_start_not_allowed");
+      return validateBusinessReportInput(processInput, contract);
+    })();
+    return {processInput, inputReceipt, startConfig};
+  }
+
+  reviewProcessLaunch(processId: string, version: number, input: StartProcessInput, projectId: string, who: LaunchActor,
+    files?: PreparedSanitizationFiles, formFiles?: PreparedFormFiles) {
+    const project = this.requireProject(projectId);
+    const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
+    if (!graph || version < 1) throw new ApprovalConflict("Опубликованная версия процесса недоступна");
+    this.validateReviewedProcess(graph, input);
+    const collections = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph.requiredKnowledgeCollectionIds);
+    const agents = this.processModelSources(graph, project, collections);
+    const {processInput} = this.processLaunchInput(graph, input, {files, formFiles});
+    return this.modelConnections.reviewLaunch(project, agents, input.publicModelContext, processInput, {processId, version}, who);
+  }
+
   startProcess(
     processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext,
     files?: PreparedSanitizationFiles, formFiles?: PreparedFormFiles,
+    confirmation?: LaunchConfirmation,
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!processInput) throw new Error("Входные данные процесса обязательны");
     if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
     if (input.startMode !== undefined && input.startMode !== "queue" && input.startMode !== "now") throw new Error("startMode должен быть queue или now");
-    return this.transaction(() => {
+    const write = () => {
+      if (confirmation) this.lockLaunchProject(project);
       const process = this.getProcess(processId, project);
       if (!process) return null;
       const version = input.version === undefined ? Number(process.publishedVersion) : input.version;
       const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
+      if (confirmation && graph) this.validateReviewedProcess(graph, input);
       if (graph?.allowPartialStart === false && input.startNodeId) throw new Error(graph.dataPolicy ? "Нельзя пропустить классификацию данных. Запустите процесс со стартового шага." : "Этот процесс требует полного прохождения с согласованием. Запустите его со стартового шага.");
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcessWrite(processId, version, project, knowledgeCollectionIds, context);
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files, formFiles });
+      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files, formFiles, confirmation });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version, runtime: instance.runtime });
       return instance;
-    });
+    };
+    return confirmation ? this.guardedWrite(write, "read_committed") : this.transaction(write);
   }
 
   private startProcessLocked(
@@ -12889,13 +12997,9 @@ export class AgatStore {
       parentRunId?: string;
       files?: PreparedSanitizationFiles;
       formFiles?: PreparedFormFiles;
+      confirmation?: LaunchConfirmation;
     },
   ): Record<string, unknown> | null {
-      if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
-      let processInput = input.input.trim();
-      if (!processInput) throw new Error("Входные данные процесса обязательны");
-      if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
-      checkStoredText(processInput, "Входные данные процесса");
       const knowledgeCollectionIds = options.knowledgeCollectionIds;
       const process = this.db.prepare("SELECT * FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
       if (!process) return null;
@@ -12919,15 +13023,7 @@ export class AgatStore {
       }
       // Check before child insertion. A nested rejection must commit the already
       // completed parent step without creating an orphan run.
-      const providerTargets = graph.nodes.flatMap(node => {
-        if (node.type !== "agent" && node.type !== "data_classification") return [];
-        const row = this.effectiveAgentRow(node.config.agentId ?? "", project);
-        if (!row || !isBinding(row.model)) return [];
-        if (node.config.outputContract) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
-        return [{id:String(row.id), systemPrompt:String(row.system_prompt), model:row.model}];
-      });
-      if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
-        throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
+      const providerTargets = this.processModelSources(graph, project, knowledgeCollectionIds);
       let protectedTarget: AgentExecutionSnapshot | undefined;
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
@@ -12948,27 +13044,7 @@ export class AgatStore {
         }
         if (!protectedTarget) throw new Error("У защищённого процесса нет модели ответа");
       }
-      if (options.files) {
-        const sanitizer = fileSanitizationNode(graph);
-        if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
-          || options.files.inputSha256 !== fileInputSha256(processInput)
-          || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
-          throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
-        }
-      }
-      const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
-      const inputContract = startConfig?.inputContract;
-      if (options.formFiles && !startConfig?.inputForm) throw new Error("Версия не принимает файлы формы");
-      if (startConfig?.inputForm !== undefined) {
-        if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без отдельных вложений");
-        processInput = processStartFormInput(startConfig.inputForm, processInput,
-          options.replayOfInstanceId ? "stored" : options.formFiles);
-      }
-      const inputReceipt = inputContract === undefined ? null : (() => {
-        const contract = normalizeBusinessInputContract(inputContract);
-        if (input.startNodeId) throw new BusinessInputValidationError("partial_start_not_allowed");
-        return validateBusinessReportInput(processInput, contract);
-      })();
+      const {processInput, inputReceipt, startConfig} = this.processLaunchInput(graph, input, options);
       const runId = randomUUID();
       const instanceId = randomUUID();
       const timestamp = nowIso();
@@ -13009,7 +13085,8 @@ export class AgatStore {
           runTrace.spanId,
         );
       this.runIdentityGuard?.bindRun(runId, project, options.parentRunId);
-      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext, processInput);
+      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext, processInput,
+        options.confirmation, {processId, version});
       this.db
         .prepare(`
           INSERT INTO process_instances(
@@ -13615,12 +13692,9 @@ export class AgatStore {
     });
   }
 
-  createRun(
-    input: CreateRunInput,
-    projectId = "default",
-    traceparent: string | null = null,
-  ): { id: string; status: string } {
-    const project = this.requireProject(projectId);
+  private runLaunchInput(input: CreateRunInput, project: string) {
+    if (typeof input?.name !== "string" || typeof input.input !== "string" ||
+        (input.agentIds !== undefined && !Array.isArray(input.agentIds))) throw new Error("Проверьте данные запуска");
     const name = input.name.trim();
     const runInput = input.input.trim();
     if (!name || !runInput) throw new Error("Название и входные данные обязательны");
@@ -13633,8 +13707,41 @@ export class AgatStore {
     if (requestedAgentIds.some((id) => !knownAgents.has(id))) {
       throw new Error("Цепочка содержит неизвестного агента");
     }
-    const selectedAgentRows = new Map(this.effectiveAgentRows(project)
-      .map((row) => [String(row.id), row]));
+    const selectedAgentRows = this.launchAgents(project);
+    const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(project, input.knowledgeCollectionIds);
+    const refs = requestedAgentIds.flatMap(id => {
+      const row = selectedAgentRows.get(id);
+      return row && isBinding(row.model) ? [{id, name:String(row.name), systemPrompt:String(row.system_prompt), model:row.model}] : [];
+    });
+    if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
+    return {name, runInput, requestedAgentIds, selectedAgentRows, knowledgeCollectionIds, refs};
+  }
+
+  reviewRunLaunch(input: CreateRunInput, projectId: string, who: LaunchActor) {
+    const project = this.requireProject(projectId);
+    const {runInput, refs} = this.runLaunchInput(input, project);
+    this.validateLaunchDestination(input);
+    return this.modelConnections.reviewLaunch(project, refs, input.publicModelContext, runInput, null, who);
+  }
+
+  createRun(
+    input: CreateRunInput,
+    projectId = "default",
+    traceparent: string | null = null,
+    confirmation?: LaunchConfirmation,
+  ): { id: string; status: string } {
+    const project = this.requireProject(projectId);
+    if (!confirmation) return this.createPreparedRun(input, project, traceparent);
+    return this.guardedWrite(() => {
+      this.lockLaunchProject(project);
+      return this.createPreparedRun(input, project, traceparent, confirmation);
+    }, "read_committed");
+  }
+
+  private createPreparedRun(input: CreateRunInput, project: string, traceparent: string | null,
+    confirmation?: LaunchConfirmation): {id:string; status:string} {
+    this.ensurePromptRegistry(project);
+    const {name, runInput, requestedAgentIds, selectedAgentRows, knowledgeCollectionIds, refs} = this.runLaunchInput(input, project);
 
     const runId = randomUUID();
     const timestamp = nowIso();
@@ -13643,7 +13750,6 @@ export class AgatStore {
     const approvalRequired = input.approvalRequired ?? true;
     const resultDestination = normalizeResultDestination(input.resultDestination);
     const artifactPath = resultDestination === "artifacts" ? normalizeArtifactPath(input.artifactPath) : "";
-    const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(project, input.knowledgeCollectionIds);
     const initiallyAwaitingApproval = approvalRequired && requestedAgentIds.length === 1;
     const initialRunStatus = initiallyAwaitingApproval ? "waiting_approval" : "queued";
     const runTrace = this.telemetry.startRun({ runId, projectId: project, traceparent });
@@ -13682,12 +13788,7 @@ export class AgatStore {
           );
 
         this.runIdentityGuard?.bindRun(runId, project);
-        const refs = requestedAgentIds.flatMap(id => {
-          const row = selectedAgentRows.get(id);
-          return row && isBinding(row.model) ? [{id,systemPrompt:String(row.system_prompt),model:row.model}] : [];
-        });
-        if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
-        const external = this.modelConnections.approve(project,runId,refs,input.publicModelContext,runInput);
+        const external = this.modelConnections.approve(project, runId, refs, input.publicModelContext, runInput, confirmation);
         const insertStage = this.db.prepare(`
           INSERT INTO stages(
             id, run_id, agent_id, position, status, requires_approval,
@@ -18965,21 +19066,10 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     this.ensurePromptRegistry(project);
     const rows = this.db.prepare(`
-      SELECT a.*,
-        CASE WHEN pr.id IS NOT NULL THEN pv.content ELSE a.system_prompt END AS effective_system_prompt,
-        CASE WHEN pr.id IS NOT NULL THEN pr.active_model ELSE a.model END AS effective_model,
-        pr.id AS registry_prompt_id,
-        pr.active_version AS registry_prompt_version
-      FROM agents a
-      LEFT JOIN prompt_registry pr ON pr.project_id = ? AND pr.agent_id = a.id
-      LEFT JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version
+      ${effectiveAgentSelect}
       WHERE a.is_builtin = 1 OR a.project_id = ?
     `).all(project, project) as Row[];
-    return rows.map((row) => ({
-      ...row,
-      system_prompt: row.effective_system_prompt ?? row.system_prompt ?? "",
-      model: row.effective_model ?? null,
-    }));
+    return rows.map(applyActivePrompt);
   }
 
   private effectiveAgentRow(agentId: string, projectId: string): Row | null {

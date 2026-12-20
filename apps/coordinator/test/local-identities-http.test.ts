@@ -23,7 +23,8 @@ async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<vo
 }
 async function setup() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-local-http-"));
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "local-http-fixture-key", artifactsDir: path.join(directory, "artifacts") });
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "local-http-fixture-key",
+    modelCredentialsKey:"synthetic-local-model-fixture", modelEndpoints:["https://provider.invalid/v1"], artifactsDir: path.join(directory, "artifacts") });
   store.createProject({ id: "alpha", name: "Alpha" }); store.createProject({ id: "beta", name: "Beta" });
   const identities = new LocalIdentityProvider(store.db, origin, (type, data) => store.recordPlatformEvent(type, "Fixture identity audit", data));
   const owner = identities.bootstrap("owner");
@@ -415,4 +416,35 @@ for (const channel of ["model","agent","push","mcp"]) test("only an admin creden
   assert.equal((await f.api(path,f.keys[0]!.token,"alpha","PUT",change)).status,200);
   assert.deepEqual(await (await f.api(path,reader.token,"alpha")).json(),{revision:1,enabled:false,configurable:true});
   assert.deepEqual(await (await f.api(path,reader.token,"beta")).json(),{revision:0,enabled:true,configurable:true});
+}));
+
+test("launch preview and confirmation require both local scopes and the original session", async () => fixture(async f => {
+  const project = "alpha", path = "/runs/model-review";
+  f.store.leaseServerModel = () => null;
+  const model = f.store.modelConnections.create(project, {name:"Summarizer", provider:"openai-compatible",
+    endpoint:"https://provider.invalid/v1", model:"summary", apiKey:"synthetic-local-launch",
+    inputMicros:1, outputMicros:2, budgetMicros:10000}, "admin");
+  const agent = f.store.createAgent({name:"Proof",role:"Editor",systemPrompt:"Read totals",model:model.reference},project);
+  const request = {name:"Review",input:"A report",agentIds:[String(agent.id)],publicModelContext:[model.reference+":1"]};
+  const operator = f.identities.createPrincipal({username:"preview",kind:"user",roles:["operator"],projectIds:[project]});
+  const run = f.issue(operator,{scopes:["run"]});
+  const read = f.issue(operator,{scopes:["read"]});
+  for (const key of [read,run]) assert.equal((await f.api(path,key.token,project,"POST",request)).status,403);
+  const allowed = f.issue(operator,{scopes:["read","run"]});
+  async function login() {
+    const response = await f.api("/auth/local/login",undefined,project,"POST",{token:allowed.token},{origin});
+    assert.equal(response.status,200);
+    const {csrfToken} = await response.json() as {csrfToken:string};
+    return {origin,cookie:response.headers.get("set-cookie")!.split(";")[0]!,"x-agat-csrf-token":csrfToken};
+  }
+  const initial = await login();
+  assert.equal((await f.api(path,undefined,project,"POST",request,{origin,cookie:initial.cookie})).status,403);
+  const preview = await f.api(path,undefined,project,"POST",request,initial);
+  assert.equal(preview.status,200);
+  const {reviewSha256} = await preview.json() as {reviewSha256:string};
+  const confirmed = {request,modelReviewSha256:reviewSha256};
+  assert.equal((await f.api("/runs",run.token,project,"POST",confirmed)).status,403);
+  assert.equal((await f.api("/runs",allowed.token,project,"POST",confirmed)).status,409);
+  assert.equal((await f.api("/runs",undefined,project,"POST",confirmed,await login())).status,409);
+  assert.equal((await f.api("/runs",undefined,project,"POST",confirmed,initial)).status,201);
 }));

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PreparedMessage } from "./data-policy.js";
 
-export type ModelSource = { id: string; systemPrompt: string; model: string };
+export type ModelSource = { id: string; name?: string; systemPrompt: string; model: string };
 // Earlier executors always append live history and must reject these grants.
 export type Approval = { version: 2; targets: string[]; sources: string[] };
 
@@ -66,3 +66,7 @@ export function modelReviewDigest(actor: string, grant: ModelGrant, contextSha25
   return createHash("sha256").update(JSON.stringify(["model-review-v1",actor,grant.sha256,
     grant.positions,contextSha256,form])).digest("hex");
 }
+
+export type LaunchActor = { actor: string; requestSha256: string };
+export type LaunchConfirmation = LaunchActor & { reviewSha256: string };
+export type LaunchProcess = { processId: string; version: number } | null;

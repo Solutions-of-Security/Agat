@@ -4631,8 +4631,38 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
 
       const sequential=runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope(project);
-        return a.createRun({name:"Review subsequent output",input:"Public question",approvalRequired:false,
-          agentIds:[writerId,writerId],publicModelContext:[ref+":policy:2"]},project);
+        const request = {name:"Review subsequent output",input:"Public question",approvalRequired:false,
+          agentIds:[writerId,writerId],publicModelContext:[ref+":policy:2"]};
+        const who = {actor:"operator", requestSha256:"1".repeat(64)};
+        const {reviewSha256} = b.reviewRunLaunch(request,project,who);
+        assert.throws(()=>a.createRun({...request,input:"Changed"},project,null,{...who,reviewSha256}),/Данные запуска изменились/);
+        const binding = b.modelConnections.resolve(project,ref);
+        const projectFree = () => b.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(project);
+        const agentFree = () => b.db.prepare("SELECT id FROM a2a_remotes WHERE project_id=? AND id=? FOR NO KEY UPDATE SKIP LOCKED")
+          .get(project,binding.model);
+        const modelFree = () => b.db.prepare("SELECT id FROM model_connections WHERE project_id=? AND id=? FOR NO KEY UPDATE SKIP LOCKED")
+          .get(project,binding.id);
+        assert.ok(projectFree() && agentFree() && modelFree());
+        const prepare = a.db.prepare.bind(a.db);
+        let read = false, approved = false;
+        try {
+          a.db.prepare = sql => {
+            if (sql.includes("AS effective_system_prompt")) {
+              assert.equal(projectFree(),undefined);
+              read = true;
+            }
+            if (sql.includes("INSERT INTO model_approvals")) {
+              assert.equal(modelFree(),undefined);
+              assert.equal(agentFree(),undefined);
+              approved = true;
+            }
+            return prepare(sql);
+          };
+          const run = a.createRun(request,project,null,{...who,reviewSha256});
+          assert.ok(read && approved);
+          assert.ok(projectFree() && agentFree() && modelFree());
+          return run;
+        } finally { a.db.prepare = prepare; }
       });
       const earlier=b.leaseServerModel()!;
       assert.equal(earlier.run.id,sequential.id);

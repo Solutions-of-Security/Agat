@@ -403,6 +403,43 @@ function safeMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Неизвестная ошибка";
 }
 
+function launchInput<T>(value: unknown, preview: boolean) {
+  const invalid = () => new HttpError(400, "Проверьте состав запроса запуска");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
+  let body = value as Record<string, unknown>;
+  let reviewSha256: string | undefined;
+  if (Object.hasOwn(body, "modelReviewSha256") || Object.hasOwn(body, "request")) {
+    if (preview || Object.keys(body).length !== 2 || !body.request || typeof body.request !== "object" ||
+        Array.isArray(body.request) || typeof body.modelReviewSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(body.modelReviewSha256)) throw invalid();
+    reviewSha256 = body.modelReviewSha256;
+    body = body.request as Record<string, unknown>;
+    if (Object.hasOwn(body, "modelReviewSha256") || Object.hasOwn(body, "request")) throw invalid();
+  }
+  // Hash before parsing input files. An extracted text alone does not identify
+  // an attachment, a process version or the original chain of agents.
+  return {body:body as T, reviewSha256, requestSha256:preview || reviewSha256 ? sha256Text(JSON.stringify(body)) : ""};
+}
+
+function launchActor(request: IncomingMessage, auth: AuthContext & {projectId:string},
+  provider: OidcVerifier | LocalIdentityProvider | null, requestSha256: string) {
+  if (provider instanceof LocalIdentityProvider) {
+    requireMatchingSession(request, auth, provider, "Сеанс изменился. Повторите проверку.");
+    provider.assertCurrent(auth, auth.projectId, "run");
+    provider.assertCurrent(auth, auth.projectId, "read");
+  }
+  const session = auth.identitySource === "local-session" ? request.headers["x-agat-csrf-token"] : null;
+  const actor = sha256Text(JSON.stringify([auth.projectId, auth.identitySource, auth.subject, auth.credentialId, session]));
+  return {actor, requestSha256};
+}
+
+function sendModelReview(response: ServerResponse, pathname: string, projectId: string, review: unknown) {
+  response.setHeader("cache-control", "no-store");
+  response.setHeader("content-location", pathname);
+  response.setHeader("x-agat-project-id", projectId);
+  json(response, 200, review);
+}
+
 function modelReviewer(request: IncomingMessage, auth: AuthContext & {projectId:string},
   provider: OidcVerifier | LocalIdentityProvider | null) {
   if (provider instanceof LocalIdentityProvider) {
@@ -2907,12 +2944,16 @@ export function createCoordinatorServer(
         return;
       }
 
-      const startProcessId = routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/start$/);
+      const previewProcess = routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/start\/model-review$/);
+      const startProcessId = previewProcess ?? routeParam(pathname, /^\/api\/v1\/processes\/([^/]+)\/start$/);
       if (request.method === "POST" && startProcessId) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
         const definition = store.getProcess(startProcessId, auth.projectId);
         if (!definition) throw new HttpError(404, "Процесс не найден");
-        const raw = await readJson<StartProcessFileInput>(request, PROCESS_INPUT_JSON_LIMIT_BYTES, true);
+        const {body:raw, reviewSha256, requestSha256} = launchInput<StartProcessFileInput>(
+          await readJson<unknown>(request, PROCESS_INPUT_JSON_LIMIT_BYTES, true), !!previewProcess);
+        if ((previewProcess || reviewSha256) && raw.version === undefined)
+          throw new HttpError(400, "Укажите опубликованную версию процесса для проверки передачи");
         if (raw?.version !== undefined && (!Number.isSafeInteger(raw.version) || raw.version < 1)) {
           throw new HttpError(400, "Версия процесса должна быть положительным целым числом");
         }
@@ -2942,7 +2983,15 @@ export function createCoordinatorServer(
           const prepared = await preparePreservedFileStart({ files: raw.files, text: input, nodeId: sanitizer.id, config: sanitizer.config.sanitization! });
           body = { ...settings, input: prepared.input }; files = prepared.files;
         } else body = await prepareProcessStartInput(raw);
-        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, await scenarioContext(request, auth.projectId), files, formFiles);
+        const reviewer = () => launchActor(request, auth, identityProvider, requestSha256);
+        if (previewProcess) {
+          const review = store.reviewProcessLaunch(startProcessId, version, body, auth.projectId, reviewer(), files, formFiles);
+          sendModelReview(response, pathname, auth.projectId, review);
+          return;
+        }
+        const scenario = await scenarioContext(request, auth.projectId);
+        const instance = store.startProcess(startProcessId, { ...body, version }, auth.projectId, scenario, files, formFiles,
+          reviewSha256 ? {...reviewer(), reviewSha256} : undefined);
         if (!instance) throw new HttpError(404, "Процесс не найден");
         const instanceId = String(instance.id);
         try {
@@ -3379,10 +3428,17 @@ export function createCoordinatorServer(
         return;
       }
 
-      if (request.method === "POST" && pathname === "/api/v1/runs") {
+      if (request.method === "POST" && (pathname === "/api/v1/runs" || pathname === "/api/v1/runs/model-review")) {
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
-        const body = await readJson<CreateRunInput>(request);
-        const created = store.createRun(body, auth.projectId);
+        const preview = pathname.endsWith("/model-review");
+        const {body, reviewSha256, requestSha256} = launchInput<CreateRunInput>(
+          await readJson<unknown>(request, JSON_LIMIT_BYTES, true), preview);
+        const reviewer = () => launchActor(request, auth, identityProvider, requestSha256);
+        if (preview) {
+          sendModelReview(response, pathname, auth.projectId, store.reviewRunLaunch(body, auth.projectId, reviewer()));
+          return;
+        }
+        const created = store.createRun(body, auth.projectId, null, reviewSha256 ? {...reviewer(), reviewSha256} : undefined);
         json(response, 201, created);
         return;
       }
@@ -3471,10 +3527,7 @@ export function createCoordinatorServer(
           throw new HttpError(400,"Проверьте состав полей формы");
         const actor = modelReviewer(request,auth,identityProvider);
         const review = store.reviewModelStage(modelReviewId,auth.projectId,actor,data.formData);
-        response.setHeader("cache-control","no-store");
-        response.setHeader("content-location",pathname);
-        response.setHeader("x-agat-project-id",auth.projectId);
-        json(response,200,review);
+        sendModelReview(response, pathname, auth.projectId, review);
         return;
       }
 
