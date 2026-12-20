@@ -1,4 +1,4 @@
-import { toolDescription, toolInputSchema } from "./mcp-catalog.js";
+import { assertCatalogText, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BlockList, isIP } from "node:net";
@@ -94,6 +94,7 @@ function boundedInteger(value: unknown, min: number, max: number, fallback: numb
 
 function plainObject(value: unknown, field: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${field} должен быть JSON-объектом`);
+  assertCatalogText(value);
   const encoded = JSON.stringify(value);
   if (Buffer.byteLength(encoded, "utf8") > 64 * 1024) throw new Error(`${field} превышает 64 KiB`);
   return JSON.parse(encoded) as Record<string, unknown>;
@@ -165,10 +166,10 @@ function normalizedTool(raw: unknown): McpSandboxProfile["tool"] {
     : requiredText(value.title, "sandbox.tool.title", 200);
   const outputSchema = value.outputSchema === null || value.outputSchema === undefined
     ? null
-    : plainObject(value.outputSchema, "sandbox.tool.outputSchema");
+    : toolOutputSchema(plainObject(value.outputSchema, "sandbox.tool.outputSchema"));
   const annotations = value.annotations === null || value.annotations === undefined
     ? null
-    : plainObject(value.annotations, "sandbox.tool.annotations");
+    : toolAnnotations(plainObject(value.annotations, "sandbox.tool.annotations"));
   return {
     name,
     title,

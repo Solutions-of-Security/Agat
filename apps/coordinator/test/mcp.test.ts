@@ -450,6 +450,29 @@ describe("MCP gateway and risk policy", () => {
     await assert.rejects(small.listTools(connection), /лимит|response/i);
   });
 
+  it("withdraws the entire lease catalog on a malformed output contract and only restores a successful sync", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const server = await gateway.createServer({ name: "Read", namespace: "crm", endpoint: "https://crm.invalid",
+      defaultPolicy: "auto", trustAnnotations: true }, "default");
+    const id = String(server.id);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const request = { nodeId, leaseId: lease.leaseId, publicName: "crm__find_customer",
+      clientCallId: "no-partial", arguments: { id: "1" } };
+    upstream.tools = [readTool(), { ...readTool("broken"), outputSchema: { type: "object",
+      properties: { hidden: { minimum: "PRIVATE" } } } }];
+    await assert.rejects(gateway.syncServer(id), /выходная схема/);
+    const stored = store.listMcpServers()[0];
+    assert.doesNotMatch(String(stored.lastError), /PRIVATE/);
+    assert.deepEqual(stored.tools, server.tools);
+    await assert.rejects(gateway.callLeaseTool(request), /не разрешён/);
+    assert.equal(upstream.calls.length, 0);
+    upstream.tools = [readTool()];
+    assert.equal((await gateway.syncServer(id))!.lastError, null);
+    assert.equal((await gateway.callLeaseTool(request)).status, "completed");
+    assert.equal(upstream.calls.length, 1);
+  });
+
   it("preserves complete catalog text at the UTF-16 limit and rejects malformed tools as a whole", () => {
     const description = "д".repeat(7_998) + "🧩";
     const valid = { ...readTool(), title: "з".repeat(200), description };

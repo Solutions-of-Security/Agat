@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { assertCatalogText, assertToolName, toolDescription, toolInputSchema } from "./mcp-catalog.js";
+import { assertCatalogText, assertToolName, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -357,12 +357,6 @@ export function publicMcpToolName(namespace: string, upstreamName: string): stri
   return `${prefix}${safe.slice(0, room)}_${shortHash(upstreamName)}`;
 }
 
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 export function normalizeCatalogTools(namespace: string, tools: readonly Tool[]): McpCatalogTool[] {
   const seenNames = new Set<string>();
   const seenPublicNames = new Set<string>();
@@ -374,8 +368,6 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
       throw new Error("Заголовок инструмента MCP должен быть строкой до 200 единиц UTF-16");
     }
-    if (raw.annotations !== undefined && !asObject(raw.annotations)) throw new Error("Некорректные аннотации инструмента MCP");
-    if (raw.outputSchema !== undefined && !asObject(raw.outputSchema)) throw new Error("Некорректная выходная схема MCP");
     const publicName = publicMcpToolName(namespace, raw.name);
     if (seenPublicNames.has(publicName)) throw new Error(`Коллизия public tool name для ${raw.name}`);
     seenNames.add(raw.name);
@@ -386,8 +378,8 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
       title: raw.title ?? null,
       description: toolDescription(raw.description),
       inputSchema: toolInputSchema(raw.inputSchema),
-      outputSchema: asObject(raw.outputSchema),
-      annotations: asObject(raw.annotations),
+      outputSchema: raw.outputSchema === undefined ? null : toolOutputSchema(raw.outputSchema),
+      annotations: raw.annotations === undefined ? null : toolAnnotations(raw.annotations),
     });
   }
   return normalized.sort((left, right) => left.publicName.localeCompare(right.publicName));
