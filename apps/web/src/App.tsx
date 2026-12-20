@@ -8,6 +8,7 @@ import { ReportRecoveryAccess } from "./reportRecovery";
 import type { LaunchConfirmation } from "./lib/launchReview";
 import { useActionDialog } from "./components/ActionDialog";
 import { AgentDialog } from "./components/AgentDialog";
+import type { CheckedAgent } from "./lib/agentModelCheck";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
 import { AgentsDirectory } from "./components/AgentsDirectory";
 import { BottomNav } from "./components/BottomNav";
@@ -28,7 +29,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { connectionIsCurrent } from "./lib/connectionDirectory";
 import { api, ApiError, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
-import { activeProjectId, expireLocalSession, localSessionAuthenticated, logout, setActiveProjectId } from "./lib/auth";
+import { activeProjectId, activeProjectRevision, expireLocalSession, localSessionAuthenticated, localSessionRevision, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
 import type {
@@ -93,9 +94,11 @@ export default function App() {
   const [runDetailOpen, setRunDetailOpen] = useState(() => routeFromLocation().runId !== null);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
   const [runInitialAgentIds, setRunInitialAgentIds] = useState<string[] | null>(null);
-  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
-  const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
-  const [agentTemplateRequest, setAgentTemplateRequest] = useState<CreateAgentRequest | null>(null);
+  const agentVisit = useRef(0);
+  const [agentDialog, setAgentDialog] = useState<{
+    agent: Agent | null; initialValue: CreateAgentRequest | null;
+    projectId: string; revision: number; session: number; visit: number;
+  } | null>(null);
   const [processDialogOpen, setProcessDialogOpen] = useState(() => new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report");
   const processBeforeLeaveRef = useRef<(() => Promise<boolean>) | null>(null);
   const [createdProcessId, setCreatedProcessId] = useState<string | null>(null);
@@ -254,6 +257,7 @@ export default function App() {
 
   async function changeProject(projectId: string) {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    closeAgentDialog();
     setActiveProjectId(projectId);
     setRunDialogOpen(false);
     setRunFormError(null);
@@ -429,10 +433,16 @@ export default function App() {
   }
 
   function openAgentDialog(agent: Agent | null = null, template: AgentMarketplaceTemplate | null = null) {
-    setEditingAgent(agent);
-    setAgentTemplateRequest(template ? createAgentRequestFromTemplate(template) : null);
+    if (!overview || activeProjectId() !== currentProjectId) return;
+    setAgentDialog({agent, initialValue: template ? createAgentRequestFromTemplate(template) : null,
+      projectId: currentProjectId, revision: activeProjectRevision(), session: localSessionRevision(), visit: ++agentVisit.current});
     setAgentFormError(null);
-    setAgentDialogOpen(true);
+  }
+
+  function closeAgentDialog() {
+    agentVisit.current++;
+    setAgentDialog(null);
+    setAgentFormError(null);
   }
 
   function closeProcessDialog() {
@@ -540,19 +550,26 @@ export default function App() {
     }
   }
 
-  async function saveAgent(payload: CreateAgentRequest) {
+  async function saveAgent(payload: CreateAgentRequest, checked?: CheckedAgent) {
+    if (!agentDialog || busy || !canDesign) return;
+    const {agent, visit, projectId, revision, session} = agentDialog;
+    const current = () => visit === agentVisit.current && projectId === activeProjectId()
+      && revision === activeProjectRevision() && session === localSessionRevision();
+    if (!current()) return;
     setBusy(true);
     setAgentFormError(null);
     try {
-      if (editingAgent) await api.updateAgent(editingAgent.id, payload);
+      if (agent) await api.updateAgent(agent.id, payload);
+      else if (checked) await api.createCheckedAgent(projectId,checked,()=>{
+        if (!current()) throw new DOMException("Настройка агента закрыта","AbortError");
+      });
       else await api.createAgent(payload);
-      setAgentDialogOpen(false);
-      setEditingAgent(null);
-      setAgentTemplateRequest(null);
+      if (!current()) return;
+      closeAgentDialog();
       await refresh();
-      navigate("agents");
+      if (projectId === activeProjectId() && revision === activeProjectRevision()) navigate("agents");
     } catch (requestError) {
-      setAgentFormError(requestError instanceof Error ? requestError.message : "Не удалось сохранить агента");
+      if (current()) setAgentFormError(requestError instanceof Error ? requestError.message : "Не удалось сохранить агента");
     } finally {
       setBusy(false);
     }
@@ -1110,16 +1127,20 @@ export default function App() {
         onSubmit={provideAdminToken}
       />
       <AgentDialog
+        key={agentDialog?.visit}
         connections={overview.modelConnections}
-        open={canDesign && agentDialogOpen}
-        agent={editingAgent}
-        initialValue={agentTemplateRequest}
+        open={canDesign && agentDialog !== null && agentDialog.projectId === currentProjectId
+          && agentDialog.session === localSessionRevision() && agentDialog.revision === activeProjectRevision()}
+        agent={agentDialog?.agent ?? null}
+        initialValue={agentDialog?.initialValue ?? null}
         agents={overview.agents}
         models={overview.models}
         busy={busy}
         error={agentFormError}
-        onClose={() => { setAgentDialogOpen(false); setEditingAgent(null); setAgentTemplateRequest(null); setAgentFormError(null); }}
-        onSubmit={(payload) => void saveAgent(payload)}
+        onClose={closeAgentDialog}
+        projectId={currentProjectId}
+        clearError={()=>setAgentFormError(null)}
+        onSubmit={(payload,checked) => void saveAgent(payload,checked)}
       />
       <CredentialsDialog
         open={access.canManageCredentials && credentialsDialogOpen}

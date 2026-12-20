@@ -12,6 +12,7 @@ import type { LocalStatus } from "./connectionStatus";
 import { checkedLaunchReview, type LaunchRequest, type LaunchConfirmation } from "./launchReview";
 import { launchReviewLimit } from "../../../coordinator/src/model-review-contract";
 import { checkedModelReview } from "./modelReview";
+import { confirmAgentCreated, verifyAgentPreview, type AgentDraft, type CheckedAgent } from "./agentModelCheck";
 import { checkedDirectReview, type DirectReview } from "./directReview";
 import { checkedPermission, readPermissionBody, type PermissionChannel, type TransferPermission } from "./modelTransfer";
 import type {
@@ -877,6 +878,28 @@ export const api = {
     if (!saved || saved.budgetMicros!==budgetMicros || saved.runMicros!==runMicros || saved.budgetRevision!==revision+1) {
       throw new Error("Не удалось подтвердить лимиты проекта");
     }
+  },
+  checkAgentModel: async (project: string, draft: AgentDraft, connection: import("../types").ModelConnection,
+    signal: AbortSignal, checkContext: () => void) => {
+    const response = await authorizedFetch("/agents/model-check",{
+      method:"POST",body:JSON.stringify(draft),signal,checkContext,attemptTimeoutMs:15_000,redirect:"error",cache:"no-store",
+    },true,project);
+    if (!response.ok) return parseResponse<never>(response);
+    if (response.status !== 200) throw new Error("Не удалось получить результат проверки.");
+    const preview = await verifyAgentPreview(await readPermissionBody(response,16_384),project,draft,connection);
+    checkContext();
+    return preview;
+  },
+  createCheckedAgent: async (project: string, checked: CheckedAgent, checkContext: () => void) => {
+    const response = await authorizedFetch("/agents/checked",{
+      method:"POST",body:JSON.stringify(checked),checkContext,attemptTimeoutMs:15_000,redirect:"error",cache:"no-store",
+    },false,project);
+    if (!response.ok) return parseResponse<never>(response);
+    if (response.status !== 201 ||
+        !confirmAgentCreated(await readPermissionBody(response,131_072).catch(()=>null),checked.draft)) {
+      throw new Error("Не удалось подтвердить сохранение. Проверьте список агентов перед повтором.");
+    }
+    checkContext();
   },
   createAgent: (payload: CreateAgentRequest) =>
     request<Agent>("/agents", {

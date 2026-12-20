@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type { Agent, CreateAgentRequest } from "../types";
 import { Icon } from "./Icon";
+import type { CheckedAgent } from "../lib/agentModelCheck";
+import { useAgentModelCheck } from "./AgentModelCheck";
 
 interface AgentDialogProps {
   connections?: import("../types").ModelConnection[];
@@ -13,7 +15,9 @@ interface AgentDialogProps {
   busy: boolean;
   error: string | null;
   onClose: () => void;
-  onSubmit: (payload: CreateAgentRequest) => void;
+  projectId: string;
+  clearError: () => void;
+  onSubmit: (payload: CreateAgentRequest, checked?: CheckedAgent) => void;
 }
 
 const emptyForm: CreateAgentRequest = {
@@ -37,9 +41,12 @@ function copyRequest(request: CreateAgentRequest): CreateAgentRequest {
   };
 }
 
-export function AgentDialog({ connections = [], open, agent, initialValue, agents, models, busy, error, onClose, onSubmit }: AgentDialogProps) {
+export function AgentDialog({ projectId, clearError, connections = [], open, agent, initialValue, agents, models, busy, error, onClose, onSubmit }: AgentDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<CreateAgentRequest>(emptyForm);
+  const check = useAgentModelCheck(projectId,
+    open && !agent && !initialValue && Boolean(form.model?.startsWith("connection:")),form,
+    connections.find(c=>c.reference === form.model),busy,clearError);
   const specialistCandidates = useMemo(
     () => agents.filter((candidate) =>
       candidate.id !== agent?.id && candidate.runtimeConfig.profile !== "specialist_team_v1"),
@@ -69,7 +76,9 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onSubmit({ ...form, model: form.model?.trim() || null });
+    if (busy || teamMemberError || check.blocked) return;
+    if (check.checked) check.consume();
+    onSubmit({ ...form, model: form.model?.trim() || null },check.checked);
   }
 
   return (
@@ -93,6 +102,7 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
           <span>Имя агента</span>
           <input
             value={form.name}
+            disabled={busy}
             required
             maxLength={80}
             autoFocus
@@ -104,6 +114,7 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
           <span>Роль</span>
           <input
             value={form.role}
+            disabled={busy}
             required
             maxLength={280}
             placeholder="Что агент делает и какой результат передаёт дальше"
@@ -118,14 +129,14 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
             maxLength={20_000}
             rows={7}
             placeholder="Инструкции, ограничения, формат ответа и критерии качества"
-            disabled={Boolean(agent)}
+            disabled={busy || Boolean(agent)}
             onChange={(event) => setForm((current) => ({ ...current, systemPrompt: event.target.value }))}
           />
           {agent ? <small className="field-hint">Действующая инструкция защищена от случайных изменений. Новая версия проходит проверку в разделе «Качество».</small> : null}
         </label>
         {connections.length > 0 && <label className="field">
           <span>Подключение модели</span>
-          <select disabled={Boolean(agent)} value={form.model?.startsWith("connection:") ? form.model : ""}
+          <select disabled={busy || Boolean(agent)} value={form.model?.startsWith("connection:") ? form.model : ""}
             onChange={e => setForm(prev => ({ ...prev, model:e.target.value || null,
               runtime:"single", runtimeConfig:{profile:"tool_loop_v1",maxIterations:6} }))}>
             <option value="">Модель на воркере</option>
@@ -148,10 +159,9 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
             {models.filter(model=>!model.startsWith("connection:")).map((model) => <option value={model} key={model} />)}
           </datalist>
         </label>}
-        <label className="field">
+        {!form.model?.startsWith("connection:") && <label className="field">
           <span>Способ выполнения</span>
           <select
-            disabled={form.model?.startsWith("connection:")}
             value={form.runtime}
             onChange={(event) => setForm((current) => ({
               ...current,
@@ -167,7 +177,7 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
           <small className="field-hint">
             Выберите LangGraph, если агенту нужны последовательные действия или команда специалистов.
           </small>
-        </label>
+        </label>}
         {form.runtime === "langgraph" ? (
           <>
             <label className="field">
@@ -270,10 +280,11 @@ export function AgentDialog({ connections = [], open, agent, initialValue, agent
           </>
         ) : null}
 
+        {check.panel}
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy || Boolean(teamMemberError)}>
+          <button className="button button--primary" type="submit" disabled={busy || check.blocked || Boolean(teamMemberError)}>
             <Icon name={agent ? "check" : "plus"} size={17} />
             {busy ? "Сохраняем…" : agent ? "Сохранить" : initialValue ? "Установить агента" : "Создать агента"}
           </button>
