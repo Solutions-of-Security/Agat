@@ -693,6 +693,184 @@ test("Telegram reset invalidates earlier delete requests and does not block life
   assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_outbox").get()?.n,0);
 });
 
+test("a skipped write during a chat lifecycle command rolls back cancellation, turns and the entire queue", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  f.receive(2, "/help");
+  const { db } = f.store;
+  const before = await f.read(url);
+  const first = before.turns[0]!;
+  const lease = f.store.leaseNext(f.worker.id);
+  assert.ok(lease);
+  const prior = await f.read(url);
+  const invoke = (action: string) => f.chat.request(f.actor, action ? "POST" : "DELETE", url + action, { turnId: first.id });
+  for (const [operation, action] of [
+    ["UPDATE OF status ON stages WHEN NEW.status = 'cancelled'", "/cancel"],
+    ["UPDATE OF status ON runs WHEN NEW.status = 'cancelled'", "/reset"],
+    ["DELETE ON chat_turns", "/reset"],
+    ["DELETE ON chat_outbox WHEN OLD.seq = (SELECT MAX(seq) FROM chat_outbox)", "/reset"],
+    ["UPDATE OF closed ON chat_sessions", "/close"],
+    ["UPDATE OF status ON chat_outbox WHEN NEW.status = 'dead-letter'", "/close"],
+    ["DELETE ON chat_sessions", ""],
+  ] as const) {
+    db.exec(`CREATE TRIGGER skip_cleanup BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    try {
+      await assert.rejects(invoke(action), (error: unknown) => error instanceof ChatError && error.status === 503, operation);
+    } finally { db.exec("DROP TRIGGER skip_cleanup"); }
+    assert.deepEqual(await f.read(url), prior);
+    assert.equal(f.store.getRun(first.runId, "alpha")?.status, "running");
+    assert.equal(db.prepare("SELECT lease_id FROM stages WHERE run_id = ?").get(first.runId)!.lease_id, lease.leaseId);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM events WHERE type = 'run.cancelled'").get()!.n, 0);
+  }
+  assert.deepEqual(await invoke("/close"), { closed: true });
+  const closed = await f.read(url);
+  assert.equal(closed.turns[0]!.status, "cancelled");
+  assert.equal(closed.deliveries.length, 3);
+  assert.ok(closed.deliveries.every(row => row.status === "dead-letter"));
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(await invoke(""), { deleted: true });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox").get()!.n, 0);
+  assert.equal(f.count(), 0);
+});
+
+test("a rejected Telegram reset does not consume the command or release a partial queue", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Сообщение");
+  const { db } = f.store;
+  f.advance(29 * 86_400_000);
+  const old = await f.read(url);
+  for (const operation of ["DELETE ON chat_outbox", "UPDATE OF deadline ON chat_sessions"]) {
+    db.exec(`CREATE TRIGGER skip_reset BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+    assert.throws(() => f.receive(2, "/new"), ChatError);
+    assert.deepEqual(await f.read(url), old);
+    assert.equal(db.prepare("SELECT update_id FROM chat_telegram_positions").get()!.update_id, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM chat_inbox").get()!.n, 1);
+    db.exec("DROP TRIGGER skip_reset");
+  }
+  f.receive(2, "/new");
+  f.receive(2, "/new");
+  f.advance(2 * 86_400_000);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(entry => entry.event.type), ["reset"]);
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.getRun(old.turns[0]!.runId, "alpha")?.status, "cancelled");
+});
+
+test("one failed conversation expiry does not hold the rest of cleanup or live deliveries", async t => {
+  const f = fixture(t);
+  const old = await f.create();
+  const other = await f.create();
+  await f.chat.request(f.actor, "POST", old + "/turns", { eventId: "first", text: "old" });
+  await f.chat.request(f.actor, "POST", other + "/turns", { eventId: "second", text: "other" });
+  const first = (await f.read(old)).turns[0]!;
+  const second = (await f.read(other)).turns[0]!;
+  const { db } = f.store;
+  db.exec("UPDATE chat_sessions SET deadline = 0");
+  await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  db.prepare("UPDATE chat_sessions SET deadline = 1 WHERE id = ?").run(old.split("/").at(-1)!);
+  db.exec(`CREATE TRIGGER blocked BEFORE DELETE ON chat_sessions
+    WHEN OLD.deadline = 1 BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.deepEqual(f.sent.map(row => row.event.type), ["help"]);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "queued");
+  assert.equal(f.store.getRun(second.runId, "alpha")?.status, "cancelled");
+  assert.equal(f.count(), 1);
+  db.exec("DROP TRIGGER blocked");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "cancelled");
+  assert.equal(f.sent.length, 1);
+});
+
+for (const result of ["retry", "delivered", "unknown"] as const) {
+  test(`late ${result} after closing a chat cannot restore a scheduled delivery`, async t => {
+    let url = "";
+    const f = fixture(t, async () => {
+      await f.chat.request(f.actor, "POST", url + "/close", {});
+      return { status: result, delaySeconds: 90 };
+    });
+    url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    await f.chat.pump();
+    assert.equal((await f.read(url)).deliveries[0]!.status, result === "retry" ? "dead-letter" : result);
+    f.advance(100_000);
+    await f.chat.pump();
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test("an expired Telegram backlog with blocked cleanup uses no claim slots or settlement work", async t => {
+  const f = fixture(t);
+  const old = await f.create({ bindingId: f.binding.id });
+  for (let i = 1; i <= 12; i++) f.receive(i, "/help");
+  f.receive(13, "old");
+  f.finish("expired answer");
+  const db = f.store.db;
+  db.exec(`UPDATE chat_sessions SET deadline = 0;
+    CREATE TRIGGER blocked_delete BEFORE DELETE ON chat_sessions WHEN OLD.deadline = 0 BEGIN SELECT RAISE(ABORT, 'busy'); END;
+    CREATE TRIGGER blocked_update BEFORE UPDATE OF status ON chat_outbox
+      WHEN OLD.session IN (SELECT id FROM chat_sessions WHERE deadline = 0) BEGIN SELECT RAISE(ABORT, 'busy'); END`);
+  const live = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", live + "/turns", { eventId: "live", text: "live" });
+  f.finish("current answer");
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.deepEqual(f.sent.map(item => item.event.conversationId), [live.split("/").at(-1)]);
+  assert.equal(db.prepare("SELECT status FROM chat_turns WHERE session = ?").get(old.split("/").at(-1)!)!.status, "active");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox WHERE status = 'pending'").get()!.n, 13);
+  db.exec("DROP TRIGGER blocked_update; DROP TRIGGER blocked_delete");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.count(), 1);
+});
+
+for (const fault of ["IGNORE", "ABORT, 'deferred'"] as const) {
+  test(`recovery reports a skipped transition to unknown and continues other conversations on ${fault}`, async t => {
+    const f = fixture(t);
+    const stalled = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    f.receive(2, "/status");
+    const db = f.store.db;
+    db.exec(`UPDATE chat_outbox SET status = 'sending', due = 0 WHERE seq = (SELECT MIN(seq) FROM chat_outbox);
+      CREATE TRIGGER block_timeout BEFORE UPDATE OF status ON chat_outbox
+      WHEN NEW.status = 'unknown' BEGIN SELECT RAISE(${fault}); END`);
+    const live = await f.create({ callback: true });
+    await f.chat.request(f.actor, "POST", live + "/turns", { eventId: "live", text: "live" });
+    f.finish("live answer");
+    await assert.rejects(f.chat.pump(), (error: unknown) => error instanceof ChatError && error.status === 503);
+    assert.deepEqual(f.sent.map(row => row.event.type), ["completed"]);
+    assert.deepEqual((await f.read(stalled)).deliveries.map(row => row.status), ["pending", "sending"]);
+    db.exec("DROP TRIGGER block_timeout");
+    await f.chat.pump();
+    assert.deepEqual(f.sent.map(row => row.event.type), ["completed", "status"]);
+    assert.deepEqual((await f.read(stalled)).deliveries.map(row => row.status), ["delivered", "unknown"]);
+  });
+}
+
+test("expiry proceeds past one hundred failed deletes and wraps around after repair", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 101; i++) await f.create();
+  const { db } = f.store;
+  db.exec(`UPDATE chat_sessions SET deadline = CASE WHEN id = (SELECT MAX(id) FROM chat_sessions) THEN 1 ELSE 0 END;
+    CREATE TRIGGER blocked BEFORE DELETE ON chat_sessions WHEN OLD.deadline = 0 BEGIN SELECT RAISE(ABORT, 'unavailable'); END`);
+  const count = () => db.prepare("SELECT count(*) AS n FROM chat_sessions").get()!.n;
+  await assert.rejects(f.chat.pump(), ChatError);
+  assert.equal(count(), 101);
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(count(), 100);
+  assert.equal(db.prepare("SELECT MAX(deadline) AS d FROM chat_sessions").get()!.d, 0);
+  db.exec("DROP TRIGGER blocked");
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.equal(count(), 0);
+});
+
 test("a web reset rejects delayed Telegram messages through the reset second and keeps the last update ID", async t => {
   const f = fixture(t), url = await f.create({ bindingId: f.binding.id });
   const opened = Number(f.store.db.prepare("SELECT opened FROM chat_sessions").get()!.opened) + 1;
