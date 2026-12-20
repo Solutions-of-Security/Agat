@@ -76,6 +76,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
     restart() { chat.stop(); store.close(); store = newStore(); ids = bind(); chat = start(); },
     advance(ms: number) { now += ms; },
     read: (url: string) => chat.request(actor, "GET", url) as Promise<{
+      historyVersion: string;
       turns: { id: string; runId: string; status: string; answer: string }[];
       deliveries: { eventId: string; type: string; status: string; attempts: number }[];
     }>,
@@ -147,6 +148,79 @@ test("a failed transaction rolls back inbox, run and turn; session owner, cross-
   await assert.rejects(f.chat.request(f.actor, "DELETE", url), /изменился/);
   await f.chat.request(f.actor, "DELETE", url, {turnId:first.turnId});
   await assert.rejects(f.read(url), /не найден/);
+});
+
+test("stale history cannot admit a new chat turn even when both views look empty", async t => {
+  const f = fixture(t), url = await f.create();
+  const stale = (error: unknown) => error instanceof ChatError && error.status === 409;
+  const invalid = (error: unknown) => error instanceof ChatError && error.status === 400;
+  const version = async (path = url) => (await f.read(path)).historyVersion;
+  const send = (eventId: string, historyVersion: unknown) => f.chat.request(f.actor, "POST", url + "/turns",
+    { eventId, historyVersion, text: "Вопрос" }) as Promise<{
+      duplicate: boolean; turnId: string; runId: string; eventId: string; conversationId: string;
+    }>;
+  await assert.rejects(send("stale", "0".repeat(64)), stale);
+  const empty = await version();
+  assert.match(empty, /^[a-f0-9]{64}$/);
+  for (const bad of [null, "", false, {}, [empty], empty + " ", "broken"]) await assert.rejects(send("bad", bad), invalid);
+  const other = await f.create();
+  await assert.rejects(send("stale", await version(other)), stale);
+  assert.equal(f.count(), 0);
+  const first = await send("first", empty);
+  assert.equal(first.conversationId, url.split("/").at(-1));
+  assert.equal(first.eventId, "first");
+  assert.equal(first.duplicate, false);
+  const active = await version();
+  assert.notEqual(active, empty);
+  f.finish("Ответ");
+  const completed = await version();
+  assert.notEqual(completed, active);
+  f.restart();
+  assert.equal(await version(), completed);
+  assert.deepEqual(await send("first", empty), { ...first, duplicate: true });
+  await assert.rejects(send("next", active), stale);
+  await assert.rejects(send("next", empty), stale);
+  const second = await send("next", completed);
+  assert.deepEqual(await send("first", empty), { ...first, duplicate: true });
+  await f.chat.request(f.actor, "POST", url + "/reset", { turnId: second.turnId });
+  f.restart();
+  const reset = await version();
+  assert.notEqual(reset, empty);
+  await assert.rejects(send("first", empty), stale);
+  await assert.rejects(send("not-received", empty), stale);
+  await assert.rejects(send("not-received", completed), stale);
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()?.n, 2);
+  const next = await send("not-received", reset);
+  assert.equal(f.store.getRun(next.runId, "alpha")?.input, "Вопрос");
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 3);
+});
+
+test("history versions survive upgrade, cover earlier context and rotate atomically on reset", async t => {
+  const f = fixture(t), url = await f.create();
+  const send = (eventId: string, historyVersion?: string) =>
+    f.chat.request(f.actor, "POST", url + "/turns", { eventId, historyVersion, text: "Вопрос" }) as
+      Promise<{turnId: string; runId: string; duplicate: boolean}>;
+  const first = await send("one");
+  f.finish("Первый ответ");
+  const last = await send("two");
+  f.finish("Второй ответ");
+  const before = await f.read(url);
+  f.store.db.exec("ALTER TABLE chat_sessions DROP COLUMN history_epoch");
+  f.restart();
+  assert.deepEqual(await f.read(url), before);
+  const reset = () => f.chat.request(f.actor, "POST", url + "/reset", { turnId: last.turnId });
+  f.store.db.exec("CREATE TRIGGER no_epoch BEFORE UPDATE OF history_epoch ON chat_sessions BEGIN SELECT RAISE(IGNORE); END;");
+  await assert.rejects(reset(), (error: unknown) => error instanceof ChatError && error.status === 409);
+  assert.deepEqual(await f.read(url), before);
+  f.store.db.exec("DROP TRIGGER no_epoch");
+  f.store.db.prepare("UPDATE chat_turns SET answer = ? WHERE id = ?").run("Восстановленный ответ", first.turnId);
+  await assert.rejects(send("three", before.historyVersion), /История диалога изменилась/);
+  assert.equal(f.count(), 2);
+  await reset();
+  const fresh = await f.read(url);
+  await f.chat.request(f.actor, "POST", url + "/reset", {});
+  assert.notEqual((await f.read(url)).historyVersion, fresh.historyVersion);
 });
 
 test("a lost API reply after reset never acknowledges a removed turn or attaches to the next run", async t => {
@@ -539,16 +613,25 @@ test("HTTP requires user scopes, a private webhook secret and Telegram owner opt
     assert.equal(opened.status, 200);
     const id = (await opened.json()).id;
     const endpoint = "conversations/" + id;
-    const submit = () => api(endpoint + "/turns", {eventId:"web",text:"test"}, bearer);
+    const { historyVersion } = await (await api(endpoint, undefined, bearer)).json();
+    assert.match(historyVersion, /^[a-f0-9]{64}$/);
+    const submit = () => api(endpoint + "/turns", {eventId:"web", text:"test", historyVersion}, bearer);
     const replies = await Promise.all([submit(), submit()]);
     for (const response of replies) assert.equal(response.status, 200);
     const receipts = await Promise.all(replies.map(response => response.json()));
     assert.deepEqual(receipts.map(r => r.duplicate).sort(), [false,true]);
     assert.ok(receipts[0].turnId && receipts[0].runId);
+    for (const receipt of receipts) {
+      assert.equal(receipt.eventId, "web");
+      assert.equal(receipt.conversationId, id);
+    }
     assert.equal(receipts[0].turnId, receipts[1].turnId);
     assert.equal(receipts[0].runId, receipts[1].runId);
     assert.equal(f.count(), 1);
     assert.equal((await api(endpoint + "/reset", {turnId:receipts[0].turnId}, bearer)).status, 200);
+    const outOfDate = await api(endpoint + "/turns", {eventId: "new", text: "test", historyVersion}, bearer);
+    assert.equal(outOfDate.status, 409);
+    assert.equal(f.count(), 0);
     const stale = await submit();
     assert.equal(stale.status, 409);
     const body = await stale.json();
@@ -614,7 +697,28 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   const direct = await f.create({ agentId: agent.id });
   const payload = { text: "test", eventId: "test" };
   await assert.rejects(f.chat.request(f.actor, "POST", direct + "/turns", payload), /публичность/);
-  const snapshot = await f.chat.request(f.actor, "GET", direct) as { consentCode: string };
+  const oldConsent = await f.chat.request(f.actor, "GET", direct) as { consentCode: string };
+  await f.chat.request(f.actor, "POST", direct + "/reset", {});
+  const snapshot = await f.chat.request(f.actor, "GET", direct) as { consentCode: string; historyVersion: string };
+  assert.notEqual(oldConsent.consentCode, snapshot.consentCode);
+  await assert.rejects(f.chat.request(f.actor, "POST", direct + "/turns", {
+    ...payload, publicContextCode: oldConsent.consentCode,
+  }), /публичность/);
+  const approved = { text: "Synthetic public message", eventId: "approved",
+    historyVersion: snapshot.historyVersion, publicContextCode: snapshot.consentCode };
+  const sendApproved = () => f.chat.request(f.actor, "POST", direct + "/turns", approved) as
+    Promise<{turnId: string; runId: string; eventId: string; duplicate: boolean}>;
+  const original = await sendApproved();
+  assert.equal(original.eventId, "approved");
+  assert.equal(original.duplicate, false);
+  assert.equal(f.store.getRun(original.runId, "alpha")?.input, approved.text);
+  await f.chat.request(f.actor, "POST", direct + "/cancel", { turnId: original.turnId });
+  const after = await f.read(direct);
+  assert.notEqual(after.historyVersion, snapshot.historyVersion);
+  assert.deepEqual(await sendApproved(), { ...original, duplicate: true });
+  await assert.rejects(f.chat.request(f.actor, "POST", direct + "/turns",
+    { ...approved, eventId: "other", historyVersion: after.historyVersion }), /публичность/);
+  assert.equal((await f.read(direct)).turns.length, 1);
   registry.update("alpha", model.id, { apiKey: "synthetic-rotated", revision: 1 }, "admin");
   await assert.rejects(f.chat.request(f.actor, "POST", direct + "/turns", { ...payload, publicContextCode: snapshot.consentCode }), /изменились/);
   const later = await f.create({agentId:agent.id});
