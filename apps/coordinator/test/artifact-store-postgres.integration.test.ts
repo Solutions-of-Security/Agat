@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 
 import {
   CreateBucketCommand,
@@ -16,6 +16,7 @@ import {
 } from "@aws-sdk/client-s3";
 
 import { AgatStore } from "../src/database.js";
+import { S3ArtifactObjectStoreSync, type ArtifactObjectPutInput } from "../src/artifact-object-store.js";
 import { BusinessReportOfficeError } from "../src/business-report-office-document.js";
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { enterPostgresTenantScope, runWithPostgresSystemScope } from "../src/postgres-database.js";
@@ -112,6 +113,83 @@ function createArtifact(store: AgatStore, suffix: string, content = `content-${s
   return { projectId, runId: run.id, artifactId: String(artifact.id), content };
 }
 
+function checkMigrationScope(first: AgatStore, second: AgatStore, file: ReturnType<typeof createArtifact>) {
+  const files = first.listRunArtifacts(file.runId);
+  const result = files.find(row => row.kind === "result")!;
+  const stage = files.find(row => row.kind === "stage_output")!;
+  const sibling = first.createRun({ name: "Adjacent", input: "input", approvalRequired: true, agentIds: ["collector"] }, file.projectId);
+  const otherStage = String(first.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(sibling.id)!.id);
+  first.db.prepare("UPDATE artifacts SET created_at = ?, project_id = 'default' WHERE id = ?")
+    .run("2020-01-01T00:00:00.000Z", file.artifactId);
+  first.db.prepare("UPDATE artifacts SET created_at = ?, stage_id = ? WHERE id = ?")
+    .run("2020-01-02T00:00:00.000Z", otherStage, String(stage.id));
+  first.db.prepare("UPDATE artifacts SET stage_id = NULL WHERE id = ?").run(String(result.id));
+  const unlocked = () => second.db.prepare("SELECT id FROM artifacts WHERE id = ? FOR UPDATE SKIP LOCKED").get(String(result.id));
+  assert.ok(unlocked());
+  const put = S3ArtifactObjectStoreSync.prototype.put;
+  const versions: string[] = [];
+  const send = mock.method(S3ArtifactObjectStoreSync.prototype, "put", function (this: S3ArtifactObjectStoreSync, input: ArtifactObjectPutInput) {
+    assert.equal(unlocked(), undefined);
+    const stored = put.call(this, input);
+    assert.ok(stored.versionId);
+    versions.push(stored.versionId);
+    // Lose the first response's version after the actual PUT. The next
+    // transfer must confirm the same object before retiring the DB copy.
+    return versions.length === 1 ? { ...stored, versionId: null } : stored;
+  });
+  try {
+    assert.throws(() => first.migratePostgresArtifactsToS3(1), /Нет версии/);
+    assert.equal(second.getArtifactDownload(String(result.id), file.projectId)!.artifact.storageBackend, "postgresql");
+    assert.ok(unlocked());
+    const batch = first.migratePostgresArtifactsToS3(1);
+    assert.deepEqual(batch, { selected: 1, migrated: 1, bytes: result.sizeBytes });
+    assert.equal(send.mock.callCount(), 2);
+    assert.equal(versions[0], versions[1]);
+  } finally { send.mock.restore(); }
+  assert.ok(unlocked());
+  assert.equal(second.getArtifactDownload(String(result.id), file.projectId)!.artifact.storageBackend, "s3");
+  assert.throws(() => first.migratePostgresArtifactsToS3(10), /Перенос в S3 не завершён/);
+  assert.equal(Number(second.db.prepare(`SELECT COUNT(*) AS n FROM artifacts WHERE run_id = ?
+    AND content_blob IS NOT NULL AND storage_backend = 'postgresql'`).get(file.runId)!.n), 2);
+  first.db.prepare("UPDATE artifacts SET project_id = ? WHERE id = ?").run(file.projectId, file.artifactId);
+  first.db.prepare("UPDATE artifacts SET stage_id = ? WHERE id = ?").run(String(stage.stageId), String(stage.id));
+  return { resultId: String(result.id), otherStage };
+}
+
+function checkExpiredScope(store: AgatStore, project: string, id: string, otherStage: string) {
+  const cache = store.getArtifactDownload(id, project)!;
+  assert.ok(fs.statSync(cache.filePath).isFile());
+  const row = store.db.prepare("SELECT object_key, object_version_id FROM artifacts WHERE id = ?").get(id)!;
+  const key = String(row.object_key), version = String(row.object_version_id);
+  const future = new Date(Date.now() + 86_400_000).toISOString();
+  const expiry = "2020-01-01T00:00:00.000Z";
+  const change = store.db.prepare(`UPDATE artifacts SET project_id = ?, stage_id = ?, object_bucket = ?, object_key = ?,
+    object_version_id = ?, retention_until = ? WHERE id = ?`);
+  for (const values of [
+    ["default", null, bucket, key, version],
+    [project, otherStage, bucket, key, version],
+    [project, null, "another-bucket", key, version],
+    [project, null, bucket, key + "-other", version],
+    [project, null, bucket, key, null],
+  ]) {
+    change.run(...values, expiry, id);
+    assert.equal(store.getArtifactDownload(id, project), null);
+    assert.throws(() => store.setArtifactRetention(id, project, future, true, "fixture"), /не найден/);
+    assert.deepEqual(store.runArtifactLifecycle(1), { staged: 0, delivered: 0, retried: 0, dead: 0 });
+    assert.equal(store.db.prepare("SELECT id FROM artifact_storage_outbox WHERE artifact_id = ?").get(id), undefined);
+  }
+  // Leave the oldest row inconsistent. It must not displace a valid expiry
+  // from the next one-item batch.
+  change.run(project, otherStage, bucket, key, version, expiry, id);
+  return () => {
+    change.run(project, null, bucket, key, version, future, id);
+    const restored = store.setArtifactRetention(id, project, future, true, "fixture");
+    assert.equal(restored.legalHold, true);
+    assert.equal(restored.stageId, null);
+    assert.ok(store.getArtifactDownload(id, project));
+  };
+}
+
 describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
   it("migrates BYTEA, verifies cross-replica cache, isolates outbox, deletes by version and survives restart", async () => {
     const s3 = new S3Client({
@@ -154,8 +232,10 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
       const lifecycle = first.configureArtifactBucketLifecycle(30, 1);
       assert.deepEqual(lifecycle.lifecycleRuleIds, ["agat-storage-maintenance"]);
 
+      const { resultId, otherStage } = checkMigrationScope(first, second, legacy);
       const migration = first.migratePostgresArtifactsToS3(10);
       assert.equal(migration.selected, migration.migrated);
+      assert.deepEqual(first.migratePostgresArtifactsToS3(1), { selected: 0, migrated: 0, bytes: 0 });
       assert.equal(migration.migrated >= 1, true);
       assert.equal(migration.bytes >= Buffer.byteLength(legacy!.content), true);
       const migrated = runWithPostgresSystemScope(() => first.db.prepare(`
@@ -237,6 +317,7 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
           UPDATE artifacts SET retention_until = ? WHERE id = ?
         `).run(new Date(Date.now() - 60_000).toISOString(), legacy!.artifactId);
       });
+      const restore = runWithPostgresSystemScope(() => checkExpiredScope(first, legacy.projectId, resultId, otherStage));
       const heldLifecycle = runWithPostgresSystemScope(() => first.runArtifactLifecycle(10));
       assert.deepEqual(heldLifecycle, { staged: 0, delivered: 0, retried: 0, dead: 0 });
       const heldOutbox = runWithPostgresSystemScope(() => first.db.prepare(`
@@ -246,7 +327,8 @@ describe("S3-compatible Artifact Store integration", { skip: !enabled }, () => {
       runWithPostgresSystemScope(() => first.db.prepare(`
         UPDATE artifacts SET legal_hold = 0 WHERE id = ? AND storage_state = 'ready'
       `).run(legacy!.artifactId));
-      const lifecycleResult = runWithPostgresSystemScope(() => first.runArtifactLifecycle(10));
+      const lifecycleResult = runWithPostgresSystemScope(() => first.runArtifactLifecycle(1));
+      runWithPostgresSystemScope(restore);
       assert.deepEqual(lifecycleResult, { staged: 1, delivered: 1, retried: 0, dead: 0 });
       const deleted = runWithPostgresSystemScope(() => first.db.prepare(`
         SELECT storage_state, deleted_at FROM artifacts WHERE id = ?

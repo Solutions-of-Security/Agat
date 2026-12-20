@@ -81,7 +81,7 @@ import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./proces
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
 import { connectionChangeTypes, connectionEventTarget } from "./connection-audit.js";
 import { EVENT_STAGE_SCOPE, projectEventQuery } from "./project-events.js";
-import { artifactOwnership } from "./artifact-ownership.js";
+import { artifactOwnership, S3_ARTIFACT_IDENTITY } from "./artifact-ownership.js";
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
@@ -1716,6 +1716,7 @@ export class AgatStore {
   private readonly artifactRetentionDays: number;
   private readonly artifactObjectPrefix: string;
   private readonly artifactObjectBucket: string;
+  private readonly artifactRequireVersioning: boolean;
   private readonly artifactObjectLockMode: "none" | "GOVERNANCE" | "COMPLIANCE";
   private artifactObjectStore: ArtifactObjectStore | null;
   private transactionDepth = 0;
@@ -1752,6 +1753,7 @@ export class AgatStore {
       ? normalizeArtifactObjectPrefix(options.artifactS3.prefix)
       : "agat";
     this.artifactObjectBucket = options.artifactS3?.bucket ?? "";
+    this.artifactRequireVersioning = options.artifactS3?.requireVersioning ?? false;
     this.artifactObjectLockMode = options.artifactS3?.objectLockMode ?? "none";
     this.artifactObjectStore = options.artifactObjectStore ?? null;
     if (this.artifactStoreDriver === "filesystem" && this.stateStoreDriver !== "sqlite") {
@@ -18252,7 +18254,8 @@ export class AgatStore {
              a.object_bucket, a.object_key, a.object_version_id, r.project_id AS run_project_id
       ${artifactOwnership(this.stateStoreDriver).files}
       WHERE a.id = ? AND r.project_id = ?
-    `).get(artifactId, normalizeProjectId(projectId)) as Row | undefined;
+        AND (a.storage_backend <> 's3' OR ${this.artifactStoreDriver === "s3" ? `(${S3_ARTIFACT_IDENTITY})` : "FALSE"})
+    `).get(artifactId, normalizeProjectId(projectId), ...(this.artifactStoreDriver === "s3" ? this.artifactObjectScope() : [])) as Row | undefined;
     if (!row || row.storage_state !== "ready") return null;
     const storageBackend = String(row.storage_backend ?? "filesystem");
     if (!(["filesystem", "postgresql", "s3"] as const).includes(storageBackend as "filesystem" | "postgresql" | "s3")) {
@@ -18331,6 +18334,10 @@ export class AgatStore {
     return { artifact: this.artifactDto(row), filePath: candidate };
   }
 
+  private artifactObjectScope(): [string, string, number] {
+    return [this.artifactObjectBucket, this.artifactObjectPrefix, this.artifactRequireVersioning ? 1 : 0];
+  }
+
   setArtifactRetention(
     artifactId: string,
     projectId: string,
@@ -18345,27 +18352,30 @@ export class AgatStore {
       throw new Error("Artifact retentionUntil должен быть будущим ISO timestamp");
     }
     const normalizedRetention = retentionTimestamp.toISOString();
-    const row = this.db.prepare(`
-      SELECT a.* FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 's3' AND a.storage_state = 'ready'
-    `).get(artifactId, normalizedProject) as Row | undefined;
-    if (!row) throw new Error("Активный S3 artifact не найден");
-    if (!this.artifactObjectStore || row.object_bucket !== this.artifactObjectBucket || typeof row.object_key !== "string") {
-      throw new Error("S3 Artifact Store или object metadata недоступны");
-    }
-    if (this.artifactObjectLockMode !== "none") {
-      const protectedObject = this.artifactObjectStore.setProtection(
-        row.object_key,
-        typeof row.object_version_id === "string" ? row.object_version_id : null,
-        normalizedRetention,
-        legalHold,
-      );
-      if (!protectedObject.retentionUntil || Date.parse(protectedObject.retentionUntil) < retentionTimestamp.getTime()
-        || protectedObject.legalHold !== legalHold) {
-        throw new Error("S3 Object Lock не подтвердил retention/legal hold");
+    const objectStore = this.artifactObjectStore;
+    if (this.artifactStoreDriver !== "s3" || !objectStore) throw new Error("S3 Artifact Store не настроен");
+    return this.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT ${ARTIFACT_METADATA_SELECT}, a.object_key, a.object_version_id
+        ${artifactOwnership(this.stateStoreDriver).files}
+        WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 's3' AND a.storage_state = 'ready'
+          AND ${S3_ARTIFACT_IDENTITY}
+        FOR UPDATE OF a
+      `).get(artifactId, normalizedProject, ...this.artifactObjectScope()) as Row | undefined;
+      if (!row) throw new Error("Активный S3 artifact не найден");
+      if (retentionTimestamp.getTime() <= Date.now()) throw new Error("Artifact retentionUntil должен быть в будущем");
+      if (this.artifactObjectLockMode !== "none") {
+        const protectedObject = objectStore.setProtection(
+          String(row.object_key),
+          typeof row.object_version_id === "string" ? row.object_version_id : null,
+          normalizedRetention,
+          legalHold,
+        );
+        if (!protectedObject.retentionUntil || !Number.isFinite(Date.parse(protectedObject.retentionUntil))
+          || Date.parse(protectedObject.retentionUntil) < retentionTimestamp.getTime() || protectedObject.legalHold !== legalHold) {
+          throw new Error("S3 Object Lock не подтвердил retention/legal hold");
+        }
       }
-    }
-    this.transaction(() => {
       const updated = this.db.prepare(`
         UPDATE artifacts SET retention_until = ?, legal_hold = ?, last_storage_error = NULL
         WHERE id = ? AND storage_state = 'ready'
@@ -18379,8 +18389,8 @@ export class AgatStore {
         actor: normalizedActor,
         protection: this.artifactObjectLockMode === "none" ? "application" : "s3_object_lock",
       });
+      return this.artifactDto({ ...row, retention_until: normalizedRetention, legal_hold: legalHold ? 1 : 0 });
     });
-    return this.artifactDto(this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(artifactId) as Row);
   }
 
   inspectArtifactBucket(): Record<string, unknown> {
@@ -18399,41 +18409,61 @@ export class AgatStore {
   migratePostgresArtifactsToS3(limit = 20): { selected: number; migrated: number; bytes: number } {
     if (this.artifactStoreDriver !== "s3" || !this.artifactObjectStore) throw new Error("S3 Artifact Store не настроен");
     const boundedLimit = clampInteger(limit, 1, 200, 20);
+    const objectStore = this.artifactObjectStore;
+    const eligible = `${artifactOwnership(this.stateStoreDriver).files}
+      WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL`;
+    // A zero-sized batch means completion only if no ready PostgreSQL
+    // payload remains. Use one snapshot even during concurrent repairs.
     const rows = this.db.prepare(`
-      SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
-             r.project_id, r.residency_domain FROM artifacts a
-      JOIN runs r ON r.id = a.run_id
-      WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL
-      ORDER BY a.created_at, a.id LIMIT ?
+      WITH batch AS MATERIALIZED (
+        SELECT a.id, a.created_at ${eligible} ORDER BY a.created_at, a.id LIMIT ?
+      )
+      SELECT id, created_at FROM batch
+      UNION ALL
+      SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM batch)
+        AND EXISTS (SELECT 1 FROM artifacts WHERE storage_backend = 'postgresql' AND storage_state = 'ready')
+      ORDER BY created_at, id
     `).all(boundedLimit) as Row[];
+    if (rows[0]?.id === null) {
+      throw new Error("Перенос в S3 не завершён. Проверьте связи и содержимое оставшихся файлов PostgreSQL");
+    }
     let migrated = 0;
     let bytes = 0;
-    for (const row of rows) {
-      const payload = this.postgresArtifactPayload(row, String(row.project_id));
-      const sha256 = String(row.sha256);
-      if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
-        throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);
-      }
-      const objectKey = artifactObjectKey(
-        this.artifactObjectPrefix,
-        String(row.residency_domain),
-        sha256Text(String(row.project_id)),
-        String(row.id),
-        sha256,
-      );
-      const originalExpiry = Date.parse(String(row.created_at)) + this.artifactRetentionDays * 86_400_000;
-      const retentionUntil = new Date(originalExpiry > Date.now()
-        ? originalExpiry
-        : Date.now() + this.artifactRetentionDays * 86_400_000).toISOString();
-      const stored = this.artifactObjectStore.put({
-        key: objectKey,
-        body: payload,
-        mediaType: String(row.media_type),
-        sha256,
-        projectHash: sha256Text(String(row.project_id)),
-        ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
-      });
+    // Keep one lock per transfer. Another replica may already have completed
+    // the copy or corrected a legacy record after we selected the batch.
+    for (const candidate of rows) {
       this.transaction(() => {
+        const row = this.db.prepare(`
+          SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
+                 r.project_id, r.residency_domain ${eligible} AND a.id = ?
+          FOR UPDATE OF a
+        `).get(String(candidate.id)) as Row | undefined;
+        if (!row) return;
+        const payload = this.postgresArtifactPayload(row, String(row.project_id));
+        const sha256 = String(row.sha256);
+        if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
+          throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);
+        }
+        const objectKey = artifactObjectKey(
+          this.artifactObjectPrefix,
+          String(row.residency_domain),
+          sha256Text(String(row.project_id)),
+          String(row.id),
+          sha256,
+        );
+        const originalExpiry = Date.parse(String(row.created_at)) + this.artifactRetentionDays * 86_400_000;
+        const retentionUntil = new Date(originalExpiry > Date.now()
+          ? originalExpiry
+          : Date.now() + this.artifactRetentionDays * 86_400_000).toISOString();
+        const stored = objectStore.put({
+          key: objectKey,
+          body: payload,
+          mediaType: String(row.media_type),
+          sha256,
+          projectHash: sha256Text(String(row.project_id)),
+          ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
+        });
+        if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии перенесённого объекта S3");
         const updated = this.db.prepare(`
           UPDATE artifacts SET
             storage_backend = 's3', object_bucket = ?, object_key = ?, object_version_id = ?,
@@ -18452,9 +18482,9 @@ export class AgatStore {
           sizeBytes: payload.byteLength,
           retentionUntil,
         });
+        migrated += 1;
+        bytes += payload.byteLength;
       });
-      migrated += 1;
-      bytes += payload.byteLength;
     }
     return { selected: rows.length, migrated, bytes };
   }
@@ -18540,15 +18570,15 @@ export class AgatStore {
     }
     const boundedLimit = clampInteger(limit, 1, 500, 50);
     const timestamp = nowIso();
-    const candidates = this.db.prepare(`
-      SELECT a.id, a.object_bucket, a.object_key, a.object_version_id, r.project_id
-      FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.storage_backend = 's3' AND a.storage_state = 'ready'
-        AND a.legal_hold = 0 AND a.retention_until IS NOT NULL AND a.retention_until <= ?
-      ORDER BY a.retention_until, a.id LIMIT ?
-    `).all(timestamp, boundedLimit) as Row[];
     let staged = 0;
     this.transaction(() => {
+      const candidates = this.db.prepare(`
+        SELECT a.id, a.object_bucket, a.object_key, a.object_version_id, r.project_id
+        ${artifactOwnership(this.stateStoreDriver).files}
+        WHERE a.storage_backend = 's3' AND a.storage_state = 'ready' AND ${S3_ARTIFACT_IDENTITY}
+          AND a.legal_hold = 0 AND a.retention_until IS NOT NULL AND a.retention_until <= ?
+        ORDER BY a.retention_until, a.id LIMIT ? FOR UPDATE OF a SKIP LOCKED
+      `).all(...this.artifactObjectScope(), timestamp, boundedLimit) as Row[];
       for (const candidate of candidates) {
         if (typeof candidate.object_bucket !== "string" || typeof candidate.object_key !== "string") continue;
         const dedupeKey = `${candidate.id}:${candidate.object_version_id ?? "current"}`;
@@ -21593,8 +21623,13 @@ export class AgatStore {
         ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
       };
       objectBucket = this.artifactObjectBucket;
-      if (exportKey === null) objectVersionId = objectStore.put(input).versionId;
-      else uploadExport = () => objectStore.put(input).versionId;
+      const upload = () => {
+        const stored = objectStore.put(input);
+        if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии записанного объекта S3");
+        return stored.versionId;
+      };
+      if (exportKey === null) objectVersionId = upload();
+      else uploadExport = upload;
       contentBlob = null;
     } else {
       fs.mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });

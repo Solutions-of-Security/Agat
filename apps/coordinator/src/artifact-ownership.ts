@@ -49,3 +49,11 @@ const postgres = ownership(true);
 export function artifactOwnership(driver: string) {
   return driver === "postgresql" ? postgres : sqlite;
 }
+
+// Match the layout written by artifactObjectKey before paging the expiry
+// queue. S3 is available only with PostgreSQL. Bind bucket, normalized
+// prefix and the installation's versioning requirement in this order.
+export const S3_ARTIFACT_IDENTITY = `a.object_bucket = ?
+  AND a.object_key = (? || '/objects/v1/' || r.residency_domain || '/' ||
+    encode(sha256(convert_to(a.project_id, 'UTF8')), 'hex') || '/' || a.id || '/' || a.sha256)
+  AND (? = 0 OR NULLIF(a.object_version_id, '') IS NOT NULL)`;
