@@ -162,3 +162,38 @@ test("endpoint replies drop reflected credentials and late failures for an obsol
   await assert.rejects(f.registry.endpointSnapshot("alpha",f.model.id,1),/изменилась/);
   assert.equal(f.requests.length,2);
 });
+
+test("parameter coverage checks both features and both modalities across every matching route",()=>{
+  const schema=["response_format","structured_outputs"],tool=["tool_choice","tools"];
+  const all={...base,supported_parameters:[...schema,...tool]};
+  const alternative={...all,tag:"vendor/other"};
+  const check=(...entries:unknown[])=>openRouterEndpoints(router,listing(...entries)).coverage;
+  assert.deepEqual(check(all,alternative,{tag:"vendor2"}),{jsonSchema:"all",namedTool:"all"});
+  assert.deepEqual(check({...all,supported_parameters:schema},{...alternative,supported_parameters:tool}),
+    {jsonSchema:"some",namedTool:"some"});
+  for (const parameter of [...schema,...tool]) {
+    const only={...alternative,supported_parameters:all.supported_parameters.filter(value=>value!==parameter)};
+    const target=schema.includes(parameter) ? "jsonSchema" : "namedTool";
+    assert.equal(check(only)[target],"none");
+    assert.equal(check(only,all)[target],"some");
+  }
+  assert.deepEqual(check({...base,supported_parameters:[]}),{jsonSchema:"none",namedTool:"none"});
+  const unknown={jsonSchema:"unknown",namedTool:"unknown"};
+  assert.deepEqual(check(),unknown);
+  assert.deepEqual(check({tag:"other"}),unknown);
+  assert.deepEqual(check(all,{tag:"vendor/.."}),unknown);
+  for (const supported_parameters of [null,undefined,{},["tools",42]]) {
+    assert.deepEqual(check({...alternative,supported_parameters},all),unknown);
+  }
+  const data=listing(all).data;
+  for (const has_more of [true,null,"false",1]) {
+    assert.deepEqual(openRouterEndpoints(router,{data,has_more}).coverage,unknown);
+    assert.deepEqual(openRouterEndpoints(router,{data:{...data,has_more}}).coverage,unknown);
+  }
+  assert.deepEqual(openRouterEndpoints(router,{data,has_more:false}).coverage,check(all));
+  for (const axis of ["input_modalities","output_modalities"]) {
+    const by=(value:unknown)=>openRouterEndpoints(router,{data:{...data,architecture:{...data.architecture,[axis]:value}}}).coverage;
+    assert.deepEqual(by(null),unknown);
+    assert.deepEqual(by(["image"]),{jsonSchema:"none",namedTool:"none"});
+  }
+});

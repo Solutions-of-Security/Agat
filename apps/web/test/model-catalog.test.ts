@@ -69,6 +69,17 @@ test("route metadata is bound to the selected provider, model, version, path and
   const readRoutes=(data:unknown,location=routePath)=>readProviderCatalog(
     Response.json(data,{headers:{...headers,"content-location":location}}),routePath,"alpha",request);
   assert.deepEqual(await readRoutes(body),{...request,...listing});
+  const full={revision:target.revision,...openRouterEndpoints(config,{data:{id:target.model,
+    architecture:{input_modalities:["text"],output_modalities:["text"]},
+    endpoints:[{tag:upstream,supported_parameters:["tools","tool_choice","structured_outputs","response_format"]}],
+  }},at)};
+  const {coverage,...legacy}=full;
+  assert.deepEqual((await readRoutes(full)).coverage,{jsonSchema:"all",namedTool:"all"});
+  assert.deepEqual((await readRoutes(legacy)).coverage,{jsonSchema:"unknown",namedTool:"unknown"});
+  await assert.rejects(readRoutes({...body,coverage}));
+  for (const bad of [null,{},false,{...coverage,jsonSchema:"none"},{...coverage,namedTool:"unknown"}]) {
+    await assert.rejects(readRoutes({...full,coverage:bad}));
+  }
   await assert.rejects(readRoutes(body,path));
   for (const change of [{revision:4},{upstream:"vendor"},{model:"other/model"},{partial:true},
     {observedAt:"2026-07-02T00:00:00.000Z"},{textInput:0},{routes:[...listing.routes,...listing.routes]},

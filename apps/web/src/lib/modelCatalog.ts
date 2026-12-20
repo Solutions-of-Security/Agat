@@ -1,4 +1,4 @@
-import type { OpenRouterEndpoints } from "../../../coordinator/src/openrouter-endpoints";
+import { openRouterCoverage, type OpenRouterEndpoints } from "../../../coordinator/src/openrouter-endpoints";
 import type { OpenRouterCatalogEntry } from "../../../coordinator/src/openrouter-catalog";
 import type { ModelRegistry } from "../types";
 import { readPermissionBody } from "./modelTransfer";
@@ -137,6 +137,14 @@ export async function readProviderCatalog(response:Response,path:string,project:
       maxPromptTokens:limit(entry.maxPromptTokens),maxCompletionTokens:limit(entry.maxCompletionTokens),
       ...routeProperties(entry)};
   });
-  return {id,provider,model,revision,upstream,observedAt,partial,routes,
-    textInput:feature(body.textInput),textOutput:feature(body.textOutput)};
+  const set={partial,routes,textInput:feature(body.textInput),textOutput:feature(body.textOutput)};
+  const coverage=openRouterCoverage(set);
+  if (Object.hasOwn(body,"coverage")) {
+    const reported=object(body.coverage);
+    if (reported.jsonSchema!==coverage.jsonSchema || reported.namedTool!==coverage.namedTool) return invalid();
+  } else {
+    // Older snapshots did not verify completeness of the provider family.
+    coverage.jsonSchema=coverage.namedTool="unknown";
+  }
+  return {id,provider,model,revision,upstream,observedAt,...set,coverage};
 }

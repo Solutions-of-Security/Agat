@@ -160,7 +160,8 @@ test("provider route inspection keeps prices, capabilities and limits separate w
       {tag:"vendor2",model_id:"org/ignored"}];
     registry.endpointSnapshot=async (project,id,revision)=>{
       viewed.push({project,id,revision});
-      return {revision,...openRouterEndpoints(config,{data:{id:model,endpoints:list}})};
+      return {revision,...openRouterEndpoints(config,{data:{id:model,endpoints:list,
+        architecture:{input_modalities:["text"],output_modalities:["text"]}}})};
     };
     const panel=row.getByRole("region",{name:"Маршруты модели "+model});
     const inspect=button(row,"Маршруты поставщика");
@@ -172,6 +173,8 @@ test("provider route inspection keeps prices, capabilities and limits separate w
     const choice=panel.getByLabel("Маршрут для просмотра");
     const value=label=>panel.locator("dl > div").filter({has:page.getByText(label,{exact:true})}).locator("dd");
     await expect(choice).toHaveValue("vendor");
+    await expect(value("Ответ по JSON-схеме")).toHaveText("Часть маршрутов");
+    await expect(value("Выбор конкретной функции")).toHaveText("Часть маршрутов");
     await expect(value("Вход")).toHaveText("Нет данных");
     await expect(value("Ответ")).toHaveText(/1\s024/);
     await expect(choice.locator("option")).toHaveCount(2);
@@ -180,6 +183,7 @@ test("provider route inspection keeps prices, capabilities and limits separate w
     await expect(panel).toContainText(/Миллион входных токенов\s*1 \$/);
     await expect(panel).not.toContainText("меньше заданного");
     await choice.selectOption("vendor/europe");
+    await expect(value("Ответ по JSON-схеме")).toHaveText("Часть маршрутов");
     await expect(value("Вход")).toHaveText(/3\s072/);
     await expect(value("Ответ")).toHaveText("256");
     await expect(panel).toContainText(/Ответ по схеме\s*Нет/);
@@ -222,6 +226,13 @@ test("provider checks clear old results on empty, unrelated and late catalogs",a
     registry.endpointSnapshot=async ()=>base;
     await inspect.click();
     await expect(panel).toContainText("vendor/us");
+    await expect(panel).toContainText(/Выбор конкретной функции\s*Недостаточно данных/);
+    registry.endpointSnapshot=async ()=>({revision:1,...openRouterEndpoints(config,{data:{id:model,
+      architecture:{input_modalities:["text"],output_modalities:["text"]},
+      endpoints:[{tag:"vendor",supported_parameters:["structured_outputs","response_format","tools"]}]}})});
+    await inspect.click();
+    await expect(panel).toContainText(/Ответ по JSON-схеме\s*Все маршруты/);
+    await expect(panel).toContainText(/Выбор конкретной функции\s*Ни один маршрут/);
     registry.endpointSnapshot=async ()=>({...base,partial:true,routes:[]});
     await inspect.click();
     await expect(panel).toContainText("маршруты не найдены");
