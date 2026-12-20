@@ -1118,6 +1118,59 @@ test("a late sender cannot use or acknowledge the next manual attempt at the sam
   assert.equal(f.sent.length, 2);
 });
 
+test("a persistently blocked claim skips that conversation without reordering its events", async t => {
+  const f = fixture(t);
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "first");
+  f.receive(2, "/help");
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER blocked BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' AND NEW.seq = (SELECT MIN(seq) FROM chat_outbox WHERE text IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'claim blocked'); END`);
+  for (let i = 0; i < 2; i++) {
+    const url = await f.create({ callback: true });
+    const { runId } = await f.chat.request(f.actor, "POST", url + "/turns",
+      { eventId: "once", text: "request" }) as { runId: string };
+    f.store.cancelRun(runId, "alpha");
+    await assert.rejects(f.chat.pump(), /начать доставку/);
+    assert.equal(f.sent.length, i + 1);
+    assert.equal(f.sent[i]!.event.runId, runId);
+    assert.equal(f.sent[i]!.event.type, "cancelled");
+  }
+  assert.deepEqual((await f.read(bot)).deliveries.map(x => [x.status, x.attempts]), [["pending", 0], ["pending", 0]]);
+  db.exec("DROP TRIGGER blocked");
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.type), ["cancelled", "cancelled", "accepted", "help"]);
+});
+
+test("the queue resumes past ten skipped claims and returns to skipped events after repair", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 10; i++) {
+    const url = await f.create({ callback: true });
+    const { runId } = await f.chat.request(f.actor, "POST", url + "/turns",
+      { eventId: "once", text: "request" }) as { runId: string };
+    f.store.cancelRun(runId, "alpha");
+    await f.read(url);
+  }
+  const { db } = f.store;
+  db.exec(`CREATE TRIGGER skipped BEFORE UPDATE ON chat_outbox
+    WHEN NEW.status = 'sending' AND NEW.text IS NULL BEGIN SELECT RAISE(IGNORE); END`);
+  await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 0);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.type), ["help"]);
+  // A full failed page with no eligible row after it should wrap as soon as repaired.
+  await assert.rejects(f.chat.pump(), /начать доставку/);
+  assert.equal(f.sent.length, 1);
+  db.exec("DROP TRIGGER skipped");
+  await f.chat.pump();
+  assert.equal(f.sent.length, 11);
+  assert.equal(new Set(f.sent.map(item => item.event.eventId)).size, 11);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_outbox WHERE attempts = 1 AND status = 'delivered'").get()!.n, 11);
+});
+
 test("a missed claim never sends and a missed acknowledgement never retries automatically", async t => {
   const f = fixture(t);
   const url = await f.create({ bindingId: f.binding.id });

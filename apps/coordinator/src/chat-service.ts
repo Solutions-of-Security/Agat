@@ -30,6 +30,17 @@ export class ChatError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+type QueuePosition = { due: number; seq: number };
+
+class ClaimError extends ChatError {
+  readonly position: QueuePosition;
+  constructor({ due, seq }: QueuePosition, cause?: unknown) {
+    super(503, "Не удалось начать доставку");
+    this.position = { due, seq };
+    this.cause = cause;
+  }
+}
+
 // The original payload hash stays readable by earlier builds. Bind new API
 // receipts separately so a restored pointer cannot silently select a second
 // turn with identical text or another run in the same project.
@@ -55,6 +66,7 @@ export class ChatService {
   private processing = false;
   private lastCleanup = 0;
   private afterSession = "";
+  private afterClaimError?: QueuePosition;
 
   constructor(private readonly store: AgatStore, private readonly auth: LocalIdentityProvider,
     private readonly config: ChatConfig, private readonly send: ChatSender = createChatSender(config),
@@ -585,17 +597,23 @@ export class ChatService {
     const now = this.clock();
     const next = this.db.prepare(`
       SELECT o.* FROM chat_outbox o WHERE o.status IN ('pending','retry') AND o.due <= ?
+        AND (o.due, o.seq) > (?, ?)
         AND NOT EXISTS (SELECT 1 FROM chat_outbox p WHERE p.session = o.session AND p.seq < o.seq
           AND p.status IN ('pending','retry','sending'))
-      ORDER BY o.due, o.seq LIMIT 1`).get(now) as Outgoing | undefined;
+      ORDER BY o.due, o.seq LIMIT 1`).get(now, this.afterClaimError?.due ?? Number.MIN_SAFE_INTEGER,
+        this.afterClaimError?.seq ?? 0) as (Outgoing & QueuePosition) | undefined;
     if (!next) return;
     // A manual replay keeps the event ID but restarts the retry budget.
     // A late sender must not inherit the next attempt with the same count.
     const attemptId = randomUUID();
-    const started = this.db.prepare(`UPDATE chat_outbox SET status = 'sending', attempts = attempts + 1,
-      attempt_id = ?, due = ? WHERE id = ? AND status IN ('pending','retry')`).run(attemptId, now + 60_000, next.id);
-    if (Number(started.changes) !== 1) throw new ChatError(503, "Не удалось начать доставку");
-    return { ...next, attemptId, attempts: next.attempts + 1 };
+    try {
+      const started = this.db.prepare(`UPDATE chat_outbox SET status = 'sending', attempts = attempts + 1,
+        attempt_id = ?, due = ? WHERE id = ? AND status IN ('pending','retry')`).run(attemptId, now + 60_000, next.id);
+      if (Number(started.changes) === 1) return { ...next, attemptId, attempts: next.attempts + 1 };
+    } catch (cause) {
+      throw new ClaimError(next, cause);
+    }
+    throw new ClaimError(next);
   }
 
   private async deliver(row: Claimed) {
@@ -634,11 +652,32 @@ export class ChatService {
     try {
       const recovered = this.recover(this.clock());
       if (this.config.enabled) {
+        let failure: ChatError | undefined;
+        let progressed = false;
         for (let i = 0; i < 10 && !this.stopped; i++) {
-          const row = this.store.atomic(() => this.claim());
-          if (!row) break;
-          await this.deliver(row);
+          try {
+            let row = this.store.atomic(() => this.claim());
+            if (!row && i === 0 && this.afterClaimError) {
+              // The previous pass stopped at the very end of the queue.
+              this.afterClaimError = undefined;
+              row = this.store.atomic(() => this.claim());
+            }
+            if (!row) {
+              this.afterClaimError = undefined;
+              break;
+            }
+            progressed = true;
+            await this.deliver(row);
+          } catch (error) {
+            if (!(error instanceof ChatError)) throw error;
+            if (error instanceof ClaimError) this.afterClaimError = error.position;
+            failure ??= error;
+          }
         }
+        // Carry the cursor across passes only when the whole batch failed.
+        // Once a claim succeeds, give earlier repaired rows priority again.
+        if (progressed) this.afterClaimError = undefined;
+        if (failure) throw failure;
       }
       if (!recovered) throw new ChatError(503, "Не удалось сверить часть ответов диалогов");
     } finally { this.processing = false; }
