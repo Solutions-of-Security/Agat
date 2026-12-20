@@ -19,10 +19,18 @@ test("the chat accepts a complete receipt for this exact message and conversatio
     new Response(null, {status: 204}), Response.json(record, {status:202}), Response.json(record, {status:206}),
     Response.json(record, {headers: {"Content-Range":"bytes 0-9/10"}}),
     new Response(JSON.stringify(record)), Response.json(null),
-    new Response(JSON.stringify(record).replace("{", '{"eventId":"other",'), {headers: {"Content-Type":"application/json"}}),
   ]) await assert.rejects(read(response));
   assert.equal(validHistoryVersion("a".repeat(64)), true);
   for (const invalid of [undefined, null, "", 1, "a".repeat(63), "z".repeat(64), ["a".repeat(64)]]) {
     assert.equal(validHistoryVersion(invalid), false);
+  }
+});
+
+test("a repeated event ID cannot confirm a chat message even when the last value matches", async () => {
+  for (const first of ["other", "web"]) {
+    const body = `{"conversationId":"one","eventId":"${first}","eventId":"web","duplicate":false,"turnId":"${turnId}","runId":"${runId}"}`;
+    // An ordinary last-value-wins parser would accept both fixtures.
+    assert.deepEqual(JSON.parse(body), record);
+    await assert.rejects(read(new Response(body, { headers: { "Content-Type": "application/json" } })), SyntaxError);
   }
 });
