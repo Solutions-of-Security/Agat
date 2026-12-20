@@ -29,6 +29,7 @@ export interface Answer {
   totalTokens?: number;
   costMicros?: number;
   model?: string;
+  invalidModelLabel?: true;
   provider?: string;
   requestId?: string;
   serverTools?: "reported"|"unverified";
@@ -83,7 +84,8 @@ function parseAnswer(
       ? "Провайдер сообщил о серверных инструментах в текстовом вызове"
       : "Провайдер вернул непроверяемые сведения о серверных инструментах");
     if (body.error != null) incomplete();
-    return { ...usage, text: content(body) };
+    return { ...usage, text: content(body),
+      ...(Object.hasOwn(body,"model") && !usage.model ? {invalidModelLabel:true as const} : {}) };
   };
   return { receipt, parse };
 }

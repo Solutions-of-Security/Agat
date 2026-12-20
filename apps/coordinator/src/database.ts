@@ -25,6 +25,7 @@ import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requ
 import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { manifestModel } from "./model-manifest.js";
+import { evaluationReceipt } from "./model-evaluation-receipt.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
@@ -9731,6 +9732,9 @@ export class AgatStore {
             UPDATE eval_experiment_items
             SET judge_run_id = ?, judge_error = NULL, updated_at = ? WHERE id = ?
           `).run(judgeRunId, timestamp, String(item.id));
+          this.addEvent(String(item.run_id), null, null, "info", "eval.judge.requested", "Запрошена оценка модели", {
+            experimentId, itemId: item.id, judgeRunId, model: judgeModel.execution,
+          });
           this.addEvent(judgeRunId, null, null, "info", "eval.judge.queued", "Model judge добавлен в локальную очередь", {
             experimentId,
             itemId: item.id,
@@ -9741,6 +9745,12 @@ export class AgatStore {
         }
         this.db.prepare("UPDATE eval_experiments SET updated_at = ? WHERE id = ?")
           .run(timestamp, experimentId);
+        this.addEvent(null, null, null, "info", "eval.judge.batch.created", `Model judge запущен для experiment «${String(experiment.name)}»`, {
+          projectId: project,
+          experimentId,
+          model,
+          actor: actor.slice(0, 200),
+        });
       });
     } catch (error) {
       for (const runId of startedRunIds) {
@@ -9748,12 +9758,6 @@ export class AgatStore {
       }
       throw error;
     }
-    this.addEvent(null, null, null, "info", "eval.judge.batch.created", `Model judge запущен для experiment «${String(experiment.name)}»`, {
-      projectId: project,
-      experimentId,
-      model,
-      actor: actor.slice(0, 200),
-    });
     return this.getEvalExperiment(experimentId, project);
   }
 
@@ -10014,13 +10018,30 @@ export class AgatStore {
         r.status AS candidate_status, r.started_at AS run_started_at, r.completed_at AS run_completed_at,
         (SELECT output FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS candidate_output,
         (SELECT metrics_json FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS candidate_metrics,
-        jr.status AS judge_status
+        CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.id AND e.project_id = r.project_id
+          AND e.type = 'eval.judge.requested') THEN 1 ELSE 0 END AS judge_requested,
+        jr.status AS judge_status, cs.node_id AS candidate_node, js.node_id AS judge_node
       FROM eval_experiment_items i
       JOIN eval_examples ex ON ex.id = i.example_id
       JOIN runs r ON r.id = i.run_id
+      LEFT JOIN stages cs ON cs.run_id=r.id AND cs.position=0
       LEFT JOIN runs jr ON jr.id = i.judge_run_id
+      LEFT JOIN stages js ON js.run_id=jr.id AND js.position=0
       WHERE i.experiment_id = ? ORDER BY ex.position
     `).all(String(experiment.id)) as Row[];
+    // A removed judge run clears both foreign keys. Its batch event stays
+    // with the project, including when no verdict had been materialized.
+    const judgeRequested = rows.some(row=>row.judge_run_id == null && !Number(row.judge_requested)) &&
+      this.db.prepare(`SELECT data_json FROM events WHERE project_id=? AND run_id IS NULL
+        AND type='eval.judge.batch.created' AND data_json LIKE ?`)
+        .all(String(experiment.project_id),"%"+experiment.id+"%").some(event=>{
+          try {
+            const data=parseStrictJsonText(String(event.data_json)) as Row;
+            return data.experimentId===experiment.id;
+          } catch { return true; }
+        });
+    let receiptFailure=false;
+    const project=String(experiment.project_id);
     const items = rows.map((row) => {
       const reviews = (this.db.prepare(`
         SELECT * FROM eval_reviews WHERE item_id = ? ORDER BY created_at DESC, id DESC
@@ -10036,10 +10057,41 @@ export class AgatStore {
         runId: typeof review.run_id === "string" ? review.run_id : null,
         createdAt: String(review.created_at),
       }));
-      const human = reviews.find((review) => review.kind === "human");
-      const judge = reviews.find((review) => review.kind === "model_judge");
+      const manual = reviews.find((review) => review.kind === "human");
+      const human = manual && manual.runId===null && manual.model===null && manual.rawOutputSha256===null
+        ? manual : undefined;
+      const invalidManual = !!manual && !human;
+      let judge = reviews.find((review) => review.kind === "model_judge" &&
+        review.runId === row.judge_run_id && row.judge_status === "completed");
+      const serverCandidate = row.candidate_status==="completed" &&
+        (row.candidate_node===EXECUTOR || isBinding(experiment.model));
+      const candidate = serverCandidate
+        ? evaluationReceipt(this.db,project,String(row.run_id),EXECUTOR,"evaluation") : null;
+      const invalidCandidate = serverCandidate && (!candidate || candidate.reference!==experiment.model ||
+        !candidate.matchesConfig);
+      const serverJudge = row.judge_status==="completed" && (row.judge_node===EXECUTOR || isBinding(judge?.model));
+      const assessed = serverJudge
+        ? evaluationReceipt(this.db,project,String(row.judge_run_id),EXECUTOR,"model_judge") : null;
+      let invalidJudge = serverJudge && (!assessed || !assessed.matchesConfig || (!!judge && row.judge_error != null));
+      if (assessed && judge) {
+        const event=this.db.prepare(`SELECT data_json,count(*) OVER () AS total FROM events
+          WHERE project_id=? AND run_id=? AND type='eval.judge.review.created' AND stage_id IS NULL LIMIT 1`)
+          .get(project,String(row.judge_run_id));
+        try {
+          const score=parseStrictJsonText(String(event?.data_json)) as Row;
+          invalidJudge ||= Number(event?.total)!==1 || assessed.pin!==judge.model ||
+            assessed.outputSha256!==judge.rawOutputSha256 || score.rawOutputSha256!==assessed.outputSha256 ||
+            score.overallScore!==judge.overallScore || score.itemId!==row.id || score.experimentId!==experiment.id;
+        } catch { invalidJudge=true; }
+      }
+      if (invalidJudge) judge=undefined;
+      if (invalidCandidate || invalidManual || (invalidJudge && !human)) receiptFailure=true;
       const deterministicScore = row.deterministic_score === null ? null : Number(row.deterministic_score);
-      const effective = human ?? judge ?? (deterministicScore === null ? null : {
+      // Once a judge was requested its missing verdict cannot silently
+      // turn a deterministic match into approval for promotion.
+      const needsJudge = judgeRequested || Number(row.judge_requested) === 1 || row.judge_run_id != null || row.judge_error != null
+        || reviews.some(review=>review.kind==="model_judge");
+      const effective = invalidCandidate || invalidManual ? null : human ?? judge ?? (needsJudge || deterministicScore === null ? null : {
         kind: "deterministic",
         overallScore: deterministicScore,
       });
@@ -10070,7 +10122,9 @@ export class AgatStore {
         deterministicDetails: parseJson<Array<Record<string, unknown>>>(row.deterministic_details_json, []),
         judgeRunId: typeof row.judge_run_id === "string" ? row.judge_run_id : null,
         judgeStatus: typeof row.judge_status === "string" ? row.judge_status : null,
-        judgeError: typeof row.judge_error === "string" ? row.judge_error : null,
+        ...(invalidCandidate ? {candidateError:"Не удалось подтвердить квитанцию оцениваемой модели."} : {}),
+        judgeError: typeof row.judge_error === "string" ? row.judge_error
+          : invalidJudge ? "Не удалось подтвердить квитанцию модели-судьи." : null,
         humanScore: human?.overallScore ?? null,
         judgeScore: judge?.overallScore ?? null,
         qualityScore: effective?.overallScore ?? null,
@@ -10090,7 +10144,7 @@ export class AgatStore {
     const qualityScore = qualityScores.length === items.length && items.length > 0
       ? Math.round(qualityScores.reduce((sum, score) => sum + score, 0) / qualityScores.length * 100) / 100
       : null;
-    const quality = qualityScore === null
+    const quality = receiptFailure ? "fail" : qualityScore === null
       ? "pending"
       : qualityScore >= Number(experiment.min_quality_score) ? "pass" : "fail";
     const expectedKnowledge = parseJson<Record<string, unknown>>(experiment.knowledge_snapshot_json, {});
