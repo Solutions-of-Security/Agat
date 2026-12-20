@@ -17,3 +17,17 @@
 @media (max-width: 560px) {
   .a2a-send .dialog-actions .button { flex: 1 1 auto; min-height: 42px; }
 }
+
+.a2a-send .a2a-send__review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px;
+  border-inline-start: 3px solid var(--cyan);
+  background: rgb(36 120 129 / 5%);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.a2a-send__review code { display: block; margin-top: 4px; color: var(--cyan); font-size: 13px; }
+.a2a-send__review p { margin: 0; }

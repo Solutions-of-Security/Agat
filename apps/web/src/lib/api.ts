@@ -8,6 +8,7 @@ import type { SanitizationRequest, SanitizationResult } from "../dataSanitizatio
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
+import { checkedDirectReview, type DirectReview } from "./directReview";
 import { checkedPermission, readPermissionBody, type PermissionChannel, type TransferPermission } from "./modelTransfer";
 import type {
   A2AEndpoint,
@@ -508,10 +509,26 @@ export const api = {
   directA2AReceipt: (remoteId: string, messageId: string, signal: AbortSignal) =>
     requestAction<A2AOutboundTaskSummary>(`/a2a/remotes/${encodeURIComponent(remoteId)}/outbound-messages/${encodeURIComponent(messageId)}`,
       { signal, attemptTimeoutMs: 15_000 }),
-  invokeA2ARemote: (remoteId: string, payload: InvokeA2ARemoteRequest, signal: AbortSignal) =>
+  reviewA2ARemote: async (remote: A2ARemote, payload: InvokeA2ARemoteRequest, signal: AbortSignal) => {
+    const checkContext = connectionContext(signal);
+    const path = `/a2a/remotes/${encodeURIComponent(remote.id)}/message:review`;
+    if (remote.projectId !== activeProjectId()) throw new Error("Сменился проект");
+    const response = await authorizedFetch(path, {
+      method: "POST", signal, checkContext, attemptTimeoutMs: 15_000,
+      body: JSON.stringify(payload), redirect: "error", cache: "no-store",
+    }, true, remote.projectId);
+    if (!response.ok) return parseResponse<never>(response);
+    if (response.status !== 200 || response.headers.get("x-agat-project-id") !== remote.projectId
+        || response.headers.get("content-location") !== API_ROOT + path) {
+      void response.body?.cancel().catch(() => {});
+      throw new ApiError(response.status, "Не удалось проверить поручение");
+    }
+    return checkedDirectReview(remote, payload, await readPermissionBody(response, 32_768), checkContext);
+  },
+  invokeA2ARemote: ({ remoteId, request, reviewSha256, checkContext }: DirectReview, signal: AbortSignal) =>
     requestAction<A2AOutboundInvocationResponse>(`/a2a/remotes/${encodeURIComponent(remoteId)}/message:send`, {
-      method: "POST", signal, attemptTimeoutMs: 130_000,
-      body: JSON.stringify(payload),
+      method: "POST", signal, checkContext, attemptTimeoutMs: 130_000,
+      body: JSON.stringify({ request, reviewSha256 }),
     }, false),
   evals: (signal?: AbortSignal) => request<EvalSnapshot>("/evals", { signal }),
   evalExperiment: (experimentId: string, signal?: AbortSignal) =>

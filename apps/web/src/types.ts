@@ -2185,10 +2185,10 @@ export interface UpdateA2ARemoteRequest {
 
 export interface InvokeA2ARemoteRequest {
   expectedPolicyRevision: number;
-  expectedUpdatedAt?: string;
+  expectedUpdatedAt: string;
   message: {
     messageId: string;
-    contextId?: string;
+    contextId: string;
     role: "ROLE_USER";
     parts: Array<{ text: string; mediaType: "text/plain" }>;
   };

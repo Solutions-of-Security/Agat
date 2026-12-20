@@ -1,6 +1,6 @@
 import { parseStrictJson } from "../../../coordinator/src/strict-json";
 
-export async function readPermissionBody(response: Response) {
+export async function readPermissionBody(response: Response, byteLimit = 1024) {
   const invalid = () => new Error("Не удалось проверить ответ с разрешением.");
   if (!response.body || response.redirected || response.headers.has("content-range")
       || response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
@@ -8,7 +8,7 @@ export async function readPermissionBody(response: Response) {
     throw invalid();
   }
   const reader = response.body.getReader();
-  const bytes = new Uint8Array(1024);
+  const bytes = new Uint8Array(byteLimit);
   let used = 0;
   try {
     for (;;) {

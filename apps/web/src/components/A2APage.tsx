@@ -4,6 +4,7 @@ import { api, ApiError } from "../lib/api";
 import { outboundTaskRoute } from "../navigation";
 import { A2AReceipt } from "./A2AReceipt";
 import { stateCopy } from "../lib/connectionLabels";
+import { responseModes } from "../lib/directReview";
 import { A2ASendDialog } from "./A2ASendDialog";
 import { TransferPermissionButton } from "./ModelTransferPermission";
 import { checkedPermission, type TransferPermission } from "../lib/modelTransfer";
@@ -316,7 +317,9 @@ function A2ARegistry({
     setInvokeRemote(remote);
   }
   const mayInvoke = (remote: A2ARemote) => canInvoke && (remote.authMode !== "oauth2_token_exchange" || canDelegate);
-  const canSend = (remote: A2ARemote) => mayInvoke(remote) && direct &&
+  const acceptsText = (remote: A2ARemote) => remote.inputModes.includes("text/plain") &&
+    (!remote.outputModes.length || responseModes(remote).length > 0);
+  const canSend = (remote: A2ARemote) => mayInvoke(remote) && direct && acceptsText(remote) &&
     outbound.remotes.some(current => current.id === remote.id && current.enabled && current.updatedAt === remote.updatedAt);
   const [secret, setSecret] = useState<A2AEndpointSecret | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -686,6 +689,7 @@ function A2ARegistry({
               <div className="a2a-endpoint__actions">
                 {previousMessages.current.has(remote.id) && !canSend(remote)
                   ? <button className="button button--secondary" type="button" onClick={() => openInvocation(remote)}>Сверить отправку</button>
+                  : mayInvoke(remote) && !acceptsText(remote) ? <span>Нет совместимого формата для текстового поручения</span>
                   : mayInvoke(remote) && <button className="button button--secondary" type="button"
                     disabled={!remote.enabled || !direct} onClick={() => openInvocation(remote)}>
                     <Icon name="publish" size={14} />Invoke</button>}
