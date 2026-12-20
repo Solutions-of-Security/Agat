@@ -432,7 +432,7 @@ export function NewRunDialog({ connections = [], open, agents, collections, init
               {external.length > 0 && <label className="approval-toggle">
                 <input type="checkbox" checked={consent===consentKey} onChange={event=>setConsent(event.target.checked ? consentKey : "")}/>
                 <span><strong>Разрешаю передачу публичного контекста</strong>
-                  <small>Задачу, инструкции и результаты предыдущих шагов получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Вызов может быть платным.</small>
+                  <small>Задачу и инструкции получат {external.map(c=>c.name+" ("+c.recipient+")").join(", ")}. Перед передачей результатов других шагов Агат запросит отдельное согласие. Вызов может быть платным.</small>
                 </span>
               </label>}
               <details className="run-wizard__advanced">

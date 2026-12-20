@@ -1067,6 +1067,7 @@ export function RunDetail({
       {relevantApproval ? (
         <div className="run-primary-approval" ref={approvalRegion} role="region" tabIndex={-1} aria-label="Запрос на решение">
           <ApprovalPanel projectId={projectId}
+            key={relevantApprovalItem?.id}
             item={relevantApprovalItem}
             run={detailedRun}
             sources={sources}

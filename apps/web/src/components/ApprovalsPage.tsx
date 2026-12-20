@@ -144,7 +144,11 @@ export function ApprovalsPage({
       if (activeDecision.current === item.id) setFilters((current) => ({ ...current, state: "all" }));
       return result;
     } catch (error) {
-      if (activeDecision.current === item.id) clearTarget();
+      if (activeDecision.current === item.id) {
+        // A lost receipt does not undo a decision already visible via SSE.
+        if (decision.modelConfirmation) setFilters(current => ({...current, state: "all"}));
+        else clearTarget();
+      }
       throw error;
     }
   }

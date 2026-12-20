@@ -28,6 +28,7 @@ import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
+import { EXECUTOR } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
@@ -3000,7 +3001,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
-  it("serializes report completion and cancellation on two replicas without changing a terminal fact", async () => {
+  for (const isolation of ["default", "repeatable"] as const)
+  it("serializes report completion and cancellation on two replicas without changing a terminal fact, " + isolation, async () => {
     const suffix = randomUUID().slice(0, 8), project = "terminal-" + suffix, token = randomUUID(), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-terminal-"));
     const first = store("terminal-" + suffix, artifacts);
@@ -3021,8 +3023,11 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       const installed = first.installProcessPack(pack.id, { model, version: 2, manifestSha256: pack.manifestSha256,
         knowledgeCollectionIds: [collection] }, project).installation!;
+      const tenant = new URL(tenantUrl);
+      if (isolation === "repeatable") tenant.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
       for (let i = 0; i < 2; i++) children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(
-        `terminal-${suffix}-${i}`, artifacts, { AGAT_ADMIN_TOKEN: token, AGAT_REPORT_PILOT_KEY: key, AGAT_REPORT_USAGE_SAMPLE: "test" })));
+        `terminal-${suffix}-${i}`, artifacts, { AGAT_ADMIN_TOKEN: token, AGAT_REPORT_PILOT_KEY: key,
+          AGAT_REPORT_USAGE_SAMPLE: "test", AGAT_POSTGRES_TENANT_URL: tenant.href })));
       const post = (index: number, route: string, body: unknown) => fetch(`http://127.0.0.1:${children[index]!.port}/api/v1${route}`, {
         method: "POST", headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project },
         body: JSON.stringify(body), signal: AbortSignal.timeout(20000),
@@ -4436,6 +4441,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       modelEndpoints:[base+"/a2a"], modelA2APolicy:policy,
     });
     const a = replica("-a"), b = replica("-b");
+    let reviewWorker: string | undefined;
     try {
       a.createProject({id:project,name:project});
       const card = await discoverA2ARemote(base+"/card","article",policy);
@@ -4627,7 +4633,129 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(a.modelConnections.runOptions(project)[0]?.consentReference,ref+":policy:2");
         assert.equal(a.modelConnections.summary(project).audit.filter(r=>r.target==="policy:external-models").length,2);
       });
+
+      const sequential=runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const request = {name:"Review subsequent output",input:"Public question",approvalRequired:false,
+          agentIds:[writerId,writerId],publicModelContext:[ref+":policy:2"]};
+        const who = {actor:"operator", requestSha256:"1".repeat(64)};
+        const {reviewSha256} = b.reviewRunLaunch(request,project,who);
+        assert.throws(()=>a.createRun({...request,input:"Changed"},project,null,{...who,reviewSha256}),/Данные запуска изменились/);
+        const binding = b.modelConnections.resolve(project,ref);
+        const projectFree = () => b.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(project);
+        const agentFree = () => b.db.prepare("SELECT id FROM a2a_remotes WHERE project_id=? AND id=? FOR NO KEY UPDATE SKIP LOCKED")
+          .get(project,binding.model);
+        const modelFree = () => b.db.prepare("SELECT id FROM model_connections WHERE project_id=? AND id=? FOR NO KEY UPDATE SKIP LOCKED")
+          .get(project,binding.id);
+        assert.ok(projectFree() && agentFree() && modelFree());
+        const prepare = a.db.prepare.bind(a.db);
+        let read = false, approved = false;
+        try {
+          a.db.prepare = sql => {
+            if (sql.includes("AS effective_system_prompt")) {
+              assert.equal(projectFree(),undefined);
+              read = true;
+            }
+            if (sql.includes("INSERT INTO model_approvals")) {
+              assert.equal(modelFree(),undefined);
+              assert.equal(agentFree(),undefined);
+              approved = true;
+            }
+            return prepare(sql);
+          };
+          const run = a.createRun(request,project,null,{...who,reviewSha256});
+          assert.ok(read && approved);
+          assert.ok(projectFree() && agentFree() && modelFree());
+          return run;
+        } finally { a.db.prepare = prepare; }
+      });
+      const earlier=b.leaseServerModel()!;
+      assert.equal(earlier.run.id,sequential.id);
+      b.completeLease(EXECUTOR,earlier.leaseId,"Earlier result");
+      const stage=String(a.db.prepare("SELECT id FROM stages WHERE run_id=? AND position=1").get(sequential.id)?.id);
+      assert.equal(a.leaseServerModel(),null);
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        const actor="operator";
+        const before=a.reviewModelStage(stage,project,actor);
+        assert.equal(before.historyCount,1);
+        b.db.prepare("UPDATE stages SET output='Corrected result' WHERE id=?").run(earlier.stage.id);
+        assert.throws(()=>b.decideApproval(stage,true,project,undefined,{actor,reviewSha256:before.reviewSha256}),/Данные передачи изменились/);
+        const current=b.reviewModelStage(stage,project,actor);
+        assert.notEqual(before.reviewSha256,current.reviewSha256);
+        a.decideApproval(stage,true,project,undefined,{actor,reviewSha256:current.reviewSha256});
+        assert.throws(()=>b.decideApproval(stage,true,project,undefined,{actor,reviewSha256:current.reviewSha256}),/не найден/);
+      });
+      const next=b.leaseServerModel()!;
+      assert.equal(next.stage.id,stage);
+      assert.equal(next.context[0]?.output,"Corrected result");
+      b.cancelRun(sequential.id,project);
+      runWithPostgresSystemScope(()=>{
+        // As in the HTTP handler, only the system snapshot reads global
+        // release trust. Keep a live node even when this test runs alone.
+        reviewWorker = a.registerNode({enrollmentToken:"test", name:project, platform:"test",
+          models:[project], region:cellRegion, residencyDomain:cellResidencyDomain}).id;
+        const fleet = a.scenarioFleetReadiness(project);
+        assert.ok(fleet.eligibleWorkerIds.includes(reviewWorker));
+        enterPostgresTenantScope(project);
+        const position={x:0,y:0};
+        const parallel=a.createAgent({name:"Other",role:"Worker",model:project,systemPrompt:"Local task"},project);
+        const nodes:import("../src/types.js").ProcessGraphNode[]=[
+          {id:"begin",type:"start",name:"Start",position,config:{}},
+          {id:"fork",type:"parallel_fork",name:"Fork",position,config:{}},
+          {id:"other",type:"agent",name:"Other",position,config:{agentId:String(parallel.id)}},
+          {id:"agent",type:"agent",name:"Agent",position,config:{agentId:writerId,approvalRequired:true,
+            approvalForm:{title:"Form",description:"Confirm",fields:[{id:"answer",label:"Answer",type:"text",required:true}]}}},
+          {id:"join",type:"parallel_join",name:"Join",position,config:{forkId:"fork"}},
+          {id:"end",type:"end",name:"End",position,config:{}},
+        ];
+        const edges=["begin fork","fork other","fork agent","other join","agent join","join end"].map((pair,i)=>{
+          const [source,target]=pair.split(" ");
+          return {id:"e"+i,source:source!,target:target!,branch:"default" as const};
+        });
+        const proc=String(a.createProcess({name:"Model review",graph:{nodes,edges}},project).id);
+        a.publishProcess(proc,project);
+        const instance=a.startProcess(proc,{input:"Summary",publicModelContext:[ref+":policy:2"]},project,
+          {fleet,runtime:{mode:"database",connected:true},mcpEnabled:false})!;
+        const run=String(instance.runId);
+        const decision=String(b.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(run)?.id);
+        const form={answer:"Ready"},actor="operator";
+        const {reviewSha256}=b.reviewModelStage(decision,project,actor,form);
+        const sibling=String(b.db.prepare("SELECT id FROM stages WHERE run_id=? AND process_node_id='other'").get(run)?.id);
+        b.atomic(()=>{
+          assert.ok(b.db.prepare("SELECT id FROM stages WHERE id=? FOR UPDATE").get(sibling));
+          assert.throws(()=>a.decideApproval(decision,true,project,form,{actor,reviewSha256}),/Состояние этапов обновляется/);
+          assert.throws(()=>a.decideApproval(decision,false,project),/Состояние этапов обновляется/);
+        });
+        b.atomic(()=>{
+          assert.ok(b.db.prepare("SELECT id FROM process_instances WHERE run_id=? FOR UPDATE").get(run));
+          assert.throws(()=>a.decideApproval(decision,true,project,form,{actor,reviewSha256}),/Состояние процесса обновляется/);
+          assert.throws(()=>a.decideApproval(decision,false,project),/Состояние процесса обновляется/);
+        });
+        assert.equal(b.reviewModelStage(decision,project,actor,form).reviewSha256,reviewSha256);
+        const available=()=>b.db.prepare("SELECT id FROM process_instances WHERE run_id=? FOR NO KEY UPDATE SKIP LOCKED").get(run);
+        assert.ok(available());
+        const original=a.db.prepare.bind(a.db);
+        let observed=false;
+        try {
+          a.db.prepare=sql=>{
+            if (!observed && /UPDATE runs SET status/i.test(sql)) {
+              // A second session must see the instance locked already when
+              // approval is about to write the run, as on sibling completion.
+              assert.equal(available(),undefined);
+              assert.equal(b.db.prepare("SELECT id FROM stages WHERE id=? FOR UPDATE SKIP LOCKED").get(sibling),undefined);
+              observed=true;
+            }
+            return original(sql);
+          };
+          a.decideApproval(decision,true,project,form,{actor,reviewSha256});
+        } finally { a.db.prepare=original; }
+        assert.equal(observed,true);
+        assert.ok(available());
+        b.cancelRun(run,project);
+      });
     } finally {
+      if (reviewWorker) a.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(reviewWorker);
       peer.closeAllConnections();
       await new Promise<void>(resolve=>peer.close(()=>resolve()));
       a.close(); b.close(); fs.rmSync(dir,{recursive:true,force:true});
@@ -6060,12 +6188,20 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         try { await migration.connect(); await migration.query("ALTER TABLE process_scheduled_start_receipts DROP COLUMN cancel_requested_at"); }
         finally { await migration.end(); }
         await migratePostgresSchemaAndAdmit();
-        store = new AgatStore(":postgresql:", { ...storeOptions("intent-upgraded", artifacts), temporalProcesses: true });
+        const repeatable = new URL(systemUrl);
+        repeatable.searchParams.set("options", "-cdefault_transaction_isolation=repeatable\\ read");
+        const upgraded = storeOptions("intent-upgraded", artifacts);
+        store = new AgatStore(":postgresql:", {
+          ...upgraded, postgres: { ...upgraded.postgres!, systemUrl: repeatable.href }, temporalProcesses: true,
+        });
         assert.deepEqual(store.startScheduledProcess(processId, { input: "Intent fixture" }, projectId, oldKey), old);
         assert.equal(store.cancelScheduledProcess(processId, { input: "Intent fixture" }, projectId, oldKey)!.status, "cancelled");
         const raceKey = `agat-scheduled-v1:${"b".repeat(64)}`, names = [`${projectId}-start`, `${projectId}-cancel`];
         await observer.query("BEGIN"); await observer.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [projectId]);
-        probes.push(startProbe(names[0]!, "start", projectId, processId, raceKey), startProbe(names[1]!, "cancel", projectId, processId, raceKey));
+        probes.push(
+          startProbe(names[0]!, "start", projectId, processId, raceKey, repeatable.href),
+          startProbe(names[1]!, "cancel", projectId, processId, raceKey, repeatable.href),
+        );
         let waiters = 0;
         for (let attempt = 0; attempt < 100; attempt++) {
           for (const probe of probes) if (probe.child.exitCode !== null) await probe.result();

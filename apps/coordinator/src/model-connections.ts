@@ -1,6 +1,11 @@
 import { dispatchA2A, prepareA2ADraft, requireA2AAgent, supportsDraft } from "./a2a-agent.js";
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { launchReviewContent, launchReviewLimit, modelReviewContent, type LaunchReview } from "./model-review-contract.js";
+import { externalMessages, modelGrantDigest, modelLeaseContext, modelReviewDigest, modelStageInput,
+  readApproval, sourceDigest, type LaunchActor, type LaunchConfirmation, type LaunchProcess,
+  type ModelHistory, type ModelSource } from "./model-approval.js";
+import { ApprovalConflict } from "./approval-decisions.js";
 import { approvedReference, decodeModelPolicy, modelPolicy } from "./model-transfer-policy.js";
 import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
 import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model-journal.js";
@@ -91,18 +96,17 @@ export const SERVER_REPORT_CONSTRAINT = "Серверная модель и вн
 export const isBinding = (model: unknown): model is string => typeof model === "string" && model.startsWith("connection:");
 export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 
+type LaunchTargets = {
+  targets: string[];
+  external: {agent: ModelSource; c: Connection; reference: string; peer: string | null}[];
+  policyRevision: number;
+};
+
 type DispatchGuard = { approval: string | null; peerRevision: string | null; context: string; amount: number };
 
-function approvedTargets(raw: unknown, recipient: string, policyRevision: number) {
-  if (typeof raw !== "string") return false;
-  let targets: unknown;
-  try { targets = JSON.parse(raw); } catch { return false; }
-  if (!Array.isArray(targets) || !targets.includes(recipient) || new Set(targets).size !== targets.length) return false;
-  return targets.every(value => {
-    if (typeof value !== "string") return false;
-    const match = /^connection:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9]\d*)(?::policy:([1-9]\d*))?$/.exec(value);
-    return match && Number.isSafeInteger(Number(match[1])) && Number(match[2] ?? 0) === policyRevision;
-  });
+function destination(c: Connection, peerRevision: string | null) {
+  return [c.provider,c.endpoint,c.model,c.upstream ?? null,
+    c.provider === "a2a" ? c.skillId ?? null : null,c.provider === "a2a" ? c.tenant ?? null : null,peerRevision];
 }
 
 export class ModelConnections {
@@ -360,27 +364,142 @@ export class ModelConnections {
       start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
     return modelCatalog(c,body);
   }
-  approve(project: string, runId: string, refs: string[], consent: unknown) {
-    const external = refs.map(ref => this.resolve(project, ref)).filter(c => !c.local);
-    if (!external.length && consent === undefined) return;
+  private lockLaunchBindings(project: string, bindings: Connection[]) {
+    if (this.db.dialect !== "postgresql") return;
+    // Same order as restore and dispatch. A revision may change while a
+    // registration lock is pending. Never silently resolve the new version.
+    const peers = bindings.filter(c => c.provider === "a2a").map(c => c.model);
+    // A writer can hold a connection while waiting for the project row
+    // to record its audit. Fail closed without waiting in the other order.
+    for (const id of [...new Set(peers)].sort()) {
+      if (!this.db.prepare(`SELECT id FROM a2a_remotes WHERE project_id=? AND id=?
+        AND enabled=1 FOR SHARE SKIP LOCKED`).get(project, id))
+        throw new ApprovalConflict("Не удалось закрепить регистрацию агента. Повторите просмотр");
+    }
+    const lock = this.db.prepare(`SELECT id FROM model_connections
+      WHERE project_id=? AND id=? AND revision=? FOR SHARE SKIP LOCKED`);
+    for (const c of bindings.sort((a, b) => a.id.localeCompare(b.id))) {
+      if (!lock.get(project, c.id, c.revision)) throw new ApprovalConflict("Не удалось закрепить версию подключения. Повторите просмотр");
+    }
+  }
+
+  private launchTargets(project: string, agents: ModelSource[], consent: unknown,
+    mode: "preview" | "confirm" | "programmatic"): LaunchTargets | null {
+    const reviewed = mode !== "programmatic";
+    const bindings = new Map<string, Connection>();
+    const remote = agents.flatMap(agent => {
+      const c = bindings.get(agent.model) ?? this.resolve(project, agent.model);
+      bindings.set(agent.model, c);
+      return c.local ? [] : [{agent, c}];
+    });
+    if (!remote.length && consent === undefined && !reviewed) return null;
+    if (mode === "confirm") this.lockLaunchBindings(project, [...bindings.values()]);
     const policy = this.transferPolicy(project);
-    const targets = [...new Set(external.map(c => approvedReference(policy,pinned(c))))];
+    const targets = [...new Set(remote.map(({c}) => approvedReference(policy, pinned(c))))];
     if (!Array.isArray(consent) || !consent.length)
       throw new Error("Для внешней модели подтвердите публичность контекста запуска и укажите версии подключений");
-    if (targets.length !== consent.length || !targets.every(target => consent.includes(target)))
-      throw new Error("Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.");
-    this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)").run(project,runId,JSON.stringify(targets));
+    if (targets.length !== consent.length || !targets.every(target => consent.includes(target))) {
+      const message = "Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.";
+      throw reviewed ? new ApprovalConflict(message) : new Error(message);
+    }
+    const external = remote.map(({agent, c}) => ({
+      agent, c, reference: approvedReference(policy, pinned(c)),
+      peer: c.provider === "a2a" ? requireA2AAgent(this.store, project, c).updatedAt : null,
+    }));
+    return {targets, external, policyRevision: policy.revision};
+  }
+
+  private checkedLaunch(project: string, input: string, process: LaunchProcess, who: LaunchActor,
+    launch: LaunchTargets): LaunchReview {
+    if (!who.actor || !launch.external.length) throw new ApprovalConflict("Нет данных для внешней передачи");
+    const blocked = () => new ApprovalConflict("Данные запуска запрещено передавать внешней модели");
+    const tooLarge = () => new ApprovalConflict("Слишком много данных для проверки. Сократите задание или цепочку.");
+    const checked = new Set<string>();
+    let bytes = 0;
+    const recipients = launch.external.map(({agent, c, reference}) => {
+      const item = {agentId:agent.id, agentName:agent.name ?? agent.id, systemPrompt:agent.systemPrompt,
+        reference, recipient:c.recipient, endpoint:c.endpoint, provider:c.provider, model:c.model};
+      bytes += Buffer.byteLength(JSON.stringify(item));
+      if (bytes > launchReviewLimit) throw tooLarge();
+      const source = JSON.stringify([agent.id, reference, agent.systemPrompt]);
+      if (!checked.has(source)) {
+        const messages = externalMessages(agent.systemPrompt, input, []);
+        const key = this.keyFor(project, c);
+        if (detectDataCategories(messages).length || (key && messages.some(message => message.content.includes(key)))) throw blocked();
+        checked.add(source);
+      }
+      return item;
+    });
+    const reviewId = createHash("sha256").update(JSON.stringify(["model-launch-actor-v1", who.actor,
+      who.requestSha256, launch.external.map(({c, peer}) => destination(c, peer))])).digest("hex");
+    const content = {projectId:project, processId:process?.processId ?? null, version:process?.version ?? null,
+      policyRevision:launch.policyRevision, input, recipients, requestSha256:who.requestSha256, reviewId};
+    const reviewSha256 = createHash("sha256").update(launchReviewContent(content)).digest("hex");
+    const review = {...content, reviewSha256};
+    if (Buffer.byteLength(JSON.stringify(review)) > launchReviewLimit) throw tooLarge();
+    return review;
+  }
+
+  reviewLaunch(project: string, agents: ModelSource[], consent: unknown, input: string, process: LaunchProcess, who: LaunchActor) {
+    const launch = this.launchTargets(project, agents, consent, "preview");
+    if (!launch) throw new ApprovalConflict("Нет получателя для проверки");
+    return this.checkedLaunch(project, input, process, who, launch);
+  }
+
+  approve(project: string, runId: string, agents: ModelSource[], consent: unknown, input: string,
+    confirmation?: LaunchConfirmation, process: LaunchProcess = null) {
+    const launch = this.launchTargets(project, agents, consent, confirmation ? "confirm" : "programmatic");
+    if (!launch) return new Set<string>();
+    // Use the same resolved connections and registrations for the preview
+    // comparison and the immutable sources stored with this run.
+    if (confirmation && this.checkedLaunch(project, input, process, confirmation, launch).reviewSha256 !== confirmation.reviewSha256)
+      throw new ApprovalConflict("Данные запуска изменились. Сверьте их и подтвердите передачу заново.");
+    const {targets, external} = launch;
+    const sources = [...new Set(external.map(({agent, c, reference, peer}) =>
+      sourceDigest(project, runId, input, agent, targets, reference, destination(c, peer))))];
+    this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)")
+      .run(project, runId, JSON.stringify({version:2, targets, sources}));
+    return new Set(external.map(({agent}) => agent.id));
+  }
+
+  reviewStage(project: string, runId: string, stageId: string, actor: string, agent: ModelSource, input: string,
+    history: ModelHistory, positions: number[], form: unknown) {
+    const c = this.resolve(project,agent.model);
+    if (c.local || pinned(c)!==agent.model) throw new ApprovalConflict("Получатель этапа изменился");
+    const policy = this.transferPolicy(project);
+    const target = approvedReference(policy,pinned(c));
+    const peer = c.provider === "a2a" ? requireA2AAgent(this.store,project,c) : null;
+    const row = this.db.prepare(`SELECT r.input,a.targets_json FROM runs r
+      JOIN model_approvals a ON r.id=a.run_id AND r.project_id=a.project_id WHERE r.id=? AND r.project_id=?`).get(runId,project);
+    const approved = readApproval(row?.targets_json,target,policy.revision);
+    if (!approved || typeof row?.input!=="string") throw new ApprovalConflict("Нет согласия на исходные данные");
+    const source = sourceDigest(project,runId,row.input,agent,approved.targets,target,destination(c,peer?.updatedAt ?? null));
+    if (!approved.sources.includes(source)) throw new ApprovalConflict("Изменились условия запуска");
+    const messages = externalMessages(agent.systemPrompt,input,history);
+    const key = this.keyFor(project,c);
+    if (detectDataCategories(messages).length || (key && messages.some(message=>message.content.includes(key))))
+      throw new ApprovalConflict("Данные этапа запрещено передавать внешней модели");
+    const grant = {sha256:modelGrantDigest(source,stageId,input,history),positions};
+    const context = contextSha256(messages);
+    const content = {projectId:project,runId,stageId,recipient:c.recipient,endpoint:c.endpoint,provider:c.provider,
+      model:c.model,reference:target,policyRevision:policy.revision,historyCount:history.length,
+      messages,contextSha256:context,reviewId:modelReviewDigest(actor,grant,context,form)};
+    const reviewSha256 = createHash("sha256").update(modelReviewContent(content)).digest("hex");
+    return {grant,review:{...content,reviewSha256}};
   }
   private authorize(project: string, lease: LeasePayload, c: Connection, guard?: DispatchGuard) {
     const recipient = pinned(c);
     this.resolve(project,recipient);
     // Read the lease, recipient approval and dispatch record in one snapshot.
     const active = this.db.prepare(`SELECT policy.*, s.agent_snapshot_json, s.lease_expires_at, COALESCE(s.stage_input,r.input) AS input,
+        r.input AS source_input, s.agent_id, s.worker_snapshot_json, pi.id AS process_instance,
+        s.activity_json, s.stage_input,
         a.targets_json, m.context_sha256, m.charged_micros, p.updated_at AS peer_revision
       FROM stages s JOIN runs r ON r.id=s.run_id
       JOIN projects policy ON policy.id=r.project_id
       JOIN model_connections c ON c.id=? AND c.project_id=r.project_id AND c.revision=? AND c.enabled=1
       LEFT JOIN a2a_remotes p ON p.id=? AND p.project_id=r.project_id AND p.enabled=1
+      LEFT JOIN process_instances pi ON pi.run_id=r.id
       LEFT JOIN model_approvals a ON a.run_id=r.id AND a.project_id=r.project_id
       LEFT JOIN model_calls m ON m.id=s.lease_id AND m.stage_id=s.id AND m.run_id=r.id AND m.project_id=r.project_id
         AND m.connection_id=c.id AND m.revision=c.revision AND m.status='reserved'
@@ -394,13 +513,33 @@ export class ModelConnections {
     catch { throw new Error("Контекст этапа изменился"); }
     if (agent?.model !== recipient || agent.runtime !== "single" || agent.id !== lease.agent.id || agent.systemPrompt !== lease.agent.systemPrompt
         || active.input !== lease.run.input) throw new Error("Контекст этапа изменился");
+    const peerRevision = typeof active.peer_revision === "string" ? active.peer_revision : null;
     if (!c.local) {
       const policy = decodeModelPolicy(active);
-      if (!approvedTargets(active.targets_json, approvedReference(policy,recipient),policy.revision))
-        throw new Error("Нет разрешения на внешнюю передачу");
+      const target = approvedReference(policy,recipient);
+      const granted = readApproval(active.targets_json,target,policy.revision);
+      if (!granted || typeof active.source_input !== "string" || active.agent_id !== agent.id)
+        throw new Error("Нет разрешения на внешнюю передачу этих данных");
+      const source = sourceDigest(project,lease.run.id,active.source_input,agent,granted.targets,target,destination(c,peerRevision));
+      if (!granted.sources.includes(source)) throw new Error("Нет разрешения на внешнюю передачу этих данных");
+      let worker, activity;
+      try {
+        worker = JSON.parse(String(active.worker_snapshot_json));
+        activity = JSON.parse(String(active.activity_json ?? "{}"));
+      }
+      catch { throw new Error("Контекст этапа изменился"); }
+      // A process can supply input from a form, sanitization or a branch.
+      // A sequential run always uses the original task with its history.
+      const inputMatches = active.process_instance
+        ? activity?.modelInputSha256 === modelStageInput(lease.stage.id,typeof active.stage_input === "string" ? active.stage_input : null)
+        : active.input === active.source_input;
+      if (!inputMatches || worker?.modelContextSha256 !== modelLeaseContext(lease.leaseId,lease.run.input,lease.context))
+        throw new Error("Контекст этапа изменился");
+      if ((activity?.modelReviewRequired || lease.context.length || active.input !== active.source_input)
+          && activity?.modelGrant?.sha256 !== modelGrantDigest(source,lease.stage.id,lease.run.input,lease.context))
+        throw new Error("Не подтверждена передача данных этапа внешней модели");
     }
     const approval = c.local ? null : String(active.targets_json);
-    const peerRevision = typeof active.peer_revision === "string" ? active.peer_revision : null;
     if (c.provider === "a2a" && (!peerRevision || guard && peerRevision !== guard.peerRevision))
       throw new Error("Подключение A2A изменилось");
     if (guard && (guard.approval !== approval || guard.context !== active.context_sha256
@@ -470,12 +609,12 @@ export class ModelConnections {
     const c = this.resolve(project,lease.agent.model!);
     if (pinned(c)!==lease.agent.model || lease.agent.runtime!=="single" || lease.knowledge.groups.length || lease.mcpTools.length || lease.dataPolicy)
       throw new Error("Серверная модель поддерживает только закреплённый текстовый шаг без RAG и инструментов");
-    const messages: PreparedMessage[] = [
+    const messages: PreparedMessage[] = c.local ? [
       { role:"system",content:lease.agent.systemPrompt },
       { role:"user",content:[...(lease.knowledge.memoryLimited ? ["Передана только часть доступной памяти. Не делай выводов об остальных записях."] : []),
         ...lease.knowledge.memory.map(entry=>"Память: "+entry.content),
         ...lease.context.map(entry=>entry.agentName+": "+entry.output),lease.run.input].join("\n\n") }
-    ];
+    ] : externalMessages(lease.agent.systemPrompt,lease.run.input,lease.context);
     if (!c.local && (lease.knowledge.memoryLimited || lease.knowledge.memory.length || detectDataCategories(messages).length))
       throw new Error("Контекст содержит память или защищённые данные. Внешняя передача запрещена");
     const key = this.keyFor(project,c);

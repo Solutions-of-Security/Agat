@@ -402,7 +402,7 @@ test("archiving keeps the original consent, manifest, assignments and the final 
   const manifest = store.getRunTrace(runId)!.manifest;
   assert.ok(JSON.stringify(manifest).includes(pin));
   const consent = () => store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(runId)?.targets_json;
-  assert.deepEqual(JSON.parse(String(consent())),[pin]);
+  assert.deepEqual(JSON.parse(String(consent())).targets,[pin]);
   const id = randomUUID(), createdAt = new Date().toISOString();
   store.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,
     context_sha256,status,charged_micros,details_json,created_at)
@@ -453,7 +453,7 @@ test("archiving keeps the original consent, manifest, assignments and the final 
   assert.throws(()=>store.createRun(request));
   assert.equal(registry.resolve("default",model.reference).revision,3);
   assert.deepEqual(store.getRunTrace(runId)!.manifest,manifest);
-  assert.deepEqual(JSON.parse(String(consent())),[pin]);
+  assert.deepEqual(JSON.parse(String(consent())).targets,[pin]);
   assert.ok(store.createRun({...request,publicModelContext:[model.reference+":3"]}).id);
   const events = registry.summary("default").audit.filter(row=>["retire","restore"].includes(String(row.action)));
   assert.deepEqual(events.map(row=>[row.action,row.actor,row.revision]).sort(),[["restore","restorer",3],["retire","owner",2]]);

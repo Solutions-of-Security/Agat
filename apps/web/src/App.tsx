@@ -25,6 +25,7 @@ import { retainResultMarkers } from "./runProgress";
 import { RunsPage } from "./components/RunsPage";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
+import { connectionIsCurrent } from "./lib/connectionDirectory";
 import { api, ApiError, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
 import { activeProjectId, expireLocalSession, localSessionAuthenticated, logout, setActiveProjectId } from "./lib/auth";
 import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
@@ -101,7 +102,9 @@ export default function App() {
   const [startingProcess, setStartingProcess] = useState<{
     id: string; publishedVersion: number; projectId: string; openResult: boolean;
   } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const [pendingDecision, setPendingDecision] = useState<{current: () => boolean} | null>(null);
+  const busy = working || pendingDecision?.current() === true;
   const [error, setError] = useState<string | null>(null);
   const [runFormError, setRunFormError] = useState<string | null>(null);
   const [agentFormError, setAgentFormError] = useState<string | null>(null);
@@ -742,7 +745,8 @@ export default function App() {
   }
 
   async function decideApproval(approval: Approval, decision: ApprovalDecisionInput): Promise<ApprovalDecisionResult> {
-    setBusy(true);
+    const current = connectionIsCurrent();
+    setPendingDecision({current});
     try {
       let result: ApprovalDecisionResult = "recorded";
       if (approval.kind === "mcp_tool") {
@@ -750,13 +754,14 @@ export default function App() {
         if (response.status === "waiting_approval") result = "waiting_approval";
         if (decision.decision === "approve" && response.status === "rejected") result = "blocked";
       } else await api.decideApproval(approval.stageId, decision);
-      await refresh();
+      if (current()) await refresh(AbortSignal.timeout(15_000));
       return result;
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
+      if (current() && decision.modelConfirmation) await refresh(AbortSignal.timeout(15_000));
+      else if (current()) setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
       throw requestError;
     } finally {
-      setBusy(false);
+      setPendingDecision(pending => pending?.current === current ? null : pending);
     }
   }
 

@@ -22,6 +22,7 @@ import { currentLocalIdentity, identityAudit } from "./local-identity-context.js
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
 import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
+import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -809,6 +810,20 @@ function parseAgentSnapshot(value: unknown): AgentExecutionSnapshot | null {
   } catch {
     return null;
   }
+}
+
+const effectiveAgentSelect = `
+      SELECT a.*,
+        CASE WHEN pr.id IS NOT NULL THEN pv.content ELSE a.system_prompt END AS effective_system_prompt,
+        CASE WHEN pr.id IS NOT NULL THEN pr.active_model ELSE a.model END AS effective_model,
+        pr.id AS registry_prompt_id,
+        pr.active_version AS registry_prompt_version
+      FROM agents a
+      LEFT JOIN prompt_registry pr ON pr.project_id = ? AND pr.agent_id = a.id
+      LEFT JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version`;
+
+function applyActivePrompt(row: Row): Row {
+  return {...row, system_prompt: row.effective_system_prompt ?? row.system_prompt ?? "", model: row.effective_model ?? null};
 }
 
 function processAgentForNode(agent: Row, node: ProcessGraphNode): Row {
@@ -12744,7 +12759,7 @@ export class AgatStore {
     if (!this.temporalProcesses) throw new Error("Расписания процессов требуют включённого Temporal runtime");
     const project = this.requireProject(projectId);
     const requestSha256 = sha256Text(canonicalJson({ processId, input }));
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // SQLite serializes writers with BEGIN IMMEDIATE. The project lock gives
       // concurrent PostgreSQL coordinators the same check/create/record boundary.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
@@ -12784,7 +12799,7 @@ export class AgatStore {
     if (!this.temporalProcesses) throw new Error("Расписания процессов требуют включённого Temporal runtime");
     const project = this.requireProject(projectId);
     const requestSha256 = sha256Text(canonicalJson({ processId, input }));
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // Share the creation lock. A request whose HTTP handler arrives after
       // cancellation must observe the durable intent before creating a run.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
@@ -12850,28 +12865,122 @@ export class AgatStore {
     return result;
   }
 
+  private lockLaunchProject(project: string) {
+    // Wait for any editor or prompt promotion before loading instructions.
+    // Queue placement later takes the same lock. SQLite serializes writers.
+    if (this.db.dialect === "postgresql" &&
+        !this.db.prepare("SELECT id FROM projects WHERE id=? FOR UPDATE").get(project)) {
+      throw new ApprovalConflict("Проект больше недоступен");
+    }
+  }
+
+  private validateLaunchDestination(input: CreateRunInput | StartProcessInput) {
+    if (normalizeResultDestination(input.resultDestination) === "artifacts") normalizeArtifactPath(input.artifactPath);
+  }
+
+  private validateReviewedProcess(graph: ProcessGraph, input: StartProcessInput) {
+    this.validateLaunchDestination(input);
+    if (input.startMode !== undefined && input.startMode !== "queue" && input.startMode !== "now")
+      throw new Error("startMode должен быть queue или now");
+    if (!graph.dataPolicy && (input.inputIsPublic !== undefined || input.dataCategories !== undefined))
+      throw new Error("Поля inputIsPublic и dataCategories требуют опубликованной версии с политикой sensitive-v1");
+    const start = input.startNodeId;
+    if (start !== undefined && (typeof start !== "string" || !graph.nodes.some(node => node.id === start.trim())))
+      throw new Error("Выбранный стартовый шаг отсутствует в опубликованной версии");
+    if (input.startNodeId && graph.allowPartialStart === false) throw new Error("Процесс требует полного запуска");
+  }
+
+  private launchAgents(project: string) {
+    // Listing agents may initialize the registry. A preview must only read it.
+    const rows = this.db.prepare(`${effectiveAgentSelect} WHERE a.is_builtin = 1 OR a.project_id = ?`)
+      .all(project, project) as Row[];
+    return new Map(rows.map(row => [String(row.id), applyActivePrompt(row)]));
+  }
+
+  private processModelSources(graph: ProcessGraph, project: string, knowledgeCollectionIds: string[]) {
+    const agents = this.launchAgents(project);
+    const providerTargets = graph.nodes.flatMap(node => {
+      if (node.type !== "agent" && node.type !== "data_classification") return [];
+      const row = agents.get(node.config.agentId ?? "");
+      if (!row || !isBinding(row.model)) return [];
+      if (node.config.outputContract) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+      return [{id:String(row.id), name:String(row.name), systemPrompt:String(row.system_prompt), model:row.model}];
+    });
+    if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
+      throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
+    return providerTargets;
+  }
+
+  private processLaunchInput(graph: ProcessGraph, input: StartProcessInput, options: {
+    files?: PreparedSanitizationFiles; formFiles?: PreparedFormFiles; replayOfInstanceId?: string | null;
+  }) {
+    if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
+    let processInput = input.input.trim();
+    if (!processInput) throw new Error("Входные данные процесса обязательны");
+    if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
+    checkStoredText(processInput, "Входные данные процесса");
+    if (options.files) {
+      const sanitizer = fileSanitizationNode(graph);
+      if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
+        || options.files.inputSha256 !== fileInputSha256(processInput)
+        || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
+        throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
+      }
+    }
+    const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
+    const inputContract = startConfig?.inputContract;
+    if (options.formFiles && !startConfig?.inputForm) throw new Error("Версия не принимает файлы формы");
+    if (startConfig?.inputForm !== undefined) {
+      if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без отдельных вложений");
+      processInput = processStartFormInput(startConfig.inputForm, processInput,
+        options.replayOfInstanceId ? "stored" : options.formFiles);
+    }
+    const inputReceipt = inputContract === undefined ? null : (() => {
+      const contract = normalizeBusinessInputContract(inputContract);
+      if (input.startNodeId) throw new BusinessInputValidationError("partial_start_not_allowed");
+      return validateBusinessReportInput(processInput, contract);
+    })();
+    return {processInput, inputReceipt, startConfig};
+  }
+
+  reviewProcessLaunch(processId: string, version: number, input: StartProcessInput, projectId: string, who: LaunchActor,
+    files?: PreparedSanitizationFiles, formFiles?: PreparedFormFiles) {
+    const project = this.requireProject(projectId);
+    const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
+    if (!graph || version < 1) throw new ApprovalConflict("Опубликованная версия процесса недоступна");
+    this.validateReviewedProcess(graph, input);
+    const collections = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph.requiredKnowledgeCollectionIds);
+    const agents = this.processModelSources(graph, project, collections);
+    const {processInput} = this.processLaunchInput(graph, input, {files, formFiles});
+    return this.modelConnections.reviewLaunch(project, agents, input.publicModelContext, processInput, {processId, version}, who);
+  }
+
   startProcess(
     processId: string, input: StartProcessInput, projectId = "default", context?: ScenarioPreflightContext,
     files?: PreparedSanitizationFiles, formFiles?: PreparedFormFiles,
+    confirmation?: LaunchConfirmation,
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
     const processInput = typeof input.input === "string" ? input.input.trim() : "";
     if (!processInput) throw new Error("Входные данные процесса обязательны");
     if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
     if (input.startMode !== undefined && input.startMode !== "queue" && input.startMode !== "now") throw new Error("startMode должен быть queue или now");
-    return this.transaction(() => {
+    const write = () => {
+      if (confirmation) this.lockLaunchProject(project);
       const process = this.getProcess(processId, project);
       if (!process) return null;
       const version = input.version === undefined ? Number(process.publishedVersion) : input.version;
       const graph = this.getProcessVersion(processId, version, project)?.graph as ProcessGraph | undefined;
+      if (confirmation && graph) this.validateReviewedProcess(graph, input);
       if (graph?.allowPartialStart === false && input.startNodeId) throw new Error(graph.dataPolicy ? "Нельзя пропустить классификацию данных. Запустите процесс со стартового шага." : "Этот процесс требует полного прохождения с согласованием. Запустите его со стартового шага.");
       const knowledgeCollectionIds = normalizeKnowledgeCollectionIds(input.knowledgeCollectionIds ?? graph?.requiredKnowledgeCollectionIds);
       const preflight = this.preflightProcessWrite(processId, version, project, knowledgeCollectionIds, context);
       if (!preflight.queueable || (input.startMode === "now" && !preflight.runnableNow)) throw new ScenarioPreflightError(preflight);
-      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files, formFiles });
+      const instance = this.startProcessLocked(processId, { ...input, input: processInput }, project, { knowledgeCollectionIds, version, files, formFiles, confirmation });
       if (instance && !input.startNodeId) this.addEvent(String(instance.runId), null, null, "info", "process.scenario.started", "Начата проверка сценария", { fingerprint: preflight.fingerprint, processId, version, runtime: instance.runtime });
       return instance;
-    });
+    };
+    return confirmation ? this.guardedWrite(write, "read_committed") : this.transaction(write);
   }
 
   private startProcessLocked(
@@ -12888,13 +12997,9 @@ export class AgatStore {
       parentRunId?: string;
       files?: PreparedSanitizationFiles;
       formFiles?: PreparedFormFiles;
+      confirmation?: LaunchConfirmation;
     },
   ): Record<string, unknown> | null {
-      if (typeof input.input !== "string") throw new Error("Входные данные процесса должны быть строкой");
-      let processInput = input.input.trim();
-      if (!processInput) throw new Error("Входные данные процесса обязательны");
-      if (processInput.length > 100_000) throw new Error("Входные данные процесса: максимум 100000 символов");
-      checkStoredText(processInput, "Входные данные процесса");
       const knowledgeCollectionIds = options.knowledgeCollectionIds;
       const process = this.db.prepare("SELECT * FROM processes WHERE id = ? AND project_id = ?").get(processId, project) as Row | undefined;
       if (!process) return null;
@@ -12918,14 +13023,7 @@ export class AgatStore {
       }
       // Check before child insertion. A nested rejection must commit the already
       // completed parent step without creating an orphan run.
-      const providerTargets = graph.nodes.flatMap(node => {
-        if (node.type !== "agent" && node.type !== "data_classification") return [];
-        const model = this.effectiveAgentRow(node.config.agentId ?? "", project)?.model;
-        if (node.config.outputContract && isBinding(model)) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
-        return isBinding(model) ? [model] : [];
-      });
-      if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
-        throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
+      const providerTargets = this.processModelSources(graph, project, knowledgeCollectionIds);
       let protectedTarget: AgentExecutionSnapshot | undefined;
       if (graph.dataPolicy) {
         if (!this.getDataPolicySettings().enabled) throw new Error("Новые защищённые запуски приостановлены");
@@ -12946,27 +13044,7 @@ export class AgatStore {
         }
         if (!protectedTarget) throw new Error("У защищённого процесса нет модели ответа");
       }
-      if (options.files) {
-        const sanitizer = fileSanitizationNode(graph);
-        if (input.startNodeId || !sanitizer || options.files.nodeId !== sanitizer.id
-          || options.files.inputSha256 !== fileInputSha256(processInput)
-          || options.files.settingsSha256 !== fileSettingsSha256(sanitizer.config.sanitization)) {
-          throw new Error("Подготовленные файлы не соответствуют входу или настройкам процесса");
-        }
-      }
-      const startConfig = graph.nodes.find((node) => node.type === "start")?.config;
-      const inputContract = startConfig?.inputContract;
-      if (options.formFiles && !startConfig?.inputForm) throw new Error("Версия не принимает файлы формы");
-      if (startConfig?.inputForm !== undefined) {
-        if (input.startNodeId || options.files) throw new Error("Эта версия требует полного запуска по форме без отдельных вложений");
-        processInput = processStartFormInput(startConfig.inputForm, processInput,
-          options.replayOfInstanceId ? "stored" : options.formFiles);
-      }
-      const inputReceipt = inputContract === undefined ? null : (() => {
-        const contract = normalizeBusinessInputContract(inputContract);
-        if (input.startNodeId) throw new BusinessInputValidationError("partial_start_not_allowed");
-        return validateBusinessReportInput(processInput, contract);
-      })();
+      const {processInput, inputReceipt, startConfig} = this.processLaunchInput(graph, input, options);
       const runId = randomUUID();
       const instanceId = randomUUID();
       const timestamp = nowIso();
@@ -13007,7 +13085,8 @@ export class AgatStore {
           runTrace.spanId,
         );
       this.runIdentityGuard?.bindRun(runId, project, options.parentRunId);
-      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext);
+      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext, processInput,
+        options.confirmation, {processId, version});
       this.db
         .prepare(`
           INSERT INTO process_instances(
@@ -13516,15 +13595,33 @@ export class AgatStore {
 
   temporalProcessCancel(instanceId: string, projectId: string): DurableProcessState | null {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       if (!this.cancelProcessInstance(instanceId, project, true)) return null;
       return this.durableProcessState(instanceId, project);
     });
   }
 
+  // After waiting for a report stage, the losing transaction must read the
+  // winner's committed status, including when the server defaults to a
+  // repeatable snapshot. Decisions and their audit stay in one transaction.
+  processDecisionWrite<T>(write: () => T): T {
+    return this.guardedWrite(write, "read_committed");
+  }
+
+  private lockReportStages(project: string, runId: string) {
+    if (!reportTaskOrigin(this, project, runId)) return false;
+    // Serial report decisions and cancellation wait for each other on
+    // the same stages, in the same order, before locking instance or tokens.
+    this.db.prepare(`
+      SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
+      ORDER BY id FOR UPDATE
+    `).all(runId);
+    return true;
+  }
+
   cancelProcessInstance(instanceId: string, projectId = "default", temporalOnly = false): boolean {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // Serial report workflows and a single enrolled agent take the
       // stage lock before the instance and tokens. External waits and
       // subprocesses can have a different order, so do not lock them here.
@@ -13532,11 +13629,7 @@ export class AgatStore {
       const candidate = pg && this.db.prepare(`SELECT pi.run_id FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id WHERE pi.id = ? AND p.project_id = ?
         ${temporalOnly ? "AND pi.runtime = 'temporal'" : ""}`).get(instanceId, project);
-      const report = candidate && reportTaskOrigin(this, project, String(candidate.run_id));
-      if (report) this.db.prepare(`
-        SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
-        ORDER BY id FOR UPDATE
-      `).all(String(candidate.run_id));
+      const report = candidate && this.lockReportStages(project, String(candidate.run_id));
       if (candidate && !report) this.db.prepare(`
         SELECT s.id FROM stages s JOIN stage_checkpoints cp ON cp.stage_id = s.id
         WHERE s.run_id = ? AND s.status IN ('queued', 'running') AND s.stage_kind = 'agent'
@@ -13613,12 +13706,9 @@ export class AgatStore {
     });
   }
 
-  createRun(
-    input: CreateRunInput,
-    projectId = "default",
-    traceparent: string | null = null,
-  ): { id: string; status: string } {
-    const project = this.requireProject(projectId);
+  private runLaunchInput(input: CreateRunInput, project: string) {
+    if (typeof input?.name !== "string" || typeof input.input !== "string" ||
+        (input.agentIds !== undefined && !Array.isArray(input.agentIds))) throw new Error("Проверьте данные запуска");
     const name = input.name.trim();
     const runInput = input.input.trim();
     if (!name || !runInput) throw new Error("Название и входные данные обязательны");
@@ -13631,8 +13721,41 @@ export class AgatStore {
     if (requestedAgentIds.some((id) => !knownAgents.has(id))) {
       throw new Error("Цепочка содержит неизвестного агента");
     }
-    const selectedAgentRows = new Map(this.effectiveAgentRows(project)
-      .map((row) => [String(row.id), row]));
+    const selectedAgentRows = this.launchAgents(project);
+    const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(project, input.knowledgeCollectionIds);
+    const refs = requestedAgentIds.flatMap(id => {
+      const row = selectedAgentRows.get(id);
+      return row && isBinding(row.model) ? [{id, name:String(row.name), systemPrompt:String(row.system_prompt), model:row.model}] : [];
+    });
+    if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
+    return {name, runInput, requestedAgentIds, selectedAgentRows, knowledgeCollectionIds, refs};
+  }
+
+  reviewRunLaunch(input: CreateRunInput, projectId: string, who: LaunchActor) {
+    const project = this.requireProject(projectId);
+    const {runInput, refs} = this.runLaunchInput(input, project);
+    this.validateLaunchDestination(input);
+    return this.modelConnections.reviewLaunch(project, refs, input.publicModelContext, runInput, null, who);
+  }
+
+  createRun(
+    input: CreateRunInput,
+    projectId = "default",
+    traceparent: string | null = null,
+    confirmation?: LaunchConfirmation,
+  ): { id: string; status: string } {
+    const project = this.requireProject(projectId);
+    if (!confirmation) return this.createPreparedRun(input, project, traceparent);
+    return this.guardedWrite(() => {
+      this.lockLaunchProject(project);
+      return this.createPreparedRun(input, project, traceparent, confirmation);
+    }, "read_committed");
+  }
+
+  private createPreparedRun(input: CreateRunInput, project: string, traceparent: string | null,
+    confirmation?: LaunchConfirmation): {id:string; status:string} {
+    this.ensurePromptRegistry(project);
+    const {name, runInput, requestedAgentIds, selectedAgentRows, knowledgeCollectionIds, refs} = this.runLaunchInput(input, project);
 
     const runId = randomUUID();
     const timestamp = nowIso();
@@ -13641,7 +13764,6 @@ export class AgatStore {
     const approvalRequired = input.approvalRequired ?? true;
     const resultDestination = normalizeResultDestination(input.resultDestination);
     const artifactPath = resultDestination === "artifacts" ? normalizeArtifactPath(input.artifactPath) : "";
-    const knowledgeCollectionIds = this.requireKnowledgeCollectionIds(project, input.knowledgeCollectionIds);
     const initiallyAwaitingApproval = approvalRequired && requestedAgentIds.length === 1;
     const initialRunStatus = initiallyAwaitingApproval ? "waiting_approval" : "queued";
     const runTrace = this.telemetry.startRun({ runId, projectId: project, traceparent });
@@ -13680,17 +13802,16 @@ export class AgatStore {
           );
 
         this.runIdentityGuard?.bindRun(runId, project);
-        const refs = requestedAgentIds.map(id => selectedAgentRows.get(id)?.model).filter(isBinding);
-        if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
-        this.modelConnections.approve(project,runId,refs,input.publicModelContext);
+        const external = this.modelConnections.approve(project, runId, refs, input.publicModelContext, runInput, confirmation);
         const insertStage = this.db.prepare(`
           INSERT INTO stages(
             id, run_id, agent_id, position, status, requires_approval,
-            agent_snapshot_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            agent_snapshot_json, activity_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         requestedAgentIds.forEach((agentId, index) => {
           const isLast = index === requestedAgentIds.length - 1;
+          const review = index > 0 && external.has(agentId);
           const agentRow = selectedAgentRows.get(agentId);
           if (!agentRow) throw new Error("Не удалось зафиксировать конфигурацию агента");
           insertStage.run(
@@ -13699,8 +13820,9 @@ export class AgatStore {
             agentId,
             index,
             index === 0 ? (initiallyAwaitingApproval ? "waiting_approval" : "queued") : "pending",
-            approvalRequired && isLast ? 1 : 0,
+            review || (approvalRequired && isLast) ? 1 : 0,
             JSON.stringify(this.captureAgentSnapshot(agentRow, "run_creation", project, timestamp)),
+            review ? JSON.stringify({modelReviewRequired:true}) : null,
             timestamp,
             timestamp,
           );
@@ -15104,7 +15226,12 @@ export class AgatStore {
       } : undefined;
       const leaseId = randomUUID();
       const context = this.checkpointContextRows(String(candidate.run_id), Number(candidate.position));
-      const contextSnapshot = this.agentContext(protectedState || sanitization ? [] : context);
+      // A parallel branch may finish after the operator has inspected the
+      // request. Never append its output to an already approved context.
+      const approvedPositions = (rawActivity.modelGrant as ModelGrant | undefined)?.positions;
+      const include = serverModel && Array.isArray(approvedPositions) ? new Set(approvedPositions) : null;
+      const contextSnapshot = this.agentContext(protectedState || sanitization ? []
+        : include ? context.filter(row=>include.has(Number(row.position))) : context);
       const timestamp = nowIso();
       let checkpoint: LeasePayload["checkpoint"];
       let team: TeamTerms | undefined;
@@ -15415,6 +15542,8 @@ export class AgatStore {
           nodeId,
           nodeName: String(node.name),
           workerVersion: workerVersion.slice(0, 80),
+          ...(serverModel ? {modelContextSha256:modelLeaseContext(leaseId,
+            typeof candidate.stage_input === "string" ? candidate.stage_input : String(candidate.run_input),contextSnapshot)} : {}),
           ...(intervention ? {intentRevision: intervention.state.revision} : {}),
           ...(checkpoint ? {checkpointRevision: checkpoint.revision} : {}),
           ...(checkpoint && checkpointWorker ? {checkpointWorker: {model: selectedModel ?? checkpointWorker.fallbackModel,
@@ -16195,9 +16324,59 @@ export class AgatStore {
     return result;
   }
 
-  decideApproval(stageId: string, approved: boolean, projectId = "default", formData?: unknown): string | null {
+  reviewModelStage(stageId: string, projectId: string, actor: string, formData?: unknown) {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.readSnapshot("Model approval", () => {
+      const stage = this.db.prepare(`SELECT s.*,r.input AS run_input FROM stages s JOIN runs r ON r.id=s.run_id
+        WHERE s.id=? AND s.stage_kind='agent' AND s.status='waiting_approval' AND r.project_id=?`).get(stageId,project);
+      if (!stage) throw new ApprovalConflict("Не найден ожидающий решения этап");
+      return this.prepareModelReview(stage,project,actor,formData).review;
+    });
+  }
+
+  private prepareModelReview(stage: Record<string,unknown>, project: string, actor: string, formData: unknown) {
+    const activity = parseJson<{modelReviewRequired?:boolean; modelInputSha256?:string; form?:ProcessApprovalForm}>(stage.activity_json,{});
+    const agent = parseAgentSnapshot(stage.agent_snapshot_json);
+    const runId = String(stage.run_id), stageId = String(stage.id);
+    const assigned = typeof stage.stage_input === "string" ? stage.stage_input : null;
+    if (!actor || !activity.modelReviewRequired || stage.stage_kind !== "agent" || !agent || !isBinding(agent.model)
+        || agent.id !== stage.agent_id || agent.runtime !== "single"
+        || (!stage.process_node_id && assigned !== null && assigned !== stage.run_input)
+        || (stage.process_node_id && activity.modelInputSha256 !== modelStageInput(stageId,assigned)))
+      throw new ApprovalConflict("Проверьте данные ожидающего решения этапа");
+    const values = validateProcessFormData(activity.form,formData);
+    const base = assigned ?? String(stage.run_input);
+    const input = activity.form ? processFormOutput(base,values) : base;
+    const context = this.processSanitizationState(runId) ? [] : this.checkpointContextRows(runId,Number(stage.position));
+    return this.modelConnections.reviewStage(project,runId,stageId,actor,
+      {id:agent.id,systemPrompt:agent.systemPrompt,model:agent.model},input,
+      this.agentContext(context),context.map(row=>Number(row.position)),activity.form ? values : null);
+  }
+
+  decideApproval(stageId: string, approved: boolean, projectId = "default", formData?: unknown,
+    confirmation?: ModelConfirmation): string | null {
+    const project = this.requireProject(projectId);
+    return this.processDecisionWrite(() => {
+      if (this.stateStoreDriver === "postgresql") {
+        const candidate = this.db.prepare(`SELECT s.run_id FROM stages s JOIN runs r ON r.id=s.run_id
+          WHERE s.id=? AND s.status='waiting_approval' AND r.project_id=?`).get(stageId, project);
+        if (candidate) this.lockReportStages(project, String(candidate.run_id));
+        // Claims and completions lock a sibling stage before updating the
+        // run or process. Rejections can cancel all such siblings. Take only
+        // this run's active stages first, without waiting on another writer.
+        const guard = this.db.prepare(`WITH active AS MATERIALIZED (
+          SELECT s.id,s.status FROM stages s JOIN stages pending ON pending.run_id=s.run_id
+          JOIN runs r ON r.id=s.run_id
+          WHERE pending.id=? AND pending.status='waiting_approval' AND r.project_id=?
+            AND s.status IN ('pending','queued','running','waiting_approval','waiting_external')
+        ), held AS (
+          SELECT s.id FROM stages s JOIN active ON active.id=s.id AND active.status=s.status
+          ORDER BY s.id FOR UPDATE OF s SKIP LOCKED
+        )
+        SELECT (SELECT COUNT(*) FROM active) AS requested, (SELECT COUNT(*) FROM held) AS acquired`).get(stageId,project);
+        if (!guard || Number(guard.requested) !== Number(guard.acquired))
+          throw new ApprovalConflict("Состояние этапов обновляется. Повторите проверку");
+      }
       const stage = this.db
         .prepare(`
           SELECT s.*, r.input AS run_input FROM stages s JOIN runs r ON r.id = s.run_id
@@ -16206,18 +16385,37 @@ export class AgatStore {
         `)
         .get(stageId, project) as Row | undefined;
       if (!stage) throw new ApprovalConflict("Запрос подтверждения не найден");
-      const processInstance = this.db.prepare("SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?")
+      // A sibling's completion locks the instance before updating its run.
+      // Acquire the same lock here before either row is modified.
+      const processInstance = this.db.prepare(`SELECT id, graph_json, loop_counts_json FROM process_instances WHERE run_id = ?
+        ${this.stateStoreDriver === "postgresql" ? "FOR NO KEY UPDATE SKIP LOCKED" : ""}`)
         .get(String(stage.run_id)) as Row | undefined;
+      // Cancellation can already own the instance and need these stages.
+      // A skipped instance must not be treated as a plain sequential run.
+      if (!processInstance && this.stateStoreDriver === "postgresql"
+          && this.db.prepare("SELECT id FROM process_instances WHERE run_id=?").get(String(stage.run_id)))
+        throw new ApprovalConflict("Состояние процесса обновляется. Повторите проверку");
       const timestamp = nowIso();
       if (approved) {
-        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown }>(stage.activity_json, {});
+        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown; modelInputSha256?: string;
+          modelReviewRequired?: boolean; modelGrant?: ModelGrant }>(stage.activity_json, {});
+        if (activity.modelInputSha256 !== undefined
+            && activity.modelInputSha256 !== modelStageInput(stageId,typeof stage.stage_input === "string" ? stage.stage_input : null))
+          throw new ApprovalConflict("Входные данные этапа изменились");
         const values = validateProcessFormData(activity.form, formData);
         const output = activity.form
           ? processFormOutput(typeof stage.stage_input === "string" ? stage.stage_input : String(stage.run_input), values)
           : typeof stage.stage_input === "string" ? stage.stage_input : null;
-        if (activity.form) {
+        if (activity.modelReviewRequired || confirmation) {
+          if (!confirmation || !activity.modelReviewRequired) throw new ApprovalConflict("Сначала проверьте данные внешней передачи");
+          const {grant,review} = this.prepareModelReview(stage,project,confirmation.actor,formData);
+          if (review.reviewSha256 !== confirmation.reviewSha256) throw new ApprovalConflict("Данные передачи изменились. Повторите проверку");
+          activity.modelGrant = grant;
+        }
+        if (activity.form || activity.modelGrant) {
           this.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?")
-            .run(JSON.stringify({ ...activity, formData: values }), stageId);
+            .run(JSON.stringify({ ...activity, ...(activity.form ? {formData: values} : {}),
+              ...(activity.modelInputSha256 ? {modelInputSha256:modelStageInput(stageId,output)} : {}) }), stageId);
         }
         if (stage.stage_kind === "approval") {
           this.db.prepare(`
@@ -16358,7 +16556,6 @@ export class AgatStore {
           COUNT(*) AS total_runs,
           SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_runs,
           SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS active_runs,
-          SUM(CASE WHEN status = 'waiting_approval' THEN 1 ELSE 0 END) AS waiting_approvals,
           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_runs,
           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_runs
         FROM runs
@@ -16414,7 +16611,7 @@ export class AgatStore {
       counts: {
         queued: Number(runCounts.queued_runs),
         activeRuns: Number(runCounts.active_runs),
-        waitingApprovals: Number(runCounts.waiting_approvals) + mcpApprovals.length,
+        waitingApprovals: approvals.length + mcpApprovals.length,
         completedRuns: Number(runCounts.completed_runs),
         failedRuns: Number(runCounts.failed_runs),
         totalRuns: Number(runCounts.total_runs),
@@ -16439,9 +16636,10 @@ export class AgatStore {
       models,
       approvals: [
         ...approvals.map((row) => {
-          const activity = parseJson<{ form?: ProcessApprovalForm; mode?: string; message?: string }>(row.activity_json, {});
+          const activity = parseJson<{ form?: ProcessApprovalForm; mode?: string; message?: string; modelReviewRequired?:boolean }>(row.activity_json, {});
           return {
             kind: "stage",
+            ...(activity.modelReviewRequired ? { modelReviewRequired:true } : {}),
             expiresAt: null,
             stageId: row.stage_id,
             runId: row.run_id,
@@ -18885,21 +19083,10 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     this.ensurePromptRegistry(project);
     const rows = this.db.prepare(`
-      SELECT a.*,
-        CASE WHEN pr.id IS NOT NULL THEN pv.content ELSE a.system_prompt END AS effective_system_prompt,
-        CASE WHEN pr.id IS NOT NULL THEN pr.active_model ELSE a.model END AS effective_model,
-        pr.id AS registry_prompt_id,
-        pr.active_version AS registry_prompt_version
-      FROM agents a
-      LEFT JOIN prompt_registry pr ON pr.project_id = ? AND pr.agent_id = a.id
-      LEFT JOIN prompt_versions pv ON pv.prompt_id = pr.id AND pv.version = pr.active_version
+      ${effectiveAgentSelect}
       WHERE a.is_builtin = 1 OR a.project_id = ?
     `).all(project, project) as Row[];
-    return rows.map((row) => ({
-      ...row,
-      system_prompt: row.effective_system_prompt ?? row.system_prompt ?? "",
-      model: row.effective_model ?? null,
-    }));
+    return rows.map(applyActivePrompt);
   }
 
   private effectiveAgentRow(agentId: string, projectId: string): Row | null {
@@ -19757,15 +19944,17 @@ export class AgatStore {
         .position,
     );
     const timestamp = nowIso();
-    const requiresApproval = node.config.approvalRequired === true;
-    const status = requiresApproval ? "waiting_approval" : "queued";
     const stageId = randomUUID();
     const protectedRun = this.dataPolicies.get(runId);
+    let review = false;
     const effectiveAgent = processAgentForNode(agentRow, node);
     let snapshot: AgentExecutionSnapshot;
     try {
       snapshot = node.type === "agent" && protectedRun ? protectedRun.target
         : this.captureAgentSnapshot(effectiveAgent, "process_queue", projectId, timestamp);
+      if (isBinding(snapshot.model) && (position > 0 || lastOutput !== null || (node.config.approvalRequired && node.config.approvalForm))) {
+        review = !this.modelConnections.resolve(projectId,snapshot.model).local;
+      }
     } catch (error) {
       // A disabled model at the NEXT step must not roll back the previous
       // worker's completed output and schedule its side effects a second time.
@@ -19773,6 +19962,8 @@ export class AgatStore {
       this.failProcessInstance(instanceId, runId, `Подключение модели шага «${node.name}» недоступно. Проверьте версию и доступ.`);
       return;
     }
+    const requiresApproval = review || node.config.approvalRequired === true;
+    const status = requiresApproval ? "waiting_approval" : "queued";
     if (isBinding(snapshot.model) && (protectedRun || node.config.outputContract)) {
       this.failProcessInstance(instanceId, runId, protectedRun
         ? "Серверное подключение несовместимо с sensitive-v1" : SERVER_REPORT_CONSTRAINT);
@@ -19798,6 +19989,8 @@ export class AgatStore {
         JSON.stringify(snapshot),
         JSON.stringify({
           ...(protectedRun ? { dataPhase: node.type === "data_classification" ? "classify" : "answer" } : {}),
+          ...(isBinding(snapshot.model) ? { modelInputSha256:modelStageInput(stageId,lastOutput) } : {}),
+          ...(review ? {modelReviewRequired:true} : {}),
           ...(requiresApproval && node.config.approvalForm ? { form: node.config.approvalForm } : {}),
           ...(node.config.outputContract ? { businessOutputContract: businessOutputContractDescriptor(node.config.outputContract) } : {}),
           ...this.replayDecisionShadow(instanceId, runId, node, stageId, lastOutput),

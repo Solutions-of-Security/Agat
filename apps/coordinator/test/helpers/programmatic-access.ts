@@ -30,7 +30,7 @@ export const approvalGraph: ProcessGraph = {
     { id: "two", source: "approval", target: "end", branch: "default" }],
 };
 
-export async function programmaticFixture() {
+export async function programmaticFixture({modelEndpoint}: {modelEndpoint?:string} = {}) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const key = { ...publicKey.export({ format: "jwk" }), kid: "machine-access-test", alg: "RS256", use: "sig" };
   const jwks = http.createServer((_request, response) => {
@@ -38,7 +38,8 @@ export async function programmaticFixture() {
     response.end(JSON.stringify({ keys: [key] }));
   });
   const jwksUrl = await listen(jwks);
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "programmatic-test-only" });
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "programmatic-test-only",
+    ...(modelEndpoint ? {modelEndpoints:[modelEndpoint], modelCredentialsKey:"synthetic-programmatic-model-fixture"} : {}) });
   const config = { ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false,
     adminToken: "legacy-test-only", authMode: "oidc" as const, deploymentProfile: "lite" as const, oidcEnabled: true, oidcIssuer: "https://identity.example/realms/agat",
     oidcClientId: "agat-web", oidcJwksUrl: `${jwksUrl}/jwks`, mcpEnabled: false, a2aEnabled: false,

@@ -1,11 +1,16 @@
 import { activeProjectRevision, localSessionRevision } from "./auth";
 
-export function connectionContext(signal: AbortSignal) {
+export function connectionIsCurrent() {
   const project = activeProjectRevision();
   const session = localSessionRevision();
+  return () => project === activeProjectRevision() && session === localSessionRevision();
+}
+
+export function connectionContext(signal?: AbortSignal) {
+  const current = connectionIsCurrent();
   function checkContext() {
-    signal.throwIfAborted();
-    if (project !== activeProjectRevision() || session !== localSessionRevision())
+    signal?.throwIfAborted();
+    if (!current())
       throw new DOMException("Сменился проект или сеанс", "AbortError");
   }
   return checkContext;

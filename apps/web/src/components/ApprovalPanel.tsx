@@ -1,4 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError } from "../lib/api";
+import type { CheckedModelReview } from "../lib/modelReview";
+import { ModelReviewPanel } from "./ModelReviewPanel";
 
 import { formatApprovalDeadline, formatApprovalWait, previousAgentAnswers, type ApprovalInboxItem } from "../approvalInbox";
 import { approvalRequestRoute } from "../navigation";
@@ -65,6 +68,33 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
   const [reason, setReason] = useState("");
   const [rejecting, setRejecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [review, setReview] = useState<CheckedModelReview | null>(null);
+  const [checking, setChecking] = useState(false);
+  const reviewRequest = useRef<AbortController | null>(null);
+  const needsReview = item?.approval.kind === "stage" && item.approval.modelReviewRequired === true;
+
+  // A parallel stage can finish while the decision is open. Keep a preview
+  // through routine polling only while its visible sources are unchanged.
+  const stage = needsReview && item.status === "pending" ? item.approval : null;
+  const reviewSources = useMemo(() => {
+    if (!stage || stage.kind !== "stage") return null;
+    const target = run?.stages.find(s => s.id === stage.stageId);
+    const history = target && run?.stages.filter(s => s.position < target.position && s.status === "completed")
+      .map(s => [s.id, s.position, s.agent.name, s.output]);
+    return JSON.stringify([stage.input, stage.form, run?.input, target?.input, target?.agent, history]);
+  }, [stage, run]);
+
+  function clearReview() {
+    reviewRequest.current?.abort();
+    reviewRequest.current = null;
+    setReview(null);
+    setChecking(false);
+  }
+
+  useLayoutEffect(() => {
+    clearReview();
+    return () => { reviewRequest.current?.abort(); reviewRequest.current = null; };
+  }, [projectId, item?.id, item?.status, needsReview, canDecide, reviewSources]);
 
   useEffect(() => {
     setComment("");
@@ -73,7 +103,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
     setError(null);
     setFormValues({});
     setFieldErrors({});
-  }, [item?.id, item?.status]);
+  }, [projectId, item?.id, item?.status]);
 
   useEffect(() => {
     if (rejecting) {
@@ -106,8 +136,9 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
   const shareable = !resolved && (submittedDecision?.id !== item.id || submittedDecision.status === "waiting_approval");
   const answers = resolved ? [] : previousAgentAnswers(approval, run);
 
-  async function submit(decision: "approve" | "reject") {
-    if (!item || busy || submitting.current || submittedDecision?.id === item.id) return;
+  async function submit(decision: "approve" | "reject", confirm = false) {
+    if (!item || busy || checking || submitting.current || submittedDecision?.id === item.id || !canDecide || resolved) return;
+    if (confirm && (!review || !needsReview || rejecting)) return;
     if (decision === "reject" && !reason.trim()) {
       setError("Укажите причину отклонения");
       reasonRef.current?.focus();
@@ -121,7 +152,29 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
       window.requestAnimationFrame(() => decisionRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
       return;
     }
+    if (prepared && JSON.stringify(prepared.data).length > 100_000) {
+      setError("Сократите ответы. Общий размер формы с учётом разметки превышает 100 000 символов.");
+      return;
+    }
     setError(null);
+    if (decision === "approve" && needsReview && item.approval.kind === "stage" && !confirm) {
+      if (reviewRequest.current || review) return;
+      const controller = new AbortController();
+      reviewRequest.current = controller;
+      setChecking(true);
+      try {
+        const checked = await api.reviewModelStage(projectId, item.approval, prepared?.data, controller.signal);
+        if (reviewRequest.current === controller) setReview(checked);
+      } catch (error) {
+        if (reviewRequest.current !== controller) return;
+        clearReview();
+        setError(error instanceof ApiError && error.status === 409
+          ? error.message : "Не удалось сверить получателя и данные. Передача не разрешена. Проверьте права и повторите просмотр.");
+      } finally {
+        if (reviewRequest.current === controller) setChecking(false);
+      }
+      return;
+    }
     submitting.current = true;
     try {
       const result = await onDecision(item, {
@@ -129,10 +182,15 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
         ...(comment.trim() ? { comment: comment.trim() } : {}),
         ...(decision === "reject" ? { reason: reason.trim() } : {}),
         ...(prepared ? { formData: prepared.data } : {}),
+        ...(confirm && review ? {modelConfirmation:review.confirmation} : {}),
       });
       setSubmittedDecision({id: item.id, status: result !== "recorded" ? result : decision === "reject" ? "rejected" : "approved"});
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
+      if (confirm) {
+        clearReview();
+        setError(requestError instanceof ApiError && requestError.status === 409 ? requestError.message
+          : "Подтверждение не получено. Сверьте состояние этапа в очереди решений.");
+      } else setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить решение");
     } finally {
       submitting.current = false;
     }
@@ -239,13 +297,18 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
               : "Решение сохранено. Обновляем карточку…"}
         </div>
       ) : canDecide ? (
-        <form ref={decisionRef} className={`approval-decision${rejecting ? " is-rejecting" : ""}`} noValidate onSubmit={(event) => { event.preventDefault(); void submit(rejecting ? "reject" : "approve"); }}>
-          {approval.kind === "stage" && approval.form ? <ProcessFormFields form={approval.form} values={formValues} errors={fieldErrors} disabled={busy || rejecting} onChange={(values) => { setFormValues(values); setFieldErrors({}); setError(null); }} /> : null}
+        <form ref={decisionRef} className={`approval-decision${rejecting ? " is-rejecting" : ""}`} noValidate onSubmit={(event) => { event.preventDefault(); if (!review) void submit(rejecting ? "reject" : "approve"); }}>
+          {approval.kind === "stage" && approval.form ? <ProcessFormFields form={approval.form} values={formValues} errors={fieldErrors} disabled={busy || rejecting || checking || !!review} onChange={(values) => { setFormValues(values); setFieldErrors({}); setError(null); }} /> : null}
+          {needsReview && !rejecting && (review ? <>
+            <ModelReviewPanel data={review.data} />
+            <button type="button" className="button button--secondary model-review__edit" disabled={busy}
+              onClick={() => { clearReview(); setError(null); }}>{approval.kind === "stage" && approval.form ? "Изменить ответы" : "Вернуться к проверке"}</button>
+          </> : <p className="model-review__notice">Внешнему получателю нужны данные этапа. Сначала проверьте адрес и текст. Просмотр не запускает вызов.</p>)}
           <label htmlFor={commentId}>Комментарий к решению <span>необязательно</span></label>
           <textarea
             id={commentId}
             maxLength={1_000}
-            placeholder="Добавьте контекст для audit trail"
+            placeholder={needsReview ? "Для журнала решений. Получатель его не увидит." : "Добавьте контекст для журнала решений"}
             value={comment}
             onChange={(event) => setComment(event.target.value)}
           />
@@ -275,10 +338,19 @@ export function ApprovalPanel({ item, projectId, missingTarget, run, sources, ev
               </>
             ) : (
               <>
-                <button className="button button--secondary" type="button" disabled={busy} onClick={() => setRejecting(true)}>Отклонить</button>
-                <button className="button button--primary" type="submit" disabled={busy}>
+                <button className="button button--secondary" type="button" disabled={busy || checking}
+                  onClick={() => { clearReview(); setError(null); setRejecting(true); }}>Отклонить</button>
+                {needsReview ? review
+                  ? <button key="confirm" className="button button--primary" type="button" disabled={busy || !!submittedDecision}
+                      onClick={event => { if (event.detail<=1) void submit("approve",true); }}>
+                      {busy ? "Сохраняем…" : "Разрешить передачу"}
+                    </button>
+                  : <button key="preview" className="button button--primary" type="submit" disabled={busy || checking}>
+                      {checking ? "Проверяем…" : "Проверить передачу"}
+                    </button>
+                  : <button className="button button--primary" type="submit" disabled={busy}>
                   {busy ? "Сохраняем…" : approval.kind === "mcp_tool" ? "Разрешить вызов" : approval.mode === "input" ? "Передать данные и продолжить" : "Разрешить продолжение"}
-                </button>
+                </button>}
               </>
             )}
           </div>
