@@ -5,6 +5,7 @@ import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
 
 const kinds: Record<string, string> = {
+  "approval-requested": "Запрос согласования", "signal-waiting": "Ожидание сигнала",
   accepted: "Начало запуска", completed: "Ответ", cancelled: "Отмена", failed: "Ошибка запуска",
   status: "Состояние запуска", reset: "Новый диалог", help: "Справка", busy: "Запуск занят",
   blocked: "Запрос отклонён", late: "Опоздавшее сообщение", overflow: "История заполнена",
@@ -18,10 +19,12 @@ interface Props {
   id: string;
   channel: string;
   issues: number;
-  latest: string;
+  latest?: string;
+  runId?: string;
   revision: string;
   checkContext: () => void;
   onRefresh: () => void;
+  onAccessDenied?: () => void;
   onReplay?: (item: ChatDelivery) => void;
   refreshing: boolean;
 }
@@ -87,7 +90,7 @@ function ReplayButton({ item, channel, updating, onReplay, onInterrupted }: {
   </button>;
 }
 
-export function ChatDeliveries({ id, channel, issues, latest, revision, checkContext, onRefresh, onReplay, refreshing }: Props) {
+export function ChatDeliveries({ id, runId, channel, issues, latest, revision, checkContext, onRefresh, onAccessDenied, onReplay, refreshing }: Props) {
   const [navigation, navigate] = useState<Navigation>();
   const [loaded, setLoaded] = useState<Selection>();
   const pageIssues = useRef<{ navigation: Navigation; count: number } | null>(null);
@@ -123,8 +126,10 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
     const load = async () => {
       setReading(true);
       try {
-        const response = await api.chatDeliveries(id, navigation.filter, before, { signal, checkContext });
-        const result = await readDeliveryPage(response, id, navigation.filter, before, channel === "Telegram");
+        const target = runId ? { runId } : { conversationId: id };
+        const response = await api.chatDeliveries(target, navigation.filter, before, { signal, checkContext });
+        const result = await readDeliveryPage(response, id, navigation.filter, before, channel === "Telegram",
+          runId ? "subscription" : "conversation");
         checkContext();
         if (signal.aborted) return;
         setLoaded({ navigation, revision, page: result });
@@ -133,25 +138,34 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
         const previous = pageIssues.current;
         pageIssues.current = { navigation, count };
         if (previous?.navigation === navigation && previous.count !== count) onRefresh();
-        if (result.deliveries.some(item => ["pending", "sending", "retry"].includes(item.status))) {
-          timer = window.setTimeout(() => void load(), 2000);
-        }
+        const active = result.deliveries.some(item => ["pending", "sending", "retry"].includes(item.status));
+        // A run can enqueue a new action while its first page is still empty.
+        if (active || runId) timer = window.setTimeout(() => void load(), active ? 2000 : 5000);
       } catch (reason) {
+        if (!signal.aborted && onAccessDenied && reason instanceof ApiError && [403, 404].includes(reason.status)) {
+          onAccessDenied();
+          return;
+        }
         if (!signal.aborted) setLoaded({ navigation, revision, error: reason instanceof ApiError && reason.status === 409
           ? "Список изменился. Начните просмотр сначала." : "Не удалось проверить уведомления. Обновите список." });
       } finally { if (!signal.aborted) setReading(false); }
     };
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [id, channel, revision, navigation, before, checkContext, onRefresh]);
+  }, [id, runId, channel, revision, navigation, before, checkContext, onRefresh, onAccessDenied]);
 
   return <section className="chat-deliveries" aria-label="Доставка уведомлений">
-    <button type="button" className="chat-deliveries__toggle" aria-expanded={!!navigation} onClick={() =>
-      navigation ? navigate(undefined) : start(issues > 0 ? "attention" : "all")}>
+    <button type="button" className="chat-deliveries__toggle" aria-expanded={!!navigation} onClick={() => {
+      if (navigation) navigate(undefined);
+      else {
+        if (runId) onRefresh();
+        start(issues > 0 ? "attention" : "all");
+      }
+    }}>
       <Icon name="bell" size={18} />
       <span>Доставка · {channel}</span>
       <span className="chat-deliveries__summary">
-        <span>Последнее · {latest}</span>
+        {latest && <span>Последнее · {latest}</span>}
         {issues > 0 && <span className="chat-deliveries__issue">К проверке · {issues}</span>}
       </span>
       <Icon name={navigation ? "up" : "down"} size={16} />
@@ -173,12 +187,13 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
       <div ref={results} className="chat-deliveries__results" role="group" aria-label="Страница уведомлений" tabIndex={0} aria-busy={updating}>
         {!current && <p role="status">Загрузка уведомлений…</p>}
         {current?.error && <p role="alert" className="form-error">{current.error}</p>}
-        {page && (page.deliveries.length === 0 ? <p role="status">{filter === "attention"
-        ? "Нет уведомлений для проверки." : "Уведомлений нет."}</p> :
+        {page && (page.deliveries.length === 0 ? <p role="status">{before
+        ? "На этой странице больше нет уведомлений. Нажмите «Новее»."
+        : filter === "attention" ? "Нет уведомлений для проверки." : "Уведомлений нет."}</p> :
         <ul className="chat-deliveries__list" aria-label="Уведомления">
           {page.deliveries.map(item => <li key={item.eventId}>
             <div className="chat-deliveries__row">
-              <strong>{kinds[item.type] ?? "Уведомление"}{item.telegramPart && " · " + partTitle(item)}</strong>
+              <strong>{runId && item.type === "completed" ? "Завершение запуска" : kinds[item.type] ?? "Уведомление"}{item.telegramPart && " · " + partTitle(item)}</strong>
               <span className={needsReview(item.status) ? "chat-deliveries__issue" : ""}>{deliveryStates[item.status]}</span>
             </div>
             <div className="chat-deliveries__row">
@@ -188,7 +203,8 @@ export function ChatDeliveries({ id, channel, issues, latest, revision, checkCon
             {item.status === "retry" && <span>Следующая попытка с {timestamp.format(item.due)}</span>}
             <code>{item.eventId}</code>
             {item.invalidContent && <span className="chat-deliveries__issue">Запись повреждена. Повтор недоступен.</span>}
-            {onReplay && !item.invalidContent && needsReview(item.status) &&
+            {item.obsolete && <span>Событие потеряло актуальность. Повтор недоступен.</span>}
+            {onReplay && !item.invalidContent && !item.obsolete && needsReview(item.status) &&
               <ReplayButton key={item.deliveryVersion} updating={updating} item={item} channel={channel}
                 onReplay={onReplay} onInterrupted={setInterrupted} />}
           </li>)}

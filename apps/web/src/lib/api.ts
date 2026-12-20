@@ -510,6 +510,13 @@ async function submitLaunch<T>(processId: string | null, input: LaunchRequest, c
   return parseResponse<T>(response);
 }
 
+type DeliveryTarget = { conversationId: string } | { runId: string };
+
+function deliveryPath(target: DeliveryTarget) {
+  return "runId" in target ? `/chat/run-subscriptions/${encodeURIComponent(target.runId)}`
+    : `/chat/conversations/${encodeURIComponent(target.conversationId)}`;
+}
+
 export const api = {
   reviewLaunch,
   packReleaseSession,
@@ -521,16 +528,16 @@ export const api = {
     if (!response.ok) return parseResponse<never>(response);
     return response;
   },
-  chatDeliveries: async (id: string, filter: "all" | "attention", before: string | undefined, init: RequestOptions) => {
+  chatDeliveries: async (target: DeliveryTarget, filter: "all" | "attention", before: string | undefined, init: RequestOptions) => {
     const query = new URLSearchParams({ filter });
     if (before) query.set("before", before);
-    const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/deliveries?${query}`,
-      { ...init, method: "GET", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
+    const response = await authorizedFetch(`${deliveryPath(target)}/deliveries?${query}`,
+      { ...init, headers: sessionReadHeaders(), method: "GET", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
     if (!response.ok) return parseResponse<never>(response);
     return response;
   },
-  chatReplay: async (id: string, init: RequestOptions) => {
-    const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/replay`,
+  chatReplay: async (target: DeliveryTarget, init: RequestOptions) => {
+    const response = await authorizedFetch(`${deliveryPath(target)}/replay`,
       { ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
     if (!response.ok) return parseResponse<never>(response);
     return response;

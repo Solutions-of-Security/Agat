@@ -743,3 +743,152 @@ test("a replacement login cannot refresh the old tab's run subscription", async 
     expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions WHERE watch_run IS NOT NULL").get().n).toBe(0);
   }, /server responded with a status of 403/, false, "run-notice");
 });
+
+async function seedRunNotice(page, context, status = "unknown") {
+  const { box, store, worker, identities, chat, pump } = context;
+  const { modal, enable, disable } = await openRunSubscription(page, box);
+  await enable.click();
+  await expect(disable).toBeEnabled();
+  const subscription = store.db.prepare("SELECT * FROM chat_sessions WHERE watch_run IS NOT NULL").get();
+  // Use a file result for the withdrawal scenario. Ordinary chat runs default to history.
+  if (status === "dead-letter") store.db.prepare("UPDATE runs SET result_destination = 'artifacts' WHERE id = ?")
+    .run(subscription.watch_run);
+  const lease = store.leaseNext(worker.id);
+  expect(lease.run.id).toBe(subscription.watch_run);
+  store.completeLease(worker.id, lease.leaseId, "Готово.");
+  const sent = [];
+  const deliver = async result => {
+    const service = new ChatService(store, identities, chat, async (entry, verify, dispatch) => {
+      verify();
+      dispatch(() => sent.push(entry.event));
+      return { status: result };
+    });
+    try { await pump.call(service); } finally { service.stop(); }
+  };
+  await deliver(status);
+  expect(sent).toHaveLength(1);
+  const event = sent[0];
+  expect(event.subscriptionId).toBe(subscription.id);
+  expect(event.type).toBe("completed");
+  await modal.getByRole("button", { name: "Обновить", exact: true }).click();
+  const section = modal.getByRole("region", { name: "Доставка уведомлений" });
+  await section.getByRole("button", { name: /К проверке · 1/ }).click();
+  const row = section.getByRole("listitem").filter({ hasText: event.eventId });
+  const review = row.getByRole("button", { name: "Сверить и повторить" });
+  return { modal, section, row, review, deliver, event, sent };
+}
+
+test("run subscription journal confirms an uncertain event and repeats only that notification", async ({ page }, testInfo) => {
+  await withChat(page, async context => {
+    const { modal, section, row, review, deliver, event, sent } = await seedRunNotice(page, context);
+    const writes = [];
+    page.on("request", request => {
+      if (request.url().includes("/chat/run-subscriptions/") && request.url().endsWith("/replay")) {
+        writes.push(request.postDataJSON());
+      }
+    });
+    await expect(row).toContainText("Завершение запуска");
+    await expect(row).toContainText("Нет подтверждения");
+    await expect(review).toHaveAttribute("aria-disabled", "false");
+    await review.scrollIntoViewIfNeeded();
+    expect(await modal.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("run-notice-history.png"), animations: "disabled" });
+    await review.click();
+    const confirm = page.getByRole("dialog", { name: "Повторить доставку?" });
+    await expect(confirm).toContainText(event.eventId);
+    const accept = confirm.getByRole("button", { name: "Поставить в очередь" });
+    await expect(accept).toBeDisabled();
+    await confirm.getByRole("checkbox").check();
+    await accept.click();
+    await expect(modal.getByText(/Повтор поставлен в очередь/)).toBeVisible();
+    expect(writes).toEqual([{ eventId: event.eventId, subscriptionId: event.subscriptionId, deliveryVersion: expect.stringMatching(/^[0-9a-f]{64}$/),
+      confirmNotDelivered: true }]);
+    await expect(section).toContainText("Нет уведомлений для проверки.");
+    await section.getByRole("button", { name: "Все", exact: true }).click();
+    await expect(row).toContainText("Ожидает отправки");
+    await deliver("delivered");
+    await section.getByRole("button", { name: "Обновить уведомления" }).click();
+    await expect(row).toContainText("Доставлено");
+    await expect(row).toContainText("повторов вручную 1");
+    await expect(review).toHaveCount(0);
+    expect(sent).toEqual([event, event]);
+    expect(context.runs()).toBe(1);
+    expect(context.store.getRun(event.runId).status).toBe("completed");
+    const login = await page.context().request.post(new URL("/api/v1/auth/local/login", page.url()).href,
+      { data: { token: context.owner.token }, headers: { origin: new URL(page.url()).origin } });
+    expect(login.status()).toBe(200);
+    await section.getByRole("button", { name: "Обновить уведомления" }).click();
+    await expect(modal.getByRole("alert")).toContainText("Изменились права или сеанс");
+    await expect(section).toHaveCount(0);
+    await expect(modal).not.toContainText(event.eventId);
+    expect(writes).toHaveLength(1);
+  }, /server responded with a status of 403/, false, "run-notice");
+});
+
+test("subscription journal blocks obsolete notices and checks the replay acknowledgement", async ({ page }) => {
+  await withChat(page, async context => {
+    const { section, row, review, modal, event } = await seedRunNotice(page, context, "dead-letter");
+    await expect(review).toBeVisible();
+    // The result reference is withdrawn before review. The run still exists.
+    expect(event.artifactIds).toHaveLength(1);
+    const db = context.store.db;
+    const replace = db.prepare("UPDATE artifacts SET storage_state = ? WHERE id = ?");
+    replace.run("unavailable", event.artifactIds[0]);
+    const refresh = section.getByRole("button", { name: "Обновить уведомления" });
+    await refresh.click();
+    await expect(row).toContainText("Событие потеряло актуальность");
+    await expect(review).toHaveCount(0);
+    replace.run("ready", event.artifactIds[0]);
+    await refresh.click();
+    await expect(review).toHaveAttribute("aria-disabled", "false");
+    let posts = 0;
+    await page.route("**/chat/run-subscriptions/*/replay", async route => {
+      posts++;
+      const response = await route.fetch();
+      return route.fulfill({ json: { ...await response.json(), subscriptionId: randomUUID() } });
+    });
+    await review.click();
+    const confirmation = page.getByRole("dialog", { name: "Повторить доставку?" });
+    await expect(confirmation.getByRole("checkbox")).toHaveCount(0);
+    await confirmation.getByRole("button", { name: "Поставить в очередь" }).click();
+    await expect(modal.getByRole("alert")).toContainText("Постановка в очередь не подтверждена");
+    await expect(section).toContainText("Нет уведомлений для проверки.");
+    expect(posts).toBe(1);
+    expect(context.runs()).toBe(1);
+  }, undefined, false, "run-notice");
+});
+
+test("a closed subscription reflects an unconfirmed send that settled after disable", async ({ page }) => {
+  await withChat(page, async context => {
+    const { modal, section, event } = await seedRunNotice(page, context);
+    // Hold the same attempt in sending across the HTTP disable transaction.
+    const db = context.store.db;
+    db.prepare("UPDATE chat_outbox SET status='sending',due=? WHERE id=?").run(Date.now() + 60_000, event.eventId);
+    await modal.getByRole("button", { name: "Отключить", exact: true }).click();
+    await page.getByRole("dialog", { name: "Отключить уведомления?" })
+      .getByRole("button", { name: "Отключить подписку" }).click();
+    await expect(modal.getByRole("heading", { name: "Подписка отключена" })).toBeVisible();
+    const toggle = section.getByRole("button", { name: /Доставка · HTTPS/ });
+    await expect(toggle).not.toContainText("К проверке");
+    expect(db.prepare("UPDATE chat_outbox SET status='unknown' WHERE id=? AND status='sending'").run(event.eventId).changes).toBe(1);
+    await toggle.click();
+    await expect(section.getByRole("listitem")).toContainText("Нет подтверждения");
+    await expect(toggle).toContainText("К проверке · 1");
+    await expect(section.getByRole("button", { name: "Сверить и повторить" })).toHaveCount(0);
+  }, undefined, false, "run-notice");
+});
+
+test("an emptied older attention page does not claim that all deliveries are resolved", async ({ page }) => {
+  await withChat(page, async ({ box, store }) => {
+    const { ids, section } = await seedDeliveries(box, store, 51);
+    store.db.exec("UPDATE chat_outbox SET status='unknown'");
+    await section.getByRole("button", { name: /К проверке ·/ }).click();
+    await expect(section.getByRole("listitem")).toHaveCount(50);
+    store.db.prepare("UPDATE chat_outbox SET status='delivered' WHERE id=?").run(ids[0]);
+    await section.getByRole("button", { name: "Старее" }).click();
+    await expect(section).toContainText("На этой странице больше нет уведомлений");
+    await expect(section).not.toContainText("Нет уведомлений для проверки");
+    await section.getByRole("button", { name: "Новее" }).click();
+    await expect(section.getByRole("listitem")).toHaveCount(50);
+  });
+});

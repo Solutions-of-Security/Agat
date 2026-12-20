@@ -1,10 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError } from "../lib/api";
 import { activeProjectId, activeProjectRevision, localSessionRevision, subscribeActiveProject, subscribeLocalSession } from "../lib/auth";
 import { readSubscription, readSubscriptionReceipt, type SubscriptionState } from "../lib/runSubscription";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
+import { ChatDeliveries } from "./ChatDeliveries";
+import { needsReview, readReplayReceipt, type ChatDelivery } from "../lib/chatDeliveries";
+import "./chat-dialog.css";
 import "./run-subscription.css";
 
 interface Props {
@@ -29,6 +32,8 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
     };
   });
   const ask = useActionDialog();
+  const [receipt, setReceipt] = useState<{ subscriptionId: string; eventId: string; text: string; error?: boolean }>();
+  const receiptElement = useRef<HTMLParagraphElement>(null);
   const [state, setState] = useState<SubscriptionState>();
   const [revision, refresh] = useState(0);
   const [pending, setPending] = useState(false);
@@ -54,22 +59,31 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    void api.runSubscription(runId, "read", { signal, checkContext })
-      .then(response => readSubscription(response, runId, instanceId))
-      .then(next => {
-        if (signal.aborted) return;
+    let timer: number | undefined;
+    const load = async () => {
+      try {
+        const response = await api.runSubscription(runId, "read", { signal, checkContext });
+        const next = await readSubscription(response, runId, instanceId);
+        if (signal.aborted || writing.current) return;
         checkContext();
+        setReceipt(previous => previous?.subscriptionId === next.subscription?.id ? previous : undefined);
         setState(next);
-      }).catch(reason => {
-        if (signal.aborted) return;
+        // An in-flight request can still become unknown after disable.
+        if (next.subscription) timer = window.setTimeout(() => void load(), 5000);
+      } catch (reason) {
+        if (signal.aborted || writing.current) return;
+        setState(undefined);
+        setReceipt(undefined);
         setError(reason instanceof ApiError && reason.status === 403
           ? "Изменились права или сеанс. Откройте запуск заново."
           : reason instanceof ApiError && reason.status === 404
             ? "Подписка доступна только инициатору запуска. Для защищённых данных передача отключена."
             : "Не удалось проверить подписку. Обновите сведения или откройте запуск заново.");
-      });
-    return () => controller.abort();
-  }, [checkContext, runId, instanceId, revision]);
+      }
+    };
+    if (!pending && !error) void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [checkContext, runId, instanceId, revision, pending, error]);
 
   function reload() {
     setError("");
@@ -77,12 +91,58 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
     refresh(value => value + 1);
   }
 
+  const denyJournal = useCallback(() => {
+    setState(undefined);
+    setReceipt(undefined);
+    setError("Изменились права или сеанс. Откройте запуск заново.");
+  }, []);
+  const refreshWatch = useCallback(() => refresh(value => value + 1), []);
+  useLayoutEffect(() => {
+    if (receipt) receiptElement.current?.focus();
+  }, [receipt]);
+
+  async function replay(item: ChatDelivery) {
+    if (!watch?.canReplay || watch.closed || item.obsolete || item.invalidContent || !needsReview(item.status) ||
+        writing.current || error) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    writing.current = controller;
+    const { eventId, deliveryVersion } = item;
+    setPending(true);
+    setResult("");
+    setReceipt({ subscriptionId: watch.id, eventId, text: "Запрашиваем повтор доставки…" });
+    try {
+      checkContext();
+      const response = await api.chatReplay({ runId }, { signal, checkContext, body: JSON.stringify({
+        eventId, deliveryVersion, subscriptionId: watch.id,
+        ...(item.status === "unknown" && { confirmNotDelivered: true }),
+      }) });
+      await readReplayReceipt(response, watch.id, item, "subscription");
+      if (signal.aborted) return;
+      checkContext();
+      setReceipt({ subscriptionId: watch.id, eventId, text: "Повтор поставлен в очередь. Проверьте доставку в журнале." });
+    } catch (reason) {
+      if (signal.aborted) return;
+      const text = reason instanceof ApiError && reason.status === 409
+        ? "Повтор отклонён. Сверьте состояние события заново."
+        : "Постановка в очередь не подтверждена. Проверьте журнал перед новой попыткой.";
+      setReceipt({ subscriptionId: watch.id, eventId, text, error: true });
+    } finally {
+      if (!signal.aborted) {
+        writing.current = null;
+        setPending(false);
+        refreshWatch();
+      }
+    }
+  }
+
   async function change() {
-    if (writing.current || !state || watch?.closed || (!watch && !state.targetVersion)) return;
+    if (writing.current || error || !state || watch?.closed || (!watch && !state.targetVersion)) return;
     const controller = new AbortController();
     const { signal } = controller;
     writing.current = controller;
     setResult("");
+    setReceipt(undefined);
     setPending(true);
     let requested = false;
     try {
@@ -138,7 +198,10 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
           </div>
           {!watch.closed && !watch.canReplay && <p role="status">Передача недоступна. Проверьте права и настройки получателя с администратором проекта.</p>}
           {!watch.closed && watch.finalQueued && <p>Итоговое уведомление добавлено в очередь. Получение проверяется отдельно.</p>}
-          {watch.deliveryIssues > 0 && <p>Уведомлений для проверки — {watch.deliveryIssues}.</p>}
+          <ChatDeliveries key={watch.id} id={watch.id} runId={runId} channel="HTTPS" issues={watch.deliveryIssues}
+            refreshing={pending} onReplay={watch.canReplay && !watch.closed && !pending ? replay : undefined}
+            revision={[revision, watch.closed, watch.canReplay, watch.finalQueued, watch.deliveryIssues].join(":")}
+            checkContext={checkContext} onRefresh={refreshWatch} onAccessDenied={denyJournal} />
         </> : state.targetVersion ? <>
           <div className="run-subscription__summary">
             <Icon name="bell" size={20} />
@@ -150,6 +213,8 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
             <dt>Срок</dt><dd>30 дней. Отключить можно в этой карточке.</dd>
           </dl>
         </> : <p>Включить подписку сейчас нельзя. Проверьте доступ к запуску и настройки HTTPS-приёмника проекта.</p>}
+      {!error && receipt && receipt.subscriptionId === watch?.id && <p ref={receiptElement} tabIndex={-1} className={"chat-dialog__receipt" + (receipt.error ? " form-error" : "")}
+        role={receipt.error ? "alert" : "status"}>{receipt.text} <code>{receipt.eventId}</code></p>}
       <div className="run-subscription__actions">
         <button type="button" className="button button--secondary" disabled={pending || (!state && !error)}
           onClick={() => { setResult(""); reload(); }}>Обновить</button>

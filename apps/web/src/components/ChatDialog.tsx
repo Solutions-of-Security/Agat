@@ -154,7 +154,7 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     const { eventId, deliveryVersion } = item;
     setReceipt({ eventId, text: "Запрашиваем повтор доставки…" });
     try {
-      const response = await api.chatReplay(id, { ...request, body: JSON.stringify({
+      const response = await api.chatReplay({ conversationId: id }, { ...request, body: JSON.stringify({
         eventId, deliveryVersion, ...(item.status === "unknown" && { confirmNotDelivered: true }),
       }) });
       await readReplayReceipt(response, id, item);
