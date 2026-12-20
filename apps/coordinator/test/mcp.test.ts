@@ -389,6 +389,26 @@ describe("MCP gateway and risk policy", () => {
     }
   });
 
+  it("uses the updated row for catalog audit when removal follows the write", () => {
+    const { store } = setup();
+    store.createProject({ id: "team", name: "Team" });
+    for (const success of [false, true]) {
+      const id = String(store.createMcpServer({ name: "Fixture", namespace: "test", defaultPolicy: "approval",
+        endpoint: "https://example.invalid/mcp" }, "team").id);
+      const server = store.getMcpServerConnection(id, "team")!;
+      store.db.exec(`CREATE TRIGGER remove_catalog AFTER UPDATE OF last_error ON mcp_servers
+        BEGIN DELETE FROM mcp_servers WHERE id = NEW.id; END;`);
+      if (success) store.saveMcpCatalog(id, normalizeCatalogTools("test", [readTool()]), 60_000, "private", server);
+      else store.saveMcpCatalogError(id, "fixture", server);
+      store.db.exec("DROP TRIGGER remove_catalog");
+      assert.equal(store.getMcpServerConnection(id), null);
+      const event = success ? "mcp.catalog.synced" : "mcp.catalog.failed";
+      const audit = (project: string) => store.listEvents(0, 200, project).filter(e => e.type === event && e.data?.serverId === id);
+      assert.deepEqual(audit("team").map(e => e.data?.projectId), ["team"]);
+      assert.deepEqual(audit("global"), []);
+    }
+  });
+
   it("requires the same sealed module, summary and settings before listing, saving and granting", () => {
     const { store } = setup();
     const create = (name: string) => String(store.createMcpServer({ name, namespace: name, transport: "wasi",

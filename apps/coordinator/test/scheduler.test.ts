@@ -330,6 +330,68 @@ describe("scheduler", () => {
     assert.equal(store.getRun(run.id)?.status, "completed");
   });
 
+  it("keeps project metadata separate from shared notices even for a project named global", () => {
+    const store = createStore();
+    const cursor = Number(store.db.prepare("SELECT coalesce(MAX(id), 0) AS id FROM events").get()!.id);
+    const project = "global";
+    store.createProject({ id: project, name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, project);
+    store.createProcess({ name: "Team process", graph: linearProcessGraph(String(agent.id)) }, project);
+    const credential = store.createCredential({ name: "Team credential", type: "api_key", data: { apiKey: "fixture" } }, project);
+    assert.ok(store.deleteCredential(String(credential.id), project));
+    const record = store.db.prepare(`INSERT INTO events (project_id,type,level,message,data_json,created_at)
+      VALUES ('global','fixture.scope','info',?,?,?)`);
+    const at = new Date().toISOString();
+    for (const text of ['{"projectId":null}', '{"processId":"old"}', '{"credentialId":"removed"}',
+      '{"ag\\u0065ntId":"hidden"}', '{"projectId":"global","projectId":null}', '[]', '{']) {
+      record.run("local", text, at);
+    }
+    record.run("foreign", JSON.stringify({ projectId: "default" }), at);
+    record.run("legacy", JSON.stringify({ agentId: agent.id }), at);
+    record.run("gone", JSON.stringify({ credentialId: credential.id }), at);
+    record.run("duplicate", '{"projectId":"default","projectId":"global"}', at);
+    record.run("nested duplicate", '{"projectId":"global","extra":{"key":1,"key":2}}', at);
+    record.run("non-string", '{"projectId":["global"]}', at);
+    const first = store.recordPlatformEvent("system.ready", "shared", { identityActor: { credentialId: "actor" } });
+    const second = store.recordPlatformEvent("system.status", "shared");
+    const projectEvents = store.listEvents(cursor, 200, project).map(event => event.type);
+    for (const type of ["project.created", "agent.created", "process.created", "credential.created"]) {
+      assert.ok(projectEvents.includes(type), type);
+    }
+    const own = store.listEvents(cursor, 200, project);
+    assert.deepEqual(own.filter(e => e.type === "fixture.scope").map(e => e.message), ["legacy"]);
+    assert.equal(own.find(e => e.type === "credential.created")?.data?.projectId, project);
+    assert.ok(own.some(e => e.id === first.id));
+    for (const events of [store.listEvents(cursor), store.getOverview().events as ReturnType<typeof store.listEvents>]) {
+      assert.deepEqual(events.filter(e => e.id > cursor).map(e => e.id), [first.id, second.id]);
+    }
+    assert.deepEqual(store.listEvents(cursor, 1).map(e => e.id), [first.id]);
+    assert.deepEqual(store.listEvents(first.id, 1).map(e => e.id), [second.id]);
+  });
+
+  it("requires the original run and stage for a global dead-letter action", () => {
+    const store = createStore();
+    const project = "global";
+    store.createProject({ id: project, name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, project);
+    const run = () => {
+      const { id } = store.createRun({name: project, input: "fixture", approvalRequired: true, agentIds: [String(agent.id)]}, project);
+      return { id, stage: String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(id)!.id) };
+    };
+    const source = run(), other = run();
+    const row = store.db.prepare(`INSERT INTO events (type,level,message,project_id,run_id,stage_id,created_at)
+      VALUES ('fixture.source','info','example','global',?,?,?) RETURNING id`)
+      .get(source.id, source.stage, new Date().toISOString())!;
+    const eventId = Number(row.id);
+    const action = store.recordPlatformEvent("siem.dead_letter.resolved", "fixture", { projectId: project, eventId });
+    const visible = () => store.listEvents(eventId, 20, project).some(e => e.id === action.id);
+    assert.equal(visible(), true);
+    store.db.prepare("UPDATE events SET stage_id = ? WHERE id = ?").run(other.stage, eventId);
+    assert.equal(visible(), false);
+    store.db.prepare("DELETE FROM events WHERE id = ?").run(eventId);
+    assert.equal(visible(), false);
+  });
+
   it("keeps run history with its project and stage before applying limits or advancing the stream", () => {
     const store = createStore();
     store.createProject({ id: "global", name: "Team" });

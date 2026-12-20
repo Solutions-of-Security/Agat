@@ -4870,6 +4870,53 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps project metadata out of shared PostgreSQL notices before limiting the stream", async () => {
+    const project = "scope-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-scope-"));
+    let opened: AgatStore | undefined;
+    try {
+      const reader = opened = store(project, dir);
+      reader.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const insert = reader.db.prepare(`INSERT INTO events (project_id, type, level, message, data_json, created_at)
+        VALUES ('global','fixture.scope','info',?,?,?) RETURNING id`);
+      const now = new Date().toISOString();
+      const cursor = Number(insert.get("scope", '{"projectId":"global"}', now)!.id) - 1;
+      for (const data of ['{"processId":"old"}', '{"agentId":"missing"}', '{"credentialId":"old"}',
+        '{"projectId":null}', '{"pr\\u006fjectId":"old"}', '{"key":"\\u0000"}', '{', '[]']) {
+        insert.get("scope", data, now);
+      }
+      insert.get("scope", '{"projectId":"other"}', now);
+      insert.get("scope", '{"projectId":"other","projectId":"global"}', now);
+      insert.get("scope", '{"projectId":"global","extra":{"key":1,"key":2}}', now);
+      const first = reader.recordPlatformEvent("system.ready", "shared", { identityActor: { credentialId: "actor" } });
+      const second = reader.recordPlatformEvent("system.status", "shared");
+      assert.deepEqual(reader.listEvents(cursor, 1, project).map(e => e.id), [first.id]);
+      assert.deepEqual(reader.listEvents(first.id, 1, project).map(e => e.id), [second.id]);
+      const events = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+      assert.deepEqual(events.filter(e => e.id > cursor).map(e => e.id), [first.id, second.id]);
+      assert.equal(reader.listEvents(cursor, 200, "global").some(e => e.message === "scope"), true);
+      const owned = reader.recordPlatformEvent("fixture.owned", "owned", { projectId: project });
+      // A tenant role still cannot read shared platform events in PostgreSQL.
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.deepEqual(reader.listEvents(cursor, 200, project).map(e => e.id), [owned.id]);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("global");
+        assert.deepEqual(reader.listEvents(cursor, 200, "global").map(e => e.id), [cursor + 1, first.id, second.id]);
+        const action = (eventId: number) => reader.recordPlatformEvent("siem.dead_letter.replayed", "replay",
+          { projectId: "global", eventId });
+        action(first.id);
+        const verified = action(cursor + 1);
+        action(verified.id);
+        assert.deepEqual(reader.listEvents(owned.id, 200, "global").map(e => e.id), [verified.id]);
+      });
+    } finally {
+      await releaseResources(() => opened?.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
   it("keeps run events scoped by project and stage on PostgreSQL before paging", async () => {
     const project = "events-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-events-"));
