@@ -1,6 +1,7 @@
 import { dispatchA2A, prepareA2ADraft, requireA2AAgent, supportsDraft } from "./a2a-agent.js";
 import type { A2AOutboundPolicy } from "./a2a-transport.js";
 import { randomUUID } from "node:crypto";
+import { modelLeaseContext, modelStageInput, readApproval, sourceDigest, type ModelSource } from "./model-approval.js";
 import { approvedReference, decodeModelPolicy, modelPolicy } from "./model-transfer-policy.js";
 import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
 import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model-journal.js";
@@ -93,16 +94,9 @@ export const pinned = (c: Connection) => c.reference + ":" + c.revision;
 
 type DispatchGuard = { approval: string | null; peerRevision: string | null; context: string; amount: number };
 
-function approvedTargets(raw: unknown, recipient: string, policyRevision: number) {
-  if (typeof raw !== "string") return false;
-  let targets: unknown;
-  try { targets = JSON.parse(raw); } catch { return false; }
-  if (!Array.isArray(targets) || !targets.includes(recipient) || new Set(targets).size !== targets.length) return false;
-  return targets.every(value => {
-    if (typeof value !== "string") return false;
-    const match = /^connection:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:([1-9]\d*)(?::policy:([1-9]\d*))?$/.exec(value);
-    return match && Number.isSafeInteger(Number(match[1])) && Number(match[2] ?? 0) === policyRevision;
-  });
+function destination(c: Connection, peerRevision: string | null) {
+  return [c.provider,c.endpoint,c.model,c.upstream ?? null,
+    c.provider === "a2a" ? c.skillId ?? null : null,c.provider === "a2a" ? c.tenant ?? null : null,peerRevision];
 }
 
 export class ModelConnections {
@@ -360,27 +354,35 @@ export class ModelConnections {
       start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
     return modelCatalog(c,body);
   }
-  approve(project: string, runId: string, refs: string[], consent: unknown) {
-    const external = refs.map(ref => this.resolve(project, ref)).filter(c => !c.local);
+  approve(project: string, runId: string, agents: ModelSource[], consent: unknown, input: string) {
+    const external = agents.map(agent => ({agent, c:this.resolve(project, agent.model)})).filter(({c})=>!c.local);
     if (!external.length && consent === undefined) return;
     const policy = this.transferPolicy(project);
-    const targets = [...new Set(external.map(c => approvedReference(policy,pinned(c))))];
+    const targets = [...new Set(external.map(({c}) => approvedReference(policy,pinned(c))))];
     if (!Array.isArray(consent) || !consent.length)
       throw new Error("Для внешней модели подтвердите публичность контекста запуска и укажите версии подключений");
     if (targets.length !== consent.length || !targets.every(target => consent.includes(target)))
       throw new Error("Состав или версия получателей изменились. Проверьте и подтвердите передачу заново.");
-    this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)").run(project,runId,JSON.stringify(targets));
+    const sources = [...new Set(external.map(({c,agent}) => {
+      const peer = c.provider === "a2a" ? requireA2AAgent(this.store,project,c).updatedAt : null;
+      return sourceDigest(project,runId,input,agent,targets,approvedReference(policy,pinned(c)),destination(c,peer));
+    }))];
+    this.db.prepare("INSERT INTO model_approvals(project_id,run_id,targets_json) VALUES(?,?,?)")
+      .run(project,runId,JSON.stringify({version:1,targets,sources}));
   }
   private authorize(project: string, lease: LeasePayload, c: Connection, guard?: DispatchGuard) {
     const recipient = pinned(c);
     this.resolve(project,recipient);
     // Read the lease, recipient approval and dispatch record in one snapshot.
     const active = this.db.prepare(`SELECT policy.*, s.agent_snapshot_json, s.lease_expires_at, COALESCE(s.stage_input,r.input) AS input,
+        r.input AS source_input, s.agent_id, s.worker_snapshot_json, pi.id AS process_instance,
+        s.activity_json, s.stage_input,
         a.targets_json, m.context_sha256, m.charged_micros, p.updated_at AS peer_revision
       FROM stages s JOIN runs r ON r.id=s.run_id
       JOIN projects policy ON policy.id=r.project_id
       JOIN model_connections c ON c.id=? AND c.project_id=r.project_id AND c.revision=? AND c.enabled=1
       LEFT JOIN a2a_remotes p ON p.id=? AND p.project_id=r.project_id AND p.enabled=1
+      LEFT JOIN process_instances pi ON pi.run_id=r.id
       LEFT JOIN model_approvals a ON a.run_id=r.id AND a.project_id=r.project_id
       LEFT JOIN model_calls m ON m.id=s.lease_id AND m.stage_id=s.id AND m.run_id=r.id AND m.project_id=r.project_id
         AND m.connection_id=c.id AND m.revision=c.revision AND m.status='reserved'
@@ -394,13 +396,30 @@ export class ModelConnections {
     catch { throw new Error("Контекст этапа изменился"); }
     if (agent?.model !== recipient || agent.runtime !== "single" || agent.id !== lease.agent.id || agent.systemPrompt !== lease.agent.systemPrompt
         || active.input !== lease.run.input) throw new Error("Контекст этапа изменился");
+    const peerRevision = typeof active.peer_revision === "string" ? active.peer_revision : null;
     if (!c.local) {
       const policy = decodeModelPolicy(active);
-      if (!approvedTargets(active.targets_json, approvedReference(policy,recipient),policy.revision))
-        throw new Error("Нет разрешения на внешнюю передачу");
+      const target = approvedReference(policy,recipient);
+      const granted = readApproval(active.targets_json,target,policy.revision);
+      if (!granted || typeof active.source_input !== "string" || active.agent_id !== agent.id
+          || !granted.sources.includes(sourceDigest(project,lease.run.id,active.source_input,agent,
+            granted.targets,target,destination(c,peerRevision))))
+        throw new Error("Нет разрешения на внешнюю передачу этих данных");
+      let worker, activity;
+      try {
+        worker = JSON.parse(String(active.worker_snapshot_json));
+        activity = JSON.parse(String(active.activity_json ?? "{}"));
+      }
+      catch { throw new Error("Контекст этапа изменился"); }
+      // A process can supply input from a form, sanitization or a branch.
+      // A sequential run always uses the original task with its history.
+      const inputMatches = active.process_instance
+        ? activity?.modelInputSha256 === modelStageInput(lease.stage.id,typeof active.stage_input === "string" ? active.stage_input : null)
+        : active.input === active.source_input;
+      if (!inputMatches || worker?.modelContextSha256 !== modelLeaseContext(lease.leaseId,lease.run.input,lease.context))
+        throw new Error("Контекст этапа изменился");
     }
     const approval = c.local ? null : String(active.targets_json);
-    const peerRevision = typeof active.peer_revision === "string" ? active.peer_revision : null;
     if (c.provider === "a2a" && (!peerRevision || guard && peerRevision !== guard.peerRevision))
       throw new Error("Подключение A2A изменилось");
     if (guard && (guard.approval !== approval || guard.context !== active.context_sha256

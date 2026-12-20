@@ -98,7 +98,7 @@ async function fixture(t: TestContext, maxResponseBytes = policy.maxResponseByte
       afterReserve?.();
       return id;
     });
-  return { invoke, state, store, connection, lease, card, restart };
+  return { invoke, state, store, connection, lease, card, restart, nodeId:node.id };
 }
 
 test("A2A draft reserves one send, binds task to stage and accepts one completed text artifact", async (t) => {
@@ -325,7 +325,7 @@ function metadata(text: string) {
 }
 
 async function paidDraft(t: TestContext) {
-  const {store,lease,state,connection} = await fixture(t);
+  const {store,lease,state,connection,nodeId} = await fixture(t);
   store.cancelRun(lease.run.id);
   const registry = store.modelConnections;
   registry.limits("default",{budgetMicros:5000,runMicros:100},"owner");
@@ -335,7 +335,7 @@ async function paidDraft(t: TestContext) {
     agentIds:[String(writer.id), ...(next ? [String(writer.id)] : [])],publicModelContext:[c.reference+":1"]});
   const failed = (id:string) => (store.getRunTrace(id)!.events as Array<{type:string;data:Record<string,unknown>}>)
     .find(event=>event.type==="stage.failed")?.data;
-  return {state,store,submit,registry,failed};
+  return {state,store,submit,registry,failed,nodeId,writerId:String(writer.id),reference:c.reference+":1"};
 }
 
 test("invalid input is rejected before database replacement or truncation", async t => {
@@ -978,7 +978,9 @@ for (const change of ["consent","context","amount","input","prompt","attempt","o
       if (change === "other recipient") {
         const before = store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(id)!;
         const extra = "connection:2becfa70-e1c2-49c4-91f6-8e896382ecb4:1";
-        store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(JSON.stringify([...JSON.parse(String(before.targets_json)),extra]),id);
+        const approval = JSON.parse(String(before.targets_json));
+        approval.targets.push(extra);
+        store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(JSON.stringify(approval),id);
       }
     });
     assert.equal((await runServerModel(store))?.reason,"lease.failed");
@@ -1144,4 +1146,85 @@ test("a rejected HTTP header on a paid draft releases the reservation without a 
   assert.equal(summary.calls[0]?.status,"blocked");
   assert.equal(summary.spentMicros,0);
   assert.equal(summary.heldMicros,0);
+});
+
+test("an updated A2A registration invalidates a queued model approval before card fetch or spend",async t=>{
+  const {store,registry,submit,state}=await paidDraft(t);
+  const reads=state.cardReads;
+  const run=submit("Public description");
+  const lease=store.leaseServerModel()!;
+  assert.equal(lease.run.id,run.id);
+  const remote=registry.resolve("default",lease.agent.model!);
+  store.updateA2ARemote(remote.model,{name:"Changed after consent"});
+  await assert.rejects(registry.execute(lease,AbortSignal.timeout(2000)),/Нет разрешения/);
+  assert.equal(state.cardReads,reads);
+  assert.equal(state.sends,0);
+  assert.equal(registry.summary("default").calls.length,0);
+});
+
+for (const parallel of [false,true]) test("a paid model uses the lease history after " +
+    (parallel ? "a parallel branch completes" : "process sanitization"),async t=>{
+  const {store,state,nodeId,writerId,reference}=await paidDraft(t);
+  const node=(id:string,type:import("../src/types.js").ProcessGraphNode["type"],
+    config:import("../src/types.js").ProcessGraphNode["config"]={})=>({id,name:id,type,config,position:{x:0,y:0}});
+  const writer=node("writer","agent",{agentId:writerId});
+  const nodes=[node("start","start"),...(parallel ? [
+    node("fork","parallel_fork"),node("worker","agent",{agentId:"collector"}),writer,node("join","parallel_join",{forkId:"fork"}),
+  ] : [node("mask","data_sanitization",{sanitization:{source:"input",format:"text",personal:true,commercial:false,
+    personalDictionary:"Анна Петрова",commercialDictionary:""}}),writer]),node("end","end")];
+  const edges=(parallel ? ["start fork","fork worker","fork writer","worker join","writer join","join end"]
+    : ["start mask","mask writer","writer end"]).map((pair,i)=>{
+      const [source,target]=pair.split(" ");
+      return {id:"edge-"+i,source:source!,target:target!,branch:"default" as const};
+    });
+  const id=String(store.createProcess({name:"Branch data",graph:{nodes,edges}}).id);
+  store.publishProcess(id);
+  const run=store.startProcess(id,{input:parallel?"Public input":"Анна Петрова: результат",publicModelContext:[reference]})!;
+  if (parallel) {
+    store.updateScheduler("sequential",2);
+    const other=store.leaseNext(nodeId)!;
+    assert.equal(other.run.id,run.runId);
+    state.reply=(contextId)=>{
+      store.completeLease(nodeId,other.leaseId,"Parallel output");
+      return JSON.stringify({message:{messageId:"answer",contextId,role:"ROLE_AGENT",parts:[{text:"OK"}]}});
+    };
+  } else state.mode="sync";
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  assert.equal(state.sends,1);
+  const payload=JSON.parse(state.payload).message.parts[0].text;
+  assert.match(payload,parallel?/Public input/:/PERSON_001/);
+  assert.doesNotMatch(payload,/Анна|Parallel output/);
+});
+
+test("process approval verifies the queued input and binds completed form values for the paid draft",async t=>{
+  const {store,state,writerId,reference}=await paidDraft(t);
+  const position={x:0,y:0};
+  const nodes:import("../src/types.js").ProcessGraphNode[]=[
+    {id:"start",type:"start",name:"Start",position,config:{}},
+    {id:"agent",type:"agent",name:"Review",position,config:{agentId:writerId,approvalRequired:true,approvalForm:{
+      title:"Review",description:"Review the public input",fields:[{id:"result",label:"Result",type:"text",required:true}],
+    }}},
+    {id:"end",type:"end",name:"End",position,config:{}},
+  ];
+  const edges=nodes.slice(1).map((node,i)=>({id:"edge-"+i,source:nodes[i]!.id,target:node.id,branch:"default" as const}));
+  const id=String(store.createProcess({name:"Draft form",graph:{nodes,edges}}).id);
+  store.publishProcess(id);
+  const start=()=>{
+    const run=store.startProcess(id,{input:"Current task",publicModelContext:[reference]})!;
+    const stage=store.db.prepare("SELECT id FROM stages WHERE run_id=? AND status='waiting_approval'").get(String(run.runId))!;
+    return String(stage.id);
+  };
+  const values={result:"Approved text"};
+  const changed=start();
+  store.db.prepare("UPDATE stages SET stage_input='Unexpected' WHERE id=?").run(changed);
+  assert.throws(()=>store.decideApproval(changed,true,"default",values),/Входные данные этапа изменились/);
+  store.decideApproval(changed,false);
+  assert.equal(state.sends,0);
+  const current=start();
+  store.decideApproval(current,true,"default",values);
+  state.mode="sync";
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const draft=JSON.parse(JSON.parse(state.payload).message.parts[0].text);
+  assert.equal(state.sends,1);
+  assert.deepEqual(JSON.parse(draft.messages[1].content),{input:"Current task",form:values});
 });

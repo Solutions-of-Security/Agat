@@ -305,7 +305,10 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   const run = history.turns[0]!.runId;
   assert.equal(f.store.getRun(run, "alpha")?.input, "Synthetic public message");
   const approval = f.store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id = ?").get(run);
-  assert.deepEqual(JSON.parse(String(approval?.targets_json)), [model.reference + ":1"]);
+  const grant = JSON.parse(String(approval?.targets_json));
+  assert.deepEqual(grant.targets, [model.reference + ":1"]);
+  assert.equal(grant.sources.length,1);
+  assert.match(grant.sources[0],/^[0-9a-f]{64}$/);
   f.receive(3, "/cancel");
   f.receive(4, `/public ${code} No recycled approval`);
   assert.equal(f.count(), 1);

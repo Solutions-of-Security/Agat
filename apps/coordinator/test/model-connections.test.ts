@@ -308,7 +308,10 @@ test("approval is bound to the complete set of current external recipients befor
   assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 0);
   const run = launch(store, ids, "hello", [pinned(rotated), pinned(a)]);
   const row = store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(run.id);
-  assert.deepEqual(JSON.parse(String(row?.targets_json)), [pinned(a), pinned(rotated)]);
+  const approval = JSON.parse(String(row?.targets_json));
+  assert.deepEqual(approval.targets, [pinned(a), pinned(rotated)]);
+  assert.equal(approval.sources.length,2);
+  assert.ok(approval.sources.every((s:string)=>/^[0-9a-f]{64}$/.test(s)));
 });
 
 test("vendor contracts reject incomplete output, restrict upstream selection and keep missing usage unknown",()=>{
@@ -433,7 +436,7 @@ test("a loopback model cannot acquire an external per-token price", t=>{
   assert.equal(store.modelConnections.resolve("default",pinned(c)).revision,1);
 });
 
-for (const change of ["string","nested","duplicate","invalid","truncated","missing"]) {
+for (const change of ["string","nested","duplicate","invalid","truncated","missing","legacy","extra","no sources"]) {
   test("a stored recipient approval must be a set of pinned references: " + change, async t => {
     const store = new AgatStore(":memory:",cloudOptions);
     t.after(() => store.close());
@@ -441,11 +444,17 @@ for (const change of ["string","nested","duplicate","invalid","truncated","missi
     const ref = pinned(c);
     const run = launch(store,[create(store,c.reference)],"Hello",[ref]);
     const lease = store.leaseServerModel()!;
-    const raw = change === "string" ? JSON.stringify(ref + "0")
-      : change === "nested" ? JSON.stringify([ref, [ref]])
-      : change === "duplicate" ? JSON.stringify([ref,ref])
-      : change === "truncated" ? JSON.stringify([ref]).slice(0,-1)
-      : change === "missing" ? JSON.stringify([ref + "0"]) : JSON.stringify([ref, c.reference]);
+    const record = store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(run.id)!;
+    const grant = JSON.parse(String(record.targets_json));
+    const targets = change === "string" ? ref + "0"
+      : change === "nested" ? [ref, [ref]]
+      : change === "duplicate" ? [ref,ref]
+      : change === "missing" ? [ref + "0"]
+      : change === "invalid" ? [ref, c.reference] : [ref];
+    const raw = change === "truncated" ? String(record.targets_json).slice(0,-1)
+      : change === "legacy" ? JSON.stringify([ref])
+      : change === "extra" ? JSON.stringify({...grant,unexpected:true})
+      : change === "no sources" ? JSON.stringify({...grant,sources:[]}) : JSON.stringify({...grant,targets});
     store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(raw,run.id);
     await assert.rejects(store.modelConnections.execute(lease,AbortSignal.timeout(2000)), /Нет разрешения/);
     assert.equal(store.modelConnections.summary("default").calls.length,0);
@@ -523,4 +532,69 @@ for (const operation of ["catalog","generate","timeout","header"] as const) test
   assert.equal(arrived,true);
   assert.equal(constructors,operation==="header" ? 1 : 0);
   assert.equal(requests,0);
+});
+
+for (const change of ["input","prompt","previous run","stage input","history","model","process"]) {
+  test("launch approval is bound to original data before the first reservation: " + change,async t=>{
+    const store = new AgatStore(":memory:",cloudOptions);
+    t.after(()=>store.close());
+    const c=store.modelConnections.create("default",remote,"admin");
+    const id=create(store,c.reference);
+    const input="Original task";
+    const publicModelContext=[pinned(c)];
+    if (change==="process") store.startProcess(publish(store,id),{input,publicModelContext});
+    else launch(store,[id],input,publicModelContext);
+    const lease=store.leaseServerModel()!;
+    const run=lease.run.id;
+    const read=(key:string)=>String(store.db.prepare("SELECT targets_json FROM model_approvals WHERE run_id=?").get(key)!.targets_json);
+    assert.doesNotMatch(read(run),/Original task|Summarize|synthetic-credit-key/);
+    if (change==="input" || change==="process") {
+      store.db.prepare("UPDATE runs SET input=? WHERE id=?").run("Replaced",run);
+      store.db.prepare("UPDATE stages SET stage_input=? WHERE run_id=?").run("Replaced",run);
+      lease.run.input="Replaced";
+    } else if (change==="stage input") {
+      store.db.prepare("UPDATE stages SET stage_input=? WHERE run_id=?").run("Replaced",run);
+      lease.run.input="Replaced";
+    } else if (change==="prompt") {
+      store.db.prepare("UPDATE stages SET agent_snapshot_json=json_set(agent_snapshot_json,'$.systemPrompt','Altered') WHERE run_id=?").run(run);
+      lease.agent.systemPrompt="Altered";
+    } else if (change==="previous run") {
+      const other=launch(store,[id],input,publicModelContext);
+      assert.notEqual(read(run),read(other.id));
+      store.db.prepare("UPDATE model_approvals SET targets_json=? WHERE run_id=?").run(read(other.id),run);
+    } else if (change==="model") {
+      store.db.prepare("UPDATE model_connections SET config_json=json_set(config_json,'$.model','vendor/other') WHERE id=?").run(c.id);
+    } else lease.context.push({agentName:"Editor",output:"Unrelated material"});
+    await assert.rejects(store.modelConnections.execute(lease,AbortSignal.timeout(2000)),/Нет разрешения|Контекст этапа изменился/);
+    assert.equal(store.modelConnections.summary("default").calls.length,0);
+  });
+}
+
+test("real previous results cannot authorize a different task in a sequential run",async t=>{
+  const endpoint="http://127.0.0.1:11434";
+  const store=new AgatStore(":memory:",{...cloudOptions,modelEndpoints:[...cloudOptions.modelEndpoints,endpoint]});
+  t.after(()=>store.close());
+  const local=store.modelConnections.create("default",{name:"Local",provider:"ollama",endpoint,model:"alpha"},"admin");
+  const external=store.modelConnections.create("default",remote,"admin");
+  const run=launch(store,[create(store,local.reference),create(store,external.reference,"Editor")],"Public task",[pinned(external)]);
+  store.completeLease(EXECUTOR,store.leaseServerModel()!.leaseId,"Prior output");
+  store.db.prepare("UPDATE stages SET stage_input='Other task' WHERE run_id=? AND position=1").run(run.id);
+  const lease=store.leaseServerModel()!;
+  assert.equal(lease.run.input,"Other task");
+  assert.equal(lease.context[0]?.output,"Prior output");
+  await assert.rejects(store.modelConnections.execute(lease,AbortSignal.timeout(2000)),/Контекст этапа изменился/);
+  assert.equal(store.modelConnections.summary("default").calls.length,0);
+});
+
+test("input assigned to a process agent is fixed before a server lease is granted",async t=>{
+  const store=new AgatStore(":memory:",cloudOptions);
+  t.after(()=>store.close());
+  const c=store.modelConnections.create("default",remote,"admin");
+  const id=publish(store,create(store,c.reference));
+  store.startProcess(id,{input:"Published input",publicModelContext:[pinned(c)]});
+  store.db.prepare("UPDATE stages SET stage_input='Altered input' WHERE stage_kind='agent'").run();
+  const lease=store.leaseServerModel()!;
+  assert.equal(lease.run.input,"Altered input");
+  await assert.rejects(store.modelConnections.execute(lease,AbortSignal.timeout(2000)),/Контекст этапа изменился/);
+  assert.equal(store.modelConnections.summary("default").calls.length,0);
 });

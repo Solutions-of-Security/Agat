@@ -22,6 +22,7 @@ import { currentLocalIdentity, identityAudit } from "./local-identity-context.js
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
 import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
+import { modelLeaseContext, modelStageInput } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -12920,9 +12921,10 @@ export class AgatStore {
       // completed parent step without creating an orphan run.
       const providerTargets = graph.nodes.flatMap(node => {
         if (node.type !== "agent" && node.type !== "data_classification") return [];
-        const model = this.effectiveAgentRow(node.config.agentId ?? "", project)?.model;
-        if (node.config.outputContract && isBinding(model)) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
-        return isBinding(model) ? [model] : [];
+        const row = this.effectiveAgentRow(node.config.agentId ?? "", project);
+        if (!row || !isBinding(row.model)) return [];
+        if (node.config.outputContract) throw new IncompatibleServerModel(SERVER_REPORT_CONSTRAINT);
+        return [{id:String(row.id), systemPrompt:String(row.system_prompt), model:row.model}];
       });
       if (providerTargets.length && (graph.dataPolicy || knowledgeCollectionIds.length || graph.requiredTools?.length))
         throw new IncompatibleServerModel("Серверное подключение несовместимо с RAG, инструментами и sensitive-v1");
@@ -13007,7 +13009,7 @@ export class AgatStore {
           runTrace.spanId,
         );
       this.runIdentityGuard?.bindRun(runId, project, options.parentRunId);
-      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext);
+      this.modelConnections.approve(project, runId, providerTargets, input.publicModelContext, processInput);
       this.db
         .prepare(`
           INSERT INTO process_instances(
@@ -13680,9 +13682,12 @@ export class AgatStore {
           );
 
         this.runIdentityGuard?.bindRun(runId, project);
-        const refs = requestedAgentIds.map(id => selectedAgentRows.get(id)?.model).filter(isBinding);
+        const refs = requestedAgentIds.flatMap(id => {
+          const row = selectedAgentRows.get(id);
+          return row && isBinding(row.model) ? [{id,systemPrompt:String(row.system_prompt),model:row.model}] : [];
+        });
         if (refs.length && knowledgeCollectionIds.length) throw new Error("Для RAG используйте worker с embeddings");
-        this.modelConnections.approve(project,runId,refs,input.publicModelContext);
+        this.modelConnections.approve(project,runId,refs,input.publicModelContext,runInput);
         const insertStage = this.db.prepare(`
           INSERT INTO stages(
             id, run_id, agent_id, position, status, requires_approval,
@@ -15415,6 +15420,8 @@ export class AgatStore {
           nodeId,
           nodeName: String(node.name),
           workerVersion: workerVersion.slice(0, 80),
+          ...(serverModel ? {modelContextSha256:modelLeaseContext(leaseId,
+            typeof candidate.stage_input === "string" ? candidate.stage_input : String(candidate.run_input),contextSnapshot)} : {}),
           ...(intervention ? {intentRevision: intervention.state.revision} : {}),
           ...(checkpoint ? {checkpointRevision: checkpoint.revision} : {}),
           ...(checkpoint && checkpointWorker ? {checkpointWorker: {model: selectedModel ?? checkpointWorker.fallbackModel,
@@ -16210,14 +16217,18 @@ export class AgatStore {
         .get(String(stage.run_id)) as Row | undefined;
       const timestamp = nowIso();
       if (approved) {
-        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown }>(stage.activity_json, {});
+        const activity = parseJson<{ form?: ProcessApprovalForm; formData?: unknown; modelInputSha256?: string }>(stage.activity_json, {});
+        if (activity.modelInputSha256 !== undefined
+            && activity.modelInputSha256 !== modelStageInput(stageId,typeof stage.stage_input === "string" ? stage.stage_input : null))
+          throw new ApprovalConflict("Входные данные этапа изменились");
         const values = validateProcessFormData(activity.form, formData);
         const output = activity.form
           ? processFormOutput(typeof stage.stage_input === "string" ? stage.stage_input : String(stage.run_input), values)
           : typeof stage.stage_input === "string" ? stage.stage_input : null;
         if (activity.form) {
           this.db.prepare("UPDATE stages SET activity_json = ? WHERE id = ?")
-            .run(JSON.stringify({ ...activity, formData: values }), stageId);
+            .run(JSON.stringify({ ...activity, formData: values,
+              ...(activity.modelInputSha256 ? {modelInputSha256:modelStageInput(stageId,output)} : {}) }), stageId);
         }
         if (stage.stage_kind === "approval") {
           this.db.prepare(`
@@ -19798,6 +19809,7 @@ export class AgatStore {
         JSON.stringify(snapshot),
         JSON.stringify({
           ...(protectedRun ? { dataPhase: node.type === "data_classification" ? "classify" : "answer" } : {}),
+          ...(isBinding(snapshot.model) ? { modelInputSha256:modelStageInput(stageId,lastOutput) } : {}),
           ...(requiresApproval && node.config.approvalForm ? { form: node.config.approvalForm } : {}),
           ...(node.config.outputContract ? { businessOutputContract: businessOutputContractDescriptor(node.config.outputContract) } : {}),
           ...this.replayDecisionShadow(instanceId, runId, node, stageId, lastOutput),
