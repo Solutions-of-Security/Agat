@@ -21323,6 +21323,12 @@ export class AgatStore {
   // Registration needs an atomic audit without changing the caller's isolation.
   modelSettingsWrite<T>(callback: () => T): T { return this.guardedWrite(callback); }
 
+  // A first insertion only relies on the primary key. It may join a settings
+  // transaction, but a standalone request still chooses READ COMMITTED.
+  modelLimitInsert<T>(callback: () => T): T {
+    return this.guardedWrite(callback, this.transactionDepth ? "default" : "read_committed");
+  }
+
   // A budget lock may wait for another replica to commit its reservation or
   // limits. The next statement must read the new total or audit revision.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }

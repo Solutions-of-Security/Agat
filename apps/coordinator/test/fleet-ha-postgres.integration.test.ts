@@ -28,7 +28,7 @@ import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
-import { EXECUTOR } from "../src/model-connections.js";
+import { EXECUTOR, ModelRevisionConflict } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
@@ -3204,12 +3204,50 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       hook.mock.restore();
       // Registration and limits must also work inside a stronger snapshot.
+      const limits={budgetMicros:1000,runMicros:100};
+      const initial=second.modelConnections.summary(project);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{...limits,revision:0},"owner");
+        assert.deepEqual(second.modelConnections.summary(project),initial);
+        throw new Error("abort settings");
+      }),/abort settings/);
+      assert.deepEqual(second.modelConnections.summary(project),initial);
       first.packDecisionWrite(()=>{
-        first.modelConnections.limits(project,{budgetMicros:1000,runMicros:100},"owner");
+        assert.equal(first.modelConnections.limits(project,limits,"owner").budgetRevision,1);
         first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
           name:"Local",model:"fixture"},"owner");
       });
-      assert.equal(second.modelConnections.summary(project).audit.length,2);
+      const committed=second.modelConnections.summary(project);
+      assert.equal(committed.audit.length,2);
+      assert.equal(committed.budgetRevision,1);
+      assert.equal(committed.budgetMicros,1000);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Must roll back",model:"fixture"},"owner");
+        // A caught duplicate must not commit the surrounding registration.
+        assert.throws(()=>first.modelConnections.limits(project,{...limits,budgetMicros:900},"owner"),ModelRevisionConflict);
+      }),ModelRevisionConflict);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{...limits,revision:1},"owner");
+      }),/READ COMMITTED/);
+      assert.deepEqual(second.modelConnections.summary(project),committed);
+
+      // The other replica commits after the first writer took an empty
+      // REPEATABLE READ snapshot. This duplicate is invisible to the reader.
+      const race=project+"-race";
+      first.createProject({id:race,name:race,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        assert.equal(first.db.prepare("SELECT project_id FROM model_budgets WHERE project_id=?").get(race),undefined);
+        first.modelConnections.create(race,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Uncommitted",model:"fixture"},"owner");
+        second.modelConnections.limits(race,{...limits,revision:0},"winner");
+        first.modelConnections.limits(race,{...limits,revision:0,budgetMicros:900},"late");
+      }),ModelRevisionConflict);
+      const winner=second.modelConnections.summary(race);
+      assert.equal(winner.budgetRevision,1);
+      assert.equal(winner.budgetMicros,1000);
+      assert.deepEqual(winner.connections,[]);
+      assert.deepEqual(winner.audit.map(entry=>[entry.action,entry.actor]),[["limits","winner"]]);
       const changed = editTool(), disabled = editPeer();
       assert.deepEqual(events().map(e=>[e.actor,e.enabled,e.settingsRevision??e.updatedAt]),[
         ["builder",true,server.settingsRevision],["builder",true,peer.updatedAt],

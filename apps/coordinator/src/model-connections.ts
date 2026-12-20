@@ -223,11 +223,18 @@ export class ModelConnections {
     const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
     // A legacy request may initialize an empty project but never replace limits.
     const expected=body.revision===undefined ? 0 : integer(body.revision,0,1_999_999_999);
-    return this.store.modelCostWrite(()=>{
+    const write=()=>{
       if (expected===0) {
-        const added=this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
-          ON CONFLICT(project_id) DO NOTHING`).run(project,budget,run);
-        if (Number(added.changes)!==1) throw new ModelRevisionConflict("budget");
+        try {
+          const added=this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
+            ON CONFLICT(project_id) DO NOTHING`).run(project,budget,run);
+          if (Number(added.changes)!==1) throw new ModelRevisionConflict("budget");
+        } catch (error) {
+          // A repeatable snapshot cannot see a competing commit. PostgreSQL
+          // reports serialization failure instead of a zero-row insertion.
+          if (error instanceof Error && "code" in error && error.code==="40001") throw new ModelRevisionConflict("budget");
+          throw error;
+        }
       } else {
         // Take the same row lock used for reservations, then read the revision
         // in a separate statement so a waiting writer sees the committed audit.
@@ -241,7 +248,11 @@ export class ModelConnections {
       const budgetRevision=expected+1;
       this.audit(project,actor,"limits",project,budgetRevision);
       return { budgetMicros: budget, runMicros: run, budgetRevision };
-    });
+    };
+    // Creation is an insert-only change. The unique project key arbitrates it
+    // even inside a settings transaction with a stable snapshot. Replacement
+    // must see the latest audit revision after waiting for the budget row.
+    return expected===0 ? this.store.modelLimitInsert(write) : this.store.modelCostWrite(write);
   }
   private checkPublicFields(key:string,fields:Pick<ModelConfig,"model"|"upstream">) {
     if (key && (fields.model.includes(key) || fields.upstream?.includes(key))) {
