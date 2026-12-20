@@ -69,11 +69,20 @@ function missing(path: string, code = 404) {
 }
 
 function podList(names: string[] = []) {
-  return { kind: "PodList", metadata: { resourceVersion: "17" }, items: names.map(name => ({ metadata: { name } })) };
+  const items = names.map(name => ({
+    metadata: { name, namespace: options.namespace, uid: "pod-uid",
+      ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", controller: true, uid: "uid-jobs",
+        name: record(buildSandboxJob(execution(), options).metadata).name as string }] },
+    status: { phase: "Succeeded", containerStatuses: [
+      { name: "tool", restartCount: 0, state: { terminated: { exitCode: 0 } } },
+    ] },
+  }));
+  return { kind: "PodList", metadata: { resourceVersion: "17" }, items };
 }
 
 function jobStatus(path: string, uid = "uid-jobs") {
-  return { metadata: { namespace: options.namespace, name: path.split("/").at(-1), uid }, status: { succeeded: 1 } };
+  return { metadata: { namespace: options.namespace, name: path.split("/").at(-1), uid },
+    status: { succeeded: 1, conditions: [{ type: "Complete", status: "True" }] } };
 }
 
 describe("isolated MCP tool sandbox", () => {
@@ -280,7 +289,7 @@ describe("isolated MCP tool sandbox", () => {
             }
             if (method === "GET" && path.includes("/jobs/")) {
               if (deleted.length) throw missing(path);
-              return { ...jobStatus(path), status: { [outcome]: 1 } } as T;
+              return (outcome === "succeeded" ? jobStatus(path) : { ...jobStatus(path), status: { failed: 1 } }) as T;
             }
             if (method === "GET" && path.includes("/pods?")) {
               if (deleted.length) podPolls++;
@@ -315,6 +324,68 @@ describe("isolated MCP tool sandbox", () => {
     };
     await assert.rejects(new KubernetesSandboxExecutor(options, transport, async () => undefined).execute(execution()), /заменён/);
     assert.deepEqual([logs, releases], [0, 0]);
+  });
+
+  it("only consumes the unique successful tool log of the original Job and Pod", async () => {
+    for (const scenario of ["normal", "count-first", "failed", "other-job", "mixed-counts", "active", "two", "partial",
+      "other-owner", "other-namespace", "not-controller", "other-tool", "restarted", "failed-tool", "pending",
+      "revoked", "after-pod", "after-job", "after-two", "after-missing", "after-revoked", "after-restarted", "after-failed-tool"]) {
+      let jobReads = 0;
+      let logs = 0;
+      let revoked = false;
+      let deleting = false;
+      const input = execution();
+      input.assertAllowed = () => { if (revoked) throw new Error("revoked"); };
+      const transport: KubernetesTransport = {
+        async request<T>(method: string, path: string, body?: JsonObject): Promise<T> {
+          if (method === "POST") return created(path, body) as T;
+          if (method === "DELETE") deleting = true;
+          if (method === "GET" && path.includes("/jobs/")) {
+            if (deleting) throw missing(path);
+            jobReads++;
+            const job = jobStatus(path);
+            if (scenario === "other-job" || (logs && scenario === "after-job")) job.metadata.uid = "replacement-uid";
+            if (scenario === "count-first" && jobReads === 1) job.status.conditions = [];
+            if (scenario === "mixed-counts") Object.assign(job.status, { failed: 1 });
+            if (scenario === "failed") job.status.conditions = [{ type: "Failed", status: "True" }];
+            if (scenario === "active") Object.assign(job.status, { active: 1 });
+            return job as T;
+          }
+          if (method === "GET" && path.includes("/pods?")) {
+            if (deleting || (logs && scenario === "after-missing")) return podList() as T;
+            const pods = podList(["task"]);
+            const pod = pods.items[0]!;
+            const owner = pod.metadata.ownerReferences[0]!;
+            const tool = pod.status.containerStatuses[0]!;
+            if (scenario === "partial") Object.assign(pods.metadata, { continue: "next" });
+            if (scenario === "two" || (logs && scenario === "after-two")) pods.items.push(pod);
+            if (scenario === "other-owner") owner.uid = "new-job";
+            if (scenario === "other-namespace") pod.metadata.namespace = "another";
+            if (scenario === "not-controller") owner.controller = false;
+            if (scenario === "other-tool") tool.name = "sidecar";
+            if (scenario === "restarted" || (logs && scenario === "after-restarted")) tool.restartCount++;
+            if (scenario === "failed-tool" || (logs && scenario === "after-failed-tool")) tool.state.terminated.exitCode = 1;
+            if (scenario === "pending") pod.status.phase = "Pending";
+            if (scenario === "revoked") revoked = true;
+            if (logs && scenario === "after-pod") pod.metadata.uid = "other-pod";
+            return pods as T;
+          }
+          if (path.includes("/log?")) {
+            logs++;
+            assert.equal(path, "/api/v1/namespaces/agat/pods/task/log?container=tool&limitBytes=1000001");
+            if (scenario === "after-revoked") revoked = true;
+            return { ok: true } as T;
+          }
+          return {} as T;
+        },
+      };
+      const result = new KubernetesSandboxExecutor(options, transport, async () => undefined).execute(input);
+      const accepted = scenario === "normal" || scenario === "count-first";
+      if (accepted) assert.deepEqual(await result, { ok: true });
+      else await assert.rejects(result, /Sandbox Job|Pod|результата sandbox|revoked/, scenario);
+      assert.equal(logs, accepted || scenario.startsWith("after-") ? 1 : 0, scenario);
+      if (accepted) assert.equal(jobReads, scenario === "count-first" ? 3 : 2);
+    }
   });
 
   it("fails closed for native containers without confirmed NetworkPolicy enforcement", async () => {

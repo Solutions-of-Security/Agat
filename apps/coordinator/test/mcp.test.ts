@@ -2750,10 +2750,15 @@ describe("MCP gateway and risk policy", () => {
               if (requests.some(r => r.startsWith("DELETE"))) {
                 throw new KubernetesApiError(404, { kind: "Status", code: 404, reason: "NotFound", details: { group: "batch", kind: "jobs", name } });
               }
-              return { metadata: { name, namespace: "isolated", uid: "jobs" }, status: { succeeded: 1 } } as T;
+              return { metadata: { name, namespace: "isolated", uid: "jobs" }, status: { succeeded: 1, conditions: [{ type: "Complete", status: "True" }] } } as T;
             }
-            if (method === "GET" && path.includes("/pods?")) return { kind: "PodList", metadata: { resourceVersion: "3" }, items: requests.some(r => r.startsWith("DELETE"))
-              ? [] : [{ metadata: { name: "task" } }] } as T;
+            if (method === "GET" && path.includes("/pods?")) {
+              const job = requests.find(r => r.startsWith("GET") && r.includes("/jobs/"))?.split("/").at(-1);
+              return { kind: "PodList", metadata: { resourceVersion: "3" }, items: requests.some(r => r.startsWith("DELETE"))
+                ? [] : [{ metadata: { name: "task", uid: "task-uid", namespace: "isolated",
+                  ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", controller: true, name: job, uid: "jobs" }] },
+                  status: { phase: "Succeeded", containerStatuses: [{ name: "tool", restartCount: 0, state: { terminated: { exitCode: 0 } } }] } }] } as T;
+            }
             if (method === "GET" && path.includes("/log?")) {
               if (when === "log") revoke();
               return { content: [{ type: "text", text: "private late reply" }] } as T;

@@ -407,14 +407,66 @@ interface JobStatus extends ObjectIdentity {
   status?: {
     succeeded?: number;
     failed?: number;
-    conditions?: Array<{ type?: string; status?: string; reason?: string; message?: string }>;
+    active?: number;
+    terminating?: number;
+    conditions?: Array<{ type?: string; status?: string }>;
+  };
+}
+
+interface SandboxPod {
+  metadata?: {
+    name?: string; uid?: string; namespace?: string;
+    ownerReferences?: Array<{ controller?: boolean; apiVersion?: string; kind?: string; name?: string; uid?: string }>;
+  };
+  status?: {
+    phase?: string;
+    containerStatuses?: Array<{ name?: string; restartCount?: number; state?: { terminated?: { exitCode?: number } } }>;
   };
 }
 
 interface PodList {
   kind?: string;
   metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number };
-  items?: Array<{ metadata?: { name?: string } }>;
+  items?: SandboxPod[];
+}
+
+function completeList(pods: PodList): SandboxPod[] {
+  if (pods?.kind !== "PodList" || !Array.isArray(pods.items) || typeof pods.metadata?.resourceVersion !== "string"
+    || !pods.metadata.resourceVersion || (pods.metadata.continue ?? "") !== "" || (pods.metadata.remainingItemCount ?? 0) !== 0) {
+    throw new Error("Не получен полный список Pod sandbox");
+  }
+  return pods.items;
+}
+
+function jobComplete(job: JobStatus, namespace: string, name: string, uid: string): boolean {
+  if (confirmedUid(job, namespace, name) !== uid) throw new Error("Sandbox Job был заменён");
+  const status = job.status;
+  const conditions = status?.conditions?.filter(entry => entry.status === "True") ?? [];
+  if ((status?.failed ?? 0) !== 0 || conditions.some(c => c.type === "Failed" || c.type === "FailureTarget")) {
+    throw new Error("Sandbox Job завершился с ошибкой");
+  }
+  if (!conditions.some(c => c.type === "Complete")) return false;
+  if (status?.succeeded !== 1 || (status.active ?? 0) !== 0 || (status.terminating ?? 0) !== 0) {
+    throw new Error("Невозможно подтвердить единственный результат Sandbox Job");
+  }
+  return true;
+}
+
+function resultPod(list: PodList, namespace: string, job: string, jobUid: string) {
+  const items = completeList(list);
+  const pod = items.length === 1 ? items[0] : undefined;
+  const meta = pod?.metadata;
+  const owners = meta?.ownerReferences?.filter(owner => owner.controller === true);
+  const owner = owners?.length === 1 ? owners[0] : undefined;
+  const tools = pod?.status?.containerStatuses?.filter(container => container.name === "tool");
+  const tool = tools?.length === 1 ? tools[0] : undefined;
+  if (meta?.namespace !== namespace || typeof meta.name !== "string" || !/^[a-z0-9][a-z0-9.-]{0,252}$/.test(meta.name)
+    || typeof meta.uid !== "string" || !meta.uid.trim() || owner?.apiVersion !== "batch/v1" || owner.kind !== "Job"
+    || owner.name !== job || owner.uid !== jobUid || pod?.status?.phase !== "Succeeded"
+    || tool?.restartCount !== 0 || tool.state?.terminated?.exitCode !== 0) {
+    throw new Error("Не подтверждён единственный успешный Pod задания sandbox");
+  }
+  return { name: meta.name, uid: meta.uid };
 }
 
 export class KubernetesSandboxExecutor implements SandboxExecutor {
@@ -454,9 +506,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       } catch (error) {
         if (!jobAbsent(error, name)) return false;
         const pods = await this.transport.request<PodList>("GET", podsUrl);
-        if (pods?.kind !== "PodList" || !Array.isArray(pods.items) || typeof pods.metadata?.resourceVersion !== "string"
-          || !pods.metadata.resourceVersion || (pods.metadata.continue ?? "") !== "" || (pods.metadata.remainingItemCount ?? 0) !== 0) return false;
-        if (pods.items.length === 0) return true;
+        if (completeList(pods).length === 0) return true;
       }
       await this.wait(200);
     }
@@ -488,32 +538,30 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       input.assertAllowed("before-submit");
       const jobSpec = buildSandboxJob(input, this.options);
       submissionStarted = true;
-      jobUid = await create(jobPath, jobSpec);
+      const uid = await create(jobPath, jobSpec);
+      jobUid = uid;
       const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
-      let succeeded = false;
-      while (Date.now() < deadline) {
+      const read = async <T>(url: string) => {
         input.assertAllowed("submitted");
-        const job = await this.transport.request<JobStatus>("GET", jobUrl);
-        if (confirmedUid(job, this.options.namespace, name) !== jobUid) throw new Error("Sandbox Job был заменён");
-        if ((job.status?.succeeded ?? 0) > 0) {
-          succeeded = true;
-          break;
-        }
-        if ((job.status?.failed ?? 0) > 0) {
-          const condition = job.status?.conditions?.find((entry) => entry.status === "True");
-          throw new Error(`Sandbox Job завершился с ошибкой${condition?.reason ? `: ${condition.reason}` : ""}`);
-        }
-        await this.wait(200);
-      }
-      if (!succeeded) throw new Error("Sandbox Job не завершился в установленный срок");
-      input.assertAllowed("submitted");
-      const pods = await this.transport.request<PodList>("GET", podsUrl);
-      const podName = pods.items?.[0]?.metadata?.name;
-      if (!podName) throw new Error("Sandbox Job завершён, но Pod не найден");
-      const result = await this.transport.request<unknown>(
-        "GET",
-        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(podName)}/log?container=tool&limitBytes=${input.maxResponseBytes + 1}`,
+        if (Date.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
+        const response = await this.transport.request<T>("GET", url);
+        input.assertAllowed("submitted");
+        if (Date.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
+        return response;
+      };
+      const complete = async () => jobComplete(await read<JobStatus>(jobUrl), this.options.namespace, name, uid);
+      while (!await complete()) await this.wait(200);
+      const source = async () => resultPod(await read<PodList>(podsUrl), this.options.namespace, name, uid);
+      const pod = await source();
+      const result = await read<unknown>(
+        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(pod.name)}/log?container=tool&limitBytes=${input.maxResponseBytes + 1}`,
       );
+      // The log endpoint addresses a Pod by name, not UID. Check both
+      // identities again before accepting a result observed across the gap.
+      const current = await source();
+      if (current.name !== pod.name || current.uid !== pod.uid || !await complete()) {
+        throw new Error("Источник результата sandbox изменился при чтении");
+      }
       const encoded = JSON.stringify(result);
       if (encoded === undefined || Buffer.byteLength(encoded, "utf8") > input.maxResponseBytes) {
         throw new Error(`Sandbox output превышает ${input.maxResponseBytes} байт`);
