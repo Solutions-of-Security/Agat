@@ -1,3 +1,4 @@
+import { McpDiagnosticError } from "./mcp-diagnostics.js";
 import { createRequire } from "node:module";
 import { createParser } from "eventsource-parser";
 import { Ajv } from "ajv";
@@ -15,14 +16,14 @@ export const catalogPrefix = '[{"catalogFormat":"' + format + '",';
 
 export function assertToolName(name: unknown): asserts name is string {
   if (typeof name !== "string" || !name.trim() || name.length > 256 || /[\u0000-\u001F\u007F-\u009F\uD800-\uDFFF]/u.test(name)) {
-    throw new Error("Имя инструмента MCP должно содержать до 256 символов без управляющих знаков");
+    throw new McpDiagnosticError("name");
   }
 }
 
 export function toolDescription(value: unknown): string {
   if (value === undefined) return "";
   if (typeof value !== "string" || value.length > descriptionLimit || /[\uD800-\uDFFF]/u.test(value)) {
-    throw new Error("Описание инструмента MCP должно быть строкой до 8000 единиц UTF-16 без повреждённых символов");
+    throw new McpDiagnosticError("description");
   }
   return value;
 }
@@ -60,9 +61,9 @@ function validSchema(schema: Record<string, unknown>): boolean {
 }
 
 export function assertCatalogText(value: unknown): void {
-  if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Некорректное число в описании инструмента MCP");
+  if (typeof value === "number" && !Number.isFinite(value)) throw new McpDiagnosticError("number");
   if (typeof value === "string" && /[\uD800-\uDFFF]/u.test(value)) {
-    throw new Error("Определение инструмента MCP содержит повреждённые символы");
+    throw new McpDiagnosticError("invalidText");
   }
   if (value && typeof value === "object") {
     for (const [key, part] of Object.entries(value)) {
@@ -74,18 +75,18 @@ export function assertCatalogText(value: unknown): void {
 
 export function toolInputSchema(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || (value as { type?: unknown }).type !== "object") {
-    throw new Error("Для инструмента MCP обязательна входная схема с type object");
+    throw new McpDiagnosticError("inputObject");
   }
   const schema = value as Record<string, unknown>;
   if (schema.properties !== undefined && (!schema.properties || typeof schema.properties !== "object" || Array.isArray(schema.properties))) {
-    throw new Error("Поле properties входной схемы MCP должно быть объектом");
+    throw new McpDiagnosticError("inputProperties");
   }
   if (schema.required !== undefined && (!Array.isArray(schema.required) ||
     !schema.required.every((key) => typeof key === "string") || new Set(schema.required).size !== schema.required.length)) {
-    throw new Error("Поле required входной схемы MCP должно быть списком уникальных строк");
+    throw new McpDiagnosticError("required");
   }
   assertCatalogText(schema);
-  if (!validSchema(schema)) throw new Error("Некорректная входная схема MCP");
+  if (!validSchema(schema)) throw new McpDiagnosticError("inputSchema");
   return schema;
 }
 
@@ -96,7 +97,7 @@ function catalogObject(value: unknown): value is Record<string, unknown> {
 // The MCP SDK also accepts output schemas with a non-object root.
 // Validate the declaration against its meta-schema, not a generated result.
 export function toolOutputSchema(value: unknown): Record<string, unknown> {
-  if (!catalogObject(value) || !validSchema(value)) throw new Error("Некорректная выходная схема MCP");
+  if (!catalogObject(value) || !validSchema(value)) throw new McpDiagnosticError("outputSchema");
   assertCatalogText(value);
   return value;
 }
@@ -106,23 +107,21 @@ export function toolAnnotations(value: unknown): Record<string, unknown> {
       || (value.title !== undefined && typeof value.title !== "string")
       || ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"].some(
         key => value[key] !== undefined && typeof value[key] !== "boolean")) {
-    throw new Error("Некорректные аннотации инструмента MCP");
+    throw new McpDiagnosticError("annotations");
   }
   assertCatalogText(value);
   return value;
 }
 
-class UnsupportedExecution extends Error {}
-
 // The gateway only dispatches a regular tools/call. Approval and local
 // scheduling never start, poll or cancel an upstream MCP task.
 export function requireDirectExecution(tool: object): void {
   if (!("execution" in tool) || tool.execution === undefined) return;
-  if (!catalogObject(tool.execution)) throw new UnsupportedExecution("Некорректный режим исполнения инструмента MCP");
+  if (!catalogObject(tool.execution)) throw new McpDiagnosticError("execution");
   const mode = tool.execution.taskSupport;
-  if (mode === "required") throw new UnsupportedExecution("Инструменту MCP необходим неподдерживаемый режим задач");
+  if (mode === "required") throw new McpDiagnosticError("taskRequired");
   if (mode !== undefined && mode !== "forbidden" && mode !== "optional") {
-    throw new UnsupportedExecution("Неизвестный режим исполнения инструмента MCP");
+    throw new McpDiagnosticError("unknownMode");
   }
 }
 
@@ -130,7 +129,7 @@ function checkStoredTool(tool: McpIsolatedToolDefinition): void {
   requireDirectExecution(tool);
   assertToolName(tool.name);
   if (tool.title != null && (typeof tool.title !== "string" || tool.title.length > 200)) {
-    throw new Error("Некорректный заголовок инструмента MCP");
+    throw new McpDiagnosticError("title");
   }
   assertCatalogText(tool.title);
   toolDescription(tool.description);
@@ -165,6 +164,7 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
       if (!http && catalogFormat !== previousFormat && catalogFormat !== format &&
           tool.description.length >= descriptionLimit) return { tools: [], issue };
       checkStoredTool(tool);
+      if (http) checkHttpParameterHeaders(tool.inputSchema);
       tools.push(tool);
     }
     // A stale probe needs a fresh handshake, not a tool-definition edit.
@@ -178,13 +178,60 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
   }
 }
 
+// Mirror the pinned client's HTTP parameter validation before it can
+// interpolate a tool name or schema data into a process-wide warning.
+// Examples, enum values and defaults are data, not subschemas.
+const indirectSchemas = [
+  "items", "prefixItems", "contains", "additionalProperties", "unevaluatedProperties",
+  "unevaluatedItems", "propertyNames", "oneOf", "anyOf", "allOf", "not", "if", "then", "else",
+];
+const schemaMaps = ["patternProperties", "dependentSchemas", "$defs", "definitions"];
+const headerTypes = new Set(["string", "integer", "number", "boolean"]);
+const headerToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function checkHttpParameterHeaders(inputSchema: unknown): void {
+  const names = new Set<string>();
+  const pending: [unknown, "root" | "property" | "indirect"][] = [[inputSchema, "root"]];
+  while (pending.length) {
+    const [schema, position] = pending.pop()!;
+    if (!catalogObject(schema)) continue;
+    if (Object.hasOwn(schema, "x-mcp-header")) {
+      const name = schema["x-mcp-header"];
+      if (position !== "property" || typeof name !== "string" || !headerToken.test(name) ||
+          typeof schema.type !== "string" || !headerTypes.has(schema.type) || names.has(name.toLowerCase())) {
+        throw new McpDiagnosticError("parameterHeader");
+      }
+      names.add(name.toLowerCase());
+    }
+    if (schema.properties && typeof schema.properties === "object") {
+      for (const field of Object.values(schema.properties)) {
+        pending.push([field, position === "indirect" ? "indirect" : "property"]);
+      }
+    }
+    for (const key of schemaMaps) {
+      const map = schema[key];
+      if (map && typeof map === "object") for (const child of Object.values(map)) pending.push([child, "indirect"]);
+    }
+    for (const key of indirectSchemas) {
+      const value = schema[key];
+      if (Array.isArray(value)) {
+        for (const child of value) pending.push([child, "indirect"]);
+      } else if (catalogObject(value)) pending.push([value, "indirect"]);
+    }
+  }
+}
+
 function checkCatalogMessage(text: string): void {
   const payload = parseStrictJsonText(text);
   // For this protocol revision the SDK removes execution from tools/list.
   // Inspect each original page, including a result inside a JSON-RPC batch.
   for (const message of Array.isArray(payload) ? payload : [payload]) {
     if (!catalogObject(message) || !catalogObject(message.result) || !Array.isArray(message.result.tools)) continue;
-    for (const tool of message.result.tools) if (catalogObject(tool)) requireDirectExecution(tool);
+    for (const tool of message.result.tools) {
+      if (!catalogObject(tool)) continue;
+      requireDirectExecution(tool);
+      checkHttpParameterHeaders(tool.inputSchema);
+    }
   }
 }
 
@@ -211,7 +258,7 @@ export function checkMcpCatalogStream(contentType: string | null, abort: AbortCo
     } catch (cause) {
       // A broken SSE response must not be resumed after a priming event.
       // Keep all upstream data and JSON parser excerpts out of diagnostics.
-      const error = cause instanceof UnsupportedExecution ? cause : new Error("Некорректный UTF-8 или JSON каталога MCP");
+      const error = cause instanceof McpDiagnosticError ? cause : new McpDiagnosticError("wire");
       abort.abort(error);
       throw error;
     }
