@@ -514,6 +514,14 @@ export const api = {
   reviewLaunch,
   packReleaseSession,
   chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`, init, false),
+  chatDeliveries: async (id: string, filter: "all" | "attention", before: string | undefined, init: RequestOptions) => {
+    const query = new URLSearchParams({ filter });
+    if (before) query.set("before", before);
+    const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/deliveries?${query}`,
+      { ...init, method: "GET", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   chatTurn: async (id: string, init: RequestOptions) => {
     const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/turns`,
       { ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);

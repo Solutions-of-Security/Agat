@@ -1,16 +1,18 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
 import { activeProjectId, activeProjectRevision, localSessionRevision } from "../lib/auth";
 import { readChatReceipt, validHistoryVersion, type ChatMessage } from "../lib/chatTurns";
 import type { Agent } from "../types";
 import { Icon } from "./Icon";
+import { ChatDeliveries } from "./ChatDeliveries";
 import "./chat-dialog.css";
 
 interface Conversation { id: string; agentId: string; bindingId: string | null; closed: boolean }
 interface History extends Conversation {
   external: string | null; consentCode: string | null; historyVersion: string;
   turns: { id: string; runId: string; prompt: string; answer: string | null; status: string }[];
-  deliveries: { eventId: string; status: string; type: string; attempts: number }[];
+  deliveryIssues?: number;
+  deliveries: { eventId: string; status: string; type: string; attempts: number; deliveryVersion?: string }[];
 }
 interface Settings { callback: boolean; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
 const states: Record<string, string> = {
@@ -117,10 +119,10 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     setReadError("");
     clearDraft();
   }
-  function refresh() {
+  const refresh = useCallback(() => {
     setReadError("");
     setReload(value => value + 1);
-  }
+  }, []);
   function beginWrite() {
     if (writing.current || pending) return;
     const operation = new AbortController();
@@ -231,10 +233,14 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
             <button type="button" onClick={() => { onClose(); onRun(turn.runId); }}>Открыть запуск · {states[turn.status] ?? turn.status}</button>
           </article>)}
         </div>}
-        {current.deliveries.length > 0 && <details>
+        {current.deliveries[0] && (typeof current.deliveryIssues === "number" && current.deliveries[0].deliveryVersion ?
+          <ChatDeliveries key={id} id={id} channel={current.bindingId ? "Telegram" : "HTTPS"} issues={current.deliveryIssues}
+            latest={states[current.deliveries[0].status] ?? "Последнее событие"}
+            revision={current.deliveries.map(item => item.deliveryVersion).join(":") + ":" + current.deliveryIssues}
+            checkContext={checkContext} onRefresh={refresh} /> : <details>
           <summary>Доставка · {states[current.deliveries[0]!.status]}</summary>
           {current.deliveries.slice(0, 8).map(item => <p key={item.eventId}>{item.eventId.slice(0, 8)} · {states[item.status]} · попыток {item.attempts}</p>)}
-        </details>}
+        </details>)}
         {!current.closed && !current.bindingId && !versioned &&
           <p role="alert" className="form-error">Обновите координатор, чтобы отправлять сообщения с проверкой истории.</p>}
         {current.closed && !!text && <p role="status">Диалог закрыт. Скопируйте черновик перед выходом.</p>}

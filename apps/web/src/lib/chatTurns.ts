@@ -11,7 +11,7 @@ export function validHistoryVersion(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 }
 
-function validId(value: unknown): value is string {
+export function validChatId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 }
 
@@ -24,6 +24,6 @@ export async function readChatReceipt(response: Response, conversationId: string
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid;
   const record = value as Record<string, unknown>;
   if (record.conversationId !== conversationId || record.eventId !== eventId ||
-      typeof record.duplicate !== "boolean" || !validId(record.turnId) || !validId(record.runId)) throw invalid;
+      typeof record.duplicate !== "boolean" || !validChatId(record.turnId) || !validChatId(record.runId)) throw invalid;
   return { turnId: record.turnId, runId: record.runId, duplicate: record.duplicate };
 }
