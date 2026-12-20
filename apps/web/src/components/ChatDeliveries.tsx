@@ -5,6 +5,7 @@ import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
 
 const kinds: Record<string, string> = {
+  "mcp-approval-requested": "Согласование вызова MCP",
   "approval-requested": "Запрос согласования", "signal-waiting": "Ожидание сигнала",
   accepted: "Начало запуска", completed: "Ответ", cancelled: "Отмена", failed: "Ошибка запуска",
   status: "Состояние запуска", reset: "Новый диалог", help: "Справка", busy: "Запуск занят",
@@ -204,7 +205,9 @@ export function ChatDeliveries({ id, runId, channel, issues, latest, revision, c
             <code>{item.eventId}</code>
             {item.invalidContent && <span className="chat-deliveries__issue">Запись повреждена. Повтор недоступен.</span>}
             {item.obsolete && <span>Событие потеряло актуальность. Повтор недоступен.</span>}
-            {onReplay && !item.invalidContent && !item.obsolete && needsReview(item.status) &&
+            {item.approvalRestricted && !item.obsolete && needsReview(item.status) &&
+              <span>Для повтора нужны действующие права на согласование.</span>}
+            {onReplay && !item.invalidContent && !item.obsolete && !item.approvalRestricted && needsReview(item.status) &&
               <ReplayButton key={item.deliveryVersion} updating={updating} item={item} channel={channel}
                 onReplay={onReplay} onInterrupted={setInterrupted} />}
           </li>)}

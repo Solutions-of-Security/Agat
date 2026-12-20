@@ -10,6 +10,8 @@ import { parallelApprovals } from "./chat-parallel-approvals.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
+import { McpGateway, normalizeCatalogTools } from "../src/mcp.js";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { ChatService } from "../src/chat-service.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { loadConfig } from "../src/config.js";
@@ -24,7 +26,7 @@ const settings = () => chatConfig({ AGAT_CHAT_ENABLED: "true", AGAT_CHAT_CALLBAC
 
 function fixture(t: TestContext, sender?: ChatSender) {
   const root = mkdtempSync(path.join(os.tmpdir(), "agat-notices-"));
-  const createStore = () => new AgatStore(path.join(root, "store.db"), { seedDemo: false, artifactsDir: path.join(root, "files") });
+  const createStore = () => new AgatStore(path.join(root, "store.db"), { seedDemo: false, artifactsDir: path.join(root, "files"), credentialsKey: "test-only-mcp" });
   const store = createStore();
   const db = store.db;
   const auth = new LocalIdentityProvider(db, origin);
@@ -522,4 +524,219 @@ test("migrate an older SQLite chat database twice without relabeling an existing
   assert.equal(posted[0]!.conversationId, conversation.id);
   assert.equal(posted[0]!.subscriptionId, undefined);
   upgraded.stop();
+});
+
+async function withApproval(t: TestContext, sender?: ChatSender) {
+  const f = fixture(t, sender);
+  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "notices", exporterEndpoint: "" });
+  const tools = normalizeCatalogTools("fixture", [{ name: "delete_item", inputSchema: { type: "object" },
+    annotations: { destructiveHint: true } }]);
+  const gateway = new McpGateway(f.store, telemetry, { enabled: true, requestTimeoutSeconds: 10,
+    maxResponseBytes: 1_000_000, approvalTtlSeconds: 300 }, {
+    async listTools() { return { tools, ttlMs: 60_000, cacheScope: "private" }; },
+    async callTool() { return assert.fail("The fixture must not execute a tool"); },
+  });
+  const server = await gateway.createServer({ name: "Synthetic", namespace: "fixture", endpoint: "https://fixture.invalid/mcp",
+    defaultPolicy: "approval", trustAnnotations: true }, "default");
+  f.store.saveMcpCatalog(String(server.id), tools, 600_000, "private");
+  const runId = f.start(false);
+  const lease = f.store.leaseNext(f.worker.id, "test", true)!;
+  const ask = async (clientCallId: string) => {
+    const call = await gateway.callLeaseTool({ nodeId: f.worker.id, leaseId: lease.leaseId, clientCallId,
+      publicName: "fixture__delete_item", arguments: { note: "Private input" } });
+    assert.equal(call.status, "waiting_approval");
+    return call.callId;
+  };
+  const vote = (id: string) => gateway.decideCall(id, "approve", "default", f.actor.subject);
+  return { f, runId, ask, vote, lease };
+}
+
+test("two MCP requests on one lease stay distinct and a first vote retires only the owner's action", async t => {
+  const { f, runId, ask, vote } = await withApproval(t);
+  await f.subscribe(runId);
+  const first = await ask("one"), second = await ask("two");
+  f.outcomes.push({ status: "retry", delaySeconds: 7200 });
+  await f.chat.pump();
+  await f.chat.pump();
+  const queued = await f.deliveries(runId);
+  assert.deepEqual(queued.deliveries.map(d => d.status), ["pending", "retry"]);
+  assert.equal(f.sent.length, 1);
+  assert.equal((await vote(first)).approvalCount, 1);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 2);
+  const action = f.sent[0]!;
+  assert.equal(action.type, "mcp-approval-requested");
+  assert.ok(action.conversationId === null && action.stageId);
+  assert.deepEqual(f.sent[1], { ...action, eventId: queued.deliveries[0]!.eventId, sequence: action.sequence + 1 });
+  assert.equal(f.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(first)!.status, "waiting_approval");
+  const messages = JSON.stringify(f.sent);
+  assert.ok(!messages.includes(first) && !messages.includes(second));
+  assert.doesNotMatch(messages, /delete_item|fixture|private|arguments|callId|callBinding|sourceCursor|lease|credential|subject|https:/i);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["delivered", "dead-letter"]);
+});
+
+test("an owner with run but no approve scope receives only the outcome, including on a stage approval", async t => {
+  const { f, runId, ask } = await withApproval(t);
+  const limited = f.key(f.actor.subject);
+  const stageRun = f.start();
+  for (const id of [runId, stageRun]) {
+    const preview = await f.chat.request(limited, "GET", route(id)) as { targetVersion: string };
+    await f.chat.request(limited, "POST", route(id), { targetVersion: preview.targetVersion });
+  }
+  await ask("review");
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM chat_outbox").get()!.n, 0);
+  for (const id of [runId, stageRun]) f.store.cancelRun(id);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(event => event.type), ["cancelled", "cancelled"]);
+  assert.deepEqual(new Set(f.sent.map(event => event.runId)), new Set([runId, stageRun]));
+});
+
+test("both the replaying key and the bound grant need approval rights", async t => {
+  const { f, runId, ask } = await withApproval(t);
+  await ask("approval");
+  const { subscriptionId } = await f.subscribe(runId);
+  f.outcomes.push({ status: "dead-letter" });
+  await f.chat.pump();
+  const limited = f.key(f.actor.subject);
+  const page = await f.chat.request(limited, "GET", route(runId) + "/deliveries") as {
+    deliveries: { eventId: string; deliveryVersion: string; approvalRestricted?: boolean }[];
+  };
+  const { eventId, deliveryVersion, approvalRestricted } = page.deliveries[0]!;
+  assert.equal(approvalRestricted, true);
+  const replay = { eventId, deliveryVersion, subscriptionId };
+  await assert.rejects(f.chat.request(limited, "POST", route(runId) + "/replay", replay), { status: 403 });
+  assert.equal(f.db.prepare("SELECT replays FROM chat_outbox").get()?.replays, 0);
+  await f.request("POST", route(runId) + "/replay", replay);
+  // A concurrent scope change leaves read/run active while removing approve.
+  f.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+    .run('["read","run"]', f.admin.credential.id);
+  assert.ok(f.auth.assertCurrent(f.actor, "default", "run"));
+  await f.chat.pump();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.db.prepare("SELECT status FROM chat_outbox").get()!.status, "dead-letter");
+});
+
+for (const change of ["lease", "deadline", "invalid", "unrelated", "scope", "vote"] as const) {
+  test("the final MCP handoff rechecks the live action after a change to " + change, async t => {
+    let checked = 0, sent = 0;
+    const { f, runId, ask, vote } = await withApproval(t, async (_event, verify, dispatch) => {
+      verify();
+      const now = new Date(f.clock()).toISOString();
+      if (change === "lease") f.db.prepare("UPDATE stages SET lease_expires_at = ? WHERE run_id = ?").run(now, runId);
+      if (change === "deadline") f.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ?").run(now, callId);
+      if (change === "invalid") f.db.prepare("UPDATE events SET data_json = ? WHERE type = 'mcp.approval.requested'")
+        .run('{"callId":"' + callId + '","callId":"' + callId + '"}');
+      if (change === "unrelated") f.db.prepare("UPDATE mcp_tool_calls SET lease_id = ? WHERE id = ?").run(randomUUID(), callId);
+      if (change === "scope") f.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+        .run('["read","run"]', f.admin.credential.id);
+      if (change === "vote") assert.equal((await vote(callId)).approvalCount, 1);
+      checked++;
+      dispatch!(() => { sent++; });
+      return { status: "delivered" };
+    });
+    const callId = await ask("waiting");
+    const { subscriptionId } = await f.subscribe(runId);
+    await f.chat.pump();
+    assert.equal(checked, 1);
+    assert.equal(sent, 0);
+    const [event] = (await f.deliveries(runId)).deliveries;
+    assert.equal(event!.status, "dead-letter");
+    await assert.rejects(f.request("POST", route(runId) + "/replay", {
+      subscriptionId, eventId: event!.eventId, deliveryVersion: event!.deliveryVersion,
+    }), { status: change === "scope" ? 403 : 409 });
+  });
+}
+
+test("a delayed approval loses priority when the subscription loses only approve", async t => {
+  const f = fixture(t);
+  const graph = parallelApprovals();
+  const right = graph.nodes.find(node => node.id === "right")!;
+  right.type = "signal";
+  right.config = { signalName: "receive", signalCorrelationKey: "Private", signalTimeoutSeconds: 3600 };
+  const process = String(f.store.createProcess({ name: "Parallel", graph }).id);
+  f.store.publishProcess(process);
+  const runId = String(f.asOwner(() => f.store.startProcess(process, { input: "Private" })!).runId);
+  await f.subscribe(runId);
+  f.outcomes.push({ status: "retry", delaySeconds: 7200 });
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(event => event.type), ["approval-requested"]);
+  assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["pending", "retry"]);
+  f.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+    .run('["read","run"]', f.admin.credential.id);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(event => event.type), ["approval-requested", "signal-waiting"]);
+  const { deliveries } = await f.deliveries(runId);
+  assert.deepEqual(deliveries.map(d => d.status), ["delivered", "dead-letter"]);
+  assert.equal("approvalRestricted" in deliveries[1]!, true);
+  assert.equal("obsolete" in deliveries[1]!, false);
+});
+
+test("a changed MCP reference on the same lease cannot retarget a send or replay", async t => {
+  let checked = 0, sent = 0, changed = 0;
+  const { f, runId, ask, vote } = await withApproval(t, async (_item, verify, dispatch) => {
+    verify();
+    if (++checked === 2) {
+      await vote(second);
+      const change = f.db.prepare(`UPDATE events SET data_json = ? WHERE type = 'mcp.approval.requested'
+        AND json_extract(data_json, '$.callId') = ?`).run(JSON.stringify({ callId: first }), second);
+      changed = Number(change.changes);
+    }
+    dispatch!(() => { sent++; });
+    return { status: "delivered" };
+  });
+  const first = await ask("one"), second = await ask("two");
+  const { subscriptionId } = await f.subscribe(runId);
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.equal(checked, 2);
+  assert.equal(changed, 1);
+  assert.equal(sent, 1);
+  const { deliveries } = await f.deliveries(runId);
+  assert.deepEqual(deliveries.map(row => row.status), ["dead-letter", "delivered"]);
+  assert.equal("obsolete" in deliveries[0]!, true);
+  assert.doesNotMatch(JSON.stringify(deliveries), /callBinding|callId|sourceCursor/);
+  const { eventId, deliveryVersion } = deliveries[0]!;
+  await assert.rejects(f.request("POST", route(runId) + "/replay", { eventId, deliveryVersion, subscriptionId }), { status: 409 });
+});
+
+test("losing approve while awaiting a retry response cannot schedule another approval attempt", async t => {
+  let sent = 0;
+  const { f, runId, ask } = await withApproval(t, async (_event, check, dispatch) => {
+    check();
+    dispatch!(() => { sent++; });
+    f.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+      .run('["read","run"]', f.admin.credential.id);
+    return { status: "retry", delaySeconds: 7200 };
+  });
+  await ask("one");
+  await f.subscribe(runId);
+  await f.chat.pump();
+  assert.equal(sent, 1);
+  const { deliveries } = await f.deliveries(runId);
+  assert.deepEqual(deliveries.map(row => row.status), ["dead-letter"]);
+  assert.equal("approvalRestricted" in deliveries[0]!, true);
+  assert.equal("obsolete" in deliveries[0]!, false);
+});
+
+test("missing or malformed call bindings mark damaged history independently of delivery status", async t => {
+  const { f, runId, ask } = await withApproval(t);
+  await ask("one");
+  await f.subscribe(runId);
+  await f.chat.pump();
+  assert.equal((await f.deliveries(runId)).deliveries[0]!.status, "delivered");
+  const original = String(f.db.prepare("SELECT body FROM chat_outbox").get()!.body);
+  for (const status of ["delivered", "dead-letter", "unknown"]) {
+    for (const callBinding of [undefined, "X".repeat(64), "a".repeat(63), 12, null]) {
+      const body = JSON.stringify({ ...JSON.parse(original), callBinding });
+      f.db.prepare("UPDATE chat_outbox SET body = ?, status = ?").run(body, status);
+      const row = (await f.deliveries(runId)).deliveries[0]!;
+      assert.equal(row.type, "invalid");
+      assert.equal("invalidContent" in row, true);
+      assert.equal("obsolete" in row, false);
+    }
+  }
 });

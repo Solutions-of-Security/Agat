@@ -73,3 +73,14 @@ test("run notices accept only the selected subscription, notice types and consis
   }
   await assert.rejects(read({ ...page, deliveries: [stale] }));
 });
+
+test("MCP notices can flag restricted replay only for a subscription approval", async () => {
+  const subscriptionId = "55f5d26a-4025-4a73-b85e-567fc251f886";
+  const approve = { ...item, type: "mcp-approval-requested", approvalRestricted: true };
+  const load = (entry: object) => readDeliveryPage(Response.json({ subscriptionId, deliveries: [entry], nextBefore: null }),
+    subscriptionId, "attention", undefined, false, "subscription");
+  assert.deepEqual((await load(approve)).deliveries, [approve]);
+  await assert.rejects(load({ ...item, approvalRestricted: true }));
+  await assert.rejects(load({ ...approve, approvalRestricted: "false" }));
+  await assert.rejects(read({ ...page, deliveries: [approve] }));
+});

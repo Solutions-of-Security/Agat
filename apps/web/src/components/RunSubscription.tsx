@@ -102,7 +102,7 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
   }, [receipt]);
 
   async function replay(item: ChatDelivery) {
-    if (!watch?.canReplay || watch.closed || item.obsolete || item.invalidContent || !needsReview(item.status) ||
+    if (!watch?.canReplay || watch.closed || item.obsolete || item.approvalRestricted || item.invalidContent || !needsReview(item.status) ||
         writing.current || error) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -208,7 +208,7 @@ export default function RunSubscription({ project, runId, instanceId, name, onCl
             <div><h3>HTTPS-приёмник проекта</h3><p>Адрес задал администратор проекта «{project}».</p></div>
           </div>
           <dl className="run-subscription__terms">
-            <dt>События</dt><dd>Запрос согласования, ожидание сигнала, результат, ошибка или отмена.</dd>
+            <dt>События</dt><dd>Доступные вам согласования этапов и вызовов MCP, ожидание сигнала, результат, ошибка или отмена.</dd>
             <dt>Данные</dt><dd>Статус и идентификаторы запуска, этапа и итоговых файлов. Текст запроса и файлы останутся в Агате.</dd>
             <dt>Срок</dt><dd>30 дней. Отключить можно в этой карточке.</dd>
           </dl>

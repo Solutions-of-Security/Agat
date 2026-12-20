@@ -1,13 +1,14 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { AgatStore } from "./database.js";
 import type { ChatConfig, ChatEvent } from "./chat-transport.js";
-import { deliveryId, readRunDeliverySource, type RunDeliveryOwner, type RunNotification } from "./chat-run-events.js";
+import { deliveryId, readRunDeliverySource, type RunDeliveryOwner, type RunDeliverySource, type RunNotification } from "./chat-run-events.js";
 import type { SyncDatabase } from "./sync-database.js";
 
 export interface Subscription {
   id: string;
   project: string;
   subject: string;
+  credential: string;
   watch_run: string;
   watch_instance: string | null;
   watch_after: number;
@@ -53,6 +54,13 @@ function eventFor(session: Subscription, eventId: string, sequence: number, noti
   };
 }
 
+// Two live calls can belong to one lease and share the same public fields.
+// Keep an internal binding so a changed event cannot retarget an existing send.
+function callBinding(eventId: string, sequence: number, source: NonNullable<RunDeliverySource["next"]>) {
+  if (!source.callId) return;
+  return createHash("sha256").update(JSON.stringify([eventId, sequence, source.cursor, source.callId])).digest("hex");
+}
+
 // Rebuild a strict allowlist for the transport. The internal event cursor only
 // travels between the coordinator and SQLite. It never goes into the callback.
 export function subscriptionEvent(session: Subscription, eventId: string, sequence: number,
@@ -66,15 +74,20 @@ export function subscriptionEvent(session: Subscription, eventId: string, sequen
   if (type === "completed" || type === "failed" || type === "cancelled") {
     if (stageId !== null || sourceCursor !== null || session.watch_done !== 1 ||
         (type !== "completed" && artifactIds.length)) return;
-  } else if (type === "approval-requested" || type === "signal-waiting") {
+  } else if (type === "approval-requested" || type === "mcp-approval-requested" || type === "signal-waiting") {
     if (!deliveryId(stageId) || artifactIds.length || typeof sourceCursor !== "number" ||
         !Number.isSafeInteger(sourceCursor) || sourceCursor < 1 || sourceCursor > session.watch_after) return;
   } else return;
+  if (type === "mcp-approval-requested"
+    ? typeof raw.callBinding !== "string" || !/^[0-9a-f]{64}$/.test(raw.callBinding)
+    : raw.callBinding !== undefined) return;
   const event = eventFor(session, eventId, sequence, { type, runId, instanceId, stageId, artifactIds });
   if (current) {
     const after = typeof sourceCursor === "number" ? sourceCursor - 1 : session.watch_after;
-    const next = readRunDeliverySource(current.db, owner(session), after, current.now)?.next;
-    if (!next || next.cursor !== sourceCursor ||
+    // Check liveness separately from current authorization. A revoked grant
+    // still has a historical record but cannot authorize a send or replay.
+    const next = readRunDeliverySource(current.db, owner(session), after, current.now, true)?.next;
+    if (!next || next.cursor !== sourceCursor || raw.callBinding !== callBinding(eventId, sequence, next) ||
         JSON.stringify(eventFor(session, eventId, sequence, next.notification)) !== JSON.stringify(event)) return;
   }
   return event;
@@ -84,13 +97,16 @@ type Save = (session: string, id: string, build: (sequence: number) => object) =
 
 // A subscription persists the cursor, not a copy of the run. Read the
 // authoritative state and advance with the outbox row in one transaction.
-export function observeSubscription(db: SyncDatabase, session: Subscription, now: number, save: Save) {
+export function observeSubscription(db: SyncDatabase, session: Subscription, now: number, save: Save, canApprove: boolean) {
   if (session.watch_done !== 0) return;
-  const source = readRunDeliverySource(db, owner(session), session.watch_after, now);
+  const source = readRunDeliverySource(db, owner(session), session.watch_after, now, canApprove);
   if (!source || source.instanceId !== session.watch_instance || !source.next) return;
-  const { cursor, notification } = source.next;
+  const next = source.next;
+  const { cursor, notification } = next;
   const id = randomUUID();
-  save(session.id, id, sequence => ({ ...eventFor(session, id, sequence, notification), sourceCursor: cursor }));
+  save(session.id, id, sequence => ({
+    ...eventFor(session, id, sequence, notification), sourceCursor: cursor, callBinding: callBinding(id, sequence, next),
+  }));
   const advanced = db.prepare(`UPDATE chat_sessions SET watch_after = ?, watch_done = ?
     WHERE id = ? AND watch_run = ? AND watch_after = ? AND watch_done = 0 AND closed = 0 AND deadline > ?`)
     .run(cursor ?? session.watch_after, cursor === null ? 1 : 0, session.id, session.watch_run, session.watch_after, now);
@@ -106,7 +122,7 @@ export class SubscriptionRecovery {
       WHERE s.watch_run IS NOT NULL AND s.closed = 0 AND s.watch_done = 0 AND s.deadline > ? AND s.id > ?
         AND (r.status IN ('completed','failed','cancelled') OR EXISTS (
           SELECT 1 FROM events e WHERE e.run_id = s.watch_run AND e.id > s.watch_after
-            AND e.type IN ('approval.requested', 'process.signal.waiting'))
+            AND e.type IN ('approval.requested', 'process.signal.waiting', 'mcp.approval.requested'))
           OR EXISTS (SELECT 1 FROM chat_outbox o WHERE o.session = s.id AND o.status = 'retry'
             AND EXISTS (SELECT 1 FROM chat_outbox next WHERE next.session = s.id AND next.seq > o.seq
               AND next.status IN ('pending','retry'))))

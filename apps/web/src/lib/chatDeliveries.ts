@@ -17,6 +17,7 @@ export interface ChatDelivery {
   replays: number;
   invalidContent?: true;
   obsolete?: true;
+  approvalRestricted?: true;
   telegramPart?: { index: number; total: number };
 }
 export interface DeliveryPage { deliveries: ChatDelivery[]; nextBefore: string | null }
@@ -57,7 +58,7 @@ function matches(value: Record<string, unknown>, id: string, source: DeliverySou
     : value.conversationId === id && value.subscriptionId === undefined;
 }
 
-const noticeTypes = new Set(["completed", "failed", "cancelled", "approval-requested", "signal-waiting"]);
+const noticeTypes = new Set(["completed", "failed", "cancelled", "approval-requested", "mcp-approval-requested", "signal-waiting"]);
 
 export async function readDeliveryPage(response: Response, id: string, filter: DeliveryFilter,
   before?: string, telegram = false, source: DeliverySource = "conversation"): Promise<DeliveryPage> {
@@ -68,6 +69,8 @@ export async function readDeliveryPage(response: Response, id: string, filter: D
   const ids = new Set([before]);
   for (const item of value.deliveries) {
     if (!isDelivery(item, telegram) || ids.has(item.eventId) || (filter === "attention" && !needsReview(item.status))) throw invalid;
+    if (item.approvalRestricted !== undefined && (item.approvalRestricted !== true || source !== "subscription" ||
+        (item.type !== "approval-requested" && item.type !== "mcp-approval-requested"))) throw invalid;
     if (item.obsolete !== undefined && (source !== "subscription" || item.obsolete !== true ||
         !needsReview(item.status) || item.invalidContent)) throw invalid;
     if (source === "subscription" && (telegram || (!item.invalidContent && !noticeTypes.has(item.type)))) throw invalid;
