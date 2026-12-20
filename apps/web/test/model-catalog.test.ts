@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { openRouterCatalogEntry } from "../../coordinator/src/openrouter-catalog.ts";
 import { openRouterEndpoints } from "../../coordinator/src/openrouter-endpoints.ts";
-import { catalogPrice, readModelCatalog, readProviderCatalog } from "../src/lib/modelCatalog.ts";
+import { catalogPrice, compareRoutePrices, readModelCatalog, readProviderCatalog } from "../src/lib/modelCatalog.ts";
 
 const target={id:"example",revision:3,model:"org/model",provider:"openrouter"};
 const at="2026-06-01T14:05:10.000Z";
@@ -89,4 +89,36 @@ test("route metadata is bound to the selected provider, model, version, path and
     {contextLength:0},{capabilities:null},{pricingUsd:{}}]) {
     await assert.rejects(readRoutes({...body,routes:[{...listing.routes[0],...change}]}));
   }
+});
+
+test("OpenRouter route prices compare exact rates with integer ceilings in the outgoing units",()=>{
+  const compare=(input:string|null,output:string|null,request:string|null)=>
+    compareRoutePrices({promptPerToken:input,completionPerToken:output,perRequest:request},
+      {inputMicros:2,outputMicros:8});
+  assert.deepEqual(compare("0.000002000","80E-7","0.00e99"),{
+    prompt:{limit:2,exceeds:false},completion:{limit:8,exceeds:false},request:{limit:0,exceeds:false},
+  });
+  assert.deepEqual(compare("2.00000000000000001e-6","0.00000799999999999999999999","1e-99"),{
+    prompt:{limit:2,exceeds:true},completion:{limit:8,exceeds:false},request:{limit:0,exceeds:true},
+  });
+  assert.deepEqual(compare("1e-99","1e+99",null),{
+    prompt:{limit:2,exceeds:false},completion:{limit:8,exceeds:true},request:{limit:0,exceeds:null},
+  });
+  assert.deepEqual(compare(null,null,"0"),{
+    prompt:{limit:2,exceeds:null},completion:{limit:8,exceeds:null},request:{limit:0,exceeds:false},
+  });
+  for (const bad of ["-1","0x10","1e100","0."+"1".repeat(47)]) assert.throws(()=>compare(bad,"1","0"));
+});
+
+test("missing or invalid token tariffs never certify even a zero catalogue price",()=>{
+  const price={promptPerToken:"0",completionPerToken:"0",perRequest:"0.0000001"};
+  for (const tariff of [undefined,NaN,Infinity,-1,0,1.01,1_000_001]) {
+    assert.deepEqual(compareRoutePrices(price,{inputMicros:tariff,outputMicros:tariff}),{
+      prompt:{limit:null,exceeds:null},completion:{limit:null,exceeds:null},request:{limit:0,exceeds:true},
+    });
+  }
+  assert.deepEqual(compareRoutePrices({...price,promptPerToken:"1",completionPerToken:"0.000001"},
+    {inputMicros:1_000_000,outputMicros:1}),{
+    prompt:{limit:1_000_000,exceeds:false},completion:{limit:1,exceeds:false},request:{limit:0,exceeds:true},
+  });
 });

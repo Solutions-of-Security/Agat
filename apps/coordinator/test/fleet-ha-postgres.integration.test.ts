@@ -28,7 +28,7 @@ import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
 import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
-import { EXECUTOR } from "../src/model-connections.js";
+import { EXECUTOR, ModelRevisionConflict } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
 import { discoverA2ARemote } from "../src/a2a-transport.js";
 import { normalizeDecisionShadowConfig } from "../src/local-decisions.js";
@@ -3204,12 +3204,50 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }
       hook.mock.restore();
       // Registration and limits must also work inside a stronger snapshot.
+      const limits={budgetMicros:1000,runMicros:100};
+      const initial=second.modelConnections.summary(project);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{...limits,revision:0},"owner");
+        assert.deepEqual(second.modelConnections.summary(project),initial);
+        throw new Error("abort settings");
+      }),/abort settings/);
+      assert.deepEqual(second.modelConnections.summary(project),initial);
       first.packDecisionWrite(()=>{
-        first.modelConnections.limits(project,{budgetMicros:1000,runMicros:100},"owner");
+        assert.equal(first.modelConnections.limits(project,limits,"owner").budgetRevision,1);
         first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
           name:"Local",model:"fixture"},"owner");
       });
-      assert.equal(second.modelConnections.summary(project).audit.length,2);
+      const committed=second.modelConnections.summary(project);
+      assert.equal(committed.audit.length,2);
+      assert.equal(committed.budgetRevision,1);
+      assert.equal(committed.budgetMicros,1000);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Must roll back",model:"fixture"},"owner");
+        // A caught duplicate must not commit the surrounding registration.
+        assert.throws(()=>first.modelConnections.limits(project,{...limits,budgetMicros:900},"owner"),ModelRevisionConflict);
+      }),ModelRevisionConflict);
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        first.modelConnections.limits(project,{...limits,revision:1},"owner");
+      }),/READ COMMITTED/);
+      assert.deepEqual(second.modelConnections.summary(project),committed);
+
+      // The other replica commits after the first writer took an empty
+      // REPEATABLE READ snapshot. This duplicate is invisible to the reader.
+      const race=project+"-race";
+      first.createProject({id:race,name:race,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      assert.throws(()=>first.packDecisionWrite(()=>{
+        assert.equal(first.db.prepare("SELECT project_id FROM model_budgets WHERE project_id=?").get(race),undefined);
+        first.modelConnections.create(race,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
+          name:"Uncommitted",model:"fixture"},"owner");
+        second.modelConnections.limits(race,{...limits,revision:0},"winner");
+        first.modelConnections.limits(race,{...limits,revision:0,budgetMicros:900},"late");
+      }),ModelRevisionConflict);
+      const winner=second.modelConnections.summary(race);
+      assert.equal(winner.budgetRevision,1);
+      assert.equal(winner.budgetMicros,1000);
+      assert.deepEqual(winner.connections,[]);
+      assert.deepEqual(winner.audit.map(entry=>[entry.action,entry.actor]),[["limits","winner"]]);
       const changed = editTool(), disabled = editPeer();
       assert.deepEqual(events().map(e=>[e.actor,e.enabled,e.settingsRevision??e.updatedAt]),[
         ["builder",true,server.settingsRevision],["builder",true,peer.updatedAt],
@@ -3945,10 +3983,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
-  it("isolates server model revisions and usage across project roles and coordinator replicas", async () => {
+  it("isolates server model revisions and usage across project roles and coordinator replicas", async t => {
     const suffix = randomUUID().slice(0,8), project = "models-" + suffix;
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-models-"));
-    const endpoint = "http://127.0.0.1:11434";
+    const peer=http.createServer((req,res)=>{
+      req.resume();
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify({done:true,done_reason:"stop",model:"diagnostic-assistant:latest",message:{content:"Done"}}));
+    });
+    peer.listen(0,"127.0.0.1");
+    await once(peer,"listening");
+    t.after(async()=>{
+      peer.closeAllConnections();
+      await new Promise<void>(resolve=>peer.close(()=>resolve()));
+    });
+    const address=peer.address();
+    assert.ok(address && typeof address==="object");
+    const endpoint="http://127.0.0.1:"+address.port;
     const replica = (id: string) => new AgatStore(":postgresql:",{
       ...storeOptions(id + suffix,artifacts),modelEndpoints:[endpoint],
     });
@@ -3987,8 +4038,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(JSON.parse(String(rejected?.data_json)).contextLimit, "model_input");
       assert.equal(a.modelConnections.summary(project).calls.length, 0);
       assert.equal(a.leaseServerModel(), null);
+      const configured=a.modelConnections.create(project,{name:"Edited",endpoint,provider:"ollama",
+        model:"diagnostic-assistant:latest"},"owner");
+      const local=a.createAgent({name:"Editor",role:"Writer",systemPrompt:"Draft",model:configured.reference},project);
+      const run=a.createRun({name:"Short",input:"Hello",agentIds:[String(local.id)],approvalRequired:false},project);
+      assert.equal((await runServerModel(b))?.reason,"lease.completed");
+      const manifest=a.getRunTrace(run.id,project)!.manifest as {stages:Array<{serverModel?:unknown}>};
+      assert.deepEqual(manifest.stages[0]?.serverModel,{
+        version:1,connectionId:configured.id,revision:1,adapter:"ollama",local:true,requestedModel:configured.model,
+        reportedModel:"diagnostic-assistant:latest",reportedProvider:null,answerFormat:"text",routing:null,
+      });
+      runWithPostgresSystemScope(()=>{
+        enterPostgresTenantScope(project);
+        assert.deepEqual(b.getRunTrace(run.id,project)?.manifest,manifest);
+      });
       runWithPostgresSystemScope(() => {
         enterPostgresTenantScope("default");
+        assert.equal(b.getRunTrace(run.id,project),null);
         assert.deepEqual(b.modelConnections.list(project), []);
         assert.equal(b.modelConnections.summary(project).budgetMicros,0);
         assert.equal(b.modelConnections.summary(project).audit.length,0);
@@ -4859,7 +4925,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     opened=observer;
     const children:Array<Awaited<ReturnType<typeof startCoordinatorProcess>>>=[];
     const locker=new pg.Client({connectionString:systemUrl,statement_timeout:15_000});
-    const monitor=new pg.Client({connectionString:tenantUrl,statement_timeout:15_000});
+    const repeatable=new URL(tenantUrl);
+    repeatable.searchParams.set("options","-cdefault_transaction_isolation=repeatable\\ read");
+    const monitor=new pg.Client({connectionString:repeatable.href,statement_timeout:15_000});
     const previous=observer.getSetting("scheduler_mode") as "auto"|"parallel"|"sequential";
     const max=Number(observer.getSetting("global_max_concurrency"));
     const executor="__agat_server_models__";
@@ -4867,6 +4935,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     try {
       await locker.connect();
       await monitor.connect();
+      assert.equal((await monitor.query("SHOW default_transaction_isolation")).rows[0].default_transaction_isolation,"repeatable read");
       // Allow two concurrent leases on the shared virtual node for this test only.
       observer.updateScheduler("parallel",2);
       const stamp=new Date().toISOString();
@@ -4885,7 +4954,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         return {writer,connection};
       });
       const startReplica=(i:number)=>startCoordinatorProcess(coordinatorProcessEnvironment(
-        project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,
+        project+"-"+i,dir,{AGAT_ADMIN_TOKEN:admin,AGAT_CREDENTIALS_KEY:key,AGAT_POSTGRES_TENANT_URL:repeatable.href,
           AGAT_A2A_ENABLED:"true",AGAT_A2A_OUTBOUND_ENABLED:"true",AGAT_A2A_ALLOW_LOOPBACK_OUTBOUND:"true",
           AGAT_MODEL_ENDPOINTS:base+"/a2a"}));
       for (const i of [0,1]) children.push(await startReplica(i));
@@ -4955,10 +5024,27 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(final.spentMicros,40+winner);
       assert.equal(final.audit.filter(row=>row.action==="reconcile").length,1);
       assert.equal(sends,1);
+      // Hold the existing row until both HTTP requests reach the lock. The
+      // loser must observe the winner's revision even for identical limits.
+      const editBudget=async(i:number)=>{
+        const response=await fetch("http://127.0.0.1:"+children[i]!.port+"/api/v1/model-budgets",{
+          method:"PUT",headers:{"content-type":"application/json","x-agat-admin-token":admin,"x-agat-project-id":project},
+          body:JSON.stringify({revision:1,budgetMicros:100,runMicros:100}),signal:AbortSignal.timeout(30_000)});
+        return {status:response.status,data:await response.json() as {budgetRevision?:number;code?:string}};
+      };
+      assert.equal(final.budgetRevision,1);
+      await block();
+      const [edits]=await Promise.all([Promise.all([editBudget(0),editBudget(1)]),
+        waitForBoth(monitor,"tenant").finally(()=>locker.query("COMMIT"))]);
+      assert.deepEqual(edits.map(r=>r.status).sort(),[200,409]);
+      assert.equal(edits.find(r=>r.status===200)?.data.budgetRevision,2);
+      assert.equal(edits.find(r=>r.status===409)?.data.code,"MODEL_REVISION_CONFLICT");
+      assert.equal(summary().budgetRevision,2);
+      assert.equal(summary().audit.filter(row=>row.action==="limits").length,2);
       // Leave one sender, then stop its test process while the peer has
       // the request. The replacement reads the persisted reservation.
       await children.pop()!.stop();
-      observer.modelConnections.limits(project,{budgetMicros:500,runMicros:100},"admin");
+      observer.modelConnections.limits(project,{revision:2,budgetMicros:500,runMicros:100},"admin");
       holdResponse=true;
       const lost=runWithPostgresSystemScope(()=>{
         enterPostgresTenantScope(project);

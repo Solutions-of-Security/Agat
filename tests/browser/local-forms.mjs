@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import {expect} from "@playwright/test";
 import {mkdtemp, rm} from "node:fs/promises";
 import os from "node:os";
@@ -27,7 +28,7 @@ function publish(store, name, project = "default") {
 
 export async function withForms(page, work, {a2aEnabled = false} = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-published-forms-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const store = new AgatStore(":memory:", {seedDemo: false, credentialsKey: "synthetic-forms-only", artifactsDir: directory});
   const stop = new AbortController();

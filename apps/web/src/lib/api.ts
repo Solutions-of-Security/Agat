@@ -869,8 +869,15 @@ export const api = {
     checkContext();
     return result;
   },
-  modelLimits: (budgetMicros:number,runMicros:number) =>
-    request("/model-budgets", {method:"PUT",body:JSON.stringify({budgetMicros,runMicros})}),
+  modelLimits: async ({budgetRevision:revision,budgetMicros,runMicros}:import("../types").ModelBudget,checkContext:()=>void) => {
+    const saved=await requestAction<import("../types").ModelBudget>("/model-budgets", {
+      method:"PUT",body:JSON.stringify({revision,budgetMicros,runMicros}),checkContext,attemptTimeoutMs:15_000,
+    },false);
+    checkContext();
+    if (!saved || saved.budgetMicros!==budgetMicros || saved.runMicros!==runMicros || saved.budgetRevision!==revision+1) {
+      throw new Error("Не удалось подтвердить лимиты проекта");
+    }
+  },
   createAgent: (payload: CreateAgentRequest) =>
     request<Agent>("/agents", {
       method: "POST",

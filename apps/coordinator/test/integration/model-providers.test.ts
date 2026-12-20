@@ -28,7 +28,7 @@ test(process.env.AGAT_PROVIDER_TEST_MAX_TOKENS === "1"
   const post = <T>(route: string, data: unknown) => client.request("POST", route, data) as Promise<T>;
   const agents: string[] = [], references: string[] = [];
   const budgets = { budgetMicros: 0, runMicros: 0 };
-  assert.deepEqual(await client.request("PUT", "/model-budgets", budgets), budgets);
+  assert.deepEqual(await client.request("PUT", "/model-budgets", budgets), { ...budgets, budgetRevision: 1 });
   for (const [i, provider] of ["ollama", "openai-compatible"].entries()) {
     const c = await post<{ id: string; reference: string; revision: number; local: boolean }>("/model-connections",
       { provider, model, name: provider, endpoint: endpoints[i], maxTokens });

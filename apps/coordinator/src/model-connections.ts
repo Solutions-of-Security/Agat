@@ -7,13 +7,15 @@ import { externalMessages, modelGrantDigest, modelLeaseContext, modelReviewDiges
   type ModelHistory, type ModelSource } from "./model-approval.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { approvedReference, decodeModelPolicy, modelPolicy } from "./model-transfer-policy.js";
-import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
+import { modelCharge, modelReservation, openRouterPriceLimit, type ModelReservation } from "./model-billing.js";
 import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model-journal.js";
 import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
 import type { AgatStore } from "./database.js";
 import { allowedTextProfile, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
 import { openRouterEndpoints, openRouterEndpointsPath } from "./openrouter-endpoints.js";
+import { ModelProviderError } from "./model-provider-error.js";
+import { modelRequestProfile } from "./model-manifest.js";
 import { configuredFormat } from "./openrouter-output.js";
 import { type CatalogRequest, approvedEndpoint, isLocal, modelCatalog, prepareGeneration, providerRequest, type ProviderConfig, type ModelReceipt } from "./model-providers.js";
 import { contextSha256, detectDataCategories, type PreparedMessage } from "./data-policy.js";
@@ -23,8 +25,9 @@ import {
 } from "./model-context.js";
 
 export class ModelRevisionConflict extends Error {
-  constructor() {
-    super("Проверьте версию подключения. Другой сеанс изменил настройки.");
+  constructor(scope:"connection"|"budget"="connection") {
+    super(scope==="budget" ? "Лимиты проекта изменились. Сверьте значения и подтвердите заново."
+      : "Проверьте версию подключения. Другой сеанс изменил настройки.");
   }
 }
 
@@ -141,8 +144,9 @@ export class ModelConnections {
     return row;
   }
   private audit(project: string, actor: string, action: string, target: string, revision: number) {
-    this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
+    const result=this.db.prepare("INSERT INTO model_audit(id,project_id,target,actor,action,revision,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(randomUUID(),project,target,actor,action,revision,new Date().toISOString());
+    if (Number(result.changes)!==1) throw new Error("Не удалось сохранить запись об изменении настроек");
   }
   // Legacy rows carry the immutable peer id and card hash. Enrich a transient
   // view for consent and settings without changing config_json or its revision.
@@ -197,24 +201,69 @@ export class ModelConnections {
         endpoint:r.interfaceUrl, cardSha256:r.cardSha256 }];
     }) : [];
     return { connections, remotes, openRouterFormats:["json_schema","answer_tool"] as const,
+      budgetRevision: budget ? this.budgetRevision(project) : 0,
       budgetMicros: Number(budget?.budget_micros ?? 0), runMicros: Number(budget?.run_micros ?? 0),
       ...modelSpend(this.db.prepare(`SELECT ${costColumns} FROM model_calls WHERE project_id=?`).get(project)!),
       audit: this.db.prepare("SELECT target,actor,action,revision,created_at FROM model_audit WHERE project_id = ? ORDER BY created_at DESC,id DESC LIMIT 30").all(project),
       ...modelCallPage(this.db,project,query) };
   }
-  limits(project: string, body: Fields, actor: string) {
-    const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
-    this.store.modelSettingsWrite(()=>{
-      this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
-        ON CONFLICT(project_id) DO UPDATE SET budget_micros=excluded.budget_micros, run_micros=excluded.run_micros`).run(project,budget,run);
-      this.audit(project,actor,"limits",project,0);
-    });
-    return { budgetMicros: budget, runMicros: run };
+  // Budget changes and their append-only audit entry share a transaction.
+  // Existing installations recorded revision zero. Treat an existing row
+  // as at least version one, even when the original audit is unavailable.
+  private budgetRevision(project:string) {
+    const last=this.db.prepare(`SELECT revision FROM model_audit
+      WHERE project_id=? AND target=? AND action='limits' ORDER BY revision DESC LIMIT 1`).get(project,project);
+    return Math.max(1,integer(Number(last?.revision ?? 0)));
   }
-  private secret(apiKey: unknown, needed: boolean) {
+  limits(project: string, body: Fields, actor: string) {
+    if (!body || typeof body!=="object" || Array.isArray(body)
+        || Object.keys(body).some(k=>!["budgetMicros","runMicros","revision"].includes(k))) {
+      throw new Error("Проверьте параметры лимитов проекта");
+    }
+    const budget = integer(body.budgetMicros), run = integer(body.runMicros,0,budget);
+    // A legacy request may initialize an empty project but never replace limits.
+    const expected=body.revision===undefined ? 0 : integer(body.revision,0,1_999_999_999);
+    const write=()=>{
+      if (expected===0) {
+        try {
+          const added=this.db.prepare(`INSERT INTO model_budgets(project_id,budget_micros,run_micros) VALUES (?,?,?)
+            ON CONFLICT(project_id) DO NOTHING`).run(project,budget,run);
+          if (Number(added.changes)!==1) throw new ModelRevisionConflict("budget");
+        } catch (error) {
+          // A repeatable snapshot cannot see a competing commit. PostgreSQL
+          // reports serialization failure instead of a zero-row insertion.
+          if (error instanceof Error && "code" in error && error.code==="40001") throw new ModelRevisionConflict("budget");
+          throw error;
+        }
+      } else {
+        // Take the same row lock used for reservations, then read the revision
+        // in a separate statement so a waiting writer sees the committed audit.
+        const lock=this.db.dialect==="postgresql" ? " FOR UPDATE" : "";
+        const current=this.db.prepare("SELECT project_id FROM model_budgets WHERE project_id=?"+lock).get(project);
+        if (!current || this.budgetRevision(project)!==expected) throw new ModelRevisionConflict("budget");
+        const changed=this.db.prepare("UPDATE model_budgets SET budget_micros=?, run_micros=? WHERE project_id=?")
+          .run(budget,run,project);
+        if (Number(changed.changes)!==1) throw new ModelRevisionConflict("budget");
+      }
+      const budgetRevision=expected+1;
+      this.audit(project,actor,"limits",project,budgetRevision);
+      return { budgetMicros: budget, runMicros: run, budgetRevision };
+    };
+    // Creation is an insert-only change. The unique project key arbitrates it
+    // even inside a settings transaction with a stable snapshot. Replacement
+    // must see the latest audit revision after waiting for the budget row.
+    return expected===0 ? this.store.modelLimitInsert(write) : this.store.modelCostWrite(write);
+  }
+  private checkPublicFields(key:string,fields:Pick<ModelConfig,"model"|"upstream">) {
+    if (key && (fields.model.includes(key) || fields.upstream?.includes(key))) {
+      throw new Error("Подключение содержит ключ в идентификаторе модели или поставщика");
+    }
+  }
+  private secret(apiKey: unknown, needed: boolean,fields:Pick<ModelConfig,"model"|"upstream">) {
     if (!needed && !apiKey) return "";
     const key = required(apiKey,4096);
     if (key.length < 8 || !/^[!-~]+$/.test(key)) throw new Error("Недопустимый ключ провайдера");
+    this.checkPublicFields(key,fields);
     if (!providerCredentialsKey(this.key)) throw new Error("Нужен отдельный AGAT_CREDENTIALS_KEY длиной от 24 символов");
     return encryptCredential({ key },this.key);
   }
@@ -256,7 +305,7 @@ export class ModelConnections {
         config.tenant = remote.tenant;
       }
       this.db.prepare(`INSERT INTO model_connections(id,project_id,revision,name,config_json,secret_blob,enabled,budget_micros,updated_at)
-        VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a),
+        VALUES (?,?,1,?,?,?,1,?,?)`).run(id,project,name,JSON.stringify(config),this.secret(body.apiKey,!local && !a2a,config),
           local ? 0 : integer(body.budgetMicros,1),new Date().toISOString());
       this.audit(project,actor,"create",id,1);
       return this.present(project, [this.row(project,id)])[0]!;
@@ -289,7 +338,7 @@ export class ModelConnections {
       throw new Error("Подключение в архиве. Сначала восстановите его отдельно.");
     }
     if (c.provider === "a2a" && body.apiKey !== undefined) throw new Error("Меняйте ключ в настройках A2A");
-    const blob = this.secret(body.apiKey, c.provider !== "a2a" && (!c.local || c.archive.requiresKey));
+    const blob = this.secret(body.apiKey, c.provider !== "a2a" && (!c.local || c.archive.requiresKey),c);
     if (c.provider === "a2a") this.lockRegistration(project,c.model);
     const config = JSON.parse(rawConfig);
     delete config.archive;
@@ -330,7 +379,7 @@ export class ModelConnections {
           : {inputMicros:integer(body.inputMicros,1,1_000_000),outputMicros:integer(body.outputMicros,1,1_000_000)};
         config = JSON.stringify({...JSON.parse(config),...prices});
       }
-      const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local);
+      const blob = body.apiKey === undefined ? String(row.secret_blob) : this.secret(body.apiKey,!c.local,c);
       const changed = this.db.prepare(`UPDATE model_connections SET revision=revision+1, enabled=?, secret_blob=?,budget_micros=?,config_json=?,updated_at=?
         WHERE id=? AND project_id=? AND revision=?`).run((body.enabled ?? c.enabled) ? 1 : 0,blob,integer(body.budgetMicros ?? c.budgetMicros),config,
           new Date().toISOString(),id,project,c.revision);
@@ -364,7 +413,9 @@ export class ModelConnections {
   }
   private keyFor(project: string, c: Connection) {
     const blob = this.row(project,c.id).secret_blob;
-    return blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
+    const key=blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
+    this.checkPublicFields(key,c);
+    return key;
   }
   async catalog(project: string, id: string) {
     return (await this.catalogSnapshot(project,id)).models;
@@ -627,14 +678,17 @@ export class ModelConnections {
     });
   }
   private settle(project: string, lease: LeasePayload, c: Connection, budget: GenerationBudget | undefined,
-    reservation: ModelReservation, receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked", failure?: unknown) {
+    reservation: ModelReservation, receipt: ModelReceipt | undefined, outcome: "completed" | "failed" | "blocked",
+    failure?: unknown, route?:unknown) {
     const known = outcome === "blocked" ? 0 : modelCharge(reservation, receipt);
     const status = outcome === "blocked" ? "blocked"
       : outcome === "failed" ? known === null || !receipt ? "failed_unknown" : "failed_settled"
       : known === null ? "unknown" : "settled";
     const details = { model: c.model, provider: c.provider, skillId:c.provider==="a2a" ? c.skillId : undefined,
       actualModel: receipt?.model, actualProvider: receipt?.provider, requestId: receipt?.requestId,
+      execution:outcome==="completed" ? modelRequestProfile(c.provider,c.local,route) : undefined,
       serverTools: receipt?.serverTools, answerFormat:c.answerFormat,
+      providerFailure:failure instanceof ModelProviderError ? failure.diagnostic : undefined,
       inputTokens:receipt?.inputTokens, outputTokens:receipt?.outputTokens, totalTokens: receipt?.totalTokens,
       budget, reservation, contextLimit: failure instanceof ModelContextError ? failure.limit : undefined };
     this.db.prepare(`UPDATE model_calls SET status=?,charged_micros=?,details_json=?
@@ -671,6 +725,7 @@ export class ModelConnections {
     // Only a model identifier is used in the catalog path. Never take a
     // capability snapshot from a client, another run or a previous attempt.
     const format=c.answerFormat;
+    if (c.provider==="openrouter" && format) openRouterPriceLimit(c);
     const output=c.provider==="openrouter" && format
       ? await this.readCatalog(project,c,{catalog:"endpoints"},data=>({
           format, expires:performance.now()+15000, routes:openRouterEndpoints(c,data),
@@ -719,7 +774,7 @@ export class ModelConnections {
         : generation!.parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
-      this.settle(project,lease,c,generation?.budget,reservation,answer,"completed");
+      this.settle(project,lease,c,generation?.budget,reservation,answer,"completed",undefined,generation?.route);
       return { answer, c };
     } catch(error) {
       // Once sent, a missing, ambiguous or rejected draft requires manual

@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { test, expect } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -15,7 +16,7 @@ test("owner starts a chat, reads a worker response and cancels the follow-up", a
     if (["warning", "error"].includes(event.type()) && !/server responded with a status of 401/.test(event.text())) errors.push(event.text());
   });
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-chat-browser-"));
-  const port = Number(process.env.AGAT_CHAT_SMOKE_PORT || "8804");
+  const port = fixturePort("chat");
   const origin = `http://127.0.0.1:${port}`;
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: directory });
   const owner = new LocalIdentityProvider(store.db, origin).bootstrap("chat-owner");

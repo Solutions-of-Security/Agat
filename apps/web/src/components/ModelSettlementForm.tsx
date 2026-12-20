@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { api } from "../lib/api";
+import { receiptIdentifier } from "../lib/connectionLabels";
 import type { ModelCallSummary } from "../types";
 import { usd } from "./model-cost";
 import { useModelEditContext } from "./model-edit-context";
@@ -27,6 +28,7 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
   const check=useModelEditContext();
   const hint=useId(), note=useId();
   const info=call.details, rates=info.reservation;
+  const requestId=receiptIdentifier(info.requestId);
   const [fields,setFields]=useState<SettlementFields>({mode:"amount",amount:"",
     input:String(info.inputTokens ?? ""),output:String(info.outputTokens ?? "")});
   const [line,setLine]=useState<ReceiptLine>({method:globalThis.crypto?.subtle?"id":"hash",value:""});
@@ -60,7 +62,7 @@ export function ModelSettlementForm({call,busy,outdated,submit,close}:Props) {
       });
     }}>
     <p>Вызов {call.id} · версия {call.revision}. Запуск {call.run_id}.
-      {info.requestId && <> Запрос {info.requestId}.</>}</p>
+      {requestId && <> Запрос {requestId}.</>}</p>
     {call.interrupted && <p className="connection-call__failure">
       Этап прерван. Поставщик мог выполнить запрос. Сверьте итоговую сумму или счётчики с данными поставщика.
     </p>}

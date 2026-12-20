@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { test, expect } from "@playwright/test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -389,7 +390,7 @@ test("a stale legacy key can be replaced before the overview is loaded", async (
 test("all local roles can use the populated operator workspace at supported widths", async ({ browser, isMobile }, info) => {
   test.setTimeout(150_000);
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-layout-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "synthetic-layout-only", artifactsDir: directory });
   const provider = new LocalIdentityProvider(store.db, origin);

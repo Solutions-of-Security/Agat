@@ -44,7 +44,7 @@ test("the original rate replaces one hold, a retry is stable and a receipt canno
   assert.equal(updated.spentMicros,summary().connections[0]?.spentMicros);
   assert.equal(updated.inputMicros,30);
   assert.equal(updated.outputMicros,50);
-  registry.limits("default",{budgetMicros:0,runMicros:0},"admin");
+  registry.limits("default",{revision:1,budgetMicros:0,runMicros:0},"admin");
   const usage={...a.body,inputTokens:10,outputTokens:5};
   assert.throws(()=>a.settle({...usage,inputTokens:11}),{status:409});
   const first=a.settle(usage);

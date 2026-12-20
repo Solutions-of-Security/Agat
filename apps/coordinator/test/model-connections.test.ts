@@ -182,6 +182,14 @@ test("one process moves between a worker and a server connection and back", asyn
   assert.match(last.run.input, /server draft/);
   store.completeLease(worker, last.leaseId, "final draft");
   assert.equal(store.getProcessInstance(String(instance.id))?.status, "completed");
+  const manifest=store.getRunTrace(first.run.id)!.manifest as {
+    stages:Array<{processNodeId:string;serverModel?:unknown}>;
+  };
+  const connected=manifest.stages.filter(s=>s.serverModel);
+  assert.equal(connected.length,1);
+  assert.equal(connected[0]!.processNodeId,"agent-1");
+  assert.deepEqual(connected[0]!.serverModel,{version:1,connectionId:c.id,revision:1,adapter:"ollama",
+    requestedModel:"alpha",reportedModel:null,reportedProvider:null,local:true,answerFormat:"text",routing:null});
 });
 
 test("disabling a future connection commits the completed worker output and fails the process once", t => {
@@ -316,9 +324,10 @@ test("approval is bound to the complete set of current external recipients befor
 });
 
 test("vendor contracts reject incomplete output, restrict upstream selection and keep missing usage unknown",()=>{
-  const conf={provider:"openrouter" as const,endpoint:"https://openrouter.ai/api/v1",model:"m",upstream:"provider",maxTokens:256};
+  const conf={provider:"openrouter" as const,endpoint:"https://openrouter.ai/api/v1",model:"m",upstream:"provider",maxTokens:256,inputMicros:3,outputMicros:12};
   const request=adapters.openrouter.request(conf,[{role:"system",content:"test"}]);
-  assert.deepEqual(request.provider,{only:["provider"],order:["provider"],allow_fallbacks:false,data_collection:"deny",require_parameters:true});
+  assert.deepEqual(request.provider,{only:["provider"],order:["provider"],allow_fallbacks:false,data_collection:"deny",
+    require_parameters:true,max_price:{prompt:"3",completion:"12",request:"0"}});
   assert.throws(()=>adapters.openrouter.parse({choices:[{finish_reason:"length",message:{content:"cut"}}]}));
   const reply=adapters.anthropic.parse({stop_reason:"end_turn",content:[{type:"text",text:"hello"}]});
   assert.equal(reply.text,"hello");assert.equal(reply.inputTokens,undefined);

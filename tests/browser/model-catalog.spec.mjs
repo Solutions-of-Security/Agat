@@ -182,7 +182,17 @@ test("provider route inspection keeps prices, capabilities and limits separate w
     await expect(panel).toContainText(/Ответ по схеме\s*Да/);
     await expect(panel).toContainText(/Миллион входных токенов\s*1 \$/);
     await expect(panel).not.toContainText("меньше заданного");
+    await expect(value("Вход за миллион токенов")).toHaveText("Не выше 2 $");
+    await expect(value("Ответ за миллион токенов")).toHaveText("Нет цены · лимит 8 $");
+    await expect(value("Плата за запрос")).toHaveText("Нет цены · лимит 0 $");
+    await expect(panel).not.toContainText("может исключить этот маршрут");
+    const status=await panel.getByRole("status",{name:"Сравнение цен маршрута"}).elementHandle();
+    const other=panel.getByText("Другие ставки за миллион токенов",{exact:true});
+    await other.click();
+    await expect(value("Рассуждение")).toBeVisible();
     await choice.selectOption("vendor/europe");
+    await expect(value("Рассуждение")).toBeHidden();
+    expect(await status.evaluate(el=>el.isConnected && el.textContent.includes("Выше 0 $"))).toBe(true);
     await expect(value("Ответ по JSON-схеме")).toHaveText("Часть маршрутов");
     await expect(value("Вход")).toHaveText(/3\s072/);
     await expect(value("Ответ")).toHaveText("256");
@@ -191,6 +201,10 @@ test("provider route inspection keeps prices, capabilities and limits separate w
     await expect(panel).toContainText(/Миллион входных токенов\s*0,2 \$/);
     await expect(panel).toContainText(/За запрос\s*0,02 \$/);
     await expect(panel).toContainText(/Код состояния\s*-1/);
+    await expect(value("Ответ за миллион токенов")).toHaveText("Не выше 8 $");
+    await expect(value("Плата за запрос")).toHaveText("Выше 0 $");
+    await expect(panel).toContainText("может исключить этот маршрут");
+    await expect(panel).toContainText("Особые условия и другие ставки");
     await expect(panel).toContainText("Окно маршрута меньше заданного");
     await expect(panel).toContainText("Лимит ответа ниже заданного");
     expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
@@ -199,16 +213,26 @@ test("provider route inspection keeps prices, capabilities and limits separate w
     // are actually outside the visible area. Keep the tested width.
     const size=page.viewportSize();
     const box=await panel.boundingBox();
-    if (box.height>size.height) {
-      await page.setViewportSize({...size,height:Math.ceil(box.height)+160});
-      await panel.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    const resized=box.height+200>size.height;
+    if (resized) {
+      await page.setViewportSize({...size,height:Math.ceil(box.height)+200});
     }
+    await panel.evaluate(el=>el.scrollIntoView({block:"center",behavior:"instant"}));
+    await expect.poll(()=>panel.evaluate(el=>{
+      const box=el.getBoundingClientRect();
+      const heading=el.querySelector(".model-catalog__heading strong");
+      const text=heading.getClientRects()[0];
+      return el.contains(document.elementFromPoint(box.left+16,box.top+12)) &&
+        heading.contains(document.elementFromPoint(text.left+text.width/2,text.top+text.height/2));
+    })).toBe(true);
     await panel.screenshot({path:info.outputPath("provider-routes.png"),animations:"disabled",scale:"css"});
-    if (box.height>size.height) await page.setViewportSize(size);
+    if (resized) await page.setViewportSize(size);
     await choice.selectOption("vendor");
     await expect(value("Вход")).toHaveText("Нет данных");
     await expect(value("Ответ")).toHaveText(/1\s024/);
     await expect(panel).not.toContainText("Лимит ответа ниже заданного");
+    await expect(panel).not.toContainText("может исключить этот маршрут");
+    await expect(value("Плата за запрос")).toHaveText("Нет цены · лимит 0 $");
     expect(viewed).toEqual([{project:"default",id:saved.id,revision:1}]);
     expect(calls).toHaveLength(1);
     expect(registry.summary("default")).toEqual(before);
@@ -250,6 +274,36 @@ test("provider checks clear old results on empty, unrelated and late catalogs",a
     await expect(page.getByText("Настройки изменились. Проверьте подключение заново.")).toBeVisible();
     await expect(panel).toHaveCount(0);
     await expect(inspect).toBeDisabled();
+  });
+});
+
+test("route prices stay exact and disappear if a refreshed tariff disagrees with the selected connection",async ({page})=>{
+  await withCatalog(page,async ({row,registry,config,saved,before})=>{
+    const panel=row.getByRole("region",{name:"Маршруты модели "+model});
+    const inspect=button(row,"Маршруты поставщика");
+    const list=[{tag:"vendor",pricing:{prompt:"2.00000000000000001e-6",completion:"8e-6",request:"0",overrides:[{}]}}];
+    registry.endpointSnapshot=async ()=>({revision:1,...openRouterEndpoints(config,{data:{id:model,endpoints:list}})});
+    await inspect.click();
+    const comparison=panel.getByRole("status",{name:"Сравнение цен маршрута"});
+    await expect(comparison).toContainText("Выше 2 $");
+    await expect(comparison).toContainText("Не выше 8 $");
+    await expect(comparison).toContainText("Не выше 0 $");
+    await expect(panel).toContainText(/Особые условия\s*Да/);
+    await page.route("**/api/v1/model-connections",async route=>{
+      const response=await route.fetch();
+      const json=await response.json();
+      delete json.connections.find(c=>c.id===saved.id).outputMicros;
+      return route.fulfill({response,json});
+    });
+    await inspect.click();
+    await expect(page.getByText("Настройки изменились. Проверьте подключение заново.")).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    await inspect.click();
+    await expect(comparison).toContainText("Выше 2 $");
+    await expect(comparison).toContainText("Предел не задан");
+    await expect(comparison).toContainText("Агат не отправит запрос генерации");
+    await expect(comparison).not.toContainText("может исключить этот маршрут");
+    expect(registry.summary("default")).toEqual(before);
   });
 });
 

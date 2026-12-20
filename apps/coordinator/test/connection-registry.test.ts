@@ -681,7 +681,7 @@ test("model settings and budgets also roll back on a caught audit error",t=>{
     BEGIN SELECT RAISE(ABORT,'model audit unavailable'); END;`);
   for(const attempt of [
     ()=>bind("Second"),
-    ()=>registry.limits("default",{budgetMicros:800,runMicros:500},owner),
+    ()=>registry.limits("default",{revision:1,budgetMicros:800,runMicros:500},owner),
     ()=>registry.update("default",c.id,{revision:1,apiKey:"rotated-fixture"},owner),
     ()=>registry.retire("default",c.id,1,owner),
   ]) {

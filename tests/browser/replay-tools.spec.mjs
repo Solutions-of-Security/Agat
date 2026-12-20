@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { expect } from "@playwright/test";
 import { routedTest, test } from "./isolated-coordinator.mjs";
 import { possibleWrites } from "./mcp-attempts.mjs";
@@ -322,7 +323,7 @@ test("a confirmed receipt takes focus after one submission", async ({page, recov
 
 test("reconciliation uses a personal approval grant and persists independently of the current gateway", async ({page}) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agat-reconcile-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = "http://127.0.0.1:" + port;
   const open = () => new AgatStore(path.join(root, "history.db"), {
     seedDemo: false, credentialsKey: "synthetic-evidence-only", artifactsDir: path.join(root, "artifacts"),

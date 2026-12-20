@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 
 import { useProcessResult } from "./useProcessResult";
 import { RunExternalActions } from "./RunExternalActions";
+import { RunModelHistory } from "./RunModelHistory";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api, subscribeToAdminTokenRequests } from "../lib/api";
@@ -439,6 +440,7 @@ function EvaluationPanel({ run, trace, models, busy, canReplayRuns, onReplay }: 
 
   return (
     <div className="evaluation-panel">
+      <RunModelHistory run={run} manifest={manifest} />
       <div className="manifest-card">
         <div className="manifest-card__title">
           <span><Icon name="shield" size={17} /></span>
@@ -634,6 +636,7 @@ export function RunDetail({
   // A background fetch may require legacy credentials. Consume the user's request
   // to open a prompt only once, on the intended resource in the current run.
   const detailsKey = runDetailsKey(projectId, run);
+  const selectedTraceId = run?.traceId;
   const requestedFiles = useRef<string | null>(null);
   const requestedTrace = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -703,7 +706,7 @@ export function RunDetail({
     api.runTrace(runId, controller.signal, promptForToken)
       .then((next) => {
         if (controller.signal.aborted || activeProjectId() !== projectId) return;
-        if (runDetailsKey(projectId, next.run) !== detailsKey) {
+        if (runDetailsKey(projectId, next.run) !== detailsKey || (selectedTraceId && next.run.traceId !== selectedTraceId)) {
           throw new Error("Журнал относится к другому запуску или версии процесса. Обновите данные.");
         }
         setTrace({ key: detailsKey, value: next });
@@ -717,9 +720,10 @@ export function RunDetail({
         if (!controller.signal.aborted) setTraceLoading(false);
       });
     return () => controller.abort();
-  }, [eventRevision, runId, projectId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure, detailsKey, accessRevision]);
+  }, [eventRevision, runId, projectId, runUpdatedAt, technicalOpen, officeRetry, requiresFileArtifact, missingFailure, detailsKey, selectedTraceId, accessRevision]);
 
-  const sameRun = loadedTrace?.key === detailsKey ? loadedTrace.value : null;
+  const sameRun = loadedTrace?.key === detailsKey &&
+    (!selectedTraceId || loadedTrace.value.run.traceId === selectedTraceId) ? loadedTrace.value : null;
   const trace = run && sameRun && (sameRun.run.updatedAt > run.updatedAt
     || (sameRun.run.updatedAt === run.updatedAt && sameRun.run.status === run.status)) ? sameRun : null;
   // An older replica may omit the result in the trace during a rolling update.

@@ -6,7 +6,7 @@ import { openRouterEndpoints } from "../src/openrouter-endpoints.js";
 import type { OpenRouterFormat, OpenRouterOutput } from "../src/openrouter-output.js";
 
 const router:ProviderConfig={provider:"openrouter",endpoint:"https://openrouter.ai/api/v1",
-  model:"org/text",upstream:"vendor",maxTokens:256,contextWindow:4096};
+  model:"org/text",upstream:"vendor",maxTokens:256,contextWindow:4096,inputMicros:2,outputMicros:8};
 const messages=[{role:"user" as const,content:"Summarize the totals."}];
 const base={tag:"vendor",supported_parameters:["structured_outputs","response_format","tools","tool_choice"]};
 const routes=openRouterEndpoints(router,{data:{id:router.model,endpoints:[base,{...base,tag:"vendor/us"}],

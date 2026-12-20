@@ -1,3 +1,4 @@
+import { fixturePort } from "./fixture-port.mjs";
 import { test, expect } from "@playwright/test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -13,7 +14,7 @@ test.use({ actionTimeout: 15000 });
 test("local identity login, access management, restart and logout on desktop/mobile", async ({ page, context }, testInfo) => {
   test.setTimeout(90000);
   const directory = await mkdtemp(path.join(os.tmpdir(), "agat-local-browser-"));
-  const port = Number(process.env.AGAT_LOCAL_SMOKE_PORT || "8797");
+  const port = fixturePort();
   const origin = `http://127.0.0.1:${port}`;
   const dbPath = path.join(directory, "authority.db");
   let store; let server; let owner; let shutdown;

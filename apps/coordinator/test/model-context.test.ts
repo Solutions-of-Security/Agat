@@ -21,7 +21,7 @@ const reply = { choices: [{ finish_reason: "stop", message: { content: "ok" } }]
 test("every provider measures the exact serialized bytes including policy, escaping and reply reserve", () => {
   for (const provider of ["openai-compatible", "openrouter", "anthropic", "ollama"] as const) {
     const config: ProviderConfig = { provider, model: "fixture", endpoint: "", upstream: "vendor",
-      contextWindow: 4096, maxTokens: 512 };
+      contextWindow: 4096, maxTokens: 512, inputMicros:2, outputMicros:7 };
     const { body, budget } = prepareGeneration(config, messages);
     assert.deepEqual(JSON.parse(body), adapters[provider].request(config, messages));
     assert.equal(budget.requestBytes, Buffer.byteLength(body));
@@ -313,7 +313,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   const expectedReserve = 4096 + 128;
   const reservation = {kind:"tokens",reservedMicros:expectedReserve,inputLimit:4096,outputLimit:128,inputMicros:1,outputMicros:1};
   // A small prompt used to pass this limit. Refuse before opening a connection.
-  registry.limits("default",{budgetMicros:100_000,runMicros:expectedReserve-1},"owner");
+  registry.limits("default",{revision:1,budgetMicros:100_000,runMicros:expectedReserve-1},"owner");
   let lookups = 0;
   onLookup = () => { lookups++; };
   run();
@@ -321,7 +321,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   assert.equal(lookups,0);
   assert.equal(sends,0);
   assert.deepEqual(registry.summary("default").calls,[]);
-  registry.limits("default",{budgetMicros:100_000,runMicros:expectedReserve},"owner");
+  registry.limits("default",{revision:2,budgetMicros:100_000,runMicros:expectedReserve},"owner");
   onLookup = () => {
     const pending = registry.summary("default").calls.filter(row=>row.status==="reserved");
     assert.equal(pending.length,1);
@@ -436,7 +436,7 @@ test("a paid call reconciles a valid receipt once even on truncation and retains
   assert.deepEqual(blocked.details.reservation,reservation);
   for (const original of summary.calls) assert.deepEqual(original.details.reservation,reservation);
 
-  registry.limits("default",{budgetMicros:100_000,runMicros:8192+128},"owner");
+  registry.limits("default",{revision:3,budgetMicros:100_000,runMicros:8192+128},"owner");
   const refreshed = registry.resolve("default",c.reference);
   const selected = store.createRun({name:"Revocation",agentIds:[String(agent.id)],input:"Public text",
     publicModelContext:[pinned(refreshed)],approvalRequired:false});

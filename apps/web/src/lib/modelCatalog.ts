@@ -93,21 +93,56 @@ export async function readModelCatalog(response:Response, path:string, project:s
 
 // Move the decimal point in a verified rate. A binary float would round
 // significant digits in small tariffs. Request prices are already per call.
-export function catalogPrice(value:string|null, unit:"million"|"request"="million") {
+function decimalRate(value:string|null, unit:"million"|"request") {
   const amount=rate(value);
-  if (amount===null) return "Нет данных";
+  if (amount===null) return null;
   const [mantissa,exponent="0"]=amount.toLowerCase().split("e");
   const [whole,fraction=""]=mantissa!.split(".");
   const raw=whole!+fraction;
   const first=raw.search(/[1-9]/);
-  if (first<0) return "0 $";
+  if (first<0) return {digits:"0",point:1};
   const digits=raw.slice(first).replace(/0+$/,"");
   const point=whole!.length+Number(exponent)+(unit==="million" ? 6 : 0)-first;
+  return {digits,point};
+}
+
+export function catalogPrice(value:string|null, unit:"million"|"request"="million") {
+  const amount=decimalRate(value,unit);
+  if (!amount) return "Нет данных";
+  const {digits,point}=amount;
   const decimal=point < -12 || point > 18
     ? digits[0]+(digits.length>1 ? ","+digits.slice(1) : "")+" × 10^"+(point-1)
     : point<=0 ? "0,"+"0".repeat(-point)+digits
     : point>=digits.length ? digits.padEnd(point,"0") : digits.slice(0,point)+","+digits.slice(point);
   return decimal+" $";
+}
+
+export type RouteTariff=Pick<ModelRegistry["connections"][number],"inputMicros"|"outputMicros">;
+
+function comparePrice(value:string|null, unit:"million"|"request", limit?:number) {
+  const amount=decimalRate(value,unit);
+  // Token ceilings are positive integer microdollars per token, numerically
+  // equal to dollars per million. Only the per-request ceiling can be zero.
+  if (typeof limit!=="number" || !Number.isSafeInteger(limit) ||
+      (unit==="million" ? limit<1 || limit>1_000_000 : limit!==0)) return {limit:null,exceeds:null};
+  if (!amount) return {limit,exceeds:null};
+  // The rate grammar bounds both the precision and the exponent. Align
+  // integer coefficients instead of rounding a decimal to binary64.
+  const shift=amount.point-amount.digits.length;
+  const exceeds=BigInt(amount.digits)*10n**BigInt(Math.max(0,shift))
+    > BigInt(limit)*10n**BigInt(Math.max(0,-shift));
+  return {limit,exceeds};
+}
+
+export function compareRoutePrices(
+  price:Pick<OpenRouterCatalogEntry["pricingUsd"],"promptPerToken"|"completionPerToken"|"perRequest">,
+  tariff:RouteTariff,
+) {
+  return {
+    prompt:comparePrice(price.promptPerToken,"million",tariff.inputMicros),
+    completion:comparePrice(price.completionPerToken,"million",tariff.outputMicros),
+    request:comparePrice(price.perRequest,"request",0),
+  };
 }
 
 function validTag(value:unknown):value is string {

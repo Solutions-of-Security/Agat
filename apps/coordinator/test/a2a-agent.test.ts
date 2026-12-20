@@ -806,7 +806,7 @@ function confirmTransfer(store:AgatStore, stage:string, fields?:Record<string,st
 
 test("the next draft cannot reuse a run budget already charged for its first stage", async t => {
   const {registry, store, state, submit} = await paidDraft(t);
-  registry.limits("default",{budgetMicros:5000,runMicros:99},"owner");
+  registry.limits("default",{revision:1,budgetMicros:5000,runMicros:99},"owner");
   state.mode="sync";
   const run=submit("Public",true);
   assert.equal((await runServerModel(store))?.reason,"lease.completed");

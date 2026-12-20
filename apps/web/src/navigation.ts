@@ -138,6 +138,10 @@ export function workspaceCapabilities(user: AuthUser | null) {
   };
 }
 
+export function isOutboundTaskId(id:unknown):id is string {
+  return typeof id==="string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+}
+
 export function outboundTaskRoute(id: string): string {
   return "#a2a?outbound=" + encodeURIComponent(id);
 }
@@ -164,8 +168,7 @@ export function parseAppRoute(hash: string): AppRoute {
     const ids = new URLSearchParams(hash.slice(hash.indexOf("?") + 1)).getAll("outbound");
     if (ids.length) {
       const id = ids[0]!;
-      const valid = ids.length === 1 && rawRunId === undefined &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+      const valid = ids.length === 1 && rawRunId === undefined && isOutboundTaskId(id);
       return { view: "a2a", runId: null, approvalId: null, outboundTaskId: valid ? id : null };
     }
   }
