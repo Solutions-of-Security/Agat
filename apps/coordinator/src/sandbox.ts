@@ -1,4 +1,4 @@
-import { assertCatalogText, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
+import { assertCatalogText, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { BlockList, isIP } from "node:net";
@@ -156,6 +156,7 @@ function normalizeEgress(value: unknown): McpSandboxEgressRule[] {
 function normalizedTool(raw: unknown): McpSandboxProfile["tool"] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("sandbox.tool обязателен");
   const value = raw as Record<string, unknown>;
+  requireDirectExecution(value);
   const name = requiredText(value.name, "sandbox.tool.name", 128);
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
     throw new Error("sandbox.tool.name должен содержать только A-Z, a-z, 0-9, _ и -");

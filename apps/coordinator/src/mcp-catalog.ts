@@ -7,7 +7,9 @@ import { parseStrictJsonText } from "./strict-json.js";
 import type { McpCatalogTool, McpIsolatedToolDefinition, McpSandboxSummary } from "./types.js";
 
 const descriptionLimit = 8_000;
-const format = "complete.v1";
+// v1 discarded execution.taskSupport before caching HTTP tools.
+const previousFormat = "complete.v1";
+const format = "complete.v2";
 export const catalogPrefix = '[{"catalogFormat":"' + format + '",';
 
 export function assertToolName(name: unknown): asserts name is string {
@@ -109,7 +111,22 @@ export function toolAnnotations(value: unknown): Record<string, unknown> {
   return value;
 }
 
+class UnsupportedExecution extends Error {}
+
+// The gateway only dispatches a regular tools/call. Approval and local
+// scheduling never start, poll or cancel an upstream MCP task.
+export function requireDirectExecution(tool: object): void {
+  if (!("execution" in tool) || tool.execution === undefined) return;
+  if (!catalogObject(tool.execution)) throw new UnsupportedExecution("Некорректный режим исполнения инструмента MCP");
+  const mode = tool.execution.taskSupport;
+  if (mode === "required") throw new UnsupportedExecution("Инструменту MCP необходим неподдерживаемый режим задач");
+  if (mode !== undefined && mode !== "forbidden" && mode !== "optional") {
+    throw new UnsupportedExecution("Неизвестный режим исполнения инструмента MCP");
+  }
+}
+
 function checkStoredTool(tool: McpIsolatedToolDefinition): void {
+  requireDirectExecution(tool);
   assertToolName(tool.name);
   if (tool.title != null && (typeof tool.title !== "string" || tool.title.length > 200)) {
     throw new Error("Некорректный заголовок инструмента MCP");
@@ -121,7 +138,7 @@ function checkStoredTool(tool: McpIsolatedToolDefinition): void {
   if (tool.annotations != null) toolAnnotations(tool.annotations);
 }
 
-// Keep the array readable by older coordinators. Never expose storage metadata to models.
+// Keep the array envelope. Older coordinators require their own refresh.
 export function encodeMcpCatalog(tools: readonly McpCatalogTool[]): string {
   return JSON.stringify(tools.map((tool) => {
     checkStoredTool(tool);
@@ -132,7 +149,7 @@ export function encodeMcpCatalog(tools: readonly McpCatalogTool[]): string {
 export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSandboxSummary | null): { tools: McpCatalogTool[]; issue?: string } {
   const http = transport === "http";
   const issue = http
-    ? "Чтобы проверить описания, схемы и аннотации инструментов, обновите каталог MCP."
+    ? "Чтобы проверить режим вызова, описания, схемы и аннотации инструментов, обновите каталог MCP."
     : "Проверьте описание, входную и выходную схемы, аннотации. Задайте определение изолированного инструмента заново.";
   try {
     if (!http && (!profile || (profile.tool.description?.length === descriptionLimit && !profile.verifiedFullDescription))) {
@@ -143,13 +160,25 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
     if (!Array.isArray(entries)) return { tools: [], issue };
     const tools: McpCatalogTool[] = [];
     for (const { catalogFormat, ...tool } of entries) {
-      if (catalogFormat !== format && (http || tool.description.length >= descriptionLimit)) return { tools: [], issue };
+      if (http && catalogFormat !== format) return { tools: [], issue };
+      if (!http && catalogFormat !== previousFormat && catalogFormat !== format &&
+          tool.description.length >= descriptionLimit) return { tools: [], issue };
       checkStoredTool(tool);
       tools.push(tool);
     }
     return { tools };
   } catch {
     return { tools: [], issue };
+  }
+}
+
+function checkCatalogMessage(text: string): void {
+  const payload = parseStrictJsonText(text);
+  // For this protocol revision the SDK removes execution from tools/list.
+  // Inspect each original page, including a result inside a JSON-RPC batch.
+  for (const message of Array.isArray(payload) ? payload : [payload]) {
+    if (!catalogObject(message) || !catalogObject(message.result) || !Array.isArray(message.result.tools)) continue;
+    for (const tool of message.result.tools) if (catalogObject(tool)) requireDirectExecution(tool);
   }
 }
 
@@ -160,7 +189,7 @@ export function checkMcpCatalogStream(contentType: string | null, abort: AbortCo
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const events = media === "text/event-stream" ? createParser({
     onEvent({ event, data }) {
-      if ((!event || event === "message") && data) parseStrictJsonText(data);
+      if ((!event || event === "message") && data) checkCatalogMessage(data);
     },
   }) : null;
   let json = "";
@@ -171,12 +200,12 @@ export function checkMcpCatalogStream(contentType: string | null, abort: AbortCo
         if (text) events.feed(text);
       } else if (media === "application/json") {
         json += text;
-        if (chunk === undefined) parseStrictJsonText(json);
+        if (chunk === undefined) checkCatalogMessage(json);
       }
-    } catch {
+    } catch (cause) {
       // A broken SSE response must not be resumed after a priming event.
       // Keep all upstream data and JSON parser excerpts out of diagnostics.
-      const error = new Error("Некорректный UTF-8 или JSON каталога MCP");
+      const error = cause instanceof UnsupportedExecution ? cause : new Error("Некорректный UTF-8 или JSON каталога MCP");
       abort.abort(error);
       throw error;
     }

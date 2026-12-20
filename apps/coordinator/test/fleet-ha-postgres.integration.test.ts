@@ -3321,6 +3321,10 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       first.saveMcpCatalog(id, tools, 600_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.dueMcpServerIds().includes(id), false);
       assert.deepEqual(second.getMcpServerConnection(id, project)!.catalog, tools);
+      const v1 = JSON.stringify(tools.map(tool=>({catalogFormat:"complete.v1",...tool})));
+      first.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(v1, id);
+      assert.ok(second.dueMcpServerIds().includes(id));
+      assert.deepEqual(second.getMcpServerConnection(id, project)!.catalog, []);
       first.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(JSON.stringify(tools), id);
       assert.ok(second.dueMcpServerIds().includes(id));
       const pending = second.getMcpServerConnection(id, project)!;
