@@ -1,4 +1,5 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
+import { openRouterCatalogEntry } from "./openrouter-catalog.js";
 import { modelEndpoint, type PreparedMessage } from "./data-policy.js";
 import {
   checkedCount, DEFAULT_SERVER_WINDOW, generationBudget, incomplete, ModelContextError, parseModelJson, reportedCostMicros, reportedCount, tokenUsage,
@@ -209,15 +210,56 @@ export async function providerRequest(c: ProviderConfig, key: string, body: stri
     throw new Error("Провайдер вернул некорректный каталог");
   }
   if (!body && data.error != null) throw new Error("Провайдер отклонил запрос");
-  if (key && response.body.includes(Buffer.from(key))) throw new Error("Провайдер вернул ключ в ответе");
+  if (key && (response.body.includes(Buffer.from(key)) || (!body && containsCatalogKey(data, key)))) {
+    throw new Error("Провайдер вернул ключ в ответе");
+  }
   return data;
 }
-export function modelCatalog(c: ProviderConfig, body: ObjectMap) {
-  const models = c.provider === "ollama" ? body.models : body.data;
-  if (!Array.isArray(models)) throw new Error("Некорректный каталог моделей");
-  return models.slice(0, 5000).map(obj).flatMap(entry => {
-    const id = label(entry.id ?? entry.name);
-    const params = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : [];
-    return id ? [{ id, tools: params.includes("tools"), structured: params.includes("structured_outputs") }] : [];
-  });
+// JSON escapes can hide a reflected credential from a raw byte comparison.
+// Traverse iteratively because even a small catalog may contain deep metadata.
+function containsCatalogKey(data: ObjectMap, key: string) {
+  const stack: unknown[] = [data];
+  while (stack.length) {
+    const value = stack.pop();
+    if (typeof value === "string" && value.includes(key)) return true;
+    if (value && typeof value === "object") {
+      for (const field in value) {
+        if (!Object.hasOwn(value, field)) continue;
+        if (field.includes(key)) return true;
+        stack.push((value as ObjectMap)[field]);
+      }
+    }
+  }
+  return false;
+}
+
+type CatalogModel = {
+  id:string;
+  tools:boolean;
+  structured:boolean;
+  openRouter?:ReturnType<typeof openRouterCatalogEntry>;
+};
+
+export function modelCatalog(c: ProviderConfig, body: ObjectMap, observedAt = new Date().toISOString()) {
+  const entries = c.provider === "ollama" ? body.models : body.data;
+  if (!Array.isArray(entries)) throw new Error("Некорректный каталог моделей");
+  const models: CatalogModel[] = [];
+  const seen = new Set<string>();
+  let partial = entries.length > 5000 || body.has_more === true;
+  for (const raw of entries.slice(0, 5000)) {
+    const entry = obj(raw);
+    const id = label(c.provider === "openrouter" ? entry.id : entry.id ?? entry.name);
+    if (!id || !id.trim() || (c.provider === "openrouter" && id.trim() !== id)) { partial = true; continue; }
+    if (c.provider === "openrouter") {
+      if (seen.has(id)) throw new Error("Повторяющийся идентификатор модели в каталоге");
+      seen.add(id);
+      const openRouter = openRouterCatalogEntry(entry, observedAt);
+      models.push({id, tools:openRouter.capabilities.tools === true,
+        structured:openRouter.capabilities.structuredOutputs === true, openRouter});
+    } else {
+      const params = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : [];
+      models.push({id, tools:params.includes("tools"), structured:params.includes("structured_outputs")});
+    }
+  }
+  return {models, partial, observedAt};
 }

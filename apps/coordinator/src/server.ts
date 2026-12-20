@@ -2336,7 +2336,19 @@ export function createCoordinatorServer(
       const catalogId = routeParam(pathname, /^\/api\/v1\/model-connections\/([^/]+)\/catalog$/);
       if (catalogId && request.method === "POST") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        json(response, 200, await store.modelConnections.catalog(auth.projectId,catalogId));
+        const revisions = url.searchParams.getAll("revision");
+        const expected = revisions[0] === undefined ? undefined : Number(revisions[0]);
+        if (revisions.length > 1 || (expected !== undefined &&
+            (!Number.isSafeInteger(expected) || expected < 1 || String(expected) !== revisions[0]))) {
+          throw new HttpError(400,"Некорректная версия подключения");
+        }
+        const snapshot = await store.modelConnections.catalogSnapshot(auth.projectId,catalogId,expected);
+        response.setHeader("content-location",pathname);
+        response.setHeader("x-agat-project-id",auth.projectId);
+        response.setHeader("x-agat-model-revision",String(snapshot.revision));
+        response.setHeader("x-agat-catalog-observed-at",snapshot.observedAt);
+        response.setHeader("x-agat-catalog-partial",String(snapshot.partial));
+        json(response, 200, snapshot.models);
         return;
       }
 

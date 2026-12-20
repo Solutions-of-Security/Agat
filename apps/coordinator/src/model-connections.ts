@@ -347,8 +347,13 @@ export class ModelConnections {
     return blob ? required(decryptCredential(String(blob),this.key).key,4096) : "";
   }
   async catalog(project: string, id: string) {
+    return (await this.catalogSnapshot(project,id)).models;
+  }
+  async catalogSnapshot(project: string, id: string, expectedRevision?: number) {
     const c = this.resolve(project,"connection:"+id);
-    if (c.provider==="a2a") return [{id:c.model,tools:false,structured:false}];
+    if (expectedRevision !== undefined && expectedRevision !== c.revision) throw new ModelRevisionConflict();
+    if (c.provider==="a2a") return {revision:c.revision, observedAt:new Date().toISOString(), partial:false,
+      models:[{id:c.model,tools:false,structured:false}]};
     const reference = pinned(c);
     const permission = () => c.local ? reference : approvedReference(this.transferPolicy(project),reference);
     const initial = permission();
@@ -357,12 +362,16 @@ export class ModelConnections {
     const verify=()=>{
       this.resolve(project,reference);
       if (permission() !== initial) throw new ModelRevisionConflict();
-      signal.throwIfAborted();
-      if (Date.now()>=deadline) throw new Error("Таймаут запроса каталога модели");
+      if (signal.aborted || Date.now()>=deadline) throw new Error("Таймаут запроса каталога модели");
     };
-    const body = await providerRequest(c,this.keyFor(project,c),null,verify,signal,undefined,
-      start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
-    return modelCatalog(c,body);
+    try {
+      const body = await providerRequest(c,this.keyFor(project,c),null,verify,signal,undefined,
+        start=>this.store.withModelHttp(project,c,null,()=>{verify(); start();}));
+      return {revision:c.revision, ...modelCatalog(c,body)};
+    } finally {
+      // A delayed authentication failure is just as stale as a successful list.
+      verify();
+    }
   }
   private lockLaunchBindings(project: string, bindings: Connection[]) {
     if (this.db.dialect !== "postgresql") return;
