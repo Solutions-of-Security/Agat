@@ -188,6 +188,7 @@ export async function a2aHttpRequest(
     omitTaskHistory?: boolean;
     beforeSend?: () => void;
     dispatch?: HttpDispatch;
+    onRequestCreated?: () => void;
     signal?: AbortSignal;
   },
   policy: A2AOutboundPolicy,
@@ -249,6 +250,9 @@ export async function a2aHttpRequest(
       request.on("error", (error) => reject(error instanceof A2ATransportError
         ? error
         : new A2ATransportError(`Transport outbound A2A недоступен: ${error.message}`)));
+      // Header validation in the Node constructor may throw synchronously.
+      // From the first write onwards the outcome may be unknown.
+      input.onRequestCreated?.();
       if (body) request.write(body);
       request.end();
     };
@@ -426,7 +430,7 @@ export async function invokeA2ARemote(
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
   controls: { beforeSend?: () => void; beforeExchange?: () => void; afterExchange?: () => void;
-    signal?: AbortSignal; omitTaskHistory?: boolean; dispatch?: HttpDispatch } = {},
+    signal?: AbortSignal; omitTaskHistory?: boolean; dispatch?: HttpDispatch; onRequestCreated?: () => void } = {},
 ): Promise<Record<string, unknown>> {
   const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange, controls.dispatch);
   if (auth.mode === "oauth2_token_exchange") controls.afterExchange?.();
@@ -436,7 +440,7 @@ export async function invokeA2ARemote(
   const response = await a2aHttpRequest(`${remote.interfaceUrl}/${tenantPrefix}${operation}`, {
     omitTaskHistory: poll && controls.omitTaskHistory,
     signal: controls.signal, beforeSend: controls.beforeSend, dispatch: controls.dispatch,
-    method: poll ? "GET" : "POST",
+    method: poll ? "GET" : "POST", onRequestCreated:controls.onRequestCreated,
     headers: {
       "a2a-version": A2A_PROTOCOL_VERSION,
       ...(effectiveBody ? { "content-type": A2A_MEDIA_TYPE } : {}),

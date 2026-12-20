@@ -173,12 +173,13 @@ export function prepareGeneration(c: ProviderConfig, messages: PreparedMessage[]
 }
 
 export async function providerRequest(c: ProviderConfig, key: string, body: string | null,
-  beforeSend: () => void, signal: AbortSignal, recordFailure?: (usage: ModelReceipt) => void) {
+  beforeSend: () => void, signal: AbortSignal, recordFailure?: (usage: ModelReceipt) => void,
+  dispatch?: (start: () => void) => void, onRequestCreated?: () => void) {
   const adapter = adapters[c.provider];
   let response;
   try {
     response = await a2aHttpRequest(c.endpoint + (body ? adapter.path : adapter.catalog), {
-      method: body ? "POST" : "GET", signal, beforeSend,
+      method: body ? "POST" : "GET", signal, beforeSend, dispatch, onRequestCreated,
       headers: { accept: "application/json", "content-type": "application/json", ...adapter.headers(key) },
       body: body ?? undefined,
     }, { allowLoopback: isLocal(c.endpoint), timeoutMs: 60000, maxResponseBytes: 8 * 1024 * 1024 });

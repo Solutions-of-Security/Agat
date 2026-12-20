@@ -4463,7 +4463,27 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const event = a.db.prepare("SELECT data_json FROM events WHERE type='stage.failed' AND run_id=?").get(oversized.id);
       assert.equal(JSON.parse(String(event?.data_json)).contextLimit,"a2a_input");
       const run = submit("Public text");
-      assert.equal((await runServerModel(a))?.reason,"lease.completed");
+      const dispatch=a.withModelHttp.bind(a);
+      let lockedHandoffs=0;
+      try {
+        a.withModelHttp=(active,binding,lease,send)=>dispatch(active,binding,lease,()=>{
+          assert.equal(active,project);
+          assert.ok(lease);
+          const rows=[
+            ["projects","id",project],["a2a_remotes","id",binding.model],["model_connections","id",binding.id],
+            ["stages","id",lease.stage.id],["runs","id",lease.run.id],
+            ["model_approvals","run_id",run.id],["model_calls","id",lease.leaseId],
+          ] as const;
+          for (const [table,column,key] of rows) {
+            assert.throws(()=>b.db.prepare("SELECT "+column+" FROM "+table+" WHERE "+column+"=? FOR NO KEY UPDATE NOWAIT").get(key),
+              (error:unknown)=>(error as {code?:string}).code==="55P03",table);
+          }
+          lockedHandoffs++;
+          send();
+        });
+        assert.equal((await runServerModel(a))?.reason,"lease.completed");
+        assert.equal(lockedHandoffs,3);
+      } finally { a.withModelHttp=dispatch; }
       assert.equal(await runServerModel(b),null);
       assert.equal(cardReads,2);
       assert.deepEqual(sends,[{skill:"article",tenant:"editor",price:100}]);

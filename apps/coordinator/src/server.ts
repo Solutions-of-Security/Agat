@@ -1636,11 +1636,9 @@ export function createCoordinatorServer(
                 localId = store.reserveDirectA2A(remote,outboundRequest,{subject:auth.subject,display:auth.username},
                   remoteAuth.mode === "oauth2_token_exchange",revision);
               },
-              dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,()=>{
-                // A delegated exchange precedes the message reservation.
-                if (localId) handedOff = true;
-                start();
-              },remote),
+              dispatch:start=>store.withA2AHttp(auth.projectId,"agent",revision,start,remote),
+              // The OAuth exchange has a distinct HTTP request.
+              onRequestCreated:()=>{ handedOff = true; },
             });
           if (!localId) throw new Error("Нет записи об отправке A2A");
           const outboundTask = store.saveDirectA2AResult(remote, localId, upstream);

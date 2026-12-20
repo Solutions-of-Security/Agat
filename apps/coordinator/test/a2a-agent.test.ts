@@ -1079,3 +1079,69 @@ test("a queued draft explains an active project refusal before discovery or rese
   const failure = store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run.id);
   assert.match(String(failure?.message),/Передача данных внешним моделям запрещена/);
 });
+
+for (const phase of ["card","message","poll"] as const) test("an A2A draft rechecks the project during HTTP handoff: "+phase,async t=>{
+  const {store,submit,state,registry}=await paidDraft(t);
+  submit("Public draft");
+  const initial=state.cardReads;
+  const dispatch=store.withModelHttp.bind(store);
+  let step=0;
+  const target=phase==="card" ? 1 : phase==="message" ? 2 : 3;
+  t.mock.method(store,"withModelHttp",(...args:Parameters<typeof dispatch>)=>{
+    if (++step===target) {
+      setModelPolicy(store,"default","admin",{enabled:false,revision:0});
+      setModelPolicy(store,"default","admin",{enabled:true,revision:1});
+    }
+    dispatch(...args);
+  });
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(step,target);
+  assert.equal(state.cardReads-initial,phase==="card" ? 0 : 1);
+  assert.equal(state.sends,phase==="poll" ? 1 : 0);
+  assert.equal(state.polls,0);
+  const summary=registry.summary("default");
+  assert.equal(summary.calls[0]?.status,phase==="poll" ? "failed_unknown" : "blocked");
+  assert.equal(summary.heldMicros,phase==="poll" ? 50 : 0);
+  assert.equal(summary.confirmedMicros,0);
+  assert.equal(await runServerModel(store),null);
+});
+
+test("the caller is still allowed when the model handoff starts after a lock wait",async t=>{
+  const {store,state,submit,registry}=await paidDraft(t);
+  const {id}=submit("Public draft");
+  const lease=store.leaseServerModel()!;
+  const dispatch=store.withModelHttp.bind(store);
+  let revoked=false;
+  t.mock.method(store,"withModelHttp",(...args:Parameters<typeof dispatch>)=>{
+    if (store.listRecentA2AOutboundTasks().length) revoked=true;
+    dispatch(...args);
+  });
+  store.setRunIdentityGuard({
+    bindRun:()=>{},runAudit:()=>undefined,
+    assertRunAllowed(run,project) {
+      if (revoked && run===id && project==="default") throw new Error("actor removed");
+    },
+  });
+  await assert.rejects(registry.execute(lease,AbortSignal.timeout(3000)),/actor removed/);
+  assert.equal(revoked,true);
+  assert.equal(state.sends,0);
+  assert.equal(registry.summary("default").calls[0]?.status,"blocked");
+  assert.equal(registry.summary("default").spentMicros,0);
+});
+
+test("a rejected HTTP header on a paid draft releases the reservation without a POST",async t=>{
+  const {store,state,submit,registry}=await paidDraft(t);
+  const id=String(store.listA2ARemotes("default")[0]!.id);
+  store.updateA2ARemote(id,{auth:{mode:"bearer",bearerToken:"тестовый-заголовок"}});
+  const initial=state.cardReads;
+  submit("Public draft");
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.equal(state.cardReads,initial+1);
+  assert.equal(store.listRecentA2AOutboundTasks().length,1);
+  assert.equal(state.sends,0);
+  assert.equal(state.polls,0);
+  const summary=registry.summary("default");
+  assert.equal(summary.calls[0]?.status,"blocked");
+  assert.equal(summary.spentMicros,0);
+  assert.equal(summary.heldMicros,0);
+});

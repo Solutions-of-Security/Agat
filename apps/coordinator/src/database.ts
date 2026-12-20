@@ -21079,6 +21079,32 @@ export class AgatStore {
   // Its next statement must read the newly committed total.
   modelCostWrite<T>(callback: () => T): T { return this.guardedWrite(callback, "read_committed"); }
 
+  // Take these locks only after DNS and any durable reservations. The caller
+  // verifies current versions and starts the request inside this transaction.
+  withModelHttp(project: string, binding: {id:string;local:boolean;provider:string;model:string},
+    lease: LeasePayload | null, verifyAndStart: () => void) {
+    this.guardedWrite(() => {
+      if (this.db.dialect === "postgresql") {
+        const lock = (sql: string,...values: string[]) => {
+          if (!this.db.prepare(sql+" FOR SHARE").get(...values)) throw new Error("Не удалось подтвердить условия вызова модели");
+        };
+        lock("SELECT id FROM projects WHERE id=?",project);
+        // A registration is locked before the model binding, as on restore.
+        if (binding.provider === "a2a") lock("SELECT id FROM a2a_remotes WHERE project_id=? AND id=?",project,binding.model);
+        lock("SELECT id FROM model_connections WHERE project_id=? AND id=?",project,binding.id);
+        if (lease) {
+          const {stage,run,leaseId} = lease;
+          lock("SELECT id FROM stages WHERE id=? AND run_id=?",stage.id,run.id);
+          lock("SELECT id FROM runs WHERE project_id=? AND id=?",project,run.id);
+          if (!binding.local) lock("SELECT run_id FROM model_approvals WHERE project_id=? AND run_id=?",project,run.id);
+          lock("SELECT id FROM model_calls WHERE project_id=? AND id=?",project,leaseId);
+        }
+      }
+      if (lease) this.runIdentityGuard?.assertRunAllowed(lease.run.id,project);
+      verifyAndStart();
+    },"read_committed");
+  }
+
   // Keep the three directory projections or a connection and its links consistent.
   connectionRead<T>(read: () => T): T { return this.readSnapshot("Connection directory", read); }
 
