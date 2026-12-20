@@ -42,17 +42,18 @@ async function withChat(page, scenario, expectedError, external = false, channel
   const agent = store.createAgent({ name: "Справочная служба", model, role: "Ответы", systemPrompt: "Answer." });
   const worker = store.registerNode({ name: "fixture", platform: "test", models: ["chat-fixture"], enrollmentToken: "unused" });
   const shutdown = new AbortController();
-  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
-    localAuthOrigin: origin, chat: { enabled: true, telegram,
+  const chat = { enabled: true, telegram,
       // The chat transport rejects this loopback target before opening a connection.
-      ...(channel === "https" && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
-    }, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
+      ...((channel === "https" || channel === "run-notice") && { callback: { project: "default", url: "https://127.0.0.1/fixture", secret: "synthetic" } }),
+  };
+  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port, authMode: "local", deploymentProfile: "lite",
+    localAuthOrigin: origin, chat, adminToken: "", oidcEnabled: false, temporalEnabled: false, mcpEnabled: false,
     a2aEnabled: false, sandboxEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin],
     serveWeb: true, webDistPath: fileURLToPath(new URL("../../apps/web/dist", import.meta.url)) },
   store, undefined, undefined, undefined, undefined, undefined, shutdown.signal);
-  // For Telegram, pump only the local sender supplied by the scenario.
+  // For Telegram and isolated run subscriptions, pump only the local test sender.
   const pump = ChatService.prototype.pump;
-  const paused = telegram && mock.method(ChatService.prototype, "pump", async () => {});
+  const paused = telegram || channel === "run-notice" ? mock.method(ChatService.prototype, "pump", async () => {}) : undefined;
   try {
     await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
     await page.goto(origin + "/#runs");
@@ -67,7 +68,7 @@ async function withChat(page, scenario, expectedError, external = false, channel
     if (binding) await box.getByLabel("Где вести диалог").selectOption(binding.id);
     if (channel === "https") await box.getByLabel("Передавать статусы на HTTPS-адрес проекта").check();
     await box.getByRole("button", { name: binding ? "Подключить Telegram" : "Начать диалог" }).click();
-    await scenario({ box, store, worker, identities, binding, telegram, pump, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
+    await scenario({ box, store, worker, identities, binding, telegram, pump, chat, owner, text: box.getByRole("textbox", { name: "Сообщение", exact: true }),
       send: box.getByRole("button", { name: "Отправить", exact: true }),
       retry: box.getByRole("button", { name: "Повторить отправку", exact: true }),
       runs: () => store.db.prepare("SELECT COUNT(*) AS n FROM runs").get().n });
@@ -618,4 +619,127 @@ test("a damaged notification has no replay control and does not hide its neighbo
     await expect(section.getByRole("listitem").filter({ hasText: ids[0] }).getByRole("button")).toBeEnabled();
     await expect(text).toHaveValue("Отвечу позже");
   }, undefined, false, "https");
+});
+
+async function openRunSubscription(page, box) {
+  await box.getByLabel("Сообщение", { exact: true }).fill("Подготовить сводку по договору");
+  await box.getByRole("button", { name: "Отправить", exact: true }).click();
+  await box.getByText("Открыть запуск · В очереди").click();
+  await expect(box).toHaveCount(0);
+  const open = page.getByRole("button", { name: "Уведомления о запуске", exact: true });
+  await open.click();
+  const modal = page.getByRole("dialog", { name: "Уведомления о запуске", exact: true });
+  return { open, modal, enable: modal.getByRole("button", { name: "Включить уведомления", exact: true }),
+    disable: modal.getByRole("button", { name: "Отключить", exact: true }) };
+}
+
+test("owner opts in to run notifications and can stop delivery without cancelling the run", async ({ page }, testInfo) => {
+  await withChat(page, async ({ box, store }) => {
+    const writes = [];
+    page.on("request", request => {
+      if (request.method() === "POST" && request.url().includes("/chat/run-subscriptions/")) writes.push(request.postDataJSON());
+    });
+    const { open, modal, enable, disable } = await openRunSubscription(page, box);
+    await expect(enable).toBeEnabled();
+    await expect(modal).toContainText("HTTPS-приёмник проекта");
+    await expect(modal).toContainText("30 дней");
+    await expect(modal).not.toContainText(/127\.0\.0\.1|fixture|synthetic/);
+    await expect(modal.locator("input")).toHaveCount(0);
+    expect(writes).toHaveLength(0);
+    expect(await modal.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("run-subscribe.png"), animations: "disabled" });
+    await enable.click();
+    await expect(disable).toBeEnabled();
+    expect(writes).toHaveLength(1);
+    expect(Object.keys(writes[0])).toEqual(["targetVersion"]);
+    const watch = () => store.db.prepare("SELECT id, watch_run, closed FROM chat_sessions WHERE watch_run IS NOT NULL").get();
+    const initial = watch();
+    expect(initial.closed).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(modal).toHaveCount(0);
+    await expect(open).toBeFocused();
+    await open.click();
+    await disable.click();
+    const confirm = page.getByRole("dialog", { name: "Отключить уведомления?" });
+    await expect(confirm).toContainText("Запуск продолжится");
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    expect(writes).toHaveLength(1);
+    await disable.click();
+    await confirm.getByRole("button", { name: "Отключить подписку" }).click();
+    await expect(modal.getByRole("heading", { name: "Подписка отключена" })).toBeVisible();
+    expect(writes.slice(1)).toEqual([{ subscriptionId: initial.id }]);
+    expect(watch().closed).toBe(1);
+    expect(store.getRun(initial.watch_run).status).toBe("queued");
+    await expect(enable).toHaveCount(0);
+    await expect(disable).toHaveCount(0);
+  }, undefined, false, "run-notice");
+});
+
+test("unrelated preview and lost subscription receipt never cause a second write", async ({ page }) => {
+  await withChat(page, async ({ box, store }) => {
+    let reads = 0, writes = 0;
+    await page.route("**/chat/run-subscriptions/*", async route => {
+      const result = await route.fetch();
+      const original = await result.json();
+      if (route.request().method() === "GET") {
+        if (++reads === 1) return route.fulfill({ json: { ...original, runId: randomUUID() } });
+        return route.fulfill({ response: result });
+      }
+      writes++;
+      return route.fulfill({ status: 206, json: original });
+    });
+    const { modal, enable, disable } = await openRunSubscription(page, box);
+    await expect(modal.getByRole("alert")).toContainText("Не удалось проверить подписку");
+    await expect(enable).toHaveCount(0);
+    await modal.getByRole("button", { name: "Обновить" }).click();
+    await enable.click();
+    await expect(disable).toBeEnabled();
+    await expect(modal.getByRole("status")).toContainText("Изменение не подтверждено");
+    expect(writes).toBe(1);
+    expect(reads).toBeGreaterThanOrEqual(3);
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions WHERE watch_run IS NOT NULL").get().n).toBe(1);
+    await page.evaluate(() => { window.location.hash = "#overview"; });
+    await expect(modal).toHaveCount(0);
+    expect(writes).toBe(1);
+  }, undefined, false, "run-notice");
+});
+
+test("previously subscribed owners can turn off notifications after the administrator removes the callback", async ({ page }) => {
+  await withChat(page, async ({ box, store, chat }) => {
+    const { open, modal, enable, disable } = await openRunSubscription(page, box);
+    await enable.click();
+    await expect(disable).toBeEnabled();
+    await page.keyboard.press("Escape");
+    chat.enabled = false;
+    delete chat.callback;
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Диалоги", exact: true })).toHaveCount(0);
+    await open.click();
+    await expect(modal.getByText(/Передача недоступна/)).toBeVisible();
+    await disable.click();
+    await page.getByRole("dialog", { name: "Отключить уведомления?" })
+      .getByRole("button", { name: "Отключить подписку" }).click();
+    await expect(modal.getByRole("heading", { name: "Подписка отключена" })).toBeVisible();
+    expect(store.db.prepare("SELECT closed FROM chat_sessions WHERE watch_run IS NOT NULL").get().closed).toBe(1);
+  }, undefined, false, "run-notice");
+});
+
+test("a replacement login cannot refresh the old tab's run subscription", async ({ page }) => {
+  await withChat(page, async ({ box, owner, store }) => {
+    const { modal, enable } = await openRunSubscription(page, box);
+    await expect(enable).toBeEnabled();
+    const incoming = page.waitForResponse(response => response.request().method() === "GET" &&
+      response.url().includes("/chat/run-subscriptions/"));
+    // Replace the browser cookie without updating the original tab's CSRF value.
+    const login = await page.context().request.post(new URL("/api/v1/auth/local/login", page.url()).href,
+      { data: { token: owner.token }, headers: { origin: new URL(page.url()).origin } });
+    expect(login.status()).toBe(200);
+    await modal.getByRole("button", { name: "Обновить" }).click();
+    const refused = await incoming;
+    expect(refused.status()).toBe(403);
+    await expect(modal.getByRole("alert")).toContainText("Изменились права или сеанс");
+    await expect(enable).toHaveCount(0);
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM chat_sessions WHERE watch_run IS NOT NULL").get().n).toBe(0);
+  }, /server responded with a status of 403/, false, "run-notice");
 });

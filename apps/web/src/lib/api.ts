@@ -514,6 +514,13 @@ export const api = {
   reviewLaunch,
   packReleaseSession,
   chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`, init, false),
+  runSubscription: async (runId: string, action: "read" | "subscribe" | "disable", init: RequestOptions) => {
+    const path = `/chat/run-subscriptions/${encodeURIComponent(runId)}` + (action === "disable" ? "/disable" : "");
+    const response = await authorizedFetch(path, { ...init, headers: sessionReadHeaders(), method: action === "read" ? "GET" : "POST",
+      redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   chatDeliveries: async (id: string, filter: "all" | "attention", before: string | undefined, init: RequestOptions) => {
     const query = new URLSearchParams({ filter });
     if (before) query.set("before", before);

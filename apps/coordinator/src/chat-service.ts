@@ -574,6 +574,13 @@ export class ChatService {
     return { ...deliveryScope(session), deliveries, nextBefore };
   }
 
+  hasRunSubscriptions(actor: Actor): boolean {
+    // A removed callback must not hide the owner's existing stop control.
+    return actor.principalKind === "user" && Boolean(this.db.prepare(`SELECT 1 FROM chat_sessions
+      WHERE project = ? AND subject = ? AND deadline > ? AND watch_run IS NOT NULL LIMIT 1`)
+      .get(actor.projectId, actor.subject, this.clock()));
+  }
+
   private deliveryMetrics(actor: Actor) {
     const current = this.auth.assertCurrent(actor, actor.projectId, "admin");
     if (!current.roles.has("admin")) throw new AuthenticationError(403, "Требуется администратор проекта");
