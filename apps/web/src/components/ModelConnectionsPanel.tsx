@@ -253,6 +253,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       const latest=matches[0];
       if (matches.length!==1 || !latest?.enabled || latest.archive || latest.revision!==c.revision
           || latest.provider!==c.provider || latest.model!==c.model || latest.endpoint!==c.endpoint
+          || latest.inputMicros!==c.inputMicros || latest.outputMicros!==c.outputMicros
           || latest.upstream!==c.upstream || latest.answerFormat!==c.answerFormat || latest.consentReference!==c.consentReference) {
         setError("Настройки изменились. Проверьте подключение заново.");
       } else if (result) setCatalog(result);
@@ -460,7 +461,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         </>}
       </div>
       {catalog?.id===c.id && catalog.revision===c.revision && c.enabled && !c.archive && !outdated && currentSession() &&
-        <ModelCatalog result={catalog} contextWindow={c.contextWindow ?? 16384} maxTokens={c.maxTokens} onClose={()=>setCatalog(undefined)}/>}
+        <ModelCatalog result={catalog} tariff={c} contextWindow={c.contextWindow ?? 16384} maxTokens={c.maxTokens} onClose={()=>setCatalog(undefined)}/>}
       {c.archive && editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision &&
         <RestoreModel key={c.revision} model={c} locked={locked} close={()=>setEditor(null)}
           change={(change,check)=>void changeArchive(c,change,check)}/>}

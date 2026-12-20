@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { OpenRouterCatalogEntry } from "../../../coordinator/src/openrouter-catalog";
-import { catalogPrice, type CatalogCheck, type ProviderResult } from "../lib/modelCatalog";
+import { catalogPrice, compareRoutePrices, type CatalogCheck, type ProviderResult, type RouteTariff } from "../lib/modelCatalog";
 import "./model-catalog.css";
 
 const coverage={all:"Все маршруты",some:"Часть маршрутов",none:"Ни один маршрут",unknown:"Недостаточно данных"};
@@ -71,8 +71,29 @@ function Properties({data,windowSize}:{data:OpenRouterCatalogEntry;windowSize:nu
   </>;
 }
 
-function ProviderRoutes({result,contextWindow,maxTokens}:{
-  result:ProviderResult;contextWindow:number;maxTokens:number;
+function RouteComparison({price,tariff}:{price:OpenRouterCatalogEntry["pricingUsd"];tariff:RouteTariff}) {
+  const {prompt,completion,request}=compareRoutePrices(price,tariff);
+  const describe=({limit,exceeds}:typeof prompt)=>{
+    if (limit===null) return "Предел не задан";
+    const cap=tokens.format(limit)+" $";
+    return exceeds===null ? "Нет цены · лимит "+cap : (exceeds ? "Выше " : "Не выше ")+cap;
+  };
+  return <div role="status" aria-label="Сравнение цен маршрута">
+    <h4>Пределы цен подключения</h4>
+    <dl>
+      <Data label="Вход за миллион токенов" value={describe(prompt)}/>
+      <Data label="Ответ за миллион токенов" value={describe(completion)}/>
+      <Data label="Плата за запрос" value={describe(request)}/>
+    </dl>
+    {prompt.limit===null || completion.limit===null
+      ? <p className="connection-call__failure">Проверьте тариф входа и ответа. До исправления Агат не отправит запрос генерации.</p>
+      : (prompt.exceeds || completion.exceeds || request.exceeds) &&
+        <p className="connection-call__failure">Цена выше заданного предела. OpenRouter может исключить этот маршрут.</p>}
+  </div>;
+}
+
+function ProviderRoutes({result,contextWindow,maxTokens,tariff}:{
+  result:ProviderResult;contextWindow:number;maxTokens:number;tariff:RouteTariff;
 }) {
   const [selected,setSelected]=useState("");
   const route=result.routes.find(item=>item.tag===selected) ?? result.routes.find(item=>item.match==="exact") ?? result.routes[0];
@@ -102,7 +123,7 @@ function ProviderRoutes({result,contextWindow,maxTokens}:{
       <p>В подключении указан <strong>{result.upstream}</strong>. Просмотр вариантов не меняет маршрут вызова
         и не подтверждает доступ к нему.</p>
     </div>
-    <div className="model-catalog__grid" key={route.tag}>
+    <div className="model-catalog__grid">
       <div>
         <h4>Маршрут OpenRouter</h4>
         <dl>
@@ -126,14 +147,16 @@ function ProviderRoutes({result,contextWindow,maxTokens}:{
           {smallerResponse && "Лимит ответа ниже заданного в подключении."}
         </p>}
       </div>
-      <Prices price={route.pricingUsd}/>
+      <Prices key={route.tag} price={route.pricingUsd}/>
+      <RouteComparison price={route.pricingUsd} tariff={tariff}/>
     </div>
-    <p>Цены приведены для просмотра. Тариф и бюджет подключения остаются прежними.</p>
+    <p>Сравнение учитывает только вход, ответ и плату за запрос. Если цены нет, считать её нулевой нельзя.
+      Особые условия и другие ставки могут изменить итоговый счёт. Тариф и бюджет подключения остаются прежними.</p>
   </>;
 }
 
-export function ModelCatalog({result,contextWindow,maxTokens,onClose}:{
-  result:CatalogCheck;contextWindow:number;maxTokens:number;onClose:()=>void;
+export function ModelCatalog({result,contextWindow,maxTokens,tariff,onClose}:{
+  result:CatalogCheck;contextWindow:number;maxTokens:number;tariff:RouteTariff;onClose:()=>void;
 }) {
   const heading="routes" in result
     ? result.routes.length ? "Маршруты в каталоге поставщика · "+result.routes.length : "По этому коду поставщика маршруты не найдены."
@@ -148,7 +171,7 @@ export function ModelCatalog({result,contextWindow,maxTokens,onClose}:{
       <button type="button" className="button button--secondary" onClick={onClose}>Скрыть результат</button>
     </div>
     {"routes" in result
-      ? <ProviderRoutes key={result.id+result.observedAt} result={result} contextWindow={contextWindow} maxTokens={maxTokens}/>
+      ? <ProviderRoutes key={result.id+result.observedAt} result={result} contextWindow={contextWindow} maxTokens={maxTokens} tariff={tariff}/>
       : result.details && <Properties data={result.details} windowSize={contextWindow}/>}
   </section>;
 }
