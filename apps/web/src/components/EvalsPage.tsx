@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { api, ApiError } from "../lib/api";
 import type {
   Agent,
+  ModelConnection,
   AgatRole,
   CreateEvalExperimentRequest,
   CreateGoldenDatasetRequest,
@@ -15,6 +16,8 @@ import type {
   PromptRegistryEntry,
 } from "../types";
 import { EvalModelNotice, EvalModelScore } from "./EvalModelStatus";
+import { EvalModelField } from "./EvalModelField";
+import { candidateChoice, evalModelChoice, initialEvalModel, localEvalModels, modelAfterPromptChange } from "../lib/evalModels";
 import { missingJudgeResult, withLatestEval } from "../lib/evalSnapshot";
 import { AccessibleTabList, TabPanel, type TabDefinition } from "./AccessibleTabs";
 import { useActionDialog } from "./ActionDialog";
@@ -29,6 +32,8 @@ interface EvalsPageProps {
   projectId: string;
   agents: Agent[];
   models: string[];
+  connections?: ModelConnection[];
+  runAccess: boolean;
   collections: KnowledgeCollection[];
   roles: AgatRole[];
   onChanged: () => Promise<void>;
@@ -123,7 +128,7 @@ function Gate({ name, value }: { name: string; value: "pass" | "fail" | "pending
   return <span className={`eval-gate eval-gate--${value}`}><small>{name}</small>{gateCopy[value]}</span>;
 }
 
-export function EvalsPage({ projectId, agents, models, collections, roles, onChanged }: EvalsPageProps) {
+export function EvalsPage({ projectId, agents, models, connections, collections, roles, runAccess, onChanged }: EvalsPageProps) {
   const requestAction = useActionDialog();
   const requestedDataset = new URLSearchParams(window.location.hash.split("?")[1]).get("datasetId");
   const datasetTarget = requestedDataset && /^[a-zA-Z0-9_-]{1,100}$/.test(requestedDataset) ? requestedDataset : null;
@@ -147,13 +152,17 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   const [reviewItem, setReviewItem] = useState<(GoldenEvalItem & {rubric: EvalRubricCriterion[]}) | null>(null);
   const [reviewScores, setReviewScores] = useState<Record<string, number>>({});
   const [reviewRationale, setReviewRationale] = useState("");
+  const [modelEdited, setModelEdited] = useState(false);
   const [judgeModel, setJudgeModel] = useState("");
+  const localModels = localEvalModels(connections);
+  const judgeChoice = evalModelChoice(judgeModel, localModels);
+  const candidate = experimentEditor && candidateChoice(experimentEditor, localModels, agents, snapshot?.datasets ?? []);
 
   const canDesign = can(roles, ["admin", "designer"]);
-  const canRun = can(roles, ["admin", "designer", "operator"]);
+  const canRun = runAccess && can(roles, ["admin", "designer", "operator"]);
   const canReview = can(roles, ["admin", "designer", "operator", "auditor"]);
   const experimentPrerequisite = !canRun
-    ? "Текущая роль может только просматривать качество."
+    ? "В этом сеансе нет права на запуск экспериментов."
     : loading
       ? "Загружаем доступные datasets и prompts."
       : !snapshot?.datasets.length
@@ -335,6 +344,8 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   }
 
   function openExperiment() {
+    setError(null);
+    setModelEdited(false);
     const dataset = snapshot?.datasets[0];
     const prompt = snapshot?.prompts[0];
     const agentId = prompt?.agentId ?? agents[0]?.id ?? "";
@@ -345,14 +356,19 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
       agentId,
       promptId: prompt?.id ?? "",
       promptVersion: prompt?.activeVersion ?? 1,
-      model: prompt?.activeModel ?? null,
+      model: initialEvalModel(prompt?.activeModel, localModels),
       minQualityScore: 80,
     });
   }
 
+  function editExperiment(change: Partial<CreateEvalExperimentRequest>) {
+    setError(null);
+    setExperimentEditor(current => current ? {...current, ...change} : null);
+  }
+
   function saveExperiment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!experimentEditor) return;
+    if (busy || !canRun || !experimentEditor?.name.trim() || !candidate || candidate.error) return;
     void mutate(async () => {
       const created = await api.createEvalExperiment(experimentEditor);
       target.current = created.id;
@@ -380,7 +396,8 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
   }
 
   function startJudge() {
-    if (!detail || !judgeModel.trim()) return;
+    if (busy || !canRun || !detail || detail.id!==selectedExperimentId || detail.gates.completion!=="pass" ||
+        judgeChoice.error || !judgeModel.trim()) return;
     void mutate(() => api.judgeEvalExperiment(detail.id, judgeModel.trim()));
   }
 
@@ -426,7 +443,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
         </div>
         <div className="page-title__action-stack">
           <button className="button button--primary" type="button" onClick={openExperiment} disabled={Boolean(experimentPrerequisite)} aria-describedby={experimentPrerequisite ? "experiment-prerequisite" : undefined}>
-            <Icon name="play" size={17} />Новый experiment
+            <Icon name="play" size={17} />Новый эксперимент
           </button>
           {experimentPrerequisite ? <p id="experiment-prerequisite">{experimentPrerequisite}</p> : null}
         </div>
@@ -449,7 +466,7 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
 
       <TabPanel active={tab === "experiments"} className="evals-workspace" idPrefix="quality" tabId="experiments">
           <aside className="evals-list">
-            <header><div><strong>Batch runs</strong><small>Dataset × prompt × model</small></div><button type="button" onClick={openExperiment} disabled={Boolean(experimentPrerequisite)} aria-label="Новый experiment" aria-describedby={experimentPrerequisite ? "experiment-prerequisite" : undefined}><Icon name="plus" size={15} /></button></header>
+            <header><div><strong>Batch runs</strong><small>Dataset × prompt × model</small></div><button type="button" onClick={openExperiment} disabled={Boolean(experimentPrerequisite)} aria-label="Новый эксперимент" aria-describedby={experimentPrerequisite ? "experiment-prerequisite" : undefined}><Icon name="plus" size={15} /></button></header>
             {(snapshot?.experiments ?? []).map((experiment) => (
               <button className={selectedExperimentId === experiment.id ? "is-active" : ""} type="button" onClick={() => void selectExperiment(experiment.id)} key={experiment.id}>
                 <span><strong>{experiment.name}</strong><small>{experiment.datasetName} v{experiment.datasetVersion} · {experiment.model ?? "auto"}</small></span>
@@ -482,9 +499,14 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
                 <EvalModelNotice candidate={detail.staleCandidate} judge={detail.staleJudge} manual
                   unverified={detail.items.some(item=>!!item.candidateError)} missingJudge={missingJudgeResult(detail)} />
                 <div className="eval-judge-bar">
-                  <div><strong>Optional model judge</strong><small>Запускается как отдельный локальный run; raw output hash остаётся в audit trail.</small></div>
-                  <input value={judgeModel} list="eval-model-options" placeholder="judge model" onChange={(event) => setJudgeModel(event.target.value)} disabled={!canRun || detail.gates.completion !== "pass"} />
-                  <button className="button button--secondary" type="button" disabled={busy || !canRun || !judgeModel.trim() || detail.gates.completion !== "pass"} onClick={startJudge}>Запустить judge</button>
+                  <div><strong>Дополнительная оценка модели-судьи</strong>
+                    <small>Агат отдельно проверит каждый ответ и сохранит оценку в истории.</small>
+                  </div>
+                  <EvalModelField judge value={judgeModel} choice={judgeChoice} onChange={setJudgeModel}
+                    disabled={busy || !canRun || detail.gates.completion !== "pass"} />
+                  <button className="button button--secondary" type="button"
+                    disabled={busy || !canRun || !!judgeChoice.error || !judgeModel.trim() || detail.gates.completion !== "pass"}
+                    onClick={startJudge}>Запустить судью</button>
                 </div>
                 <div className="eval-items">
                   {detail.items.map((item) => (
@@ -541,13 +563,73 @@ export function EvalsPage({ projectId, agents, models, collections, roles, onCha
           </div>
       </TabPanel>
 
-      <datalist id="eval-model-options">{models.map((model) => <option value={model} key={model} />)}</datalist>
+      <datalist id="eval-model-options">{models.filter(model=>!model.trim().startsWith("connection:")).map((model) => <option value={model} key={model} />)}</datalist>
 
       {promptEditor ? <Modal title={promptEditor.promptId ? `Новая версия · ${promptEditor.name}` : "Новый standalone prompt"} subtitle="Сохранённую версию нельзя изменить; promotion требует PASS experiment." onClose={() => setPromptEditor(null)}><form className="eval-form" onSubmit={savePrompt}>{!promptEditor.promptId ? <label className="field"><span>Название</span><input required maxLength={120} value={promptEditor.name} onChange={(event) => setPromptEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label> : null}<label className="field"><span>Prompt</span><textarea required rows={12} maxLength={20_000} value={promptEditor.content} onChange={(event) => setPromptEditor((current) => current ? { ...current, content: event.target.value } : current)} /></label><label className="field"><span>Комментарий версии</span><input maxLength={1_000} value={promptEditor.note} onChange={(event) => setPromptEditor((current) => current ? { ...current, note: event.target.value } : current)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setPromptEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Зафиксировать версию</button></div></form></Modal> : null}
 
       {datasetEditor ? <Modal title={datasetEditor.datasetId ? `Новая версия · ${datasetEditor.name}` : "Новый golden dataset"} subtitle="Reference хранится для reviewer/judge; deterministic checks используют только явные must/must not фразы." onClose={() => setDatasetEditor(null)}><form className="eval-form eval-dataset-form" onSubmit={saveDataset}><div className="eval-form__grid"><label className="field"><span>Название</span><input required disabled={Boolean(datasetEditor.datasetId)} maxLength={120} value={datasetEditor.name} onChange={(event) => setDatasetEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label><label className="field"><span>Комментарий версии</span><input maxLength={1_000} value={datasetEditor.changeNote} onChange={(event) => setDatasetEditor((current) => current ? { ...current, changeNote: event.target.value } : current)} /></label></div><label className="field"><span>Описание</span><input maxLength={2_000} value={datasetEditor.description} onChange={(event) => setDatasetEditor((current) => current ? { ...current, description: event.target.value } : current)} /></label><section className="eval-form-section"><header><div><strong>Human rubric</strong><small>Weighted score 0–100</small></div><button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, rubric: [...current.rubric, { id: `criterion_${current.rubric.length + 1}`, label: "", description: "", weight: 1 }] } : current)}><Icon name="plus" size={14} />Критерий</button></header>{datasetEditor.rubric.map((criterion, index) => <div className="rubric-row" key={`${criterion.id}-${index}`}><input required placeholder="ID" value={criterion.id} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, id: event.target.value } : item) } : current)} /><input required placeholder="Название критерия" value={criterion.label} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, label: event.target.value } : item) } : current)} /><input placeholder="Описание" value={criterion.description} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, description: event.target.value } : item) } : current)} /><input type="number" min={0.1} max={100} step={0.1} value={criterion.weight} onChange={(event) => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.map((item, itemIndex) => itemIndex === index ? { ...item, weight: Number(event.target.value) } : item) } : current)} /><button type="button" aria-label="Удалить критерий" onClick={() => setDatasetEditor((current) => current ? { ...current, rubric: current.rubric.filter((_item, itemIndex) => itemIndex !== index) } : current)}><Icon name="trash" size={14} /></button></div>)}</section><section className="eval-form-section"><header><div><strong>Golden examples</strong><small>От 1 до 200</small></div><button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, examples: [...current.examples, emptyExample()] } : current)}><Icon name="plus" size={14} />Пример</button></header>{datasetEditor.examples.map((example, index) => <article className="example-editor" key={index}><header><strong>Пример {index + 1}</strong>{datasetEditor.examples.length > 1 ? <button type="button" onClick={() => setDatasetEditor((current) => current ? { ...current, examples: current.examples.filter((_item, itemIndex) => itemIndex !== index) } : current)}><Icon name="trash" size={14} /></button> : null}</header><input placeholder="Название" maxLength={120} value={example.name} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item) } : current)} /><textarea required rows={3} placeholder="Input" value={example.input} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, input: event.target.value } : item) } : current)} /><textarea rows={3} placeholder="Reference output для human/judge" value={example.referenceOutput} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, referenceOutput: event.target.value } : item) } : current)} /><div className="eval-form__grid"><input placeholder="Must contain: через запятую" value={example.requiredTerms} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, requiredTerms: event.target.value } : item) } : current)} /><input placeholder="Must not contain: через запятую" value={example.forbiddenTerms} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, forbiddenTerms: event.target.value } : item) } : current)} /></div>{collections.length ? <div className="example-editor__collections"><span>Knowledge snapshot</span>{collections.map((collection) => <label key={collection.id}><input type="checkbox" checked={example.knowledgeCollectionIds.includes(collection.id)} onChange={(event) => setDatasetEditor((current) => current ? { ...current, examples: current.examples.map((item, itemIndex) => itemIndex === index ? { ...item, knowledgeCollectionIds: event.target.checked ? [...item.knowledgeCollectionIds, collection.id] : item.knowledgeCollectionIds.filter((id) => id !== collection.id) } : item) } : current)} />{collection.name}</label>)}</div> : null}</article>)}</section><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setDatasetEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Зафиксировать dataset</button></div></form></Modal> : null}
 
-      {experimentEditor ? <Modal title="Новый golden experiment" subtitle="Каждый run получает exact dataset, prompt version и model pin." onClose={() => setExperimentEditor(null)}><form className="eval-form" onSubmit={saveExperiment}><label className="field"><span>Название</span><input required maxLength={120} autoFocus value={experimentEditor.name} onChange={(event) => setExperimentEditor((current) => current ? { ...current, name: event.target.value } : current)} /></label><div className="eval-form__grid"><label className="field"><span>Dataset</span><select required value={experimentEditor.datasetId} onChange={(event) => { const dataset = snapshot?.datasets.find((item) => item.id === event.target.value); setExperimentEditor((current) => current ? { ...current, datasetId: event.target.value, datasetVersion: dataset?.currentVersion ?? 1 } : current); }}>{snapshot?.datasets.map((dataset) => <option value={dataset.id} key={dataset.id}>{dataset.name} · v{dataset.currentVersion}</option>)}</select></label><label className="field"><span>Prompt version</span><select required value={`${experimentEditor.promptId}:${experimentEditor.promptVersion}`} onChange={(event) => { const [promptId, rawVersion] = event.target.value.split(":"); const prompt = snapshot?.prompts.find((item) => item.id === promptId); setExperimentEditor((current) => current && promptId ? { ...current, promptId, promptVersion: Number(rawVersion), agentId: prompt?.agentId ?? current.agentId, model: prompt?.activeModel ?? current.model } : current); }}>{snapshot?.prompts.flatMap((prompt) => prompt.versions.map((version) => <option value={`${prompt.id}:${version.version}`} key={`${prompt.id}:${version.version}`}>{prompt.name} · v{version.version}{version.active ? " · active" : ""}</option>))}</select></label></div><div className="eval-form__grid"><label className="field"><span>Agent runtime</span><select required value={experimentEditor.agentId} onChange={(event) => setExperimentEditor((current) => current ? { ...current, agentId: event.target.value } : current)}>{agents.map((agent) => <option value={agent.id} key={agent.id}>{agent.name}</option>)}</select></label><label className="field"><span>Model pin</span><input list="eval-model-options" maxLength={200} value={experimentEditor.model ?? ""} placeholder="auto" onChange={(event) => setExperimentEditor((current) => current ? { ...current, model: event.target.value || null } : current)} /></label></div><label className="field"><span>Quality threshold · {experimentEditor.minQualityScore}/100</span><input type="range" min={0} max={100} step={1} value={experimentEditor.minQualityScore} onChange={(event) => setExperimentEditor((current) => current ? { ...current, minQualityScore: Number(event.target.value) } : current)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setExperimentEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Запустить batch</button></div></form></Modal> : null}
+      {experimentEditor && candidate && <Modal title="Новый эксперимент"
+        subtitle="У каждого ответа сохраняются версия набора, инструкция и выбранная модель."
+        onClose={() => { if (!busy) setExperimentEditor(null); }}>
+        <form className="eval-form" onSubmit={saveExperiment}>
+          <label className="field"><span>Название</span>
+            <input required maxLength={120} autoFocus value={experimentEditor.name} disabled={busy}
+              onChange={event => editExperiment({name: event.target.value})} />
+          </label>
+          <div className="eval-form__grid">
+            <label className="field"><span>Набор примеров</span>
+              <select required disabled={busy} value={experimentEditor.datasetId} onChange={event => {
+                const dataset = snapshot?.datasets.find(item => item.id === event.target.value);
+                if (dataset) editExperiment({datasetId: dataset.id, datasetVersion: dataset.currentVersion});
+              }}>
+                {snapshot?.datasets.map(dataset =>
+                  <option value={dataset.id} key={dataset.id}>{dataset.name} · v{dataset.id===experimentEditor.datasetId
+                    ? experimentEditor.datasetVersion : dataset.currentVersion}</option>)}
+              </select>
+            </label>
+            <label className="field"><span>Версия инструкции</span>
+              <select required disabled={busy} value={experimentEditor.promptId + ":" + experimentEditor.promptVersion}
+                onChange={event => {
+                  const [id, version] = event.target.value.split(":");
+                  const prompt = snapshot?.prompts.find(item => item.id === id);
+                  if (prompt) editExperiment({promptId: prompt.id, promptVersion: Number(version),
+                    agentId: prompt.agentId ?? experimentEditor.agentId,
+                    model: modelAfterPromptChange(experimentEditor, prompt, localModels, modelEdited)});
+                }}>
+                {snapshot?.prompts.flatMap(prompt => prompt.versions.map(version =>
+                  <option value={prompt.id + ":" + version.version} key={prompt.id + ":" + version.version}>
+                    {prompt.name} · v{version.version}{version.active ? " · действует" : ""}
+                  </option>))}
+              </select>
+            </label>
+          </div>
+          <div className="eval-form__grid">
+            <label className="field"><span>Агент</span>
+              <select required disabled={busy} value={experimentEditor.agentId}
+                onChange={event => editExperiment({agentId: event.target.value})}>
+                {agents.map(agent => <option value={agent.id} key={agent.id}>{agent.name}</option>)}
+              </select>
+            </label>
+            <EvalModelField value={experimentEditor.model} choice={candidate} disabled={busy}
+              onChange={value => {
+                setModelEdited(true);
+                editExperiment({model: value || null});
+              }} />
+          </div>
+          <label className="field"><span>Порог качества · {experimentEditor.minQualityScore}/100</span>
+            <input type="range" min={0} max={100} step={1} value={experimentEditor.minQualityScore} disabled={busy}
+              onChange={event => editExperiment({minQualityScore: Number(event.target.value)})} />
+          </label>
+          {error && <p role="alert" className="eval-item__error">{error}</p>}
+          <div className="dialog-actions">
+            <button className="button button--secondary" type="button" disabled={busy}
+              onClick={() => setExperimentEditor(null)}>Отмена</button>
+            <button className="button button--primary" type="submit"
+              disabled={busy || !canRun || !experimentEditor.name.trim() || !!candidate.error}>Запустить эксперимент</button>
+          </div>
+        </form>
+      </Modal>}
 
       {reviewItem ? <Modal title={`Human rubric · ${reviewItem.name}`} subtitle="Оценка добавляется в audit trail; прежние review не перезаписываются." onClose={() => setReviewItem(null)}><form className="eval-form" onSubmit={saveReview}>{reviewItem.rubric.length ? reviewItem.rubric.map((criterion) => <label className="field eval-score-field" key={criterion.id}><span>{criterion.label} · weight {criterion.weight}<b>{reviewScores[criterion.id] ?? 80}</b></span><small>{criterion.description}</small><input type="range" min={0} max={100} step={1} value={reviewScores[criterion.id] ?? 80} onChange={(event) => setReviewScores((current) => ({ ...current, [criterion.id]: Number(event.target.value) }))} /></label>) : <label className="field eval-score-field"><span>Итоговая оценка<b>{reviewScores.overall ?? 80}</b></span><input type="range" min={0} max={100} step={1} value={reviewScores.overall ?? 80} onChange={(event) => setReviewScores({ overall: Number(event.target.value) })} /></label>}<label className="field"><span>Обоснование</span><textarea required rows={5} maxLength={4_000} value={reviewRationale} onChange={(event) => setReviewRationale(event.target.value)} /></label><div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setReviewItem(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busy}>Сохранить review</button></div></form></Modal> : null}
     </main>

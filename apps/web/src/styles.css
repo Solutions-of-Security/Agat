@@ -8779,6 +8779,17 @@ html:has(.knowledge-create:focus-within) { scroll-behavior: auto; }
 .eval-judge-bar small { margin-top: 4px; color: var(--muted); font-size: 7px; }
 .eval-judge-bar input { min-width: 0; min-height: 31px; border: 1px solid var(--line); color: var(--text); background: var(--bg-deep); font-size: 8px; }
 .eval-judge-bar .button { min-height: 31px; padding-inline: 10px; font-size: 8px; }
+.eval-model-field { display: grid; gap: 8px; min-width: 0; }
+.eval-model-field .field { min-width: 0; margin: 0; }
+.eval-model-field :is(input, select) { min-width: 0; width: 100%; max-width: 100%; }
+.eval-model-field :is(small, p) { margin: 0; color: var(--muted); overflow-wrap: anywhere; line-height: 1.4; }
+.eval-model-field [role=alert] { color: var(--danger); }
+.eval-judge-bar > .eval-model-field { align-self: start; }
+.eval-judge-bar:has(.eval-model-field select) { grid-template-columns: minmax(0, 1fr) minmax(190px, 35%) auto; }
+@media (max-width: 1100px) {
+  .eval-judge-bar:has(.eval-model-field select) { grid-template-columns: minmax(0, 1fr); }
+  .eval-judge-bar:has(.eval-model-field select) .button { grid-column: auto; }
+}
 .eval-items { display: grid; gap: 10px; padding: 12px; }
 .eval-item { min-width: 0; border: 1px solid var(--line); background: var(--bg-deep); }
 .eval-item > header { display: grid; grid-template-columns: auto minmax(0, 1fr) 64px auto; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); }

@@ -151,6 +151,9 @@ test("local identity login, access management, restart and logout on desktop/mob
       store.startProcess(job.id, {input: "Просмотр"}, "alpha");
     });
     await login(designToken);
+    await page.goto(origin + "/#evals");
+    await expect(page.getByText("В этом сеансе нет права на запуск экспериментов.")).toBeVisible();
+    await expect(page.getByRole("button",{name:"Новый эксперимент",exact:true}).first()).toBeDisabled();
     await page.goto(origin + "/#processes?processId=" + job.id + "&tab=executions");
     await expect(page.getByRole("button", {name: "Безопасно повторить экземпляр"})).toBeDisabled();
     await expect(page.getByRole("button", {name: "Открыть запуск", exact: true})).toBeEnabled();

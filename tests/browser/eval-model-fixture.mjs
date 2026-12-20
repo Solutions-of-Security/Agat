@@ -26,7 +26,17 @@ export async function withEvalModels(run) {
       const agent=store.createAgent({name:"Редактор сводки",role:"Редактор",systemPrompt:"Проверьте числа.",model:writer.reference});
       const prompt=store.listPromptRegistry().find(p=>p.agentId===agent.id);
       const dataset=store.createEvalDataset({name:"Сверка мест",examples:[{input:"Три ряда по четыре места. Сколько мест?",requiredTerms:["12"]}]});
-      const complete=async()=>expect((await runServerModel(store))?.reason).toBe("lease.completed");
+      // The coordinator also polls for work. Make each lease deterministic
+      // while still executing the real adapter and recording its receipt.
+      const lease=store.leaseServerModel.bind(store);
+      let claiming=false;
+      store.leaseServerModel=()=>claiming ? lease() : null;
+      const complete=async()=>{
+        claiming=true;
+        const job=runServerModel(store);
+        claiming=false;
+        expect((await job)?.reason).toBe("lease.completed");
+      };
       const prepare=async(promptVersion=1)=>{
         const trial=store.createEvalExperiment({name:"Сводка по залу",agentId:agent.id,promptId:prompt.id,
           promptVersion,datasetId:dataset.id,model:writer.reference});
