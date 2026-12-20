@@ -7,6 +7,7 @@ import { type Channels, modelLabel } from "./connection-registry.js";
 import { mcpSettingsRevision, type AgatStore } from "./database.js";
 import { normalizeMcpServerInput } from "./mcp.js";
 import { readMcpCatalog } from "./mcp-catalog.js";
+import { allowedTextProfile } from "./openrouter-profile.js";
 import { isLocal } from "./model-providers.js";
 import type { SandboxSnapshot } from "./sandbox.js";
 import type { A2ARemoteAuthMode, McpSandboxSummary } from "./types.js";
@@ -69,7 +70,8 @@ function modelStatus(store: AgatStore, project: string, row: Row, channels: Chan
   if (Number(row.enabled)!==1) return "disabled";
   if (!label.provider) return "invalid-settings";
   const config = JSON.parse(String(row.config_json));
-  if (typeof config.endpoint!=="string" || !URL.canParse(config.endpoint)) return "invalid-settings";
+  if (typeof config.endpoint!=="string" || !URL.canParse(config.endpoint) || !label.model
+      || !allowedTextProfile(label.provider,config.endpoint,label.model)) return "invalid-settings";
   const loopback = store.modelConnections.draftLoopbackPolicy;
   if (label.provider==="a2a" && (!channels.a2aEnabled || !channels.a2aOutboundEnabled ||
       loopback===undefined)) return "channel-disabled";

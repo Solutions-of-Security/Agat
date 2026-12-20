@@ -81,13 +81,14 @@ export class AgatApiClient {
     let decoded: string;
     try { decoded = decodeURIComponent(apiPath.split("?", 1)[0]!); }
     catch { throw new AgatApiError("USAGE", "Invalid API path encoding"); }
-    const connection = /^\/model-connections\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(\/catalog)?(?:\?revision=([1-9]\d{0,15}))?$/.exec(apiPath);
+    const connection = /^\/model-connections\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(\/catalog(?:\/endpoints)?)?(?:\?revision=([1-9]\d{0,15}))?$/.exec(apiPath);
     const modelPath = (apiPath === "/model-connections" && (method === "GET" || method === "POST"))
       || (method === "GET" && apiPath.startsWith("/model-connections?")
         && parseModelJournalQuery(new URL(apiPath,this.base).searchParams) !== null)
       || (apiPath === "/model-budgets" && method === "PUT")
       || (method === "PUT" && /^\/model-calls\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/settlement$/.test(apiPath))
       || (connection !== null && (connection[2] === undefined || Number.isSafeInteger(Number(connection[2])))
+        && (connection[1]!=="/catalog/endpoints" || connection[2]!==undefined)
         && (connection[1] ? method === "POST"
           : connection[2] ? method === "DELETE" && body === undefined : method === "PATCH"));
     const reportPath = /^\/(?:artifacts\/[^/]+\/(?:decisions|export|eval-candidate|eval-dataset)|report-rework-tasks\/[^/]+)$/.test(decoded);

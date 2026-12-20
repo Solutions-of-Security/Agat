@@ -4,12 +4,12 @@ function object(value: unknown): Fields | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Fields : null;
 }
 
-function supports(values: unknown, name: string): boolean | null {
+export function supports(values: unknown, name: string): boolean | null {
   if (!Array.isArray(values) || !values.every(v => typeof v === "string" && v.length && v.trim() === v)) return null;
   return values.includes(name);
 }
 
-function tokenLimit(value: unknown): number | null {
+export function tokenLimit(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 

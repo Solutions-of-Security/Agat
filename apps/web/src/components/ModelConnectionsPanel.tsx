@@ -8,7 +8,7 @@ import { ModelTariffEditor } from "./ModelTariffEditor";
 import type { ModelArchiveChange, ModelRegistry } from "../types";
 import { ArchiveButton, RestoreModel } from "./ModelArchive";
 import { connectionIsCurrent } from "../lib/connectionDirectory";
-import type { CatalogResult } from "../lib/modelCatalog";
+import type { CatalogCheck } from "../lib/modelCatalog";
 import { ModelCatalog } from "./ModelCatalog";
 import "./model-connections.css";
 
@@ -80,7 +80,7 @@ function checkedPage(data:ModelRegistry, page:JournalPage) {
 
 export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged:()=>Promise<void>; canReadConnections:boolean}) {
   const [registry,setRegistry] = useState<ModelRegistry>();
-  const [catalog,setCatalog] = useState<CatalogResult>();
+  const [catalog,setCatalog] = useState<CatalogCheck>();
   const [needsReload,setNeedsReload] = useState(false);
   const [currentSession] = useState(connectionIsCurrent);
   const catalogRequest = useRef<AbortController | null>(null);
@@ -181,7 +181,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     }
     finally {setBusy(false);}
   }
-  async function checkCatalog(c:Connection) {
+  async function checkCatalog(c:Connection, routes=false) {
     if (locked || catalogRequest.current || !currentSession()) return;
     const controller=new AbortController();
     const check=api.catalogContext(controller.signal);
@@ -191,10 +191,10 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
     setNotice("");
     setError("");
     try {
-      let result:CatalogResult|undefined;
+      let result:CatalogCheck|undefined;
       let problem="";
       try {
-        result=await api.catalogModels(c,controller.signal,check);
+        result=await api.catalogModels(c,controller.signal,check,routes);
       } catch (e) {
         check();
         if (e instanceof ApiError && [401,403].includes(e.status) && e.code!=="MODEL_TRANSFER_POLICY") {
@@ -211,7 +211,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
       const latest=matches[0];
       if (matches.length!==1 || !latest?.enabled || latest.archive || latest.revision!==c.revision
           || latest.provider!==c.provider || latest.model!==c.model || latest.endpoint!==c.endpoint
-          || latest.consentReference!==c.consentReference) {
+          || latest.upstream!==c.upstream || latest.consentReference!==c.consentReference) {
         setError("Настройки изменились. Проверьте подключение заново.");
       } else if (result) setCatalog(result);
       else setError(problem || "Не удалось проверить каталог.");
@@ -375,6 +375,8 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         {c.provider!=="a2a" && <>
         <button type="button" className="button button--secondary" disabled={locked || !c.enabled}
           onClick={()=>void checkCatalog(c)}>Проверить</button>
+        {c.provider==="openrouter" && <button type="button" className="button button--secondary" disabled={locked || !c.enabled}
+          onClick={()=>void checkCatalog(c,true)}>Маршруты поставщика</button>}
         {(["limits", "key"] as const).map(mode => {
           const active = editor?.id === c.id && editor.mode === mode;
           return <button key={mode} className="button button--secondary" type="button" disabled={locked}
@@ -394,7 +396,7 @@ export function ModelConnectionsPanel({onChanged, canReadConnections}:{onChanged
         </>}
       </div>
       {catalog?.id===c.id && catalog.revision===c.revision && c.enabled && !c.archive && !outdated && currentSession() &&
-        <ModelCatalog result={catalog} contextWindow={c.contextWindow ?? 16384} onClose={()=>setCatalog(undefined)}/>}
+        <ModelCatalog result={catalog} contextWindow={c.contextWindow ?? 16384} maxTokens={c.maxTokens} onClose={()=>setCatalog(undefined)}/>}
       {c.archive && editor?.id===c.id && editor.mode==="restore" && editor.revision===c.revision &&
         <RestoreModel key={c.revision} model={c} locked={locked} close={()=>setEditor(null)}
           change={(change,check)=>void changeArchive(c,change,check)}/>}

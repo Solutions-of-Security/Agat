@@ -5,7 +5,7 @@ import type { ReportFactBasis, ReportFactPreview, ReportFactReceipt } from "../r
 import type { ReportTaskInput, ReportTaskMetrics, ReportTaskReceipt } from "../reportTasks";
 import type { ProcessPackInput, ProcessPackCatalog, ProcessPackHistoryEntry, ProcessPackActivation, ProcessPackInstallation, ProcessPackPreview } from "../processPacks";
 import type { SanitizationRequest, SanitizationResult } from "../dataSanitization";
-import { readModelCatalog, type CatalogTarget } from "./modelCatalog";
+import { readModelCatalog, readProviderCatalog, type CatalogTarget } from "./modelCatalog";
 import { connectionContext, type ConnectionFilter, type ConnectionKind, type DirectoryPage } from "./connectionDirectory";
 import type { UsagePage, UsageSection } from "./connectionUsage";
 import type { LocalStatus } from "./connectionStatus";
@@ -825,10 +825,11 @@ export const api = {
       }
     };
   },
-  async catalogModels(target:CatalogTarget, signal:AbortSignal, checkContext:()=>void) {
+  async catalogModels(target:CatalogTarget, signal:AbortSignal, checkContext:()=>void, routes=false) {
     checkContext();
     const project=activeProjectId();
-    const path="/model-connections/"+encodeURIComponent(target.id)+"/catalog";
+    const path="/model-connections/"+encodeURIComponent(target.id)+"/catalog"+(routes ? "/endpoints" : "");
+    if (routes && (target.provider!=="openrouter" || !target.upstream)) throw new Error("Проверьте код поставщика OpenRouter.");
     if (!Number.isSafeInteger(target.revision) || target.revision<1) throw new Error("Проверьте версию подключения.");
     const response=await authorizedFetch(path+"?revision="+target.revision, {
       method:"POST", signal, checkContext, attemptTimeoutMs:20_000, redirect:"error", cache:"no-store",
@@ -848,7 +849,8 @@ export const api = {
       }
       return parseResponse<never>(response);
     }
-    const result=await readModelCatalog(response,API_ROOT+path,project,target);
+    const read=routes ? readProviderCatalog : readModelCatalog;
+    const result=await read(response,API_ROOT+path,project,target);
     checkContext();
     return result;
   },

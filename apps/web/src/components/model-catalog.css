@@ -38,3 +38,13 @@
 .model-catalog dd { font-variant-numeric: tabular-nums; font-weight: 600; text-align: end; }
 .model-catalog p.connection-call__failure { margin-top: 10px; color: var(--danger, #a42d2d); }
 .model-catalog summary { line-height: 1.5; }
+.model-catalog__route {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr);
+  gap: 12px 24px;
+  align-items: center;
+}
+.model-catalog__route .field, .model-catalog__route select { min-width: 0; width: 100%; }
+@media (max-width: 650px) {
+  .model-catalog__route { grid-template-columns: minmax(0, 1fr); }
+}
