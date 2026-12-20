@@ -37,6 +37,7 @@ export interface ActionDialogRequest {
   impact: string;
   recovery: string;
   input?: ActionDialogInput;
+  acknowledgement?: string;
 }
 
 export interface ActionDialogResult {
@@ -79,6 +80,8 @@ function ActionDialog({
   const [value, setValue] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const open = active !== null;
+  const [acknowledged, acknowledge] = useState<number>();
+  const needsCheck = !!active?.request.acknowledgement && acknowledged !== active.id;
 
   useModalFocus(open, dialogRef, onCancel);
 
@@ -96,7 +99,7 @@ function ActionDialog({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!active) return;
+    if (!active || needsCheck) return;
     const error = validateActionDialogValue(value, active.request.input);
     if (error) {
       setValidationError(error);
@@ -150,6 +153,13 @@ function ActionDialog({
               </section>
             </div>
 
+            {request.acknowledgement && active && (
+              <label className="action-dialog__check">
+                <input type="checkbox" required checked={!needsCheck}
+                  onChange={event => acknowledge(event.target.checked ? active.id : undefined)} />
+                {request.acknowledgement}
+              </label>
+            )}
             {request.input ? (
               <label className="action-dialog__field" htmlFor={inputId}>
                 <span>{request.input.label}{request.input.required ? <strong>обязательно</strong> : null}</span>
@@ -172,7 +182,7 @@ function ActionDialog({
 
           <footer className="action-dialog__actions">
             <button className="button button--secondary" type="button" onClick={onCancel}>{request.cancelLabel ?? "Отмена"}</button>
-            <button className={`button ${tone === "accent" ? "button--primary" : tone === "warning" ? "button--warning" : "button--danger"}`} type="submit">
+            <button className={`button ${tone === "accent" ? "button--primary" : tone === "warning" ? "button--warning" : "button--danger"}`} type="submit" disabled={needsCheck}>
               {request.confirmLabel}
             </button>
           </footer>

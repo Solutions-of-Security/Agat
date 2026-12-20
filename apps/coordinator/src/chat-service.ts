@@ -5,9 +5,10 @@ import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-con
 import type { LocalIdentityProvider } from "./local-identities.js";
 import { isBinding, pinned } from "./model-connections.js";
 import { approvedReference } from "./model-transfer-policy.js";
+import { parseStrictJson } from "./strict-json.js";
 import { tokensEqual } from "./security.js";
 import {
-  createChatSender, digest, record, registerWebhook, splitTelegram, telegramInput,
+  createChatSender, digest, record, registerWebhook, telegramHeading, telegramInput, telegramParts,
   type ChatConfig, type ChatEvent, type ChatSender, type Outcome, type TelegramInput,
 } from "./chat-transport.js";
 
@@ -17,18 +18,44 @@ type Session = {
   history_epoch: string; definition: string; external: string | null; binding: string | null; callback: string | null; closed: number; opened: number; deadline: number;
 };
 type Turn = { id: string; run: string; prompt: string; status: string; answer: string | null };
-type Outgoing = { id: string; session: string; body: string; text: string | null; attempts: number };
+type Outgoing = { seq: number; id: string; session: string; body: string; text: string | null; attempts: number };
 type Claimed = Outgoing & { attemptId: string };
 type DeliveryState = {
   eventId: string; status: string; attempts: number; replays: number; due: number; attemptId: string | null;
+  seq: number; body: string; text: string | null;
 };
-const deliveryFields = "id AS eventId, status, attempts, replays, due, attempt_id AS attemptId";
+const deliveryFields = "id AS eventId, status, attempts, replays, due, attempt_id AS attemptId, seq, body, text";
 
 function deliveryVersion(sessionId: string, row: DeliveryState) {
   return digest(JSON.stringify([
-    sessionId, row.eventId, row.status, row.attemptId, row.attempts, row.replays, row.due,
+    sessionId, row.seq, row.eventId, row.status, row.attemptId, row.attempts, row.replays, row.due, row.body, row.text,
   ]));
 }
+// Queue metadata and the message text are persisted separately. Never
+// present a part label, authorize a replay or send a mismatched pair.
+function storedEvent(session: Session, id: string, seq: number, body: string, text: string | null): ChatEvent | undefined {
+  if (typeof body !== "string" || (text !== null && typeof text !== "string")) return;
+  let raw;
+  try { raw = record(parseStrictJson(Buffer.from(body), "unsigned-integer")); }
+  catch { return; }
+  const { type, turnId, runId } = raw;
+  if (raw.version !== 1 || raw.eventId !== id || raw.sequence !== seq || raw.projectId !== session.project ||
+      raw.conversationId !== session.id || typeof type !== "string" || !/^[a-z-]{1,48}$/.test(type) ||
+      !(turnId === null || typeof turnId === "string") || !(runId === null || typeof runId === "string") ||
+      (session.binding ? !text || text.length > 4096 : text !== null)) return;
+  const event: ChatEvent = { version: 1, eventId: id, type, sequence: seq, projectId: session.project,
+    conversationId: session.id, turnId, runId };
+  if (raw.telegramPart !== undefined || raw.partHash !== undefined ||
+      (text && /^Часть \d+ из \d+ · /.test(text) && text.split("\n", 1)[0]?.endsWith(" · " + id))) {
+    const { index, total } = record(raw.telegramPart);
+    if (!session.binding || !text || typeof index !== "number" || typeof total !== "number" ||
+        !Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index < 1 || index > total || total < 2 || total > 99 ||
+        raw.partHash !== digest(text) || !text.startsWith(telegramHeading(id, { index, total }))) return;
+    event.telegramPart = { index, total };
+  }
+  return event;
+}
+
 const DAY = 86400_000;
 const RETENTION = 30 * DAY;
 const MAX_ATTEMPTS = 5;
@@ -204,9 +231,12 @@ export class ChatService {
 
   private enqueue(session: Session, type: string, text: string, turn?: Turn) {
     if (!session.binding && !(session.callback && turn && terminal.has(type))) return;
-    const messages = session.binding ? splitTelegram(text) : [null];
-    for (const part of messages) {
+    const messages = session.binding ? telegramParts(text, turn ? this.link(turn) : undefined) : [null];
+    for (const [offset, chunk] of messages.entries()) {
       const id = randomUUID();
+      const telegramPart = messages.length > 1 ? { index: offset + 1, total: messages.length } : undefined;
+      const part = telegramPart ? telegramHeading(id, telegramPart) + chunk : chunk;
+      if (part && part.length > 4096) throw new ChatError(503, "Превышен размер части ответа");
       const now = this.clock();
       const seq = this.db.prepare(`INSERT INTO chat_outbox (id,session,body,text,status,created,due)
         VALUES(?,?,'',?,'pending',?,?) RETURNING seq`).get(id, session.id, part, now, now)?.seq;
@@ -214,9 +244,9 @@ export class ChatService {
         throw new ChatError(503, "Не удалось сохранить уведомление диалога");
       }
       const event: ChatEvent = { version: 1, eventId: id, type, sequence: seq, projectId: session.project,
-        conversationId: session.id, turnId: turn?.id ?? null, runId: turn?.run ?? null };
+        conversationId: session.id, turnId: turn?.id ?? null, runId: turn?.run ?? null, telegramPart };
       const saved = this.db.prepare("UPDATE chat_outbox SET body = ? WHERE id = ? AND seq = ?")
-        .run(JSON.stringify(event), id, seq);
+        .run(JSON.stringify(telegramPart && part ? { ...event, partHash: digest(part) } : event), id, seq);
       if (Number(saved.changes) !== 1) throw new ChatError(503, "Не удалось сохранить уведомление диалога");
     }
   }
@@ -460,14 +490,16 @@ export class ChatService {
       upper = Number(anchor.seq) - 1;
     }
     const issues = filter === "attention" ? "AND status IN ('unknown','dead-letter')" : "";
-    const events = this.db.prepare(`SELECT ${deliveryFields}, created, body FROM chat_outbox
+    const events = this.db.prepare(`SELECT ${deliveryFields}, created FROM chat_outbox
       WHERE session = ? AND seq <= ? ${issues} ORDER BY seq DESC LIMIT ?`).all(session.id, upper, limit + 1) as
-      (DeliveryState & { created: number; body: string })[];
+      (DeliveryState & { created: number })[];
     const nextBefore = events.length > limit ? events[limit - 1]!.eventId : null;
     const now = this.clock();
     const deliveries = events.slice(0, limit).map(event => {
-      const { body, attemptId: _attemptId, ...row } = event;
-      return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: JSON.parse(body).type,
+      const { seq, body, text, attemptId: _attemptId, ...row } = event;
+      const saved = storedEvent(session, row.eventId, seq, body, text);
+      return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: saved?.type ?? "invalid",
+        ...(saved?.telegramPart && { telegramPart: saved.telegramPart }), ...(!saved && { invalidContent: true }),
         ageSeconds: Math.max(0, Math.floor((now - row.created) / 1000)) };
     });
     return { conversationId: session.id, deliveries, nextBefore };
@@ -615,6 +647,9 @@ export class ChatService {
           if (!prior || data.deliveryVersion !== deliveryVersion(session.id, prior)) {
             throw new ChatError(409, "Обновите состояние уведомления перед повторной отправкой.");
           }
+          if (!storedEvent(session, eventId, prior.seq, prior.body, prior.text)) {
+            throw new ChatError(409, "Содержимое уведомления не подтверждено. Повтор недоступен.");
+          }
           if (prior.status !== "dead-letter" && !(prior.status === "unknown" && data.confirmNotDelivered === true)) {
             throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
           }
@@ -630,7 +665,8 @@ export class ChatService {
               eventSha256: digest(eventId), priorStatus: prior.status, attempts: prior.attempts, replays: prior.replays + 1,
             });
           });
-          return { eventId, status: "pending" };
+          return { conversationId: session.id, eventId, replayedVersion: data.deliveryVersion,
+            replays: prior.replays + 1, status: "pending" };
         }
         default: throw new ChatError(404, "Неизвестное действие диалога");
       }
@@ -640,7 +676,13 @@ export class ChatService {
   private validateTarget(session: Session) {
     this.enabled();
     if (session.closed || session.deadline <= this.clock()) throw new ChatError(409, "Диалог закрыт");
-    this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+    try {
+      this.auth.chatActor(session.subject, session.credential, session.project, session.binding);
+    } catch (error) {
+      // The delegation may be revoked independently of a valid browser login.
+      if (error instanceof AuthenticationError) throw new AuthenticationError(403, "Нет доступа к каналу диалога");
+      throw error;
+    }
     const recipient = this.recipient(session);
     if (!recipient && (!this.config.callback || this.config.callback.project !== session.project ||
         digest(this.config.callback.url) !== session.callback)) throw new AuthenticationError(403, "Подписка изменена");
@@ -714,14 +756,16 @@ export class ChatService {
     const check = () => {
       this.enabled();
       const session = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_outbox o ON s.id = o.session
-        WHERE o.id = ? AND o.attempt_id = ? AND o.status = 'sending' AND o.due > ?`)
-        .get(row.id, row.attemptId, this.clock()) as Session | undefined;
+        WHERE o.id = ? AND o.attempt_id = ? AND o.status = 'sending' AND o.due > ?
+          AND o.session = ? AND o.seq = ? AND o.body = ? AND o.text IS ?`)
+        .get(row.id, row.attemptId, this.clock(), row.session, row.seq, row.body, row.text) as Session | undefined;
       if (!session) throw new ChatError(409, "Событие уже отозвано");
-      return this.validateTarget(session);
+      const event = storedEvent(session, row.id, row.seq, row.body, row.text);
+      if (!event) throw new ChatError(409, "Содержимое уведомления не подтверждено");
+      return { recipient: this.validateTarget(session), event };
     };
     try {
-      const recipient = check();
-      const event = JSON.parse(row.body) as ChatEvent;
+      const { recipient, event } = check();
       outcome = await this.send({ event, telegram: recipient ? { recipient, text: row.text! } : undefined }, check);
     } catch (error) {
       outcome = { status: error instanceof AuthenticationError || error instanceof ChatError ? "dead-letter" : "unknown" };

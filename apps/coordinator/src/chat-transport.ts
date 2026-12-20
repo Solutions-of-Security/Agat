@@ -61,15 +61,47 @@ export function telegramInput(body: unknown): TelegramInput | null {
 }
 
 // Split without breaking surrogate pairs; the limit is conservative in UTF-16 as well.
-export function splitTelegram(text: string): string[] {
+export function splitTelegram(text: string, limit = 4096): string[] {
+  if (!Number.isSafeInteger(limit) || limit < 2 || limit > 4096) throw new RangeError("Некорректный размер части");
+  if (!text) return [];
   const parts: string[] = [];
-  let part = "";
-  for (const codepoint of text) {
-    if (part.length + codepoint.length > 4096) { parts.push(part); part = ""; }
-    part += codepoint;
+  const segments = new Intl.Segmenter("ru", { granularity: "grapheme" }).segment(text);
+  const links = text.matchAll(/https?:\/\/[^\s<>"']+/gi);
+  let link = links.next().value;
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + limit, text.length);
+    while (link && link.index + link[0].length <= end) link = links.next().value;
+    if (link && link.index > start && link.index < end && link[0].length <= limit) end = link.index;
+    if (end < text.length) {
+      const boundary = segments.containing(end)!.index;
+      if (boundary > start) end = boundary;
+      // One combining sequence can itself exceed the transport limit.
+      else if (/[\ud800-\udbff]/.test(text[end - 1]!)) end--;
+    }
+    parts.push(text.slice(start, end));
+    start = end;
   }
-  if (part) parts.push(part);
   return parts;
+}
+
+// Include the event ID on multipart notifications. Reserve room for the
+// entire heading before splitting and keep a trailing run link intact.
+export function telegramParts(text: string, link?: string): string[] {
+  if (text.length <= 4096) return text ? [text] : [];
+  const limit = 4096 - 64;
+  const newline = link && text.endsWith("\r\n" + link) ? "\r\n" : "\n";
+  const suffix = link && text.endsWith(newline + link) ? newline + link : "";
+  if (!suffix || suffix.length > limit) return splitTelegram(text, limit);
+  const parts = splitTelegram(text.slice(0, -suffix.length), limit);
+  if (parts.at(-1)!.length + suffix.length <= limit) parts[parts.length - 1] += suffix;
+  else parts.push(suffix);
+  return parts;
+}
+
+export interface TelegramPart { index: number; total: number }
+
+export function telegramHeading(id: string, part: TelegramPart): string {
+  return `Часть ${part.index} из ${part.total} · ${id}\n\n`;
 }
 
 export interface ChatEvent {
@@ -81,6 +113,7 @@ export interface ChatEvent {
   conversationId: string;
   turnId: string | null;
   runId: string | null;
+  telegramPart?: TelegramPart;
 }
 
 export interface Delivery {

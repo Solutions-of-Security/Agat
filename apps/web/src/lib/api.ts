@@ -522,6 +522,12 @@ export const api = {
     if (!response.ok) return parseResponse<never>(response);
     return response;
   },
+  chatReplay: async (id: string, init: RequestOptions) => {
+    const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/replay`,
+      { ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   chatTurn: async (id: string, init: RequestOptions) => {
     const response = await authorizedFetch(`/chat/conversations/${encodeURIComponent(id)}/turns`,
       { ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000 }, false);
