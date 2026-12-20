@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,10 @@ import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
 import { ChatService } from "../src/chat-service.js";
-import { chatConfig, type ChatEvent, type ChatSender, type Outcome } from "../src/chat-transport.js";
+import { createCoordinatorServer } from "../src/server.js";
+import { loadConfig } from "../src/config.js";
+import { a2aHttpRequest } from "../src/a2a-transport.js";
+import { chatConfig, createChatSender, type ChatEvent, type ChatSender, type Outcome } from "../src/chat-transport.js";
 
 const base = "/api/v1/chat/";
 const route = (id: string) => base + "run-subscriptions/" + id;
@@ -328,4 +332,194 @@ test("a live parallel approval waits its turn only until the earlier approval re
   assert.ok(second.conversationId === null && second.stageId && second.instanceId === first.instanceId);
   assert.notEqual(second.stageId, left);
   assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["delivered", "dead-letter"]);
+});
+
+async function listen(server: http.Server) {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return "http://127.0.0.1:" + address.port;
+}
+
+test("HTTP subscription to a process uses the signed callback queue and an independently authorized replay", async t => {
+  // Drive the outbox explicitly with an injected loopback receiver. The
+  // coordinator's normal interval must not start an external connection.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = fixture(t);
+  const process = String(f.store.createProcess({ name: "Private name", graph: {
+    nodes: [
+      { id: "start", type: "start", name: "Private", position: { x: 0, y: 0 }, config: {} },
+      { id: "wait", type: "signal", name: "Private wait", position: { x: 1, y: 0 },
+        config: { signalName: "receive", signalCorrelationKey: "Private correlation", signalTimeoutSeconds: 3600 } },
+      { id: "end", type: "end", name: "End", position: { x: 2, y: 0 }, config: {} },
+    ], edges: [{ id: "a", source: "start", target: "wait", branch: "default" }, { id: "b", source: "wait", target: "end", branch: "default" }],
+  } }).id);
+  f.store.publishProcess(process);
+  const launched = f.asOwner(() => f.store.startProcess(process, { input: "Private data" })!);
+  const runId = String(launched.runId), instanceId = String(launched.id);
+  const endpoint = route(runId);
+  const received: { headers: http.IncomingHttpHeaders; body: string }[] = [];
+  const replies = [429, 503, 206, 204, 204];
+  const receiver = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      received.push({ headers: req.headers, body });
+      res.writeHead(replies.shift() ?? 500, { "Retry-After": "7" });
+      res.end();
+    });
+  });
+  const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: f.config,
+    deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+  try {
+    const api = await listen(server), sink = await listen(receiver);
+    const delivery = new ChatService(f.store, f.auth, f.config,
+      createChatSender(f.config, async (url, body, headers, beforeSend, dispatch) => {
+        assert.equal(url, f.config.callback!.url);
+        return a2aHttpRequest(sink + "/hook", { method: "POST", body, headers, beforeSend, dispatch },
+          { allowLoopback: true, maxResponseBytes: 4096, timeoutMs: 4000 });
+      }), f.clock);
+    const call = (path = "", body?: unknown, token = f.admin.token, project = "default") =>
+      fetch(api + endpoint + path, { method: body === undefined ? "GET" : "POST", headers: {
+        "x-agat-project-id": project, "content-type": "application/json", ...(token && { authorization: "Bearer " + token }),
+      }, body: typeof body === "string" ? body : JSON.stringify(body) });
+    assert.equal((await call("", undefined, "")).status, 401);
+    assert.equal((await call("?url=elsewhere")).status, 400);
+    assert.equal((await call("", undefined, f.admin.token, "other")).status, 404);
+    const initial = await call();
+    assert.equal(initial.status, 200);
+    assert.equal(initial.headers.get("cache-control"), "no-store");
+    const preview = await initial.json();
+    assert.equal(preview.instanceId, instanceId);
+    const consent = { targetVersion: preview.targetVersion };
+    assert.equal((await call("", '{"targetVersion":"a","targetVersion":"b"}')).status, 400);
+    assert.equal((await call("", { ...consent, url: "https://example.org/other" })).status, 400);
+    const issued = await call("", consent);
+    assert.equal(issued.status, 200);
+    const receipt = await issued.json();
+    assert.deepEqual(await (await call("", consent)).json(), receipt);
+    const { subscriptionId } = receipt;
+    assert.equal((await call("/deliveries?before=x&before=y")).status, 400);
+    const page = async (query = "") => (await call("/deliveries" + query)).json();
+    assert.deepEqual((await page()).deliveries.map((row: {status: string}) => row.status), ["pending"]);
+    // The HTTP coordinator uses real time. Advance the receiver's manual
+    // clock to the enqueue time before controlling retry deadlines.
+    f.advance(Math.max(0, Date.now() - f.clock()));
+    for (let i = 1; i <= 2; i++) {
+      await delivery.pump();
+      assert.equal(received.length, i);
+      assert.equal((await page()).deliveries[0].status, "retry");
+      f.advance(6999);
+      await delivery.pump();
+      assert.equal(received.length, i);
+      f.advance(1);
+    }
+    await delivery.pump();
+    await delivery.pump();
+    assert.equal(received.length, 3);
+    const [unknown] = (await page("?filter=attention")).deliveries;
+    assert.equal(unknown.status, "unknown");
+    assert.equal(unknown.attempts, 3);
+    const replay = { subscriptionId, eventId: unknown.eventId, deliveryVersion: unknown.deliveryVersion };
+    assert.equal((await call("/replay", replay)).status, 409);
+    const readOnly = f.auth.issueCredential(f.actor.subject, { roles: ["admin"], projectIds: ["default"], purpose: "api",
+      application: "test", label: "read", scopes: ["read"], expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+    const confirmed = { ...replay, confirmNotDelivered: true };
+    assert.equal((await call("/replay", confirmed, readOnly.token)).status, 403);
+    const accepted = await call("/replay", confirmed);
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(await accepted.json(), { subscriptionId, eventId: unknown.eventId,
+      replayedVersion: unknown.deliveryVersion, replays: 1, status: "pending" });
+    assert.equal((await call("/replay", confirmed)).status, 409);
+    await delivery.pump();
+    assert.equal(received.length, 4);
+    assert.equal(new Set(received.map(row => row.body)).size, 1);
+    assert.equal(f.store.getRun(runId)?.status, "waiting_external");
+    f.asOwner(() => f.store.deliverProcessSignal(process, "receive", { instanceId, payload: "Private decision" }));
+    await delivery.pump();
+    assert.equal(received.length, 5);
+    const first = JSON.parse(received[0]!.body);
+    assert.equal(first.type, "signal-waiting");
+    assert.equal(first.instanceId, instanceId);
+    assert.ok(first.stageId);
+    const final = JSON.parse(received[4]!.body);
+    assert.equal(final.type, "completed");
+    assert.equal(final.instanceId, instanceId);
+    assert.equal(final.stageId, null);
+    assert.ok(first.sequence < final.sequence);
+    assert.notEqual(first.eventId, final.eventId);
+    for (const { headers, body } of received) {
+      const event = JSON.parse(body);
+      assert.equal(event.projectId, "default");
+      assert.equal(event.version, 1);
+      assert.equal(event.runId, runId);
+      assert.equal(event.subscriptionId, subscriptionId);
+      assert.equal(headers["idempotency-key"], event.eventId);
+      const timestamp = headers["x-agat-timestamp"];
+      assert.match(String(timestamp), /^\d+$/);
+      const expected = createHmac("sha256", f.config.callback!.secret).update(timestamp + "." + body).digest("hex");
+      assert.equal(headers["x-agat-signature"], "sha256=" + expected);
+      assert.doesNotMatch(body, /private|receive|sourceCursor|targetVersion|credential|internal|secret|subject|https:/i);
+    }
+    const statuses = async () => (await page()).deliveries.map((row: {
+      eventId: string; status: string; attempts: number; replays: number;
+    }) => [row.eventId, row.status, row.attempts, row.replays]);
+    const delivered = [[final.eventId, "delivered", 1, 0], [first.eventId, "delivered", 1, 1]];
+    assert.deepEqual(await statuses(), delivered);
+    f.advance(60_001);
+    await delivery.pump();
+    assert.deepEqual(await statuses(), delivered);
+    assert.equal(received.length, 5);
+    assert.deepEqual((await page("?filter=attention")).deliveries, []);
+    assert.equal((await page("?before=" + final.eventId)).deliveries[0].eventId, first.eventId);
+    assert.equal((await call("/disable", { subscriptionId })).status, 200);
+    assert.equal((await call("", consent)).status, 409);
+    assert.equal((await (await call()).json()).subscription.closed, true);
+    assert.equal(f.store.getRun(runId)?.status, "completed");
+    delivery.stop();
+  } finally {
+    for (const active of [server, receiver]) {
+      await new Promise<void>(resolve => { active.close(() => resolve()); active.closeAllConnections(); });
+    }
+  }
+});
+
+test("migrate an older SQLite chat database twice without relabeling an existing callback", async t => {
+  const f = fixture(t);
+  const agent = f.store.listAgents("default")[0]!;
+  const conversation = await f.request("POST", base + "conversations", { agentId: agent.id, callback: true }) as { id: string };
+  const url = base + "conversations/" + conversation.id;
+  const turn = await f.request("POST", url + "/turns", { eventId: randomUUID(), text: "Private request" }) as { runId: string };
+  f.store.cancelRun(turn.runId);
+  await f.request("GET", url);
+  const before = f.db.prepare("SELECT * FROM chat_outbox WHERE session = ?").get(conversation.id)!;
+  assert.equal(before.status, "pending");
+  f.chat.stop();
+  f.db.exec(`
+    DROP INDEX idx_chat_watch_active;
+    DROP INDEX idx_chat_watch_run;
+    ALTER TABLE chat_sessions DROP COLUMN watch_run;
+    ALTER TABLE chat_sessions DROP COLUMN watch_instance;
+    ALTER TABLE chat_sessions DROP COLUMN watch_after;
+    ALTER TABLE chat_sessions DROP COLUMN watch_done;
+  `);
+  const posted: ChatEvent[] = [];
+  const reopen = () => new ChatService(f.store, f.auth, f.config, async (item, verify, dispatch) => {
+    verify();
+    dispatch!(() => posted.push(item.event));
+    return { status: "delivered" };
+  }, f.clock);
+  reopen().stop();
+  const upgraded = reopen();
+  assert.deepEqual(f.db.prepare("SELECT * FROM chat_outbox WHERE session = ?").get(conversation.id), before);
+  assert.equal(f.db.prepare("SELECT watch_run FROM chat_sessions WHERE id = ?").get(conversation.id)!.watch_run, null);
+  await upgraded.pump();
+  assert.deepEqual(posted, [JSON.parse(String(before.body))]);
+  assert.equal(posted[0]!.conversationId, conversation.id);
+  assert.equal(posted[0]!.subscriptionId, undefined);
+  upgraded.stop();
 });

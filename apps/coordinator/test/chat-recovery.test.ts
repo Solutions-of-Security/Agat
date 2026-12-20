@@ -5,16 +5,20 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { parallelApprovals } from "./chat-parallel-approvals.js";
+import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
 import { ChatService } from "../src/chat-service.js";
 import type { ChatSender, Delivery } from "../src/chat-transport.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
 
-const config = { enabled: true, telegram: {
+const config = { enabled: true, callback: {
+  project: "default", url: "https://example.org/receiver", secret: "S".repeat(48),
+}, telegram: {
   project: "default", installation: "123456", token: "synthetic", secret: "synthetic",
 } };
 const rootPath = "/api/v1/chat/conversations";
-const exits = { inbox: 70, before: 71, after: 72, settled: 73, sent: 74 } as const;
+const exits = { inbox: 70, before: 71, after: 72, settled: 73, sent: 74, noticeBefore: 75, noticeAfter: 76, noticeSent: 77 } as const;
 type Stop = keyof typeof exits;
 const input = (time: number) => ({
   update_id: 12, message: { message_id: 14, text: "Первый вопрос", date: Math.floor(time / 1000),
@@ -39,9 +43,18 @@ async function interrupt({ root, time, stop }: { root: string; time: number; sto
     writeSync(1, id);
     process.exit(exits[stop]);
   };
-  const { store, chat } = open(root, () => time, async (entry, verify) => {
+  const { store, chat } = open(root, () => time, async (entry, verify, dispatch) => {
     // deliver catches sender exceptions. Expose every attempt before any check.
     writeSync(1, "send\n");
+    if (stop === "noticeSent") {
+      verify();
+      assert.ok(entry.event.type === "cancelled" || entry.event.type === "approval-requested");
+      assert.ok(entry.event.subscriptionId && entry.event.runId);
+      assert.equal(entry.telegram, undefined);
+      assert.equal("sourceCursor" in entry.event, false);
+      dispatch!(() => finish(entry.event.eventId));
+      throw new Error("Missing dispatch");
+    }
     assert.equal(stop, "sent");
     verify();
     assert.equal(entry.event.type, "completed");
@@ -51,7 +64,32 @@ async function interrupt({ root, time, stop }: { root: string; time: number; sto
     return finish(entry.event.eventId);
   });
   const db = store.db, exec = db.exec.bind(db);
-  if (stop === "inbox") {
+  if (stop === "noticeBefore" || stop === "noticeAfter") {
+    // A previous approval may already be pending during cleanup commits.
+    const last = Number(db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM chat_outbox").get()!.n);
+    db.exec = (sql: string) => {
+      if (sql !== "COMMIT") return exec(sql);
+      const event = db.prepare(`SELECT o.id, o.body, s.id AS subscriptionId, s.watch_run, s.watch_after, s.watch_done
+        FROM chat_outbox o JOIN chat_sessions s ON s.id = o.session
+        WHERE s.watch_run IS NOT NULL AND o.status = 'pending' AND o.seq > ?`).get(last);
+      if (!event) return exec(sql);
+      const body = JSON.parse(String(event.body));
+      assert.equal(body.subscriptionId, event.subscriptionId);
+      assert.equal(body.eventId, event.id);
+      assert.equal(body.runId, event.watch_run);
+      if (body.type === "cancelled") {
+        assert.equal(event.watch_done, 1);
+        assert.equal(body.sourceCursor, null);
+      } else {
+        assert.equal(body.type, "approval-requested");
+        assert.equal(event.watch_done, 0);
+        assert.equal(event.watch_after, body.sourceCursor);
+        assert.ok(body.sourceCursor > 0);
+      }
+      if (stop === "noticeAfter") exec(sql);
+      return finish(body.eventId);
+    };
+  } else if (stop === "inbox") {
     store.createRun = () => {
       const event = db.prepare("SELECT event_hash, turn_id FROM chat_inbox").get();
       assert.ok(event);
@@ -60,7 +98,7 @@ async function interrupt({ root, time, stop }: { root: string; time: number; sto
       assert.equal(db.prepare("SELECT update_id FROM chat_telegram_positions").get()?.update_id, 12);
       return finish(String(event.event_hash));
     };
-  } else if (stop !== "sent") {
+  } else if (stop !== "sent" && stop !== "noticeSent") {
     db.exec = (sql: string) => {
       if (sql !== "COMMIT") return exec(sql);
       const turn = db.prepare("SELECT run, status FROM chat_turns").get();
@@ -93,7 +131,7 @@ function stopChild(root: string, time: number, stop: Stop) {
   assert.equal(child.status, exits[stop], child.stderr);
   const lines = child.stdout.split("\n");
   const id = lines.pop()!;
-  assert.deepEqual(lines, stop === "sent" ? ["send"] : []);
+  assert.deepEqual(lines, stop === "sent" || stop === "noticeSent" ? ["send"] : []);
   assert.match(id, stop === "inbox" ? /^[a-f0-9]{64}$/ : /^[0-9a-f-]{36}$/);
   return id;
 }
@@ -101,6 +139,106 @@ function stopChild(root: string, time: number, stop: Stop) {
 if (process.argv[2] === "--interrupt-chat") {
   await interrupt(JSON.parse(readFileSync(0, "utf8")));
 } else {
+
+  for (const kind of ["action", "terminal"] as const) {
+    test("run subscription survives process exits around " + kind + " cursor commit and after handoff", async t => {
+      const root = path.resolve(mkdtempSync(path.join(os.tmpdir(), "agat-chat-recovery-")));
+      let time = Date.now();
+      const seen: string[] = [];
+      const reopen = () => open(root, () => time, async (entry, verify, dispatch) => {
+        seen.push(entry.event.eventId);
+        verify();
+        dispatch!(() => {});
+        return { status: "delivered" };
+      });
+      let current: ReturnType<typeof open> | undefined = reopen();
+      t.after(() => { current?.close(); rmSync(root, { recursive: true, force: true }); });
+      const { store, auth, chat } = current;
+      assert.equal(store.db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+      const actor = { ...auth.verify(auth.bootstrap("initiator").token), projectId: "default" };
+      const asOwner = <T>(work: () => T) => withLocalIdentityScope(() => { enterLocalIdentity(actor); return work(); });
+      const runId = asOwner(() => {
+        if (kind === "action") {
+          const process = String(store.createProcess({ name: "Private", graph: parallelApprovals() }).id);
+          store.publishProcess(process);
+          return String(store.startProcess(process, { input: "Private request" })!.runId);
+        }
+        const agent = store.createAgent({ name: "Agent", role: "Reader", model: "synthetic", systemPrompt: "Private" });
+        return store.createRun({ name: "Example", input: "Private", agentIds: [String(agent.id)], approvalRequired: false }).id;
+      });
+      const url = "/api/v1/chat/run-subscriptions/" + runId;
+      const { targetVersion } = await chat.request(actor, "GET", url) as { targetVersion: string };
+      const { subscriptionId } = await chat.request(actor, "POST", url, { targetVersion }) as { subscriptionId: string };
+      if (kind === "terminal") store.cancelRun(runId);
+      const snapshot = () => {
+        const db = current!.store.db;
+        const cursor = db.prepare("SELECT watch_after, watch_done FROM chat_sessions WHERE id = ?").get(subscriptionId)!;
+        const events = db.prepare("SELECT id, status, attempts FROM chat_outbox WHERE session = ? ORDER BY seq").all(subscriptionId);
+        return { after: Number(cursor.watch_after), done: Number(cursor.watch_done), events };
+      };
+      if (kind === "action") {
+        // The first request was already queued on subscription. Finish this
+        // branch before the first scan, leaving only the second actionable.
+        const row = store.db.prepare("SELECT body FROM chat_outbox").get()!;
+        const first = JSON.parse(String(row.body));
+        asOwner(() => store.decideApproval(first.stageId, true));
+      }
+      const before = snapshot();
+      assert.equal(before.done, 0);
+      assert.equal(before.events.length, kind === "action" ? 1 : 0);
+      current.close();
+      current = undefined;
+      const discarded = stopChild(root, time, "noticeBefore");
+      current = reopen();
+      assert.deepEqual(snapshot(), before);
+      assert.equal(current.store.getRun(runId)?.status, kind === "terminal" ? "cancelled" : "waiting_approval");
+      current.close();
+      current = undefined;
+      const committed = stopChild(root, time, "noticeAfter");
+      assert.notEqual(committed, discarded);
+      current = reopen();
+      const after = snapshot();
+      assert.equal(after.done, kind === "terminal" ? 1 : 0);
+      assert.equal(after.after > before.after, kind === "action");
+      assert.equal(after.events.length, before.events.length + 1);
+      assert.equal(after.events.at(-1)!.id, committed);
+      assert.equal(after.events.at(-1)!.status, "pending");
+      if (kind === "action") assert.equal(after.events[0]!.status, "dead-letter");
+      current.close();
+      current = undefined;
+      assert.equal(stopChild(root, time, "noticeSent"), committed);
+      current = reopen();
+      time += 59_999;
+      await current.chat.pump();
+      assert.equal(snapshot().events.at(-1)!.status, "sending");
+      time++;
+      await current.chat.pump();
+      assert.equal(snapshot().events.at(-1)!.status, "unknown");
+      assert.deepEqual(seen, []);
+      time += 180_000;
+      await current.chat.pump();
+      const final = snapshot();
+      assert.equal(final.after, after.after);
+      assert.equal(final.done, after.done);
+      assert.equal(final.events.length, after.events.length);
+      assert.equal(final.events.at(-1)!.status, "unknown");
+      assert.equal(final.events.at(-1)!.attempts, 1);
+      assert.deepEqual(seen, []);
+      const { deliveries } = await current.chat.request(actor, "GET", url + "/deliveries") as {
+        deliveries: { eventId: string; deliveryVersion: string; status: string }[];
+      };
+      const row = deliveries[0]!;
+      assert.equal(row.status, "unknown");
+      assert.equal(row.eventId, committed);
+      const repeat = { subscriptionId, eventId: row.eventId, deliveryVersion: row.deliveryVersion };
+      await assert.rejects(current.chat.request(actor, "POST", url + "/replay", repeat), { status: 409 });
+      await current.chat.request(actor, "POST", url + "/replay", { ...repeat, confirmNotDelivered: true });
+      await current.chat.pump();
+      assert.deepEqual(seen, [committed]);
+      assert.equal(snapshot().events.at(-1)!.status, "delivered");
+    });
+  }
+
   for (const boundary of ["inbox", "before", "after"] as const) {
     const when = boundary === "inbox" ? "between inbox and run" : boundary + " commit";
     test("chat recovers exactly one turn across process exit " + when, async t => {
