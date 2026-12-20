@@ -105,6 +105,78 @@ class GitWorkspaceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             workspace.execute(self.manifest, "inspect", {"baseCommit": "HEAD"})
 
+    def test_invalid_selection_types_are_rejected_before_reading_from_git(self):
+        with patch.object(subprocess, "check_output") as git:
+            for editable, read in ((None, []), ("lib.py", []), (["lib.py"], None), (["lib.py"], "ab"),
+                                   (["lib.py"], {"path": "x"}), (["lib.py"], [["x"]])):
+                with self.subTest(editable=editable, read=read), self.assertRaises(ValueError):
+                    snapshot(self.repo, "demo", self.commit, editable, "test.py", read)
+            git.assert_not_called()
+
+    def test_manifest_validation_at_registration_and_call(self):
+        files = self.manifest["files"]
+        image = "r/image@sha256:" + "a" * 64
+        for update in ({"repository": ""}, {"baseCommit": "HEAD"}, {"test": 7},
+                      {"extra": True}, {"files": None}, {"editable": []}, {"editable": ["test.py"]},
+                      {"editable": ["lib.py", "lib.py"]}, {"editable": ["other.py"]},
+                      {"files": {"lib.py": "x\n"}}, {"files": {**files, "lib.py/sub": "x\n"}},
+                      {"files": {**files, "sub//name": "x\n"}}, {"files": {**files, ".hidden": "x\n"}},
+                      *({"files": {**files, "lib.py": value}} for value in (
+                          None, "no newline", "x\r\n", "\x00\n", "\ud800\n",
+                          "version https://git-lfs.github.com/spec/v1\n"))):
+            with self.subTest(fields=list(update)):
+                data = {**self.manifest, **update}
+                with self.assertRaises(ValueError):
+                    profiles(data, image)
+                with patch.object(workspace, "run_test") as run:
+                    with self.assertRaises(ValueError):
+                        workspace.execute(data, "verify", {"baseCommit": self.commit, "edits": [self.edit]})
+                    run.assert_not_called()
+
+    def test_manifest_counts_bytes_and_paths_including_read_only_files(self):
+        files = self.manifest["files"]
+        extra = {str(i): "a\n" for i in range(workspace.MAX_FILES - len(files))}
+        workspace.validate_snapshot({**self.manifest, "files": {**files, **extra}})
+        with self.assertRaises(ValueError):
+            workspace.validate_snapshot({**self.manifest, "files": {**files, **extra, "extra": "x\n"}})
+        block = "я" * (workspace.MAX_FILE // 2 - 1) + "x\n"
+        with self.assertRaises(ValueError):
+            workspace.validate_snapshot({**self.manifest, "files": {**files, "extra": "x" + block}})
+        paths = ["test.py", "lib.py", *map(str, range(workspace.MAX_SNAPSHOT // workspace.MAX_FILE - 2))]
+        large = {path: block for path in paths}
+        workspace.validate_snapshot({**self.manifest, "files": large})
+        with self.assertRaises(ValueError):
+            workspace.validate_snapshot({**self.manifest, "files": {**large, "extra": "\n"}})
+
+    def test_malformed_manifest_fails_before_profiles_or_stdio_initialize(self):
+        manifest = self.repo / "workspace.json"
+        manifest.write_text(json.dumps(self.manifest))
+        self.assertEqual(workspace.load_snapshot(manifest), self.manifest)
+        with patch.object(workspace, "MAX_MANIFEST", manifest.stat().st_size - 1), self.assertRaises(ValueError):
+            workspace.load_snapshot(manifest)
+        link = self.repo / "manifest-link"
+        link.symlink_to(manifest)
+        with self.assertRaises(ValueError):
+            workspace.load_snapshot(link)
+        encoded = json.dumps(self.manifest).encode()
+        for invalid in (b"\xff", b"[]", b"{}", b'{"files":NaN}', encoded + b"{}",
+                        b'{"edita\\u0062le":["test.py"],' + encoded[1:]):
+            manifest.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                workspace.load_snapshot(manifest)
+        # A duplicate file inside the manifest is rejected even if the final value would be valid.
+        manifest.write_bytes(encoded.replace(b'"files": {', b'"files": {"lib.py":"ignored private text",'))
+        server = self.repo / "workspace.py"
+        server.write_bytes(Path(workspace.__file__).read_bytes())
+        handshake = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        for command in ([str(workspace.ROOT / "prepare.py"), str(self.repo), "--image", "r/image@sha256:" + "a" * 64],
+                        ["-I", str(server)]):
+            result = subprocess.run([sys.executable, "-B", *command], capture_output=True, input=handshake, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"duplicate key", result.stderr)
+            self.assertNotIn(b"ignored private text", result.stderr)
+
     def test_real_stdio_server_and_schema_drift(self):
         (self.repo / "workspace.json").write_text(json.dumps(self.manifest))
         (self.repo / "workspace.py").write_bytes(Path(workspace.__file__).read_bytes())

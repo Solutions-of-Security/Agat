@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parent
 MAX_FILE = 128 * 1024
 MAX_OUTPUT = 8192
 MAX_SNAPSHOT = 4 * 1024 * 1024
+MAX_FILES = 128
+# JSON escaping may consume six bytes per input byte, plus paths and metadata.
+MAX_MANIFEST = MAX_SNAPSHOT * 6 + 128 * 1024
 MAX_PATCH = 128 * 1024
 PATH_PATTERN = r"^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$"
 
@@ -35,7 +38,73 @@ def sha(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+def validate_selection(repository: str, commit: str, editable: list[str], test: str, paths: list[str]) -> None:
+    if (not isinstance(repository, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,13}", repository)
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
+        raise ValueError("expected repository alias and full commit")
+    if (not isinstance(editable, list) or not editable or len(editable) >= len(paths) or len(paths) > MAX_FILES
+            or not isinstance(test, str) or not test.endswith(".py")):
+        raise ValueError("invalid workspace selection")
+    for path in [*paths, *editable]:
+        safe_path(path)
+    selected = set(paths)
+    if (len(selected) != len(paths) or len(set(editable)) != len(editable) or test not in selected
+            or test in editable or not selected.issuperset(editable)):
+        raise ValueError("invalid or overlapping paths")
+    # A workspace copied to disk cannot use a file as another file's parent.
+    if any(str(parent) in selected for path in paths for parent in Path(path).parents):
+        raise ValueError("conflicting file paths")
+
+
+def validate_snapshot(data: dict) -> dict:
+    if (not isinstance(data, dict) or set(data) != {"repository", "baseCommit", "test", "editable", "files"}
+            or not isinstance(data["files"], dict)):
+        raise ValueError("invalid workspace manifest")
+    files = data["files"]
+    validate_selection(data["repository"], data["baseCommit"], data["editable"], data["test"], list(files))
+    total = 0
+    for text in files.values():
+        if (not isinstance(text, str) or "\x00" in text or "\r" in text or not text.endswith("\n")
+                or text.startswith("version https://git-lfs.github.com/spec/")):
+            raise ValueError("expected LF text without LFS pointers")
+        size = len(text.encode("utf-8"))
+        total += size
+        if size > MAX_FILE or total > MAX_SNAPSHOT:
+            raise ValueError("snapshot too large")
+    return data
+
+
+def decode_object(encoded: bytes) -> dict:
+    def unique(pairs: list[tuple]) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    def invalid_constant(_value: str) -> None:
+        raise ValueError("non-finite JSON")
+
+    try:
+        result = json.loads(encoded.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    except RecursionError:
+        raise ValueError("JSON is too deeply nested") from None
+    if not isinstance(result, dict):
+        raise ValueError("expected JSON object")
+    return result
+
+
+def load_snapshot(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular workspace manifest")
+    with path.open("rb") as stream:
+        encoded = stream.read(MAX_MANIFEST + 1)
+    if len(encoded) > MAX_MANIFEST:
+        raise ValueError("workspace manifest too large")
+    return validate_snapshot(decode_object(encoded))
+
+
 def catalog(snapshot: dict) -> list[dict]:
+    validate_snapshot(snapshot)
     commit = snapshot["baseCommit"]
     path = {"type": "string", "pattern": PATH_PATTERN}
     changes = {"type": "array", "minItems": 1, "maxItems": 8, "items": {
@@ -111,6 +180,7 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
 
 
 def execute(snapshot: dict, tool: str, args: dict) -> dict:
+    validate_snapshot(snapshot)
     if not isinstance(args, dict) or args.get("baseCommit") != snapshot["baseCommit"]:
         raise ValueError("wrong base commit")
     files = snapshot["files"].copy()
@@ -157,12 +227,12 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
 
 
 def main() -> None:
-    snapshot = json.loads((ROOT / "workspace.json").read_text("utf-8"))
+    snapshot = load_snapshot(ROOT / "workspace.json")
     state = "start"
     while line := sys.stdin.buffer.readline(256 * 1024):
         if not line.endswith(b"\n"):
             raise ValueError("invalid frame")
-        request = json.loads(line.decode("utf-8"))
+        request = decode_object(line)
         method = request["method"]
         if method == "notifications/initialized" and state == "initialized":
             state = "ready"

@@ -9,7 +9,7 @@ import tempfile
 import uuid
 
 from prepare import profiles
-from workspace import ROOT, sha
+from workspace import ROOT, load_snapshot, sha
 
 
 def main() -> None:
@@ -29,7 +29,7 @@ def main() -> None:
         base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         subprocess.run([sys.executable, "-B", str(ROOT / "prepare.py"), str(context), "--repo", str(repo),
                         "--name", "demo", "--commit", base, "--test", "test.py", "--edit", "lib.py"], check=True)
-        data = json.loads((context / "workspace.json").read_text())
+        data = load_snapshot(context / "workspace.json")
         name = "agat-workspace-test:" + uuid.uuid4().hex
         subprocess.run(["docker", "buildx", "build", "--load", "--network=none", "-t", name, str(context)],
                        check=True, timeout=180)

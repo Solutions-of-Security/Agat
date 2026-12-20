@@ -9,19 +9,20 @@ import shutil
 import subprocess
 
 if __package__:
-    from .workspace import MAX_FILE, MAX_SNAPSHOT, PROTOCOL, ROOT, catalog, safe_path
+    from .workspace import (
+        MAX_FILE, MAX_SNAPSHOT, PROTOCOL, ROOT, catalog, load_snapshot, validate_selection, validate_snapshot,
+    )
 else:
-    from workspace import MAX_FILE, MAX_SNAPSHOT, PROTOCOL, ROOT, catalog, safe_path
+    from workspace import (
+        MAX_FILE, MAX_SNAPSHOT, PROTOCOL, ROOT, catalog, load_snapshot, validate_selection, validate_snapshot,
+    )
 
 
 def snapshot(repo: Path, name: str, commit: str, editable: list[str], test: str, read: list[str]) -> dict:
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,13}", name) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
-        raise ValueError("expected repository alias and full commit")
+    if not isinstance(editable, list) or not isinstance(read, list):
+        raise ValueError("editable and read paths must be lists")
     paths = [test, *editable, *read]
-    if not editable or len(paths) > 128 or len(set(paths)) != len(paths) or not test.endswith(".py"):
-        raise ValueError("invalid or overlapping paths")
-    for path in paths:
-        safe_path(path)
+    validate_selection(name, commit, editable, test, paths)
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", "--no-replace-objects", "--literal-pathspecs",
@@ -44,12 +45,9 @@ def snapshot(repo: Path, name: str, commit: str, editable: list[str], test: str,
         total += size
         if size > MAX_FILE or total > MAX_SNAPSHOT:
             raise ValueError("snapshot too large")
-        text = git("cat-file", "blob", oid).decode("utf-8")
-        if ("\x00" in text or "\r" in text or not text.endswith("\n")
-                or text.startswith("version https://git-lfs.github.com/spec/")):
-            raise ValueError("expected LF text without LFS pointers")
-        files[path] = text
-    return {"repository": name, "baseCommit": commit, "test": test, "editable": editable, "files": files}
+        files[path] = git("cat-file", "blob", oid).decode("utf-8")
+    return validate_snapshot({"repository": name, "baseCommit": commit, "test": test,
+                              "editable": editable, "files": files})
 
 
 def profiles(data: dict, image: str) -> list[dict]:
@@ -77,7 +75,7 @@ def main() -> None:
     args = parser.parse_args()
     manifest = args.output / "workspace.json"
     if args.image:
-        for profile in profiles(json.loads(manifest.read_text("utf-8")), args.image):
+        for profile in profiles(load_snapshot(manifest), args.image):
             print(json.dumps(profile, ensure_ascii=False))
         return
     if not all([args.repo, args.name, args.commit, args.test, args.edit]):
