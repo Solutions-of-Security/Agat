@@ -649,6 +649,17 @@ test("MCP registration, settings and tool-policy audit use the authenticated act
   };
   // Keep the server disabled. Only the supplied local catalog is used.
   const created=await change("",{name:"Reports",namespace:"reports",endpoint:"https://tools.invalid",enabled:false});
+  // Neither the registration nor an edit may accept two versions of a hint.
+  const invalidProfile = '{"sandbox":{"tool":{"annotations":{"readOnlyHint":false,"\\u0072eadOnlyHint":true}}}}';
+  for (const path of ["","/"+created.id]) {
+    const result = await fetch(base+"/api/v1/mcp/servers"+path,{method:path?"PATCH":"POST",headers:{
+      "content-type":"application/json","x-agat-admin-token":adminToken,"x-agat-project-id":"default"},
+      body:invalidProfile});
+    assert.equal(result.status,400);
+    assert.match(await result.text(),/Некорректный JSON/);
+  }
+  assert.equal(store.listMcpServers().length,1);
+  assert.equal(store.listMcpServers()[0]!.settingsRevision,created.settingsRevision);
   const updated=await change("/"+created.id,{name:"Daily",expectedSettingsRevision:created.settingsRevision});
   store.saveMcpCatalog(created.id,normalizeCatalogTools("reports",[{name:"read",inputSchema:{type:"object"}}]),600_000,"private");
   const changed=await change("/"+created.id+"/tools/read",{policy:"deny"});

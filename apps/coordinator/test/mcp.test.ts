@@ -331,6 +331,9 @@ describe("MCP gateway and risk policy", () => {
 
   it("uses the pinned 2026 Streamable HTTP wire contract through the official SDK", async () => {
     const pages: Record<string, unknown>[] = [];
+    let resumed: Response | undefined;
+    let duplicateDiscovery = false;
+    let discoveryPadding: number | undefined;
     const requests: Array<{ method: string; headers: Record<string, string | string[] | undefined>; body: Record<string, unknown> }> = [];
     const originalFetch = globalThis.fetch;
     restoreFetch = () => {
@@ -340,9 +343,19 @@ describe("MCP gateway and risk policy", () => {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const headers = Object.fromEntries(new Headers(init?.headers).entries());
       requests.push({ method: init?.method ?? "", headers, body });
+      if (init?.method === "GET" && resumed) {
+        assert.equal(headers["last-event-id"], "first");
+        const response = resumed;
+        resumed = undefined;
+        return response;
+      }
       const method = String(body.method ?? "");
       let result: Record<string, unknown>;
       if (method === "server/discover") {
+        if (duplicateDiscovery) {
+          const raw = JSON.stringify({jsonrpc:"2.0",id:body.id,result:{}}).replace('"result":{}','"result":{},"result":{}');
+          return new Response("data: "+raw+"\n\n",{headers:{"content-type":"text/event-stream"}});
+        }
         result = {
           resultType: "complete",
           ttlMs: 60_000,
@@ -369,6 +382,39 @@ describe("MCP gateway and risk policy", () => {
           JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "not found" } }),
           { status: 404, headers: { "content-type": "application/json" } },
         );
+      }
+      if (result.wireType) {
+        const {wireType, repeated, resume, ...page} = result;
+        let raw = JSON.stringify({jsonrpc:"2.0",id:body.id,result:page});
+        if (repeated) {
+          raw = raw.replace('"readOnlyHint":true', '"\\u0072eadOnlyHint":"PRIVATE","readOnlyHint":true');
+          assert.match(raw,/PRIVATE/);
+        }
+        if (wireType==="text/event-stream") {
+          raw = ": ignored\r\nid: page\r\ndata:\r\n\r\nevent: message\r\ndata: "
+            +raw.replace(',"result":',',\r\ndata: "result":')+"\r\n\r\n";
+        }
+        // Exercise splitting in the middle of a key, a CRLF and a Unicode scalar.
+        const bytes = Buffer.from("\ufeff"+raw);
+        const stream = new ReadableStream<Uint8Array>({start(controller) {
+          for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+          controller.close();
+        }});
+        if (resume) {
+          resumed = new Response(stream,resume as ResponseInit);
+          return new Response("retry: 2\nid: first\ndata:\n\n",{headers:{"content-type":"text/event-stream"}});
+        }
+        return new Response(stream,{headers:{"content-type":String(wireType)+"; charset=utf-8"}});
+      }
+      if (method === "server/discover" && discoveryPadding !== undefined) {
+        const resumedData = "data: "+JSON.stringify({jsonrpc:"2.0",id:body.id,result})+"\n\n";
+        resumed = new Response(Buffer.from(resumedData));
+        return new Response(":"+"p".repeat(discoveryPadding)+"\nretry: 2\nid: first\ndata:\n\n",
+          {headers:{"content-type":"text/event-stream"}});
+      }
+      if (result.invalidErrorBytes) {
+        return new Response(Buffer.concat([Buffer.from("PRIVATE:"),Buffer.from([0xff])]),
+          {status:400,headers:{"content-type":"text/plain"}});
       }
       if (result.invalidUtf8) {
         const bodyBytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
@@ -437,6 +483,29 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(paged.ttlMs, 30_000);
     pages.push({ nextCursor: "next" }, { tools: [readTool("second")], invalidate: true });
     await assert.rejects(sdk.listTools(connection), /изменился/);
+    for (const wireType of ["application/json","text/event-stream"]) {
+      const tools = [{...readTool("unicode"),description:"Поиск 🔍"}];
+      pages.push({wireType,tools});
+      assert.equal((await sdk.listTools(connection)).tools[0].description,"Поиск 🔍");
+      const count = requests.length;
+      pages.push({nextCursor:"after-first"},{wireType,repeated:true,tools});
+      await assert.rejects(sdk.listTools(connection),error =>
+        error instanceof Error && /JSON каталога MCP/.test(error.message) && !error.message.includes("PRIVATE"));
+      assert.deepEqual(requests.slice(count).map(r=>r.body.method),["server/discover","tools/list","tools/list"]);
+    }
+    for (const resume of [{}, {headers:{"content-type":"text/plain"}},
+      {status:202,headers:{"content-type":"text/event-stream"}}]) {
+      const page = {wireType:"text/event-stream",resume};
+      pages.push(page);
+      assert.equal((await sdk.listTools(connection)).tools[0].name,"echo");
+      const count = requests.length;
+      pages.push({...page,repeated:true});
+      await assert.rejects(sdk.listTools(connection),/JSON каталога MCP/);
+      assert.deepEqual(requests.slice(count).map(r=>r.body.method ?? r.method),["server/discover","tools/list","GET"]);
+    }
+    pages.push({invalidErrorBytes:true});
+    await assert.rejects(sdk.listTools(connection),error => error instanceof Error
+      && /UTF-8/.test(error.message) && !error.message.includes("PRIVATE"));
     pages.push({ invalidUtf8: true });
     await assert.rejects(sdk.listTools(connection), /utf-8|encoded|response/i);
     pages.push({ nextCursor: "more" }, { tools: [readTool("second")], nextCursor: "more" });
@@ -448,6 +517,65 @@ describe("MCP gateway and risk policy", () => {
       { tools: [{ ...readTool("second"), description: "z".repeat(700) }] });
     const small = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 5, maxResponseBytes: 1_500 });
     await assert.rejects(small.listTools(connection), /лимит|response/i);
+    for (const resume of [{}, {headers:{"content-length":"1600"}}]) {
+      const before = requests.length;
+      pages.push({wireType:"text/event-stream",resume,tools:[{...readTool(),description:"y".repeat(1_600)}]});
+      await assert.rejects(small.listTools(connection), /лимит/);
+      assert.deepEqual(requests.slice(before).map(r=>r.body.method ?? r.method),["server/discover","tools/list","GET"]);
+    }
+    const capped = new SdkMcpUpstreamClient({requestTimeoutSeconds:5,maxResponseBytes:640});
+    discoveryPadding = 0;
+    pages.push({tools:[{...readTool(),description:"x".repeat(200)}]});
+    assert.equal((await capped.listTools(connection)).tools.length,1);
+    discoveryPadding = 500;
+    const beforeLargeProbe = requests.length;
+    await assert.rejects(capped.listTools(connection),/лимит/);
+    assert.deepEqual(requests.slice(beforeLargeProbe).map(r=>r.body.method ?? r.method),["server/discover","GET"]);
+    discoveryPadding = undefined;
+    const beforeProbe = requests.length;
+    duplicateDiscovery = true;
+    await assert.rejects(sdk.listTools(connection),/JSON каталога MCP/);
+    assert.deepEqual(requests.slice(beforeProbe).map(r=>r.body.method),["server/discover"]);
+  });
+
+  it("counts late SSE bytes from the prior catalog page even after the next response has opened", async () => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({name:"Stream",namespace:"stream",endpoint:"https://stream.invalid"}).id);
+    const server = store.getMcpServerConnection(id)!;
+    const limit = 640;
+    const sdk = new SdkMcpUpstreamClient({requestTimeoutSeconds:3,maxResponseBytes:limit});
+    const originalFetch = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = originalFetch; };
+    let first: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let pages = 0;
+    let comment = Buffer.alloc(0);
+    globalThis.fetch = (async (_input,init) => {
+      const body = JSON.parse(String(init?.body));
+      const frame = (fields:object) => JSON.stringify({jsonrpc:"2.0",id:body.id,result:{resultType:"complete",ttlMs:60_000,cacheScope:"private",...fields}});
+      if (body.method === "server/discover") return new Response(frame({
+        supportedVersions:["2026-07-28"],capabilities:{tools:{}},
+        _meta:{"io.modelcontextprotocol/serverInfo":{name:"test-mcp",version:"1.0.0"}},
+      }),{headers:{"content-type":"application/json"}});
+      assert.equal(body.method,"tools/list");
+      if (++pages === 1) {
+        const bytes = Buffer.from("data: "+frame({tools:[readTool("first")],nextCursor:"more"})+"\n\n");
+        comment = Buffer.from(":"+"x".repeat(limit-bytes.length-4)+"\n\n");
+        return new Response(new ReadableStream<Uint8Array>({start(controller) {
+          first = controller;
+          controller.enqueue(bytes);
+        }}),{headers:{"content-type":"text/event-stream"}});
+      }
+      assert.equal(pages,2);
+      return new Response(new ReadableStream<Uint8Array>({async pull(controller) {
+        first!.enqueue(comment);
+        first!.close();
+        await new Promise(resolve=>setImmediate(resolve));
+        controller.enqueue(Buffer.from(frame({tools:[readTool("second")]})));
+        controller.close();
+      }},{highWaterMark:0}),{headers:{"content-type":"application/json"}});
+    }) as typeof fetch;
+    await assert.rejects(sdk.listTools(server),/лимит/);
+    assert.equal(pages,2);
   });
 
   it("withdraws the entire lease catalog on a malformed output contract and only restores a successful sync", async () => {

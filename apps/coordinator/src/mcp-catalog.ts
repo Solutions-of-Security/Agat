@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { createParser } from "eventsource-parser";
 import { Ajv } from "ajv";
 import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -150,4 +151,34 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
   } catch {
     return { tools: [], issue };
   }
+}
+
+// Observe the same SSE frames as the SDK before it can collapse duplicate
+// JSON keys. Keep streaming notifications and priming events intact.
+export function checkMcpCatalogStream(contentType: string | null, abort: AbortController) {
+  const media = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const events = media === "text/event-stream" ? createParser({
+    onEvent({ event, data }) {
+      if ((!event || event === "message") && data) parseStrictJsonText(data);
+    },
+  }) : null;
+  let json = "";
+  return (chunk?: Uint8Array) => {
+    try {
+      const text = decoder.decode(chunk, { stream: chunk !== undefined });
+      if (events) {
+        if (text) events.feed(text);
+      } else if (media === "application/json") {
+        json += text;
+        if (chunk === undefined) parseStrictJsonText(json);
+      }
+    } catch {
+      // A broken SSE response must not be resumed after a priming event.
+      // Keep all upstream data and JSON parser excerpts out of diagnostics.
+      const error = new Error("Некорректный UTF-8 или JSON каталога MCP");
+      abort.abort(error);
+      throw error;
+    }
+  };
 }
