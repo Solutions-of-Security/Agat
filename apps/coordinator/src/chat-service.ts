@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { APPROVE_ROLES, hasAllowedRole } from "./access-policy.js";
-import { changeTelegramState, telegramControl, telegramState } from "./chat-telegram-control.js";
+import {
+  changeTelegramState, releaseWebhook, renewWebhook, reserveWebhook, telegramControl, telegramState, webhookOperation, webhookShared,
+} from "./chat-telegram-control.js";
 import { deliveryId, readRunDeliverySource } from "./chat-run-events.js";
 import { migrateSubscriptions, observeSubscription, SubscriptionRecovery, subscriptionEvent, targetVersion,
   type Subscription } from "./chat-run-subscriptions.js";
@@ -15,7 +17,7 @@ import { parseStrictJson } from "./strict-json.js";
 import { tokensEqual } from "./security.js";
 import {
   checkWebhook, createChatSender, digest, record, registerWebhook, telegramHeading, telegramInput, telegramParts,
-  type ChatConfig, type ChatEvent, type ChatSender, type Outcome, type TelegramInput,
+  unregisterWebhook, type ChatConfig, type ChatDispatch, type ChatEvent, type ChatSender, type Outcome, type TelegramInput,
 } from "./chat-transport.js";
 
 type Actor = AuthContext & { projectId: string };
@@ -145,6 +147,9 @@ export class ChatService {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_binding ON chat_sessions(binding) WHERE closed = 0;
         CREATE INDEX IF NOT EXISTS idx_chat_owner ON chat_sessions(project, subject, deadline);
+        CREATE TABLE IF NOT EXISTS chat_telegram_webhooks (
+          installation TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, deadline INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS chat_telegram_controls (
           project TEXT NOT NULL, installation TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
           revision TEXT NOT NULL, PRIMARY KEY(project, installation)
@@ -674,6 +679,7 @@ export class ChatService {
         throw new ChatError(409, "Обновите состояние Telegram и заново проверьте число диалогов");
       }
       if (preview) return snapshot.preview;
+      if (!disable && snapshot.preview.webhookBusy) throw new ChatError(409, "Дождитесь окончания операции с webhook");
       if (!changeTelegramState(this.db, bot, !disable)) throw new ChatError(503, "Не удалось изменить состояние Telegram");
       if (disable) {
         // Close only the delivery side. Runs and owner history remain available.
@@ -695,47 +701,124 @@ export class ChatService {
     }
   }
 
-  private async manageWebhook(actor: Actor, action: "telegram/check" | "telegram/register",
+  private async manageWebhook(actor: Actor, action: "telegram/check" | "telegram/register" | "telegram/unregister",
     input: unknown, reauthorize?: () => void) {
-    const initial = this.telegramAdmin(actor, reauthorize);
-    const bot = { ...initial.bot };
-    const origin = initial.origin;
-    const revision = telegramState(this.db, bot).revision;
-    const data = record(input);
-    if (input !== undefined && (data !== input || Object.keys(data).length)) {
-      throw new ChatError(400, "Для управления webhook передайте пустой объект");
-    }
-    const verify = () => {
-      if (this.config.telegram?.project !== bot.project) throw new ChatError(409, "Проект Telegram изменился");
-      const { bot: live } = this.telegramAdmin(actor, reauthorize);
-      if (live.installation !== bot.installation || live.token !== bot.token || live.secret !== bot.secret ||
-          this.auth.origin !== origin || telegramState(this.db, bot).revision !== revision) {
-        throw new ChatError(409, "Настройки Telegram изменились. Проверьте состояние webhook");
+    const check = action === "telegram/check";
+    const remove = action === "telegram/unregister";
+    const assertExclusive = (bot: NonNullable<ChatConfig["telegram"]>) => {
+      if (!check && webhookShared(this.db, bot)) {
+        throw new ChatError(409, "Этот бот используется другим проектом. Изменение webhook недоступно");
       }
     };
-    let started = false;
-    const dispatch = (start: () => void) => this.store.atomic(() => {
-      verify();
-      started = true;
-      start();
-    });
-    // DNS and the acknowledgement stay outside the write lock. A change
-    // after handoff cannot recall a registration, so never retry it here.
-    let result;
-    try {
-      if (action === "telegram/check") result = await checkWebhook(bot, origin, verify, undefined, dispatch);
-      else {
-        await registerWebhook(bot, origin, verify, undefined, dispatch);
-        result = { registered: true };
+    const data = record(input);
+    const prepare = () => {
+      const admin = this.telegramAdmin(actor, reauthorize);
+      const { current, origin } = admin;
+      const bot = { ...admin.bot };
+      const now = this.clock();
+      const version = data.controlVersion;
+      const expectedFields = check ? 0 : remove ? 2 : version === undefined ? 0 : 1;
+      if ((input !== undefined && data !== input) || Object.keys(data).length !== expectedFields ||
+          (expectedFields > 0 && (typeof version !== "string" || version.length > 100)) ||
+          (remove && data.confirmRemove !== true)) {
+        throw new ChatError(400, "Проверьте параметры управления webhook");
       }
-    } catch {
-      if (!started) verify();
-      throw new ChatError(502, action === "telegram/check"
-        ? "Не удалось проверить webhook Telegram. Проверьте конфигурацию"
-        : "Регистрация webhook Telegram не подтверждена. Проверьте состояние перед повтором");
+      const state = telegramState(this.db, bot);
+      const operation = webhookOperation(this.db, bot, now);
+      if (operation.busy) throw new ChatError(409, "Дождитесь окончания предыдущей операции с webhook и обновите состояние");
+      assertExclusive(bot);
+      if (remove && state.enabled) throw new ChatError(409, "Сначала отключите Telegram в Агате");
+      let expires: number | undefined;
+      if (typeof version === "string") {
+        const snapshot = telegramControl(this.db, bot, current.credentialId!, origin, now, version);
+        if (!snapshot || !tokensEqual(version, snapshot.preview.controlVersion)) {
+          throw new ChatError(409, "Обновите настройки Telegram перед изменением webhook");
+        }
+        expires = snapshot.expires;
+      }
+      const id = check ? operation.id : reserveWebhook(this.db, bot, now);
+      if (!check && !id) throw new ChatError(503, "Не удалось начать операцию с webhook");
+      return { id, bot, origin, revision: state.revision, expires };
+    };
+    try {
+      const { id, bot, origin, revision, expires } = check ? this.store.chatRead(prepare) : this.store.atomic(prepare);
+      const verify = () => {
+        if (this.config.telegram?.project !== bot.project) throw new ChatError(409, "Проект Telegram изменился");
+        const { bot: live } = this.telegramAdmin(actor, reauthorize);
+        const now = this.clock();
+        const operation = webhookOperation(this.db, bot, now);
+        assertExclusive(bot);
+        if (live.installation !== bot.installation || live.token !== bot.token || live.secret !== bot.secret ||
+            this.auth.origin !== origin || telegramState(this.db, bot).revision !== revision ||
+            operation.id !== id || operation.busy !== !check || (expires !== undefined && now >= expires)) {
+          throw new ChatError(409, "Настройки Telegram изменились. Проверьте состояние webhook");
+        }
+      };
+      // Only a request that may have changed the webhook needs a cooldown
+      // after losing its receipt. Keep DNS and acknowledgements out of SQLite.
+      let uncertain = false;
+      const exchange = async <T>(mutation: boolean, execute: (dispatch: ChatDispatch) => Promise<T>): Promise<T> => {
+        verify();
+        let blocked: ChatError | AuthenticationError | undefined;
+        let started = false;
+        const dispatch: ChatDispatch = start => {
+          try {
+            // Commit the renewal first. If COMMIT fails there must be no HTTP
+            // side effect. Then recheck the grant under a fresh write lock.
+            const renewed = mutation ? this.store.atomic(() => {
+              verify();
+              const now = this.clock();
+              if (!id || !renewWebhook(this.db, bot, id, now)) throw new ChatError(503, "Изменение webhook не начато");
+              return now;
+            }) : undefined;
+            this.store.atomic(() => {
+              verify();
+              if (renewed !== undefined && this.clock() - renewed >= 30_000) {
+                throw new ChatError(409, "Истекло время начала запроса. Проверьте состояние webhook");
+              }
+              uncertain = mutation;
+              started = true;
+              start();
+            });
+          } catch (error) {
+            // The transport deliberately hides all upstream errors. Retain
+            // only trusted local failures that happened before handoff.
+            if (!started) blocked = error instanceof ChatError || error instanceof AuthenticationError
+              ? error : new ChatError(503, "Не удалось подготовить запрос к Telegram");
+            throw error;
+          }
+        };
+        try {
+          const result = await execute(dispatch);
+          uncertain = false;
+          verify();
+          return result;
+        } catch {
+          if (blocked) throw blocked;
+          verify();
+          throw new ChatError(502, !mutation ? "Не удалось проверить webhook Telegram. Проверьте конфигурацию"
+            : remove ? "Снятие webhook Telegram не подтверждено. Проверьте состояние перед повтором"
+            : "Регистрация webhook Telegram не подтверждена. Проверьте состояние перед повтором");
+        }
+      };
+      try {
+        if (check || remove) {
+          const info = await exchange(false, dispatch => checkWebhook(bot, origin, verify, undefined, dispatch));
+          if (check) return info;
+          if (info.configuration === "absent") return { registered: false, removed: false };
+          if (info.configuration === "other-address") throw new ChatError(409, "Webhook ведёт на другой адрес. Регистрация сохранена");
+          await exchange(true, dispatch => unregisterWebhook(bot, verify, undefined, dispatch));
+          return { registered: false, removed: true };
+        }
+        await exchange(true, dispatch => registerWebhook(bot, origin, verify, undefined, dispatch));
+        return { registered: true };
+      } finally {
+        if (!check && id && !uncertain) releaseWebhook(this.db, bot, id);
+      }
+    } catch (error) {
+      if (error instanceof ChatError || error instanceof AuthenticationError) throw error;
+      throw new ChatError(503, "Операция не подтверждена. Заново проверьте состояние Telegram");
     }
-    verify();
-    return result;
   }
 
   async request(actor: Actor, method: string, pathname: string, input?: unknown, reauthorize?: () => void): Promise<unknown> {
@@ -755,7 +838,7 @@ export class ChatService {
     if (method === "POST" && (action === "telegram/control" || action === "telegram/disable" || action === "telegram/enable")) {
       return this.localTelegram(actor, action, input, reauthorize);
     }
-    if (method === "POST" && (action === "telegram/register" || action === "telegram/check")) {
+    if (method === "POST" && (action === "telegram/register" || action === "telegram/check" || action === "telegram/unregister")) {
       return this.manageWebhook(actor, action, input, reauthorize);
     }
     if (method === "GET" && action === "delivery-metrics") {

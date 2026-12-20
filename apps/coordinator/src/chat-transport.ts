@@ -130,7 +130,7 @@ export interface Delivery {
   telegram?: { recipient: string; text: string };
 }
 export type Outcome = { status: "delivered" | "dead-letter" | "unknown" | "retry"; delaySeconds?: number };
-type ChatDispatch = (start: () => void) => void;
+export type ChatDispatch = (start: () => void) => void;
 export type ChatSender = (delivery: Delivery, beforeSend: () => void, dispatch?: ChatDispatch) => Promise<Outcome>;
 
 const policy = { allowLoopback: false, maxResponseBytes: 64 * 1024, timeoutMs: 10_000 };
@@ -316,17 +316,26 @@ export async function checkWebhook(bot: TelegramBot, origin: string, beforeSend:
   throw new Error("Telegram не подтвердил состояние webhook");
 }
 
+async function changeWebhook(bot: TelegramBot, method: "setWebhook" | "deleteWebhook", body: object,
+  beforeSend: () => void, post: PostJson, dispatch?: ChatDispatch): Promise<void> {
+  try {
+    const response = await post(`https://api.telegram.org/bot${bot.token}/${method}`, JSON.stringify(body), {}, beforeSend, dispatch);
+    const payload = telegramResponse(response);
+    if (response.status === 200 && payload?.ok === true && payload.result === true &&
+        payload.error_code === undefined && payload.parameters === undefined) return;
+  } catch { /* No upstream URL, token or response in the API error. */ }
+  throw new Error(method === "deleteWebhook" ? "Telegram не подтвердил удаление webhook"
+    : "Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
+}
+
+export function unregisterWebhook(bot: TelegramBot, beforeSend: () => void, post = postJson, dispatch?: ChatDispatch) {
+  return changeWebhook(bot, "deleteWebhook", { drop_pending_updates: false }, beforeSend, post, dispatch);
+}
+
 /** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
 export async function registerWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
   post = postJson, dispatch?: ChatDispatch): Promise<void> {
-  const url = webhookUrl(origin);
-  try {
-    const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
-      url, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
-    }), {}, beforeSend, dispatch);
-    const payload = telegramResponse(response);
-    if (response.status === 200 && payload?.ok === true && payload.result === true &&
-      payload.error_code === undefined && payload.parameters === undefined) return;
-  } catch { /* No upstream URL, token or response in the API error. */ }
-  throw new Error("Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
+  return changeWebhook(bot, "setWebhook", {
+    url: webhookUrl(origin), secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
+  }, beforeSend, post, dispatch);
 }
