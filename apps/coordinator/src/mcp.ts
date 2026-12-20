@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { McpCatalogError, assertCatalogText, assertToolName, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
+import { McpCatalogError, assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -365,6 +365,7 @@ export function normalizeCatalogTools(namespace: string, tools: readonly Tool[])
     assertCatalogText(raw);
     assertToolName(raw?.name);
     requireDirectExecution(raw);
+    checkHttpParameterHeaders(raw.inputSchema);
     if (seenNames.has(raw.name)) throw new McpCatalogError("duplicate");
     if (raw.title !== undefined && (typeof raw.title !== "string" || raw.title.length > 200)) {
       throw new McpCatalogError("longTitle");
@@ -646,6 +647,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         assertAllowed: assertAllowed ?? (() => undefined),
       }) as Promise<CallToolResult>;
     }
+    checkHttpParameterHeaders(tool.inputSchema);
     // Keep the checked snapshot while the SDK negotiates the connection.
     const snapshot = callArguments(argumentsValue);
     requireMcpHttpArguments(server, snapshot);

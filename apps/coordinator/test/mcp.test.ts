@@ -330,7 +330,7 @@ describe("MCP gateway and risk policy", () => {
     }), /зарезервирован транспортом/);
   });
 
-  it("uses the pinned 2026 Streamable HTTP wire contract through the official SDK", async () => {
+  it("uses the pinned 2026 Streamable HTTP wire contract through the official SDK", async (t) => {
     const pages: Record<string, unknown>[] = [];
     let resumed: Response | undefined;
     let duplicateDiscovery = false;
@@ -529,9 +529,30 @@ describe("MCP gateway and risk policy", () => {
     await assert.rejects(sdk.listTools(connection), /utf-8|encoded|response/i);
     pages.push({ nextCursor: "more" }, { tools: [readTool("second")], nextCursor: "more" });
     await assert.rejects(sdk.listTools(connection), /неполный каталог/);
-    const invalidHeader = { type: "object", properties: { id: { type: "string", "x-mcp-header": "bad header" } } };
-    pages.push({ tools: [readTool("ok"), { ...readTool("bad"), inputSchema: invalidHeader }] });
-    await assert.rejects(sdk.listTools(connection), /неполный каталог/);
+    const warnings = t.mock.method(console, "warn", () => {});
+    const invalidHeader = { type: "object", properties: { id: { type: "string", "x-mcp-header": "PRIVATE header" } } };
+    for (const options of [{},{wireType:"text/event-stream"},{wireType:"text/event-stream",resume:{}}]) {
+      pages.push({ tools: [readTool("ok"), { ...readTool("PRIVATE_name"), inputSchema: invalidHeader }], ...options });
+      await assert.rejects(sdk.listTools(connection), /x-mcp-header/);
+      assert.equal(warnings.mock.callCount(), 0);
+    }
+    const beforeInvalidCall = requests.length;
+    await assert.rejects(sdk.callTool(connection, { ...catalog.tools[0], inputSchema: invalidHeader }, { id: "1" }),
+      /x-mcp-header/);
+    assert.equal(requests.length, beforeInvalidCall);
+    const header = { type: "string", "x-mcp-header": "Request-Id" };
+    const fields = { type: "object", properties: { id: header } };
+    const supported = { type: "object", properties: {
+      nested: fields, flag: { type: "boolean", "x-mcp-header": "Flag" },
+      count: { type: "integer", "x-mcp-header": "Count" }, price: { type: "number", "x-mcp-header": "price" },
+    }, examples: [{ "x-mcp-header": "data, not a declaration" }] };
+    pages.push({ tools: [{ ...readTool("first"), inputSchema: supported },{ ...readTool("second"), inputSchema: fields }] });
+    const verified = await sdk.listTools(connection);
+    assert.equal(verified.tools.length, 2);
+    await sdk.callTool(connection, verified.tools[0], { nested: { id: "42" }, flag: true, count: 2, price: 1.5 });
+    assert.equal(requests.at(-1)?.headers["mcp-param-request-id"], "42");
+    assert.equal(warnings.mock.callCount(), 0);
+    warnings.mock.restore();
     pages.push({ nextCursor: "page", tools: [{ ...readTool(), description: "x".repeat(700) }] },
       { tools: [{ ...readTool("second"), description: "z".repeat(700) }] });
     const small = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 5, maxResponseBytes: 1_500 });
@@ -555,6 +576,38 @@ describe("MCP gateway and risk policy", () => {
     duplicateDiscovery = true;
     await assert.rejects(sdk.listTools(connection),/JSON каталога MCP/);
     assert.deepEqual(requests.slice(beforeProbe).map(r=>r.body.method),["server/discover"]);
+  });
+
+  it("rejects invalid HTTP parameter header declarations in the original tool and stored catalog", () => {
+    const { store } = setup();
+    const id = String(store.createMcpServer({ name: "HTTP", namespace: "headers", endpoint: "https://service.invalid" }).id);
+    const tool = readTool();
+    const entry = JSON.parse(encodeMcpCatalog(normalizeCatalogTools("headers", [tool])))[0];
+    const header = { type: "string", "x-mcp-header": "Record-Id" };
+    const nested = { type: "object", properties: { value: header } };
+    const invalid = [
+      { type: "object", "x-mcp-header": "Root" },
+      { type: "object", properties: { first: nested, second: { ...header, "x-mcp-header": "record-ID" } } },
+      ...[null, true, "", "x:y", "field\n", "моё", "a b", []].map(value => ({
+        type: "object", properties: { id: { ...header, "x-mcp-header": value } },
+      })),
+      ...["array", "object", ["string", "null"], undefined].map(type => ({
+        type: "object", properties: { id: { ...header, type } },
+      })),
+      ...["items", "contains", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+        "propertyNames", "not", "if", "then", "else"].map(key => ({ type: "object", [key]: nested })),
+      ...["prefixItems", "oneOf", "anyOf", "allOf"].map(key => ({ type: "object", [key]: [nested] })),
+      ...["patternProperties", "dependentSchemas", "$defs", "definitions"].map(key => ({
+        type: "object", [key]: { hidden: nested },
+      })),
+    ];
+    for (const inputSchema of invalid) {
+      assert.throws(() => normalizeCatalogTools("headers", [{ ...tool, inputSchema } as Tool]), /x-mcp-header/);
+      store.db.prepare("UPDATE mcp_servers SET catalog_json=? WHERE id=?")
+        .run(JSON.stringify([{ ...entry, inputSchema }]), id);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      assert.match(String(store.listMcpServers()[0].lastError), /обновите каталог/);
+    }
   });
 
   it("keeps HTTP catalog failures local across discovery, list, stored errors and recovery", async () => {

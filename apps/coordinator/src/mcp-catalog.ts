@@ -10,6 +10,7 @@ import type { McpCatalogTool, McpIsolatedToolDefinition, McpSandboxSummary } fro
 // The SDK may include response bodies, headers or schema values in an
 // exception. Only fixed local text may cross the HTTP catalog boundary.
 const diagnostics = {
+  parameterHeader: "Недопустимое объявление x-mcp-header в схеме инструмента MCP",
   name: "Имя инструмента MCP должно содержать до 256 символов без управляющих знаков",
   description: "Описание инструмента MCP должно быть строкой до 8000 единиц UTF-16 без повреждённых символов",
   number: "Некорректное число в описании инструмента MCP",
@@ -215,6 +216,7 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
       if (!http && catalogFormat !== previousFormat && catalogFormat !== format &&
           tool.description.length >= descriptionLimit) return { tools: [], issue };
       checkStoredTool(tool);
+      if (http) checkHttpParameterHeaders(tool.inputSchema);
       tools.push(tool);
     }
     // A stale probe needs a fresh handshake, not a tool-definition edit.
@@ -228,13 +230,60 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
   }
 }
 
+// Mirror the pinned client's HTTP parameter validation before it can
+// interpolate a tool name or schema data into a process-wide warning.
+// Examples, enum values and defaults are data, not subschemas.
+const indirectSchemas = [
+  "items", "prefixItems", "contains", "additionalProperties", "unevaluatedProperties",
+  "unevaluatedItems", "propertyNames", "oneOf", "anyOf", "allOf", "not", "if", "then", "else",
+];
+const schemaMaps = ["patternProperties", "dependentSchemas", "$defs", "definitions"];
+const headerTypes = new Set(["string", "integer", "number", "boolean"]);
+const headerToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function checkHttpParameterHeaders(inputSchema: unknown): void {
+  const names = new Set<string>();
+  const pending: [unknown, "root" | "property" | "indirect"][] = [[inputSchema, "root"]];
+  while (pending.length) {
+    const [schema, position] = pending.pop()!;
+    if (!catalogObject(schema)) continue;
+    if (Object.hasOwn(schema, "x-mcp-header")) {
+      const name = schema["x-mcp-header"];
+      if (position !== "property" || typeof name !== "string" || !headerToken.test(name) ||
+          typeof schema.type !== "string" || !headerTypes.has(schema.type) || names.has(name.toLowerCase())) {
+        throw new McpCatalogError("parameterHeader");
+      }
+      names.add(name.toLowerCase());
+    }
+    if (schema.properties && typeof schema.properties === "object") {
+      for (const field of Object.values(schema.properties)) {
+        pending.push([field, position === "indirect" ? "indirect" : "property"]);
+      }
+    }
+    for (const key of schemaMaps) {
+      const map = schema[key];
+      if (map && typeof map === "object") for (const child of Object.values(map)) pending.push([child, "indirect"]);
+    }
+    for (const key of indirectSchemas) {
+      const value = schema[key];
+      if (Array.isArray(value)) {
+        for (const child of value) pending.push([child, "indirect"]);
+      } else if (catalogObject(value)) pending.push([value, "indirect"]);
+    }
+  }
+}
+
 function checkCatalogMessage(text: string): void {
   const payload = parseStrictJsonText(text);
   // For this protocol revision the SDK removes execution from tools/list.
   // Inspect each original page, including a result inside a JSON-RPC batch.
   for (const message of Array.isArray(payload) ? payload : [payload]) {
     if (!catalogObject(message) || !catalogObject(message.result) || !Array.isArray(message.result.tools)) continue;
-    for (const tool of message.result.tools) if (catalogObject(tool)) requireDirectExecution(tool);
+    for (const tool of message.result.tools) {
+      if (!catalogObject(tool)) continue;
+      requireDirectExecution(tool);
+      checkHttpParameterHeaders(tool.inputSchema);
+    }
   }
 }
 
