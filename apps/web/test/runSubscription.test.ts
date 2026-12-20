@@ -30,6 +30,13 @@ test("acknowledgements are bound to the submitted operation, run and disabled su
   await assert.rejects(readSubscriptionReceipt(Response.json(receipt), run, id));
   for (const response of [Response.json(disabled), Response.json({ ...receipt, runId: id }),
     Response.json(receipt, { status: 206 }), Response.json(receipt, { headers: { "content-range": "bytes 0-1/2" } }),
-    new Response(JSON.stringify(receipt)), new Response(JSON.stringify(receipt).replace("}", ',"closed":false}'),
-      { headers: { "content-type": "application/json" } })]) await assert.rejects(created(response));
+    new Response(JSON.stringify(receipt))]) await assert.rejects(created(response));
+  for (const fields of [
+    '"closed":false,"closed":false', '"closed":true,"closed":false', '"closed":false,"closed":true',
+  ]) {
+    const body = `{"subscriptionId":"${id}","runId":"${run}",${fields}}`;
+    const json = () => new Response(body, { headers: { "content-type": "application/json" } });
+    await assert.rejects(created(json()));
+    await assert.rejects(readSubscriptionReceipt(json(), run, id));
+  }
 });
