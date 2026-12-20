@@ -12759,7 +12759,7 @@ export class AgatStore {
     if (!this.temporalProcesses) throw new Error("Расписания процессов требуют включённого Temporal runtime");
     const project = this.requireProject(projectId);
     const requestSha256 = sha256Text(canonicalJson({ processId, input }));
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // SQLite serializes writers with BEGIN IMMEDIATE. The project lock gives
       // concurrent PostgreSQL coordinators the same check/create/record boundary.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
@@ -12799,7 +12799,7 @@ export class AgatStore {
     if (!this.temporalProcesses) throw new Error("Расписания процессов требуют включённого Temporal runtime");
     const project = this.requireProject(projectId);
     const requestSha256 = sha256Text(canonicalJson({ processId, input }));
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // Share the creation lock. A request whose HTTP handler arrives after
       // cancellation must observe the durable intent before creating a run.
       this.db.prepare(`SELECT id FROM projects WHERE id = ?${this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : ""}`).get(project);
@@ -13595,15 +13595,33 @@ export class AgatStore {
 
   temporalProcessCancel(instanceId: string, projectId: string): DurableProcessState | null {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       if (!this.cancelProcessInstance(instanceId, project, true)) return null;
       return this.durableProcessState(instanceId, project);
     });
   }
 
+  // After waiting for a report stage, the losing transaction must read the
+  // winner's committed status, including when the server defaults to a
+  // repeatable snapshot. Decisions and their audit stay in one transaction.
+  processDecisionWrite<T>(write: () => T): T {
+    return this.guardedWrite(write, "read_committed");
+  }
+
+  private lockReportStages(project: string, runId: string) {
+    if (!reportTaskOrigin(this, project, runId)) return false;
+    // Serial report decisions and cancellation wait for each other on
+    // the same stages, in the same order, before locking instance or tokens.
+    this.db.prepare(`
+      SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
+      ORDER BY id FOR UPDATE
+    `).all(runId);
+    return true;
+  }
+
   cancelProcessInstance(instanceId: string, projectId = "default", temporalOnly = false): boolean {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       // Serial report workflows and a single enrolled agent take the
       // stage lock before the instance and tokens. External waits and
       // subprocesses can have a different order, so do not lock them here.
@@ -13611,11 +13629,7 @@ export class AgatStore {
       const candidate = pg && this.db.prepare(`SELECT pi.run_id FROM process_instances pi
         JOIN processes p ON p.id = pi.process_id WHERE pi.id = ? AND p.project_id = ?
         ${temporalOnly ? "AND pi.runtime = 'temporal'" : ""}`).get(instanceId, project);
-      const report = candidate && reportTaskOrigin(this, project, String(candidate.run_id));
-      if (report) this.db.prepare(`
-        SELECT id FROM stages WHERE run_id = ? AND status IN ('pending', 'queued', 'running', 'waiting_approval')
-        ORDER BY id FOR UPDATE
-      `).all(String(candidate.run_id));
+      const report = candidate && this.lockReportStages(project, String(candidate.run_id));
       if (candidate && !report) this.db.prepare(`
         SELECT s.id FROM stages s JOIN stage_checkpoints cp ON cp.stage_id = s.id
         WHERE s.run_id = ? AND s.status IN ('queued', 'running') AND s.stage_kind = 'agent'
@@ -16342,8 +16356,11 @@ export class AgatStore {
   decideApproval(stageId: string, approved: boolean, projectId = "default", formData?: unknown,
     confirmation?: ModelConfirmation): string | null {
     const project = this.requireProject(projectId);
-    return this.transaction(() => {
+    return this.processDecisionWrite(() => {
       if (this.stateStoreDriver === "postgresql") {
+        const candidate = this.db.prepare(`SELECT s.run_id FROM stages s JOIN runs r ON r.id=s.run_id
+          WHERE s.id=? AND s.status='waiting_approval' AND r.project_id=?`).get(stageId, project);
+        if (candidate) this.lockReportStages(project, String(candidate.run_id));
         // Claims and completions lock a sibling stage before updating the
         // run or process. Rejections can cancel all such siblings. Take only
         // this run's active stages first, without waiting on another writer.

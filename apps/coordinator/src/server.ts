@@ -3551,7 +3551,7 @@ export function createCoordinatorServer(
         if (body.decision === "approve" && form) {
           body.formData = validateProcessFormData(form, body.formData);
         }
-        const processInstanceId = store.atomic(() => {
+        const processInstanceId = store.processDecisionWrite(() => {
           const instanceId = store.decideApproval(approvalStageId, body.decision === "approve", auth.projectId, body.formData, confirmation);
           store.recordPlatformEvent(
             "approval.decision.recorded",
