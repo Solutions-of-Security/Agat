@@ -131,9 +131,9 @@ test("a failed transaction rolls back inbox, run and turn; session owner, cross-
   await assert.rejects(send("one"), /injected/);
   assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 0);
   f.store.db.exec("DROP TRIGGER block_turn");
-  const first = await send("one") as { turnId: string };
+  const first = await send("one") as { turnId: string; runId: string };
   assert.ok(first.turnId);
-  assert.deepEqual(await send("one"), { duplicate: true, turnId: first.turnId });
+  assert.deepEqual(await send("one"), { duplicate: true, turnId: first.turnId, runId: first.runId });
   await assert.rejects(send("different"), /другим сообщением/);
   await assert.rejects(f.chat.request(f.actor, "POST", url + "/turns", { eventId: "two", text: "busy" }), /Дождитесь/);
   await assert.rejects(f.chat.request({ ...f.actor, subject: "other" }, "GET", url), /не найден/);
@@ -145,6 +145,139 @@ test("a failed transaction rolls back inbox, run and turn; session owner, cross-
   await assert.rejects(send("one"), /закрыт/);
   await f.chat.request(f.actor, "DELETE", url);
   await assert.rejects(f.read(url), /не найден/);
+});
+
+test("a lost API reply after reset never acknowledges a removed turn or attaches to the next run", async t => {
+  const f = fixture(t);
+  const url = await f.create();
+  const send = (eventId: string) => f.chat.request(f.actor, "POST", url + "/turns", { eventId, text: "Повтор" }) as
+    Promise<{ turnId: string; runId: string; duplicate: boolean }>;
+  const first = await send("old");
+  await f.chat.request(f.actor, "POST", url + "/reset", {turnId:first.turnId});
+  f.restart();
+  const second = await send("new");
+  const before = await f.read(url);
+  const conflict = (e: unknown) => e instanceof ChatError && e.status === 409 &&
+    !e.message.includes(first.turnId) && !e.message.includes(second.turnId);
+  await assert.rejects(send("old"), conflict);
+  assert.deepEqual(await f.read(url), before);
+  assert.equal(f.store.getRun(first.runId, "alpha")?.status, "cancelled");
+  assert.equal(f.store.getRun(second.runId, "alpha")?.status, "queued");
+  assert.equal(f.count(), 1);
+  f.restart();
+  assert.deepEqual(await send("new"), {...second,duplicate:true});
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 2);
+});
+
+test("a retry inside retention resolves the original turn beyond the last page after a restart", async t => {
+  const f = fixture(t), url = await f.create();
+  const send = (i: number) => f.chat.request(f.actor,"POST",url + "/turns",
+    {eventId:"note-" + i,text:"Вопрос " + i}) as Promise<{turnId:string;runId:string}>;
+  const first = await send(0);
+  f.finish("Готово");
+  const day = 86_400_000;
+  f.advance(day);
+  for (let i = 1; i <= 50; i++) {
+    await send(i);
+    f.finish("Ответ " + i);
+  }
+  const history = await f.read(url);
+  assert.equal(history.turns.length, 50);
+  assert.ok(history.turns.every(t => t.id !== first.turnId));
+  f.advance(29 * day - 1);
+  f.restart();
+  await f.chat.pump();
+  const expiry = () => f.store.db.prepare("SELECT deadline FROM chat_sessions").get()?.deadline;
+  const before = expiry();
+  assert.deepEqual(await send(0), {duplicate:true, turnId:first.turnId, runId:first.runId});
+  assert.equal(expiry(), before);
+  assert.equal(f.count(), 51);
+  assert.deepEqual(await f.read(url), history);
+});
+
+test("the API receipt stays bound to its session, project and original content", async t => {
+  const f = fixture(t);
+  const a = await f.create(), b = await f.create();
+  const send = (url: string, text = "пример 🌱", eventId = "событие 🌱") =>
+    f.chat.request(f.actor, "POST", url + "/turns", { text, eventId }) as Promise<{turnId:string;runId:string}>;
+  for (const bad of ["\0","\ud800","\udfff"]) {
+    const invalid = (e: unknown) => e instanceof ChatError && e.status === 400;
+    await assert.rejects(send(a, "x"+bad), invalid);
+    await assert.rejects(send(a, "x", "key"+bad), invalid);
+  }
+  assert.equal(f.count(), 0);
+  const first = await send(a);
+  f.finish("Готово");
+  const second = await send(b);
+  assert.notEqual(first.runId, second.runId);
+  f.restart();
+  for (const [url, receipt] of [[a,first], [b,second]] as const) {
+    assert.deepEqual(await send(url), {duplicate:true, turnId:receipt.turnId, runId:receipt.runId});
+  }
+  // Simulate a damaged link after restore. Never reveal another session's identifiers.
+  f.store.db.prepare("UPDATE chat_inbox SET turn_id=? WHERE turn_id=?").run(second.turnId, first.turnId);
+  const conflict = (e: unknown) => e instanceof ChatError && e.status === 409 &&
+    !e.message.includes(second.runId) && !e.message.includes(second.turnId);
+  await assert.rejects(send(a), conflict);
+  f.store.db.prepare("UPDATE chat_inbox SET turn_id=NULL WHERE turn_id=?").run(second.turnId);
+  await assert.rejects(send(a), conflict);
+  assert.equal(f.count(), 2);
+});
+
+test("an API event cannot be redirected to identical text or to an unrelated run after restore", async t => {
+  const f = fixture(t), url = await f.create();
+  const send = (eventId: string) => f.chat.request(f.actor, "POST", url + "/turns", { eventId, text: "Одинаково" }) as
+    Promise<{ turnId: string; runId: string }>;
+  f.store.db.exec("CREATE TRIGGER skip_receipt BEFORE UPDATE ON chat_inbox BEGIN SELECT RAISE(IGNORE); END;");
+  await assert.rejects(send("first"), /привязать событие/);
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM runs").get()?.n, 0);
+  f.store.db.exec("DROP TRIGGER skip_receipt");
+  const first = await send("first");
+  f.finish("Один");
+  const next = await send("next");
+  f.finish("Два");
+  await f.read(url);
+  const another = await f.create();
+  const other = await f.chat.request(f.actor,"POST",another+"/turns",{eventId:"other",text:"Одинаково"}) as
+    {turnId:string;runId:string};
+  await f.chat.request(f.actor,"POST",another+"/reset",{turnId:other.turnId});
+  const event = f.store.db.prepare("SELECT event_hash FROM chat_inbox WHERE turn_id=?").get(first.turnId)!;
+  const change = (id:string) => f.store.db.prepare("UPDATE chat_inbox SET turn_id=? WHERE event_hash=?")
+    .run(id, String(event.event_hash));
+  const conflict = (e: unknown) => e instanceof ChatError && e.status === 409 &&
+    [first.turnId,next.turnId,next.runId,other.runId].every(id => !e.message.includes(id));
+  change(next.turnId);
+  f.restart();
+  await assert.rejects(send("first"), conflict);
+  change(first.turnId);
+  f.store.db.prepare("UPDATE chat_turns SET run=? WHERE id=?").run(other.runId, first.turnId);
+  f.restart();
+  await assert.rejects(send("first"), conflict);
+  f.store.db.prepare("UPDATE chat_turns SET run=? WHERE id=?").run(first.runId, first.turnId);
+  assert.deepEqual(await send("first"), {...first,duplicate:true});
+  assert.equal(f.count(), 2);
+});
+
+test("a pre-receipt SQLite inbox keeps its original replay guarantee through upgrade and reset", async t => {
+  const f = fixture(t), url = await f.create();
+  const send = (eventId: string) => f.chat.request(f.actor, "POST", url + "/turns", {eventId, text:"test"}) as
+    Promise<{turnId:string;runId:string}>;
+  const old = await send("old");
+  f.finish("Ответ");
+  f.store.db.exec("ALTER TABLE chat_inbox DROP COLUMN receipt_sha256");
+  f.restart();
+  assert.deepEqual(await send("old"), {...old, duplicate:true});
+  assert.equal(f.store.db.prepare("SELECT receipt_sha256 FROM chat_inbox").get()?.receipt_sha256,null);
+  const current = await send("current");
+  const digest = f.store.db.prepare("SELECT receipt_sha256 FROM chat_inbox WHERE turn_id=?").get(current.turnId);
+  assert.match(String(digest?.receipt_sha256),/^[0-9a-f]{64}$/);
+  await f.chat.request(f.actor,"POST",url+"/reset",{turnId:current.turnId});
+  f.restart();
+  for (const id of ["old","current"]) {
+    await assert.rejects(send(id), (e:unknown) => e instanceof ChatError && e.status === 409);
+  }
+  assert.equal(f.count(),0);
 });
 
 test("a retried reset or stale close cannot cancel a newer turn or erase its pending delivery", async t => {
@@ -285,8 +418,24 @@ test("HTTP requires user scopes, a private webhook secret and Telegram owner opt
     const opened = await api("conversations", { agentId: f.agent.id }, bearer);
     assert.equal(opened.status, 200);
     const id = (await opened.json()).id;
-    assert.equal((await api("conversations/" + id + "/turns", { eventId: "web", text: "test" }, bearer)).status, 200);
+    const endpoint = "conversations/" + id;
+    const submit = () => api(endpoint + "/turns", {eventId:"web",text:"test"}, bearer);
+    const replies = await Promise.all([submit(), submit()]);
+    for (const response of replies) assert.equal(response.status, 200);
+    const receipts = await Promise.all(replies.map(response => response.json()));
+    assert.deepEqual(receipts.map(r => r.duplicate).sort(), [false,true]);
+    assert.ok(receipts[0].turnId && receipts[0].runId);
+    assert.equal(receipts[0].turnId, receipts[1].turnId);
+    assert.equal(receipts[0].runId, receipts[1].runId);
     assert.equal(f.count(), 1);
+    assert.equal((await api(endpoint + "/reset", {turnId:receipts[0].turnId}, bearer)).status, 200);
+    const stale = await submit();
+    assert.equal(stale.status, 409);
+    const body = await stale.json();
+    assert.equal(body.runId, undefined);
+    assert.equal(body.turnId, undefined);
+    assert.equal(f.count(), 0);
+    assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM runs").get()?.n, 1);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 

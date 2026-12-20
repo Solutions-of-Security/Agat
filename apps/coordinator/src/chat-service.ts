@@ -29,8 +29,17 @@ export class ChatError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+// The original payload hash stays readable by earlier builds. Bind new API
+// receipts separately so a restored pointer cannot silently select a second
+// turn with identical text or another run in the same project.
+function receiptHash(session: Session, eventKey: string, payloadHash: string, turnId: string, runId: string) {
+  return digest(JSON.stringify([session.project, session.subject, session.id, eventKey, payloadHash, turnId, runId]));
+}
+
 const required = (value: unknown, max = 120) => {
-  if (typeof value !== "string" || !value.trim() || value.length > max) throw new ChatError(400, "Некорректное поле диалога");
+  if (typeof value !== "string" || !value.trim() || value.length > max || /[\u0000\uD800-\uDFFF]/u.test(value)) {
+    throw new ChatError(400, "Некорректное поле диалога");
+  }
   return value.trim();
 };
 
@@ -60,7 +69,7 @@ export class ChatService {
         CREATE INDEX IF NOT EXISTS idx_chat_owner ON chat_sessions(project, subject, deadline);
         CREATE TABLE IF NOT EXISTS chat_inbox (
           event_hash TEXT PRIMARY KEY, message_hash TEXT UNIQUE NOT NULL, payload_hash TEXT NOT NULL,
-          turn_id TEXT, deadline INTEGER NOT NULL
+          turn_id TEXT, deadline INTEGER NOT NULL, receipt_sha256 TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_chat_inbox_expiry ON chat_inbox(deadline);
         CREATE TABLE IF NOT EXISTS chat_turns (
@@ -79,6 +88,11 @@ export class ChatService {
         CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
         CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
       `);
+      if (!this.db.prepare("PRAGMA table_info(chat_inbox)").all().some(row => row.name === "receipt_sha256")) {
+        // No independent evidence exists for older receipts. Keep them
+        // readable via the session, project, prompt and turn checks below.
+        this.db.exec("ALTER TABLE chat_inbox ADD COLUMN receipt_sha256 TEXT");
+      }
     });
   }
 
@@ -191,11 +205,26 @@ export class ChatService {
     const eventKey = digest(namespace + ":" + eventId);
     const messageKey = digest(namespace + ":" + (recipient ?? "") + ":" + messageId);
     const payloadHash = digest(JSON.stringify([messageKey, text]));
-    const duplicate = this.db.prepare("SELECT turn_id, payload_hash FROM chat_inbox WHERE event_hash = ? OR message_hash = ?")
-      .get(eventKey, messageKey);
+    const duplicate = this.db.prepare(`SELECT event_hash, message_hash, turn_id, payload_hash, receipt_sha256 FROM chat_inbox
+      WHERE event_hash = ? OR message_hash = ?`).get(eventKey, messageKey);
     if (duplicate) {
-      if (!recipient && duplicate.payload_hash !== payloadHash) throw new ChatError(409, "Событие уже связано с другим сообщением");
-      return { duplicate: true, turnId: duplicate.turn_id };
+      // A Telegram command can legitimately have no turn. Webhook retries
+      // are acknowledged without sending a second reply.
+      if (recipient) return { duplicate: true, turnId: duplicate.turn_id };
+      if (duplicate.event_hash !== eventKey || duplicate.message_hash !== messageKey || duplicate.payload_hash !== payloadHash) {
+        throw new ChatError(409, "Событие уже связано с другим сообщением");
+      }
+      // Reset keeps the inbox marker to suppress repeats, but removes the
+      // turn. A marker alone must never be presented as a live receipt.
+      const receipt = typeof duplicate.turn_id === "string" && this.db.prepare(`SELECT t.id, t.run FROM chat_turns t
+        JOIN runs r ON r.id = t.run AND r.project_id = ?
+        WHERE t.id = ? AND t.session = ? AND t.prompt = ?`).get(session.project, duplicate.turn_id, session.id, text);
+      if (!receipt || typeof receipt.id !== "string" || typeof receipt.run !== "string" || !receipt.run ||
+          (duplicate.receipt_sha256 !== null &&
+            duplicate.receipt_sha256 !== receiptHash(session, eventKey, payloadHash, receipt.id, receipt.run))) {
+        throw new ChatError(409, "Реплика больше недоступна. Обновите диалог перед отправкой нового сообщения.");
+      }
+      return { duplicate: true, turnId: receipt.id, runId: receipt.run };
     }
     this.db.prepare("INSERT INTO chat_inbox(event_hash,message_hash,payload_hash,deadline) VALUES(?,?,?,?)")
       .run(eventKey, messageKey, payloadHash, this.clock() + RETENTION);
@@ -264,7 +293,9 @@ export class ChatService {
     const turn: Turn = { id: randomUUID(), run: run.id, status: "active", prompt: text, answer: null };
     this.db.prepare("INSERT INTO chat_turns(id, session, run, prompt, status) VALUES(?,?,?,?,?)")
       .run(turn.id, session.id, run.id, text, turn.status);
-    this.db.prepare("UPDATE chat_inbox SET turn_id = ? WHERE event_hash = ?").run(turn.id, eventKey);
+    const linked = this.db.prepare("UPDATE chat_inbox SET turn_id = ?, receipt_sha256 = ? WHERE event_hash = ?")
+      .run(turn.id, recipient ? null : receiptHash(session, eventKey, payloadHash, turn.id, turn.run), eventKey);
+    if (Number(linked.changes) !== 1) throw new ChatError(409, "Не удалось привязать событие к запуску диалога");
     this.enqueue(session, "accepted", "Запрос принят. /status — состояние, /cancel — отмена.\n" + this.link(turn), turn);
     return { duplicate: false, turnId: turn.id, runId: run.id };
   }
