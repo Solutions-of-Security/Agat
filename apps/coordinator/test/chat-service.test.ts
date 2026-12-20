@@ -85,6 +85,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
     read: (url: string) => chat.request(actor, "GET", url) as Promise<{
       historyVersion: string;
       turns: { id: string; runId: string; prompt: string; status: string; answer: string | null }[];
+      deliveryIssues: number;
       deliveries: { eventId: string; type: string; status: string; attempts: number; deliveryVersion: string; replays: number }[];
     }>,
   };
@@ -856,6 +857,111 @@ test("a whole batch of failed reconciliations cannot starve later conversations"
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM chat_outbox").get()!.n, 102);
 });
 
+test("older chat failures can be inspected and replayed past the latest hundred deliveries", async t => {
+  let calls = 0;
+  const f = fixture(t, async () => ({ status: ++calls === 1 ? "unknown" : "delivered" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  for (let i = 1; i <= 105; i++) f.receive(i, "/help");
+  for (let i = 0; i < 11; i++) await f.chat.pump();
+  const first = f.sent[0]!.event.eventId;
+  const detail = await f.read(url);
+  assert.equal(detail.deliveries.length, 100);
+  assert.equal(detail.deliveries.some(d => d.eventId === first), false);
+  assert.equal(detail.deliveryIssues, 1);
+  const page = (before?: string, filter?: string) => f.chat.request(f.actor, "GET", url + "/deliveries", { before, filter }) as
+    Promise<{ conversationId: string; nextBefore: string | null; deliveries: typeof detail.deliveries }>;
+  const recent = await page();
+  assert.equal(recent.conversationId, url.split("/").at(-1));
+  assert.equal(recent.deliveries.length, 50);
+  assert.equal(recent.nextBefore, recent.deliveries.at(-1)!.eventId);
+  assert.equal(recent.deliveries[0]!.deliveryVersion, detail.deliveries[0]!.deliveryVersion);
+  const expected = f.sent.map(item => item.event.eventId).reverse();
+  f.receive(106, "/help");
+  const middle = await page(recent.nextBefore!);
+  const last = await page(middle.nextBefore!);
+  assert.equal(last.nextBefore, null);
+  assert.deepEqual([recent, middle, last].flatMap(p => p.deliveries.map(d => d.eventId)), expected);
+  const attention = await page(undefined, "attention");
+  assert.deepEqual(attention.deliveries, [last.deliveries.at(-1)!]);
+  const selected = attention.deliveries[0]!;
+  assert.equal(selected.eventId, first);
+  for (const key of ["text", "body", "attemptId", "attempt_id", "session", "seq"]) assert.equal(key in selected, false);
+  await assert.rejects(page("bad"), /некорректн/i);
+  await assert.rejects(page(undefined, "unsupported"), /фильтр/i);
+  const other = await f.create({ callback: true });
+  await assert.rejects(f.chat.request(f.actor, "GET", other + "/deliveries", { before: first }), /обновите/i);
+  await assert.rejects(f.chat.request({ ...f.actor, subject: "other" }, "GET", url + "/deliveries"), /не найден/);
+  await f.chat.request(f.actor, "POST", url + "/replay", { eventId: first, deliveryVersion: selected.deliveryVersion, confirmNotDelivered: true });
+  assert.equal((await f.read(url)).deliveryIssues, 0);
+  assert.deepEqual((await page(undefined, "attention")).deliveries, []);
+  await f.chat.pump();
+  assert.equal(f.sent.filter(item => item.event.eventId === first).length, 2);
+  await f.chat.request(f.actor, "POST", url + "/reset", {});
+  await assert.rejects(page(recent.nextBefore!), /обновите/i);
+});
+
+test("an attention page survives replay of its boundary and reads committed data during a write", async t => {
+  const f = fixture(t, async () => ({ status: "unknown" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  for (let id = 1; id <= 51; id++) f.receive(id, "/help");
+  for (let i = 0; i < 6; i++) await f.chat.pump();
+  const page = (before?: string) => f.chat.request(f.actor, "GET", url + "/deliveries", { before, filter: "attention" }) as
+    Promise<{ nextBefore: string | null; deliveries: { eventId: string; deliveryVersion: string }[] }>;
+  const metrics = () => f.chat.request(f.actor, "GET", base + "delivery-metrics") as Promise<{ counts: { unknown: number } }>;
+  const writer = f.newStore();
+  try {
+    f.store.db.exec("PRAGMA busy_timeout = 25");
+    writer.db.exec("BEGIN IMMEDIATE");
+    writer.db.exec("UPDATE chat_outbox SET status = 'delivered'");
+    assert.equal((await metrics()).counts.unknown, 51);
+    assert.equal((await page()).deliveries.length, 50);
+  } finally {
+    writer.db.exec("ROLLBACK");
+    writer.close();
+  }
+  const first = await page();
+  const boundary = first.deliveries.at(-1)!;
+  assert.equal(first.nextBefore, boundary.eventId);
+  await f.chat.request(f.actor, "POST", url + "/replay", {
+    eventId: boundary.eventId, deliveryVersion: boundary.deliveryVersion, confirmNotDelivered: true,
+  });
+  const last = await page(first.nextBefore!);
+  assert.deepEqual(last.deliveries.map(row => row.eventId), [f.sent[0]!.event.eventId]);
+  assert.equal(last.nextBefore, null);
+  assert.equal((await metrics()).counts.unknown, 50);
+  f.advance(30 * 86_400_000);
+  assert.equal((await metrics()).counts.unknown, 0);
+  await assert.rejects(page(), /не найден/);
+});
+
+test("chat delivery metrics include active project queues only and contain no message or recipient data", async t => {
+  const f = fixture(t, async () => ({ status: "retry" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await f.chat.pump();
+  f.advance(2_000);
+  await f.chat.pump();
+  const metrics = (actor = f.actor) => f.chat.request(actor, "GET", base + "delivery-metrics");
+  const zero = { pending: 0, sending: 0, retry: 0, unknown: 0, "dead-letter": 0, delivered: 0 };
+  const empty = { counts: zero, automaticRetries: 0, manualReplays: 0, oldestQueueAgeSeconds: 0, oldestIssueAgeSeconds: 0 };
+  assert.deepEqual(await metrics(), { ...empty, counts: { ...zero, retry: 1 }, automaticRetries: 1, oldestQueueAgeSeconds: 2 });
+  assert.deepEqual(await metrics({ ...f.actor, projectId: "default" }), empty);
+  const key = f.ids.issueCredential(f.actor.subject, { roles: ["admin"], projectIds: ["alpha"], purpose: "api", application: "test",
+    label: "read", scopes: ["read"], expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  await assert.rejects(metrics({ ...f.ids.verify(key.token), projectId: "alpha" }), AuthenticationError);
+  f.store.db.exec("UPDATE chat_outbox SET status = 'unknown'");
+  f.advance(3_900);
+  f.receive(2, "/help");
+  assert.deepEqual(await metrics(), { ...empty, counts: { ...zero, pending: 1, unknown: 1 }, automaticRetries: 1, oldestIssueAgeSeconds: 5 });
+  const failed = (await f.read(url)).deliveries[1]!;
+  await f.chat.request(f.actor, "POST", url + "/replay", { eventId: failed.eventId, deliveryVersion: failed.deliveryVersion, confirmNotDelivered: true });
+  assert.deepEqual(await metrics(), { ...empty, counts: { ...zero, pending: 2 }, manualReplays: 1, oldestQueueAgeSeconds: 5 });
+  f.store.db.exec("UPDATE chat_outbox SET status = 'dead-letter'");
+  assert.deepEqual(await metrics(), { ...empty, counts: { ...zero, 'dead-letter': 2 }, manualReplays: 1, oldestIssueAgeSeconds: 5 });
+  await f.chat.request(f.actor, "POST", url + "/close", {});
+  assert.deepEqual(await metrics(), empty);
+});
+
 test("a manual replay is bound to one observed failure, authorized again and audited exactly once", async t => {
   const f = fixture(t, async () => ({ status: "unknown" }));
   const url = await f.create({ bindingId: f.binding.id });
@@ -942,6 +1048,32 @@ test("two HTTP coordinators on independent SQLite connections admit just one rep
     assert.equal(response.status, 200);
     const { eventId, deliveryVersion, status } = (await response.json()).deliveries[0];
     assert.equal(status, "unknown");
+    const page = await fetch(addresses[1] + "/deliveries?filter=attention", { headers });
+    assert.equal(page.status, 200);
+    const recent = await page.json();
+    assert.equal(recent.nextBefore, null);
+    assert.equal(recent.deliveries[0].deliveryVersion, deliveryVersion);
+    const older = await fetch(addresses[0] + "/deliveries?before=" + eventId, { headers });
+    assert.deepEqual((await older.json()).deliveries, []);
+    for (const query of ["before=bad", "filter=all&filter=attention", "extra=x", "before=" + eventId + "&before=" + eventId]) {
+      assert.equal((await fetch(addresses[1] + "/deliveries?" + query, { headers })).status, 400);
+    }
+    const statsUrl = new URL(base + "delivery-metrics", addresses[0]);
+    const summary = await fetch(statsUrl, { headers });
+    assert.equal(summary.status, 200);
+    assert.equal((await summary.json()).counts.unknown, 1);
+    const key = f.ids.issueCredential(f.actor.subject, { roles: ["admin"], projectIds: ["alpha"], purpose: "api", application: "test",
+      label: "read", scopes: ["read"], expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    const reader = { ...headers, authorization: "Bearer " + key.token };
+    const admin = f.ids.createPrincipal({ username: "delivery-admin", kind: "user", roles: ["admin"], projectIds: ["alpha"] });
+    const scoped = f.ids.issueCredential(admin.subject, { roles: ["admin"], projectIds: ["alpha"], purpose: "api", application: "test",
+      label: "metrics", scopes: ["read", "admin"], expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    const project = { ...headers, authorization: "Bearer " + scoped.token };
+    assert.equal((await fetch(statsUrl, { headers: project })).status, 200);
+    assert.equal((await fetch(statsUrl, { headers: { ...project, "x-agat-project-id": "default" } })).status, 403);
+    assert.equal((await fetch(addresses[0] + "/deliveries", { headers: project })).status, 404);
+    assert.equal((await fetch(statsUrl, { headers: reader })).status, 403);
+    assert.equal((await fetch(addresses[1] + "/deliveries", { headers: reader })).status, 200);
     const submit = (address: string) => fetch(address + "/replay", {
       method: "POST", headers, body: JSON.stringify({ eventId, deliveryVersion, confirmNotDelivered: true }),
     });
@@ -950,6 +1082,8 @@ test("two HTTP coordinators on independent SQLite connections admit just one rep
     assert.deepEqual(await replies.find(reply => reply.status === 200)!.json(), { eventId, status: "pending" });
     assert.match((await replies.find(reply => reply.status === 409)!.json()).error, /обновите/i);
     assert.equal((await submit(addresses[1]!)).status, 409);
+    const refreshed = await fetch(addresses[0] + "/deliveries?filter=attention", { headers });
+    assert.deepEqual((await refreshed.json()).deliveries, []);
     for (const db of [f.store, other]) {
       assert.equal(db.db.prepare("SELECT replays FROM chat_outbox WHERE id = ?").get(eventId)!.replays, 1);
       assert.equal(db.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get()!.n, 1);

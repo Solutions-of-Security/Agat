@@ -116,6 +116,7 @@ export class ChatService {
         );
         CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
         CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
+        CREATE INDEX IF NOT EXISTS idx_chat_issues ON chat_outbox(session, seq) WHERE status IN ('unknown','dead-letter');
       `);
       // Legacy sessions have no reliable order in the hashed inbox. Resume
       // with the next full second instead of acting on queued old commands.
@@ -444,6 +445,57 @@ export class ChatService {
     });
   }
 
+  private deliveryPage(session: Session, limit: number, before?: unknown, filter?: unknown) {
+    if (filter !== undefined && filter !== "all" && filter !== "attention") {
+      throw new ChatError(400, "Некорректный фильтр уведомлений");
+    }
+    // An event ID is scoped to its conversation. Never expose the global SQLite sequence.
+    let upper = Number.MAX_SAFE_INTEGER;
+    if (before !== undefined) {
+      if (typeof before !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(before)) {
+        throw new ChatError(400, "Некорректная граница страницы");
+      }
+      const anchor = this.db.prepare("SELECT seq FROM chat_outbox WHERE session = ? AND id = ?").get(session.id, before);
+      if (!anchor) throw new ChatError(409, "Обновите список уведомлений.");
+      upper = Number(anchor.seq) - 1;
+    }
+    const issues = filter === "attention" ? "AND status IN ('unknown','dead-letter')" : "";
+    const events = this.db.prepare(`SELECT ${deliveryFields}, created, body FROM chat_outbox
+      WHERE session = ? AND seq <= ? ${issues} ORDER BY seq DESC LIMIT ?`).all(session.id, upper, limit + 1) as
+      (DeliveryState & { created: number; body: string })[];
+    const nextBefore = events.length > limit ? events[limit - 1]!.eventId : null;
+    const now = this.clock();
+    const deliveries = events.slice(0, limit).map(event => {
+      const { body, attemptId: _attemptId, ...row } = event;
+      return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: JSON.parse(body).type,
+        ageSeconds: Math.max(0, Math.floor((now - row.created) / 1000)) };
+    });
+    return { conversationId: session.id, deliveries, nextBefore };
+  }
+
+  private deliveryMetrics(actor: Actor) {
+    const current = this.auth.assertCurrent(actor, actor.projectId, "admin");
+    if (!current.roles.has("admin")) throw new AuthenticationError(403, "Требуется администратор проекта");
+    const now = this.clock();
+    const groups = this.db.prepare(`SELECT o.status, COUNT(*) AS n, MIN(o.created) AS oldest,
+      SUM(CASE WHEN o.attempts > 1 THEN o.attempts - 1 ELSE 0 END) AS retries, SUM(o.replays) AS replays
+      FROM chat_sessions s JOIN chat_outbox o ON o.session = s.id
+      WHERE s.project = ? AND s.closed = 0 AND s.deadline > ? GROUP BY o.status`).all(actor.projectId, now);
+    const counts: Record<string, number> = { pending: 0, sending: 0, retry: 0, unknown: 0, "dead-letter": 0, delivered: 0 };
+    let automaticRetries = 0, manualReplays = 0, oldestQueueAgeSeconds = 0, oldestIssueAgeSeconds = 0;
+    for (const group of groups) {
+      const status = String(group.status);
+      if (!Object.hasOwn(counts, status)) throw new ChatError(503, "Неизвестное состояние уведомления");
+      counts[status] = Number(group.n);
+      automaticRetries += Number(group.retries);
+      manualReplays += Number(group.replays);
+      const age = Math.floor((now - Number(group.oldest)) / 1000);
+      if (status === "unknown" || status === "dead-letter") oldestIssueAgeSeconds = Math.max(oldestIssueAgeSeconds, age);
+      else if (status !== "delivered") oldestQueueAgeSeconds = Math.max(oldestQueueAgeSeconds, age);
+    }
+    return { counts, automaticRetries, manualReplays, oldestQueueAgeSeconds, oldestIssueAgeSeconds };
+  }
+
   async request(actor: Actor, method: string, pathname: string, input?: unknown): Promise<unknown> {
     if (actor.principalKind !== "user") throw new AuthenticationError(403, "Диалоги доступны только пользователям");
     const action = pathname.slice(route.length);
@@ -468,6 +520,17 @@ export class ChatService {
       });
       return { registered: true };
     }
+    if (method === "GET" && action === "delivery-metrics") {
+      return this.store.chatRead(() => this.deliveryMetrics(actor));
+    }
+    const deliveriesRoute = /^conversations\/([0-9a-f-]+)\/deliveries$/.exec(action);
+    if (method === "GET" && deliveriesRoute) {
+      return this.store.chatRead(() => {
+        const session = this.owner(actor, deliveriesRoute[1]!);
+        this.auth.assertCurrent(actor, session.project, "read");
+        return this.deliveryPage(session, 50, data.before, data.filter);
+      });
+    }
     return this.store.atomic(() => {
       if (method === "GET" && action === "conversations") {
         const conversations = this.db.prepare(`SELECT id, agent AS agentId, binding AS bindingId, closed, deadline FROM chat_sessions
@@ -483,17 +546,12 @@ export class ChatService {
         const turns = this.db.prepare(`SELECT t.id, t.run AS runId, t.prompt, t.answer, r.status FROM chat_turns t
           JOIN runs r ON r.id = t.run AND r.project_id = ? WHERE t.session = ? ORDER BY t.seq DESC LIMIT 50`)
           .all(session.project, session.id).reverse();
-        const events = this.db.prepare(`SELECT ${deliveryFields}, created, body
-          FROM chat_outbox WHERE session = ? ORDER BY seq DESC LIMIT 100`).all(session.id) as
-          (DeliveryState & { created: number; body: string })[];
-        const deliveries = events.map(event => {
-          const { body, attemptId: _attemptId, ...row } = event;
-          return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: JSON.parse(body).type,
-            ageSeconds: Math.max(0, Math.floor((this.clock() - row.created) / 1000)) };
-        });
+        const { deliveries } = this.deliveryPage(session, 100);
+        const deliveryIssues = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM chat_outbox
+          WHERE session = ? AND status IN ('unknown','dead-letter')`).get(session.id)!.n);
         const { historyVersion, consentCode } = this.historyContext(session, this.latest(session));
         return { id: session.id, agentId: session.agent, bindingId: session.binding, closed: Boolean(session.closed),
-          external: session.external, historyVersion, consentCode, turns, deliveries };
+          external: session.external, historyVersion, consentCode, turns, deliveries, deliveryIssues };
       }
       if (method === "DELETE" && !match[2]) {
         this.confirmedLastTurn(session, data.turnId);

@@ -1384,11 +1384,19 @@ export function createCoordinatorServer(
           json(response, 200, { ok: true });
           return;
         }
-        const roles = request.method === "GET" ? READ_ROLES
-          : pathname === "/api/v1/chat/telegram/register" ? ADMIN_ROLES : EXECUTE_ROLES;
+        const adminRoute = pathname === "/api/v1/chat/telegram/register" || pathname === "/api/v1/chat/delivery-metrics";
+        const roles = adminRoute ? ADMIN_ROLES : request.method === "GET" ? READ_ROLES : EXECUTE_ROLES;
         const auth = await authorize(request, config, identityProvider, roles, true);
         let input: unknown;
         if (request.method === "POST") input = await readJson(request, 64 * 1024, true);
+        if (request.method === "GET" && pathname.endsWith("/deliveries")) {
+          const { searchParams } = url;
+          if ([...searchParams.keys()].some(k => k !== "before" && k !== "filter") ||
+            searchParams.getAll("before").length > 1 || searchParams.getAll("filter").length > 1) {
+            throw new HttpError(400, "Укажите только before и filter по одному разу");
+          }
+          input = { before: searchParams.get("before") ?? undefined, filter: searchParams.get("filter") ?? undefined };
+        }
         if (request.method === "DELETE") {
           const turns = url.searchParams.getAll("turnId");
           if (turns.length > 1 || turns.length !== url.searchParams.size ||
