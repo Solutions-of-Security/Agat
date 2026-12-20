@@ -7,6 +7,8 @@
     "checkJs": true
   },
   "include": [
+    "test/chat-run-subscriptions.test.ts",
+    "test/chat-run-events.test.ts",
     "test/chat-recovery.test.ts",
     "test/mcp-connector.test.ts",
     "test/integration/report-team-format.test.ts",
