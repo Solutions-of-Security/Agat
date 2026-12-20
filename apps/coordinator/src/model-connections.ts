@@ -7,7 +7,7 @@ import { externalMessages, modelGrantDigest, modelLeaseContext, modelReviewDiges
   type ModelHistory, type ModelSource } from "./model-approval.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { approvedReference, decodeModelPolicy, modelPolicy } from "./model-transfer-policy.js";
-import { modelCharge, modelReservation, type ModelReservation } from "./model-billing.js";
+import { modelCharge, modelReservation, openRouterPriceLimit, type ModelReservation } from "./model-billing.js";
 import { costColumns, fitsModelBudget, modelCallPage, modelSpend } from "./model-journal.js";
 import type { ModelJournalQuery } from "./model-journal-query.js";
 import { encryptCredential, decryptCredential, providerCredentialsKey } from "./credentials.js";
@@ -673,6 +673,7 @@ export class ModelConnections {
     // Only a model identifier is used in the catalog path. Never take a
     // capability snapshot from a client, another run or a previous attempt.
     const format=c.answerFormat;
+    if (c.provider==="openrouter" && format) openRouterPriceLimit(c);
     const output=c.provider==="openrouter" && format
       ? await this.readCatalog(project,c,{catalog:"endpoints"},data=>({
           format, expires:performance.now()+15000, routes:openRouterEndpoints(c,data),

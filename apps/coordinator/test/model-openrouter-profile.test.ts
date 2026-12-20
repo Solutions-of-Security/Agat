@@ -7,7 +7,7 @@ import { approvedEndpoint, prepareGeneration, type ProviderConfig } from "../src
 import { pinned } from "../src/model-connections.js";
 
 const router:ProviderConfig={provider:"openrouter",model:"vendor/answer",endpoint:"https://openrouter.ai/api/v1",
-  upstream:"vendor/us",maxTokens:256,contextWindow:4096};
+  upstream:"vendor/us",maxTokens:256,contextWindow:4096,inputMicros:2,outputMicros:8};
 const messages=[{role:"user" as const,content:"Summarize the totals."}];
 const indirect=["vendor/model:online","vendor/model:ONLINE","vendor/model:free:online",
   "vendor/model:online:nitro","@preset/editor","vendor/answer@preset/key","vendor/answer@PRESET/key:free",
@@ -29,7 +29,8 @@ test("base OpenRouter requests explicitly opt out of optional transformations wi
     assert.deepEqual(request,{model,messages,stream:false,max_tokens:256,
       plugins:["web","file-parser","response-healing","context-compression","fusion","auto-router",
         "auto-beta-router","pareto-router"].map(id=>({id,enabled:false})),
-      provider:{only:["vendor/us"],order:["vendor/us"],data_collection:"deny",allow_fallbacks:false,require_parameters:true}});
+      provider:{only:["vendor/us"],order:["vendor/us"],data_collection:"deny",allow_fallbacks:false,require_parameters:true,
+        max_price:{prompt:"2",completion:"8",request:"0"}}});
     assert.equal(budget.requestBytes,Buffer.byteLength(body));
   }
   const compatible=prepareGeneration({...router,model:"local:online",provider:"openai-compatible",
@@ -92,3 +93,20 @@ for(const [label,change] of [["online",{model:"vendor/answer:online"}],["preset"
     assert.equal(final.hasKey,false);
   });
 }
+
+test("only valid pinned token price ceilings can be used for OpenRouter generation",()=>{
+  for (const value of [undefined,null,false,0,-1,1.5,1_000_001,NaN,Infinity,"2"]) {
+    for (const key of ["inputMicros","outputMicros"]) {
+      assert.throws(()=>prepareGeneration({...router,[key]:value},messages),/границу тарифа/);
+    }
+  }
+  for (const [inputMicros,outputMicros] of [[1,1000000],[1000000,1],[51,812]] as const) {
+    const config={...router,inputMicros,outputMicros,max_price:{request:"1"},providerOptions:{max_price:{prompt:"0"}}};
+    const {body,budget}=prepareGeneration(config,messages);
+    const request=JSON.parse(body);
+    assert.deepEqual(request.provider.max_price,{prompt:String(inputMicros),completion:String(outputMicros),request:"0"});
+    assert.equal(request.max_price,undefined);
+    assert.equal(request.providerOptions,undefined);
+    assert.equal(Buffer.byteLength(body),budget.requestBytes);
+  }
+});

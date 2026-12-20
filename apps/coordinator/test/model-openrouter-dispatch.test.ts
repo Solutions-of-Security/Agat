@@ -32,8 +32,8 @@ function fixture(t:TestContext,answerFormat:typeof formats[number]) {
   const connection=registry.create("default",{...options,answerFormat},"admin");
   registry.limits("default",{budgetMicros:100000,runMicros:10000},"admin");
   const agent=store.createAgent({name:"Writer",role:"Test",model:connection.reference,systemPrompt:"Reply concisely"});
-  const submit=()=>store.createRun({name:"Draft",agentIds:[String(agent.id)],input:"Prepared input",approvalRequired:false,
-    publicModelContext:[pinned(connection)]});
+  const submit=(reference=pinned(connection))=>store.createRun({name:"Draft",agentIds:[String(agent.id)],input:"Prepared input",approvalRequired:false,
+    publicModelContext:[reference]});
   const named=answerFormat==="answer_tool";
   const state={catalog:listing as object,code:200,lookup:()=>{},afterLookup:()=>{},malformed:false,
     status:200,reply:null as object|null,network:""};
@@ -90,7 +90,8 @@ for (const format of formats) test(format+" checks every stage before reserving,
   assert.equal(requests[0]?.body,"");
   const sent=JSON.parse(requests[1]!.body);
   assert.equal(sent.model,connection.model);
-  assert.deepEqual(sent.provider,{order:["vendor"],only:["vendor"],allow_fallbacks:false,require_parameters:true,data_collection:"deny"});
+  assert.deepEqual(sent.provider,{order:["vendor"],only:["vendor"],allow_fallbacks:false,require_parameters:true,
+    data_collection:"deny",max_price:{prompt:"1",completion:"1",request:"0"}});
   assert.equal(sent.tool_choice?.function.name,format==="answer_tool"?"return_answer":undefined);
   assert.equal(sent.response_format?.type,format==="json_schema"?"json_schema":undefined);
   assert.equal(store.db.prepare("SELECT output FROM stages WHERE run_id=?").get(run.id)?.output,"Verified output");
@@ -269,4 +270,39 @@ test("a malformed usage block cannot suppress an independent provider error or c
     assert.equal(receipt.charged_micros,receipt.details.reservation.reservedMicros);
   }
   assert.equal(requests.length,4);
+});
+
+test("an updated ceiling is pinned to the new approval, routing filter and original reservation",async t=>{
+  const {store,registry,connection,submit,requests}=fixture(t,"json_schema");
+  const first=submit();
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const updated=registry.update("default",connection.id,{revision:1,inputMicros:2,outputMicros:6},"admin");
+  assert.throws(()=>submit(),/получателей/);
+  const next=submit(pinned(updated));
+  assert.equal((await runServerModel(store))?.reason,"lease.completed");
+  const history=registry.summary("default");
+  assert.deepEqual(requests.map(r=>r.method),["GET","POST","GET","POST"]);
+  for (const [run,at,prompt,completion] of [[first,1,1,1],[next,3,2,6]] as const) {
+    const row=history.calls.find(c=>c.run_id===run.id)!;
+    const request=requests[at]!.body;
+    assert.deepEqual(JSON.parse(request).provider.max_price,{prompt:String(prompt),completion:String(completion),request:"0"});
+    assert.equal(row.details.reservation.inputMicros,prompt);
+    assert.equal(row.details.reservation.outputMicros,completion);
+    assert.equal(row.details.reservation.reservedMicros,prompt*options.contextWindow+completion*options.maxTokens);
+    assert.equal(row.details.budget.requestBytes,Buffer.byteLength(request));
+    assert.equal(row.charged_micros,203);
+  }
+});
+
+test("unusable saved prices stop a model before route lookup and explain the missing ceiling",async t=>{
+  const {store,registry,connection,submit,requests}=fixture(t,"json_schema");
+  const run=submit();
+  const raw=store.db.prepare("SELECT config_json FROM model_connections WHERE id=?").get(connection.id)!;
+  const config=JSON.parse(String(raw.config_json));
+  delete config.outputMicros;
+  store.db.prepare("UPDATE model_connections SET config_json=? WHERE id=?").run(JSON.stringify(config),connection.id);
+  assert.equal((await runServerModel(store))?.reason,"lease.failed");
+  assert.match(failure(store,run.id),/Подключение OpenRouter не позволяет подтвердить верхнюю границу тарифа/);
+  assert.deepEqual(requests,[]);
+  assert.deepEqual(registry.summary("default").calls,[]);
 });

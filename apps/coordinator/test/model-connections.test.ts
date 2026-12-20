@@ -316,9 +316,10 @@ test("approval is bound to the complete set of current external recipients befor
 });
 
 test("vendor contracts reject incomplete output, restrict upstream selection and keep missing usage unknown",()=>{
-  const conf={provider:"openrouter" as const,endpoint:"https://openrouter.ai/api/v1",model:"m",upstream:"provider",maxTokens:256};
+  const conf={provider:"openrouter" as const,endpoint:"https://openrouter.ai/api/v1",model:"m",upstream:"provider",maxTokens:256,inputMicros:3,outputMicros:12};
   const request=adapters.openrouter.request(conf,[{role:"system",content:"test"}]);
-  assert.deepEqual(request.provider,{only:["provider"],order:["provider"],allow_fallbacks:false,data_collection:"deny",require_parameters:true});
+  assert.deepEqual(request.provider,{only:["provider"],order:["provider"],allow_fallbacks:false,data_collection:"deny",
+    require_parameters:true,max_price:{prompt:"3",completion:"12",request:"0"}});
   assert.throws(()=>adapters.openrouter.parse({choices:[{finish_reason:"length",message:{content:"cut"}}]}));
   const reply=adapters.anthropic.parse({stop_reason:"end_turn",content:[{type:"text",text:"hello"}]});
   assert.equal(reply.text,"hello");assert.equal(reply.inputTokens,undefined);

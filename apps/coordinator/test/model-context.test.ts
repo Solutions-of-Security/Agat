@@ -21,7 +21,7 @@ const reply = { choices: [{ finish_reason: "stop", message: { content: "ok" } }]
 test("every provider measures the exact serialized bytes including policy, escaping and reply reserve", () => {
   for (const provider of ["openai-compatible", "openrouter", "anthropic", "ollama"] as const) {
     const config: ProviderConfig = { provider, model: "fixture", endpoint: "", upstream: "vendor",
-      contextWindow: 4096, maxTokens: 512 };
+      contextWindow: 4096, maxTokens: 512, inputMicros:2, outputMicros:7 };
     const { body, budget } = prepareGeneration(config, messages);
     assert.deepEqual(JSON.parse(body), adapters[provider].request(config, messages));
     assert.equal(budget.requestBytes, Buffer.byteLength(body));

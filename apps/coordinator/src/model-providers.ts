@@ -1,5 +1,6 @@
 import { a2aHttpRequest, A2ATransportError, isPartialResponse } from "./a2a-transport.js";
 import { disabledOpenRouterPlugins, requireOpenRouterAdapter, requireOpenRouterTextModel } from "./openrouter-profile.js";
+import { openRouterPriceLimit } from "./model-billing.js";
 import { ModelProviderError } from "./model-provider-error.js";
 import { openRouterOutput, outputParameters, type OpenRouterFormat, type OpenRouterOutput } from "./openrouter-output.js";
 import { openRouterEndpointsPath } from "./openrouter-endpoints.js";
@@ -18,6 +19,8 @@ export interface ProviderConfig {
   maxTokens: number;
   contextWindow?: number;
   answerFormat?: OpenRouterFormat;
+  inputMicros?: number;
+  outputMicros?: number;
 }
 export interface Answer {
   text: string;
@@ -128,9 +131,10 @@ export const adapters: Record<Provider, Adapter> = {
     ...compatible, endpoint: "https://openrouter.ai/api/v1",
     request: (c, messages) => {
       requireOpenRouterTextModel(c.model);
+      const max_price=openRouterPriceLimit(c);
       return { ...compatible.request(c, messages),
         plugins:disabledOpenRouterPlugins(),
-        provider: { only:[c.upstream], order:[c.upstream], data_collection:"deny",
+        provider: { only:[c.upstream], order:[c.upstream], data_collection:"deny", max_price,
           allow_fallbacks:false, require_parameters:true } };
     },
     ...parseAnswer(body => {
