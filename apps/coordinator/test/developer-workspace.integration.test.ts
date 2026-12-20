@@ -164,7 +164,49 @@ class LocalJobs implements KubernetesTransport {
   }
 }
 
-test("checks a Git change through the gateway and recovers its receipt without repeating a Job", {
+type WorkspaceTask = {
+  title: string; testSource: string; patch: (kind: "correct" | "incorrect") => string;
+  files: Array<{ path: string; before: string; correct: string; incorrect: string }>;
+};
+
+const tasks: WorkspaceTask[] = [
+  {
+    title: "addition", testSource: "import lib\nassert lib.add(3,2) == 5\nprint('ok')\n",
+    files: [{
+      path: "lib.py", before: "def add(a,b):\n    return a-b\n", correct: "def add(a,b):\n    return a+b\n",
+      incorrect: "def add(a,b):\n    return a*b\n",
+    }],
+    patch: kind => [
+      "--- a/lib.py", "+++ b/lib.py", "@@ -1,2 +1,2 @@", " def add(a,b):", "-    return a-b",
+      kind === "correct" ? "+    return a+b" : "+    return a*b", "",
+    ].join("\n"),
+  },
+  {
+    title: "Unicode label across two files",
+    testSource: "from labels import label\nassert label('  ЁЖ  ') == 'Метка: ёж'\nprint('ok')\n",
+    // Send the edits in reverse order, so the preview cannot use insertion order.
+    files: [
+      {
+        path: "normalize.py", before: "def key(text):\n    return text\n",
+        correct: "def key(text):\n    return text.strip().casefold()\n",
+        incorrect: "def key(text):\n    return text.strip()\n",
+      },
+      {
+        path: "labels.py", before: "def label(text):\n    return 'Имя: ' + text\n",
+        correct: "from normalize import key\n\ndef label(text):\n    return 'Метка: ' + key(text)\n",
+        incorrect: "from normalize import key\n\ndef label(text):\n    return 'Метка: ' + key(text)\n",
+      },
+    ],
+    patch: kind => [
+      "--- a/labels.py", "+++ b/labels.py", "@@ -1,2 +1,4 @@", "+from normalize import key", "+",
+      " def label(text):", "-    return 'Имя: ' + text", "+    return 'Метка: ' + key(text)",
+      "--- a/normalize.py", "+++ b/normalize.py", "@@ -1,2 +1,2 @@", " def key(text):", "-    return text",
+      kind === "correct" ? "+    return text.strip().casefold()" : "+    return text.strip()", "",
+    ].join("\n"),
+  },
+];
+
+for (const task of tasks) test("checks and replays Git workspace receipts for " + task.title, {
   skip: process.env.AGAT_TEST_DEVELOPER_DOCKER !== "1",
   timeout: 360_000,
 }, async t => {
@@ -180,15 +222,15 @@ test("checks a Git change through the gateway and recovers its receipt without r
     PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
   } });
   git(["init", "-q"]);
-  const original = "def add(a,b):\n    return a-b\n";
-  const testSource = "import lib\nassert lib.add(3,2) == 5\nprint('ok')\n";
-  fs.writeFileSync(path.join(repo, "lib.py"), original);
+  const { files, testSource } = task;
+  const paths = files.map(file => file.path);
+  for (const file of files) fs.writeFileSync(path.join(repo, file.path), file.before);
   fs.writeFileSync(path.join(repo, "test.py"), testSource);
-  git(["add", "lib.py", "test.py"]);
+  git(["add", ...paths, "test.py"]);
   git(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "fixture"]);
   const baseCommit = git(["rev-parse", "HEAD"]).trim();
   execFileSync("python3", ["-B", prepare, context, "--repo", repo, "--name", "demo", "--commit", baseCommit,
-    "--test", "test.py", "--edit", "lib.py"], { timeout: 25_000 });
+    "--test", "test.py", ...paths.flatMap(name => ["--edit", name])], { timeout: 25_000 });
   const tag = "agat-mcp-workspace:" + randomUUID();
   execFileSync("docker", ["buildx", "build", "--load", "--network=none", "-t", tag, context], { timeout: 180_000 });
   t.after(() => { execFileSync("docker", ["image", "rm", tag], { timeout: 30_000 }); });
@@ -223,79 +265,129 @@ test("checks a Git change through the gateway and recovers its receipt without r
   const request = (name: string, args: Json) => ({
     nodeId, leaseId, publicName: "demo_" + name + "__" + name, clientCallId: randomUUID(), arguments: args,
   });
+  const calls = new Set<string>();
   const submit = async (input: ReturnType<typeof request>) => {
     const count = jobs.invoked.length;
     const pending = await gateway.callLeaseTool(input);
     assert.equal(pending.status, "waiting_approval", pending.error ?? "expected a new approval");
     assert.equal((await gateway.callLeaseTool(input)).callId, pending.callId);
     assert.equal(jobs.invoked.length, count);
+    assert.ok(!calls.has(pending.callId));
+    calls.add(pending.callId);
     return pending.callId;
   };
   const approve = (id: string) => gateway.decideCall(id, "approve", "default", "operator");
-  const inspect = toolData(await approve(await submit(request("inspect", { baseCommit, path: "lib.py" }))));
-  assert.equal(inspect.text, original);
-  assert.equal(inspect.sha256, sha(original));
-  const changes = (text: string) => ({
-    baseCommit, snapshotSha256: inspect.snapshotSha256, edits: [{ path: "lib.py", beforeSha256: inspect.sha256, text }],
+  const listing = toolData(await approve(await submit(request("inspect", { baseCommit }))));
+  assert.deepEqual(listing.files, [...paths, "test.py"].sort());
+  assert.deepEqual(listing.editable, [...paths].sort());
+  assert.equal(object(listing.snapshot).contract, "agat.git-snapshot.v2");
+  const sources = [...files, { path: "test.py", before: testSource }];
+  assert.deepEqual(object(listing.snapshot).files, Object.fromEntries(sources.map(file => [file.path, sha(file.before)])));
+  assert.deepEqual(object(listing.snapshot).fileBytes,
+    Object.fromEntries(sources.map(file => [file.path, Buffer.byteLength(file.before)])));
+  const snapshotSha256 = listing.snapshotSha256;
+  for (const file of files) {
+    const read = toolData(await approve(await submit(request("inspect", { baseCommit, path: file.path }))));
+    assert.equal(read.text, file.before);
+    assert.equal(read.sha256, sha(file.before));
+    assert.deepEqual(read.snapshot, listing.snapshot);
+  }
+  const changes = (kind: "correct" | "incorrect") => ({
+    baseCommit, snapshotSha256,
+    edits: files.map(file => ({ path: file.path, beforeSha256: sha(file.before), text: file[kind] })),
   });
-  const valid = changes(original.replace("a-b", "a+b"));
-  const diff = toolData(await approve(await submit(request("diff", valid))));
-  assert.equal(diff.snapshotSha256, valid.snapshotSha256);
-  assert.equal(object(inspect.snapshot).contract, "agat.git-snapshot.v2");
-  assert.deepEqual(diff.snapshot, inspect.snapshot);
-  assert.equal(diff.patch, [
-    "--- a/lib.py", "+++ b/lib.py", "@@ -1,2 +1,2 @@", " def add(a,b):", "-    return a-b", "+    return a+b", "",
-  ].join("\n"));
-  git(["apply", "--check", "--cached", "-"], String(diff.patch));
-  const cancelled = await submit(request("verify", valid));
+  const variants = ["incorrect", "correct"] as const;
+  assert.notEqual(task.patch("correct"), task.patch("incorrect"));
+  for (const kind of variants) {
+    const diff = toolData(await approve(await submit(request("diff", changes(kind)))));
+    assert.equal(diff.snapshotSha256, snapshotSha256);
+    assert.deepEqual(diff.snapshot, listing.snapshot);
+    assert.equal(diff.patch, task.patch(kind));
+    assert.equal(diff.patchSha256, sha(task.patch(kind)));
+    git(["apply", "--check", "--cached", "-"], task.patch(kind));
+  }
+  const cancelled = await submit(request("verify", changes("correct")));
   assert.equal(gateway.cancelLeaseCall(nodeId, leaseId, cancelled)?.status, "expired");
   await assert.rejects(approve(cancelled));
   assert.equal(store.developerWorkspaceEvidence(cancelled, "default"), null);
-  assert.equal(jobs.invoked.length, 5);
+  assert.equal(jobs.invoked.length, 6 + files.length);
 
-  const failed = await approve(await submit(request("verify", changes(original.replace("a-b", "a*b")))));
-  const rejection = toolData(failed, true);
-  assert.equal(rejection.passed, false);
-  assert.notEqual(rejection.exitCode, 0);
-  assert.deepEqual(store.developerWorkspaceEvidence(failed.callId, "default")?.evidence, rejection);
-  const verify = request("verify", valid);
-  const id = await submit(verify);
-  store.close();
-  store = open();
-  gateway = connect(store);
-  assert.equal(gateway.getLeaseCall(nodeId, leaseId, id)?.status, "waiting_approval");
-  const result = await approve(id);
-  const receipt = toolData(result);
-  assert.equal(receipt.passed, true);
-  assert.equal(receipt.exitCode, 0);
-  assert.equal(receipt.stdout, "ok\n");
-  assert.deepEqual(receipt.command, object(object(receipt.snapshot).runner).command);
-  assert.deepEqual(receipt.snapshot, inspect.snapshot);
-  assert.equal(receipt.patch, diff.patch);
-  assert.equal(receipt.patchSha256, sha(String(diff.patch)));
-  assert.equal(receipt.baseCommit, baseCommit);
-  assert.equal(receipt.snapshotSha256, valid.snapshotSha256);
-  store.close();
-  store = open();
-  gateway = connect(store);
-  const replay = await gateway.callLeaseTool(verify);
-  assert.equal(replay.callId, id);
-  assert.deepEqual(replay.result, result.result);
-  assert.deepEqual(store.developerWorkspaceEvidence(id, "default")?.evidence, receipt);
-  assert.equal(store.developerWorkspaceEvidence(id, "other"), null);
-  assert.deepEqual(jobs.invoked.slice(3), ["call/inspect", "call/diff", "call/verify", "call/verify"]);
-  assert.equal(jobs.closed.length, 7);
-  assert.equal(new Set(jobs.closed).size, 7);
+  const reopen = () => {
+    store.close();
+    store = open();
+    gateway = connect(store);
+  };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    for (const kind of variants) {
+      const passed = kind === "correct";
+      const verify = request("verify", changes(kind));
+      const id = await submit(verify);
+      reopen();
+      assert.equal(gateway.getLeaseCall(nodeId, leaseId, id)?.status, "waiting_approval");
+      const prior = jobs.invoked.length;
+      const result = await approve(id);
+      assert.equal(result.callId, id);
+      assert.equal(jobs.invoked.length, prior + 1);
+      const receipt = toolData(result, !passed);
+      assert.equal(receipt.passed, passed);
+      assert.equal(receipt.exitCode, passed ? 0 : 1);
+      assert.equal(receipt.stdout, passed ? "ok\n" : "");
+      if (!passed) assert.match(String(receipt.stderr), /AssertionError/);
+      assert.deepEqual(receipt.command, ["/usr/local/bin/python", "-B", "-s", "-S", "test.py"]);
+      assert.deepEqual(receipt.command, object(object(receipt.snapshot).runner).command);
+      assert.deepEqual(receipt.snapshot, listing.snapshot);
+      assert.equal(receipt.baseCommit, baseCommit);
+      assert.equal(receipt.snapshotSha256, snapshotSha256);
+      assert.equal(typeof receipt.patch, "string");
+      const patch = String(receipt.patch);
+      assert.equal(receipt.patchSha256, sha(patch));
+      assert.equal(patch, task.patch(kind));
+
+      // Each receipt gets a private object database and index at the exact base.
+      // Comparing the blobs independently also catches an internally consistent
+      // but wrong patch or an unexpected change to the test itself.
+      const scratch = path.join(root, kind + "-" + attempt);
+      git(["clone", "--local", "--no-hardlinks", "--no-checkout", "-q", "--", repo, scratch]);
+      const check = (args: string[], input?: string) => git(["-C", scratch, ...args], input);
+      check(["read-tree", baseCommit]);
+      check(["apply", "--cached", "-"], patch);
+      assert.deepEqual(check(["diff", "--cached", "--name-only", baseCommit]).trim().split("\n"), [...paths].sort());
+      for (const file of files) assert.equal(check(["show", ":" + file.path]), file[kind]);
+      assert.equal(check(["show", ":test.py"]), testSource);
+
+      reopen();
+      const saved = store.developerWorkspaceEvidence(id, "default");
+      assert.deepEqual(saved?.evidence, receipt);
+      assert.equal(saved?.runId, run.id);
+      assert.equal(saved?.stageId, lease.stage.id);
+      assert.equal(store.developerWorkspaceEvidence(id, "other"), null);
+      const replay = await gateway.callLeaseTool(verify);
+      assert.equal(replay.status, "completed");
+      assert.equal(replay.callId, id);
+      assert.deepEqual(replay.result, result.result);
+      assert.equal(jobs.invoked.length, prior + 1);
+      t.diagnostic(JSON.stringify({ task: task.title, attempt, passed, runId: run.id, stageId: lease.stage.id,
+        traceId: lease.traceContext.traceId, callId: id,
+        baseCommit, snapshotSha256, patchSha256: receipt.patchSha256, command: receipt.command, exitCode: receipt.exitCode }));
+    }
+  }
+  const expected = [...Array<string>(1 + files.length).fill("call/inspect"),
+    "call/diff", "call/diff", ...Array<string>(6).fill("call/verify")];
+  assert.deepEqual(jobs.invoked.slice(3), expected);
+  assert.equal(jobs.closed.length, jobs.invoked.length);
+  assert.equal(new Set(jobs.closed).size, jobs.invoked.length);
   const cleanups = store.db.prepare("SELECT data_json FROM events WHERE type = 'mcp.sandbox.cleanup' AND run_id = ?")
     .all(run.id);
-  assert.equal(cleanups.length, 4);
+  assert.equal(cleanups.length, expected.length);
   for (const row of cleanups) {
     const event = JSON.parse(String(row.data_json));
     assert.deepEqual([event.job, event.secret, event.networkPolicy], ["stopped", "delete_requested", "delete_requested"]);
+    assert.notEqual(event.callId, cancelled);
+    assert.ok(calls.delete(event.callId), "expected one cleanup per executed call");
   }
-  assert.equal(cleanups.filter(row => JSON.parse(String(row.data_json)).callId === id).length, 1);
+  assert.deepEqual([...calls], [cancelled]);
   assert.equal(git(["status", "--porcelain"]), "");
   assert.equal(git(["rev-parse", "HEAD"]).trim(), baseCommit);
-  assert.equal(fs.readFileSync(path.join(repo, "lib.py"), "utf8"), original);
+  for (const file of files) assert.equal(fs.readFileSync(path.join(repo, file.path), "utf8"), file.before);
   assert.equal(fs.readFileSync(path.join(repo, "test.py"), "utf8"), testSource);
 });
