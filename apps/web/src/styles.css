@@ -2342,6 +2342,30 @@ p {
 .replay-card small { color: var(--muted); font-size: 9px; line-height: 1.45; }
 .comparison-card__header code { color: var(--cyan); font-size: 9px; }
 
+.run-model-history {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-deep);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.run-model-history h4 { margin: 0; font-size: 14px; }
+.run-model-history > div { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line-soft); }
+.run-model-history strong { font-size: 13px; }
+.run-model-history p { margin: 5px 0 0; font-size: 12px; line-height: 1.5; color: var(--muted-strong); }
+.run-model-history dl {
+  display: grid;
+  grid-template-columns: minmax(0, 40%) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 10px 0;
+}
+.run-model-history dt { color: var(--muted); }
+.run-model-history dd { margin: 0; font-weight: 600; }
+.run-model-history .run-model-history__difference { color: var(--amber); }
+
 .manifest-card > dl {
   display: grid;
   gap: 5px;

@@ -1396,6 +1396,7 @@ export interface ExecutionManifest {
     kind: Stage["kind"];
     processNodeId: string | null;
     stageInputSha256: string | null;
+    serverModel?: NonNullable<ReturnType<typeof import("../../coordinator/src/model-manifest").manifestModel>>;
     agent: {
       schemaVersion: 3;
       capturedAt: string;
