@@ -130,6 +130,7 @@ import {
   type McpApprovalResult,
   type McpCallRequest,
   type McpDecisionActor,
+  type McpHttpAction,
   type RecordMcpDecision,
   type McpServerConnection,
   type ResolvedMcpLeaseTool,
@@ -6422,7 +6423,7 @@ export class AgatStore {
 
   // Serialise the handoff of each HTTP request with administrative changes.
   // Handlers may start the request, but must never wait for its response here.
-  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number {
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, action: McpHttpAction, callId?: string): number {
     return this.guardedWrite(() => {
       const revision = requireTransfer(this,server.projectId,"mcp",expected," FOR SHARE");
       this.lockMcpEmergency("read");
@@ -6431,9 +6432,10 @@ export class AgatStore {
       const pg = this.db.dialect === "postgresql";
       // Credentials precede the server, matching key rotation.
       if (server.credentialId) {
-        const credential = this.db.prepare("SELECT updated_at FROM credentials WHERE id=? AND project_id=?" +
+        const credential = this.db.prepare("SELECT updated_at, scope_json FROM credentials WHERE id=? AND project_id=?" +
           (pg ? " FOR SHARE" : "")).get(server.credentialId,server.projectId);
-        if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt) {
+        if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt
+          || !isDeepStrictEqual(storedCredentialScope(credential.scope_json), server.credential.scope)) {
           throw new McpDiagnosticError("rotated");
         }
       }
@@ -6447,7 +6449,19 @@ export class AgatStore {
       // Catalog writes require the exact snapshot. A tool call may span a
       // refresh as long as its pinned contract and approvals are still valid.
       if (callId) this.assertMcpToolCallExecutable(callId);
-      start();
+      if (action === "prepare") return revision;
+      if (typeof action === "function") {
+        // Take the time after the last database wait. The original server
+        // retains its scope even when the catalog is fetched anonymously.
+        if (server.credential) {
+          const issue = mcpScopeRestriction(server.credential.scope, server.namespace);
+          if (issue) throw new McpDiagnosticError(issue);
+        }
+        action();
+      } else {
+        if (callId) throw new McpDiagnosticError("call");
+        this.saveMcpCatalogError(server.id, action.catalogError, server);
+      }
       return revision;
     },"read_committed");
   }

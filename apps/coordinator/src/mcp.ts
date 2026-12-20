@@ -42,6 +42,10 @@ import type {
 export { MCP_PROTOCOL_VERSION, publicMcpToolName };
 const MCP_CLIENT_VERSION = "1.7.0";
 
+// Preparation and failure recording may run after credentials expire.
+// Neither can invoke a network callback.
+export type McpHttpAction = "prepare" | { catalogError: string } | (() => void);
+
 export interface McpGatewayOptions {
   enabled: boolean;
   requestTimeoutSeconds: number;
@@ -156,7 +160,7 @@ export interface McpGatewayStore {
   updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null;
   deleteMcpServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean;
   setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null;
-  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number;
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, action: McpHttpAction, callId?: string): number;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
@@ -452,7 +456,7 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
 }
 
 function boundedFetch(maxResponseBytes: number, dispatch: HttpDispatch | undefined,
-  stop: AbortController, checkDeadline: () => void, catalog: boolean): FetchLike {
+  stop: AbortController, checkDeadline: () => void, checkCredential: () => void, catalog: boolean): FetchLike {
   // Discovery has its own byte limit. The following operation shares one
   // limit across all pages and resumption GETs, including overlapping reads.
   const operation = { bytes: 0 };
@@ -468,13 +472,14 @@ function boundedFetch(maxResponseBytes: number, dispatch: HttpDispatch | undefin
     const response = await new Promise<Response>((resolve,reject) => {
       const start = () => {
         // The permission check may have waited for a concurrent edit.
+        checkCredential();
         checkDeadline();
         signal.throwIfAborted();
         void fetch(url,{ ...init,signal,redirect:"error" }).then(resolve,reject);
       };
-      if (!dispatch) return start();
       try {
-        dispatch(start);
+        if (dispatch) dispatch(start);
+        else start();
       } catch (error) {
         // A local denial also ends SSE resumption. Otherwise the SDK
         // retries the GET until the deadline and hides the original cause.
@@ -553,7 +558,8 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     };
     const transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
-      fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline, catalog),
+      fetch: boundedFetch(this.options.maxResponseBytes, dispatch, stop, checkDeadline,
+        () => scopedMcpServerCredential(server, credentialOperation, tool), catalog),
     });
     // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
     // header declarations. Reject partial results instead of publishing them.
@@ -733,12 +739,13 @@ export class McpGateway {
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
-  private httpDispatch(server: McpServerConnection, startedAt: number, callId?: string, expected?: number): HttpDispatch | undefined {
+  private httpDispatch(server: McpServerConnection, startedAt: number, callId?: string, expected?: number) {
     if (server.transport !== "http") return undefined;
-    const revision = this.store.withMcpHttp(server,expected,() => {},callId);
-    return Object.assign((start: () => void) => {
-      this.store.withMcpHttp(server,revision,start,callId);
+    const revision = this.store.withMcpHttp(server, expected, "prepare", callId);
+    const dispatch: HttpDispatch = Object.assign((start: () => void) => {
+      this.store.withMcpHttp(server, revision, start, callId);
     }, { startedAt });
+    return { revision, dispatch };
   }
 
   async syncServer(id: string, projectId?: string, expected?: {
@@ -764,7 +771,8 @@ export class McpGateway {
       this.store.saveMcpCatalogError(id, error.message, server);
       throw error;
     }
-    const dispatch = this.httpDispatch(server,startedAt,undefined,expected?.expectedPolicyRevision);
+    const http = this.httpDispatch(server, startedAt, undefined, expected?.expectedPolicyRevision);
+    const dispatch = http?.dispatch;
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {
@@ -786,9 +794,9 @@ export class McpGateway {
         ? cause : new McpDiagnosticError("sync");
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
-        const fail = () => this.store.saveMcpCatalogError(id,error instanceof Error ? error.message : "Ошибка синхронизации MCP",server);
-        if (dispatch) dispatch(fail);
-        else fail();
+        const catalogError = error instanceof Error ? error.message : "Ошибка синхронизации MCP";
+        if (http) this.store.withMcpHttp(server, http.revision, { catalogError });
+        else this.store.saveMcpCatalogError(id, catalogError, server);
       }
       throw error;
     }
@@ -852,7 +860,7 @@ export class McpGateway {
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
       requireMcpHttpArguments(execution.server, execution.arguments);
-      const dispatch = this.httpDispatch(execution.server,startedAt,execution.callId);
+      const dispatch = this.httpDispatch(execution.server, startedAt, execution.callId)?.dispatch;
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
       const isolated = execution.server.transport === "wasi" || execution.server.transport === "container";
       // Older sandbox implementations do not identify their checkpoint.

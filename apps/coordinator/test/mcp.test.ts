@@ -1164,6 +1164,108 @@ describe("MCP gateway and risk policy", () => {
     assert.deepEqual(methods, []);
   });
 
+  for (const [allowCatalog, final] of [[true, false], [false, false], [true, true], [false, true]] as const) {
+    it(`rechecks the MCP credential at each catalog handoff (authenticated: ${allowCatalog}, final: ${final})`, async t => {
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const { store } = setup();
+      const credential = store.createCredential({ name: "Clock", type: "api_key", data: { apiKey: "local-clock" },
+        scope: { kind: "mcp", serverNamespaces: ["clock"], allowCatalog,
+          expiresAt: new Date(now + 100).toISOString() } });
+      const id = String(store.createMcpServer({ name: "Clock", namespace: "clock", endpoint: "https://service.invalid",
+        credentialId: String(credential.id), trustAnnotations: true }).id);
+      const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+      const gateway = new McpGateway(store,
+        new CoordinatorTelemetry({ enabled: false, serviceName: "clock", exporterEndpoint: "" }),
+        { enabled: true, requestTimeoutSeconds: 2, maxResponseBytes: 65_536, approvalTtlSeconds: 60 }, sdk);
+      const original = globalThis.fetch;
+      restoreFetch = () => { globalThis.fetch = original; };
+      const sent: string[] = [];
+      globalThis.fetch = async (_url, init) => {
+        const { id, method } = JSON.parse(String(init?.body));
+        sent.push(method);
+        assert.equal(new Headers(init?.headers).has("authorization"), allowCatalog);
+        const result = method === "server/discover"
+          ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+            _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } } }
+          : { tools: [readTool("page")], ...(!final && { nextCursor: "next" }) };
+        if (method === "tools/list") t.mock.timers.tick(100);
+        return Response.json({ jsonrpc: "2.0", id, result: {
+          resultType: "complete", ttlMs: 60_000, cacheScope: "private", ...result,
+        } });
+      };
+      await assert.rejects(gateway.syncServer(id), /Scope credentials MCP истёк/);
+      assert.deepEqual(sent, ["server/discover", "tools/list"]);
+      const entry = store.listMcpServers()[0]!;
+      assert.deepEqual(entry.tools, []);
+      assert.match(String(entry.lastError), /Scope credentials MCP истёк/);
+      assert.doesNotMatch(JSON.stringify(store.listEvents()), /local-clock/);
+      await assert.rejects(gateway.syncServer(id), /Scope credentials MCP истёк/);
+      assert.equal(sent.length, 2);
+    });
+  }
+
+  it("checks the key after a delayed dispatch and before an SSE resumption GET", { timeout: 10_000 }, async t => {
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { store } = setup();
+    const credential = store.createCredential({ name: "Read", type: "api_key", data: { apiKey: "local-read" },
+      scope: { kind: "mcp", serverNamespaces: ["lookup"], risks: ["read", "write"],
+        expiresAt: new Date(now + 1_000).toISOString() } });
+    const id = String(store.createMcpServer({ name: "Lookup", namespace: "lookup", endpoint: "https://service.invalid",
+      credentialId: String(credential.id), trustAnnotations: true, defaultPolicy: "approval" }).id);
+    const connection = store.getMcpServerConnection(id)!;
+    const [tool] = normalizeCatalogTools("lookup", [readTool()]);
+    const sdk = new SdkMcpUpstreamClient({ requestTimeoutSeconds: 2, maxResponseBytes: 65_536 });
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch = original; };
+    const methods: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method === "GET") {
+        methods.push("GET");
+        throw new Error("unexpected resume");
+      }
+      const { id, method } = JSON.parse(String(init?.body));
+      methods.push(method);
+      if (method === "server/discover") return Response.json({ jsonrpc: "2.0", id, result: {
+        resultType: "complete", ttlMs: 60_000, cacheScope: "private", supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "local", version: "1" } },
+      } });
+      t.mock.timers.tick(1_000);
+      return new Response("retry: 2\nid: first\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
+    };
+    await assert.rejects(sdk.callTool(connection, tool!, { id: "1" }, undefined, undefined, start => {
+      t.mock.timers.tick(1_000);
+      start();
+    }), /Scope credentials MCP истёк/);
+    assert.deepEqual(methods, []);
+    t.mock.timers.setTime(now);
+    await assert.rejects(sdk.callTool(connection, tool!, { id: "1" }), /Scope credentials MCP истёк/);
+    assert.deepEqual(methods, ["server/discover", "tools/call"]);
+
+    // The approved write has left the gateway before access expires. No
+    // reconnect, second submission or automatic stage retry is safe.
+    t.mock.timers.setTime(now);
+    methods.length = 0;
+    store.saveMcpCatalog(id, normalizeCatalogTools("lookup", [{
+      name: "write", inputSchema: { type: "object" }, annotations: { idempotentHint: true },
+    }]), 60_000, "private");
+    const gateway = new McpGateway(store,
+      new CoordinatorTelemetry({ enabled: false, serviceName: "clock", exporterEndpoint: "" }),
+      { enabled: true, requestTimeoutSeconds: 2, maxResponseBytes: 65_536, approvalTtlSeconds: 60 }, sdk);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const request = { nodeId, leaseId: lease.leaseId, publicName: "lookup__write", clientCallId: "one", arguments: {} };
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal(pending.status, "waiting_approval");
+    const outcome = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.result, undefined);
+    assert.equal((await gateway.callLeaseTool(request)).status, "failed");
+    assert.deepEqual(methods, ["server/discover", "tools/call"]);
+    assert.equal(store.listRunMcpActions(lease.run.id, "default")!.actions[0]!.outcome, "unknown");
+    assert.equal(store.failLease(nodeId, lease.leaseId, "Lost observation").retrying, false);
+  });
+
   it("stops after a local denial during discovery or resumption without retrying", { timeout: 5_000 }, async () => {
     const { store } = setup();
     const id = String(store.createMcpServer({ name: "Denied", namespace: "denied", endpoint: "https://service.invalid" }).id);
