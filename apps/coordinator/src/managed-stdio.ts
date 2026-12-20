@@ -6,11 +6,11 @@ import type { SandboxExecutor } from "./sandbox.js";
 // This is an explicit, pinned OCI entrypoint. The coordinator never spawns
 // a host process or forwards a caller-selected command to the bridge.
 const ENTRY = "/opt/agat/stdio-bridge";
-const PROTOCOL = "2025-11-25";
-const WORKSPACE = [ENTRY, PROTOCOL, "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"];
+export const STDIO_PROTOCOL = "2025-11-25";
+const WORKSPACE = [ENTRY, STDIO_PROTOCOL, "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"];
 
 export function isManagedStdio(profile?: Pick<McpSandboxProfile, "command"> | null): boolean {
-  return profile?.command[0] === ENTRY;
+  return profile?.command?.[0] === ENTRY;
 }
 
 export function hasStdioProbe(profile: Pick<McpSandboxProfile, "profileSha256" | "tool">, tool: McpCatalogTool): boolean {
@@ -27,7 +27,7 @@ export function isWorkspaceVerifier(profile?: McpSandboxProfile | null): profile
 }
 
 export function validateBridge(profile: McpSandboxProfile, credentialId: string | null) {
-  if (profile.command[1] !== PROTOCOL || !profile.command[2]?.startsWith("/")) {
+  if (profile.command[1] !== STDIO_PROTOCOL || !profile.command[2]?.startsWith("/")) {
     throw new Error("MCP STDIO требует протокол 2025-11-25 и абсолютный путь к исполняемому файлу в образе");
   }
   if (credentialId || profile.egress.length || profile.tool.outputSchema) {
@@ -83,7 +83,7 @@ export async function executeBridge(
   if (!result || typeof result !== "object") throw new Error("Нет результата MCP STDIO");
   const record = result as Record<string, unknown>;
   if (operation.mode === "catalog") {
-    if (record.protocolVersion !== PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
+    if (record.protocolVersion !== STDIO_PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
       throw new Error("MCP STDIO не подтвердил версию протокола и схему");
     }
     if (record.directCall !== true) {

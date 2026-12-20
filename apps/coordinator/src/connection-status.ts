@@ -6,11 +6,10 @@ import { parseStrictJsonText } from "./strict-json.js";
 import { type Channels, modelLabel } from "./connection-registry.js";
 import { mcpSettingsRevision, type AgatStore } from "./database.js";
 import { normalizeMcpServerInput } from "./mcp.js";
-import { readMcpCatalog } from "./mcp-catalog.js";
 import { allowedTextProfile } from "./openrouter-profile.js";
 import { isLocal } from "./model-providers.js";
 import type { SandboxSnapshot } from "./sandbox.js";
-import type { A2ARemoteAuthMode, McpSandboxSummary } from "./types.js";
+import type { A2ARemoteAuthMode } from "./types.js";
 
 type StatusChannels = Channels & {a2aAllowLoopbackOutbound?:boolean};
 type Target = { kind:"model"|"mcp"|"a2a"; id:string };
@@ -118,18 +117,14 @@ function mcpStatus(store: AgatStore, row: Row, channels: Channels, sandbox: Sand
       (row.transport==="container" && !sandbox.networkPolicyEnforced)) return "sandbox-unavailable";
   }
   if (Number(row.sync_failed)) return "catalog-failed";
-  let profile: McpSandboxSummary | undefined;
-  if (row.transport!=="http") {
-    try { profile = JSON.parse(String(row.sandbox_summary_json)); } catch { return "invalid-settings"; }
-  }
-  const catalog = readMcpCatalog(row.catalog_json,row.transport,profile);
-  if (catalog.issue) return "catalog-invalid";
+  const catalog = store.mcpCatalogState(row);
+  if (catalog === "invalid") return "catalog-invalid";
   if (row.transport==="http") {
     if (!timestamp(row.last_sync_at)) return "catalog-pending";
     const expiry = timestamp(row.catalog_expires_at);
     if (!expiry || expiry<=now) return "catalog-expired";
   }
-  return catalog.tools.length ? "configured" : "catalog-empty";
+  return catalog === "present" ? "configured" : "catalog-empty";
 }
 
 // A snapshot of local settings only. No DNS, discovery, provider calls,
@@ -156,7 +151,8 @@ export function connectionStatus(store: AgatStore, project: string, channels: St
       return {...common,revision:updatedAt,updatedAt,code};
     }
     const row = store.db.prepare(`SELECT id,project_id,name,enabled,updated_at,namespace,transport,endpoint,credential_id,
-      trust_annotations,allow_insecure_http,default_policy,catalog_ttl_ms,catalog_json,sandbox_summary_json,
+      trust_annotations,allow_insecure_http,protocol_version,default_policy,catalog_ttl_ms,catalog_json,sandbox_summary_json,
+      sandbox_blob,
       last_sync_at,catalog_expires_at,CASE WHEN last_error IS NULL THEN 0 ELSE 1 END AS sync_failed
       FROM mcp_servers WHERE project_id=? AND id=?`).get(project,id);
     if (!row) return null;

@@ -100,6 +100,199 @@ function readTool(name = "find_customer"): Tool {
 }
 
 describe("MCP gateway and risk policy", () => {
+  it("checks the whole adapter binding on install, publication, lease issuance and reuse", async () => {
+    const { store, gateway, upstream } = setup();
+    const input = { name: "Test", namespace: "inventory", endpoint: "https://tools.invalid", defaultPolicy: "auto" as const,
+      trustAnnotations: true, connectorVersion: "agat.mcp.v1" };
+    assert.throws(() => store.createMcpServer({ ...input, connectorVersion: "future" }), /контракт/);
+    assert.deepEqual(store.listMcpServers(), []);
+    upstream.tools = [readTool(), readTool("more")];
+    const server = await gateway.createServer(input, "default");
+    const id = String(server.id);
+    assert.deepEqual(server.connector, {
+      version: "agat.mcp.v1", adapter: "http", protocol: "2026-07-28", healthCheck: "tools-list",
+      invocation: "direct", idempotency: "lease-and-client-call-id", scopes: "project-and-tool-policy",
+      cancelPendingApproval: true, timeoutOutcome: "unknown", automaticCallRetry: false,
+      credentials: "coordinator-headers", isolation: "remote", cancelRunning: "unsupported",
+    });
+    const before = store.getMcpServerConnection(id)!;
+    const tools = before.catalog;
+    const original = tools[0]!;
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const allowed = () => store.resolveMcpLeaseTool(nodeId, lease.leaseId, original.publicName);
+    assert.ok(allowed());
+    assert.equal(lease.mcpTools.length, 2);
+    assert.throws(() => store.updateMcpServer(id, { connectorVersion: "other", enabled: false }), /контракт/);
+    for (const invalid of [[original, { ...tools[1]!, publicName: "another__more" }],
+      [original, original], [{ ...original, verifiedStdioProfile: "b".repeat(64) }]]) {
+      assert.throws(() => store.saveMcpCatalog(id, invalid, 60000, "private", before), /контракт/);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, tools);
+    }
+    const raw = encodeMcpCatalog(tools);
+    for (const [protocol, catalog] of [
+      ["old", raw],
+      ["2026-07-28", raw.replace('"inventory__more"', '"another__more"')],
+      ["2026-07-28", raw.replace('"agat.mcp.v1"', '"unknown"')],
+      ["2026-07-28", encodeMcpCatalog([original, original])],
+    ] as const) {
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = ?, catalog_json = ? WHERE id = ?").run(protocol, catalog, id);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.equal(allowed(), null);
+      assert.ok(store.listMcpServers()[0]!.lastError);
+    }
+    store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
+      .run(raw.replaceAll('"connectorVersion":"agat.mcp.v1",', ""), id);
+    assert.ok(allowed());
+    assert.deepEqual(upstream.calls, []);
+    store.updateMcpServer(id, { namespace: "new_name" });
+    assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+    await gateway.syncServer(id);
+    assert.equal(store.getMcpServerConnection(id)!.catalog[0]!.publicName, "new_name__find_customer");
+    assert.equal(allowed(), null);
+  });
+
+  it("advances past a full refresh page of incompatible bindings without contacting them", async () => {
+    const { store, upstream, gateway } = setup();
+    for (let i = 0; i < 11; i++) {
+      store.createMcpServer({ name: "Remote" + i, namespace: "remote" + i, endpoint: "https://service.invalid" });
+    }
+    const stale = store.dueMcpServerIds(10);
+    assert.equal(stale.length, 10);
+    const id = store.dueMcpServerIds(11)[10]!;
+    for (const entry of stale) {
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = 'future' WHERE id = ?").run(entry);
+    }
+    const requested: string[] = [];
+    const list = upstream.listTools.bind(upstream);
+    upstream.tools = [readTool()];
+    upstream.listTools = async server => {
+      requested.push(server.id);
+      return list(server);
+    };
+    await gateway.refreshDueServers();
+    assert.deepEqual(requested, []);
+    assert.equal(store.dueMcpServerIds()[0], id);
+    await gateway.refreshDueServers();
+    assert.deepEqual(requested, [id]);
+    assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+  });
+
+  it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
+    for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [readTool()];
+      const id = String((await gateway.createServer({ name: "Remote", namespace: "remote",
+        endpoint: "https://tools.invalid", defaultPolicy: "approval" }, "default")).id);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const active = () => store.resolveMcpLeaseTool(nodeId, lease.leaseId, "remote__find_customer");
+      assert.ok(active());
+      store.db.prepare(`UPDATE mcp_servers SET ${column} = '{}' WHERE id = ?`).run(id);
+      assert.equal(active(), null);
+      assert.deepEqual(store.updateMcpServer(id, { name: "Renamed" })!.tools, []);
+      assert.equal(active(), null);
+      assert.equal(store.listMcpServers()[0]!.lastSyncAt, null);
+      await gateway.syncServer(id);
+      assert.ok(active());
+      assert.deepEqual(upstream.calls, []);
+    }
+  });
+
+  it("does not restore a quarantined protocol on rename, re-enable or partial edits", async () => {
+    for (const transport of ["http", "wasi", "container"] as const) {
+      const { store, gateway, upstream } = setup();
+      upstream.tools = [readTool()];
+      const tool = { name: "find_customer", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } };
+      const sandbox = transport === "http" ? undefined : { tool, ...(transport === "wasi"
+        ? { moduleBase64: "AGFzbQEAAAA=" } : { image: "example.invalid/app@sha256:" + "a".repeat(64), command: ["/app"] }) };
+      const id = String(store.createMcpServer({ name: "CRM", namespace: "crm", transport, sandbox,
+        endpoint: "https://crm.invalid", defaultPolicy: "approval" }).id);
+      if (transport === "http") await gateway.syncServer(id);
+      const { nodeId, lease } = addWorkerAndLease(store);
+      const publicName = "crm__find_customer";
+      const waiting = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName, clientCallId: "review", arguments: { id: "4" } });
+      assert.equal(waiting.status, "waiting_approval");
+      store.db.prepare("UPDATE mcp_servers SET protocol_version = 'future' WHERE id = ?").run(id);
+      if (transport === "http") await assert.rejects(gateway.syncServer(id), /контракт/);
+      for (const patch of [{ name: "Other" }, { enabled: false }, { enabled: true }]) {
+        assert.deepEqual(store.updateMcpServer(id, patch)!.tools, []);
+        assert.equal(store.resolveMcpLeaseTool(nodeId, lease.leaseId, publicName), null);
+      }
+      await assert.rejects(gateway.decideCall(waiting.callId, "approve", "default", "operator"));
+      assert.deepEqual(upstream.calls, []);
+      if (sandbox) {
+        assert.throws(() => store.updateMcpServer(id, { namespace: "other" }), /подтвердите/);
+        assert.throws(() => store.updateMcpServer(id, { sandbox: { timeoutSeconds: 17 } as typeof sandbox }), /подтвердите/);
+        assert.ok(store.listMcpServers()[0]!.requiresToolReview);
+        store.updateMcpServer(id, { sandbox, confirmToolDefinition: true });
+      } else {
+        await gateway.syncServer(id);
+      }
+      assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+    }
+  });
+
+  it("requires the same sealed module, summary and settings before listing, saving and granting", () => {
+    const { store } = setup();
+    const create = (name: string) => String(store.createMcpServer({ name, namespace: name, transport: "wasi",
+      defaultPolicy: "approval", sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name, inputSchema: { type: "object" } } } }).id);
+    const id = create("first");
+    const sibling = create("other");
+    const original = store.getMcpServerConnection(id)!;
+    const { moduleBase64, ...incomplete } = original.sandbox!;
+    assert.ok(moduleBase64);
+    const wrong = String(store.db.prepare("SELECT sandbox_blob FROM mcp_servers WHERE id=?").get(sibling)!.sandbox_blob);
+    for (const blob of [wrong, null, "damaged", encryptCredential({payload:JSON.stringify(incomplete)}, "mcp-test-key")]) {
+      store.db.prepare("UPDATE mcp_servers SET sandbox_blob = ? WHERE id = ?").run(blob, id);
+      assert.ok(store.getMcpServerConnection(id)!.catalogIssue);
+      assert.throws(() => store.saveMcpCatalog(id, original.catalog, 60000, "private"), /контракт/);
+      assert.deepEqual(store.listMcpServers().find(item=>item.id===id)!.tools, []);
+      assert.equal(store.listMcpServers().find(item=>item.id===sibling)!.requiresToolReview, false);
+    }
+    assert.deepEqual(addWorkerAndLease(store).lease.mcpTools.map(tool=>tool.name), ["other"]);
+    assert.equal(store.updateMcpServer(id,{enabled:false})!.enabled,false);
+  });
+
+  it("rejects a cache that changes the isolated effect or disagrees with the active profile", () => {
+    for (const transport of ["wasi", "container"] as const) {
+      const { store } = setup();
+      const sandbox = { tool: { name: "edit", inputSchema: { type: "object" }, annotations: { destructiveHint: true } },
+        ...(transport === "wasi" ? { moduleBase64: "AGFzbQEAAAA=" }
+          : { image: "example.invalid/editor@sha256:" + "c".repeat(64), command: ["/opt/edit"] }) };
+      const server = store.createMcpServer({ name: "Edit", namespace: "edit", transport, sandbox, defaultPolicy: "auto" });
+      const id = String(server.id);
+      const adapter = server.connector as Record<string, unknown>;
+      assert.equal(adapter.adapter, transport);
+      assert.equal(adapter.healthCheck, "profile");
+      assert.equal(adapter.credentials, "job-secret");
+      assert.equal(adapter.cancelRunning, transport === "container" ? "request-stop" : "unsupported");
+      const [tool] = server.tools as Array<{ effect: string; risk: string }>;
+      assert.equal(tool!.effect, "write");
+      assert.equal(tool!.risk, "destructive");
+      const connection = store.getMcpServerConnection(id)!;
+      store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?")
+        .run(encodeMcpCatalog(connection.catalog).replace("complete.v2","complete.v3"),id);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+      const forged = [{ ...connection.catalog[0]!, annotations: { readOnlyHint: true } }];
+      assert.throws(() => store.saveMcpCatalog(id, forged, 60000, "private", connection), /контракт/);
+      store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(encodeMcpCatalog(forged), id);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.ok(store.getMcpServerConnection(id)!.catalogIssue);
+      assert.deepEqual(addWorkerAndLease(store).lease.mcpTools, []);
+      assert.throws(() => store.updateMcpServer(id, { namespace: "changed" }), /подтвердите/);
+      assert.throws(() => store.updateMcpServer(id, { sandbox: { timeoutSeconds: 31 } as typeof sandbox }), /подтвердите/);
+      const restored = store.updateMcpServer(id, { sandbox, confirmToolDefinition: true, trustAnnotations: false })!;
+      assert.equal((restored.tools as Array<{ effect: string }>)[0]!.effect, "unknown");
+      const row = store.db.prepare("SELECT sandbox_summary_json FROM mcp_servers WHERE id = ?").get(id)!;
+      const summary = JSON.parse(String(row.sandbox_summary_json));
+      summary.timeoutSeconds++;
+      store.db.prepare("UPDATE mcp_servers SET sandbox_summary_json = ? WHERE id = ?").run(JSON.stringify(summary), id);
+      assert.deepEqual(store.listMcpServers()[0]!.tools, []);
+      assert.equal(store.listMcpServers()[0]!.connector, null);
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, []);
+    }
+  });
+
   it("reads a legacy emergency reason without accepting a missing or ambiguous HTTP decision",async () => {
     const {store,gateway,upstream}=setup();
     upstream.tools=[readTool()];

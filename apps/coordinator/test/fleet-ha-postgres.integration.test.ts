@@ -3321,6 +3321,15 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       first.saveMcpCatalog(id, tools, 600_000, "private", first.getMcpServerConnection(id, project)!);
       assert.equal(second.dueMcpServerIds().includes(id), false);
       assert.deepEqual(second.getMcpServerConnection(id, project)!.catalog, tools);
+      const installed = second.listMcpServers(project).find(server=>server.id===id)!;
+      assert.equal((installed.connector as {version:string}).version,"agat.mcp.v1");
+      const mismatched = [{ ...tools[0]!, publicName:"moved__read" }];
+      assert.throws(()=>second.saveMcpCatalog(id,mismatched,600_000,"private"),/контракт/);
+      assert.deepEqual(first.getMcpServerConnection(id, project)!.catalog, tools);
+      first.db.prepare("UPDATE mcp_servers SET protocol_version = ? WHERE id = ?").run("unsupported",id);
+      assert.deepEqual(second.getMcpServerConnection(id, project)!.catalog, []);
+      assert.deepEqual(second.listMcpServers(project).find(server=>server.id===id)!.tools, []);
+      first.db.prepare("UPDATE mcp_servers SET protocol_version = ? WHERE id = ?").run("2026-07-28",id);
       const v1 = JSON.stringify(tools.map(tool=>({catalogFormat:"complete.v1",...tool})));
       first.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(v1, id);
       assert.ok(second.dueMcpServerIds().includes(id));

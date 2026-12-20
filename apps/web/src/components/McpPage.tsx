@@ -46,6 +46,17 @@ const policyCopy = {
   deny: "Запретить",
 };
 
+function emptySandbox(transport: SaveMcpServerRequest["transport"]): NonNullable<SaveMcpServerRequest["sandbox"]> {
+  return {
+    tool: { name: "", description: "", inputSchema: { type: "object", properties: {} }, annotations: {} },
+    command: transport === "container" ? ["/opt/tool", "run"] : [],
+    timeoutSeconds: 30,
+    cpuMillis: 500,
+    memoryMiB: 128,
+    egress: [],
+  };
+}
+
 function serverForm(server: McpServer | null): SaveMcpServerRequest {
   return server ? {
     expectedSettingsRevision: server.settingsRevision,
@@ -53,7 +64,8 @@ function serverForm(server: McpServer | null): SaveMcpServerRequest {
     namespace: server.namespace,
     transport: server.transport,
     endpoint: server.transport === "http" ? server.endpoint : "https://",
-    sandbox: server.sandbox ? { ...server.sandbox } : undefined,
+    sandbox: server.transport === "http" ? undefined
+      : server.sandbox?.tool ? { ...server.sandbox } : emptySandbox(server.transport),
     credentialId: server.credentialId,
     enabled: server.enabled,
     trustAnnotations: server.transport === "http" && server.trustAnnotations,
@@ -219,19 +231,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
       confirmToolDefinition: false,
       transport,
       credentialId,
-      sandbox: current.sandbox ?? {
-        tool: {
-          name: "",
-          description: "",
-          inputSchema: { type: "object", properties: {} },
-          annotations: {},
-        },
-        command: transport === "container" ? ["/opt/tool", "run"] : [],
-        timeoutSeconds: 30,
-        cpuMillis: 500,
-        memoryMiB: 128,
-        egress: [],
-      },
+      sandbox: current.sandbox ?? emptySandbox(transport),
     }));
   }
 
@@ -753,7 +753,8 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
                       <Icon name="repeat" size={14} />{server.managedStdio ? "Проверить STDIO" : "Синхронизировать"}
                     </button>
                   ) : null}
-                  {server.requiresToolReview && server.enabled && canManageSandbox && canManageMcp && server.settingsRevision ? (
+                  {server.enabled && canManageMcp && server.settingsRevision &&
+                    (server.transport === "http" ? server.lastError != null : server.requiresToolReview && canManageSandbox) ? (
                     <button className="button button--secondary" type="button" disabled={busyKey !== null || !mcp.enabled}
                       onClick={() => void run("save", () => api.updateMcpServer(server.id, {
                         enabled: false, expectedSettingsRevision: server.settingsRevision,

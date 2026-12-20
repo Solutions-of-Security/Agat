@@ -216,31 +216,26 @@ export function normalizeSandboxProfile(
   // Old profiles could have lost a suffix at this exact boundary, even with an empty catalog.
   const verified = tool.description?.length === 8_000 && (input.tool || current?.verifiedFullDescription)
     ? { verifiedFullDescription: true as const } : {};
-  const hashInput = JSON.stringify({
-    transport,
-    ...verified,
-    tool,
-    moduleSha256,
-    image,
-    command,
-    timeoutSeconds,
-    cpuMillis,
-    memoryMiB,
-    egress,
-  });
-  return {
-    ...verified,
-    tool,
-    moduleBase64,
-    moduleSha256,
-    image,
-    command,
-    timeoutSeconds,
-    cpuMillis,
-    memoryMiB,
-    egress,
-    profileSha256: sha256(hashInput),
-  };
+  const summary = { ...verified, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress };
+  return { ...summary, moduleBase64, profileSha256: profileDigest(transport, summary) };
+}
+
+// Use the original field order to check stored summaries without unsealing
+// a credential or loading the module while building the project catalog.
+function profileDigest(transport: Exclude<McpTransport, "http">, profile: Omit<McpSandboxSummary, "profileSha256">) {
+  const { verifiedFullDescription, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress } = profile;
+  return sha256(JSON.stringify({
+    transport, verifiedFullDescription, tool, moduleSha256, image, command, timeoutSeconds, cpuMillis, memoryMiB, egress,
+  }));
+}
+
+export function matchesSandboxProfile(transport: Exclude<McpTransport, "http">, profile: McpSandboxProfile): boolean {
+  if (profileDigest(transport, profile) !== profile.profileSha256) return false;
+  if (transport === "wasi") {
+    if (!profile.moduleSha256 || profile.image !== null || profile.command.length || profile.egress.length) return false;
+    return !!profile.moduleBase64 && normalizeModule(profile.moduleBase64, undefined).sha256 === profile.moduleSha256;
+  }
+  return !!profile.image && profile.command.length > 0 && profile.moduleSha256 === null && profile.moduleBase64 === null;
 }
 
 export function sandboxSummary(profile: McpSandboxProfile): McpSandboxSummary {
@@ -552,7 +547,7 @@ export function createSandboxExecutor(config: CoordinatorConfig): SandboxExecuto
   return new KubernetesSandboxExecutor(options, new InClusterKubernetesTransport());
 }
 
-export function sandboxCatalogTool(profile: McpSandboxProfile, publicName: string): McpCatalogTool {
+export function sandboxCatalogTool(profile: McpSandboxSummary, publicName: string): McpCatalogTool {
   return {
     name: profile.tool.name,
     publicName,

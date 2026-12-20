@@ -131,3 +131,18 @@ test("task-only execution on a second JSON-RPC result is rejected before SDK nor
   assert.throws(()=>check(),/режим задач/);
   assert.equal(control.signal.aborted,true);
 });
+
+test("SDK discovery refuses lossy numbers in JSON and SSE definitions",()=>{
+  for (const value of ["9007199254740993","1e-999","0.10000000000000001"]) {
+    const data = '{"jsonrpc":"2.0","result":{"tools":[{"name":"lookup","inputSchema":{"type":"object","enum":['+value+']}}]}}';
+    for (const type of ["application/json","text/event-stream"]) {
+      const abort = new AbortController();
+      const check = checkMcpCatalogStream(type,abort);
+      assert.throws(()=>{
+        check(Buffer.from(type==="application/json" ? data : "data: "+data+"\n\n"));
+        check();
+      });
+      assert.ok(abort.signal.aborted);
+    }
+  }
+});

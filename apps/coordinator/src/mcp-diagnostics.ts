@@ -3,6 +3,7 @@ import { MCP_DATA_DENIED } from "./mcp-http-arguments.js";
 // The SDK may include response bodies, headers or schema values in an
 // exception. Only fixed local text may cross the HTTP adapter boundary.
 const diagnostics = {
+  connector: "Несовместимый контракт адаптера MCP. Проверьте версию, настройки подключения и каталог.",
   call: "Не удалось подтвердить результат HTTP-вызова MCP",
   callLimit: "Ответ HTTP-инструмента MCP превышает лимит размера",
   deadline: "Истекло время ожидания HTTP-операции MCP",

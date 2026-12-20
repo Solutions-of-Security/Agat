@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
-import { catalogPrefix, encodeMcpCatalog, readMcpCatalog } from "./mcp-catalog.js";
+import { catalogPrefix, encodeMcpCatalog } from "./mcp-catalog.js";
+import { connectorEffect, MCP_CONNECTOR_VERSION, readConnector, requireConnector, storedBinding } from "./mcp-connector.js";
 import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, storedMcpError } from "./mcp-diagnostics.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
@@ -134,7 +135,7 @@ import {
   type StoredMcpCall,
 } from "./mcp.js";
 import { sandboxSummary } from "./sandbox.js";
-import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier } from "./managed-stdio.js";
+import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier, STDIO_PROTOCOL } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
   evaluateMcpPolicy,
@@ -331,6 +332,8 @@ function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool &
   return sha256Text(canonicalJson({
     // Preserve grants issued before the first change to the project.
     ...(server.transport === "http" && httpRevision !== 0 && {httpRevision}),
+    // The original direct adapter is v1. Keep its exact grant and
+    // checkpoint bytes. A different contract will require a new grant.
     serverId: server.id, namespace: server.namespace, endpoint: server.endpoint,
     transport: server.transport, protocol: server.protocolVersion,
     credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt,
@@ -5905,8 +5908,9 @@ export class AgatStore {
     `).all(project) as Row[]).map((row) => {
       const trustAnnotations = Number(row.trust_annotations) === 1;
       const defaultPolicy = String(row.default_policy) as McpServerConnection["defaultPolicy"];
-      const sandbox = parseJson<NonNullable<McpServerConnection["sandbox"]> | null>(row.sandbox_summary_json, null);
-      const { tools: catalog, issue } = readMcpCatalog(row.catalog_json, row.transport, sandbox);
+      const { profile, consistent } = this.storedMcpProfile(row);
+      const sandbox = profile ? sandboxSummary(profile) : null;
+      const { tools: catalog, issue, connector } = readConnector(row, profile, consistent);
       const managedStdio = isManagedStdio(sandbox);
       // A probe made by an older bridge does not attest to this profile.
       const needsProbe = managedStdio && !catalog.length;
@@ -5925,6 +5929,7 @@ export class AgatStore {
         });
         return {
           ...tool,
+          effect: connectorEffect(risk),
           risk,
           legacyPolicy,
           nameConflict: undefined as true | undefined,
@@ -5956,6 +5961,7 @@ export class AgatStore {
         trustAnnotations,
         allowInsecureHttp: Number(row.allow_insecure_http) === 1,
         protocolVersion: row.protocol_version,
+        connector,
         defaultPolicy,
         catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
         catalogScope: row.catalog_scope,
@@ -6093,7 +6099,7 @@ export class AgatStore {
         normalized.enabled ? 1 : 0,
         normalized.trustAnnotations ? 1 : 0,
         normalized.allowInsecureHttp ? 1 : 0,
-        isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
+        isManagedStdio(normalized.sandbox) ? STDIO_PROTOCOL : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
         encodeMcpCatalog(normalized.catalog),
         normalized.catalogTtlSeconds * 1_000,
@@ -6132,6 +6138,27 @@ export class AgatStore {
       throw new McpSettingsConflict();
     }
     const requiresReview = current.transport !== "http" && !!current.catalogIssue;
+    const disableInvalidHttp = current.transport === "http" && current.invalidBinding &&
+      input.enabled === false && input.endpoint === undefined;
+    if ((requiresReview || disableInvalidHttp) && !input.sandbox?.tool && (input.transport ?? current.transport) === current.transport) {
+      // A partial change must never rewrite the quarantined record, create
+      // an empty cache that looks valid, or implicitly upgrade its protocol.
+      if (input.sandbox || (input.namespace !== undefined && input.namespace !== current.namespace) ||
+          (input.credentialId !== undefined && input.credentialId !== current.credentialId) ||
+          (input.trustAnnotations !== undefined && input.trustAnnotations !== current.trustAnnotations) ||
+          (input.defaultPolicy !== undefined && input.defaultPolicy !== current.defaultPolicy) ||
+          (input.catalogTtlSeconds !== undefined && input.catalogTtlSeconds !== current.catalogTtlSeconds)) {
+        throw new Error("Сверьте определение инструмента и подтвердите его перед изменением профиля.");
+      }
+      if (input.connectorVersion !== undefined && input.connectorVersion !== MCP_CONNECTOR_VERSION) throw new McpDiagnosticError("connector");
+      const name = input.name === undefined ? current.name : typeof input.name === "string" ? input.name.trim() : "";
+      if (!name || name.length > 100) throw new Error("Проверьте название MCP-сервера");
+      const result = this.db.prepare(`UPDATE mcp_servers SET name = ?, enabled = ?, updated_at = ?
+        WHERE id = ? AND project_id = ? AND updated_at = ?`)
+        .run(name, (input.enabled ?? current.enabled) ? 1 : 0, connectionRevisionTime(current.updatedAt), id, project, current.updatedAt ?? "");
+      if (!Number(result.changes)) throw new McpSettingsConflict();
+      return this.recordMcpServerEdit(id, project, actor, false);
+    }
     if (requiresReview && input.sandbox?.tool && input.confirmToolDefinition !== true) {
       throw new Error("Сверьте описание и схему с исходным определением, затем подтвердите их полноту.");
     }
@@ -6143,6 +6170,7 @@ export class AgatStore {
       this.assertMcpCredentialBinding(normalized.credentialId, normalized.namespace, project, normalized.transport !== "http");
     }
     const resetCatalog = normalized.transport !== current.transport
+      || (current.transport === "http" && current.invalidBinding === true)
       || normalized.namespace !== current.namespace
       || normalized.endpoint !== current.endpoint
       || normalized.credentialId !== current.credentialId;
@@ -6181,7 +6209,7 @@ export class AgatStore {
         normalized.enabled ? 1 : 0,
         normalized.trustAnnotations ? 1 : 0,
         normalized.allowInsecureHttp ? 1 : 0,
-        isManagedStdio(normalized.sandbox) ? "2025-11-25" : MCP_PROTOCOL_VERSION,
+        isManagedStdio(normalized.sandbox) ? STDIO_PROTOCOL : MCP_PROTOCOL_VERSION,
         normalized.defaultPolicy,
         normalized.catalogTtlSeconds * 1_000,
         retainUnverified ? 1 : 0,
@@ -6204,14 +6232,18 @@ export class AgatStore {
       }
       throw error;
     }
+    return this.recordMcpServerEdit(id, project, actor, resetCatalog);
+  }
+
+  private recordMcpServerEdit(id: string, project: string, actor: string, resetCatalog: boolean) {
     const server = this.listMcpServers(project).find(candidate=>candidate.id===id)!;
-    this.addEvent(null, null, null, "info", "mcp.server.updated", `Обновлён MCP-сервер «${normalized.name}»`, {
+    this.addEvent(null, null, null, "info", "mcp.server.updated", `Обновлён MCP-сервер «${server.name}»`, {
       actor: actor.slice(0,200),
       settingsRevision: server.settingsRevision, enabled: server.enabled, updatedAt: server.updatedAt,
       projectId: project,
       serverId: id,
-      transport: normalized.transport,
-      sandboxProfileSha256: normalized.sandbox?.profileSha256 ?? null,
+      transport: server.transport,
+      sandboxProfileSha256: (server.sandbox as McpServerConnection["sandbox"])?.profileSha256 ?? null,
       catalogReset: resetCatalog,
     });
     return server;
@@ -6283,6 +6315,33 @@ export class AgatStore {
     });
   }
 
+  // Local status only checks the sealed executable against its public
+  // summary. It must not load connection credentials or return the profile.
+  mcpCatalogState(row: Record<string, unknown>) {
+    const { profile, consistent } = this.storedMcpProfile(row);
+    const catalog = readConnector(row, profile, consistent);
+    return catalog.issue ? "invalid" : catalog.tools.length ? "present" : "empty";
+  }
+
+  private storedMcpProfile(row: Record<string, unknown>): { profile: McpServerConnection["sandbox"]; consistent: boolean } {
+    if (row.transport === "http") {
+      return { profile: null, consistent: row.sandbox_blob == null && row.sandbox_summary_json == null };
+    }
+    try {
+      if (typeof row.sandbox_blob === "string" && row.sandbox_blob && typeof row.sandbox_summary_json === "string") {
+        const payload = decryptCredential(row.sandbox_blob, this.credentialsKey).payload;
+        const profile = payload ? parseStrictJsonText(payload, "round-trip") as McpServerConnection["sandbox"] : null;
+        if (profile && typeof profile === "object" && "moduleBase64" in profile &&
+            isDeepStrictEqual(sandboxSummary(profile), parseStrictJsonText(row.sandbox_summary_json, "round-trip"))) {
+          return { profile, consistent: true };
+        }
+      }
+    } catch {
+      // A damaged sealed profile is quarantined independently of the others.
+    }
+    return { profile: null, consistent: false };
+  }
+
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null {
     const row = projectId
       ? this.db.prepare("SELECT * FROM mcp_servers WHERE id = ? AND project_id = ?").get(id, normalizeProjectId(projectId)) as Row | undefined
@@ -6291,13 +6350,8 @@ export class AgatStore {
     const project = String(row.project_id);
     const credentialId = typeof row.credential_id === "string" && row.credential_id ? row.credential_id : null;
     const transport = String(row.transport ?? "http") as McpServerConnection["transport"];
-    let sandbox: McpServerConnection["sandbox"] = null;
-    if (typeof row.sandbox_blob === "string" && row.sandbox_blob) {
-      const payload = decryptCredential(row.sandbox_blob, this.credentialsKey).payload;
-      if (!payload) throw new Error("Зашифрованный sandbox profile повреждён");
-      sandbox = parseJson<McpServerConnection["sandbox"]>(payload, null);
-    }
-    const catalog = readMcpCatalog(row.catalog_json, transport, sandbox);
+    const { profile: sandbox, consistent } = this.storedMcpProfile(row);
+    const catalog = readConnector(row, sandbox, consistent);
     return {
       id: String(row.id),
       projectId: project,
@@ -6316,6 +6370,7 @@ export class AgatStore {
       catalog: catalog.tools,
       catalogFailed: row.last_error != null,
       catalogIssue: catalog.issue,
+      invalidBinding: catalog.invalidBinding,
       settingsRevision: mcpSettingsRevision(row),
       updatedAt: String(row.updated_at),
     };
@@ -6375,8 +6430,14 @@ export class AgatStore {
   }
 
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void {
-    const guard = catalogWriteGuard(expected);
-    const timestamp = connectionRevisionTime(expected?.updatedAt);
+    const row = this.db.prepare(`SELECT namespace, transport, protocol_version, endpoint, credential_id,
+      sandbox_summary_json, sandbox_blob, allow_insecure_http, updated_at FROM mcp_servers WHERE id = ?`).get(id) as Row | undefined;
+    if (!row || (expected && row.updated_at !== expected.updatedAt)) throw new McpDiagnosticError("settings");
+    const { profile, consistent } = this.storedMcpProfile(row);
+    if (!consistent) throw new McpDiagnosticError("connector");
+    requireConnector(storedBinding(row, profile), tools);
+    const guard = expected ? catalogWriteGuard(expected) : { sql: " AND updated_at = ?", args: [String(row.updated_at)] };
+    const timestamp = connectionRevisionTime(String(row.updated_at));
     const boundedTtl = Math.max(30_000, Math.min(86_400_000, Math.trunc(ttlMs)));
     const expiresAt = new Date(Date.now() + boundedTtl).toISOString();
     const result = this.db.prepare(`
@@ -12390,7 +12451,7 @@ export class AgatStore {
     if (!required.length) return { blockers, signatures, notices, blockedTools };
     const servers = this.listMcpServers(project);
     const http = this.mcpHttpPermission(project);
-    type CatalogEntry = McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
+    type CatalogEntry = McpCatalogTool & { effect: string; nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
     const names = new Set(required);
     const entries = new Map<string, { server: Record<string, unknown>; tool: CatalogEntry }>();
     const connections = new Map<string, McpServerConnection | null>();
@@ -12452,7 +12513,9 @@ export class AgatStore {
         add("tool_scope", "scopes", reason);
         blockers[blockers.length - 1]!.recovery = { label: `Исправить credentials ${publicName}`, href: recoveryLink("tools", { ...target, credentials: String(server.credentialId ?? "") }) };
       }
-      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId,
+      // Effect is the display projection of risk already in the v1 signature.
+      const { effect: _effect, ...definition } = tool;
+      signatures.push({ publicName, tool: definition, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId,
         credentialUpdatedAt: server.credentialUpdatedAt ?? undefined,
         ...(server.transport === "http" && http?.revision && {httpRevision:http.revision}) });
     }

@@ -198,6 +198,13 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
   const request = lease();
   const allowed = () => store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName);
   const connection = () => store.getMcpServerConnection(id)!;
+  const connector = store.listMcpServers()[0]!.connector as Record<string, unknown>;
+  assert.equal(connector.version, "agat.mcp.v1");
+  assert.equal(connector.adapter, "stdio");
+  assert.equal(connector.credentials, "none");
+  assert.equal(connector.protocol, "2025-11-25");
+  assert.equal(connector.healthCheck, "stdio-probe");
+  assert.equal(connector.cancelRunning, "request-stop");
   const fingerprint = connection().sandbox!.profileSha256;
   assert.equal(connection().catalog[0].verifiedStdioProfile, fingerprint);
   const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;

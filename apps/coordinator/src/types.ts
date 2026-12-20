@@ -840,6 +840,8 @@ export interface McpSandboxProfile {
 export interface McpSandboxSummary extends Omit<McpSandboxProfile, "moduleBase64"> {}
 
 export interface CreateMcpServerInput {
+  /** Require this adapter version when creating or updating a connection. */
+  connectorVersion?: string;
   expectedPolicyRevision?: number;
   name: string;
   namespace: string;

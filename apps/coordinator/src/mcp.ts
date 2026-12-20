@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { httpMcpEndpoint, MCP_CONNECTOR_VERSION, MCP_PROTOCOL_VERSION, publicMcpToolName, requireConnector } from "./mcp-connector.js";
 import { httpToolDiagnostic, McpDiagnosticError } from "./mcp-diagnostics.js";
 import { assertCatalogText, assertToolName, checkHttpParameterHeaders, checkMcpCatalogStream, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
-import { executeBridge, hasStdioProbe, isManagedStdio, validateBridge } from "./managed-stdio.js";
+import { executeBridge, hasStdioProbe, isManagedStdio, STDIO_PROTOCOL, validateBridge } from "./managed-stdio.js";
 
 import {
   Client,
@@ -35,7 +36,7 @@ import type {
   UpdateMcpServerInput,
 } from "./types.js";
 
-export const MCP_PROTOCOL_VERSION = "2026-07-28";
+export { MCP_PROTOCOL_VERSION, publicMcpToolName };
 const MCP_CLIENT_VERSION = "1.7.0";
 
 export interface McpGatewayOptions {
@@ -67,6 +68,7 @@ export interface McpServerConnection {
   catalogTtlSeconds: number;
   catalog: McpCatalogTool[];
   catalogIssue?: string;
+  invalidBinding?: boolean;
   settingsRevision?: string;
   updatedAt?: string;
   catalogFailed?: boolean;
@@ -231,6 +233,9 @@ export function normalizeMcpServerInput(
   input: CreateMcpServerInput,
   current?: McpServerConnection,
 ): NormalizedMcpServerInput {
+  if (input.connectorVersion !== undefined && input.connectorVersion !== MCP_CONNECTOR_VERSION) {
+    throw new McpDiagnosticError("connector");
+  }
   const name = requiredText(input.name ?? current?.name, "Название MCP-сервера", 100);
   const namespace = requiredText(input.namespace ?? current?.namespace, "Namespace", 24).toLowerCase();
   if (!/^[a-z][a-z0-9_]{0,23}$/.test(namespace)) {
@@ -246,26 +251,9 @@ export function normalizeMcpServerInput(
   let allowInsecureHttp: boolean;
   if (transport === "http") {
     const endpointValue = requiredText(input.endpoint ?? (current?.transport === "http" ? current.endpoint : undefined), "Endpoint", 2_000);
-    let parsed: URL;
-    try {
-      parsed = new URL(endpointValue);
-    } catch {
-      throw new Error("Некорректный URL MCP endpoint");
-    }
-    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash) {
-      throw new Error("MCP endpoint должен быть HTTP(S) URL без credentials и fragment");
-    }
-    for (const key of parsed.searchParams.keys()) {
-      if (/(?:access[_-]?token|api[_-]?key|authorization|credential|password|secret|token)/i.test(key)) {
-        throw new Error("Секреты MCP нельзя передавать в query-параметрах endpoint");
-      }
-    }
     allowInsecureHttp = input.allowInsecureHttp ?? (current?.transport === "http" ? current.allowInsecureHttp : false);
-    if (parsed.protocol === "http:" && !allowInsecureHttp) {
-      throw new Error("Для HTTP endpoint нужно явно разрешить небезопасный транспорт");
-    }
-    endpoint = parsed.toString();
-    catalog = current?.transport === "http" ? current.catalog : [];
+    endpoint = httpMcpEndpoint(endpointValue, allowInsecureHttp);
+    catalog = current?.transport === "http" && current.namespace === namespace ? current.catalog : [];
   } else {
     sandbox = normalizeSandboxProfile(transport, input.sandbox, current?.transport === transport ? current.sandbox ?? undefined : undefined);
     endpoint = `sandbox://${transport}/${sandbox.profileSha256}`;
@@ -288,6 +276,16 @@ export function normalizeMcpServerInput(
     catalog = current?.sandbox?.profileSha256 === sandbox.profileSha256 && current.namespace === namespace
       ? current.catalog : [];
   }
+  // An operator may rename or disable a quarantined server before
+  // restoring its definition. No tools can be republished by such edits.
+  if (current?.catalogIssue && !input.sandbox && transport === current.transport) {
+    catalog = [];
+  } else {
+    requireConnector({
+      namespace, transport, endpoint, credentialId, sandbox, allowInsecureHttp,
+      protocolVersion: isManagedStdio(sandbox) ? STDIO_PROTOCOL : MCP_PROTOCOL_VERSION,
+    }, catalog);
+  }
   return {
     name,
     namespace,
@@ -309,6 +307,7 @@ export function normalizeMcpServerPatch(
   current: McpServerConnection,
 ): ReturnType<typeof normalizeMcpServerInput> {
   return normalizeMcpServerInput({
+    connectorVersion: input.connectorVersion,
     name: input.name ?? current.name,
     namespace: input.namespace ?? current.namespace,
     transport: input.transport ?? current.transport,
@@ -343,19 +342,6 @@ export function effectiveMcpPolicy(
   if (defaultPolicy === "deny") return "deny";
   if (defaultPolicy === "approval") return "approval";
   return risk === "read" ? "allow" : "approval";
-}
-
-function shortHash(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 8);
-}
-
-export function publicMcpToolName(namespace: string, upstreamName: string): string {
-  const safe = upstreamName.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "tool";
-  const prefix = `${namespace}__`;
-  const unchanged = safe === upstreamName;
-  if (unchanged && prefix.length + safe.length <= 64) return `${prefix}${safe}`;
-  const room = Math.max(1, 64 - prefix.length - 10);
-  return `${prefix}${safe.slice(0, room)}_${shortHash(upstreamName)}`;
 }
 
 export function normalizeCatalogTools(namespace: string, tools: readonly Tool[]): McpCatalogTool[] {
@@ -770,6 +756,13 @@ export class McpGateway {
         (expected.expectedTransport === "http" && server.transport !== "http") ||
         (expected.expectedTransport === "stdio" && (server.transport === "http" || !isManagedStdio(server.sandbox))))) {
       throw new TransferPolicyError("mcp",409,"Настройки MCP изменились. Проверьте адрес сервера заново.");
+    }
+    if (server.transport === "http" && server.invalidBinding) {
+      // Record a local failure so a full page of bad settings cannot
+      // monopolize refreshDueServers. Never contact this destination.
+      const error = new McpDiagnosticError("connector");
+      this.store.saveMcpCatalogError(id, error.message, server);
+      throw error;
     }
     const dispatch = this.httpDispatch(server,startedAt,undefined,expected?.expectedPolicyRevision);
     try {

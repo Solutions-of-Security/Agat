@@ -12,6 +12,7 @@ const descriptionLimit = 8_000;
 // v1 discarded execution.taskSupport before caching HTTP tools.
 const previousFormat = "complete.v1";
 const format = "complete.v2";
+export const MCP_CONNECTOR_VERSION = "agat.mcp.v1";
 export const catalogPrefix = '[{"catalogFormat":"' + format + '",';
 
 export function assertToolName(name: unknown): asserts name is string {
@@ -142,7 +143,8 @@ function checkStoredTool(tool: McpIsolatedToolDefinition): void {
 export function encodeMcpCatalog(tools: readonly McpCatalogTool[]): string {
   return JSON.stringify(tools.map((tool) => {
     checkStoredTool(tool);
-    return { catalogFormat: format, ...tool };
+    if ("catalogFormat" in tool || "connectorVersion" in tool) throw new McpDiagnosticError("connector");
+    return { catalogFormat: format, connectorVersion: MCP_CONNECTOR_VERSION, ...tool };
   }));
 }
 
@@ -156,13 +158,16 @@ export function readMcpCatalog(raw: unknown, transport: unknown, profile?: McpSa
       return { tools: [], issue };
     }
     if (!http && profile) checkStoredTool(profile.tool);
-    const entries = parseStrictJsonText(String(raw)) as Array<McpCatalogTool & { catalogFormat?: string }>;
+    const entries = parseStrictJsonText(String(raw), "round-trip") as Array<McpCatalogTool & { catalogFormat?: string; connectorVersion?: string }>;
     if (!Array.isArray(entries)) return { tools: [], issue };
     const tools: McpCatalogTool[] = [];
-    for (const { catalogFormat, ...tool } of entries) {
+    for (const { catalogFormat, connectorVersion, ...tool } of entries) {
+      // Complete catalogs predating the explicit version use the same direct
+      // adapter. An explicit incompatible version must never be downgraded.
+      if (connectorVersion !== undefined && connectorVersion !== MCP_CONNECTOR_VERSION) return { tools: [], issue };
       if (http && catalogFormat !== format) return { tools: [], issue };
       if (!http && catalogFormat !== previousFormat && catalogFormat !== format &&
-          tool.description.length >= descriptionLimit) return { tools: [], issue };
+          (catalogFormat !== undefined || tool.description.length >= descriptionLimit)) return { tools: [], issue };
       checkStoredTool(tool);
       if (http) checkHttpParameterHeaders(tool.inputSchema);
       tools.push(tool);
@@ -222,7 +227,7 @@ export function checkHttpParameterHeaders(inputSchema: unknown): void {
 }
 
 function checkCatalogMessage(text: string): void {
-  const payload = parseStrictJsonText(text);
+  const payload = parseStrictJsonText(text, "round-trip");
   // For this protocol revision the SDK removes execution from tools/list.
   // Inspect each original page, including a result inside a JSON-RPC batch.
   for (const message of Array.isArray(payload) ? payload : [payload]) {
