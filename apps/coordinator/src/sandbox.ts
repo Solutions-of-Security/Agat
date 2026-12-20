@@ -492,7 +492,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
   // Socket inactivity timeouts are insufficient for a slow response that
   // continues to deliver bytes. The same budget covers setup and all reads.
   private async request<T>(deadline: number, method: string, url: string, body?: JsonObject,
-    hooks: { observe?: () => void; submitting?: () => void; remember?: (value: T) => void } = {}): Promise<T> {
+    hooks: { observe?: () => void; submitting?: () => void; remember?: (value: T) => void; maxLogBytes?: number } = {}): Promise<T> {
     const { observe, submitting, remember } = hooks;
     const start = this.now();
     const expires = Math.min(deadline, start + 8_000);
@@ -515,7 +515,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     });
     try {
       submitting?.();
-      const response = this.transport.request<T>(method, url, body, undefined, controller.signal);
+      const response = this.transport.request<T>(method, url, body, undefined, controller.signal, hooks.maxLogBytes);
       const value = await Promise.race([response, stopped]);
       // A delayed event loop can deliver the response before an overdue
       // timer. Retain confirmed object IDs for cleanup only in that case.
@@ -591,9 +591,9 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
         input.assertAllowed("submitted");
         if (this.now() >= deadline) throw new Error("Sandbox Job не завершился в установленный срок");
       };
-      const read = async <T>(url: string) => {
+      const read = async <T>(url: string, maxLogBytes?: number) => {
         observe();
-        const response = await this.request<T>(deadline, "GET", url, undefined, { observe });
+        const response = await this.request<T>(deadline, "GET", url, undefined, { observe, maxLogBytes });
         observe();
         return response;
       };
@@ -602,7 +602,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       const source = async () => resultPod(await read<PodList>(podsUrl), this.options.namespace, name, uid);
       const pod = await source();
       const result = await read<unknown>(
-        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(pod.name)}/log?container=tool&limitBytes=${input.maxResponseBytes + 1}`,
+        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(pod.name)}/log?container=tool`, input.maxResponseBytes,
       );
       // The log endpoint addresses a Pod by name, not UID. Check both
       // identities again before accepting a result observed across the gap.

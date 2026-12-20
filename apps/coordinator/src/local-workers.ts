@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { parseStrictJsonText } from "./strict-json.js";
 import { request as httpsRequest } from "node:https";
 import { randomUUID } from "node:crypto";
 
@@ -15,7 +17,7 @@ const POOL_LABEL = "agat.local/pool-id";
 const ANNOTATION_PREFIX = "agat.local/";
 const SERVICE_ACCOUNT_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 // The sandbox log endpoint may legitimately return the configured MCP maximum
-// (4 MiB) plus one byte used to detect overflow.
+// (4 MiB) plus a trailing line terminator.
 const MAX_KUBERNETES_RESPONSE_BYTES = 4_300_000;
 const MAX_MODEL_RESPONSE_BYTES = 1_000_000;
 
@@ -43,7 +45,7 @@ interface KubernetesDeploymentList {
 }
 
 export interface KubernetesTransport {
-  request<T>(method: string, path: string, body?: JsonObject, contentType?: string, signal?: AbortSignal): Promise<T>;
+  request<T>(method: string, path: string, body?: JsonObject, contentType?: string, signal?: AbortSignal, maxLogBytes?: number): Promise<T>;
 }
 
 export interface LocalWorkerLauncher {
@@ -334,6 +336,57 @@ function groupDeployments(deployments: KubernetesDeployment[]): LocalWorkerPool[
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 }
 
+// The fixed runners append a line terminator after checking the JSON byte
+// length. Count the original payload before decoding or normalizing it.
+export function parseSandboxLog(bytes: Buffer, maxBytes: number): unknown {
+  let length = bytes.length;
+  if (bytes.at(-1) === 10) length -= bytes.at(-2) === 13 ? 2 : 1;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || length > maxBytes) {
+    throw new WorkerLauncherError(502, "Sandbox output превышает лимит байтов");
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
+    return parseStrictJsonText(text, "round-trip");
+  } catch {
+    throw new WorkerLauncherError(502, "Sandbox tool должен вывести ровно одно корректное значение JSON в UTF-8");
+  }
+}
+
+function checkLogLimit(maxBytes: number): void {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new WorkerLauncherError(502, "Некорректный лимит результата sandbox");
+}
+
+export async function readKubernetesResponse<T>(response: IncomingMessage, logLimit?: number): Promise<T> {
+  if (logLimit !== undefined) checkLogLimit(logLimit);
+  const limit = logLimit === undefined ? MAX_KUBERNETES_RESPONSE_BYTES : Math.min(MAX_KUBERNETES_RESPONSE_BYTES, logLimit + 2);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of response) {
+    size += chunk.length;
+    if (size > limit) {
+      throw new WorkerLauncherError(502, logLimit === undefined
+        ? "Ответ Kubernetes API слишком большой" : "Sandbox output превышает лимит байтов");
+    }
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
+  const status = response.statusCode ?? 500;
+  if (logLimit !== undefined) {
+    if (status !== 200 || !response.complete || response.headers["content-range"] !== undefined) {
+      throw new WorkerLauncherError(502, "Не получен полный результат sandbox");
+    }
+    return parseSandboxLog(bytes, logLimit) as T;
+  }
+  const raw = bytes.toString("utf8");
+  let parsed: unknown = undefined;
+  if (raw) {
+    try { parsed = JSON.parse(raw); }
+    catch { parsed = { message: raw }; }
+  }
+  if (status < 200 || status >= 300) throw new KubernetesApiError(status, parsed);
+  return parsed as T;
+}
+
 export class InClusterKubernetesTransport implements KubernetesTransport {
   private readonly baseUrl: string;
   private readonly tokenPath: string;
@@ -347,7 +400,9 @@ export class InClusterKubernetesTransport implements KubernetesTransport {
     this.caPath = `${SERVICE_ACCOUNT_DIR}/ca.crt`;
   }
 
-  async request<T>(method: string, requestPath: string, body?: JsonObject, contentType = "application/json", signal?: AbortSignal): Promise<T> {
+  async request<T>(method: string, requestPath: string, body?: JsonObject, contentType = "application/json", signal?: AbortSignal, maxLogBytes?: number): Promise<T> {
+    const logLimit = /\/pods\/[^/?]+\/log(?:\?|$)/.test(requestPath) ? maxLogBytes ?? MAX_KUBERNETES_RESPONSE_BYTES : undefined;
+    if (logLimit !== undefined) checkLogLimit(logLimit);
     const token = fs.readFileSync(this.tokenPath, "utf8").trim();
     const ca = fs.readFileSync(this.caPath);
     const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
@@ -358,43 +413,12 @@ export class InClusterKubernetesTransport implements KubernetesTransport {
         signal,
         ca,
         headers: {
-          accept: "application/json",
+          accept: logLimit === undefined ? "application/json" : "*/*",
           authorization: `Bearer ${token}`,
           ...(payload ? { "content-type": contentType, "content-length": String(payload.length) } : {}),
         },
       }, (response) => {
-        const chunks: Buffer[] = [];
-        let size = 0;
-        response.on("data", (chunk: Buffer) => {
-          size += chunk.length;
-          if (size > MAX_KUBERNETES_RESPONSE_BYTES) {
-            response.destroy(new Error("Ответ Kubernetes API слишком большой"));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        response.on("error", reject);
-        response.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          const status = response.statusCode ?? 500;
-          let parsed: unknown = undefined;
-          if (raw) {
-            try {
-              parsed = JSON.parse(raw);
-            } catch {
-              if (/\/log(?:\?|$)/.test(requestPath)) {
-                reject(new WorkerLauncherError(502, "Sandbox tool должен вывести ровно одно JSON-значение"));
-                return;
-              }
-              parsed = { message: raw };
-            }
-          }
-          if (status < 200 || status >= 300) {
-            reject(new KubernetesApiError(status, parsed));
-            return;
-          }
-          resolve(parsed as T);
-        });
+        readKubernetesResponse<T>(response, logLimit).then(resolve, reject);
       });
       request.setTimeout(8_000, () => request.destroy(new Error("Kubernetes API не ответил за 8 секунд")));
       request.on("error", (error) => reject(new WorkerLauncherError(502, safeErrorMessage(error))));

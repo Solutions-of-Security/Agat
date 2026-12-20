@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 
-import { KubernetesApiError, type KubernetesTransport } from "../src/local-workers.js";
+import { KubernetesApiError, parseSandboxLog, readKubernetesResponse, type KubernetesTransport } from "../src/local-workers.js";
 import {
   KubernetesSandboxExecutor,
   buildSandboxJob,
@@ -335,7 +337,7 @@ describe("isolated MCP tool sandbox", () => {
       const input = execution();
       input.assertAllowed = () => { if (revoked) throw new Error("revoked"); };
       const transport: KubernetesTransport = {
-        async request<T>(method: string, path: string, body?: JsonObject): Promise<T> {
+        async request<T>(method: string, path: string, body?: JsonObject, _type?: string, _signal?: AbortSignal, maxLogBytes?: number): Promise<T> {
           if (method === "POST") return created(path, body) as T;
           if (method === "DELETE") deleting = true;
           if (method === "GET" && path.includes("/jobs/")) {
@@ -370,7 +372,8 @@ describe("isolated MCP tool sandbox", () => {
           }
           if (path.includes("/log?")) {
             logs++;
-            assert.equal(path, "/api/v1/namespaces/agat/pods/task/log?container=tool&limitBytes=1000001");
+            assert.equal(path, "/api/v1/namespaces/agat/pods/task/log?container=tool");
+            assert.equal(maxLogBytes, input.maxResponseBytes);
             if (scenario === "after-revoked") revoked = true;
             return { ok: true } as T;
           }
@@ -532,6 +535,86 @@ describe("isolated MCP tool sandbox", () => {
     await assert.rejects(result, /revoked/);
     assert.deepEqual(deleted, ["jobs", "secrets"]);
     assert.equal(Date.now(), 110_000);
+  });
+
+  it("checks original log bytes before JSON normalization and allows a single runner terminator", () => {
+    const content = '{"value":"ёж"}';
+    const size = Buffer.byteLength(content);
+    for (const end of ["", "\n", "\r\n"]) {
+      assert.deepEqual(parseSandboxLog(Buffer.from(content + end), size), { value: "ёж" });
+      assert.throws(() => parseSandboxLog(Buffer.from(content + end), size - 1), /лимит/);
+    }
+    assert.throws(() => parseSandboxLog(Buffer.from(content + "\n\n"), size), /лимит/);
+    assert.throws(() => parseSandboxLog(Buffer.from(content + " \n"), size), /лимит/);
+    assert.throws(() => parseSandboxLog(Buffer.from(" ".repeat(100) + "{}"), 4), /лимит/);
+    assert.equal(parseSandboxLog(Buffer.from("0\n"), 1), 0);
+    assert.equal(parseSandboxLog(Buffer.from("1.25e-3\n"), 16), 0.00125);
+    const secret = "private-output-marker";
+    for (const raw of [
+      "", "{} []", '{"key":1,"\\u006bey":2}', '{"nested":[{"a":true,"a":false}]}', '"\\udc00"',
+      "1e999", "1e-999", "9007199254740993", "\uFEFF{}", secret, JSON.stringify(secret) + "\n{}",
+      Buffer.from([34, 0xff, 34]), Buffer.from([34, 0xe2, 0x82, 34, 10]),
+    ]) {
+      const bytes = typeof raw === "string" ? Buffer.from(raw) : raw;
+      assert.throws(() => parseSandboxLog(bytes, 1000), error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /JSON/);
+        assert.ok(!error.message.includes(secret));
+        return true;
+      });
+    }
+  });
+
+  it("checks HTTP framing and streaming limits before accepting a Kubernetes tool result", async () => {
+    function message(status = 200, complete = true) {
+      const response = new IncomingMessage(new Socket());
+      response.statusCode = status;
+      response.complete = complete;
+      return response;
+    }
+    const json = '{"ok":true}';
+    const valid = message();
+    const result = readKubernetesResponse(valid, json.length);
+    valid.push(Buffer.from(json.slice(0, 4)));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    valid.push(Buffer.from(json.slice(4) + "\r\n"));
+    valid.push(null);
+    assert.deepEqual(await result, { ok: true });
+
+    for (const response of [message(206), message(200, false), message(500), message()]) {
+      if (response.statusCode === 200 && response.complete) response.headers["content-range"] = "bytes 0-10/14";
+      response.push(Buffer.from(json));
+      response.push(null);
+      await assert.rejects(readKubernetesResponse(response, 32), /полный результат/);
+    }
+    const partial = message(200, false);
+    const disconnected = readKubernetesResponse(partial, 32);
+    partial.push(Buffer.from(json));
+    partial.destroy(new Error("disconnected"));
+    await assert.rejects(disconnected, /disconnected/);
+
+    const large = message();
+    const failed = readKubernetesResponse(large, json.length);
+    large.push(Buffer.from(json));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    large.push(Buffer.from("   "));
+    // No end-of-stream is necessary for the byte limit to stop the reader.
+    await assert.rejects(failed, /лимит/);
+    assert.ok(large.destroyed);
+    for (const invalid of [NaN, 0, -1, 1.5, Infinity]) {
+      const response = message();
+      await assert.rejects(readKubernetesResponse(response, invalid), /лимит/);
+      assert.equal(response.readableDidRead, false);
+      response.destroy();
+    }
+
+    // A non-log API call retains the structured error used during cleanup.
+    const absent = message(404);
+    absent.push(Buffer.from(JSON.stringify({ kind: "Status", code: 404, reason: "NotFound",
+      details: { group: "batch", kind: "jobs", name: "original" } })));
+    absent.push(null);
+    await assert.rejects(readKubernetesResponse(absent), error =>
+      error instanceof KubernetesApiError && error.isNotFound("batch", "jobs", "original"));
   });
 
   it("fails closed for native containers without confirmed NetworkPolicy enforcement", async () => {
