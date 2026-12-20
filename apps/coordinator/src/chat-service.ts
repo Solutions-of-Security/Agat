@@ -53,6 +53,7 @@ export class ChatService {
   private stopped = false;
   private processing = false;
   private lastCleanup = 0;
+  private afterSession = "";
 
   constructor(private readonly store: AgatStore, private readonly auth: LocalIdentityProvider,
     private readonly config: ChatConfig, private readonly send: ChatSender = createChatSender(config),
@@ -537,20 +538,42 @@ export class ChatService {
   }
 
   private recover(now: number) {
-    if (this.lastCleanup === 0 || now - this.lastCleanup >= 60_000) {
-      for (const session of this.db.prepare("SELECT * FROM chat_sessions WHERE deadline <= ? LIMIT 100").all(now) as Session[]) {
-        this.eraseHistory(session);
-        this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+    const cleanup = this.lastCleanup === 0 || now - this.lastCleanup >= 60_000;
+    this.store.atomic(() => {
+      if (cleanup) {
+        for (const session of this.db.prepare("SELECT * FROM chat_sessions WHERE deadline <= ? LIMIT 100").all(now) as Session[]) {
+          this.eraseHistory(session);
+          this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(session.id);
+        }
+        this.db.prepare("DELETE FROM chat_inbox WHERE deadline <= ?").run(now);
       }
-      this.db.prepare("DELETE FROM chat_inbox WHERE deadline <= ?").run(now);
-      this.lastCleanup = now;
-    }
-    const pending = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_turns t ON s.id = t.session
+      // No blind retransmission after a crash between remote effect and local confirmation.
+      this.db.prepare("UPDATE chat_outbox SET status = 'unknown' WHERE status = 'sending' AND due <= ?").run(now);
+    });
+    if (cleanup) this.lastCleanup = now;
+
+    // Page past a persistent failure, even if it affects a whole batch. Only
+    // carry identifiers across transactions. A reset can remove a turn.
+    const limit = 100;
+    const pending = this.db.prepare(`SELECT t.session, t.id FROM chat_turns t JOIN chat_sessions s ON s.id = t.session
       JOIN runs r ON t.run = r.id AND s.project = r.project_id
-      WHERE t.status = 'active' AND r.status IN ('completed','cancelled','failed') LIMIT 100`).all() as Session[];
-    for (const session of pending) this.settle(session);
-    // No blind retransmission after a crash between remote effect and local confirmation.
-    this.db.prepare("UPDATE chat_outbox SET status = 'unknown' WHERE status = 'sending' AND due <= ?").run(now);
+      WHERE t.status = 'active' AND r.status IN ('completed','cancelled','failed') AND t.session > ?
+      ORDER BY t.session LIMIT ?`).all(this.afterSession, limit) as { session: string; id: string }[];
+    this.afterSession = pending.length === limit ? pending.at(-1)!.session : "";
+    let failed = false;
+    for (const turn of pending) {
+      try {
+        this.store.atomic(() => {
+          const session = this.db.prepare(`SELECT s.* FROM chat_sessions s JOIN chat_turns t ON s.id = t.session
+            WHERE t.session = ? AND t.id = ? AND t.status = 'active'`).get(turn.session, turn.id) as Session | undefined;
+          if (session) this.settle(session);
+        });
+      } catch {
+        // Roll back only this turn. Report the failure after sending ready events.
+        failed = true;
+      }
+    }
+    return !failed;
   }
 
   private claim(): Outgoing | undefined {
@@ -594,7 +617,7 @@ export class ChatService {
     if (this.processing || this.stopped) return;
     this.processing = true;
     try {
-      this.store.atomic(() => this.recover(this.clock()));
+      const recovered = this.recover(this.clock());
       if (this.config.enabled) {
         for (let i = 0; i < 10 && !this.stopped; i++) {
           const row = this.store.atomic(() => this.claim());
@@ -602,6 +625,7 @@ export class ChatService {
           await this.deliver(row);
         }
       }
+      if (!recovered) throw new ChatError(503, "Не удалось сверить часть ответов диалогов");
     } finally { this.processing = false; }
   }
 

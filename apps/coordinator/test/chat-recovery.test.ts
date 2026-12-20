@@ -65,8 +65,13 @@ async function interrupt({ root, time, stop }: { root: string; time: number; sto
       if (sql !== "COMMIT") return exec(sql);
       const turn = db.prepare("SELECT run, status FROM chat_turns").get();
       assert.ok(turn);
-      assert.equal(turn.status, stop === "settled" ? "completed" : "active");
       const event = db.prepare("SELECT body FROM chat_outbox WHERE status = 'pending'").get();
+      if (stop === "settled" && turn.status === "active") {
+        // Queue maintenance may commit before the transaction for this turn.
+        assert.equal(event, undefined);
+        return exec(sql);
+      }
+      assert.equal(turn.status, stop === "settled" ? "completed" : "active");
       assert.ok(event);
       const payload = JSON.parse(String(event.body));
       assert.equal(payload.runId, turn.run);

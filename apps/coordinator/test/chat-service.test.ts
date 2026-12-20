@@ -804,6 +804,57 @@ test("terminal update and all Telegram parts commit together even when SQLite sk
   assert.equal(f.sent.slice(1).map(item => item.telegram!.text).join(""), answer + "\n" + origin + "/#runs/" + accepted.runId);
 });
 
+test("one failed reconciliation cannot block a ready Telegram notification or a second conversation", async t => {
+  const f = fixture(t);
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "bot");
+  f.finish("telegram reply");
+  const url = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "api", text: "api" });
+  f.finish("api reply");
+  f.store.db.exec(`CREATE TRIGGER block_reply BEFORE INSERT ON chat_outbox
+    WHEN NEW.text IS NOT NULL BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(f.chat.pump(), /сверить часть ответов/);
+    assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "completed"]);
+    assert.equal(f.sent[1]!.event.conversationId, url.split("/").at(-1));
+    assert.equal((await f.read(url)).deliveries[0]!.status, "delivered");
+    assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM chat_turns WHERE status = 'active'").get()!.n, 1);
+  }
+  f.store.db.exec("DROP TRIGGER block_reply");
+  f.restart();
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "completed", "completed"]);
+  assert.equal(f.sent[2]!.event.conversationId, bot.split("/").at(-1));
+  assert.match(f.sent[2]!.telegram!.text, /telegram reply/);
+});
+
+test("a whole batch of failed reconciliations cannot starve later conversations", async t => {
+  const f = fixture(t);
+  const ids: string[] = [];
+  for (let i = 0; i < 101; i++) {
+    const url = await f.create({ callback: true });
+    ids.push(url.split("/").at(-1)!);
+    const { runId } = await f.chat.request(f.actor, "POST", url + "/turns",
+      { eventId: "once", text: "request" }) as { runId: string };
+    f.store.cancelRun(runId, "alpha");
+  }
+  const last = ids.sort().at(-1)!;
+  const bot = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  f.store.db.exec(`CREATE TRIGGER block_batch BEFORE UPDATE ON chat_turns
+    WHEN NEW.session < (SELECT MAX(session) FROM chat_turns) BEGIN SELECT RAISE(IGNORE); END`);
+  await assert.rejects(f.chat.pump(), /сверить часть ответов/);
+  assert.deepEqual(f.sent.map(item => item.event.type), ["help"]);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(item => item.event.conversationId), [bot.split("/").at(-1), last]);
+  assert.equal(f.sent[1]!.event.type, "cancelled");
+  f.store.db.exec("DROP TRIGGER block_batch");
+  await f.chat.pump();
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM chat_turns WHERE status = 'active'").get()!.n, 0);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM chat_outbox").get()!.n, 102);
+});
+
 test("Telegram retries explicit throttling only. A lost confirmation stays unknown until reconciliation", async t => {
   let n = 0;
   const f = fixture(t, async () => {
