@@ -7,7 +7,8 @@ import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import { AgatStore } from "../src/database.js";
-import { pinned } from "../src/model-connections.js";
+import type { ProcessGraph, ProcessGraphNode } from "../src/types.js";
+import { EXECUTOR, pinned } from "../src/model-connections.js";
 import { runServerModel } from "../src/model-executor.js";
 import { setModelPolicy } from "../src/model-transfer-policy.js";
 
@@ -24,7 +25,7 @@ const statement={prompt_tokens:100,completion_tokens:12,total_tokens:112,cost:0.
 
 function execution(store:AgatStore,runId:string) {
   const manifest=store.getRunTrace(runId)!.manifest as {
-    manifestSha256:string;stages:Array<{serverModel?:Record<string,unknown>}>;
+    manifestSha256:string;stages:Array<{processNodeId:string|null;worker:{nodeId:string}|null;serverModel?:Record<string,unknown>}>;
   };
   const {manifestSha256,...content}=manifest;
   assert.equal(manifestSha256,createHash("sha256").update(JSON.stringify(content)).digest("hex"));
@@ -87,7 +88,7 @@ function fixture(t:TestContext,answerFormat:typeof formats[number]) {
     });
   });
   syncBuiltinESMExports();
-  return {store,registry,connection,submit,state,requests};
+  return {store,agent,registry,connection,submit,state,requests};
 }
 
 for (const format of formats) test(format+" checks every stage before reserving, then returns only the final text",async t=>{
@@ -435,4 +436,108 @@ test("a pre-profile receipt keeps the original version-three manifest hash acros
     receiptSha256:"9".repeat(64),reservedMicros:call.charged_micros,costMicros:25},"admin");
   registry.update("default",connection.id,{revision:1,apiKey:"replacement-synthetic-key"},"admin");
   assert.equal(execution(store,run.id).manifestSha256,digest);
+});
+
+for (const outcome of ["success","timeout","rejection"] as const) test("a process keeps its worker and reviewed server assignments on "+outcome,async t=>{
+  const {store,agent,connection,requests,state,registry}=fixture(t,"json_schema");
+  const editor=store.createAgent({name:"Local editor",role:"Editor",model:"local-draft",systemPrompt:"Verify totals."});
+  // The worker even advertises the requested model. It must never lease the server step.
+  const worker=store.registerNode({name:"Worker",models:["local-draft",options.model],enrollmentToken:"fake",platform:"test"}).id;
+  const node=(id:string,type:ProcessGraphNode["type"],agentId?:string):ProcessGraphNode=>
+    ({id,name:id,type,position:{x:0,y:0},config:agentId?{agentId}:{}});
+  const nodes=[node("start","start"),node("draft","agent",String(editor.id)),node("review","agent",String(agent.id)),
+    node("publish","agent",String(editor.id)),node("end","end")];
+  const graph:ProcessGraph={nodes,edges:nodes.slice(1).map((n,i)=>({
+    id:"edge-"+i,source:nodes[i]!.id,target:n.id,branch:"default"
+  }))};
+  const processId=String(store.createProcess({name:"Mixed review",graph}).id);
+  store.publishProcess(processId);
+  const instance=store.startProcess(processId,{input:"Verify the figures",publicModelContext:[pinned(connection)]})!;
+  const first=store.leaseNext(worker)!;
+  const runId=first.run.id;
+  assert.equal(first.stage.processNodeId,"draft");
+  assert.doesNotMatch(JSON.stringify(first),/synthetic-format-key/);
+  store.completeLease(worker,first.leaseId,"Public draft for review");
+  const stage=store.db.prepare("SELECT id,status FROM stages WHERE run_id=? AND process_node_id='review'").get(runId)!;
+  assert.equal(stage.status,"waiting_approval");
+  const id=String(stage.id);
+  assert.equal(await runServerModel(store),null);
+  assert.equal(store.leaseNext(worker),null);
+  const review=store.reviewModelStage(id,"default","operator");
+  assert.equal(review.model,connection.model);
+  assert.equal(review.reference,pinned(connection));
+  assert.match(JSON.stringify(review.messages),/Public draft for review/);
+  assert.doesNotMatch(JSON.stringify(review),/synthetic-format-key/);
+  assert.equal(requests.length,0);
+  assert.deepEqual(registry.summary("default").calls,[]);
+  const checkHistory=()=>{
+    const manifest=execution(store,runId);
+    const success=outcome==="success";
+    assert.deepEqual(manifest.stages.map(s=>[s.processNodeId,s.worker?.nodeId]),[
+      ["draft",worker],["review",outcome==="rejection"?undefined:EXECUTOR],...(success?[["publish",worker]]:[])
+    ]);
+    const statuses=store.db.prepare("SELECT status FROM stages WHERE run_id=? ORDER BY position").all(runId);
+    assert.deepEqual(statuses.map(s=>s.status),success?["completed","completed","completed"]:
+      ["completed",outcome==="rejection"?"cancelled":"failed"]);
+    const models=manifest.stages.filter(s=>s.serverModel);
+    assert.deepEqual(models.map(s=>s.processNodeId),success?["review"]:[]);
+    if (success) assert.equal(models[0]!.serverModel!.reportedModel,"org/actual");
+    assert.doesNotMatch(JSON.stringify(manifest),/synthetic-format-key|openrouter\.ai|reply-id/);
+  };
+  const changed=(review.reviewSha256[0]==="0"?"1":"0")+review.reviewSha256.slice(1);
+  for (const confirmation of [{actor:"other",reviewSha256:review.reviewSha256},{actor:"operator",reviewSha256:changed}]) {
+    assert.throws(()=>store.decideApproval(id,true,"default",undefined,confirmation),/Данные передачи изменились/);
+    assert.equal(await runServerModel(store),null);
+    assert.equal(store.leaseNext(worker),null);
+    assert.equal(requests.length,0);
+    assert.deepEqual(registry.summary("default").calls,[]);
+  }
+  if (outcome==="rejection") {
+    store.decideApproval(id,false,"default");
+    assert.equal(await runServerModel(store),null);
+    assert.equal(store.leaseNext(worker),null);
+    assert.equal(requests.length,0);
+    assert.deepEqual(registry.summary("default").calls,[]);
+    assert.equal(store.getProcessInstance(String(instance.id))?.status,"cancelled");
+    checkHistory();
+    return;
+  }
+  store.decideApproval(id,true,"default",undefined,{actor:"operator",reviewSha256:review.reviewSha256});
+  assert.equal(store.leaseNext(worker),null);
+  if (outcome==="timeout") state.network="timeout";
+  const result=await runServerModel(store);
+  assert.equal(result?.reason,outcome==="success"?"lease.completed":"lease.failed");
+  assert.equal(await runServerModel(store),null);
+  assert.deepEqual(requests.map(r=>[r.method,r.path,r.calls]),[
+    ["GET","/api/v1/models/org/writer/endpoints",0],["POST","/api/v1/chat/completions",1]]);
+  const sent=JSON.parse(requests[1]!.body);
+  assert.deepEqual(sent.messages,review.messages);
+  assert.equal(sent.model,connection.model);
+  assert.deepEqual(sent.provider.only,[options.upstream]);
+  assert.equal(sent.provider.allow_fallbacks,false);
+  const calls=registry.summary("default").calls;
+  assert.equal(calls.length,1);
+  assert.equal(calls[0]!.run_id,runId);
+  assert.equal(calls[0]!.revision,connection.revision);
+  assert.equal(calls[0]!.connection_id,connection.id);
+  const receiptId=calls[0]!.id;
+  assert.ok(typeof receiptId==="string");
+  assert.equal(store.db.prepare("SELECT stage_id FROM model_calls WHERE id=?").get(receiptId)?.stage_id,id);
+  if (outcome==="success") {
+    assert.equal(calls[0]!.status,"settled");
+    assert.equal(calls[0]!.charged_micros,203);
+    const final=store.leaseNext(worker)!;
+    assert.equal(final.stage.processNodeId,"publish");
+    assert.equal(final.run.id,runId);
+    assert.match(final.run.input,/Verified output/);
+    assert.doesNotMatch(JSON.stringify(final),/synthetic-format-key|openrouter\.ai|reply-id/);
+    store.completeLease(worker,final.leaseId,"Approved");
+  } else {
+    assert.equal(calls[0]!.status,"failed_unknown");
+    assert.deepEqual(calls[0]!.details.providerFailure,{kind:"timeout"});
+    assert.equal(calls[0]!.charged_micros,calls[0]!.details.reservation.reservedMicros);
+    assert.equal(store.leaseNext(worker),null);
+  }
+  assert.equal(store.getProcessInstance(String(instance.id))?.status,outcome==="success"?"completed":"failed");
+  checkHistory();
 });
