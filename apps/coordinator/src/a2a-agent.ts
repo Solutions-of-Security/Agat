@@ -41,7 +41,7 @@ export function matchesDraft(remote: DraftPeer, project: string, c: DraftBinding
 }
 
 export function requireA2AAgent(store: AgatStore, project: string, c: DraftBinding): A2ARemoteConnection {
-  const remote = store.getA2ARemoteConnection(c.model, project, true);
+  const remote = store.getA2ARemoteConnection(c.model, project, true, "draft");
   if (!remote || !matchesDraft(remote,project,c)) {
     throw new Error("Подключение A2A требует активный текстовый skill, закреплённую Agent Card и договорную цену");
   }

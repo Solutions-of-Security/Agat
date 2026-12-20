@@ -2360,6 +2360,18 @@ export function createCoordinatorServer(
         return;
       }
 
+      if (request.method === "POST" && pathname === "/api/v1/agents/model-check") {
+        const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        const body = await readJson<Parameters<AgatStore["checkAgentModel"]>[0]>(request, JSON_LIMIT_BYTES, "unsigned-integer");
+        if (identityProvider instanceof LocalIdentityProvider) {
+          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Повторите проверку.");
+          identityProvider.assertCurrent(auth, auth.projectId, "design");
+          identityProvider.assertCurrent(auth, auth.projectId, "read");
+        }
+        json(response, 200, store.checkAgentModel(body, auth.projectId));
+        return;
+      }
+
       if (request.method === "POST" && pathname === "/api/v1/agents") {
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const body = await readJson<CreateAgentInput>(request);

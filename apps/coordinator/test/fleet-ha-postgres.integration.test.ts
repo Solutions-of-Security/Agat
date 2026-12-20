@@ -3221,6 +3221,12 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(committed.audit.length,2);
       assert.equal(committed.budgetRevision,1);
       assert.equal(committed.budgetMicros,1000);
+      const local=committed.connections[0]!;
+      const preview=first.checkAgentModel({agent:{name:"Preview",role:"Writer",systemPrompt:"Write briefly",model:local.reference},
+        revision:local.revision,sample:"A short draft"},project);
+      assert.equal(preview.model,"fixture");
+      assert.equal(preview.local,true);
+      assert.deepEqual(second.modelConnections.summary(project),committed);
       assert.throws(()=>first.packDecisionWrite(()=>{
         first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
           name:"Must roll back",model:"fixture"},"owner");
