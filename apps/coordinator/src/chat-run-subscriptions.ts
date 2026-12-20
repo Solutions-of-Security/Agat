@@ -1,7 +1,10 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { AgatStore } from "./database.js";
 import type { ChatConfig, ChatEvent } from "./chat-transport.js";
-import { deliveryId, readRunDeliverySource, type RunDeliveryOwner, type RunDeliverySource, type RunNotification } from "./chat-run-events.js";
+import {
+  activeRunStatusList, deliveryId, readRunDeliverySource, runActionTypes, runDeliveryFilter,
+  type RunDeliveryOwner, type RunDeliverySource, type RunNotification,
+} from "./chat-run-events.js";
 import type { SyncDatabase } from "./sync-database.js";
 
 export interface Subscription {
@@ -25,6 +28,7 @@ export function migrateSubscriptions(db: SyncDatabase) {
   }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_watch_run ON chat_sessions(watch_run) WHERE watch_run IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_chat_watch_events ON events(run_id, id) WHERE type IN ${runActionTypes};
     CREATE INDEX IF NOT EXISTS idx_chat_watch_active ON chat_sessions(id)
       WHERE watch_run IS NOT NULL AND closed = 0 AND watch_done = 0;
   `);
@@ -100,13 +104,16 @@ type Save = (session: string, id: string, build: (sequence: number) => object) =
 export function observeSubscription(db: SyncDatabase, session: Subscription, now: number, save: Save, canApprove: boolean) {
   if (session.watch_done !== 0) return;
   const source = readRunDeliverySource(db, owner(session), session.watch_after, now, canApprove);
-  if (!source || source.instanceId !== session.watch_instance || !source.next) return;
+  if (!source || source.instanceId !== session.watch_instance) return;
   const next = source.next;
-  const { cursor, notification } = next;
-  const id = randomUUID();
-  save(session.id, id, sequence => ({
-    ...eventFor(session, id, sequence, notification), sourceCursor: cursor, callBinding: callBinding(id, sequence, next),
-  }));
+  const cursor = next ? next.cursor : source.skippedThrough;
+  if (cursor === undefined) return;
+  if (next) {
+    const id = randomUUID();
+    save(session.id, id, sequence => ({
+      ...eventFor(session, id, sequence, next.notification), sourceCursor: cursor, callBinding: callBinding(id, sequence, next),
+    }));
+  }
   const advanced = db.prepare(`UPDATE chat_sessions SET watch_after = ?, watch_done = ?
     WHERE id = ? AND watch_run = ? AND watch_after = ? AND watch_done = 0 AND closed = 0 AND deadline > ?`)
     .run(cursor ?? session.watch_after, cursor === null ? 1 : 0, session.id, session.watch_run, session.watch_after, now);
@@ -119,10 +126,16 @@ export class SubscriptionRecovery {
   recover(store: AgatStore, clock: () => number, reconcile: (session: Subscription, now: number) => void) {
     const db = store.db;
     const batch = db.prepare(`SELECT s.id FROM chat_sessions s JOIN runs r ON r.id = s.watch_run AND r.project_id = s.project
+      LEFT JOIN process_instances i ON i.run_id = s.watch_run
       WHERE s.watch_run IS NOT NULL AND s.closed = 0 AND s.watch_done = 0 AND s.deadline > ? AND s.id > ?
-        AND (r.status IN ('completed','failed','cancelled') OR EXISTS (
-          SELECT 1 FROM events e WHERE e.run_id = s.watch_run AND e.id > s.watch_after
-            AND e.type IN ('approval.requested', 'process.signal.waiting', 'mcp.approval.requested'))
+        AND ((
+          ((r.status IN ('completed','failed','cancelled') AND (i.id IS NULL OR i.status = r.status))
+            OR (r.status IN ${activeRunStatusList} AND (i.id IS NULL OR i.status IN ${activeRunStatusList})
+              AND EXISTS (SELECT 1 FROM events e WHERE e.run_id = s.watch_run AND e.project_id = s.project
+                AND e.id > s.watch_after AND e.type IN ${runActionTypes})))
+          AND i.id IS s.watch_instance AND ${runDeliveryFilter}
+          AND EXISTS (SELECT 1 FROM local_run_identities a WHERE a.run_id = r.id
+            AND a.project_id = s.project AND a.subject = s.subject))
           OR EXISTS (SELECT 1 FROM chat_outbox o WHERE o.session = s.id AND o.status = 'retry'
             AND EXISTS (SELECT 1 FROM chat_outbox next WHERE next.session = s.id AND next.seq > o.seq
               AND next.status IN ('pending','retry'))))

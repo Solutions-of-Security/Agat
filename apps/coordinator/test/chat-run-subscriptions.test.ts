@@ -12,6 +12,7 @@ import { LocalIdentityProvider } from "../src/local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "../src/local-identity-context.js";
 import { McpGateway, normalizeCatalogTools } from "../src/mcp.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
+import { SubscriptionRecovery } from "../src/chat-run-subscriptions.js";
 import { ChatService } from "../src/chat-service.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { loadConfig } from "../src/config.js";
@@ -502,6 +503,7 @@ test("migrate an older SQLite chat database twice without relabeling an existing
   assert.equal(before.status, "pending");
   f.chat.stop();
   f.db.exec(`
+    DROP INDEX idx_chat_watch_events;
     DROP INDEX idx_chat_watch_active;
     DROP INDEX idx_chat_watch_run;
     ALTER TABLE chat_sessions DROP COLUMN watch_run;
@@ -517,6 +519,7 @@ test("migrate an older SQLite chat database twice without relabeling an existing
   }, f.clock);
   reopen().stop();
   const upgraded = reopen();
+  assert.ok(f.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_chat_watch_events'").get());
   assert.deepEqual(f.db.prepare("SELECT * FROM chat_outbox WHERE session = ?").get(conversation.id), before);
   assert.equal(f.db.prepare("SELECT watch_run FROM chat_sessions WHERE id = ?").get(conversation.id)!.watch_run, null);
   await upgraded.pump();
@@ -739,4 +742,161 @@ test("missing or malformed call bindings mark damaged history independently of d
       assert.equal("obsolete" in row, false);
     }
   }
+});
+
+test("a skipped action leaves no idle recovery work, and restored rights do not revive old requests", async t => {
+  const { f, runId, ask } = await withApproval(t);
+  const { subscriptionId } = await f.subscribe(runId);
+  const credential = f.admin.credential.id;
+  const setScopes = (scopes: string) => f.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+    .run(scopes, credential);
+  const original = f.db.prepare("SELECT scopes_json FROM local_identity_credentials WHERE id = ?").get(credential)!.scopes_json;
+  setScopes('["read","run"]');
+  await ask("before");
+  const lastAction = () => Number(f.db.prepare(`SELECT MAX(id) AS id FROM events WHERE run_id = ?
+    AND type = 'mcp.approval.requested'`).get(runId)!.id);
+  const cursor = () => Number(f.db.prepare("SELECT watch_after FROM chat_sessions WHERE id = ?").get(subscriptionId)!.watch_after);
+  const recovery = new SubscriptionRecovery();
+  let processed = 0;
+  const probe = () => assert.ok(recovery.recover(f.store, f.clock, () => { processed++; }));
+  probe();
+  assert.equal(processed, 1);
+  assert.equal(cursor(), 0);
+  f.db.exec("CREATE TRIGGER skip_fail BEFORE UPDATE OF watch_after ON chat_sessions BEGIN SELECT RAISE(IGNORE); END");
+  await assert.rejects(f.chat.pump(), { status: 503 });
+  assert.equal(cursor(), 0);
+  f.db.exec("DROP TRIGGER skip_fail");
+  await f.chat.pump();
+  assert.equal(cursor(), lastAction());
+  assert.equal(f.sent.length, 0);
+  assert.equal((await f.deliveries(runId)).deliveries.length, 0);
+  for (let i = 0; i < 60; i++) probe();
+  assert.equal(processed, 1);
+  setScopes(String(original));
+  const restarted = new ChatService(f.store, f.auth, f.config, async item => {
+    f.sent.push(item.event);
+    return { status: "delivered" };
+  }, f.clock);
+  try { await restarted.pump(); } finally { restarted.stop(); }
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  await ask("after");
+  await f.chat.pump();
+  assert.equal(cursor(), lastAction());
+  assert.deepEqual(f.sent.map(e => e.type), ["mcp-approval-requested"]);
+  f.store.cancelRun(runId);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["mcp-approval-requested", "cancelled"]);
+});
+
+test("a temporarily ineligible run keeps its cursor until a live request can be evaluated", async t => {
+  const { f, runId, ask } = await withApproval(t);
+  await f.subscribe(runId);
+  await ask("wait");
+  f.db.prepare("UPDATE runs SET status = 'compensating' WHERE id = ?").run(runId);
+  const probe = new SubscriptionRecovery();
+  let visited = 0;
+  for (let i = 0; i < 60; i++) assert.ok(probe.recover(f.store, f.clock, () => { visited++; }));
+  assert.equal(visited, 0);
+  await f.chat.pump();
+  assert.equal(f.db.prepare("SELECT watch_after FROM chat_sessions").get()!.watch_after, 0);
+  f.db.prepare("UPDATE runs SET status = 'running' WHERE id = ?").run(runId);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["mcp-approval-requested"]);
+});
+
+test("a vote before recovery consumes a stale action without losing the next one", async t => {
+  const { f, runId, ask, vote } = await withApproval(t);
+  await f.subscribe(runId);
+  await vote(await ask("one"));
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  assert.ok(Number(f.db.prepare("SELECT watch_after FROM chat_sessions").get()!.watch_after) > 0);
+  await ask("two");
+  await ask("three");
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["mcp-approval-requested", "mcp-approval-requested"]);
+  assert.notEqual(f.sent[0]!.eventId, f.sent[1]!.eventId);
+});
+
+test("a compensating instance pauses action scans and preserves parallel actions until it resumes", async t => {
+  const f = fixture(t);
+  const process = String(f.store.createProcess({ name: "Parallel", graph: parallelApprovals() }).id);
+  f.store.publishProcess(process);
+  const runId = String(f.asOwner(() => f.store.startProcess(process, { input: "Private" })!).runId);
+  const update = f.db.prepare("UPDATE process_instances SET status = ? WHERE run_id = ?");
+  assert.equal(Number(update.run("compensating", runId).changes), 1);
+  await f.subscribe(runId);
+  const probe = new SubscriptionRecovery();
+  let visited = 0;
+  for (let i = 0; i < 60; i++) assert.ok(probe.recover(f.store, f.clock, () => { visited++; }));
+  assert.equal(visited, 0);
+  assert.equal(f.db.prepare("SELECT watch_after FROM chat_sessions").get()!.watch_after, 0);
+  update.run("waiting_approval", runId);
+  await f.chat.pump();
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["approval-requested", "approval-requested"]);
+  f.store.cancelRun(runId);
+  update.run("compensating", runId);
+  assert.ok(probe.recover(f.store, f.clock, () => { visited++; }));
+  assert.equal(visited, 0);
+  update.run("cancelled", runId);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.type), ["approval-requested", "approval-requested", "cancelled"]);
+});
+
+test("entering a protected stage stops recovery through the final state without delaying other runs", async t => {
+  const f = fixture(t);
+  const agent = String(f.store.createAgent({ name: "Local", role: "Analyst", model: "test", systemPrompt: "Test" }).id);
+  const nodes = ([
+    { id: "start", type: "start", config: {} },
+    { id: "agent", type: "agent", config: { agentId: agent } },
+    { id: "clean", type: "data_sanitization", config: { sanitization: {
+      source: "last_output", format: "text", personal: true, commercial: false,
+      personalDictionary: "", commercialDictionary: "",
+    } } },
+    { id: "decision", type: "approval", config: { approvalMessage: "Private" } },
+    { id: "end", type: "end", config: {} },
+  ] as const).map((data, x) => ({ ...data, position: { x, y: 0 }, name: data.id }));
+  const process = String(f.store.createProcess({ name: "Protected", graph: { nodes,
+    edges: nodes.slice(1).map((n, i) => ({ id: "e" + i, source: nodes[i]!.id, target: n.id, branch: "default" })),
+  } }).id);
+  f.store.publishProcess(process);
+  const runId = String(f.asOwner(() => f.store.startProcess(process, { input: "Private" })!).runId);
+  await f.subscribe(runId);
+  const worker = f.store.leaseNext(f.worker.id)!;
+  f.store.completeLease(f.worker.id, worker.leaseId, "private@example.invalid");
+  assert.equal(f.store.getRun(runId)?.status, "waiting_approval");
+  const probe = new SubscriptionRecovery();
+  let visits = 0;
+  for (const finish of [false, true]) {
+    if (finish) f.store.cancelRun(runId);
+    assert.ok(probe.recover(f.store, f.clock, () => { visits++; }));
+    assert.equal(visits, 0);
+  }
+  const other = f.start();
+  await f.subscribe(other);
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(e => e.runId), [other]);
+  assert.equal(f.db.prepare("SELECT watch_after FROM chat_sessions WHERE watch_run = ?").get(runId)!.watch_after, 0);
+});
+
+test("skipping a later action leaves a live delayed attempt bound to the original event", async t => {
+  const { f, runId, ask, vote } = await withApproval(t);
+  await f.subscribe(runId);
+  await ask("first");
+  f.outcomes.push({ status: "retry", delaySeconds: 5 });
+  await f.chat.pump();
+  const position = () => Number(f.db.prepare("SELECT watch_after FROM chat_sessions").get()!.watch_after);
+  const initial = position();
+  await vote(await ask("second"));
+  await f.chat.pump();
+  assert.ok(position() > initial);
+  assert.equal(f.sent.length, 1);
+  f.advance(5100);
+  await f.chat.pump();
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(f.sent[1], f.sent[0]);
+  assert.deepEqual((await f.deliveries(runId)).deliveries.map(d => d.status), ["delivered"]);
 });
