@@ -4,6 +4,11 @@ import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import http from "node:http";
+import dns from "node:dns/promises";
+import https from "node:https";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { EXECUTOR } from "../src/model-connections.js";
 import { runServerModel } from "../src/model-executor.js";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -383,3 +388,137 @@ test("two Telegram turns pass through a local OpenAI-compatible HTTP server with
   assert.match(f.sent.at(-1)?.telegram?.text ?? "", /Fixture answer 2/);
   assert.deepEqual(f.sent.map(delivery => delivery.event.type), ["accepted", "completed", "accepted", "completed"]);
 });
+
+function chatProvider(t:TestContext) {
+  const sent:string[]=[];
+  // Hold the provider response across a second lease. No DNS or HTTPS
+  // leaves the process, including on the simulated lost response.
+  let release!:()=>void,started!:()=>void;
+  const submitted=new Promise<void>(resolve=>{started=resolve;});
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+  t.mock.method(dns,"lookup",async (host:string)=>{
+    assert.equal(host,"openrouter.ai");
+    return [{address:"2001:4860:abcd::1",family:6}];
+  });
+  t.mock.method(https,"request",(options:https.RequestOptions,receive:(message:EventEmitter)=>void)=>{
+    assert.equal(options.method,"POST");
+    assert.equal(options.path,"/api/v1/chat/completions");
+    const events=new EventEmitter();
+    let content="";
+    return Object.assign(events,{
+      setTimeout(){},
+      destroy(error:Error){events.emit("error",error);},
+      write(data:Buffer){content+=data.toString();},
+      end(){
+        sent.push(content);
+        if (sent.length>2) return events.emit("error",new Error("Transport closed"));
+        const answer=sent.length===1 ? "Other answer" : "First answer";
+        release=()=>{
+          const response=Object.assign(new EventEmitter(),{statusCode:200,headers:{}});
+          receive(response);
+          response.emit("data",Buffer.from(JSON.stringify({model:"org/writer",provider:"vendor",
+            usage:{prompt_tokens:100,completion_tokens:1,total_tokens:101,cost:0.000101},
+            choices:[{message:{role:"assistant",content:answer},finish_reason:"stop"}]})));
+          response.emit("end");
+        };
+        if (sent.length===1) queueMicrotask(release);
+        else started();
+      },
+    });
+  });
+  syncBuiltinESMExports();
+  return {sent,submitted,release:()=>release()};
+}
+
+for (const budget of ["project","connection"] as const) test(
+  "two conversations compete for one "+budget+" allowance and cannot replay an ambiguous turn",async t=>{
+    const f=fixture(t);
+    const reserve=4096+256, initialCost=101;
+    const shared=reserve+2*initialCost;
+    const registry=f.store.modelConnections;
+    const connection=registry.create("alpha",{provider:"openrouter",name:"Editor",model:"org/writer",upstream:"vendor",
+      contextWindow:4096,maxTokens:256,inputMicros:1,outputMicros:1,apiKey:"synthetic-chat-model-token",
+      budgetMicros:budget==="connection"?shared:3*reserve},"admin");
+    const budgetMicros=budget==="project"?shared:3*reserve;
+    registry.limits("alpha",{revision:0,budgetMicros,runMicros:reserve-1},"admin");
+    const agent=f.store.createAgent({name:"Editor",role:"Writer",systemPrompt:"Answer briefly.",model:connection.reference},"alpha");
+    f.store.updateScheduler("parallel",2);
+    const a=await f.create({agentId:agent.id}),b=await f.create({agentId:agent.id});
+    const code=async (path:string)=>(await f.chat.request(f.actor,"GET",path) as {consentCode:string}).consentCode;
+    const send=(path:string,eventId:string,text:string,publicContextCode:string)=>
+      f.chat.request(f.actor,"POST",path+"/turns",{eventId,text,publicContextCode}) as
+        Promise<{duplicate:boolean;turnId:string;runId?:string}>;
+    const summary=()=>f.store.modelConnections.summary("alpha");
+    const {sent,release,submitted}=chatProvider(t);
+    const checkDenied=(run:string|undefined)=>{
+      assert.ok(run);
+      const error=f.store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run);
+      assert.match(String(error?.message),/Недостаточный бюджет/);
+    };
+    const denied=await send(b,"small","Below the per-run limit",await code(b));
+    assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
+    checkDenied(denied.runId);
+    assert.equal(summary().calls.length,0);
+    assert.equal(sent.length,0);
+    registry.limits("alpha",{revision:1,budgetMicros,runMicros:reserve},"admin");
+    await send(b,"intro","Other question",await code(b));
+    assert.equal((await runServerModel(f.store))?.reason,"lease.completed");
+    assert.equal((await f.read(b)).turns.at(-1)?.answer,"Other answer");
+    assert.equal(summary().confirmedMicros,initialCost);
+    const firstCode=await code(a);
+    const first=await send(a,"one","First message",firstCode);
+    const active=runServerModel(f.store);
+    await Promise.race([submitted,active.then(()=>{throw new Error("The first turn must reach the provider");})]);
+    try {
+      assert.equal(summary().heldMicros,reserve);
+      assert.equal(summary().calls.find(row=>row.run_id===first.runId)?.status,"reserved");
+      assert.doesNotMatch(sent[1]!,/Other question|Other answer/);
+      const retry=await send(a,"one","First message",firstCode);
+      assert.equal(retry.duplicate,true);
+      assert.equal(retry.turnId,first.turnId);
+      // Match two active executors without relaxing the project allowance.
+      f.store.db.prepare("UPDATE nodes SET max_concurrency=2 WHERE id=?").run(EXECUTOR);
+      const second=await send(b,"one","Other conversation",await code(b));
+      assert.notEqual(second.turnId,first.turnId);
+      assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
+      checkDenied(second.runId);
+      assert.equal((await f.read(b)).turns.at(-1)?.status,"failed");
+      assert.equal(summary().calls.length,2);
+      assert.equal(sent.length,2);
+    } finally {release();await active;}
+    assert.equal((await f.read(a)).turns[0]?.answer,"First answer");
+    assert.equal(summary().confirmedMicros,2*initialCost);
+    assert.equal(summary().heldMicros,0);
+    const nextCode=await code(a);
+    assert.notEqual(nextCode,firstCode);
+    const next=await send(a,"two","Follow up",nextCode);
+    assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
+    assert.equal(sent.length,3);
+    assert.match(sent[2]!,/First message.*First answer.*Follow up/s);
+    assert.doesNotMatch(sent[2]!,/Other question|Other answer|Other conversation/);
+    assert.equal(summary().spentMicros,shared);
+    assert.equal(summary().heldMicros,reserve);
+    assert.equal(summary().calls.find(row=>row.run_id===next.runId)?.status,"failed_unknown");
+    f.restart();
+    assert.equal(summary().calls.find(row=>row.run_id===next.runId)?.status,"failed_unknown");
+    assert.equal((await f.read(a)).turns.at(-1)?.status,"failed");
+    const again=await send(a,"two","Follow up",nextCode);
+    assert.equal(again.duplicate,true);
+    assert.equal(again.turnId,next.turnId);
+    assert.equal(await runServerModel(f.store),null);
+    const blocked=await send(b,"two","Another attempt",await code(b));
+    assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
+    checkDenied(blocked.runId);
+    const input=f.store.getRun(blocked.runId!,"alpha")?.input;
+    assert.match(String(input),/Other question.*Other answer.*Another attempt/s);
+    assert.doesNotMatch(String(input),/First message|First answer|Follow up|Other conversation/);
+    assert.equal(f.count(),6);
+    assert.deepEqual(summary().calls.find(call=>call.run_id===first.runId)?.runSpend,
+      {confirmedMicros:initialCost,heldMicros:0,spentMicros:initialCost});
+    assert.deepEqual(summary().calls.find(call=>call.run_id===next.runId)?.runSpend,
+      {confirmedMicros:0,heldMicros:reserve,spentMicros:reserve});
+    assert.equal(sent.length,3);
+    assert.equal(summary().calls.length,3);
+    assert.equal(summary().spentMicros,shared);
+    assert.equal(summary().heldMicros,reserve);
+  });
