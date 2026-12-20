@@ -1,3 +1,4 @@
+import { mcpStartLimit } from "./mcp-start-limit.js";
 import { chatConfig, type ChatConfig } from "./chat-transport.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -260,6 +261,7 @@ export interface CoordinatorConfig {
   mcpRefreshSeconds: number;
   mcpRequestTimeoutSeconds: number;
   mcpMaxResponseBytes: number;
+  mcpToolStartsPerMinute: number;
   mcpApprovalTtlSeconds: number;
   sandboxEnabled: boolean;
   sandboxNamespace: string;
@@ -516,6 +518,7 @@ export function loadConfig(): CoordinatorConfig {
     mcpEnabled: booleanFromEnv(process.env.AGAT_MCP_ENABLED, true),
     mcpRefreshSeconds: Math.max(10, integerFromEnv(process.env.AGAT_MCP_REFRESH_SECONDS, 30)),
     mcpRequestTimeoutSeconds: Math.max(1, Math.min(300, integerFromEnv(process.env.AGAT_MCP_REQUEST_TIMEOUT_SECONDS, 60))),
+    mcpToolStartsPerMinute: mcpStartLimit(process.env.AGAT_MCP_TOOL_STARTS_PER_MINUTE),
     mcpMaxResponseBytes: Math.max(65_536, integerFromEnv(process.env.AGAT_MCP_MAX_RESPONSE_BYTES, 4_194_304)),
     mcpApprovalTtlSeconds: Math.max(30, Math.min(86_400, integerFromEnv(process.env.AGAT_MCP_APPROVAL_TTL_SECONDS, 600))),
     sandboxEnabled: booleanFromEnv(process.env.AGAT_SANDBOX_ENABLED, false),

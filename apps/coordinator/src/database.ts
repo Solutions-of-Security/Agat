@@ -42,6 +42,7 @@ import { ProcessIntentInspector } from "./process-intent-inspector.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
 import type { TeamTerms } from "./team-delegation.js";
 import type { SyncDatabase } from "./sync-database.js";
+import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit, mcpStartWindow } from "./mcp-start-limit.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
   unavailableDecision, validateDecisionShadowResult, type DecisionShadowLease,
@@ -174,6 +175,7 @@ import type {
   ToolLoopAgentRuntimeConfig,
   CreateCredentialInput,
   UpdateCredentialInput,
+  CredentialRevision,
   CredentialScope,
   CreateAgentInput,
   CreateA2AEndpointInput,
@@ -1496,8 +1498,32 @@ function credentialScopeSummary(raw: unknown) {
 
 export class CredentialRevisionConflict extends Error {
   constructor() {
-    super("Реквизиты изменились. Откройте текущие настройки перед заменой ключа.");
+    super("Реквизиты изменились. Откройте текущие настройки перед изменением ключа.");
   }
+}
+
+function processCredentialIds(graph: ProcessGraph): string[] {
+  return [...new Set(graph.nodes.flatMap(({ config }) => [config.credentialId, config.compensation?.credentialId])
+    .filter((id): id is string => !!id))];
+}
+
+function usesProcessCredential(raw: unknown, id: string): boolean {
+  try {
+    if (typeof raw === "string") return processCredentialIds(parseStrictJsonText(raw) as ProcessGraph).includes(id);
+  } catch {
+    // A broken graph is not proof that the credential is unused.
+  }
+  throw new Error("Не удалось проверить связи реквизитов. Проверьте сохранённые графы процессов.");
+}
+
+function checkCredentialRevision(expected: CredentialRevision, existing: Row): CredentialScope | null {
+  const current = storedCredentialScope(existing.scope_json);
+  // A damaged scope may appear without a change to the row timestamp.
+  if ((expected.expectedUpdatedAt !== undefined && expected.expectedUpdatedAt !== existing.updated_at)
+    || (expected.expectedInvalidScope !== undefined && expected.expectedInvalidScope !== !current)) {
+    throw new CredentialRevisionConflict();
+  }
+  return current;
 }
 
 function normalizeCredentialInput(input: CreateCredentialInput, currentScope?: CredentialScope): {
@@ -1537,6 +1563,7 @@ export interface StoreOptions {
   knowledgeSearchMaxCandidates?: number;
   artifactsDir?: string;
   credentialsKey?: string;
+  mcpToolStartsPerMinute?: number;
   modelCredentialsKey?: string;
   modelEndpoints?: string[];
   modelA2APolicy?: import("./a2a-transport.js").A2AOutboundPolicy;
@@ -1654,6 +1681,7 @@ export class AgatStore {
   private readonly intents: ProcessIntentJournal;
   private readonly checkpoints: StageCheckpoints;
   private readonly credentialsKey: string;
+  private readonly mcpToolStartsPerMinute: number;
   private readonly temporalProcesses: boolean;
   private readonly edgeChallengeTtlSeconds: number;
   private readonly telemetry: CoordinatorTelemetry;
@@ -1700,6 +1728,7 @@ export class AgatStore {
 
   constructor(dbPath: string, options: StoreOptions = {}) {
     this.knowledgeSearchMaxCandidates = normalizeKnowledgeSearchMaxCandidates(options.knowledgeSearchMaxCandidates);
+    this.mcpToolStartsPerMinute = mcpStartLimit(options.mcpToolStartsPerMinute);
     this.stateStoreDriver = options.stateStoreDriver ?? "sqlite";
     if (this.stateStoreDriver === "postgresql" && (!options.postgres?.systemUrl || !options.postgres.tenantUrl)) {
       throw new Error("PostgreSQL state store требует system и tenant URL");
@@ -5603,12 +5632,7 @@ export class AgatStore {
       const existing = this.db.prepare("SELECT id, scope_json, type, secret_blob, updated_at FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
         .get(id, project) as Row | undefined;
       if (!existing) return null;
-      const currentScope = storedCredentialScope(existing.scope_json);
-      // A damaged scope may appear without a change to the row timestamp.
-      if ((input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== existing.updated_at)
-        || (input.expectedInvalidScope !== undefined && input.expectedInvalidScope !== !currentScope)) {
-        throw new CredentialRevisionConflict();
-      }
+      const currentScope = checkCredentialRevision(input, existing);
       if (!currentScope) {
         if (input.expectedUpdatedAt === undefined) throw new CredentialRevisionConflict();
         const scope = input.scope;
@@ -5676,29 +5700,26 @@ export class AgatStore {
     });
   }
 
-  deleteCredential(id: string, projectId = "default"): boolean {
+  deleteCredential(id: string, projectId = "default", expected: CredentialRevision = {}): boolean {
     const project = this.requireProject(projectId);
-    return this.credentialWrite(() => this.removeCredential(id, project));
+    return this.credentialWrite(() => this.removeCredential(id, project, expected));
   }
 
-  private removeCredential(id: string, project: string): boolean {
+  private removeCredential(id: string, project: string, expected: CredentialRevision): boolean {
     const lockClause = this.stateStoreDriver === "postgresql" ? " FOR UPDATE" : "";
-    if (!this.db.prepare("SELECT id FROM credentials WHERE id = ? AND project_id = ?" + lockClause).get(id, project)) return false;
+    const existing = this.db.prepare("SELECT updated_at, scope_json FROM credentials WHERE id = ? AND project_id = ?" + lockClause)
+      .get(id, project) as Row | undefined;
+    if (!existing) return false;
+    checkCredentialRevision(expected, existing);
     const mcpReference = this.db.prepare("SELECT name FROM mcp_servers WHERE credential_id = ? AND project_id = ? LIMIT 1")
       .get(id, project) as Row | undefined;
     if (mcpReference) throw new Error(`Credentials используются MCP-сервером «${String(mcpReference.name)}»`);
-    const used = this.db
-      .prepare("SELECT id, name, draft_graph_json FROM processes WHERE project_id = ?")
-      .all(project) as Row[];
-    const references = used.filter((row) => parseJson<ProcessGraph>(row.draft_graph_json, { nodes: [], edges: [] })
-      .nodes.some((node) => node.config.credentialId === id));
-    if (references.length > 0) {
-      throw new Error(`Credentials используются в процессе «${String(references[0]!.name)}»`);
-    }
+    const draft = (this.db.prepare("SELECT name, draft_graph_json FROM processes WHERE project_id = ?")
+      .all(project) as Row[]).find(row => usesProcessCredential(row.draft_graph_json, id));
+    if (draft) throw new Error(`Credentials используются в процессе «${String(draft.name)}»`);
     const publishedReference = (this.db
       .prepare("SELECT pv.process_id, p.name, pv.graph_json FROM process_versions pv JOIN processes p ON p.id = pv.process_id WHERE p.project_id = ?")
-      .all(project) as Row[]).find((row) => parseJson<ProcessGraph>(row.graph_json, { nodes: [], edges: [] })
-      .nodes.some((node) => node.config.credentialId === id));
+      .all(project) as Row[]).find(row => usesProcessCredential(row.graph_json, id));
     if (publishedReference) {
       throw new Error(`Credentials используются в опубликованной версии процесса «${String(publishedReference.name)}»`);
     }
@@ -6094,7 +6115,9 @@ export class AgatStore {
         trustAnnotations,
         allowInsecureHttp: Number(row.allow_insecure_http) === 1,
         protocolVersion: row.protocol_version,
-        connector,
+        connector: connector ? { ...connector, rateLimit: {
+          scope: "project-server", windowSeconds: 60, starts: this.mcpToolStartsPerMinute,
+        } } : null,
         defaultPolicy,
         catalogTtlSeconds: Math.max(30, Math.trunc(Number(row.catalog_ttl_ms) / 1_000)),
         catalogScope: row.catalog_scope,
@@ -6744,11 +6767,21 @@ export class AgatStore {
     return null;
   }
 
+  private lockMcpServerForCall(resolved: ResolvedMcpLeaseTool, start: boolean): boolean {
+    if (this.db.dialect !== "postgresql") return true;
+    // A waiting request must not reserve a start. Serialize actual admissions
+    // only, then read the committed timestamps in the next statement.
+    const lock = start ? " FOR NO KEY UPDATE" : " FOR SHARE";
+    return !!this.db.prepare(`SELECT id FROM mcp_servers
+      WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ?` + lock)
+      .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "");
+  }
+
   beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
     executionTtlSeconds: number;
   }): McpApprovalResult | null {
-    return this.transaction(() => {
+    return this.guardedWrite(() => {
       // Serialize retries for this lease across replicas. The lock is released
       // before contacting the tool. Only the transaction inserting a call can claim it.
       const stage = this.activeMcpStage(input.nodeId, input.leaseId, true);
@@ -6780,26 +6813,32 @@ export class AgatStore {
       const { resolved } = candidate;
       // Serialize the first use with deletion across replicas. If deletion
       // won, a lease that saw the old catalog must not create an orphan call.
-      if (this.db.dialect === "postgresql" && !this.db.prepare(`SELECT id FROM mcp_servers
-        WHERE id = ? AND project_id = ? AND enabled = 1 AND updated_at = ? FOR SHARE`)
-        .get(resolved.server.id, resolved.projectId, resolved.server.updatedAt ?? "")) return null;
+      const direct = resolved.decision.effect === "allow";
+      if (!this.lockMcpServerForCall(resolved, direct)) return null;
       if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
       // Inspect before any arguments, previews or approval events are persisted.
       requireMcpHttpArguments(resolved.server, input.arguments);
-      const status = resolved.decision.effect === "deny" ? "rejected"
+      const window = direct
+        ? mcpStartWindow(this.db, resolved.projectId, resolved.server.id, this.mcpToolStartsPerMinute) : null;
+      if (!(Date.parse(String(stage.lease_expires_at)) > Date.now())) return null;
+      const status = resolved.decision.effect === "deny" || window?.retryAfterSeconds ? "rejected"
         : resolved.decision.effect === "approval" ? "waiting_approval" : "executing";
       const traceparent = input.traceparent ?? resolved.traceparent;
       const call = this.insertMcpToolCall({
-        resolved, status, traceparent, clientCallId: input.clientCallId, arguments: input.arguments,
+        resolved, status, traceparent, window, clientCallId: input.clientCallId, arguments: input.arguments,
         ttlSeconds: status === "waiting_approval" ? input.approvalTtlSeconds : input.executionTtlSeconds,
       });
+      // The INSERT or its event can wait on another writer. An expired
+      // lease must leave neither an apparent execution nor a spent slot.
+      assertUnexpiredStageLease(stage);
       const execution = status === "executing"
         ? { ...resolved, callId: call.callId, arguments: input.arguments, traceparent } : null;
       return { call, execution };
-    });
+    }, "read_committed");
   }
 
   private insertMcpToolCall(input: {
+    window: ReturnType<typeof mcpStartWindow> | null;
     resolved: ResolvedMcpLeaseTool;
     clientCallId: string;
     arguments: Record<string, unknown>;
@@ -6811,7 +6850,13 @@ export class AgatStore {
     const timestamp = nowIso();
     const expiresAt = futureIso(input.ttlSeconds);
     const decision = input.resolved.decision;
-    const deniedError = input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
+    const retryAfterSeconds = input.window?.retryAfterSeconds ?? 0;
+    const limited = retryAfterSeconds > 0;
+    const startedAt = limited ? null : input.window?.startedAt ?? null;
+    if ((input.status === "executing") !== (startedAt !== null)) {
+      throw new Error("Состояние вызова MCP не соответствует допуску к запуску");
+    }
+    const deniedError = limited ? MCP_START_DENIED : input.status === "rejected" ? `Policy deny: ${decision.reason}` : null;
     this.db.prepare(`
       INSERT INTO mcp_tool_calls(
         id, project_id, run_id, stage_id, lease_id, node_id, client_call_id,
@@ -6853,7 +6898,7 @@ export class AgatStore {
       deniedError,
       expiresAt,
       timestamp,
-      input.status === "executing" ? timestamp : null,
+      startedAt,
       input.status === "rejected" ? timestamp : null,
       timestamp,
     );
@@ -6864,14 +6909,15 @@ export class AgatStore {
       input.resolved.stageId,
       input.resolved.nodeId,
       isDenied ? "error" : isApproval ? "warn" : "info",
-      isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
-      isDenied
+      limited ? "mcp.call.rate_limited" : isDenied ? "mcp.call.policy_denied" : isApproval ? "mcp.approval.requested" : "mcp.call.started",
+      limited ? MCP_START_DENIED : isDenied
         ? `MCP-инструмент ${input.resolved.publicName} запрещён policy`
         : isApproval
         ? `MCP-инструмент ${input.resolved.publicName} ожидает подтверждения`
         : `MCP-инструмент ${input.resolved.publicName} запущен`,
       {
         callId,
+        ...(limited ? { limit: this.mcpToolStartsPerMinute, retryAfterSeconds } : {}),
         ...(isApproval ? { expiresAt } : {}),
         serverId: input.resolved.server.id,
         transport: input.resolved.server.transport,
@@ -7017,7 +7063,7 @@ export class AgatStore {
     const actor = typeof actorInput === "string"
       ? { subject: actorInput, display: actorInput }
       : actorInput;
-    return this.transaction(() => {
+    return this.guardedWrite(() => {
       const row = this.pendingMcpApproval(callId, project);
       if (!row) return null;
       const current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
@@ -7117,11 +7163,17 @@ export class AgatStore {
         const pending = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ?").get(callId) as Row;
         return { call: this.finishMcpVote(row, pending, recordDecision), execution: null };
       }
+      if (!this.lockMcpServerForCall(resolved, true)) throw new ApprovalConflict("Настройки сервера MCP изменились");
+      const window = mcpStartWindow(this.db, project, resolved.server.id, this.mcpToolStartsPerMinute);
+      if (!this.mcpWindowsValidAt(row, nowIso())) throw new ApprovalConflict("Срок согласования или аренды MCP-вызова истёк");
+      // Roll back this last vote, including its audit. Earlier votes remain
+      // valid and the approver can decide again during the original window.
+      if (window.retryAfterSeconds) throw new McpStartLimitExceeded(window.retryAfterSeconds);
       const executionExpiresAt = futureIso(Math.max(1, Math.min(330, Math.trunc(executionTtlSeconds))));
       const claimed = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'executing', decision_actor = ?, decision_at = ?,
           started_at = ?, expires_at = ?, updated_at = ? WHERE id = ? AND status = 'waiting_approval'
-      `).run(actor.display.slice(0, 200), timestamp, timestamp, executionExpiresAt, timestamp, callId);
+      `).run(actor.display.slice(0, 200), timestamp, window.startedAt, executionExpiresAt, nowIso(), callId);
       if (Number(claimed.changes) !== 1) throw new ApprovalConflict("Состояние MCP-вызова изменилось");
       this.addEvent(resolved.runId, resolved.stageId, resolved.nodeId, "info", "mcp.approval.approved", `Разрешён вызов ${resolved.publicName}`, {
         callId,
@@ -7139,7 +7191,7 @@ export class AgatStore {
         traceparent: typeof row.traceparent === "string" ? row.traceparent : resolved.traceparent,
       };
       return { call: this.finishMcpVote(row, executing, recordDecision), execution };
-    });
+    }, "read_committed");
   }
 
   rejectMcpToolCall(
@@ -12003,8 +12055,31 @@ export class AgatStore {
     return row ? this.processDto(row) : null;
   }
 
+  private checkProcessCredentials(graph: ProcessGraph, project: string, publishing = false): void {
+    const ids = processCredentialIds(graph);
+    if (!ids.length) return;
+    // An in-flight deletion must either see the committed graph, or win
+    // before the graph binds the key. Lock all references in the same order.
+    const lock = this.stateStoreDriver === "postgresql" ? " FOR SHARE" : "";
+    const rows = this.db.prepare("SELECT id, scope_json FROM credentials WHERE project_id = ? AND id IN ("
+      + ids.map(() => "?").join(", ") + ") ORDER BY id" + lock).all(project, ...ids) as Row[];
+    const available = new Set(rows.filter(row => !publishing || storedCredentialScope(row.scope_json)?.kind === "project")
+      .map(row => String(row.id)));
+    for (const node of graph.nodes) {
+      const { credentialId, compensation } = node.config;
+      if (credentialId && !available.has(credentialId)) throw new Error(`Шаг ${node.name}: credentials не найдены`);
+      if (compensation?.credentialId && !available.has(compensation.credentialId)) {
+        throw new Error(`Шаг ${node.name}: compensation credentials не найдены`);
+      }
+    }
+  }
+
   createProcess(input: CreateProcessInput, projectId = "default"): Record<string, unknown> {
     const project = this.requireProject(projectId);
+    return this.guardedWrite(() => this.insertProcess(input, project));
+  }
+
+  private insertProcess(input: CreateProcessInput, project: string): Record<string, unknown> {
     const identity = normalizeProcessIdentity(input.name, input.description);
     const duplicate = this.db
       .prepare("SELECT id FROM processes WHERE name = ? COLLATE NOCASE AND project_id = ?")
@@ -12040,6 +12115,7 @@ export class AgatStore {
     const graph = (catalog || (!input.graph && input.templateId) ? normalizeProcessDraftGraph : normalizeProcessGraph)(
       sourceGraph ?? defaultProcessGraph(), this.knownAgentIds(project),
     );
+    this.checkProcessCredentials(graph, project);
     const processId = randomUUID();
     const timestamp = nowIso();
     this.db
@@ -12083,6 +12159,7 @@ export class AgatStore {
         .get(identity.name, processId, project) as Row | undefined;
       if (duplicate) throw new Error("Процесс с таким названием уже существует");
       const graph = normalizeProcessDraftGraph(input.graph, this.knownAgentIds(project));
+      this.checkProcessCredentials(graph, project);
       if (parseJson<ProcessGraph>(existing.draft_graph_json, { nodes: [], edges: [] }).dataPolicy && !graph.dataPolicy) throw new Error("Нельзя удалить политику данных из защищённого процесса");
       const timestamp = nowIso();
       this.db
@@ -12120,15 +12197,7 @@ export class AgatStore {
       let graph = normalizeProcessGraph(process.draft_graph_json
         ? parseJson<ProcessGraph>(process.draft_graph_json, defaultProcessGraph())
         : defaultProcessGraph(), this.knownAgentIds(project));
-      const knownCredentials = new Set(this.listCredentials(project)
-        .filter((credential) => (credential.scope as CredentialScope).kind === "project")
-        .map((credential) => String(credential.id)));
-      const missingCredential = graph.nodes.find((node) => node.config.credentialId && !knownCredentials.has(node.config.credentialId));
-      if (missingCredential) throw new Error(`Шаг ${missingCredential.name}: credentials не найдены`);
-      const missingCompensationCredential = graph.nodes.find((node) =>
-        node.config.compensation?.credentialId && !knownCredentials.has(node.config.compensation.credentialId)
-      );
-      if (missingCompensationCredential) throw new Error(`Шаг ${missingCompensationCredential.name}: compensation credentials не найдены`);
+      this.checkProcessCredentials(graph, project, true);
       graph = this.pinSubprocessVersions(processId, graph, project);
       const version = Number(process.published_version) + 1;
       const timestamp = nowIso();

@@ -3304,6 +3304,91 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("serializes credential deletion with draft creation and compensation changes across replicas", () => {
+    const project = "undo-key-" + randomUUID().slice(0, 8);
+    const credentialsKey = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-undo-key-"));
+    const open = (suffix: string) => new AgatStore(":postgresql:", { ...storeOptions(project + suffix, dir), credentialsKey });
+    const first = open("-a"), second = open("-b");
+    const prepare = first.db.prepare.bind(first.db);
+    try {
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const key = (name: string) => ({ name, type: "api_key" as const, data: { apiKey: "fixture" } });
+      const id = String(first.createCredential(key("Write"), project).id);
+      const before = first.createCredential(key("Undo"), project);
+      const undoId = String(before.id);
+      const position = { x: 0, y: 0 };
+      const graph = (reverse?: string) => {
+        const nodes = [
+          { id: "start", type: "start" as const, name: "Start", position, config: {} },
+          { id: "write", type: "http" as const, name: "Orders", position, config: {
+            method: "POST" as const, url: "https://orders.invalid", headers: {}, body: "{}", timeoutSeconds: 10, credentialId: id,
+            ...(reverse && { compensation: { method: "POST" as const, url: "https://orders.invalid/undo", headers: {},
+              body: "{}", timeoutSeconds: 10, credentialId: reverse } }),
+          } },
+          { id: "end", type: "end" as const, name: "End", position, config: {} },
+        ];
+        return { nodes, edges: nodes.slice(1).map(({ id }, n) => ({
+          id: "e" + n, source: nodes[n]!.id, target: id, branch: "default" as const,
+        })) };
+      };
+      const compete = (operation: () => unknown) => assert.throws(() => second.atomic(() => {
+        second.db.exec("SET LOCAL lock_timeout = '200ms'");
+        operation();
+      }), (error: unknown) => (error as { code?: string }).code === "55P03");
+      const name = "Orders";
+      let attachments = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("INSERT INTO processes(")) {
+          attachments++;
+          compete(() => second.deleteCredential(id, project));
+        }
+        return prepare(sql);
+      };
+      const processId = String(first.createProcess({ name, graph: graph() }, project).id);
+      first.db.prepare = prepare;
+      assert.equal(attachments, 1);
+      assert.throws(() => second.deleteCredential(id, project), /используются в процессе/);
+      first.updateCredential(undoId, { ...key("Undo"), data: { apiKey: "fixture-two" } }, project);
+      assert.throws(() => second.deleteCredential(undoId, project,
+        { expectedUpdatedAt: String(before.updatedAt) }), /изменились/);
+      first.db.prepare = sql => {
+        if (/UPDATE processes\s+SET name/.test(sql)) {
+          attachments++;
+          compete(() => second.deleteCredential(undoId, project));
+        }
+        return prepare(sql);
+      };
+      assert.ok(first.updateProcess(processId, { name, graph: graph(undoId) }, project));
+      first.db.prepare = prepare;
+      assert.equal(attachments, 2);
+      assert.throws(() => second.deleteCredential(undoId, project), /используются в процессе/);
+      first.publishProcess(processId, project);
+      first.updateProcess(processId, { name, graph: graph() }, project);
+      assert.throws(() => second.deleteCredential(undoId, project), /опубликованной версии/);
+      const removed = String(first.createCredential(key("Replacement"), project).id);
+      const bind = () => second.updateProcess(processId, { name, graph: graph(removed) }, project);
+      let attempts = 0;
+      first.db.prepare = sql => {
+        if (sql.includes("DELETE FROM credentials WHERE id")) {
+          attempts++;
+          compete(bind);
+        }
+        return prepare(sql);
+      };
+      assert.equal(first.deleteCredential(removed, project), true);
+      assert.equal(attempts, 1);
+      assert.throws(bind, /compensation credentials/);
+      assert.ok(second.publishProcess(processId, project));
+    } finally {
+      first.db.prepare = prepare;
+      first.close();
+      second.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("holds the credential through MCP binding, re-binding and the last deletion check", () => {
     const project = "cred-lock-" + randomUUID().slice(0, 8);
     const credentialsKey = randomUUID();
@@ -3576,6 +3661,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     const release = new Promise<void>(resolve => { finish = resolve; });
     const tools = [
       { name: "lookup", inputSchema: { type: "object" as const }, annotations: { readOnlyHint: true } },
+      { name: "review", inputSchema: { type: "object" as const }, annotations: { readOnlyHint: true } },
       { name: "archive", inputSchema: { type: "object" as const }, annotations: { destructiveHint: true } },
     ];
     const upstream = http.createServer(async (request, response) => {
@@ -3597,6 +3683,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     });
     let workerId: string | undefined;
     let runId: string | undefined;
+    const previous = owner.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(owner.getSetting("global_max_concurrency"));
+    const extraRuns: string[] = [];
     try {
       upstream.listen(0, "127.0.0.1");
       await once(upstream, "listening");
@@ -3616,6 +3705,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       for (const ttl of replicas) {
         children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(`${project}-${ttl}`, artifacts, {
           AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_APPROVAL_TTL_SECONDS: ttl,
+          AGAT_MCP_TOOL_STARTS_PER_MINUTE: "1",
         })));
       }
       const server = owner.createMcpServer({ name: project, namespace: "repeat",
@@ -3623,7 +3713,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       owner.saveMcpCatalog(String(server.id), normalizeCatalogTools("repeat", tools), 600_000, "private");
       const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
       const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
-        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+        maxConcurrency: 2, region: cellRegion, residencyDomain: cellResidencyDomain });
       workerId = worker.id;
       runId = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
       const lease = owner.leaseNext(worker.id)!;
@@ -3711,7 +3801,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           await locker.query("SELECT pg_stat_clear_snapshot()");
           const blocked = await locker.query(`SELECT pid FROM pg_stat_activity
             WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)) AND application_name=ANY($1::text[])
-            AND query LIKE '%FROM mcp_servers%' AND query LIKE '%FOR SHARE%'`, [applications]);
+            AND query LIKE '%FROM mcp_servers%' AND (query LIKE '%FOR SHARE%' OR query LIKE '%FOR NO KEY UPDATE%')`, [applications]);
           return blocked.rows.length === 1;
         }, "Admission did not wait for the server edit");
       };
@@ -3753,6 +3843,130 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal((await expired).status, 400);
       assert.deepEqual(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE lease_id = ?").all(waiting.leaseId), []);
       assert.equal(received.length, 1);
+
+      // Expire the old start and contend with distinct leases. Their stage
+      // locks do not overlap, so the server has to serialize these claims.
+      assert.ok(owner.cancelRun(runId, project));
+      runId = undefined;
+      owner.db.prepare("UPDATE mcp_tool_calls SET started_at=? WHERE id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), completed.data.callId);
+      owner.setMcpToolPolicy(String(server.id), "review", "approval", project);
+      owner.updateScheduler("parallel", 2);
+      const createLease = (name: string) => {
+        const run = owner.createRun({name, input: "Fixture", agentIds: [String(agent.id)], approvalRequired: false}, project);
+        extraRuns.push(run.id);
+        const next = owner.leaseNext(worker.id);
+        assert.ok(next, "each test run needs its own lease");
+        assert.equal(next.run.id, run.id);
+        return next.leaseId;
+      };
+      const leases = [createLease("first"), createLease("second")];
+      const contend = async <T>(start: () => Promise<T>, sessions = applications) => {
+        await locker.query(begin);
+        await locker.query("SELECT id FROM mcp_servers WHERE project_id=$1 AND id=$2 FOR UPDATE", [project,server.id]);
+        const requests = start();
+        try {
+          await eventually(async () => {
+            await locker.query("SELECT pg_stat_clear_snapshot()");
+            // The tenant connection cannot expose its query to the system
+            // role. Check its lock on the server table and the wait chain.
+            const blocked = await locker.query(`WITH RECURSIVE waiters(pid) AS (
+              SELECT pg_backend_pid()
+              UNION
+              SELECT a.pid FROM pg_stat_activity a JOIN waiters w ON w.pid=ANY(pg_blocking_pids(a.pid))
+              WHERE a.application_name=ANY($1::text[])
+            )
+            SELECT DISTINCT a.application_name FROM pg_stat_activity a
+              JOIN waiters USING(pid) JOIN pg_locks l USING(pid)
+            WHERE a.pid <> pg_backend_pid() AND l.relation='mcp_servers'::regclass
+              AND l.mode='RowShareLock' AND l.granted`, [sessions]);
+            return blocked.rows.length === 2;
+          }, "Both coordinators must be waiting for the same admission slot");
+        } finally { await locker.query("COMMIT"); }
+        return requests;
+      };
+      const results = await contend(() => Promise.all(
+        leases.map((id, index) => invoke(index, read, "race-" + index, { index }, id)),
+      ));
+      assert.deepEqual(results.map(r => r.data.status).sort(), ["completed", "rejected"]);
+      const denied = results.findIndex(r => r.data.status === "rejected");
+      const deniedCall = results[denied]!.data;
+      assert.match(deniedCall.error, /лимит запусков/);
+      assert.equal(owner.db.prepare("SELECT started_at FROM mcp_tool_calls WHERE id=?").get(deniedCall.callId)?.started_at, null);
+      assert.equal(received.length, 2);
+      const waitingCall = await invoke(denied, "repeat__review", "retry-vote", args, leases[denied]!);
+      assert.equal(waitingCall.data.status, "waiting_approval");
+      const callId = waitingCall.data.callId;
+      const vote = (id = callId) => fetch(`http://127.0.0.1:${children[1 - denied]!.port}/api/v1/mcp/tool-calls/${id}/decision`, {
+        method: "POST", signal: AbortSignal.timeout(15_000),
+        headers: { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project },
+        body: JSON.stringify({decision: "approve"}),
+      });
+      const limited = await vote();
+      const body = await limited.json();
+      assert.equal(limited.status, 429, JSON.stringify(body));
+      assert.equal(body.code, "MCP_START_LIMIT");
+      assert.ok(body.retryAfterSeconds > 0 && body.retryAfterSeconds <= 60);
+      assert.equal(limited.headers.get("retry-after"), String(body.retryAfterSeconds));
+      assert.equal(owner.db.prepare("SELECT call_id FROM mcp_tool_call_approvals WHERE call_id=?").all(callId).length, 0);
+      assert.equal(owner.db.prepare("SELECT expires_at FROM mcp_tool_calls WHERE id=?").get(callId)?.expires_at, waitingCall.data.expiresAt);
+      assert.equal(received.length, 2);
+      owner.db.prepare("UPDATE mcp_tool_calls SET started_at=? WHERE id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), results[1 - denied]!.data.callId);
+      const approved = await vote();
+      assert.equal(approved.status, 200);
+      assert.equal((await approved.json()).status, "completed");
+      assert.equal(received.length, 3);
+      owner.db.prepare("UPDATE mcp_tool_calls SET started_at=? WHERE id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), callId);
+
+      // A final vote and a direct call must contend for that same slot.
+      const another = await invoke(denied, "repeat__review", "vote-race", args, leases[denied]!);
+      assert.equal(another.data.status, "waiting_approval");
+      const mixedId = another.data.callId;
+      const [automatic, finalVote] = await contend(() => Promise.all([
+        invoke(denied, read, "direct-race", args, leases[1 - denied]!),
+        vote(mixedId),
+      ]), [applications[denied]!, `agat-${project}-${replicas[1 - denied]}-tenant`]);
+      const decision = await finalVote.json();
+      if (automatic.data.status === "completed") {
+        assert.equal(finalVote.status, 429);
+        assert.equal(decision.code, "MCP_START_LIMIT");
+        assert.equal(owner.getMcpToolCallForLease(worker.id, leases[denied]!, mixedId)?.approvalCount, 0);
+        owner.cancelMcpToolCallForLease(worker.id, leases[denied]!, mixedId);
+      } else {
+        assert.equal(automatic.data.status, "rejected");
+        assert.match(automatic.data.error, /лимит запусков/);
+        assert.equal(finalVote.status, 200);
+        assert.equal(decision.status, "completed");
+      }
+      assert.equal(received.length, 4);
+      owner.db.prepare("UPDATE mcp_tool_calls SET started_at=? WHERE id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), finalVote.ok ? mixedId : automatic.data.callId);
+
+      // The last event INSERT may block after the slot and call have been
+      // written. An expired lease must roll back both, leaving a usable slot.
+      const end = Date.now() + 3000;
+      assert.equal(Number(owner.db.prepare("UPDATE stages SET lease_expires_at=? WHERE lease_id=?")
+        .run(new Date(end).toISOString(), leases[denied]!).changes), 1);
+      await locker.query(begin);
+      await locker.query("LOCK TABLE events IN SHARE MODE");
+      const stalled = invoke(denied, read, "stalled", args, leases[denied]!);
+      try {
+        await eventually(async () => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const blocked = await locker.query(`SELECT pid FROM pg_stat_activity
+            WHERE application_name=$1 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+            AND query LIKE '%INSERT INTO events%'`, [applications[denied]]);
+          return blocked.rows.length === 1;
+        }, "The new call must be waiting to write its admission event");
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, end - Date.now() + 30)));
+      } finally { await locker.query("ROLLBACK"); }
+      assert.equal((await stalled).status, 400);
+      assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE project_id=? AND client_call_id='stalled'").get(project), undefined);
+      assert.equal(received.length, 4);
+      assert.equal((await invoke(1 - denied, read, "next", args, leases[1 - denied]!)).data.status, "completed");
+      assert.equal(received.length, 5);
     } finally {
       finish();
       await locker.end();
@@ -3760,6 +3974,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       upstream.closeAllConnections();
       upstream.close();
       try {
+        owner.updateScheduler(previous, max);
+        for (const id of extraRuns) owner.cancelRun(id, project);
         // The expired read lease is retryable. Do not leave its job for a later wildcard worker.
         if (runId) {
           assert.ok(owner.cancelRun(runId, project));

@@ -239,8 +239,7 @@ function ParametersTab({
           <label className="field">
             <span>Доступ к сервису</span>
             <select value={node.config.credentialId ?? ""} onChange={(event) => updateConfig({ ...node.config, credentialId: event.target.value || undefined })}>
-              <option value="">Без авторизации</option>
-              {credentials.filter((credential) => credential.scope.kind === "project").map((credential) => <option value={credential.id} key={credential.id}>{credential.name}</option>)}
+              <HttpCredentialOptions credentials={credentials} value={node.config.credentialId} />
             </select>
           </label>
           {onManageCredentials && <button className="process-inline-action" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Настроить доступ</button>}
@@ -301,13 +300,12 @@ function ParametersTab({
                 })} />
               </label>
               <label className="field">
-                <span>Доступ к сервису</span>
+                <span>Доступ для отмены</span>
                 <select value={node.config.compensation.credentialId ?? ""} onChange={(event) => updateConfig({
                   ...node.config,
                   compensation: { ...node.config.compensation!, credentialId: event.target.value || undefined },
                 })}>
-                  <option value="">Без авторизации</option>
-                  {credentials.filter((credential) => credential.scope.kind === "project").map((credential) => <option value={credential.id} key={credential.id}>{credential.name}</option>)}
+                  <HttpCredentialOptions credentials={credentials} value={node.config.compensation.credentialId} />
                 </select>
               </label>
               <CompensationHeadersEditor node={node} onChange={onChange} />
@@ -531,6 +529,19 @@ function ExpressionHelp() {
       <code>{"{{ json.field }}"}</code>
       <small>JavaScript не выполняется; доступны только безопасные пути.</small>
     </div>
+  );
+}
+
+function HttpCredentialOptions({ credentials, value }: { credentials: CredentialSummary[]; value?: string }) {
+  const available = credentials.filter(item => !item.invalidScope && item.scope.kind === "project");
+  return (
+    <>
+      {value && !available.some(item => item.id === value) && (
+        <option value={value} disabled>Реквизиты недоступны</option>
+      )}
+      <option value="">Без авторизации</option>
+      {available.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+    </>
   );
 }
 

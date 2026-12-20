@@ -967,10 +967,18 @@ export const api = {
     saveCredential("/credentials", payload, signal),
   updateCredential: (credentialId: string, payload: UpdatedCredential, signal: AbortSignal) =>
     saveCredential(`/credentials/${encodeURIComponent(credentialId)}`, payload, signal, credentialId),
-  deleteCredential: (credentialId: string, signal: AbortSignal) =>
-    authorizedFetch(`/credentials/${encodeURIComponent(credentialId)}`, {
-      method: "DELETE", signal, checkContext: connectionContext(signal), redirect: "error", attemptTimeoutMs: 15_000,
-    }, false).then(credentialResponse<void>),
+  deleteCredential: async (credential: CredentialSummary, signal: AbortSignal) => {
+    const checkContext = connectionContext(signal);
+    const query = new URLSearchParams({
+      expectedUpdatedAt: credential.updatedAt, expectedInvalidScope: String(!!credential.invalidScope),
+    });
+    const response = await authorizedFetch(`/credentials/${encodeURIComponent(credential.id)}?${query}`, {
+      method: "DELETE", signal, checkContext, redirect: "error", attemptTimeoutMs: 15_000,
+    }, false);
+    await credentialResponse<void>(response);
+    checkContext();
+    if (response.status !== 204) throw new Error("Не удалось подтвердить удаление реквизитов.");
+  },
   remoteWipeNode: (nodeId: string, reason: string) =>
     request<EdgeControlCommand>(`/nodes/${encodeURIComponent(nodeId)}/remote-wipe`, {
       method: "POST",
