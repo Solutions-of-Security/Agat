@@ -63,6 +63,26 @@ export class WorkerLauncherError extends Error {
   }
 }
 
+export class KubernetesApiError extends WorkerLauncherError {
+  private readonly missing?: { group: string; kind: string; name: string };
+
+  constructor(httpStatus: number, body: unknown) {
+    const status = body as { message?: unknown; kind?: unknown; reason?: unknown; code?: unknown;
+      details?: { group?: unknown; kind?: unknown; name?: unknown } } | null;
+    super(httpStatus === 403 ? 503 : 502, typeof status?.message === "string"
+      ? status.message : `Kubernetes API вернул HTTP ${httpStatus}`);
+    const details = status?.details;
+    if (httpStatus === 404 && status?.kind === "Status" && status.reason === "NotFound" && status.code === 404
+      && typeof details?.group === "string" && typeof details.kind === "string" && typeof details.name === "string") {
+      this.missing = { group: details.group, kind: details.kind, name: details.name };
+    }
+  }
+
+  isNotFound(group: string, kind: string, name: string): boolean {
+    return this.missing?.group === group && this.missing.kind === kind && this.missing.name === name;
+  }
+}
+
 interface LauncherOptions {
   namespace: string;
   workerImage: string;
@@ -369,10 +389,7 @@ export class InClusterKubernetesTransport implements KubernetesTransport {
             }
           }
           if (status < 200 || status >= 300) {
-            const message = parsed && typeof parsed === "object" && "message" in parsed
-              ? String((parsed as { message?: unknown }).message)
-              : `Kubernetes API вернул HTTP ${status}`;
-            reject(new WorkerLauncherError(status === 403 ? 503 : 502, message));
+            reject(new KubernetesApiError(status, parsed));
             return;
           }
           resolve(parsed as T);

@@ -23,7 +23,7 @@ import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { KubernetesSandboxExecutor, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
-import type { KubernetesTransport } from "../src/local-workers.js";
+import { KubernetesApiError, type KubernetesTransport } from "../src/local-workers.js";
 
 const stores: AgatStore[] = [];
 const temporaryFiles: string[] = [];
@@ -2740,12 +2740,19 @@ describe("MCP gateway and risk policy", () => {
         const requests: string[] = [];
         const revoke = () => store.updateMcpServer(id, { enabled: false });
         const api: KubernetesTransport = {
-          async request<T>(method: string, path: string): Promise<T> {
+          async request<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
             requests.push(method + " " + path);
             if (method === "POST" && path.endsWith("/networkpolicies") && when === "before") revoke();
             if (method === "POST" && path.endsWith("/jobs") && when === "submitted") revoke();
-            if (method === "GET" && path.includes("/jobs/")) return { status: { succeeded: 1 } } as T;
-            if (method === "GET" && path.includes("/pods?")) return { items: requests.some(r => r.startsWith("DELETE"))
+            if (method === "POST") return { metadata: { ...(body?.metadata as object), uid: path.split("/").at(-1) } } as T;
+            if (method === "GET" && path.includes("/jobs/")) {
+              const name = path.split("/").at(-1);
+              if (requests.some(r => r.startsWith("DELETE"))) {
+                throw new KubernetesApiError(404, { kind: "Status", code: 404, reason: "NotFound", details: { group: "batch", kind: "jobs", name } });
+              }
+              return { metadata: { name, namespace: "isolated", uid: "jobs" }, status: { succeeded: 1 } } as T;
+            }
+            if (method === "GET" && path.includes("/pods?")) return { kind: "PodList", metadata: { resourceVersion: "3" }, items: requests.some(r => r.startsWith("DELETE"))
               ? [] : [{ metadata: { name: "task" } }] } as T;
             if (method === "GET" && path.includes("/log?")) {
               if (when === "log") revoke();

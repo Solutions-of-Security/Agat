@@ -6,6 +6,7 @@ import { BlockList, isIP } from "node:net";
 import type { CoordinatorConfig } from "./config.js";
 import {
   InClusterKubernetesTransport,
+  KubernetesApiError,
   type KubernetesTransport,
 } from "./local-workers.js";
 import type {
@@ -382,7 +383,27 @@ export function buildSandboxJob(input: SandboxExecution, options: SandboxOptions
   };
 }
 
-interface JobStatus {
+interface ObjectIdentity {
+  metadata?: { uid?: string; name?: string; namespace?: string };
+}
+
+function confirmedUid(result: ObjectIdentity, namespace: string, name: string): string {
+  const metadata = result?.metadata;
+  if (metadata?.namespace !== namespace || metadata.name !== name || typeof metadata.uid !== "string" || !metadata.uid.trim()) {
+    throw new Error("Kubernetes не подтвердил идентификатор объекта sandbox");
+  }
+  return metadata.uid;
+}
+
+function deleteOptions(uid: string): JsonObject {
+  return { apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid } };
+}
+
+function jobAbsent(error: unknown, name: string): boolean {
+  return error instanceof KubernetesApiError && error.isNotFound("batch", "jobs", name);
+}
+
+interface JobStatus extends ObjectIdentity {
   status?: {
     succeeded?: number;
     failed?: number;
@@ -391,6 +412,8 @@ interface JobStatus {
 }
 
 interface PodList {
+  kind?: string;
+  metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number };
   items?: Array<{ metadata?: { name?: string } }>;
 }
 
@@ -413,6 +436,33 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     };
   }
 
+  private async stopJob(jobUrl: string, podsUrl: string, name: string, uid: string): Promise<boolean> {
+    // A successful foreground DELETE only starts deletion. A Pod count alone
+    // is also inconclusive while the Job can still create a replacement.
+    try {
+      await this.transport.request("DELETE", jobUrl, {
+        ...deleteOptions(uid), propagationPolicy: "Foreground", gracePeriodSeconds: 0,
+      });
+    } catch (error) {
+      if (!jobAbsent(error, name)) return false;
+    }
+    const deadline = Date.now() + 5_000;
+    for (let attempt = 0; attempt < 25 && Date.now() < deadline; attempt += 1) {
+      try {
+        const job = await this.transport.request<JobStatus>("GET", jobUrl);
+        if (confirmedUid(job, this.options.namespace, name) !== uid) return false;
+      } catch (error) {
+        if (!jobAbsent(error, name)) return false;
+        const pods = await this.transport.request<PodList>("GET", podsUrl);
+        if (pods?.kind !== "PodList" || !Array.isArray(pods.items) || typeof pods.metadata?.resourceVersion !== "string"
+          || !pods.metadata.resourceVersion || (pods.metadata.continue ?? "") !== "" || (pods.metadata.remainingItemCount ?? 0) !== 0) return false;
+        if (pods.items.length === 0) return true;
+      }
+      await this.wait(200);
+    }
+    return false;
+  }
+
   async execute(input: SandboxExecution): Promise<unknown> {
     if (!this.options.enabled) throw new Error("Изолированное выполнение tools выключено");
     if (input.transport === "container" && !this.options.networkPolicyEnforced) {
@@ -424,33 +474,32 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     const secretPath = `/api/v1/namespaces/${namespace}/secrets`;
     const networkPolicyPath = `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
     const jobPath = `/apis/batch/v1/namespaces/${namespace}/jobs`;
-    let secretMayExist = false;
-    let policyMayExist = false;
-    let jobMayExist = false;
-    let jobTerminal = false;
+    const jobUrl = `${jobPath}/${encodeURIComponent(name)}`;
+    const podsUrl = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
+    const create = async (path: string, spec: JsonObject) =>
+      confirmedUid(await this.transport.request<ObjectIdentity>("POST", path, spec), this.options.namespace, name);
+    let secretUid: string | undefined;
+    let policyUid: string | undefined;
+    let jobUid: string | undefined;
+    let submissionStarted = false;
     try {
-      const secret = buildSandboxSecret(input, this.options.namespace);
-      secretMayExist = true;
-      await this.transport.request("POST", secretPath, secret);
-      const networkPolicy = buildSandboxNetworkPolicy(input, this.options.namespace);
-      policyMayExist = true;
-      await this.transport.request("POST", networkPolicyPath, networkPolicy);
+      secretUid = await create(secretPath, buildSandboxSecret(input, this.options.namespace));
+      policyUid = await create(networkPolicyPath, buildSandboxNetworkPolicy(input, this.options.namespace));
       input.assertAllowed("before-submit");
       const jobSpec = buildSandboxJob(input, this.options);
-      jobMayExist = true;
-      await this.transport.request("POST", jobPath, jobSpec);
+      submissionStarted = true;
+      jobUid = await create(jobPath, jobSpec);
       const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
       let succeeded = false;
       while (Date.now() < deadline) {
         input.assertAllowed("submitted");
-        const job = await this.transport.request<JobStatus>("GET", `${jobPath}/${encodeURIComponent(name)}`);
+        const job = await this.transport.request<JobStatus>("GET", jobUrl);
+        if (confirmedUid(job, this.options.namespace, name) !== jobUid) throw new Error("Sandbox Job был заменён");
         if ((job.status?.succeeded ?? 0) > 0) {
-          jobTerminal = true;
           succeeded = true;
           break;
         }
         if ((job.status?.failed ?? 0) > 0) {
-          jobTerminal = true;
           const condition = job.status?.conditions?.find((entry) => entry.status === "True");
           throw new Error(`Sandbox Job завершился с ошибкой${condition?.reason ? `: ${condition.reason}` : ""}`);
         }
@@ -458,10 +507,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       }
       if (!succeeded) throw new Error("Sandbox Job не завершился в установленный срок");
       input.assertAllowed("submitted");
-      const pods = await this.transport.request<PodList>(
-        "GET",
-        `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`,
-      );
+      const pods = await this.transport.request<PodList>("GET", podsUrl);
       const podName = pods.items?.[0]?.metadata?.name;
       if (!podName) throw new Error("Sandbox Job завершён, но Pod не найден");
       const result = await this.transport.request<unknown>(
@@ -474,37 +520,14 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
       }
       return result;
     } finally {
-      let podTerminationConfirmed = !jobMayExist || jobTerminal;
-      if (jobMayExist) {
-        await this.transport.request("DELETE", `${jobPath}/${encodeURIComponent(name)}`, {
-          apiVersion: "v1",
-          kind: "DeleteOptions",
-          propagationPolicy: "Foreground",
-          gracePeriodSeconds: 0,
-        }).catch(() => undefined);
-        if (!podTerminationConfirmed) {
-          const podPath = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
-          for (let attempt = 0; attempt < 25; attempt += 1) {
-            let pods: PodList;
-            try {
-              pods = await this.transport.request<PodList>("GET", podPath);
-            } catch {
-              break;
-            }
-            if ((pods.items?.length ?? 0) === 0) {
-              podTerminationConfirmed = true;
-              break;
-            }
-            await this.wait(200);
-          }
-        }
+      // A lost POST response is not permission to delete by name. Keep
+      // the network boundary if submission or termination is uncertain.
+      const stopped = !submissionStarted || (!!jobUid && await this.stopJob(jobUrl, podsUrl, name, jobUid).catch(() => false));
+      if (secretUid) {
+        await this.transport.request("DELETE", `${secretPath}/${encodeURIComponent(name)}`, deleteOptions(secretUid)).catch(() => undefined);
       }
-      if (secretMayExist) {
-        await this.transport.request("DELETE", `${secretPath}/${encodeURIComponent(name)}`).catch(() => undefined);
-      }
-      // Never remove the egress boundary while an aborted Pod may still be alive.
-      if (policyMayExist && podTerminationConfirmed) {
-        await this.transport.request("DELETE", `${networkPolicyPath}/${encodeURIComponent(name)}`).catch(() => undefined);
+      if (policyUid && stopped) {
+        await this.transport.request("DELETE", `${networkPolicyPath}/${encodeURIComponent(name)}`, deleteOptions(policyUid)).catch(() => undefined);
       }
     }
   }
