@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
+import { activeProjectId, activeProjectRevision, localSessionRevision } from "../lib/auth";
+import { readChatReceipt, validHistoryVersion, type ChatMessage } from "../lib/chatTurns";
 import type { Agent } from "../types";
 import { Icon } from "./Icon";
 import "./chat-dialog.css";
 
 interface Conversation { id: string; agentId: string; bindingId: string | null; closed: boolean }
 interface History extends Conversation {
-  external: string | null; consentCode: string | null;
+  external: string | null; consentCode: string | null; historyVersion: string;
   turns: { id: string; runId: string; prompt: string; answer: string | null; status: string }[];
   deliveries: { eventId: string; status: string; type: string; attempts: number }[];
 }
@@ -28,9 +30,20 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const [bindingId, setBindingId] = useState("");
   const [callback, setCallback] = useState(false);
   const [consent, setConsent] = useState<string | null>(null);
-  const [history, setHistory] = useState<History>();
+  const [history, setHistory] = useState<History & { request: number }>();
   const [text, setText] = useState("");
-  const eventId = useRef<string | null>(null);
+  const [checkContext] = useState(() => {
+    const project = activeProjectId(), revision = activeProjectRevision(), session = localSessionRevision();
+    return () => {
+      if (project !== activeProjectId() || revision !== activeProjectRevision() || session !== localSessionRevision()) {
+        throw new DOMException("Проект или сеанс изменился. Откройте диалог заново.", "AbortError");
+      }
+    };
+  });
+  const [draftVersion, setDraftVersion] = useState<string | null>(null);
+  const [retry, setRetry] = useState<ChatMessage | null>(null);
+  const writing = useRef<AbortController | null>(null);
+  const [readError, setReadError] = useState("");
   const [resetTurn, setResetTurn] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -39,6 +52,11 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const current = history?.id === id ? history : undefined;
   const last = current?.turns.at(-1);
   const busy = !!last && ["queued", "running", "waiting_approval"].includes(last.status);
+  const ready = !!current && current.request === reload && !readError;
+  const versioned = validHistoryVersion(current?.historyVersion);
+  const changed = !!text.trim() && draftVersion !== current?.historyVersion;
+  const canSend = ready && versioned && !busy && !current.closed && !current.bindingId &&
+    !!text.trim() && !changed && !pending && !retry && (!current.external || (!!consent && consent === current.consentCode));
   const agentName = (agent: string) => agents.find(item => item.id === agent)?.name ?? agent;
 
   useEffect(() => {
@@ -46,15 +64,16 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     if (!modal.open) modal.showModal();
     const controller = new AbortController();
     const { signal } = controller;
-    void Promise.all([api.chat<Settings>("config", { signal }), api.chat<{ conversations: Conversation[] }>("conversations", { signal })])
+    void Promise.all([api.chat<Settings>("config", { signal, checkContext }), api.chat<{ conversations: Conversation[] }>("conversations", { signal, checkContext })])
       .then(([options, result]) => {
         if (signal.aborted) return;
+        checkContext();
         setSettings(options);
         setSessions(result.conversations);
         setId(result.conversations.find(session => !session.closed)?.id ?? "");
       }).catch(reason => { if (!signal.aborted) setError(failure(reason)); });
-    return () => controller.abort();
-  }, []);
+    return () => { controller.abort(); writing.current?.abort(); };
+  }, [checkContext]);
 
   useEffect(() => {
     if (!id) return;
@@ -62,63 +81,115 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     let timer: number | undefined;
     const load = async () => {
       try {
-        const result = await api.chat<History>(path, { signal: controller.signal });
+        const result = await api.chat<History>(path, { signal: controller.signal, checkContext, attemptTimeoutMs: 30_000 });
         if (controller.signal.aborted) return;
-        setHistory(result);
+        checkContext();
+        if (!result || result.id !== id || !Array.isArray(result.turns) || !Array.isArray(result.deliveries)) {
+          throw new Error("Не удалось проверить историю диалога.");
+        }
+        setHistory({ ...result, request: reload });
+        setReadError("");
         if (!result.closed && (result.bindingId || ["queued", "running", "waiting_approval"].includes(result.turns.at(-1)?.status ?? "")
           || result.deliveries.some(item => ["pending", "sending", "retry"].includes(item.status)))) {
           timer = window.setTimeout(() => void load(), 2000);
         }
-      } catch (reason) { if (!controller.signal.aborted) setError(failure(reason)); }
+      } catch (reason) { if (!controller.signal.aborted) setReadError(failure(reason)); }
     };
     void load();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [id, path, reload]);
+  }, [id, path, reload, checkContext]);
 
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [id, last?.id, last?.status]);
 
+  function clearDraft() {
+    setConsent(null);
+    setText("");
+    setDraftVersion(null);
+    setRetry(null);
+    setError("");
+  }
   function select(value: string) {
     setResetTurn(null);
     setId(value);
     setHistory(undefined);
-    setConsent(null);
-    setText("");
+    setReadError("");
+    clearDraft();
+  }
+  function refresh() {
+    setReadError("");
+    setReload(value => value + 1);
+  }
+  function beginWrite() {
+    if (writing.current || pending) return;
+    const operation = new AbortController();
+    writing.current = operation;
+    setPending(true);
     setError("");
-    eventId.current = null;
+    return { signal: operation.signal, checkContext };
+  }
+  function endWrite() {
+    writing.current = null;
+    setPending(false);
+  }
+  async function send(message: ChatMessage) {
+    const request = beginWrite();
+    if (!request) return;
+    try {
+      const response = await api.chatTurn(id, { ...request, body: JSON.stringify(message) });
+      await readChatReceipt(response, id, message.eventId);
+      checkContext();
+      clearDraft();
+      refresh();
+    } catch (reason) {
+      if (request.signal.aborted) return;
+      // Refusal of a retry says nothing about the original request.
+      if (!retry && reason instanceof ApiError && [400, 401, 403, 404, 409, 413, 422, 429].includes(reason.status)) {
+        setConsent(null);
+        setError(failure(reason));
+      } else {
+        setRetry(message);
+        if (reason instanceof ApiError && reason.status === 409) setError(failure(reason));
+      }
+      refresh();
+    } finally { endWrite(); }
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (pending || !settings || resetTurn === last?.id) return;
-    setPending(true); setError("");
+    if (!settings || pending || retry || resetTurn === last?.id) return;
+    if (id) {
+      if (canSend && current) await send({
+        eventId: crypto.randomUUID(), text, historyVersion: current.historyVersion, publicContextCode: consent,
+      });
+      return;
+    }
+    const request = beginWrite();
+    if (!request) return;
     try {
-      if (!id) {
-        const created = await api.chat<Conversation>("conversations", { method: "POST",
-          body: JSON.stringify({ agentId, bindingId: bindingId || undefined, callback: !bindingId && callback }) });
-        setSessions(previous => [created, ...previous]);
-        select(created.id);
-        setBindingId(""); setCallback(false);
-      } else if (!busy && text.trim() && current && !current.closed && !current.bindingId) {
-        eventId.current ??= crypto.randomUUID();
-        await api.chat(path + "/turns", { method: "POST", body: JSON.stringify({ eventId: eventId.current, text, publicContextCode: consent }) });
-        eventId.current = null;
-        setText(""); setConsent(null); setReload(value => value + 1);
-      }
-    } catch (reason) { setError(failure(reason)); }
-    finally { setPending(false); }
+      const created = await api.chat<Conversation>("conversations", { ...request, method: "POST",
+        body: JSON.stringify({ agentId, bindingId: bindingId || undefined, callback: !bindingId && callback }) });
+      checkContext();
+      setSessions(previous => [created, ...previous]);
+      select(created.id);
+      setBindingId(""); setCallback(false);
+    } catch (reason) { if (!request.signal.aborted) setError(failure(reason)); }
+    finally { endWrite(); }
   }
   async function update(operation: "cancel" | "close" | "reset") {
-    if (operation === "reset" && (!last || resetTurn !== last.id)) return;
+    if (retry || !ready || (operation === "reset" && (!last || resetTurn !== last.id))) return;
+    const request = beginWrite();
+    if (!request) return;
     setResetTurn(null);
-    setPending(true); setError("");
     try {
-      await api.chat(path + "/" + operation, { method: "POST", body: JSON.stringify({ turnId: last?.id }) });
-      if (operation === "reset") { setConsent(null); eventId.current = null; }
+      await api.chat(path + "/" + operation, { ...request, method: "POST", body: JSON.stringify({ turnId: last?.id }) });
+      checkContext();
+      if (operation === "reset" || operation === "close") setConsent(null);
       if (operation === "close") setSessions(old => old.map(item => item.id === id ? { ...item, closed: true } : item));
-      setReload(value => value + 1);
-    } catch (reason) { setError(failure(reason)); }
-    finally { setPending(false); }
+      refresh();
+    } catch (reason) {
+      if (!request.signal.aborted) { setError(failure(reason)); refresh(); }
+    } finally { endWrite(); }
   }
 
   return <dialog className="run-dialog chat-dialog" aria-labelledby="chat-title" ref={dialog} onCancel={onClose}>
@@ -128,7 +199,7 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть окно диалогов"><Icon name="close" /></button>
       </div>
       {sessions.length > 0 && <label className="field"><span>Диалог</span>
-        <select value={id} disabled={pending} onChange={event => select(event.target.value)}>
+        <select value={id} disabled={pending || Boolean(retry)} onChange={event => select(event.target.value)}>
           <option value="">Новый диалог</option>
           {sessions.map(session => <option key={session.id} value={session.id}>
             {agentName(session.agentId)} · {session.bindingId ? "Telegram" : "Агат"} · {session.id.slice(0, 6)}{session.closed ? " · закрыт" : ""}
@@ -164,12 +235,41 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
           <summary>Доставка · {states[current.deliveries[0]!.status]}</summary>
           {current.deliveries.slice(0, 8).map(item => <p key={item.eventId}>{item.eventId.slice(0, 8)} · {states[item.status]} · попыток {item.attempts}</p>)}
         </details>}
-        {!current.closed && !current.bindingId && <label className="field"><span>Сообщение</span>
+        {!current.closed && !current.bindingId && !versioned &&
+          <p role="alert" className="form-error">Обновите координатор, чтобы отправлять сообщения с проверкой истории.</p>}
+        {current.closed && !!text && <p role="status">Диалог закрыт. Скопируйте черновик перед выходом.</p>}
+        {!current.bindingId && (!current.closed || !!text) && <label className="field"><span>Сообщение</span>
           <textarea required maxLength={8192} rows={3} placeholder="Задайте вопрос агенту" value={text}
-            disabled={pending} onChange={event => { eventId.current = null; setConsent(null); setText(event.target.value); }} />
+            disabled={pending} readOnly={Boolean(retry) || current.closed || !versioned} onChange={event => {
+              if (retry || writing.current || current.closed || !versioned) return;
+              if (!text.trim()) setDraftVersion(current.historyVersion);
+              setConsent(null);
+              setText(event.target.value);
+            }} />
         </label>}
+        {retry ? <div className="chat-dialog__retry" role="group" aria-label="Проверка отправки">
+          <p role="status">Приём сообщения не подтверждён.</p>
+          <p>Проверьте историю. Повтор вернёт прежний запуск или отправит сообщение, если оно не дошло.
+            При закрытии окна черновик будет удалён.</p>
+          {retry.publicContextCode && <p>Повтор сохранит ваше согласие на передачу сообщения и истории внешней модели {current.external}.</p>}
+          <div className="chat-dialog__actions">
+            <button type="button" className="button button--secondary" disabled={pending} onClick={() => {
+              clearDraft(); refresh();
+            }}>Убрать черновик</button>
+            <button type="button" className="button button--primary" disabled={pending || !ready || current.closed || !versioned}
+              onClick={() => void send(retry)}>Повторить отправку</button>
+          </div>
+        </div> : <>
+        {!current.closed && !current.bindingId && changed && versioned &&
+          <div className="chat-dialog__retry">
+            <p role="status">Черновик сохранён. Проверьте обновлённую историю перед отправкой.</p>
+            <button type="button" className="button button--secondary" disabled={pending || !ready || busy} onClick={() => {
+              setConsent(null); setDraftVersion(current.historyVersion); setError("");
+            }}>Использовать текущую историю</button>
+          </div>}
         {current.external && !current.bindingId && !current.closed && <label>
-          <input type="checkbox" checked={Boolean(consent && consent === current.consentCode)}
+          <input type="checkbox" disabled={pending || !ready || changed || !versioned || !text.trim()}
+            checked={Boolean(!changed && consent && consent === current.consentCode)}
             onChange={event => setConsent(event.target.checked ? current.consentCode : null)} />
           {" "}Разрешаю передать публичное сообщение и историю внешней модели {current.external}.
         </label>}
@@ -177,18 +277,23 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
           <p>Очистить историю этого диалога? Запуски сохранятся в проекте.</p>
           <div className="chat-dialog__actions">
             <button type="button" className="button button--secondary" onClick={()=>setResetTurn(null)}>Сохранить историю</button>
-            <button type="button" className="button button--primary" onClick={()=>void update("reset")}>Подтвердить очистку</button>
+            <button type="button" className="button button--primary" disabled={pending || !ready} onClick={()=>void update("reset")}>Подтвердить очистку</button>
           </div>
         </div> : !current.closed && <div className="chat-dialog__actions">
-          {busy ? <button type="button" className="button button--secondary" disabled={pending}
+          {busy ? <button type="button" className="button button--secondary" disabled={pending || !ready}
             onClick={() => void update("cancel")}>Отменить запуск</button> : <>
-            <button type="button" className="button button--secondary" disabled={pending} onClick={() => void update("close")}>Завершить диалог</button>
-            {last && <button type="button" className="button button--secondary" disabled={pending} onClick={() => setResetTurn(last.id)}>Очистить историю</button>}
+            <button type="button" className="button button--secondary" disabled={pending || !ready} onClick={() => void update("close")}>Завершить диалог</button>
+            {last && <button type="button" className="button button--secondary" disabled={pending || !ready} onClick={() => setResetTurn(last.id)}>Очистить историю</button>}
           </>}
-          {!current.bindingId && <button className="button button--primary" disabled={pending || !text.trim() || busy || Boolean(current.external && (!consent || consent !== current.consentCode))}>Отправить</button>}
+          {!current.bindingId && <button className="button button--primary" disabled={!canSend}>Отправить</button>}
         </div>}
+        </>}
       </>}
-      {!error && (!settings || id && !current) && <p role="status">Загружаем диалог…</p>}
+      {readError && <div className="chat-dialog__retry">
+        <p role="alert">{readError}</p>
+        <button type="button" className="button button--secondary" disabled={pending} onClick={refresh}>Обновить историю</button>
+      </div>}
+      {!error && !readError && (!settings || id && !current) && <p role="status">Загружаем диалог…</p>}
       {error && <p role="alert" className="form-error">{error}</p>}
     </form>
   </dialog>;
