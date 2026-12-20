@@ -15,6 +15,7 @@ import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 
 import pg from "pg";
+import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { ProcessIntentJournal, type IntentReceipt } from "../src/process-intent-journal.js";
 import type { LeasePayload } from "../src/types.js";
 import { recovery, setupIntent } from "./helpers/intent.js";
@@ -969,6 +970,46 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(f.first.db.prepare("SELECT id FROM events WHERE stage_id = ? AND type = 'stage.checkpoint'").get(stage.id), undefined);
       } finally { await f.close(); }
     });
+  });
+
+  it("drops cancellation spans on PostgreSQL rollback and exposes only committed status to observers", async t => {
+    const id = "span-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-span-pg-"));
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+    const first = new AgatStore(":postgresql:", { ...storeOptions(id + "-a", dir), telemetry });
+    let reader: AgatStore | undefined, nodeId: string | undefined, runId: string | undefined;
+    try {
+      const second = reader = store(id + "-b", dir);
+      const f = setupIntent(first, "plain", id);
+      nodeId = f.node.id;
+      runId = f.runId;
+      const lease = f.claim();
+      const observed: unknown[] = [];
+      const observe = () => observed.push(second.db.prepare("SELECT status FROM runs WHERE id = ?").get(f.runId)?.status);
+      const stages = t.mock.method(telemetry, "endStage", observe);
+      const runs = t.mock.method(telemetry, "endRun", observe);
+      assert.throws(() => first.atomic(() => {
+        assert.equal(first.cancelRun(f.runId), true);
+        assert.throws(() => first.db.prepare("SELECT 1 / 0 AS x").get(), { code: "22012" });
+      }), { code: "AGAT_COMMIT_ROLLED_BACK" });
+      first.atomic(() => {});
+      assert.equal(stages.mock.callCount(), 0);
+      assert.equal(runs.mock.callCount(), 0);
+      assert.equal(second.db.prepare("SELECT lease_id FROM stages WHERE id = ?").get(lease.stage.id)?.lease_id, lease.leaseId);
+      first.atomic(() => {
+        assert.equal(first.cancelRun(f.runId), true);
+        assert.equal(stages.mock.callCount(), 0);
+        assert.equal(runs.mock.callCount(), 0);
+      });
+      assert.equal(stages.mock.callCount(), 1);
+      assert.equal(runs.mock.callCount(), 1);
+      assert.deepEqual(observed, ["cancelled", "cancelled"]);
+    } finally {
+      await releaseResources(
+        () => runId && first.db.prepare("DELETE FROM runs WHERE id = ?").run(runId),
+        () => nodeId && first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(nodeId),
+        () => reader?.close(), () => first.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
   });
 
   it("rechecks a concurrent pause after a candidate snapshot with repeatable read as the role default", async () => {

@@ -390,6 +390,16 @@ test("terminal lease expiry wakes the process only after the outer commit and ne
     notices.push([id, store.getRun(lease.run.id)?.status, store.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'stage.failed'").get()?.n]);
     store.db.exec("COMMIT");
   });
+  const aborted = new Error("rollback snapshot");
+  assert.throws(() => store.connectionRead(() => {
+    store.getOverview();
+    assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "failed");
+    assert.deepEqual(notices, []);
+    throw aborted;
+  }), error => error === aborted);
+  store.atomic(() => {});
+  assert.deepEqual(notices, []);
+  assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "running");
   store.db.exec(`CREATE TRIGGER interrupt_expiry BEFORE INSERT ON events WHEN NEW.type = 'stage.failed'
     BEGIN SELECT RAISE(ABORT, 'interrupt expiry'); END`);
   assert.throws(() => claim(b.id), /interrupt expiry/);
