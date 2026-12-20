@@ -1388,7 +1388,7 @@ export function createCoordinatorServer(
           : pathname === "/api/v1/chat/telegram/register" ? ADMIN_ROLES : EXECUTE_ROLES;
         const auth = await authorize(request, config, identityProvider, roles, true);
         let input: unknown;
-        if (request.method === "POST") input = await readJson(request, 64 * 1024);
+        if (request.method === "POST") input = await readJson(request, 64 * 1024, true);
         if (request.method === "DELETE") {
           const turns = url.searchParams.getAll("turnId");
           if (turns.length > 1 || turns.length !== url.searchParams.size ||

@@ -19,6 +19,16 @@ type Session = {
 type Turn = { id: string; run: string; prompt: string; status: string; answer: string | null };
 type Outgoing = { id: string; session: string; body: string; text: string | null; attempts: number };
 type Claimed = Outgoing & { attemptId: string };
+type DeliveryState = {
+  eventId: string; status: string; attempts: number; replays: number; due: number; attemptId: string | null;
+};
+const deliveryFields = "id AS eventId, status, attempts, replays, due, attempt_id AS attemptId";
+
+function deliveryVersion(sessionId: string, row: DeliveryState) {
+  return digest(JSON.stringify([
+    sessionId, row.eventId, row.status, row.attemptId, row.attempts, row.replays, row.due,
+  ]));
+}
 const DAY = 86400_000;
 const RETENTION = 30 * DAY;
 const MAX_ATTEMPTS = 5;
@@ -102,7 +112,7 @@ export class ChatService {
           seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
           session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
           body TEXT NOT NULL, text TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-          created INTEGER NOT NULL, due INTEGER NOT NULL, attempt_id TEXT
+          created INTEGER NOT NULL, due INTEGER NOT NULL, attempt_id TEXT, replays INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_chat_outbox ON chat_outbox(status, due);
         CREATE INDEX IF NOT EXISTS idx_chat_order ON chat_outbox(session, seq);
@@ -121,7 +131,11 @@ export class ChatService {
         // readable via the session, project, prompt and turn checks below.
         this.db.exec("ALTER TABLE chat_inbox ADD COLUMN receipt_sha256 TEXT");
       }
-      if (!this.db.prepare("PRAGMA table_info(chat_outbox)").all().some(row => row.name === "attempt_id")) {
+      const outbox = this.db.prepare("PRAGMA table_info(chat_outbox)").all();
+      if (!outbox.some(row => row.name === "replays")) {
+        this.db.exec("ALTER TABLE chat_outbox ADD COLUMN replays INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!outbox.some(row => row.name === "attempt_id")) {
         // Legacy in-flight sends remain unresolved until their original deadline.
         this.db.exec("ALTER TABLE chat_outbox ADD COLUMN attempt_id TEXT");
       }
@@ -469,10 +483,14 @@ export class ChatService {
         const turns = this.db.prepare(`SELECT t.id, t.run AS runId, t.prompt, t.answer, r.status FROM chat_turns t
           JOIN runs r ON r.id = t.run AND r.project_id = ? WHERE t.session = ? ORDER BY t.seq DESC LIMIT 50`)
           .all(session.project, session.id).reverse();
-        const deliveries = this.db.prepare(`SELECT id AS eventId, status, attempts, created, due, body
-          FROM chat_outbox WHERE session = ? ORDER BY seq DESC LIMIT 100`).all(session.id).map(({ body, ...row }) => ({
-            ...row, type: JSON.parse(String(body)).type, ageSeconds: Math.max(0, Math.floor((this.clock() - Number(row.created)) / 1000)),
-          }));
+        const events = this.db.prepare(`SELECT ${deliveryFields}, created, body
+          FROM chat_outbox WHERE session = ? ORDER BY seq DESC LIMIT 100`).all(session.id) as
+          (DeliveryState & { created: number; body: string })[];
+        const deliveries = events.map(event => {
+          const { body, attemptId: _attemptId, ...row } = event;
+          return { ...row, deliveryVersion: deliveryVersion(session.id, event), type: JSON.parse(body).type,
+            ageSeconds: Math.max(0, Math.floor((this.clock() - row.created) / 1000)) };
+        });
         const { historyVersion, consentCode } = this.historyContext(session, this.latest(session));
         return { id: session.id, agentId: session.agent, bindingId: session.binding, closed: Boolean(session.closed),
           external: session.external, historyVersion, consentCode, turns, deliveries };
@@ -532,11 +550,28 @@ export class ChatService {
         case "replay": {
           this.enabled();
           const eventId = required(data.eventId);
+          const actorNow = this.auth.assertCurrent(actor, session.project, "run");
           this.validateTarget(session);
-          const replayed = this.db.prepare(`UPDATE chat_outbox SET status = 'pending', attempts = 0, attempt_id = NULL, due = ?
-            WHERE id = ? AND session = ? AND (status = 'dead-letter' OR (status = 'unknown' AND ? = 1))`)
-            .run(this.clock(), eventId, session.id, data.confirmNotDelivered === true ? 1 : 0);
-          if (!replayed.changes) throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
+          const prior = this.db.prepare(`SELECT ${deliveryFields} FROM chat_outbox WHERE id = ? AND session = ?`)
+            .get(eventId, session.id) as DeliveryState | undefined;
+          if (!prior || data.deliveryVersion !== deliveryVersion(session.id, prior)) {
+            throw new ChatError(409, "Обновите состояние уведомления перед повторной отправкой.");
+          }
+          if (prior.status !== "dead-letter" && !(prior.status === "unknown" && data.confirmNotDelivered === true)) {
+            throw new ChatError(409, "Повтор недоступен. Для unknown подтвердите отсутствие доставки.");
+          }
+          const replayed = this.db.prepare(`UPDATE chat_outbox SET status = 'pending', attempts = 0,
+            replays = replays + 1, attempt_id = NULL, due = ?
+            WHERE id = ? AND session = ? AND status = ? AND attempt_id IS ? AND replays = ?`)
+            .run(this.clock(), eventId, session.id, prior.status, prior.attemptId, prior.replays);
+          if (Number(replayed.changes) !== 1) throw new ChatError(409, "Повтор недоступен. Обновите состояние уведомления.");
+          withLocalIdentityScope(() => {
+            enterLocalIdentity(actorNow);
+            this.store.recordPlatformEvent("chat.delivery.replayed", "Запрошена повторная доставка уведомления", {
+              projectId: session.project, channel: session.binding ? "telegram" : "callback",
+              eventSha256: digest(eventId), priorStatus: prior.status, attempts: prior.attempts, replays: prior.replays + 1,
+            });
+          });
           return { eventId, status: "pending" };
         }
         default: throw new ChatError(404, "Неизвестное действие диалога");

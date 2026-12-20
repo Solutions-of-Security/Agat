@@ -68,7 +68,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
   };
   t.after(() => { chat.stop(); store.close(); rmSync(root, { recursive: true, force: true }); });
   return {
-    create, start, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
+    create, start, newStore, actor, agent, principal, binding, sent, worker, get store() { return store; }, get ids() { return ids; }, get chat() { return chat; },
     receive: (id: number, text: string) => {
       const body = update(id, text);
       body.message.date = Math.floor(now / 1000);
@@ -85,7 +85,7 @@ function fixture(t: TestContext, dispatch?: ChatSender, endpoints: string[] = []
     read: (url: string) => chat.request(actor, "GET", url) as Promise<{
       historyVersion: string;
       turns: { id: string; runId: string; prompt: string; status: string; answer: string | null }[];
-      deliveries: { eventId: string; type: string; status: string; attempts: number }[];
+      deliveries: { eventId: string; type: string; status: string; attempts: number; deliveryVersion: string; replays: number }[];
     }>,
   };
 }
@@ -856,6 +856,132 @@ test("a whole batch of failed reconciliations cannot starve later conversations"
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM chat_outbox").get()!.n, 102);
 });
 
+test("a manual replay is bound to one observed failure, authorized again and audited exactly once", async t => {
+  const f = fixture(t, async () => ({ status: "unknown" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "secret prompt");
+  await f.chat.pump();
+  const current = async () => (await f.read(url)).deliveries[0]!;
+  const audit = () => f.store.db.prepare("SELECT project_id, data_json FROM events WHERE type = 'chat.delivery.replayed'").all();
+  const submit = (payload: object, actor = f.actor) => f.chat.request(actor, "POST", url + "/replay", payload);
+  const first = await current();
+  const { eventId, deliveryVersion } = first;
+  const approval = { eventId, deliveryVersion, confirmNotDelivered: true };
+  await assert.rejects(submit({ eventId, confirmNotDelivered: true }), /обновите/i);
+  assert.match(deliveryVersion, /^[0-9a-f]{64}$/);
+  assert.equal(first.replays, 0);
+  assert.equal("attemptId" in first, false);
+  for (const value of [false, 1, "true", null, undefined]) {
+    await assert.rejects(submit({ ...approval, confirmNotDelivered: value }), /unknown/);
+  }
+  const key = f.ids.issueCredential(f.actor.subject, { roles: ["admin"], projectIds: ["alpha"], purpose: "api", application: "test",
+    label: "for chat", scopes: ["read", "run"], expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  const revoked = { ...f.ids.verify(key.token), projectId: "alpha" };
+  f.ids.revokeCredential(key.credential.id);
+  await assert.rejects(submit(approval, revoked), AuthenticationError);
+  await assert.rejects(submit(approval, { ...f.actor, projectId: "default" }), /не найден/);
+  assert.equal(audit().length, 0);
+  f.store.db.exec(`CREATE TRIGGER no_audit BEFORE INSERT ON events WHEN NEW.type = 'chat.delivery.replayed'
+    BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+  await assert.rejects(submit(approval), /audit unavailable/);
+  assert.equal((await current()).deliveryVersion, deliveryVersion);
+  f.store.db.exec("DROP TRIGGER no_audit");
+  f.restart();
+  const results = await Promise.allSettled([submit(approval), submit(approval)]);
+  assert.deepEqual(results.map(r => r.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal((await current()).status, "pending");
+  await f.chat.pump();
+  const second = await current();
+  assert.equal(second.eventId, eventId);
+  assert.equal(second.status, first.status);
+  assert.equal(second.attempts, first.attempts);
+  assert.notEqual(second.deliveryVersion, deliveryVersion);
+  assert.equal(second.replays, 1);
+  await assert.rejects(submit(approval), /обновите/i);
+  assert.equal(audit().length, 1);
+  const entry = audit()[0]!;
+  assert.equal(entry.project_id, "alpha");
+  const data = JSON.parse(String(entry.data_json));
+  assert.equal(data.identityActor.subject, f.actor.subject);
+  assert.equal(data.priorStatus, "unknown");
+  assert.equal(data.replays, 1);
+  assert.equal(data.channel, "telegram");
+  assert.match(data.eventSha256, /^[0-9a-f]{64}$/);
+  for (const value of [eventId, deliveryVersion, "secret prompt", token, f.principal.token]) {
+    assert.equal(String(entry.data_json).includes(value), false);
+  }
+  await submit({ ...approval, deliveryVersion: second.deliveryVersion });
+  assert.equal((await current()).replays, 2);
+  assert.equal(audit().length, 2);
+});
+
+test("two HTTP coordinators on independent SQLite connections admit just one replay of the same delivery", async t => {
+  const f = fixture(t, async () => ({ status: "unknown" }));
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  await f.chat.pump();
+  // Inspect admission only. Neither server should start a real background send.
+  t.mock.method(ChatService.prototype, "pump", async () => {});
+  const other = f.newStore();
+  const servers: http.Server[] = [];
+  try {
+    const addresses: string[] = [];
+    for (const db of [f.store, other]) {
+      const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+        deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, db);
+      servers.push(server);
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const address = server.address(); assert.ok(address && typeof address !== "string");
+      addresses.push(`http://127.0.0.1:${address.port}${url}`);
+    }
+    const headers = { authorization: "Bearer " + f.principal.token, "x-agat-project-id": "alpha", "content-type": "application/json" };
+    const response = await fetch(addresses[0]!, { headers });
+    assert.equal(response.status, 200);
+    const { eventId, deliveryVersion, status } = (await response.json()).deliveries[0];
+    assert.equal(status, "unknown");
+    const submit = (address: string) => fetch(address + "/replay", {
+      method: "POST", headers, body: JSON.stringify({ eventId, deliveryVersion, confirmNotDelivered: true }),
+    });
+    const replies = await Promise.all(addresses.map(submit));
+    assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409]);
+    assert.deepEqual(await replies.find(reply => reply.status === 200)!.json(), { eventId, status: "pending" });
+    assert.match((await replies.find(reply => reply.status === 409)!.json()).error, /обновите/i);
+    assert.equal((await submit(addresses[1]!)).status, 409);
+    for (const db of [f.store, other]) {
+      assert.equal(db.db.prepare("SELECT replays FROM chat_outbox WHERE id = ?").get(eventId)!.replays, 1);
+      assert.equal(db.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'chat.delivery.replayed'").get()!.n, 1);
+    }
+  } finally {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+    other.close();
+  }
+});
+
+test("a dead letter replay checks the callback and version even when no unknown confirmation is needed", async t => {
+  const f = fixture(t, async () => ({ status: "dead-letter" }));
+  const url = await f.create({ callback: true });
+  await f.chat.request(f.actor, "POST", url + "/turns", { eventId: "turn", text: "question" });
+  f.finish("private result");
+  await f.chat.pump();
+  const { eventId, deliveryVersion } = (await f.read(url)).deliveries[0]!;
+  const request = { eventId, deliveryVersion };
+  const changed = new ChatService(f.store, f.ids, { ...config, callback: { ...config.callback!, url: "https://example.org/other" } });
+  await assert.rejects(changed.request(f.actor, "POST", url + "/replay", request), /Подписка изменена/);
+  changed.stop();
+  const submit = () => f.chat.request(f.actor, "POST", url + "/replay", request);
+  await submit();
+  await f.chat.pump();
+  await assert.rejects(submit(), /обновите/i);
+  const result = await f.read(url);
+  assert.equal(result.turns[0]!.status, "completed");
+  assert.equal(result.deliveries[0]!.status, "dead-letter");
+  assert.equal(result.deliveries[0]!.replays, 1);
+  assert.deepEqual(f.sent.map(item => item.event.eventId), [eventId, eventId]);
+});
+
 test("Telegram retries explicit throttling only. A lost confirmation stays unknown until reconciliation", async t => {
   let n = 0;
   const f = fixture(t, async () => {
@@ -872,8 +998,9 @@ test("Telegram retries explicit throttling only. A lost confirmation stays unkno
   f.advance(1); await f.chat.pump(); assert.equal(n, 2);
   f.advance(600_000); await f.chat.pump(); assert.equal(n, 2);
   assert.equal((await f.read(url)).deliveries[0]?.status, "unknown");
-  await assert.rejects(f.chat.request(f.actor, "POST", url + "/replay", { eventId }), /unknown/);
-  await f.chat.request(f.actor, "POST", url + "/replay", { eventId, confirmNotDelivered: true });
+  const { deliveryVersion } = (await f.read(url)).deliveries[0]!;
+  await assert.rejects(f.chat.request(f.actor, "POST", url + "/replay", { eventId, deliveryVersion }), /unknown/);
+  await f.chat.request(f.actor, "POST", url + "/replay", { eventId, deliveryVersion, confirmNotDelivered: true });
   await f.chat.pump();
   assert.equal(n, 3);
   assert.equal(f.sent[2]!.event.eventId, eventId);
@@ -1174,6 +1301,11 @@ test("HTTP requires user scopes, a private webhook secret and Telegram owner opt
     assert.equal(opened.status, 200);
     const id = (await opened.json()).id;
     const endpoint = "conversations/" + id;
+    const ambiguous = await fetch(`http://127.0.0.1:${address.port}${base}${endpoint}/replay`, {
+      method: "POST", headers: { ...bearer, "content-type": "application/json", "x-agat-project-id": "alpha" },
+      body: '{"eventId":"receipt","confirmNotDelivered":false,"confirmNotDelivered":true}',
+    });
+    assert.equal(ambiguous.status, 400);
     const { historyVersion } = await (await api(endpoint, undefined, bearer)).json();
     assert.match(historyVersion, /^[a-f0-9]{64}$/);
     const submit = () => api(endpoint + "/turns", {eventId:"web", text:"test", historyVersion}, bearer);
@@ -1304,7 +1436,7 @@ test("a late sender cannot use or acknowledge the next manual attempt at the sam
   await peer.pump();
   const state = async () => (await f.read(url)).deliveries[0]!;
   assert.equal((await state()).status, "unknown");
-  await peer.request(f.actor, "POST", url + "/replay", { eventId, confirmNotDelivered: true });
+  await peer.request(f.actor, "POST", url + "/replay", { eventId, deliveryVersion: (await state()).deliveryVersion, confirmNotDelivered: true });
   const second = peer.pump();
   assert.equal(pending.length, 2);
   assert.deepEqual(f.sent[1], f.sent[0]);
@@ -1408,7 +1540,7 @@ test("an interrupted delivery is visible as unknown on reopen and is never sent 
   const f = fixture(t);
   const url = await f.create({ bindingId: f.binding.id });
   f.receive(1, "Delivery");
-  f.store.db.exec("ALTER TABLE chat_outbox DROP COLUMN attempt_id");
+  f.store.db.exec("ALTER TABLE chat_outbox DROP COLUMN attempt_id; ALTER TABLE chat_outbox DROP COLUMN replays");
   f.store.db.prepare("UPDATE chat_outbox SET status = 'sending', attempts = 1, due = created + 60000").run();
   f.restart();
   f.advance(59_999);
@@ -1419,7 +1551,10 @@ test("an interrupted delivery is visible as unknown on reopen and is never sent 
   assert.equal(f.sent.length, 0);
   const delivery = (await f.read(url)).deliveries[0]!;
   assert.equal(delivery.status, "unknown");
-  await f.chat.request(f.actor, "POST", url + "/replay", { eventId: delivery.eventId, confirmNotDelivered: true });
+  assert.equal(delivery.replays, 0);
+  await f.chat.request(f.actor, "POST", url + "/replay", {
+    eventId: delivery.eventId, deliveryVersion: delivery.deliveryVersion, confirmNotDelivered: true,
+  });
   await f.chat.pump();
   assert.deepEqual(f.sent.map(item => item.event.eventId), [delivery.eventId]);
   assert.equal((await f.read(url)).deliveries[0]?.status, "delivered");
