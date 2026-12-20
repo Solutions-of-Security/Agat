@@ -67,15 +67,22 @@ def main() -> None:
                 check = invoke("call", "verify", args)
                 assert check["snapshotSha256"] == version and check["snapshot"] == manifest
                 assert check["command"] == manifest["runner"]["command"]
+                assert check["workspaceBytes"] == preview["workspaceBytes"] and not check["invalidUtf8"]
                 assert check["passed"] and check["exitCode"] == 0 and check["stdout"] == "ok\n"
                 assert check["patch"] == preview["patch"] and check["patchSha256"] == sha(preview["patch"])
             for replacement in ["    return a", "    print('x' * 9000)\n    return a+b"]:
                 edit["text"] = "def add(a,b):\n" + replacement + "\n"
                 failed = invoke("call", "verify", args, failure=True)
                 assert not failed["passed"] and (failed["exitCode"] != 0 or failed["truncated"])
+                assert len(failed["stdout"].encode()) <= 8192 and len(failed["stderr"].encode()) <= 8192
+            for stream in ("stdout", "stderr"):
+                edit["text"] = f"import sys\ndef add(a,b):\n    sys.{stream}.buffer.write(b'\\xff')\n    return a+b\n"
+                invalid = invoke("call", "verify", args, failure=True)
+                assert not invalid["passed"] and invalid["exitCode"] == 0 and invalid["invalidUtf8"]
+                assert invalid[stream] == "" and not invalid["truncated"]
             assert (repo / "lib.py").read_text() == original
             print(json.dumps({"digest": digest, "patchSha256": check["patchSha256"],
-                              "verified": 3, "negative": 2, "sourceUnchanged": True}))
+                              "verified": 3, "negative": 4, "sourceUnchanged": True}))
         finally:
             subprocess.run(["docker", "image", "rm", name], check=True, stdout=subprocess.DEVNULL)
 

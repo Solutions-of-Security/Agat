@@ -179,11 +179,38 @@ class GitWorkspaceTest(unittest.TestCase):
             self.assertIn(b"duplicate key", result.stderr)
             self.assertNotIn(b"ignored private text", result.stderr)
 
+    def test_workspace_quota_applies_to_the_final_batch_before_running(self):
+        files = {"lib.py": "a\n", "other.py": "bbbb\n", "test.py": "assert True\n"}
+        data = dict(self.manifest, files=files, editable=["lib.py", "other.py"])
+        grow = {"path": "lib.py", "beforeSha256": workspace.sha("a\n"), "text": "aaaa\n"}
+        shrink = {"path": "other.py", "beforeSha256": workspace.sha("bbbb\n"), "text": "b\n"}
+        total = sum(len(text.encode()) for text in files.values())
+        with patch.object(workspace, "MAX_SNAPSHOT", total), patch.object(workspace, "run_test") as run:
+            version = workspace.manifest_hash(workspace.snapshot_manifest(data))
+            base = {"baseCommit": self.commit, "snapshotSha256": version}
+            for edits in ([grow, shrink], [shrink, grow]):
+                result = workspace.execute(data, "diff", {**base, "edits": edits})
+                self.assertEqual(result["workspaceBytes"], total)
+            wider = dict(grow, text="aaaя\n")
+            for action in ("diff", "verify"):
+                with self.assertRaisesRegex(ValueError, "edited workspace too large"):
+                    workspace.execute(data, action, {**base, "edits": [shrink, wider]})
+            run.assert_not_called()
+            self.assertEqual(files["lib.py"], "a\n")
+
+    def test_output_byte_limit_never_invents_replacement_characters(self):
+        prefix = b"a" * (workspace.MAX_OUTPUT - 1)
+        self.assertEqual(workspace.decode_output(prefix + b"x"), ((prefix + b"x").decode(), False))
+        self.assertEqual(workspace.decode_output(prefix + "я".encode()), (prefix.decode(), False))
+        self.assertEqual(workspace.decode_output(prefix + b"\xd1"), ("", True))
+        self.assertEqual(workspace.decode_output(b"\xff" * workspace.MAX_OUTPUT), ("", True))
+        self.assertEqual(workspace.decode_output("�".encode()), ("�", False))
+
     def test_snapshot_version_binds_sources_permissions_and_runner(self):
         fixture = dict(self.manifest, baseCommit="a" * 40)
         manifest = workspace.snapshot_manifest(fixture)
         self.assertEqual(workspace.manifest_hash(manifest),
-                         "eeb879498ae6d739b76d00213e849f635fb1a32b58d6cbf9887b625d7b7d3066")
+                         "31a112d5064afeb3cf3fae3168d3d9ae5e1db04079a3b9d94b76196c79668929")
         original = dict(self.manifest, files={**self.manifest["files"], "notes.txt": "read\n", "second.py": "pass\n"})
         listing = workspace.execute(original, "inspect", {"baseCommit": self.commit})
         version = listing["snapshotSha256"]

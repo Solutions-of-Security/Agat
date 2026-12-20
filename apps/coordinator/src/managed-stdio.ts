@@ -1,7 +1,7 @@
 import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 import { parseStrictJsonText } from "./strict-json.js";
-import { validWorkspaceSnapshot } from "./workspace-snapshot.js";
+import { matchesEditedSize, validWorkspaceSnapshot } from "./workspace-snapshot.js";
 import type { McpCatalogTool, McpSandboxProfile } from "./types.js";
 import type { McpExecutionCheck, SandboxExecutor } from "./sandbox.js";
 
@@ -122,7 +122,8 @@ export function checkedWorkspaceEvidence(result: unknown, args: unknown) {
     || !edits.every(edit => typeof edit?.text === "string" && typeof edit.path === "string"
       && Object.hasOwn(changes, edit.path) && typeof edit.beforeSha256 === "string" && /^[a-f0-9]{64}$/.test(edit.beforeSha256)
       && changes[edit.path]?.beforeSha256 === edit.beforeSha256
-      && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))) {
+      && changes[edit.path]?.afterSha256 === createHash("sha256").update(edit.text).digest("hex"))
+    || !matchesEditedSize(data, edits)) {
     throw new Error("Проверенный патч не соответствует предложенным правкам");
   }
   return data;
@@ -143,6 +144,7 @@ export function workspaceEvidence(result: unknown): Record<string, unknown> | nu
       typeof data.stdout !== "string" || typeof data.stderr !== "string" ||
       !Number.isInteger(data.exitCode) || typeof data.timedOut !== "boolean" || typeof data.truncated !== "boolean" ||
       typeof data.passed !== "boolean" || record.isError !== !data.passed ||
-      data.passed !== (data.exitCode === 0 && !data.timedOut && !data.truncated) || !validWorkspaceSnapshot(data)) return null;
+      data.passed !== (data.exitCode === 0 && !data.timedOut && !data.truncated && data.invalidUtf8 !== true)
+      || !validWorkspaceSnapshot(data)) return null;
   return data;
 }

@@ -1,6 +1,7 @@
 """Stateless Git workspace. Only the pinned container can execute the test command."""
 from __future__ import annotations
 
+import codecs
 import difflib
 import hashlib
 import io
@@ -24,6 +25,8 @@ MAX_FILES = 128
 # JSON escaping may consume six bytes per input byte, plus paths and metadata.
 MAX_MANIFEST = MAX_SNAPSHOT * 6 + 128 * 1024
 MAX_PATCH = 128 * 1024
+MAX_EDITS = 8
+MAX_EDIT_CHARACTERS = 65536
 PATH_PATTERN = r"^[A-Za-z0-9_][a-zA-Z0-9_./-]{0,239}$"
 
 
@@ -105,14 +108,18 @@ def load_snapshot(path: Path) -> dict:
 
 
 def runner_spec(test: str) -> dict:
-    return {"version": "agat.python-test.v1", "command": ["/usr/local/bin/python", "-B", "-s", "-S", test],
+    return {"version": "agat.python-test.v2", "encoding": "utf-8",
+            "command": ["/usr/local/bin/python", "-B", "-s", "-S", test],
             "cwd": ".", "environment": {"LANG": "C.UTF-8"}, "timeoutSeconds": TEST_TIMEOUT,
             "maxOutputBytes": MAX_OUTPUT}
 
 
 def snapshot_manifest(snapshot: dict) -> dict:
     validate_snapshot(snapshot)
-    return {"contract": "agat.git-snapshot.v1", "repository": snapshot["repository"],
+    return {"contract": "agat.git-snapshot.v2", "repository": snapshot["repository"],
+            "limits": {"maxSnapshotBytes": MAX_SNAPSHOT, "maxFileBytes": MAX_FILE, "maxPatchBytes": MAX_PATCH,
+                       "maxFiles": MAX_FILES, "maxEdits": MAX_EDITS, "maxEditCharacters": MAX_EDIT_CHARACTERS},
+            "fileBytes": {path: len(text.encode("utf-8")) for path, text in snapshot["files"].items()},
             "baseCommit": snapshot["baseCommit"], "editable": sorted(snapshot["editable"]),
             "files": {path: sha(text) for path, text in snapshot["files"].items()},
             "runner": runner_spec(snapshot["test"])}
@@ -127,10 +134,10 @@ def catalog(snapshot: dict) -> list[dict]:
     version = manifest_hash(snapshot_manifest(snapshot))
     commit = snapshot["baseCommit"]
     path = {"type": "string", "pattern": PATH_PATTERN}
-    changes = {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+    changes = {"type": "array", "minItems": 1, "maxItems": MAX_EDITS, "items": {
         "type": "object", "additionalProperties": False,
         "properties": {"path": path, "beforeSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-                       "text": {"type": "string", "minLength": 1, "maxLength": 65536}},
+                       "text": {"type": "string", "minLength": 1, "maxLength": MAX_EDIT_CHARACTERS}},
         "required": ["path", "beforeSha256", "text"],
     }}
     tools = []
@@ -160,6 +167,15 @@ def limit_test() -> None:
         _, hard = resource.getrlimit(key)
         value = min(limit, hard) if hard != resource.RLIM_INFINITY else limit
         resource.setrlimit(key, (value, value))
+
+
+def decode_output(raw: bytes) -> tuple[str, bool]:
+    # A byte limit can bisect a valid character. Omit that suffix only if more output exists.
+    # Malformed data within the returned prefix is not a successful text result.
+    try:
+        return codecs.utf_8_decode(raw[:MAX_OUTPUT], "strict", len(raw) <= MAX_OUTPUT)[0], False
+    except UnicodeDecodeError:
+        return "", True
 
 
 def run_test(snapshot: dict, files: dict[str, str]) -> dict:
@@ -194,11 +210,13 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
             err.seek(0)
             stdout, stderr = out.read(MAX_OUTPUT + 1), err.read(MAX_OUTPUT + 1)
             truncated = max(len(stdout), len(stderr)) > MAX_OUTPUT
+            output, bad_output = decode_output(stdout)
+            errors, bad_errors = decode_output(stderr)
+            invalid = bad_output or bad_errors
             return {"command": command, "cwd": ".", "python": sys.version.split()[0],
                     "exitCode": process.returncode, "timedOut": timed_out, "truncated": truncated,
-                    "stdout": stdout[:MAX_OUTPUT].decode("utf-8", "replace"),
-                    "stderr": stderr[:MAX_OUTPUT].decode("utf-8", "replace"),
-                    "passed": process.returncode == 0 and not timed_out and not truncated}
+                    "stdout": output, "stderr": errors, "invalidUtf8": invalid,
+                    "passed": process.returncode == 0 and not timed_out and not truncated and not invalid}
 
 
 def execute(snapshot: dict, tool: str, args: dict) -> dict:
@@ -224,7 +242,7 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
     if tool not in {"diff", "verify"} or set(args) != {"baseCommit", "snapshotSha256", "edits"}:
         raise ValueError("unsupported operation")
     edits = args["edits"]
-    if not isinstance(edits, list) or not 1 <= len(edits) <= 8:
+    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
         raise ValueError("invalid edits")
     changed = {}
     for edit in edits:
@@ -237,16 +255,20 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
         if sha(before) != edit["beforeSha256"] or before == after:
             raise ValueError("edit conflict")
         if (not isinstance(after, str) or not after.endswith("\n") or "\x00" in after or "\r" in after
-                or len(after) > 65536 or len(after.encode()) > MAX_FILE):
+                or len(after) > MAX_EDIT_CHARACTERS or len(after.encode()) > MAX_FILE):
             raise ValueError("invalid replacement")
         files[path] = after
         changed[path] = {"beforeSha256": sha(before), "afterSha256": sha(after)}
+    # An edit batch replaces files together. Its final size is independent of edit order.
+    workspace_bytes = sum(len(text.encode("utf-8")) for text in files.values())
+    if workspace_bytes > MAX_SNAPSHOT:
+        raise ValueError("edited workspace too large")
     # Git counts LF-delimited lines only. Other Unicode separators are file contents.
     patch = "".join(line for p in sorted(changed) for line in difflib.unified_diff(
         io.StringIO(snapshot["files"][p]).readlines(), io.StringIO(files[p]).readlines(), "a/" + p, "b/" + p))
     if not patch or len(patch.encode()) > MAX_PATCH:
         raise ValueError("oversized patch")
-    result.update(changes=changed, patch=patch, patchSha256=sha(patch))
+    result.update(changes=changed, patch=patch, patchSha256=sha(patch), workspaceBytes=workspace_bytes)
     if tool == "verify":
         result["snapshot"] = manifest
         result.update(run_test(snapshot, files))
@@ -267,7 +289,7 @@ def main() -> None:
         answer = {"jsonrpc": "2.0", "id": request["id"]}
         if method == "initialize" and state == "start":
             answer["result"] = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
-                                "serverInfo": {"name": "agat.git-workspace", "version": "1.1.0"}}
+                                "serverInfo": {"name": "agat.git-workspace", "version": "1.2.0"}}
             state = "initialized"
         elif method == "tools/list" and state == "ready":
             answer["result"] = {"tools": catalog(snapshot)}

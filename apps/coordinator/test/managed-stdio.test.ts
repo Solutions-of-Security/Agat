@@ -407,3 +407,69 @@ test("the runner may reject arguments without reporting that a test ran", async 
   assert.deepEqual(result.result, rejected);
   assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });
+
+const sizedVersion = "116b6720ca7ffe656cdedf8dd5b5f8f2c700077ddde1db3328fe11563470c9e1";
+const sizedSnapshot = {
+  ...snapshot, contract: "agat.git-snapshot.v2",
+  runner: { ...snapshot.runner, version: "agat.python-test.v2", encoding: "utf-8" },
+  fileBytes: { "2": 4, "10": 4, "demo.py": 2, "test.py": 12 },
+  limits: {
+    maxSnapshotBytes: 4194304, maxFileBytes: 131072, maxPatchBytes: 131072,
+    maxFiles: 128, maxEdits: 8, maxEditCharacters: 65536,
+  },
+};
+const sizedEvidence = { ...evidence, snapshot: sizedSnapshot, snapshotSha256: sizedVersion, invalidUtf8: false, workspaceBytes: 22 };
+const sizedArgs = { ...args, snapshotSha256: sizedVersion };
+
+test("the coordinator rechecks the final UTF-8 size and both output limits for the new runner", () => {
+  const check = (data: object) => checkedWorkspaceEvidence(textResult({ ...sizedEvidence, ...data }), sizedArgs);
+  assert.ok(check({ stdout: "я".repeat(4096), stderr: "x".repeat(8192) }));
+  for (const invalid of [
+    { stdout: "я".repeat(4096) + "x" }, { stderr: "x".repeat(8193) }, { invalidUtf8: true }, { invalidUtf8: null },
+    { invalidUtf8: undefined }, { workspaceBytes: 23 }, { workspaceBytes: undefined }, { workspaceBytes: 4194305 },
+    { snapshot: { ...sizedSnapshot, fileBytes: {} } },
+  ]) assert.throws(() => check(invalid));
+  const badText = { ...sizedEvidence, invalidUtf8: true, passed: false, stderr: "bad output" };
+  assert.deepEqual(checkedWorkspaceEvidence(textResult(badText, true), sizedArgs), badText);
+  assert.throws(() => checkedWorkspaceEvidence(textResult({ ...badText, stdout: "replacement" }, true), sizedArgs));
+  const larger = { ...sizedEvidence, workspaceBytes: 23,
+    patch: patch.replace("+b", "+я"), patchSha256: sha(patch.replace("+b", "+я")),
+    changes: { "demo.py": { beforeSha256: sha("a\n"), afterSha256: sha("я\n") } } };
+  const edited = { ...sizedArgs, edits: [{ ...args.edits[0]!, text: "я\n" }] };
+  assert.ok(checkedWorkspaceEvidence(textResult(larger), edited));
+  assert.throws(() => checkedWorkspaceEvidence(textResult({ ...larger, workspaceBytes: 22 }), edited));
+});
+
+test("the edited workspace may use exactly four MiB in either edit order, but never an extra byte", () => {
+  const source: Record<string, string> = { "a.py": "a\n", "b.py": "bbbb\n", "test.py": "assert True\n" };
+  const cap = 4 * 1024 * 1024;
+  let remaining = cap - Object.values(source).reduce((n, text) => n + Buffer.byteLength(text), 0);
+  while (remaining > 0) {
+    const size = Math.min(128 * 1024, remaining);
+    source["data" + Object.keys(source).length] = "x".repeat(size - 1) + "\n";
+    remaining -= size;
+  }
+  const manifest = {
+    ...sizedSnapshot, editable: ["a.py", "b.py"],
+    files: Object.fromEntries(Object.entries(source).map(([path, text]) => [path, sha(text)])),
+    fileBytes: Object.fromEntries(Object.entries(source).map(([path, text]) => [path, Buffer.byteLength(text)])),
+  };
+  // Digest of this exact 35-file manifest, computed by the Python runner.
+  const version = "c887965e39257dd206ba494da4261f2406b3f315421cb02e8109c1daad46774e";
+  function verify(growing: string, reverse: boolean) {
+    const grow = { path: "a.py", beforeSha256: sha("a\n"), text: growing };
+    const shrink = { path: "b.py", beforeSha256: sha("bbbb\n"), text: "b\n" };
+    const edits = reverse ? [shrink, grow] : [grow, shrink];
+    const diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+" + growing + "--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-bbbb\n+b\n";
+    const receipt = {
+      ...sizedEvidence, snapshot: manifest, snapshotSha256: version, patch: diff, patchSha256: sha(diff),
+      workspaceBytes: cap + Buffer.byteLength(growing) - 5,
+      changes: Object.fromEntries(edits.map(({ path, beforeSha256, text }) => [path, { beforeSha256, afterSha256: sha(text) }])),
+    };
+    return checkedWorkspaceEvidence(textResult(receipt), { baseCommit: commit, snapshotSha256: version, edits });
+  }
+  for (const reverse of [false, true]) {
+    assert.equal(verify("aaaa\n", reverse)?.workspaceBytes, cap);
+    assert.throws(() => verify("aaaя\n", reverse));
+  }
+});
