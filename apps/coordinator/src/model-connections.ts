@@ -427,8 +427,10 @@ export class ModelConnections {
   }
   // A read-only check for one standalone text step, with no prior run history.
   // Do not decrypt keys, discover peers, consult a provider or take a reservation.
-  checkAgent(project: string, c: Connection, revision: number, prompt: string, sample: string, memory: ModelMemory) {
+  checkAgent(project: string, c: Connection, revision: number, prompt: string, sample: string, memory: ModelMemory, saving = false) {
     if (c.revision !== revision) throw new ModelRevisionConflict();
+    if (saving) this.lockLaunchBindings(project,[c]);
+    const peerRevision=c.provider==="a2a" ? requireA2AAgent(this.store,project,c).updatedAt : null;
     const policy=c.local ? null : this.transferPolicy(project);
     if (policy) approvedReference(policy,pinned(c));
     const messages=agentMessages(c.local,prompt,sample,[],memory);
@@ -436,7 +438,9 @@ export class ModelConnections {
     if (c.provider==="a2a") prepareA2ADraft(c.skillId,messages);
     const {reservedMicros}=modelReservation(c,budget ?? undefined);
     if (reservedMicros) {
-      const limits=this.db.prepare("SELECT budget_micros,run_micros FROM model_budgets WHERE project_id=?").get(project);
+      const lock=saving && this.db.dialect==="postgresql" ? " FOR SHARE SKIP LOCKED" : "";
+      const limits=this.db.prepare("SELECT budget_micros,run_micros FROM model_budgets WHERE project_id=?"+lock).get(project);
+      if (!limits && lock) throw new ModelRevisionConflict("budget");
       // A new run has no spend yet. Project and connection totals include holds.
       if (!limits || !fitsModelBudget(this.db,project,c.id,"",reservedMicros,
         Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros))) {
@@ -445,6 +449,7 @@ export class ModelConnections {
     }
     return {projectId:project,reference:c.reference,revision:c.revision,provider:c.provider,model:c.model,
       local:c.local,policyRevision:policy?.revision ?? null,answerFormat:c.answerFormat ?? "text",budget,
+      peerRevision,budgetRevision:reservedMicros ? this.budgetRevision(project) : null,
       memory:memory.memoryLimited ? "partial" : memory.memory.length ? "included" : "none"};
   }
   private keyFor(project: string, c: Connection) {

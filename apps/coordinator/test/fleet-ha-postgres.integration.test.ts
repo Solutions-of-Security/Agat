@@ -3222,10 +3222,36 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(committed.budgetRevision,1);
       assert.equal(committed.budgetMicros,1000);
       const local=committed.connections[0]!;
-      const preview=first.checkAgentModel({agent:{name:"Preview",role:"Writer",systemPrompt:"Write briefly",model:local.reference},
-        revision:local.revision,sample:"A short draft"},project);
+      const draft={agent:{name:"Preview",role:"Writer",systemPrompt:"Write briefly",model:local.reference},
+        revision:local.revision,sample:"A short draft"};
+      const preview=first.checkAgentModel(draft,project);
       assert.equal(preview.model,"fixture");
       assert.equal(preview.local,true);
+      const checked={draft,checkSha256:preview.checkSha256};
+      second.modelCostWrite(()=>{
+        assert.ok(second.db.prepare("SELECT id FROM model_connections WHERE id=? FOR UPDATE").get(local.id));
+        assert.throws(()=>first.createCheckedAgent(checked,project),/закрепить версию подключения/);
+      });
+      const writingMemory=()=>assert.throws(()=>first.createCheckedAgent(checked,project),/Конфигурация проекта занята/);
+      const entry=second.modelCostWrite(()=>{
+        const added=second.saveMemory({kind:"episodic",content:"Shared memory"},project);
+        writingMemory();
+        return added;
+      });
+      assert.throws(()=>first.createCheckedAgent(checked,project),/условия проверки/);
+      const corrected=second.modelCostWrite(()=>{
+        const updated=second.changeMemory(String(entry.id),
+          {version:1,expectedVersion:1,action:"correct",content:"Changed shared memory"},project,"internal");
+        writingMemory();
+        if (updated.status!=="superseded") throw new Error("Expected a new revision");
+        return updated.entry;
+      });
+      second.modelCostWrite(()=>{
+        assert.ok(second.deleteMemory(String(corrected.id),project));
+        writingMemory();
+      });
+      const saved=first.createCheckedAgent(checked,project);
+      assert.ok(second.listAgents(project).some(a=>a.id===saved.id));
       assert.deepEqual(second.modelConnections.summary(project),committed);
       assert.throws(()=>first.packDecisionWrite(()=>{
         first.modelConnections.create(project,{provider:"ollama",endpoint:"http://127.0.0.1:11434",
@@ -4083,7 +4109,13 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         const c=a.modelConnections.create(project,{name:"Routes",model:"org/writer",provider:"openrouter",upstream:"vendor",
           budgetMicros:50000,apiKey:"synthetic-catalog-key",answerFormat:"json_schema",inputMicros:1,outputMicros:1},"owner");
         a.modelConnections.limits(project,{budgetMicros:50000,runMicros:25000},"owner");
-        const agent=a.createAgent({name:"writer",role:"editor",systemPrompt:"Edit",model:c.reference},project);
+        const draft={agent:{name:"writer",role:"editor",systemPrompt:"Edit",model:c.reference},revision:1,sample:"Hello"};
+        const checkSha256=a.checkAgentModel(draft,project).checkSha256;
+        b.modelCostWrite(()=>{
+          assert.ok(b.db.prepare("SELECT project_id FROM model_budgets WHERE project_id=? FOR UPDATE").get(project));
+          assert.throws(()=>a.createCheckedAgent({draft,checkSha256},project),ModelRevisionConflict);
+        });
+        const agent=a.createCheckedAgent({draft,checkSha256},project);
         const run=a.createRun({name:"draft",input:"Hello",agentIds:[String(agent.id)],approvalRequired:false,
           publicModelContext:[c.reference+":1"]},project);
         return {c,run};

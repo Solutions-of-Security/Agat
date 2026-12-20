@@ -1398,6 +1398,10 @@ test("agent model preview checks a draft peer fixed price without sending or ren
   assert.equal(result.provider,"a2a");
   assert.equal(result.budget,null);
   assert.equal(result.local,false);
+  assert.ok(result.peerRevision);
+  store.updateA2ARemote(connection.model,{name:"Updated peer label"});
+  assert.throws(()=>store.createCheckedAgent({draft:input,checkSha256:result.checkSha256}),/условия проверки/);
+  assert.notEqual(store.checkAgentModel(input).peerRevision,result.peerRevision);
   store.saveMemory({kind:"episodic",content:"Shared context"});
   assert.throws(()=>store.checkAgentModel(input),/память/);
   assert.deepEqual(registry.summary("default").calls,[]);

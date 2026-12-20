@@ -635,10 +635,13 @@ test("agent model preview follows the selected revision and keeps local drafts u
   const updated=store.checkAgentModel({...draft,sample:"Changed text."});
   assert.notEqual(updated.requestSha256,first.requestSha256);
   registry.update("default",local.id,{revision:1,apiKey:"rotated-local-key"},"admin");
+  const checked={draft,checkSha256:first.checkSha256};
+  assert.throws(()=>store.createCheckedAgent(checked),/версию подключения/);
   assert.throws(()=>store.checkAgentModel(draft),/версию подключения/);
   assert.equal(store.checkAgentModel({...draft,revision:2}).revision,2);
   registry.update("default",local.id,{revision:2,enabled:false},"admin");
   assert.throws(()=>store.checkAgentModel({...draft,revision:3}),/отключено/);
+  assert.throws(()=>store.createCheckedAgent(checked),/отключено/);
   assert.deepEqual(registry.summary("default").calls,[]);
 });
 
@@ -673,6 +676,7 @@ test("agent model preview counts shared memory without exposing or expiring it a
   assert.throws(()=>store.checkAgentModel(external),/память/);
   const shared=store.checkAgentModel(draft);
   assert.equal(shared.memory,"included");
+  assert.throws(()=>store.createCheckedAgent({draft,checkSha256:original.checkSha256}),/условия проверки/);
   assert.ok(shared.budget!.requestBytes>original.budget!.requestBytes);
   assert.doesNotMatch(JSON.stringify(shared),/Shared note/);
   for (let i=0;i<40;i++) store.saveMemory({kind:"episodic",content:"Shared note "+i});
@@ -680,7 +684,8 @@ test("agent model preview counts shared memory without exposing or expiring it a
   assert.equal(partial.memory,"partial");
   assert.equal(body,"");
   assert.deepEqual(registry.summary("default").calls,[]);
-  const id=store.createAgent(agent).id;
+  assert.throws(()=>store.createCheckedAgent({draft,checkSha256:shared.checkSha256}),/условия проверки/);
+  const id=store.createCheckedAgent({draft,checkSha256:partial.checkSha256}).id;
   launch(store,[String(id)],draft.sample);
   assert.equal((await runServerModel(store))?.reason,"lease.completed");
   assert.match(body,/Передана только часть/);

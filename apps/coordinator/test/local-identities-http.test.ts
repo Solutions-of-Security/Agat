@@ -515,7 +515,41 @@ test("agent model checks require design rights and cannot create agents, spend m
   assert.equal((await f.api(path,undefined,project,"POST",input,{origin,cookie})).status,403);
   const csrf=(await login.json()).csrfToken;
   assert.equal((await f.api(path,undefined,project,"POST",input,{origin,cookie,"x-agat-csrf-token":csrf})).status,200);
+  assert.equal(result.budgetRevision,1);
+  assert.equal(result.peerRevision,null);
+  assert.match(result.checkSha256,/^[a-f0-9]{64}$/);
+  const savePath="/agents/checked";
+  const checked={draft:input,checkSha256:result.checkSha256};
+  const save=(body:unknown)=>f.api(savePath,user.token,project,"POST",body);
+  assert.equal((await f.api(savePath,undefined,project,"POST",checked,{origin,cookie})).status,403);
+  for (const scopes of [["read"],["design"]] as const) {
+    assert.equal((await f.api(savePath,f.issue(principal,{scopes:[...scopes]}).token,project,"POST",checked)).status,403);
+  }
+  assert.equal((await f.api(savePath,user.token,"beta","POST",checked)).status,403);
+  for (const bad of [null,{},input,{draft:input},{...checked,checkSha256:""},{...checked,extra:true},
+    {...checked,draft:{...input,agent:{...agent,tools:[]}}}]) {
+    assert.equal((await save(bad)).status,400);
+  }
+  for (const draft of [{...input,sample:"Another public text"},{...input,agent:{...agent,role:"Author"}},
+    {...input,agent:{...agent,systemPrompt:"Write a summary"}}]) {
+    assert.equal((await save({...checked,draft})).status,409);
+  }
+  assert.equal((await save({...checked,checkSha256:"0".repeat(64)})).status,409);
   assert.deepEqual(snapshot(),initial);
-  assert.equal((await f.api("/agents",user.token,project,"POST",agent)).status,201);
+  registry.limits(project,{budgetMicros:200000,runMicros:50000,revision:1},"admin");
+  assert.equal((await save(checked)).status,409);
+  const current=await (await check(input)).json();
+  assert.notEqual(current.checkSha256,result.checkSha256);
+  const created=await save({draft:input,checkSha256:current.checkSha256});
+  assert.equal(created.status,201);
+  assert.equal(created.headers.get("cache-control"),"no-store");
+  const saved=await created.json();
+  assert.equal(saved.name,agent.name);
+  assert.equal(saved.model,agent.model);
+  assert.doesNotMatch(JSON.stringify(saved),/public example|checkSha256|synthetic-check-key/);
+  assert.equal(snapshot().agents.length,initial.agents.length+1);
+  assert.deepEqual(snapshot().runs,initial.runs);
+  assert.deepEqual(snapshot().calls.calls,initial.calls.calls);
   assert.equal((await check(input)).status,400);
+  assert.equal((await f.api("/agents",user.token,project,"POST",{...agent,name:"Ordinary editor"})).status,201);
 }));

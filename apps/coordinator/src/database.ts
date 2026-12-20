@@ -1214,6 +1214,8 @@ function normalizeEmbeddingModels(value: unknown): string[] {
   return [...new Set(models)];
 }
 
+type AgentModelDraft = {agent: CreateAgentInput; revision: number; sample: string};
+
 function normalizeAgentInput(input: CreateAgentInput): {
   name: string;
   role: string;
@@ -8802,8 +8804,32 @@ export class AgatStore {
     return {agent,connection};
   }
 
-  checkAgentModel(input: {agent: CreateAgentInput; revision: number; sample: string}, projectId = "default") {
+  checkAgentModel(input: AgentModelDraft, projectId = "default") {
     const project = this.requireProject(projectId);
+    return this.modelCostRead(() => this.previewAgent(input,project,false));
+  }
+
+  createCheckedAgent(input: {draft: AgentModelDraft; checkSha256: string}, projectId = "default") {
+    if (!input?.draft || typeof input.checkSha256 !== "string" || !/^[a-f0-9]{64}$/.test(input.checkSha256) ||
+        Object.keys(input).some(key => !["draft","checkSha256"].includes(key))) {
+      throw new Error("Сначала проверьте настройки агента");
+    }
+    const project = this.requireProject(projectId);
+    return this.modelCostWrite(() => {
+      if (this.db.dialect === "postgresql" &&
+          !this.db.prepare("SELECT id FROM projects WHERE id=? FOR NO KEY UPDATE SKIP LOCKED").get(project)) {
+        throw new ApprovalConflict("Конфигурация проекта занята или недоступна. Повторите проверку агента.");
+      }
+      // A digest detects stale previews. It grants no rights or consent.
+      const preview = this.previewAgent(input.draft,project,true);
+      if (preview.checkSha256 !== input.checkSha256) {
+        throw new ApprovalConflict("Настройки или условия проверки изменились. Повторите проверку агента.");
+      }
+      return this.createAgent(input.draft.agent,project);
+    });
+  }
+
+  private previewAgent(input: AgentModelDraft, project: string, saving: boolean) {
     const draft = input?.agent;
     if (!draft || typeof draft !== "object" || Array.isArray(draft) ||
         !Number.isSafeInteger(input.revision) || input.revision < 1 ||
@@ -8813,15 +8839,14 @@ export class AgatStore {
       throw new Error("Проверьте настройки текстового агента и версию подключения");
     }
     const sample = requiredAgentText(input.sample, "Пример задания", 4000);
-    return this.modelCostRead(() => {
-      const {agent,connection} = this.prepareNewAgent(draft,project);
-      if (!connection) throw new Error("Выберите серверное подключение модели");
-      // A new agent has no private memory or report lineage. Select the
-      // applicable shared entries in this snapshot without expiring any rows.
-      const memory = this.readLeaseMemory(project,null,null);
-      const result = this.modelConnections.checkAgent(project,connection,input.revision,agent.systemPrompt,sample,memory);
-      return {...result,requestSha256:sha256Text(JSON.stringify(input))};
-    });
+    const {agent,connection} = this.prepareNewAgent(draft,project);
+    if (!connection) throw new Error("Выберите серверное подключение модели");
+    // A new agent has no private memory or report lineage. Select the
+    // applicable shared entries in this snapshot without expiring any rows.
+    const memory = this.readLeaseMemory(project,null,null);
+    const result = this.modelConnections.checkAgent(project,connection,input.revision,agent.systemPrompt,sample,memory,saving);
+    const details = {...result,requestSha256:sha256Text(JSON.stringify(input))};
+    return {...details,checkSha256:sha256Text(JSON.stringify(["agent-model-check-v1",details]))};
   }
 
   createAgent(input: CreateAgentInput, projectId = "default"): Record<string, unknown> {
@@ -10688,10 +10713,20 @@ export class AgatStore {
     });
   }
 
+  // Manual writers can proceed together, but a checked agent must see
+  // a stable set of shared entries through the end of its transaction.
+  private lockMemoryProject(project: string) {
+    if (this.db.dialect === "postgresql" &&
+        !this.db.prepare("SELECT id FROM projects WHERE id=? FOR SHARE").get(project)) {
+      throw new Error("Проект недоступен");
+    }
+  }
+
   saveMemory(input: SaveMemoryInput, projectId = "default", writer: MemoryWriter = "internal"): Record<string, unknown> {
     const project = this.requireProject(projectId);
     const memory = normalizeMemoryInput(input);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       if (memory.agentId && !this.knownAgentIds(project).has(memory.agentId)) {
         throw new Error("Агент для memory entry не найден в проекте");
       }
@@ -10717,6 +10752,7 @@ export class AgatStore {
     const project = this.requireProject(projectId);
     const change = parseMemoryChange(raw);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       const head = lockMemory(this.db, project, memoryId, change.action);
       if (!head) throw new MemoryConflict();
       const now = new Date();
@@ -10738,6 +10774,7 @@ export class AgatStore {
   deleteMemory(memoryId: string, projectId = "default", writer: MemoryWriter = "internal"): boolean {
     const project = this.requireProject(projectId);
     return this.guardedWrite(() => {
+      this.lockMemoryProject(project);
       if (discardClosedCopy(this.db, project, memoryId)) return true;
       const head = lockMemory(this.db, project, memoryId, "delete");
       if (!head) return false;
