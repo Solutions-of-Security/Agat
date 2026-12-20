@@ -2142,7 +2142,7 @@ export interface A2AOutboundTaskSummary {
   remoteTaskId: string | null;
   contextId: string;
   clientMessageId: string;
-  state: A2ATaskState | "AGAT_OUTCOME_UNKNOWN";
+  state: A2ATaskState | "AGAT_OUTCOME_UNKNOWN" | "AGAT_NOT_SENT";
   traceId: string;
   delegated: boolean;
   actor: string;

@@ -22,6 +22,7 @@ import {
 } from "../src/a2a-transport.js";
 import { loadConfig } from "../src/config.js";
 import { AgatStore } from "../src/database.js";
+import { setProjectPolicy } from "../src/project-transfer-policy.js";
 import { runServerModel } from "../src/model-executor.js";
 import { createCoordinatorServer } from "../src/server.js";
 import type { A2ARemoteConnection } from "../src/types.js";
@@ -150,6 +151,7 @@ describe("A2A 1.4 interoperability", () => {
       servers.push(dashboard);
       const url = "http://127.0.0.1:" + await listen(dashboard) + "/api/v1/a2a/remotes/" + task.remoteId +
         "/outbound-tasks/" + task.id;
+      setProjectPolicy(caller,"default","agent","admin",{enabled:false,revision:0});
       const cancellation = await fetch(url + ":cancel", {method: "POST"});
       const body = await cancellation.text();
       assert.equal(cancellation.status, 200, body.slice(0, 160));
@@ -166,6 +168,9 @@ describe("A2A 1.4 interoperability", () => {
       assert.equal(caller.getRun(run.id)?.status, "failed");
       assert.equal(caller.modelConnections.summary("default").spentMicros, 50);
       assert.equal(caller.listRecentA2AOutboundTasks().length, 1);
+      setProjectPolicy(caller,"default","model","admin",{enabled:false,revision:0});
+      assert.equal((await fetch(url)).status,403);
+      assert.equal((await fetch(url + ":cancel",{method:"POST"})).status,403);
     } finally {
       shutdown.abort();
       await pending;
@@ -356,6 +361,58 @@ describe("A2A 1.4 interoperability", () => {
     assert.equal(JSON.stringify(mirrored).includes("hello"), false);
   });
 
+
+  it("records a definite local refusal when the project revokes a direct send during commit", async () => {
+    const store = createStore();
+    let requests = 0;
+    const peer = http.createServer((req,res) => {
+      requests++;
+      req.resume();
+      res.writeHead(500).end();
+    });
+    servers.push(peer);
+    const origin = "http://127.0.0.1:" + await listen(peer);
+    const card = {
+      name:"Peer", description:"Fixture", agentCardUrl:origin+"/card", interfaceUrl:origin+"/agent",
+      protocolVersion:"1.0", tenant:null, skillName:"Check", skillId:"review", inputModes:["text/plain"],
+      outputModes:["text/plain"], capabilities:{streaming:false,pushNotifications:false}, cardSha256:"a".repeat(64),
+    };
+    const input = {agentCardUrl:card.agentCardUrl,auth:{mode:"none" as const}};
+    const id = String(store.createA2ARemote(input,card).id);
+    const coordinator = createCoordinatorServer({...loadConfig(), host:"127.0.0.1", port:0, adminToken:"",
+      authMode:"legacy", oidcEnabled:false, temporalEnabled:false, serveWeb:false, mcpEnabled:false,
+      a2aEnabled:true, a2aOutboundEnabled:true, a2aAllowLoopbackOutbound:true, a2aOutboundTimeoutSeconds:2},store);
+    servers.push(coordinator);
+    const url = "http://127.0.0.1:" + await listen(coordinator) + "/api/v1/a2a/remotes/" + id;
+    const permission = (enabled:boolean,revision:number) =>
+      setProjectPolicy(store,"default","agent","admin",{enabled,revision});
+    const reserve = store.reserveDirectA2A.bind(store);
+    store.reserveDirectA2A = (...args) => {
+      const local = reserve(...args);
+      permission(false,0);
+      return local;
+    };
+    const messageId = "84095fb4-f18f-4a3b-88f8-7b5c1ec92fcb";
+    const response = await fetch(url+"/message:send", {method:"POST", headers:{"content-type":"application/json"},
+      body:JSON.stringify({message:{messageId,role:"ROLE_USER",parts:[{text:"example"}]}})});
+    assert.equal(response.status,403);
+    assert.equal((await response.json() as {code:string}).code,"AGENT_TRANSFER_POLICY");
+    const receipt = await fetch(url+"/outbound-messages/"+messageId);
+    assert.equal(receipt.status,200);
+    assert.equal((await receipt.json() as {state:string}).state,"AGAT_NOT_SENT");
+    assert.equal(store.listEvents(0,1000).filter(e=>e.type==="a2a.outbound.blocked").length,1);
+    permission(true,1);
+    const remote = store.getA2ARemoteConnection(id)!;
+    assert.throws(()=>store.checkA2ATransfer(remote,"agent",0),/изменилось/);
+    assert.throws(()=>store.createA2ARemote(input,card,"default","owner",0),/изменилось/);
+    assert.throws(()=>store.updateA2ARemote(id,{auth:{mode:"oauth2_token_exchange",
+      tokenUrl:origin+"/oauth",clientId:"fixture",clientSecret:"fixture",audience:"peer",scopes:["read"]}},
+      "default","owner",0),/изменилось/);
+    assert.equal(store.listA2ARemotes("default").length,1);
+    assert.equal(store.getA2ARemoteConnection(id)?.updatedAt,remote.updatedAt);
+    assert.equal(requests,0);
+  });
+
   it("records direct sends before HTTP and never repeats a message after a lost or invalid response", async () => {
     const store = createStore();
     const observed: unknown[] = [];
@@ -456,7 +513,7 @@ describe("A2A 1.4 interoperability", () => {
       body:JSON.stringify({expectedUpdatedAt:live.updatedAt,message:{messageId:"old",role:"ROLE_USER",parts:[{text:"test"}]}})});
     assert.equal(rejected.status,409);
     assert.equal((await rejected.json() as {code:string}).code,"A2A_REGISTRATION_CHANGED");
-    assert.throws(() => store.reserveDirectA2A(live, {message:{messageId:"late"}}, {subject:"tester",display:"Test"}, false),
+    assert.throws(() => store.reserveDirectA2A(live, {message:{messageId:"late"}}, {subject:"tester",display:"Test"}, false, 0),
       /изменились/);
     const stale = "?expectedUpdatedAt=" + encodeURIComponent(live.updatedAt);
     assert.equal((await fetch(url + stale, {method:"DELETE"})).status, 409);
@@ -656,6 +713,8 @@ describe("A2A 1.4 interoperability", () => {
   it("reserves delegated OAuth and isolated MCP executable profiles for admins", async () => {
     let identityPort = 0;
     let tokenExchangeRequests = 0;
+    let peerRequests = 0, cardRequests = 0;
+    let duringExchange: () => void;
     const identityAndPeer = http.createServer((request, response) => {
       if (request.url === "/jwks") {
         response.writeHead(200, { "content-type": "application/json" });
@@ -663,6 +722,7 @@ describe("A2A 1.4 interoperability", () => {
         return;
       }
       if (request.url === "/agent-card.json") {
+        cardRequests++;
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({
           name: "RBAC peer",
@@ -684,9 +744,11 @@ describe("A2A 1.4 interoperability", () => {
       }
       if (request.url === "/oauth/token") {
         tokenExchangeRequests += 1;
-        response.writeHead(500).end();
+        duringExchange?.();
+        response.writeHead(200,{"content-type":"application/json"}).end(JSON.stringify({access_token:"local-fixture"}));
         return;
       }
+      peerRequests++;
       response.writeHead(404).end();
     });
     servers.push(identityAndPeer);
@@ -804,6 +866,41 @@ describe("A2A 1.4 interoperability", () => {
     }, { task: { id: "remote-ref", status: {state:"TASK_STATE_WORKING"}, metadata:{text:"private-response-text"} } },
     { subject:"oidc-user", display:"Designer" }, true);
 
+    const permission = (enabled: boolean, revision: number) =>
+      setProjectPolicy(store,"default","agent","admin",{enabled,revision});
+    const invoke = (suffix: string, method: string, data?: unknown) => fetch(remotesUrl + suffix, {
+      method, headers:{authorization:adminAuthorization,"content-type":"application/json"},
+      ...(data === undefined ? {} : {body:JSON.stringify(data)}),
+    });
+    const taskPath = "/" + delegatedRemote.id + "/outbound-tasks/" + existing.id;
+    const send = () => invoke("/" + delegatedRemote.id + "/message:send","POST",{
+      message:{messageId:"direct",role:"ROLE_USER",parts:[{text:"sample"}]},
+    });
+    permission(false,0);
+    for (const result of [
+      await send(), await invoke(taskPath,"GET"), await invoke(taskPath + ":cancel","POST"),
+      await invoke("","POST",{agentCardUrl:issuer + "/agent-card.json",skillId:"delegated",auth:delegatedAuth}),
+      await invoke("/" + delegatedRemote.id,"PATCH",{auth:delegatedAuth}),
+    ]) {
+      assert.equal(result.status,403);
+      assert.equal((await result.json() as {code:string}).code,"AGENT_TRANSFER_POLICY");
+    }
+    assert.equal(cardRequests,2);
+    assert.equal(tokenExchangeRequests,0);
+    permission(true,1);
+    duringExchange = () => { permission(false,2); permission(true,3); };
+    const revoked = await send();
+    assert.equal(revoked.status,409);
+    assert.equal((await revoked.json() as {code:string}).code,"AGENT_TRANSFER_POLICY");
+    assert.throws(()=>store.reserveDirectA2A(delegated,{message:{messageId:"late"}},
+      {subject:"owner",display:"Owner"},true,2),/изменилось/);
+    assert.equal(store.listRecentA2AOutboundTasks().length,1);
+    duringExchange = () => { permission(false,4); };
+    assert.equal((await invoke(taskPath,"GET")).status,403);
+    assert.equal((await invoke(taskPath + ":cancel","POST")).status,403);
+    assert.equal(peerRequests,0);
+    assert.equal(tokenExchangeRequests,2);
+
     const deniedReplacement = await fetch(`${remotesUrl}/${delegatedRemote.id}`, {
       method: "PATCH",
       headers: { authorization: designerAuthorization, "content-type": "application/json" },
@@ -839,7 +936,7 @@ describe("A2A 1.4 interoperability", () => {
     );
     assert.equal(creationAudit?.data?.tokenEndpointOrigin, issuer);
     assert.equal(JSON.stringify(creationAudit).includes("client-super-secret"), false);
-    assert.equal(tokenExchangeRequests, 0);
+    assert.equal(tokenExchangeRequests, 2);
   });
 
   it("exercises dashboard outbound discovery/invoke and authenticated push delivery over HTTP+JSON", async () => {

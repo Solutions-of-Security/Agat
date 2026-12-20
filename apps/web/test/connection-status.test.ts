@@ -25,6 +25,9 @@ test("a status must be a local check of the same item, channel and version",()=>
   }
   const direct:LocalStatus = {...status,kind:"a2a",revision:updatedAt,code:"input-unavailable"};
   assert.equal(checkedStatus(direct,peer),direct);
+  const denied = {...direct,code:"direct-denied"} as const;
+  assert.equal(checkedStatus(denied,peer),denied);
+  assert.throws(()=>checkedStatus({...status,code:"direct-denied"},model));
   assert.throws(()=>checkedStatus({...direct,revision:checkedAt},peer));
   assert.throws(()=>checkedStatus({...direct,code:"key-missing"},peer));
   assert.equal(checkedStatus({...direct,code:"configured"},{...peer,channelEnabled:false}),"changed");

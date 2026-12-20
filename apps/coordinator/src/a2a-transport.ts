@@ -291,7 +291,7 @@ export async function discoverA2ARemote(
   agentCardUrl: string,
   skillId: string | undefined,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; signal?: AbortSignal } = {},
+  controls: { beforeSend?: () => void; beforeInterfaceLookup?: () => void; signal?: AbortSignal } = {},
 ): Promise<DiscoveredA2ARemote> {
   if (skillId !== undefined && (typeof skillId !== "string" || !skillId || skillId !== skillId.trim() || skillId.length > 200)) {
     throw new A2ATransportError("Укажите непустой идентификатор навыка A2A без пробелов по краям", 400);
@@ -313,6 +313,7 @@ export async function discoverA2ARemote(
     throw new A2ATransportError(`Agent Card не объявляет HTTP+JSON ${A2A_PROTOCOL_VERSION}`, 400);
   }
   const interfaceTarget = normalizedExternalUrl(selectedInterface.url, "A2A interface URL", false);
+  controls.beforeInterfaceLookup?.();
   await pinnedAddress(interfaceTarget, policy);
   const interfaceUrl = interfaceTarget.toString().replace(/\/+$/, "");
   const skills = Array.isArray(card.skills) ? card.skills.filter((item): item is Record<string, unknown> => (
@@ -416,9 +417,10 @@ export async function invokeA2ARemote(
   operation: "message:send" | `tasks/${string}` | `tasks/${string}:cancel`,
   body: Record<string, unknown> | null,
   policy: A2AOutboundPolicy,
-  controls: { beforeSend?: () => void; beforeExchange?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
+  controls: { beforeSend?: () => void; beforeExchange?: () => void; afterExchange?: () => void; signal?: AbortSignal; omitTaskHistory?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   const authorization = await outboundAuthorization(auth, subjectToken, policy, controls.beforeExchange);
+  if (auth.mode === "oauth2_token_exchange") controls.afterExchange?.();
   const tenantPrefix = remote.tenant ? `${encodeURIComponent(remote.tenant)}/` : "";
   const effectiveBody = body && remote.tenant ? { ...body, tenant: remote.tenant } : body;
   const poll = operation.startsWith("tasks/") && !operation.endsWith(":cancel");

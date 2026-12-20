@@ -28,7 +28,7 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function matchesAnswer(response: unknown, receipt: Receipt) {
   if (!record(response) || Object.hasOwn(response, "task") === Object.hasOwn(response, "message")
-    || receipt.state === "AGAT_OUTCOME_UNKNOWN" || typeof receipt.contextId !== "string" || !receipt.contextId) return false;
+    || receipt.state === "AGAT_OUTCOME_UNKNOWN" || receipt.state === "AGAT_NOT_SENT" || typeof receipt.contextId !== "string" || !receipt.contextId) return false;
   const { task, message } = response;
   if (record(task)) {
     return typeof task.id === "string" && !!task.id && task.id === receipt.remoteTaskId &&
@@ -111,10 +111,12 @@ export function A2ASendDialog({ remote, canSend, previous, remember, onClose, on
     } catch (failure) {
       if (signal.aborted) return;
       if (failure instanceof ApiError && ([400, 401, 403, 404, 413].includes(failure.status)
-        || (failure.status === 409 && failure.code === "A2A_REGISTRATION_CHANGED"))) {
+        || (failure.status === 409 && (failure.code === "A2A_REGISTRATION_CHANGED" || failure.code === "AGENT_TRANSFER_POLICY")))) {
         remember(null);
         setMessageId(null);
-        setRejection(failure.status === 409
+        setRejection(failure.code === "AGENT_TRANSFER_POLICY"
+          ? "Поручение не отправлено. Проверьте разрешение проекта на прямые обращения к агентам A2A."
+          : failure.status === 409
           ? "Поручение не отправлено. Настройки агента изменились. Откройте форму заново."
           : "Координатор отклонил запрос. Проверьте права, настройки агента и текст поручения. Откройте форму заново.");
       } else {

@@ -1,3 +1,4 @@
+import { projectPolicy } from "./project-transfer-policy.js";
 import { matchesDraft } from "./a2a-agent.js";
 import { checkStoredA2AUrl } from "./a2a-transport.js";
 import { A2A_PROTOCOL_VERSION, hasA2AInputMode } from "./a2a.js";
@@ -145,7 +146,8 @@ export function connectionStatus(store: AgatStore, project: string, channels: St
       const agent = registration(store,project,id);
       if (!agent) return null;
       const {peer,updatedAt} = agent;
-      const code = agentStatus(peer,channels.a2aOutboundEnabled,channels.a2aAllowLoopbackOutbound===true,oidc);
+      const code = peer?.enabled && channels.a2aOutboundEnabled && !projectPolicy(store,project,"agent").enabled
+        ? "direct-denied" : agentStatus(peer,channels.a2aOutboundEnabled,channels.a2aAllowLoopbackOutbound===true,oidc);
       return {...common,revision:updatedAt,updatedAt,code};
     }
     const row = store.db.prepare(`SELECT id,project_id,name,enabled,updated_at,namespace,transport,endpoint,credential_id,

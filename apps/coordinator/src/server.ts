@@ -80,7 +80,7 @@ import { bearerToken, tokensEqual } from "./security.js";
 import { KnowledgeSearchExecutor, KnowledgeSearchExecutorError, type KnowledgeSearchService } from "./knowledge-search-executor.js";
 import { CoordinatorTelemetry } from "./telemetry.js";
 import { ModelRevisionConflict } from "./model-connections.js";
-import { modelPolicy, ModelTransferError, setModelPolicy } from "./model-transfer-policy.js";
+import { projectPolicy, requireTransfer, setProjectPolicy, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { A2AOutboundConflict } from "./database.js";
@@ -1559,6 +1559,8 @@ export function createCoordinatorServer(
       if (request.method === "POST" && pathname === "/api/v1/a2a/remotes") {
         if (!config.a2aOutboundEnabled) throw new HttpError(503, "Outbound A2A выключен централизованной конфигурацией");
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
+        const revision = requireTransfer(store,auth.projectId,"agent");
+        const check = () => requireTransfer(store,auth.projectId,"agent",revision);
         const body = await readJson<CreateA2ARemoteInput>(request);
         if (typeof body.agentCardUrl !== "string" || !body.auth) throw new HttpError(400, "agentCardUrl и auth обязательны");
         if (body.auth.mode === "oauth2_token_exchange") {
@@ -1566,11 +1568,14 @@ export function createCoordinatorServer(
             throw new HttpError(403, "Delegated OAuth A2A peer может настраивать только admin");
           }
           if (typeof body.auth.tokenUrl === "string") {
+            check();
             await validateA2AOutboundTarget(body.auth.tokenUrl, a2aOutboundPolicy);
           }
         }
-        const discovered = await discoverA2ARemote(body.agentCardUrl, body.skillId, a2aOutboundPolicy);
-        json(response, 201, store.createA2ARemote(body, discovered, auth.projectId, connectionActor(auth)));
+        check();
+        const discovered = await discoverA2ARemote(body.agentCardUrl, body.skillId, a2aOutboundPolicy,
+          { beforeSend: check, beforeInterfaceLookup: check });
+        json(response, 201, store.createA2ARemote(body, discovered, auth.projectId, connectionActor(auth),revision));
         return;
       }
 
@@ -1578,6 +1583,7 @@ export function createCoordinatorServer(
       if (request.method === "POST" && invokeA2ARemoteId) {
         if (!config.a2aOutboundEnabled) throw new HttpError(503, "Outbound A2A выключен централизованной конфигурацией");
         const auth = await authorize(request, config, identityProvider, EXECUTE_ROLES, true);
+        const revision = requireTransfer(store,auth.projectId,"agent");
         const remote = store.getA2ARemoteConnection(invokeA2ARemoteId, auth.projectId, true);
         const remoteAuth = store.getA2ARemoteAuth(invokeA2ARemoteId, auth.projectId);
         if (!remote || !remoteAuth) throw new HttpError(404, "Outbound A2A peer не найден или выключен");
@@ -1607,17 +1613,21 @@ export function createCoordinatorServer(
         const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
         let localId: string | undefined;
         try {
+          const check = () => store.checkA2ATransfer(remote,"agent",revision);
+          check();
           const upstream = await invokeA2ARemote(remote, remoteAuth, subjectToken, "message:send", outboundRequest,
             a2aOutboundPolicy, {
-              beforeExchange: () => {
-                const current = store.getA2ARemoteConnection(remote.id, auth.projectId, true);
-                if (!current || current.updatedAt !== remote.updatedAt) {
-                  throw A2AOutboundConflict.registrationChanged();
-                }
-              },
+              beforeExchange: check, afterExchange: check,
               beforeSend: () => {
-                localId = store.reserveDirectA2A(remote, outboundRequest, { subject: auth.subject, display: auth.username },
-                  remoteAuth.mode === "oauth2_token_exchange");
+                const id = store.reserveDirectA2A(remote, outboundRequest, { subject: auth.subject, display: auth.username },
+                  remoteAuth.mode === "oauth2_token_exchange", revision);
+                try {
+                  check();
+                } catch (error) {
+                  store.markDirectA2ANotSent(remote,id);
+                  throw error;
+                }
+                localId = id;
               },
             });
           if (!localId) throw new Error("Нет записи об отправке A2A");
@@ -1645,18 +1655,28 @@ export function createCoordinatorServer(
         );
         const remoteId = decodeURIComponent(outboundTaskMatch[1]);
         const outboundTaskId = decodeURIComponent(outboundTaskMatch[2]);
+        const outboundTask = store.getA2AOutboundTask(outboundTaskId, auth.projectId);
+        if (!outboundTask || outboundTask.remoteId !== remoteId || typeof outboundTask.remoteTaskId !== "string") {
+          throw new HttpError(404, "Outbound A2A task не найден");
+        }
+        const draft = String(outboundTask.clientMessageId).startsWith("agat-draft-");
+        const channel = draft ? "model" : "agent";
+        const revision = requireTransfer(store,auth.projectId,channel);
         const remote = store.getA2ARemoteConnection(remoteId, auth.projectId, true);
         const remoteAuth = store.getA2ARemoteAuth(remoteId, auth.projectId);
-        const outboundTask = store.getA2AOutboundTask(outboundTaskId, auth.projectId);
-        if (!remote || !remoteAuth || !outboundTask || outboundTask.remoteId !== remoteId || typeof outboundTask.remoteTaskId !== "string") {
+        if (!remote || !remoteAuth) {
           throw new HttpError(404, "Outbound A2A task не найден");
         }
         const subjectToken = auth.local ? null : bearerToken(request.headers.authorization);
         const remoteTaskId = encodeURIComponent(outboundTask.remoteTaskId);
-        const draft = String(outboundTask.clientMessageId).startsWith("agat-draft-");
-        if (draft && (!supportsDraft(remote) || remote.authMode !== remoteAuth.mode)) {
-          throw new HttpError(409, "Подключение A2A изменилось");
-        }
+        const check = () => {
+          if (remote.authMode !== remoteAuth.mode || (draft && (!supportsDraft(remote) ||
+              store.getA2ARemoteAuth(remoteId, auth.projectId)?.bearerToken !== remoteAuth.bearerToken))) {
+            throw new HttpError(409, "Подключение A2A изменилось");
+          }
+          store.checkA2ATransfer(remote,channel,revision);
+        };
+        check();
         const upstream = await invokeA2ARemote(
           remote,
           remoteAuth,
@@ -1664,13 +1684,7 @@ export function createCoordinatorServer(
           cancelling ? `tasks/${remoteTaskId}:cancel` : `tasks/${remoteTaskId}`,
           cancelling ? {} : null,
           a2aOutboundPolicy,
-          draft ? {omitTaskHistory: true, beforeSend: () => {
-            const current = store.getA2ARemoteConnection(remoteId, auth.projectId, true);
-            if (current?.updatedAt !== remote.updatedAt || !supportsDraft(current)
-                || store.getA2ARemoteAuth(remoteId, auth.projectId)?.bearerToken !== remoteAuth.bearerToken) {
-              throw new HttpError(409, "Подключение A2A изменилось");
-            }
-          }} : undefined,
+          { omitTaskHistory: draft, beforeExchange: check, afterExchange: check, beforeSend: check },
         );
         // Task cancellation has no historyLength. Peers including Agat can
         // return the input message here. Never mirror it to a draft reader.
@@ -1688,15 +1702,17 @@ export function createCoordinatorServer(
         const auth = await authorize(request, config, identityProvider, DESIGN_ROLES, true);
         const body = await readJson<UpdateA2ARemoteInput>(request);
         if (body.skillId !== undefined) throw new HttpError(400, "Skill outbound peer неизменяем; создайте новую запись");
+        let revision: number | undefined;
         if (body.auth?.mode === "oauth2_token_exchange") {
           if (!auth.roles.has("admin")) {
             throw new HttpError(403, "Delegated OAuth A2A peer может настраивать только admin");
           }
+          revision = requireTransfer(store,auth.projectId,"agent");
           if (typeof body.auth.tokenUrl === "string") {
             await validateA2AOutboundTarget(body.auth.tokenUrl, a2aOutboundPolicy);
           }
         }
-        const updated = store.updateA2ARemote(manageA2ARemoteId, body, auth.projectId, connectionActor(auth));
+        const updated = store.updateA2ARemote(manageA2ARemoteId, body, auth.projectId, connectionActor(auth),revision);
         if (!updated) throw new HttpError(404, "Outbound A2A peer не найден");
         json(response, 200, updated);
         return;
@@ -2104,11 +2120,13 @@ export function createCoordinatorServer(
         return;
       }
 
-      if (pathname === "/api/v1/connections/model-policy" && (request.method === "GET" || request.method === "PUT")) {
+      const policyChannel = pathname === "/api/v1/connections/model-policy" ? "model"
+        : pathname === "/api/v1/connections/agent-policy" ? "agent" : null;
+      if (policyChannel && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
         if (url.searchParams.size) throw new HttpError(400,"Параметры политики берутся из текущего проекта");
-        const policy = request.method === "GET" ? modelPolicy(store,auth.projectId)
-          : setModelPolicy(store,auth.projectId,connectionActor(auth),await readJson<unknown>(request,1024,"unsigned-integer"));
+        const policy = request.method === "GET" ? projectPolicy(store,auth.projectId,policyChannel)
+          : setProjectPolicy(store,auth.projectId,policyChannel,connectionActor(auth),await readJson<unknown>(request,1024,"unsigned-integer"));
         response.setHeader("content-location",pathname);
         response.setHeader("x-agat-project-id",auth.projectId);
         json(response,200,policy);
@@ -3850,8 +3868,8 @@ export function createCoordinatorServer(
         json(response, error.status, {error:error.message,code:"MODEL_RECONCILIATION"});
         return;
       }
-      if (error instanceof ModelTransferError) {
-        json(response,error.status,{error:error.message,code:"MODEL_TRANSFER_POLICY"});
+      if (error instanceof TransferPolicyError) {
+        json(response,error.status,{error:error.message,code:error.code});
         return;
       }
       if (error instanceof ModelRevisionConflict) {

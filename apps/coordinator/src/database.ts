@@ -21,6 +21,7 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
+import { checkTransfer, decodePolicy, requireTransfer } from "./project-transfer-policy.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -3131,6 +3132,12 @@ export class AgatStore {
   private migrateFleetHa(): void {
     migrateProjectNames(this.db);
     const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as Row[];
+    // A partial pair is damaged, not an old admission. Never fill in a lost denial.
+    for (const prefix of ["external_models","direct_agents"]) {
+      const enabled = projectColumns.some(column => column.name === prefix + "_enabled");
+      const revision = projectColumns.some(column => column.name === prefix + "_revision");
+      if (enabled !== revision) throw new Error("Неполная схема разрешений проекта. Восстановите данные перед обновлением.");
+    }
     if (!projectColumns.some((column) => column.name === "home_region")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN home_region TEXT NOT NULL DEFAULT 'local';");
     }
@@ -3154,6 +3161,12 @@ export class AgatStore {
     }
     if (!projectColumns.some((column) => column.name === "external_models_revision")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN external_models_revision INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!projectColumns.some((column) => column.name === "direct_agents_enabled")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN direct_agents_enabled INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!projectColumns.some((column) => column.name === "direct_agents_revision")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN direct_agents_revision INTEGER NOT NULL DEFAULT 0;");
     }
     if (!projectColumns.some((column) => column.name === "fleet_revision")) {
       this.db.exec("ALTER TABLE projects ADD COLUMN fleet_revision INTEGER NOT NULL DEFAULT 1;");
@@ -7941,9 +7954,13 @@ export class AgatStore {
     discovered: import("./a2a-transport.js").DiscoveredA2ARemote,
     projectId = "default",
     actor = "system",
+    policyRevision?: number,
   ): Record<string, unknown> {
     const project = this.requireProject(projectId);
-    return this.guardedWrite(() => this.insertA2ARemote(input,discovered,project,actor));
+    return this.guardedWrite(() => {
+      requireTransfer(this,project,"agent",policyRevision," FOR SHARE");
+      return this.insertA2ARemote(input,discovered,project,actor);
+    }, "read_committed");
   }
 
   private insertA2ARemote(input: CreateA2ARemoteInput, discovered: import("./a2a-transport.js").DiscoveredA2ARemote,
@@ -8014,9 +8031,15 @@ export class AgatStore {
     input: UpdateA2ARemoteInput,
     projectId = "default",
     actor = "system",
+    policyRevision?: number,
   ): Record<string, unknown> | null {
     const project = this.requireProject(projectId);
-    return this.guardedWrite(() => this.editA2ARemote(id, input, project, actor), "read_committed");
+    return this.guardedWrite(() => {
+      if (input.auth?.mode === "oauth2_token_exchange") {
+        requireTransfer(this,project,"agent",policyRevision," FOR SHARE");
+      }
+      return this.editA2ARemote(id, input, project, actor);
+    }, "read_committed");
   }
 
   private editA2ARemote(id: string, input: UpdateA2ARemoteInput, project: string, actor: string) {
@@ -8092,11 +8115,23 @@ export class AgatStore {
     }, "read_committed");
   }
 
+  checkA2ATransfer(remote: A2ARemoteConnection, channel: "agent" | "model", revision: number) {
+    // Check registration and policy in one snapshot as the last step before network I/O.
+    const row = this.db.prepare(`SELECT p.*, r.updated_at AS registration_version
+      FROM projects p LEFT JOIN a2a_remotes r
+        ON r.project_id=p.id AND r.id=? AND r.enabled=1 AND r.auth_mode=?
+      WHERE p.id=?`).get(remote.id,remote.authMode,remote.projectId);
+    if (!row || row.registration_version !== remote.updatedAt) throw A2AOutboundConflict.registrationChanged();
+    checkTransfer(decodePolicy(row,channel),channel,revision);
+  }
+
   reserveDirectA2A(
     remote: A2ARemoteConnection, request: Record<string, unknown>,
-    actor: { subject: string; display: string }, delegated: boolean,
+    actor: { subject: string; display: string }, delegated: boolean, policyRevision: number,
   ): string {
     return this.guardedWrite(() => {
+      // Serialize the local receipt with project revocation, without holding a lock over HTTP.
+      requireTransfer(this,remote.projectId,"agent",policyRevision," FOR SHARE");
       const lock = this.db.dialect === "postgresql" ? " FOR UPDATE" : "";
       if (!this.db.prepare(`SELECT id FROM a2a_remotes
         WHERE project_id = ? AND id = ? AND enabled = 1 AND updated_at = ?` + lock)
@@ -8105,6 +8140,21 @@ export class AgatStore {
       }
       return String(this.insertA2AOutboundTask(remote, request, null, actor, delegated).id);
     }, "read_committed");
+  }
+
+  markDirectA2ANotSent(remote: A2ARemoteConnection, localId: string) {
+    // Only the caller that just reserved this direct send can know that it
+    // stopped before HTTP. Never infer that from a timeout or a lost reply.
+    this.guardedWrite(() => {
+      const result = this.db.prepare(`UPDATE a2a_outbound_tasks SET state='AGAT_NOT_SENT', updated_at=?
+        WHERE project_id=? AND remote_id=? AND id=? AND state='AGAT_OUTCOME_UNKNOWN'
+          AND remote_task_id IS NULL AND substr(client_message_id, 1, 11) <> 'agat-draft-'`)
+        .run(nowIso(),remote.projectId,remote.id,localId);
+      if (Number(result.changes) !== 1) throw new A2AOutboundConflict("Запись отправки A2A изменилась");
+      this.addEvent(null,null,null,"warn","a2a.outbound.blocked","Поручение A2A остановлено до отправки",{
+        projectId:remote.projectId, remoteId:remote.id, outboundTaskId:localId, state:"AGAT_NOT_SENT",
+      });
+    });
   }
 
   saveDirectA2AResult(remote: A2ARemoteConnection, localId: string, response: Record<string, unknown>) {
