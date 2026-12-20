@@ -9,7 +9,7 @@ import tempfile
 import uuid
 
 from prepare import profiles
-from workspace import ROOT, load_snapshot, sha
+from workspace import ROOT, load_snapshot, manifest_hash, sha, snapshot_manifest
 
 
 def main() -> None:
@@ -56,11 +56,17 @@ def main() -> None:
             read = invoke("call", "inspect", {"baseCommit": base, "path": "lib.py"})
             assert read["text"] == original and read["sha256"] == sha(original)
             edit = {"path": "lib.py", "text": original.replace("a-b", "a+b"), "beforeSha256": read["sha256"]}
-            args = {"baseCommit": base, "edits": [edit]}
+            manifest = snapshot_manifest(data)
+            version = manifest_hash(manifest)
+            assert read["snapshotSha256"] == version
+            args = {"baseCommit": base, "snapshotSha256": version, "edits": [edit]}
             preview = invoke("call", "diff", args)
+            assert preview["snapshotSha256"] == version
             subprocess.run([*git, "apply", "--check", "-"], input=preview["patch"].encode(), check=True)
             for _ in range(3):
                 check = invoke("call", "verify", args)
+                assert check["snapshotSha256"] == version and check["snapshot"] == manifest
+                assert check["command"] == manifest["runner"]["command"]
                 assert check["passed"] and check["exitCode"] == 0 and check["stdout"] == "ok\n"
                 assert check["patch"] == preview["patch"] and check["patchSha256"] == sha(preview["patch"])
             for replacement in ["    return a", "    print('x' * 9000)\n    return a+b"]:

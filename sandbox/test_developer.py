@@ -65,6 +65,7 @@ class GitWorkspaceTest(unittest.TestCase):
                  "commit.gpgsign=false", "commit", "-m", "test", "-q")
         self.commit = self.git("rev-parse", "HEAD").decode().strip()
         self.manifest = snapshot(self.repo, "demo", self.commit, ["lib.py"], "test.py", [])
+        self.version = workspace.manifest_hash(workspace.snapshot_manifest(self.manifest))
         self.edit = {"path": "lib.py", "text": "value = 2\n", "beforeSha256": workspace.sha("value = 1\n")}
 
     def git(self, *args, **kwargs):
@@ -77,7 +78,8 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.manifest, again)
         data = workspace.execute(again, "inspect", {"baseCommit": self.commit, "path": "lib.py"})
         self.assertEqual(data["sha256"], self.edit["beforeSha256"])
-        args = {"baseCommit": self.commit, "edits": [self.edit]}
+        self.assertEqual(data["snapshotSha256"], self.version)
+        args = {"baseCommit": self.commit, "snapshotSha256": self.version, "edits": [self.edit]}
         patches = [workspace.execute(again, "diff", args) for _ in range(3)]
         self.assertEqual(len({result["patchSha256"] for result in patches}), 1)
         self.git("apply", "--check", "--cached", "-", input=patches[0]["patch"].encode())
@@ -88,7 +90,7 @@ class GitWorkspaceTest(unittest.TestCase):
     def test_patch_preserves_unicode_line_separators_byte_for_byte(self):
         text = 'value = "a\u2028b\u2029c\x85d"\n'
         result = workspace.execute(self.manifest, "diff", {
-            "baseCommit": self.commit, "edits": [dict(self.edit, text=text)],
+            "baseCommit": self.commit, "snapshotSha256": self.version, "edits": [dict(self.edit, text=text)],
         })
         self.git("apply", "--cached", "-", input=result["patch"].encode())
         self.assertEqual(self.git("show", ":lib.py"), text.encode())
@@ -101,7 +103,7 @@ class GitWorkspaceTest(unittest.TestCase):
         for edit in [dict(self.edit, beforeSha256="bad"), dict(self.edit, path="test.py"), dict(self.edit, text=""),
                      dict(self.edit, command="bad"), dict(self.edit, text="a" * 65537 + "\n")]:
             with self.assertRaises(ValueError):
-                workspace.execute(self.manifest, "diff", {"baseCommit": self.commit, "edits": [edit]})
+                workspace.execute(self.manifest, "diff", {"baseCommit": self.commit, "snapshotSha256": self.version, "edits": [edit]})
         with self.assertRaises(ValueError):
             workspace.execute(self.manifest, "inspect", {"baseCommit": "HEAD"})
 
@@ -130,7 +132,7 @@ class GitWorkspaceTest(unittest.TestCase):
                     profiles(data, image)
                 with patch.object(workspace, "run_test") as run:
                     with self.assertRaises(ValueError):
-                        workspace.execute(data, "verify", {"baseCommit": self.commit, "edits": [self.edit]})
+                        workspace.execute(data, "verify", {"baseCommit": self.commit, "snapshotSha256": self.version, "edits": [self.edit]})
                     run.assert_not_called()
 
     def test_manifest_counts_bytes_and_paths_including_read_only_files(self):
@@ -176,6 +178,58 @@ class GitWorkspaceTest(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
             self.assertIn(b"duplicate key", result.stderr)
             self.assertNotIn(b"ignored private text", result.stderr)
+
+    def test_snapshot_version_binds_sources_permissions_and_runner(self):
+        fixture = dict(self.manifest, baseCommit="a" * 40)
+        manifest = workspace.snapshot_manifest(fixture)
+        self.assertEqual(workspace.manifest_hash(manifest),
+                         "eeb879498ae6d739b76d00213e849f635fb1a32b58d6cbf9887b625d7b7d3066")
+        original = dict(self.manifest, files={**self.manifest["files"], "notes.txt": "read\n", "second.py": "pass\n"})
+        listing = workspace.execute(original, "inspect", {"baseCommit": self.commit})
+        version = listing["snapshotSha256"]
+        self.assertEqual(workspace.manifest_hash(listing["snapshot"]), version)
+        self.assertEqual(listing["snapshot"]["runner"]["command"],
+                         ["/usr/local/bin/python", "-B", "-s", "-S", "test.py"])
+        self.assertNotIn("value = 1", json.dumps(listing["snapshot"]))
+        self.assertNotEqual(version, self.version)
+        reordered = dict(original, files=dict(reversed(list(original["files"].items()))))
+        self.assertEqual(workspace.manifest_hash(workspace.snapshot_manifest(reordered)), version)
+        for update in ({"repository": "other"}, {"editable": ["lib.py", "notes.txt"]}, {"test": "second.py"},
+                       {"files": {**original["files"], "test.py": "assert False\n"}},
+                       {"files": {**original["files"], "notes.txt": "other\n"}}):
+            with self.subTest(fields=list(update)):
+                self.assertNotEqual(workspace.manifest_hash(workspace.snapshot_manifest({**original, **update})), version)
+        with patch.object(workspace, "TEST_TIMEOUT", 5):
+            self.assertNotEqual(workspace.manifest_hash(workspace.snapshot_manifest(original)), version)
+
+    def test_stale_snapshot_never_starts_a_test(self):
+        arguments = {"baseCommit": self.commit, "edits": [self.edit]}
+        for tool in workspace.catalog(self.manifest):
+            schema = tool["inputSchema"]
+            self.assertEqual(schema["properties"]["snapshotSha256"]["const"], self.version)
+            self.assertEqual("snapshotSha256" in schema["required"], tool["name"] != "inspect")
+        with patch.object(workspace, "run_test") as run:
+            for action in ("diff", "verify"):
+                for added in ({}, {"snapshotSha256": None}, {"snapshotSha256": "0" * 64}):
+                    with self.subTest(action=action, added=added), self.assertRaisesRegex(ValueError, "snapshot"):
+                        workspace.execute(self.manifest, action, {**arguments, **added})
+            with self.assertRaisesRegex(ValueError, "snapshot"):
+                workspace.execute(self.manifest, "inspect", {"baseCommit": self.commit, "snapshotSha256": "bad"})
+            changed = dict(self.manifest, files={**self.manifest["files"], "test.py": "assert False\n"})
+            with self.assertRaisesRegex(ValueError, "snapshot"):
+                workspace.execute(changed, "verify", {**arguments, "snapshotSha256": self.version})
+            run.assert_not_called()
+
+    def test_profile_and_image_must_agree_on_the_snapshot_at_catalog_and_call(self):
+        command = [sys.executable, "-I", "-B", str(self.repo / "workspace.py")]
+        (self.repo / "workspace.py").write_bytes(Path(workspace.__file__).read_bytes())
+        changed = dict(self.manifest, files={**self.manifest["files"], "test.py": "assert False\n"})
+        (self.repo / "workspace.json").write_text(json.dumps(changed))
+        for tool in workspace.catalog(self.manifest):
+            for mode in ("catalog", "call"):
+                envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {"baseCommit": self.commit}}
+                with self.subTest(mode=mode, tool=tool["name"]), self.assertRaisesRegex(ValueError, "contract changed"):
+                    stdio_bridge.invoke(command, envelope, 65536, 5)
 
     def test_real_stdio_server_and_schema_drift(self):
         (self.repo / "workspace.json").write_text(json.dumps(self.manifest))

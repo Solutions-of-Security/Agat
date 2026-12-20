@@ -18,6 +18,7 @@ PROTOCOL = "2025-11-25"
 ROOT = Path(__file__).resolve().parent
 MAX_FILE = 128 * 1024
 MAX_OUTPUT = 8192
+TEST_TIMEOUT = 10
 MAX_SNAPSHOT = 4 * 1024 * 1024
 MAX_FILES = 128
 # JSON escaping may consume six bytes per input byte, plus paths and metadata.
@@ -103,8 +104,27 @@ def load_snapshot(path: Path) -> dict:
     return validate_snapshot(decode_object(encoded))
 
 
-def catalog(snapshot: dict) -> list[dict]:
+def runner_spec(test: str) -> dict:
+    return {"version": "agat.python-test.v1", "command": ["/usr/local/bin/python", "-B", "-s", "-S", test],
+            "cwd": ".", "environment": {"LANG": "C.UTF-8"}, "timeoutSeconds": TEST_TIMEOUT,
+            "maxOutputBytes": MAX_OUTPUT}
+
+
+def snapshot_manifest(snapshot: dict) -> dict:
     validate_snapshot(snapshot)
+    return {"contract": "agat.git-snapshot.v1", "repository": snapshot["repository"],
+            "baseCommit": snapshot["baseCommit"], "editable": sorted(snapshot["editable"]),
+            "files": {path: sha(text) for path, text in snapshot["files"].items()},
+            "runner": runner_spec(snapshot["test"])}
+
+
+def manifest_hash(manifest: dict) -> str:
+    # Keys and identifiers are ASCII. The original file bytes are represented only by their SHA-256.
+    return sha(json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False))
+
+
+def catalog(snapshot: dict) -> list[dict]:
+    version = manifest_hash(snapshot_manifest(snapshot))
     commit = snapshot["baseCommit"]
     path = {"type": "string", "pattern": PATH_PATTERN}
     changes = {"type": "array", "minItems": 1, "maxItems": 8, "items": {
@@ -115,7 +135,7 @@ def catalog(snapshot: dict) -> list[dict]:
     }}
     tools = []
     for name, description in (
-        ("inspect", "List files or read a UTF-8 file by path. Returns SHA-256 for edits."),
+        ("inspect", "List files or read one UTF-8 file. Use the returned snapshotSha256 and file SHA-256 for edits."),
         ("diff", "Preview a patch replacing editable files with full text ending in LF."),
         ("verify", "Test a patch in a new isolated copy. Supply the same edits as for diff. Check passed and exitCode."),
     ):
@@ -125,8 +145,9 @@ def catalog(snapshot: dict) -> list[dict]:
             "description": f'{snapshot["repository"]} @ {commit}. {description}',
             "inputSchema": {"type": "object", "additionalProperties": False,
                             "properties": {"baseCommit": {"type": "string", "const": commit},
+                                           "snapshotSha256": {"type": "string", "const": version},
                                            **({"path": path} if read else {"edits": changes})},
-                            "required": ["baseCommit"] if read else ["baseCommit", "edits"]},
+                            "required": ["baseCommit"] if read else ["baseCommit", "snapshotSha256", "edits"]},
             "annotations": {"readOnlyHint": True} if read else {"idempotentHint": True} if name == "diff" else {},
         })
     return tools
@@ -146,7 +167,8 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
     # the OCI executor, never by this check or the Python interpreter.
     if sys.platform != "linux" or ROOT != Path("/opt/agat") or os.getuid() != 65532:
         raise RuntimeError("container required")
-    command = [sys.executable, "-B", "-s", "-S", safe_path(snapshot["test"])]
+    runner = runner_spec(safe_path(snapshot["test"]))
+    command = runner["command"]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         directory = Path(tmp)
         for name, text in files.items():
@@ -155,11 +177,11 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
             with target.open("x", encoding="utf-8", newline="") as stream:
                 stream.write(text)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            process = subprocess.Popen(command, cwd=tmp, env={"LANG": "C.UTF-8"}, stdin=subprocess.DEVNULL,
+            process = subprocess.Popen(command, cwd=tmp, env=runner["environment"], stdin=subprocess.DEVNULL,
                                        stdout=out, stderr=err, start_new_session=True, preexec_fn=limit_test)
             timed_out = False
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=runner["timeoutSeconds"])
             except subprocess.TimeoutExpired:
                 timed_out = True
             finally:
@@ -180,22 +202,26 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
 
 
 def execute(snapshot: dict, tool: str, args: dict) -> dict:
-    validate_snapshot(snapshot)
+    manifest = snapshot_manifest(snapshot)
     if not isinstance(args, dict) or args.get("baseCommit") != snapshot["baseCommit"]:
         raise ValueError("wrong base commit")
+    version = manifest_hash(manifest)
+    if (tool != "inspect" or "snapshotSha256" in args) and args.get("snapshotSha256") != version:
+        raise ValueError("wrong workspace snapshot")
     files = snapshot["files"].copy()
     editable = set(snapshot["editable"])
     result = {"contract": "agat.git-workspace.v1", "operation": tool,
-              "repository": snapshot["repository"], "baseCommit": snapshot["baseCommit"]}
+              "repository": snapshot["repository"], "baseCommit": snapshot["baseCommit"], "snapshotSha256": version}
     if tool == "inspect":
-        if set(args) - {"baseCommit", "path"}:
+        if set(args) - {"baseCommit", "snapshotSha256", "path"}:
             raise ValueError("unexpected argument")
         if "path" in args:
             path = safe_path(args["path"])
             return {**result, "path": path, "text": files[path],
                     "sha256": sha(files[path]), "editable": path in editable}
-        return {**result, "files": sorted(files), "editable": sorted(editable), "test": snapshot["test"]}
-    if tool not in {"diff", "verify"} or set(args) != {"baseCommit", "edits"}:
+        return {**result, "files": sorted(files), "editable": sorted(editable), "test": snapshot["test"],
+                "snapshot": manifest}
+    if tool not in {"diff", "verify"} or set(args) != {"baseCommit", "snapshotSha256", "edits"}:
         raise ValueError("unsupported operation")
     edits = args["edits"]
     if not isinstance(edits, list) or not 1 <= len(edits) <= 8:
@@ -222,6 +248,7 @@ def execute(snapshot: dict, tool: str, args: dict) -> dict:
         raise ValueError("oversized patch")
     result.update(changes=changed, patch=patch, patchSha256=sha(patch))
     if tool == "verify":
+        result["snapshot"] = manifest
         result.update(run_test(snapshot, files))
     return result
 
@@ -240,7 +267,7 @@ def main() -> None:
         answer = {"jsonrpc": "2.0", "id": request["id"]}
         if method == "initialize" and state == "start":
             answer["result"] = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
-                                "serverInfo": {"name": "agat.git-workspace", "version": "1.0.0"}}
+                                "serverInfo": {"name": "agat.git-workspace", "version": "1.1.0"}}
             state = "initialized"
         elif method == "tools/list" and state == "ready":
             answer["result"] = {"tools": catalog(snapshot)}
@@ -250,7 +277,7 @@ def main() -> None:
                 answer["result"] = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                                     "isError": data.get("passed") is False}
             except (KeyError, ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError):
-                answer["result"] = {"content": [{"type": "text", "text": "Workspace operation rejected. Check base, editable paths, hashes and limits."}], "isError": True}
+                answer["result"] = {"content": [{"type": "text", "text": "Workspace operation rejected. Check base, snapshotSha256, editable paths, hashes and limits."}], "isError": True}
         else:
             answer["error"] = {"code": -32601, "message": "Unsupported method or state"}
         print(json.dumps(answer, ensure_ascii=False, allow_nan=False), flush=True)
