@@ -21,7 +21,7 @@ import { AuthenticationError } from "./auth.js";
 import { currentLocalIdentity, identityAudit } from "./local-identity-context.js";
 
 import { approvedReference, decodeModelPolicy } from "./model-transfer-policy.js";
-import { checkTransfer, decodePolicy, projectPolicy, requireTransfer } from "./project-transfer-policy.js";
+import { checkTransfer, decodePolicy, projectPolicy, requireTransfer, TransferPolicyError } from "./project-transfer-policy.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
@@ -317,8 +317,11 @@ function mcpLeaseDecision(decision: McpPolicyDecision, grant?: McpLeaseGrant): M
 
 // Only the coordinator stores the per-attempt grant. Timestamps of discovery
 // and display names may change freely.
-function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool & { risk: McpLeaseTool["risk"] }): string {
+function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool & { risk: McpLeaseTool["risk"] },
+  httpRevision: number): string {
   return sha256Text(canonicalJson({
+    // Preserve grants issued before the first change to the project.
+    ...(server.transport === "http" && httpRevision !== 0 && {httpRevision}),
     serverId: server.id, namespace: server.namespace, endpoint: server.endpoint,
     transport: server.transport, protocol: server.protocolVersion,
     credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt,
@@ -512,6 +515,18 @@ const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "m
 
 class IncompatibleServerModel extends Error {}
 export class ProcessDraftConflict extends Error {}
+// Earlier versions clipped policy metadata in UTF-16 code units. Accept
+// such escapes only for an exact round trip through the original writer.
+// Duplicate keys can never round-trip. Do not relax the wire parser.
+function storedMcpJson(raw:string):unknown {
+  try {return parseStrictJsonText(raw);}
+  catch (error) {
+    const value:unknown=JSON.parse(raw);
+    if (JSON.stringify(value)!==raw) throw error;
+    return value;
+  }
+}
+
 export class McpCallConflict extends Error {
   constructor() {
     super("Этот clientCallId уже использован для другого инструмента или набора аргументов.");
@@ -3133,10 +3148,14 @@ export class AgatStore {
     migrateProjectNames(this.db);
     const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as Row[];
     // A partial pair is damaged, not an old admission. Never fill in a lost denial.
-    for (const prefix of ["external_models","direct_agents","a2a_push"]) {
+    for (const prefix of ["external_models","direct_agents","a2a_push","mcp_http"]) {
       const enabled = projectColumns.some(column => column.name === prefix + "_enabled");
       const revision = projectColumns.some(column => column.name === prefix + "_revision");
       if (enabled !== revision) throw new Error("Неполная схема разрешений проекта. Восстановите данные перед обновлением.");
+    }
+    if (!projectColumns.some(column => column.name === "mcp_http_revision")) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN mcp_http_enabled INTEGER NOT NULL DEFAULT 1;");
+      this.db.exec("ALTER TABLE projects ADD COLUMN mcp_http_revision INTEGER NOT NULL DEFAULT 0;");
     }
     const pushColumns = this.db.prepare("PRAGMA table_info(a2a_push_configs)").all() as Row[];
     const pushRevision = pushColumns.some(column => column.name === "policy_revision");
@@ -5780,11 +5799,20 @@ export class AgatStore {
     return this.getMcpPolicySnapshot(project);
   }
 
+  // Project roles only read the global setting. Use one transaction
+  // lock, shared by activations and exclusive for an emergency change.
+  private lockMcpEmergency(mode:"read"|"write") {
+    if (this.db.dialect==="postgresql") {
+      this.db.exec(mode==="read" ? "SELECT pg_advisory_xact_lock_shared(867530907)" : "SELECT pg_advisory_xact_lock(867530907)");
+    }
+  }
+
   setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor): McpPolicySnapshot["emergencyDeny"] {
     const reason = typeof reasonValue === "string" ? reasonValue.trim().slice(0, 500) : "";
     if (!reason) throw new Error("Причина изменения emergency deny обязательна");
     const timestamp = nowIso();
     return this.transaction(() => {
+      this.lockMcpEmergency("write");
       const pending = enabled
         ? this.db.prepare("SELECT id, run_id, stage_id, node_id, public_name FROM mcp_tool_calls WHERE status = 'waiting_approval'")
           .all() as Row[]
@@ -6258,10 +6286,53 @@ export class AgatStore {
     };
   }
 
+  // Serialise the handoff of each HTTP request with administrative changes.
+  // Handlers may start the request, but must never wait for its response here.
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number {
+    return this.guardedWrite(() => {
+      const revision = requireTransfer(this,server.projectId,"mcp",expected," FOR SHARE");
+      this.lockMcpEmergency("read");
+      const emergency = storedMcpJson(this.getSetting("mcp_emergency_deny") ?? "") as {enabled?: unknown} | null;
+      if (emergency?.enabled !== false) throw new Error("MCP emergency-deny");
+      const pg = this.db.dialect === "postgresql";
+      // Credentials precede the server, matching key rotation.
+      if (server.credentialId) {
+        const credential = this.db.prepare("SELECT updated_at FROM credentials WHERE id=? AND project_id=?" +
+          (pg ? " FOR SHARE" : "")).get(server.credentialId,server.projectId);
+        if (!credential || !server.credential || credential.updated_at !== server.credential.updatedAt) {
+          throw new Error("Ключ MCP изменён или недоступен");
+        }
+      }
+      const current = this.db.prepare(`SELECT * FROM mcp_servers WHERE id=? AND project_id=?
+        AND enabled=1 AND transport='http'` + (pg ? " FOR NO KEY UPDATE" : "")).get(server.id,server.projectId);
+      if (!current || server.transport !== "http" || mcpSettingsRevision(current) !== server.settingsRevision ||
+          (!callId && current.updated_at !== server.updatedAt) || current.endpoint !== server.endpoint ||
+          (current.credential_id ?? null) !== server.credentialId) {
+        throw new Error("MCP-сервер удалён или изменён во время операции");
+      }
+      // Catalog writes require the exact snapshot. A tool call may span a
+      // refresh as long as its pinned contract and approvals are still valid.
+      if (callId) this.assertMcpToolCallExecutable(callId);
+      start();
+      return revision;
+    },"read_committed");
+  }
+
+  private mcpPolicyReady = false;
+
   dueMcpServerIds(limit = 10): string[] {
+    // PostgreSQL can still be running under the previous admission.
+    // Recheck a missing column after the offline upgrade.
+    if (!this.mcpPolicyReady) {
+      this.mcpPolicyReady = this.db.prepare("PRAGMA table_info(projects)").all()
+        .some(column => column.name === "mcp_http_revision");
+    }
+    const allowed = this.mcpPolicyReady ? ` AND EXISTS (SELECT 1 FROM projects p
+      WHERE p.id=mcp_servers.project_id AND p.mcp_http_enabled=1 AND p.mcp_http_revision>=0
+        AND p.mcp_http_revision%2=0)` : "";
     return (this.db.prepare(`
       SELECT id FROM mcp_servers
-      WHERE enabled = 1 AND transport = 'http'
+      WHERE enabled = 1 AND transport = 'http'${allowed}
         AND (last_error IS NOT NULL OR last_sync_at IS NULL OR catalog_expires_at IS NULL OR catalog_expires_at <= ?
           OR (catalog_json <> '[]' AND catalog_json NOT LIKE ?))
       ORDER BY CASE WHEN last_error IS NOT NULL THEN updated_at ELSE COALESCE(last_sync_at, '') END, id LIMIT ?
@@ -6305,9 +6376,20 @@ export class AgatStore {
     });
   }
 
+  private mcpHttpPermission(project: string) {
+    try { return projectPolicy(this,project,"mcp"); }
+    catch (error) {
+      // Malformed HTTP policy withholds HTTP tools, not local execution.
+      if (error instanceof TransferPolicyError && error.status === 503) return undefined;
+      throw error;
+    }
+  }
+
   private mcpLeaseTools(projectId: string): McpLeaseCandidate[] {
     const tools: McpLeaseCandidate[] = [];
+    const permission = this.mcpHttpPermission(projectId);
     for (const serverDto of this.listMcpServers(projectId)) {
+      if (serverDto.transport === "http" && !permission?.enabled) continue;
       if (serverDto.enabled !== true || serverDto.lastError != null) continue;
       if (serverDto.credentialId && !serverDto.credentialUpdatedAt) continue;
       for (const tool of serverDto.tools as Array<McpCatalogTool & {
@@ -6317,7 +6399,7 @@ export class AgatStore {
       }>) {
         if (tool.policy === "deny") continue;
         tools.push({
-          contractSha256: mcpToolContract(serverDto, tool),
+          contractSha256: mcpToolContract(serverDto,tool,permission?.revision ?? 0),
           publicName: tool.publicName,
           serverId: String(serverDto.id),
           serverName: String(serverDto.name),
@@ -6383,9 +6465,10 @@ export class AgatStore {
       const lease = parseJson<McpLeaseBinding | null>(stage.mcp_lease_json, null);
       const grant = lease?.leaseId === leaseId ? lease.contracts?.[publicName] : undefined;
       const replayBlocked = !allowedReplayTool(stage, tool);
-      const pinned = !!grant && !replayBlocked && [0, 1, 2].includes(grant.requiredApprovals) &&
+      const permission = server.transport === "http" ? this.mcpHttpPermission(project) : null;
+      const pinned = (permission === null || permission?.enabled === true) && !!grant && !replayBlocked && [0, 1, 2].includes(grant.requiredApprovals) &&
         ["low", "elevated", "high", "critical"].includes(grant.riskTier) &&
-        grant.contractSha256 === mcpToolContract(serverDto, tool);
+        grant.contractSha256 === mcpToolContract(serverDto,tool,permission?.revision ?? 0);
       const decision = mcpLeaseDecision(tool.decision, pinned ? grant : undefined);
       const resolved = {
         nodeId,
@@ -12034,6 +12117,7 @@ export class AgatStore {
     const blockedTools = new Set<string>();
     if (!required.length) return { blockers, signatures, notices, blockedTools };
     const servers = this.listMcpServers(project);
+    const http = this.mcpHttpPermission(project);
     type CatalogEntry = McpCatalogTool & { nameConflict?: boolean; policy: string; requiredApprovals: number; policySha256: string };
     const names = new Set(required);
     const entries = new Map<string, { server: Record<string, unknown>; tool: CatalogEntry }>();
@@ -12058,6 +12142,10 @@ export class AgatStore {
         blockers.push({ code: `${code}:${publicName}`, category, blocks, message: `${publicName}: ${message}`, recovery: { label: `Настроить ${publicName}`, href: recoveryLink("tools", target) } });
       };
       if (!enabled) add("mcp_disabled", "tools", "MCP gateway выключен.");
+      if (recoveryServer?.transport === "http" && !http?.enabled) {
+        add("tool_denied","tools",http ? "проект запретил обращения к MCP по HTTP." : "проверьте разрешение проекта на MCP по HTTP.");
+        continue;
+      }
       if (!entry) {
         if (recoveryServer?.requiresToolReview) add("tool_catalog", "tools", "сверьте описание и схему с исходным определением.");
         else if (recoveryServer && (recoveryServer.lastError || !recoveryServer.lastSyncAt)) add("tool_catalog", "tools", "проверьте и синхронизируйте существующий сервер.");
@@ -12092,7 +12180,9 @@ export class AgatStore {
         add("tool_scope", "scopes", reason);
         blockers[blockers.length - 1]!.recovery = { label: `Исправить credentials ${publicName}`, href: recoveryLink("tools", { ...target, credentials: String(server.credentialId ?? "") }) };
       }
-      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt ?? undefined });
+      signatures.push({ publicName, tool, endpoint: server.endpoint, sandbox: server.sandbox, credentialId: server.credentialId,
+        credentialUpdatedAt: server.credentialUpdatedAt ?? undefined,
+        ...(server.transport === "http" && http?.revision && {httpRevision:http.revision}) });
     }
     return { blockers, signatures, notices, blockedTools };
   }

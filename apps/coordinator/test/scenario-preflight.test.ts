@@ -5,6 +5,7 @@ import { loadConfig } from "../src/config.js";
 import { deploymentSnapshot } from "../src/deployment.js";
 import { EXECUTOR } from "../src/model-connections.js";
 import { normalizeCatalogTools } from "../src/mcp.js";
+import { setProjectPolicy } from "../src/project-transfer-policy.js";
 import { ScenarioPreflightError, type ScenarioPreflightContext } from "../src/scenario-preflight.js";
 import type { ProcessGraph, WorkerRegistration } from "../src/types.js";
 import { pdfFile, acceptFixtureExtraction } from "./knowledge-file-fixtures.js";
@@ -262,6 +263,15 @@ test("required tool catalog, gateway, policies and credential scopes are checked
   store.updateCredential(String(credential.id), { name: "CRM", type: "api_key", data: { apiKey: "never-return-this-secret" }, scope: { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["read"], risks: ["read"], allowCatalog: true, expiresAt: null } });
   assert.equal(check(store, id).runnableNow, true);
   assert.equal(store.preflightProcess(id, { version: 1 }, "default", { ...context, mcpEnabled: false })!.queueable, false);
+  setProjectPolicy(store,"default","mcp","admin",{enabled:false,revision:0});
+  const denied = check(store,id);
+  assert.equal(denied.queueable,false);
+  assert.ok(denied.blockers.some(item=>item.code==="tool_denied:crm__read" && item.blocks==="queue"));
+  for (const startMode of ["now","queue"] as const) {
+    assert.throws(()=>store.startProcess(id,{input:"test",version:1,startMode}),ScenarioPreflightError);
+  }
+  setProjectPolicy(store,"default","mcp","admin",{enabled:true,revision:1});
+  assert.equal(check(store,id).runnableNow,true);
   store.startProcess(id, { input: "test", version: 1, startMode: "now" });
   assert.equal(store.leaseNext(node, "test", false), null, "required tools cannot run with MCP disabled");
   store.setMcpEmergencyDeny(true, "Test emergency stop", { subject: "test-admin", display: "Test" });

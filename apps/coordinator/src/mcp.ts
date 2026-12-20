@@ -147,6 +147,7 @@ export interface McpGatewayStore {
   updateMcpServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null;
   deleteMcpServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean;
   setMcpToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null;
+  withMcpHttp(server: McpServerConnection, expected: number | undefined, start: () => void, callId?: string): number;
   dueMcpServerIds(limit?: number): string[];
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
@@ -181,14 +182,17 @@ export interface McpCatalogResult {
   cacheScope: string;
 }
 
+type HttpDispatch = (start: () => void) => void;
+
 export interface McpUpstreamClient {
-  listTools(server: McpServerConnection, assertAllowed?: () => void): Promise<McpCatalogResult>;
+  listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult>;
   callTool(
     server: McpServerConnection,
     tool: McpCatalogTool,
     argumentsValue: Record<string, unknown>,
     assertAllowed?: () => void,
     callId?: string,
+    dispatch?: HttpDispatch,
   ): Promise<unknown>;
 }
 
@@ -464,14 +468,20 @@ export function isReservedMcpCredentialHeader(name: string): boolean {
   return RESERVED_MCP_HEADERS.has(name.toLowerCase());
 }
 
-function boundedFetch(timeoutMs: number, maxResponseBytes: number): FetchLike {
+function boundedFetch(timeoutMs: number, maxResponseBytes: number, dispatch?: HttpDispatch): FetchLike {
   let catalogBytes = 0;
   return async (url, init) => {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const signal = init?.signal
       ? AbortSignal.any([init.signal, timeoutSignal])
       : timeoutSignal;
-    const response = await fetch(url, { ...init, signal, redirect: "error" });
+    // The SDK can issue discovery and several catalog requests for a single
+    // operation. Check each handoff separately, before sending credentials.
+    const response = await new Promise<Response>((resolve,reject) => {
+      const start = () => { void fetch(url,{ ...init,signal,redirect:"error" }).then(resolve,reject); };
+      if (dispatch) dispatch(start);
+      else start();
+    });
     const catalog = new Headers(init?.headers).get("mcp-method") === "tools/list";
     const contentLength = Number.parseInt(response.headers.get("content-length") ?? "", 10);
     if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
@@ -512,6 +522,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     server: McpServerConnection,
     credentialOperation: "catalog" | "tool",
     tool: McpCatalogTool | undefined,
+    dispatch: HttpDispatch | undefined,
     operation: (client: Client, verifyList: (count: number) => Pick<McpCatalogResult, "cacheScope" | "ttlMs">) => Promise<T>,
   ): Promise<T> {
     const client = new Client({ name: "agat-mcp-gateway", version: MCP_CLIENT_VERSION }, {
@@ -521,7 +532,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     });
     const transport = new StreamableHTTPClientTransport(new URL(server.endpoint), {
       requestInit: { headers: credentialHeaders(server, credentialOperation, tool), redirect: "error" },
-      fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes),
+      fetch: boundedFetch(this.options.requestTimeoutSeconds * 1_000, this.options.maxResponseBytes,dispatch),
     });
     // The SDK aggregates pages, stops on a cursor cycle, and removes invalid
     // header declarations. Reject partial results instead of publishing them.
@@ -552,7 +563,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     }
   }
 
-  async listTools(server: McpServerConnection, assertAllowed?: () => void): Promise<McpCatalogResult> {
+  async listTools(server: McpServerConnection, assertAllowed?: () => void, dispatch?: HttpDispatch): Promise<McpCatalogResult> {
     if ((server.transport ?? "http") !== "http") {
       if (server.sandbox && isManagedStdio(server.sandbox)) {
         if (!this.sandbox || !assertAllowed) throw new Error("Не настроен контроль MCP STDIO");
@@ -566,7 +577,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       if (!server.sandbox || server.catalog.length !== 1) throw new Error("Каталог isolated MCP tool повреждён");
       return { tools: server.catalog, ttlMs: 86_400_000, cacheScope: "private" };
     }
-    return this.useClient(server, "catalog", undefined, async (client, verifyList) => {
+    return this.useClient(server, "catalog", undefined, dispatch, async (client, verifyList) => {
       const result = await client.listTools(undefined, { cacheMode: "refresh" });
       return {
         ...verifyList(result.tools.length),
@@ -581,6 +592,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
     argumentsValue: Record<string, unknown>,
     assertAllowed?: () => void,
     callId?: string,
+    dispatch?: HttpDispatch,
   ): Promise<CallToolResult> {
     if ((server.transport ?? "http") !== "http") {
       if (!this.sandbox) throw new Error("Sandbox executor не настроен");
@@ -602,7 +614,7 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         assertAllowed: assertAllowed ?? (() => undefined),
       }) as Promise<CallToolResult>;
     }
-    return this.useClient(server, "tool", tool, (client) => {
+    return this.useClient(server, "tool", tool, dispatch, (client) => {
       assertAllowed?.();
       return client.callTool({
         name: tool.name,
@@ -663,14 +675,22 @@ export class McpGateway {
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
 
+  private httpDispatch(server: McpServerConnection, callId?: string): HttpDispatch | undefined {
+    if (server.transport !== "http") return undefined;
+    const revision = this.store.withMcpHttp(server,undefined,() => {},callId);
+    return start => { this.store.withMcpHttp(server,revision,start,callId); };
+  }
+
   async syncServer(id: string, projectId?: string): Promise<Record<string, unknown> | null> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
     const server = this.store.getMcpServerConnection(id, projectId);
     if (!server) return null;
     if (!server.enabled) throw new Error("MCP-сервер выключен");
+    const dispatch = this.httpDispatch(server);
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       const assertCurrent = () => {
+        if (dispatch) return dispatch(() => {});
         if (!isManagedStdio(server.sandbox)) return;
         const current = this.store.getMcpServerConnection(id, server.projectId);
         if (!current?.enabled || current.namespace !== server.namespace ||
@@ -679,13 +699,16 @@ export class McpGateway {
           throw new Error("MCP STDIO отключён или профиль изменён");
         }
       };
-      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"), assertCurrent);
-      assertCurrent();
-      this.store.saveMcpCatalog(id, result.tools, result.ttlMs, result.cacheScope, server);
+      const result = await this.upstream.listTools(scopedMcpServerCredential(server, "catalog"),assertCurrent,dispatch);
+      const save = () => this.store.saveMcpCatalog(id,result.tools,result.ttlMs,result.cacheScope,server);
+      if (dispatch) dispatch(save);
+      else { assertCurrent(); save(); }
     } catch (error) {
       const current = this.store.getMcpServerConnection(id, server.projectId);
       if (current?.endpoint === server.endpoint && current.namespace === server.namespace) {
-        this.store.saveMcpCatalogError(id, error instanceof Error ? error.message : "Ошибка синхронизации MCP", server);
+        const fail = () => this.store.saveMcpCatalogError(id,error instanceof Error ? error.message : "Ошибка синхронизации MCP",server);
+        if (dispatch) dispatch(fail);
+        else fail();
       }
       throw error;
     }
@@ -747,6 +770,7 @@ export class McpGateway {
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
+      const dispatch = this.httpDispatch(execution.server,execution.callId);
       const scopedServer = scopedMcpServerCredential(execution.server, "tool", execution.tool);
       const result = await this.telemetry.withMcpRequest({
         serverName: execution.server.name,
@@ -766,6 +790,7 @@ export class McpGateway {
         execution.arguments,
         () => this.store.assertMcpToolCallExecutable(execution.callId),
         execution.callId,
+        dispatch,
       ));
       this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };

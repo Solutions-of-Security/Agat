@@ -4058,6 +4058,63 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("locks the HTTP MCP permission and destination during handoff on another replica",async () => {
+    const project = "mcpgate-" + randomUUID().slice(0,8), credentialsKey = randomUUID();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-mcp-gate-"));
+    const open = (side:string) => new AgatStore(":postgresql:",{...storeOptions(project+side,dir),credentialsKey});
+    const first = open("-a"), second = open("-b");
+    try {
+      first.createProject({id:project,name:project,homeRegion:cellRegion,residencyDomain:cellResidencyDomain});
+      const key = {name:"Contacts",type:"api_key" as const,data:{apiKey:"fixture"}};
+      const credentialId = String(first.createCredential(key,project).id);
+      const id = String(first.createMcpServer({name:"Contacts",namespace:"contacts",endpoint:"https://contacts.invalid",
+        credentialId},project).id);
+      const original = first.getMcpServerConnection(id,project)!;
+      const update = (table:string,key:string) =>
+        second.db.prepare("SELECT id FROM " + table + " WHERE id=? FOR NO KEY UPDATE NOWAIT").get(key);
+      const rows = [["projects",project],["mcp_servers",id],["credentials",credentialId]] as const;
+      let sent = 0;
+      const prepare = first.db.prepare.bind(first.db);
+      let orderChecked = false;
+      try {
+        first.db.prepare = sql => {
+          if (sql.includes("FROM mcp_servers") && sql.includes("FOR NO KEY UPDATE")) {
+            assert.throws(()=>update("credentials",credentialId),(error:unknown)=>(error as {code?:string}).code==="55P03");
+            orderChecked = true;
+          }
+          return prepare(sql);
+        };
+        first.withMcpHttp(original,undefined,()=>{});
+        assert.ok(orderChecked);
+      } finally { first.db.prepare = prepare; }
+      const version = first.withMcpHttp(original,undefined,()=>{
+        for (const [table,key] of rows) {
+          assert.throws(()=>update(table,key),(error:unknown)=>(error as {code?:string}).code==="55P03",table);
+        }
+        sent++;
+      });
+      assert.equal(version,0);
+      for (const [table,key] of rows) assert.equal(update(table,key)?.id,key);
+      const send = (revision: number) => first.withMcpHttp(original,revision,()=>{sent++;});
+      setProjectPolicy(second,project,"mcp","admin",{enabled:false,revision:0});
+      assert.throws(()=>send(0),/запрещена/);
+      assert.ok(!first.dueMcpServerIds(100).includes(id));
+      setProjectPolicy(second,project,"mcp","admin",{enabled:true,revision:1});
+      assert.throws(()=>send(0),/изменилось/);
+      assert.equal(send(2),2);
+      second.updateCredential(credentialId,{...key,data:{apiKey:"rotated"}},project);
+      assert.throws(()=>send(2),/изменён/);
+      const changed = first.getMcpServerConnection(id,project)!;
+      second.updateMcpServer(id,{enabled:false},project);
+      assert.throws(()=>first.withMcpHttp(changed,2,()=>{sent++;}),/изменён/);
+      assert.equal(sent,2);
+    } finally {
+      second.close();
+      first.close();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
+  });
+
   it("revokes push notifications across replicas without invalidating the task", async () => {
     const project = "notify-" + randomUUID().slice(0,8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),"agat-pg-push-"));

@@ -398,7 +398,7 @@ test("shutdown releases a browser preconnect while an admitted request still fin
   }
 }));
 
-for (const channel of ["model","agent","push"]) test("only an admin credential for this project can change its " + channel + " permission", async () => fixture(async f => {
+for (const channel of ["model","agent","push","mcp"]) test("only an admin credential for this project can change its " + channel + " permission", async () => fixture(async f => {
   const reader = f.issue(f.owner.principal,{scopes:["read"]});
   const path = "/connections/" + channel + "-policy";
   const change = {revision:0,enabled:false};

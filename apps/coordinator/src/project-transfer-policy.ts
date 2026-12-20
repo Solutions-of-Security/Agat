@@ -8,6 +8,11 @@ const channels = {
     denied: "Передача данных внешним моделям запрещена в этом проекте",
     input: "Укажите разрешение на внешние модели и текущую версию",
   },
+  mcp: {
+    columns: "mcp_http", target: "mcp-http", code: "MCP_TRANSFER_POLICY",
+    denied: "Передача данных серверам MCP по HTTP запрещена в этом проекте",
+    input: "Укажите разрешение на обращения к MCP по HTTP и текущую версию",
+  },
   push: {
     columns: "a2a_push", target: "a2a-push", code: "A2A_PUSH_POLICY",
     denied: "Уведомления A2A запрещены в этом проекте",

@@ -2130,7 +2130,8 @@ export function createCoordinatorServer(
 
       const policyChannel = pathname === "/api/v1/connections/model-policy" ? "model"
         : pathname === "/api/v1/connections/agent-policy" ? "agent"
-        : pathname === "/api/v1/connections/push-policy" ? "push" : null;
+        : pathname === "/api/v1/connections/push-policy" ? "push"
+        : pathname === "/api/v1/connections/mcp-policy" ? "mcp" : null;
       if (policyChannel && (request.method === "GET" || request.method === "PUT")) {
         const auth = await authorize(request,config,identityProvider,ADMIN_ROLES,true);
         requireMatchingSession(request,auth,identityProvider,"Сессия изменилась. Проверьте разрешение заново.");

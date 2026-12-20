@@ -14,6 +14,7 @@ import {
   type McpServerConnection,
   type McpUpstreamClient,
 } from "../src/mcp.js";
+import { setProjectPolicy } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import type { SandboxExecution, SandboxExecutor } from "../src/sandbox.js";
 
@@ -96,6 +97,148 @@ function readTool(name = "find_customer"): Tool {
 }
 
 describe("MCP gateway and risk policy", () => {
+  it("reads a legacy emergency reason without accepting a missing or ambiguous HTTP decision",async () => {
+    const {store,gateway,upstream}=setup();
+    upstream.tools=[readTool()];
+    const id=String(store.createMcpServer({name:"Legacy",namespace:"legacy",endpoint:"https://legacy.invalid"}).id);
+    const update = store.db.prepare("UPDATE settings SET value=? WHERE key='mcp_emergency_deny'");
+    const old = {enabled:false,reason:"x".repeat(499)+"\ud83d",actor:"a".repeat(199)+"\ud83d"};
+    update.run(JSON.stringify(old));
+    assert.ok(await gateway.syncServer(id,"default"));
+    const connection = store.getMcpServerConnection(id)!;
+    for (const value of ['{"enabled":true,"enabled":false}','{}','{"enabled":0}',JSON.stringify({...old,enabled:true})]) {
+      update.run(value);
+      let sent=false;
+      assert.throws(()=>store.withMcpHttp(connection,0,()=>{sent=true;}));
+      assert.equal(sent,false);
+    }
+  });
+
+  it("keeps scheduled catalogs out of blocked projects and rejects stale pages and results", async () => {
+    const { store, gateway, upstream } = setup();
+    const policy = (enabled:boolean,revision:number) =>
+      setProjectPolicy(store,"default","mcp","owner",{enabled,revision});
+    const options = {name:"Contacts",namespace:"contacts",endpoint:"https://contacts.invalid",
+      trustAnnotations:true,defaultPolicy:"auto" as const};
+    upstream.tools=[readTool()];
+    const id = String((await gateway.createServer(options,"default")).id);
+    const first = store.getMcpServerConnection(id)!;
+    const inFlight = gateway.syncServer(id,"default");
+    policy(false,0);
+    await assert.rejects(inFlight,/запрещена/);
+    assert.equal(store.getMcpServerConnection(id)?.updatedAt,first.updatedAt);
+    assert.equal(store.getMcpServerConnection(id)?.catalogFailed,false);
+    const original = upstream.listTools.bind(upstream);
+    let reads = 0;
+    upstream.listTools = async server => { reads++; return original(server); };
+    store.createProject({id:"another",name:"Another"});
+    const other = String(store.createMcpServer(options,"another").id);
+    const blocked = await gateway.createServer({...options,namespace:"another",name:"Denied"},"default");
+    await assert.rejects(gateway.syncServer(String(blocked.id),"default"),/запрещена/);
+    store.db.exec("UPDATE mcp_servers SET catalog_expires_at='2000-01-01T00:00:00.000Z'");
+    assert.deepEqual(store.dueMcpServerIds(1),[other]);
+    await gateway.refreshDueServers();
+    assert.equal(reads,1);
+    assert.deepEqual(store.dueMcpServerIds(),[]);
+    assert.equal(store.getMcpServerConnection(other,"default"),null);
+    assert.equal(store.getMcpServerConnection(other,"another")!.catalog.length,1);
+    assert.equal(addWorkerAndLease(store).lease.mcpTools.length,0);
+    policy(true,1);
+    const obsolete = gateway.syncServer(id,"default");
+    policy(false,2);
+    policy(true,3);
+    await assert.rejects(obsolete,/изменилось/);
+    assert.equal(store.getMcpServerConnection(id)?.catalogFailed,false);
+    await gateway.syncServer(id,"default");
+    assert.equal(reads,3);
+  });
+
+  it("revokes both issued HTTP tools and outstanding votes even after the project is re-enabled",async () => {
+    const {store,upstream,gateway}=setup();
+    upstream.tools=[readTool()];
+    const server = await gateway.createServer({name:"Customer",namespace:"crm",endpoint:"https://crm.invalid",
+      defaultPolicy:"approval",trustAnnotations:true},"default");
+    const request = ({nodeId,lease}: ReturnType<typeof addWorkerAndLease>,id:string) => ({
+      nodeId,leaseId:lease.leaseId,publicName:"crm__find_customer",clientCallId:id,arguments:{id:"30"},
+    });
+    const old = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool(request(old,"pending"));
+    assert.equal(pending.status,"waiting_approval");
+    setProjectPolicy(store,"default","mcp","owner",{enabled:false,revision:0});
+    assert.equal(store.resolveMcpLeaseTool(old.nodeId,old.lease.leaseId,"crm__find_customer"),null);
+    setProjectPolicy(store,"default","mcp","owner",{enabled:true,revision:1});
+    assert.equal(store.resolveMcpLeaseTool(old.nodeId,old.lease.leaseId,"crm__find_customer"),null);
+    const outcome = await gateway.decideCall(pending.callId,"approve","default","operator");
+    assert.equal(outcome.status,"rejected");
+    assert.equal(upstream.calls.length,0);
+    assert.equal(store.getMcpServerConnection(String(server.id))!.enabled,true);
+    store.cancelRun(old.lease.run.id,"default");
+    const fresh = addWorkerAndLease(store);
+    assert.equal(fresh.lease.mcpTools.length,1);
+    const again = await gateway.callLeaseTool(request(fresh,"fresh"));
+    assert.equal(again.status,"waiting_approval");
+    assert.equal((await gateway.decideCall(again.callId,"approve","default","operator")).status,"completed");
+    assert.equal(upstream.calls.length,1);
+  });
+
+  it("guards every SDK request, including discovery, a second tools/list page and tools/call",async () => {
+    const {store}=setup();
+    const telemetry = new CoordinatorTelemetry({enabled:false,serviceName:"test",exporterEndpoint:""});
+    const gateway = new McpGateway(store,telemetry,{enabled:true,requestTimeoutSeconds:5,
+      maxResponseBytes:100_000,approvalTtlSeconds:60});
+    const original = globalThis.fetch;
+    restoreFetch = () => { globalThis.fetch=original; };
+    const seen:string[] = [];
+    let stopAt = "tools/list";
+    let refresh: (()=>void) | undefined;
+    const policy = (enabled:boolean,revision:number) =>
+      setProjectPolicy(store,"default","mcp","owner",{enabled,revision});
+    globalThis.fetch = (async (_input:RequestInfo|URL,init?: RequestInit) => {
+      const {method,id}=JSON.parse(String(init?.body)) as {method:string;id:string};
+      seen.push(method);
+      const result = method === "server/discover" ? {
+        resultType:"complete",ttlMs:60_000,cacheScope:"private",supportedVersions:["2026-07-28"],
+        capabilities:{tools:{}},_meta:{"io.modelcontextprotocol/serverInfo":{name:"peer",version:"1.0.0"}},
+      } : method === "tools/call" ? {resultType:"complete",content:[{type:"text",text:"ok"}]}
+        : {resultType:"complete",ttlMs:45_000,cacheScope:"private",tools:[readTool()],...(method===stopAt && {nextCursor:"next"})};
+      if (method==="server/discover" && refresh) {
+        await Promise.resolve();
+        refresh();
+      }
+      if (method===stopAt) {
+        // Change the permission after the transport has taken ownership.
+        await Promise.resolve();
+        policy(false,method==="tools/list" ? 0 : 2);
+      }
+      return Response.json({jsonrpc:"2.0",id,result});
+    }) as typeof fetch;
+    const id=String(store.createMcpServer({name:"External",namespace:"external",endpoint:"https://peer.invalid",
+      trustAnnotations:true,defaultPolicy:"auto"},"default").id);
+    await assert.rejects(gateway.syncServer(id,"default"),/запрещена/);
+    assert.deepEqual(seen,["server/discover","tools/list"]);
+    assert.equal(store.getMcpServerConnection(id)!.catalog.length,0);
+    await assert.rejects(gateway.syncServer(id,"default"),/запрещена/);
+    assert.equal(seen.length,2);
+    policy(true,1);
+    stopAt="";
+    await gateway.syncServer(id,"default");
+    assert.deepEqual(seen.slice(2),["server/discover","tools/list"]);
+    const {nodeId,lease}=addWorkerAndLease(store);
+    const current = store.getMcpServerConnection(id)!;
+    refresh = () => store.saveMcpCatalog(id,current.catalog,60_000,"private",current);
+    const unchanged = await gateway.callLeaseTool({nodeId,leaseId:lease.leaseId,publicName:"external__find_customer",
+      clientCallId:"refresh",arguments:{id:"0"}});
+    assert.equal(unchanged.status,"completed");
+    assert.notEqual(store.getMcpServerConnection(id)!.updatedAt,current.updatedAt);
+    assert.deepEqual(seen.slice(4),["server/discover","tools/call"]);
+    refresh=undefined;
+    stopAt="server/discover";
+    const attempt = await gateway.callLeaseTool({nodeId,leaseId:lease.leaseId,publicName:"external__find_customer",
+      clientCallId:"once",arguments:{id:"1"}});
+    assert.notEqual(attempt.status,"completed");
+    assert.deepEqual(seen.slice(6),["server/discover"]);
+  });
+
   it("migrates legacy MCP calls to risk-tier policy snapshots", () => {
     const dbPath = `/tmp/agat-mcp-policy-migration-${Date.now()}-${Math.random().toString(16).slice(2)}.db`;
     temporaryFiles.push(dbPath);
@@ -1604,6 +1747,7 @@ describe("MCP gateway and risk policy", () => {
     });
     assert.equal(pending.status, "waiting_approval");
     assert.equal(pending.requiredApprovals, 2);
+    setProjectPolicy(store,"default","mcp","admin",{enabled:false,revision:0});
     await gateway.decideCall(pending.callId, "approve", "default", { subject: "one", display: "one" });
     const completed = await gateway.decideCall(pending.callId, "approve", "default", { subject: "two", display: "two" });
     assert.equal(completed.status, "completed");
