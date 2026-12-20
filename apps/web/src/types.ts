@@ -1701,6 +1701,7 @@ export interface ModelCallSummary {
     skillId?: string;
     actualProvider?: string;
     requestId?: string;
+    serverTools?: "reported" | "unverified";
     reservation?: {kind:"local"|"fixed"; reservedMicros:number} | {
       kind:"tokens"; reservedMicros:number; inputMicros:number; outputMicros:number;
       inputLimit:number; outputLimit:number;

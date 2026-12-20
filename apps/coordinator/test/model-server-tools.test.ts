@@ -136,10 +136,15 @@ test("server tool charges stay visible on HTTP success and failure and only a fu
       const settle=(fields:object)=>reconcileModelCall(store,"default",String(call.id),{...base,...fields},"admin");
       assert.throws(()=>settle({inputTokens:11,outputTokens:5}),{status:409});
       assert.equal(registry.summary("default").calls.find(row=>row.run_id===run.id)!.status,"failed_unknown");
-      const receipt=settle({costMicros:201});
+      const costMicros=flag==="unverified" ? 0 : 201;
+      const receipt=settle({costMicros});
       assert.equal(receipt.status,"failed_settled");
-      assert.equal(receipt.chargedMicros,201);
-      assert.deepEqual(settle({costMicros:201}),{...receipt,replayed:true});
+      assert.equal(receipt.chargedMicros,costMicros);
+      assert.deepEqual(settle({costMicros}),{...receipt,replayed:true});
+      const updated=registry.summary("default").calls.find(row=>row.run_id===run.id)!;
+      assert.equal(updated.details.serverTools,flag);
+      assert.equal(updated.details.reconciliation?.source,"amount");
+      assert.equal(updated.charged_micros,costMicros);
       assert.equal(sends,start+1);
     }
   }
