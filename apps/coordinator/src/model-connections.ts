@@ -740,7 +740,7 @@ export class ModelConnections {
   async execute(lease: LeasePayload, signal: AbortSignal) {
     // Older coordinators could already have queued a structured node, including
     // a standalone node test. Check its pinned configuration before any reservation.
-    const row = this.db.prepare(`SELECT r.project_id, s.activity_json, s.process_node_id, pi.graph_json
+    const row = this.db.prepare(`SELECT r.project_id, s.activity_json, s.agent_snapshot_json, s.process_node_id, pi.graph_json
       FROM runs r JOIN stages s ON s.run_id = r.id LEFT JOIN process_instances pi ON pi.run_id = r.id
       WHERE r.id = ? AND s.id = ? AND s.lease_id = ?`).get(lease.run.id, lease.stage.id, lease.leaseId);
     if (!row) throw new Error("Запуск больше не активен");
@@ -751,6 +751,9 @@ export class ModelConnections {
     }
     const project = String(row.project_id);
     const c = this.resolve(project,lease.agent.model!);
+    const source = JSON.parse(String(row.agent_snapshot_json ?? "{}"))?.source;
+    const evaluation = source === "evaluation" || source === "model_judge" || lease.agent.id === "__agat_eval_judge__";
+    if (evaluation && !c.local) throw new Error("Для оценки нужна локальная модель");
     if (pinned(c)!==lease.agent.model || lease.agent.runtime!=="single" || lease.knowledge.groups.length || lease.mcpTools.length || lease.dataPolicy)
       throw new Error("Серверная модель поддерживает только закреплённый текстовый шаг без RAG и инструментов");
     const messages=agentMessages(c.local,lease.agent.systemPrompt,lease.run.input,lease.context,lease.knowledge);
@@ -808,8 +811,13 @@ export class ModelConnections {
         : generation!.parse(await providerRequest(c,key,generation!.body,beforeSend,signal,capture,handoff,sending),capture);
       if (generation) checkGenerationUsage(generation.budget, answer);
       if (key && JSON.stringify(answer).includes(key)) throw new Error("Провайдер вернул ключ в ответе");
+      // A provider may omit the label. An explicit contradiction must fail
+      // both the evaluation and its receipt before either records success.
+      if (evaluation && (answer.invalidModelLabel || (answer.model !== undefined && answer.model !== c.model))) {
+        throw new Error("Провайдер не подтвердил модель эксперимента");
+      }
       this.settle(project,lease,c,generation?.budget,reservation,answer,"completed",undefined,generation?.route);
-      return { answer, c };
+      return { answer, c, evaluation };
     } catch(error) {
       // Once sent, a missing, ambiguous or rejected draft requires manual
       // reconciliation. Never pass peer content to the operator as an error.

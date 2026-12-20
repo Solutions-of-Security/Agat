@@ -9731,6 +9731,9 @@ export class AgatStore {
             UPDATE eval_experiment_items
             SET judge_run_id = ?, judge_error = NULL, updated_at = ? WHERE id = ?
           `).run(judgeRunId, timestamp, String(item.id));
+          this.addEvent(String(item.run_id), null, null, "info", "eval.judge.requested", "Запрошена оценка модели", {
+            experimentId, itemId: item.id, judgeRunId, model: judgeModel.execution,
+          });
           this.addEvent(judgeRunId, null, null, "info", "eval.judge.queued", "Model judge добавлен в локальную очередь", {
             experimentId,
             itemId: item.id,
@@ -9741,6 +9744,12 @@ export class AgatStore {
         }
         this.db.prepare("UPDATE eval_experiments SET updated_at = ? WHERE id = ?")
           .run(timestamp, experimentId);
+        this.addEvent(null, null, null, "info", "eval.judge.batch.created", `Model judge запущен для experiment «${String(experiment.name)}»`, {
+          projectId: project,
+          experimentId,
+          model,
+          actor: actor.slice(0, 200),
+        });
       });
     } catch (error) {
       for (const runId of startedRunIds) {
@@ -9748,12 +9757,6 @@ export class AgatStore {
       }
       throw error;
     }
-    this.addEvent(null, null, null, "info", "eval.judge.batch.created", `Model judge запущен для experiment «${String(experiment.name)}»`, {
-      projectId: project,
-      experimentId,
-      model,
-      actor: actor.slice(0, 200),
-    });
     return this.getEvalExperiment(experimentId, project);
   }
 
@@ -10014,6 +10017,8 @@ export class AgatStore {
         r.status AS candidate_status, r.started_at AS run_started_at, r.completed_at AS run_completed_at,
         (SELECT output FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS candidate_output,
         (SELECT metrics_json FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS candidate_metrics,
+        CASE WHEN EXISTS (SELECT 1 FROM events e WHERE e.run_id = r.id AND e.project_id = r.project_id
+          AND e.type = 'eval.judge.requested') THEN 1 ELSE 0 END AS judge_requested,
         jr.status AS judge_status
       FROM eval_experiment_items i
       JOIN eval_examples ex ON ex.id = i.example_id
@@ -10021,6 +10026,17 @@ export class AgatStore {
       LEFT JOIN runs jr ON jr.id = i.judge_run_id
       WHERE i.experiment_id = ? ORDER BY ex.position
     `).all(String(experiment.id)) as Row[];
+    // A removed judge run clears both foreign keys. Its batch event stays
+    // with the project, including when no verdict had been materialized.
+    const judgeRequested = rows.some(row=>row.judge_run_id == null && !Number(row.judge_requested)) &&
+      this.db.prepare(`SELECT data_json FROM events WHERE project_id=? AND run_id IS NULL
+        AND type='eval.judge.batch.created' AND data_json LIKE ?`)
+        .all(String(experiment.project_id),"%"+experiment.id+"%").some(event=>{
+          try {
+            const data=parseStrictJsonText(String(event.data_json)) as Row;
+            return data.experimentId===experiment.id;
+          } catch { return true; }
+        });
     const items = rows.map((row) => {
       const reviews = (this.db.prepare(`
         SELECT * FROM eval_reviews WHERE item_id = ? ORDER BY created_at DESC, id DESC
@@ -10037,9 +10053,14 @@ export class AgatStore {
         createdAt: String(review.created_at),
       }));
       const human = reviews.find((review) => review.kind === "human");
-      const judge = reviews.find((review) => review.kind === "model_judge");
+      const judge = reviews.find((review) => review.kind === "model_judge" &&
+        review.runId === row.judge_run_id && row.judge_status === "completed");
       const deterministicScore = row.deterministic_score === null ? null : Number(row.deterministic_score);
-      const effective = human ?? judge ?? (deterministicScore === null ? null : {
+      // Once a judge was requested its missing verdict cannot silently
+      // turn a deterministic match into approval for promotion.
+      const needsJudge = judgeRequested || Number(row.judge_requested) === 1 || row.judge_run_id != null || row.judge_error != null
+        || reviews.some(review=>review.kind==="model_judge");
+      const effective = human ?? judge ?? (needsJudge || deterministicScore === null ? null : {
         kind: "deterministic",
         overallScore: deterministicScore,
       });

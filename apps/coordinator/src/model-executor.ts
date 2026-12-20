@@ -16,11 +16,11 @@ export async function runServerModel(store: AgatStore, shutdown?: AbortSignal) {
   }, Math.max(100, Math.min(1000, (Date.parse(lease.expiresAt)-started)/3)));
   renew.unref();
   try {
-    const { answer, c } = await store.modelConnections.execute(lease,signal);
+    const { answer, c, evaluation } = await store.modelConnections.execute(lease,signal);
     signal.throwIfAborted();
     const result = store.completeLease(EXECUTOR, lease.leaseId, answer.text, [], {
       durationMs: Date.now()-started, modelCalls: 1, inputTokens: answer.inputTokens,
-      outputTokens: answer.outputTokens, provider: c.provider, model: c.model,
+      outputTokens: answer.outputTokens, provider: c.provider, model: evaluation ? answer.model : c.model,
     });
     return { instance: result.processInstanceId, reason: "lease.completed" };
   } catch (error) {
