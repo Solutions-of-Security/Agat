@@ -2268,8 +2268,9 @@ for (const budget of ["project","connection"] as const) test(
     const {sent,release,submitted}=chatProvider(t);
     const checkDenied=(run:string|undefined)=>{
       assert.ok(run);
-      const error=f.store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run);
+      const error=f.store.db.prepare("SELECT message,data_json FROM events WHERE run_id=? AND type='stage.failed'").get(run);
       assert.match(String(error?.message),/Недостаточный бюджет/);
+      assert.equal(JSON.parse(String(error?.data_json)).modelFailure,"budget");
     };
     const denied=await send(b,"small","Below the per-run limit",await code(b));
     assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
@@ -3693,3 +3694,65 @@ test("background Telegram delivery and OpenRouter inference respect per-turn con
       assert.equal(details.actualModel, "org/writer");
     }
   });
+
+for (const reason of ["project", "run", "connection", "damaged", "legacy"] as const) {
+  test("Telegram reports a server-side budget refusal without publishing model or error details for " + reason, async t => {
+    const f = fixture(t);
+    const requests = telegramStub(t, () => new Error("Unexpected model request"));
+    const registry = f.store.modelConnections;
+    const model = registry.create("alpha", { provider: "openrouter", name: "Private configuration", model: "org/writer",
+      upstream: "vendor", inputMicros: 1, outputMicros: 1, maxTokens: 256, contextWindow: 4096,
+      budgetMicros: reason === "connection" ? 711 : 20_000, apiKey: "synthetic-only-key" }, "admin");
+    if (reason === "run" || reason === "connection") registry.limits("alpha", { revision: 0,
+      budgetMicros: 20_000, runMicros: reason === "run" ? 812 : 10_000 }, "admin");
+    const agent = f.store.createAgent({ name: "Assistant", role: "Help", systemPrompt: "Answer.", model: model.reference }, "alpha");
+    const url = await f.create({ bindingId: f.binding.id, agentId: agent.id });
+    const info = await f.chat.request(f.actor, "GET", url) as { consentCode: string };
+    f.receive(1, "/public " + info.consentCode + " Synthetic request");
+    const turn = (await f.read(url)).turns[0]!;
+    assert.equal((await runServerModel(f.store))?.reason, "lease.failed");
+    const event = f.store.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='stage.failed'").get(turn.runId);
+    assert.equal(JSON.parse(String(event?.data_json)).modelFailure, "budget");
+    const metadata = reason === "damaged" ? '{"modelFailure":"other","modelFailure":"budget"}'
+      : reason === "legacy" ? "{}" : String(event!.data_json);
+    f.store.db.prepare("UPDATE events SET data_json=?, message='private error detail' WHERE run_id=? AND type='stage.failed'")
+      .run(metadata, turn.runId);
+    f.restart();
+    await f.chat.pump();
+    assert.deepEqual(requests, []);
+    assert.equal(f.store.modelConnections.summary("alpha").calls.length, 0);
+    assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "failed"]);
+    const failure = f.sent[1]!;
+    assert.equal(failure.event.runId, turn.runId);
+    assert.equal(failure.telegram?.recipient, f.binding.externalUserId);
+    const line = failure.telegram!.text;
+    const expected = reason === "damaged" || reason === "legacy" ? "Ошибка выполнения. Проверьте журнал запуска."
+      : "Недостаточно бюджета для вызова модели. Попросите администратора проверить лимиты проекта, запуска и подключения.";
+    assert.equal(line, expected + "\n" + origin + "/#runs/" + turn.runId);
+    const saved = (await f.read(url)).turns[0]!;
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.answer, null);
+    await f.chat.pump();
+    assert.equal(f.sent.length, 2);
+  });
+}
+
+test("a worker's own failure message cannot select a Telegram budget diagnosis", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Test worker error");
+  const turn = (await f.read(url)).turns[0]!;
+  for (const retrying of [true, true, false]) {
+    const lease = f.store.leaseNext(f.worker.id);
+    assert.ok(lease);
+    const failure = f.store.failLease(f.worker.id, lease.leaseId,
+      "Недостаточный бюджет проекта, запуска или подключения", undefined, "budget");
+    assert.equal(failure.retrying, retrying);
+  }
+  const event = f.store.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='stage.failed'").get(turn.runId);
+  assert.equal(JSON.parse(String(event?.data_json)).modelFailure, undefined);
+  f.store.db.prepare("UPDATE events SET data_json=? WHERE run_id=? AND type='stage.failed'")
+    .run('{"modelFailure":"budget"}', turn.runId);
+  await f.chat.pump();
+  assert.equal(f.sent.at(-1)?.telegram?.text, "Ошибка выполнения. Проверьте журнал запуска.\n" + origin + "/#runs/" + turn.runId);
+});

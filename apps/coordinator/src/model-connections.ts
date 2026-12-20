@@ -31,6 +31,10 @@ export class ModelRevisionConflict extends Error {
   }
 }
 
+export class ModelBudgetError extends Error {
+  constructor() { super("Недостаточный бюджет проекта, запуска или подключения"); }
+}
+
 export const EXECUTOR = "__agat_server_models__";
 export const MODEL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS model_connections (
@@ -444,7 +448,7 @@ export class ModelConnections {
       // A new run has no spend yet. Project and connection totals include holds.
       if (!limits || !fitsModelBudget(this.db,project,c.id,"",reservedMicros,
         Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros))) {
-        throw new Error("Недостаточный бюджет проекта, запуска или подключения");
+        throw new ModelBudgetError();
       }
     }
     return {projectId:project,reference:c.reference,revision:c.revision,provider:c.provider,model:c.model,
@@ -699,7 +703,7 @@ export class ModelConnections {
       if (amount) {
         if (!limits || !fitsModelBudget(this.db,project,c.id,lease.run.id,amount,
           Number(limits.budget_micros),c.budgetMicros,Number(limits.run_micros)))
-          throw new Error("Недостаточный бюджет проекта, запуска или подключения");
+          throw new ModelBudgetError();
       }
       this.db.prepare(`INSERT INTO model_calls(id,project_id,connection_id,revision,run_id,stage_id,context_sha256,status,charged_micros,details_json,created_at)
         VALUES(?,?,?,?,?,?,?,'reserved',?,?,?)`).run(lease.leaseId,project,c.id,c.revision,lease.run.id,lease.stage.id,

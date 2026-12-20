@@ -16793,7 +16793,8 @@ export class AgatStore {
     });
   }
 
-  failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit): { retrying: boolean; processInstanceId: string | null } {
+  failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit,
+    modelFailure?: "budget"): { retrying: boolean; processInstanceId: string | null } {
     let failedRunId: string | null = null;
     const settle = () => {
       const stage = this.db
@@ -16869,7 +16870,9 @@ export class AgatStore {
         retrying ? "stage.retrying" : "stage.failed",
         errorMessage.slice(0, 4_000),
         { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard, ...(interruptedAssignment && {interruptedAssignment}),
-          ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}), ...(contextLimit && { contextLimit }) },
+          ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}), ...(contextLimit && { contextLimit }),
+          ...(nodeId === EXECUTOR && !retrying && !contextLimit && !problem && !sideEffectGuard &&
+            !interruptedAssignment && modelFailure === "budget" && { modelFailure }) },
       );
       const parentLink = processInstance ? this.db.prepare(`
         SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?

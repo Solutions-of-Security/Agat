@@ -11,7 +11,7 @@ import type { AgatStore } from "./database.js";
 import { AuthenticationError, hasInstallationAdminAccess, type AuthContext } from "./auth.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
 import type { LocalIdentityProvider } from "./local-identities.js";
-import { isBinding, pinned } from "./model-connections.js";
+import { EXECUTOR, isBinding, pinned } from "./model-connections.js";
 import { approvedReference } from "./model-transfer-policy.js";
 import { parseStrictJson } from "./strict-json.js";
 import { tokensEqual } from "./security.js";
@@ -336,6 +336,26 @@ export class ChatService {
 
   private link(turn: Turn) { return `${this.auth.origin}/#runs/${turn.run}`; }
 
+  private failureMessage(session: Session, turn: Turn) {
+    const fallback = "Ошибка выполнения. Проверьте журнал запуска.";
+    if (!session.binding) return fallback;
+    // Only coordinator-generated metadata can select a public explanation.
+    // Never relay worker messages, model inputs or the amount of a budget.
+    const event = this.db.prepare(`SELECT e.node_id, e.data_json FROM events e
+      JOIN stages s ON s.id = e.stage_id AND s.run_id = e.run_id AND s.status = 'failed'
+      WHERE e.run_id = ? AND e.project_id = ? AND e.type = 'stage.failed'
+        AND NOT EXISTS (SELECT 1 FROM request_data_runs d WHERE d.run_id = e.run_id)
+      ORDER BY e.id DESC LIMIT 1`).get(turn.run, session.project);
+    if (event?.node_id !== EXECUTOR || typeof event.data_json !== "string") return fallback;
+    try {
+      const data = record(parseStrictJson(Buffer.from(event.data_json)));
+      if (data.modelFailure === "budget") {
+        return "Недостаточно бюджета для вызова модели. Попросите администратора проверить лимиты проекта, запуска и подключения.";
+      }
+    } catch { /* Fall back to the run log if failure metadata is unavailable. */ }
+    return fallback;
+  }
+
   // The run can commit before the coordinator exits. A restart repeats this
   // join and atomically advances the turn together with its terminal event.
   private settle(session: Session) {
@@ -349,7 +369,7 @@ export class ChatService {
     const settled = this.db.prepare("UPDATE chat_turns SET status = ?, answer = ? WHERE id = ? AND status = 'active'")
       .run(status, answer && answer.length > MAX_RESULT ? null : answer, turn.id);
     if (Number(settled.changes) !== 1) throw new ChatError(503, "Не удалось сохранить ответ диалога");
-    const message = status === "cancelled" ? "Запуск отменён." : status === "failed" ? "Ошибка выполнения. Проверьте журнал запуска."
+    const message = status === "cancelled" ? "Запуск отменён." : status === "failed" ? this.failureMessage(session, turn)
       : !answer ? "Запуск завершён без текста." : answer.length > MAX_RESULT ? "Ответ слишком длинный для чата. Откройте запуск." : answer;
     // Disabling Telegram closes delivery without cancelling the accepted run.
     if (!session.closed) this.enqueue(session, status, message + "\n" + this.link(turn), turn);
