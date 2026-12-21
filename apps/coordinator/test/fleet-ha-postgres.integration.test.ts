@@ -5101,7 +5101,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
-  it("preserves the recorded MCP Git trace across replicas and tenant scopes", async () => {
+  for (const change of ["identity", "reactivation"] as const) it(`preserves the recorded MCP Git trace across replicas and tenant scopes (${change})`, async () => {
     const project = "git-trace-" + randomUUID().slice(0, 8);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-git-trace-"));
     const credentialsKey = randomUUID();
@@ -5197,13 +5197,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.ok(revision);
       telemetry.withMcpRequest = async (_input, execute) => {
         const value = await execute();
-        second.revokeStdioProbe(id, project, revision);
+        if (change === "identity") second.revokeStdioProbe(id, project, revision);
+        else {
+          second.updateMcpServer(id, { enabled: false }, project);
+          second.updateMcpServer(id, { enabled: true }, project);
+          await gateway.syncServer(id, project);
+        }
         return value;
       };
       const refused = await gateway.decideCall(late.callId, "approve", project, "reviewer");
       assert.equal(refused.status, "failed");
       assert.equal(second.developerWorkspaceEvidence(late.callId, project), null);
-      assert.equal(first.getMcpServerConnection(id, project)?.catalogFailed, true);
+      const active = first.getMcpServerConnection(id, project)!;
+      assert.equal(active.catalogFailed, change === "identity");
+      if (change === "reactivation") {
+        assert.ok(active.catalog[0]?.verifiedStdioRevision);
+        assert.notEqual(active.catalog[0].verifiedStdioRevision, revision);
+      }
       assert.deepEqual(read()?.evidence, receipt);
       first.db.prepare("UPDATE runs SET trace_id = ? WHERE id = ?").run("0".repeat(32), run.id);
       assert.equal(read(), null);

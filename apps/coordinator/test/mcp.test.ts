@@ -392,6 +392,24 @@ describe("MCP gateway and risk policy", () => {
     }
   });
 
+  it("retains healthy HTTP, WASI and ordinary container catalogs across a disable and re-enable", async () => {
+    for (const transport of ["http", "wasi", "container"] as const) {
+      const { gateway, upstream, store } = setup();
+      upstream.tools = [readTool()];
+      const tool = { name: "find_customer", inputSchema: { type: "object" } };
+      const sandbox = transport === "http" ? undefined : { tool, ...(transport === "wasi"
+        ? { moduleBase64: "AGFzbQEAAAA=" } : { image: "example.invalid/tool@sha256:" + "a".repeat(64), command: ["/tool"] }) };
+      const id = String(store.createMcpServer({ name: "CRM", namespace: "crm", transport, sandbox,
+        endpoint: "https://crm.invalid", defaultPolicy: "approval" }).id);
+      if (transport === "http") await gateway.syncServer(id);
+      const original = store.getMcpServerConnection(id)!.catalog;
+      assert.equal(original.length, 1);
+      gateway.updateServer(id, { enabled: false }, "default");
+      gateway.updateServer(id, { enabled: true }, "default");
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, original);
+    }
+  });
+
   it("does not restore a quarantined protocol on rename, re-enable or partial edits", async () => {
     for (const transport of ["http", "wasi", "container"] as const) {
       const { store, gateway, upstream } = setup();

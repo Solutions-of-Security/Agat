@@ -6439,7 +6439,8 @@ export class AgatStore {
       }
       throw error;
     }
-    return this.recordMcpServerEdit(id, project, actor, resetCatalog);
+    const clearedProbe = isManagedStdio(current.sandbox) && current.catalog.length > 0 && catalog.length === 0;
+    return this.recordMcpServerEdit(id, project, actor, resetCatalog || clearedProbe);
   }
 
   private recordMcpServerEdit(id: string, project: string, actor: string, resetCatalog: boolean) {

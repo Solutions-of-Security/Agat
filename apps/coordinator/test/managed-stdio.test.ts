@@ -12,7 +12,7 @@ import { buildSandboxSecret } from "../src/sandbox.js";
 import { AgatStore } from "../src/database.js";
 import { deploymentSnapshot, deploymentPreflight } from "../src/deployment.js";
 import { loadConfig } from "../src/config.js";
-import { McpGateway, normalizeMcpServerInput } from "../src/mcp.js";
+import { McpGateway, normalizeCatalogTools, normalizeMcpServerInput } from "../src/mcp.js";
 import { checkedWorkspaceEvidence, managedTools, workspaceEvidence } from "../src/managed-stdio.js";
 import { encryptCredential } from "../src/credentials.js";
 import { sandboxSummary, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
@@ -1772,4 +1772,120 @@ test("final shutdown bounds a pending request body and permits a prompt finish",
       await server.closeAndDrain();
     }
   }
+});
+
+test("a rapid STDIO disable and re-enable ends previous approvals and grants even after a new probe", async t => {
+  const { gateway, store, lease, executions } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const tool = { name: "read", inputSchema: { type: "object" as const } };
+  const remote = store.createMcpServer({ name: "Remote", namespace: "remote",
+    endpoint: "https://tools.invalid", defaultPolicy: "approval" });
+  store.saveMcpCatalog(String(remote.id), normalizeCatalogTools("remote", [tool]), 600_000, "private");
+  store.createMcpServer({ name: "Local", namespace: "local", transport: "container", defaultPolicy: "approval",
+    sandbox: { image, command: ["/tool"], tool } });
+  store.createMcpServer({ name: "WASI", namespace: "wasi", transport: "wasi", defaultPolicy: "approval",
+    sandbox: { moduleBase64: "AGFzbQEAAAA=", tool } });
+  const revision = () => store.getMcpServerConnection(id)!.catalog[0]?.verifiedStdioRevision;
+  const original = revision();
+  assert.ok(original);
+  const request = lease();
+  const pending = await gateway.callLeaseTool(request);
+  assert.equal(pending.status, "waiting_approval");
+  const checkOthers = () => {
+    for (const name of ["remote__read", "wasi__read", "local__read"]) {
+      assert.ok(store.resolveMcpLeaseTool(request.nodeId, request.leaseId, name), name);
+    }
+  };
+  checkOthers();
+  const disabled = gateway.updateServer(id, { enabled: false }, "default")!;
+  assert.equal(disabled.enabled, false);
+  assert.deepEqual(disabled.tools, []);
+  assert.equal(disabled.lastSyncAt, null);
+  assert.equal(disabled.catalogExpiresAt, null);
+  assert.equal(revision(), undefined);
+  checkOthers();
+  const resumed = gateway.updateServer(id, { enabled: true }, "default")!;
+  assert.equal(resumed.lastSyncAt, null);
+  assert.deepEqual(resumed.tools, []);
+  const changes = store.listEvents().filter(e => e.type === "mcp.server.updated" && e.data?.serverId === id);
+  assert.deepEqual(changes.map(e => [e.data?.enabled, e.data?.catalogReset]), [[false, true], [true, false]]);
+  assert.equal(managedTools(gateway.listServers("default")).stdio, false);
+  await gateway.syncServer(id);
+  assert.ok(revision());
+  assert.notEqual(revision(), original);
+  checkOthers();
+  assert.equal(managedTools(gateway.listServers("default")).stdio, true);
+  const decision = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(decision.status, "rejected");
+  await assert.rejects(gateway.callLeaseTool({ ...request, clientCallId: "stale" }), /не разрешён/);
+  assert.equal(executions.length, 0);
+  store.completeLease(request.nodeId, request.leaseId, "New check");
+  const next = await gateway.callLeaseTool(lease());
+  assert.equal((await gateway.decideCall(next.callId, "approve", "default", "operator")).status, "completed");
+  assert.equal(executions.length, 1);
+});
+
+test("a rapid STDIO disable and re-enable cannot finish a submitted job or repeat its possible write", async t => {
+  const { gateway, store, lease, executions } = fixture(t, async input => {
+    input.assertAllowed("submitted");
+    store.updateMcpServer(id, { enabled: false });
+    store.updateMcpServer(id, { enabled: true });
+    await gateway.syncServer(id);
+    try { input.assertAllowed("submitted"); }
+    finally { input.onCleanup?.({ job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" }); }
+    return textResult(evidence);
+  });
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const run = store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName)!.runId;
+  const pending = await gateway.callLeaseTool(request);
+  const decision = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  assert.equal(decision.status, "failed");
+  assert.match(decision.error ?? "", /неизвестен/);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+  const actions = store.listRunMcpActions(run, "default")!.actions;
+  assert.deepEqual(actions.map(item => [item.outcome, item.sandboxCleanup]), [["unknown", "requested"]]);
+  assert.equal(store.failLease(request.nodeId, request.leaseId, "interrupted").retrying, false);
+  assert.equal(executions.length, 1);
+});
+
+test("a rapid STDIO disable and re-enable interrupts an earlier probe before its next submit", async t => {
+  for (const previous of [true, false]) {
+    const { store, sandbox, gateway } = fixture(t);
+    const id = String((previous ? await gateway.createServer(profile(), "default") : store.createMcpServer(profile())).id);
+    const execute = sandbox.execute.bind(sandbox);
+    let submitted = 0;
+    sandbox.execute = async input => {
+      store.updateMcpServer(id, { enabled: false });
+      store.updateMcpServer(id, { enabled: true });
+      input.assertAllowed("before-submit");
+      submitted++;
+      return execute(input);
+    };
+    await assert.rejects(gateway.syncServer(id), { message: bridgeCatalogText.changed });
+    assert.equal(submitted, 0);
+    assert.equal(managedTools(gateway.listServers("default")).stdio, false);
+    sandbox.execute = execute;
+    await gateway.syncServer(id);
+    assert.equal(managedTools(gateway.listServers("default")).stdio, true);
+  }
+});
+
+test("a retained STDIO server with history cannot restore the old probe on reactivation", async t => {
+  const { store, gateway, lease } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const original = store.getMcpServerConnection(id)!.catalog[0]!.verifiedStdioRevision;
+  const pending = await gateway.callLeaseTool(lease());
+  assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "completed");
+  assert.equal(gateway.deleteServer(id, "default"), true);
+  assert.equal(store.getMcpServerConnection(id)!.enabled, false);
+  const restored = gateway.updateServer(id, { enabled: true }, "default")!;
+  assert.deepEqual(restored.tools, []);
+  const update = store.listEvents().find(e => e.type === "mcp.server.updated" && e.data?.serverId === id);
+  assert.equal(update?.data?.catalogReset, true);
+  await gateway.syncServer(id);
+  const revision = store.getMcpServerConnection(id)!.catalog[0]!.verifiedStdioRevision;
+  assert.ok(revision);
+  assert.notEqual(original, revision);
+  assert.deepEqual(store.developerWorkspaceEvidence(pending.callId, "default")?.evidence, evidence);
 });

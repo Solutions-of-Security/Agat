@@ -317,10 +317,11 @@ export function normalizeMcpServerInput(
       : requiredText(input.credentialId, "Credentials", 100);
   if (sandbox && isManagedStdio(sandbox)) {
     validateBridge(sandbox, credentialId);
-    // A fresh image, namespace or schema must pass a real handshake before
-    // it can publish tools in a lease. PATCH requires an explicit resync.
-    catalog = current?.sandbox?.profileSha256 === sandbox.profileSha256 && current.namespace === namespace
-      ? current.catalog : [];
+    // A disabled profile ends its verified generation. Also check the
+    // previous state on re-enable: retained servers and older installations
+    // may still have a catalog while disabled.
+    catalog = current?.enabled && input.enabled !== false && current.sandbox?.profileSha256 === sandbox.profileSha256
+      && current.namespace === namespace ? current.catalog : [];
   }
   // An operator may rename or disable a quarantined server before
   // restoring its definition. No tools can be republished by such edits.
@@ -890,7 +891,9 @@ export class McpGateway {
           throw interrupted;
         }
         const current = this.store.getMcpServerConnection(id, server.projectId);
-        if (!current?.enabled || current.namespace !== server.namespace ||
+        // A disable/re-enable can happen entirely between two polls, even
+        // for an initial probe with no verified generation to compare.
+        if (!current?.enabled || current.updatedAt !== server.updatedAt || current.namespace !== server.namespace ||
             current.sandbox?.profileSha256 !== server.sandbox?.profileSha256 ||
             this.store.getMcpPolicySnapshot(server.projectId).emergencyDeny.enabled) {
           blockedBeforeSubmit ||= !submitted;
