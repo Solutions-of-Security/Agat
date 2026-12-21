@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +51,190 @@ class DirectToolTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "direct MCP"):
                         self.session(mode, {"execution": execution})
                     self.assertEqual(self.methods, ["initialize", "notifications/initialized", "tools/list"])
+
+
+class StdioLifecycleTest(unittest.TestCase):
+    tool = {"name": "sample", "inputSchema": {"type": "object"}}
+    envelope = {"mode": "call", "tool": tool, "arguments": {}, "timeoutSeconds": 5}
+    server = """
+import json, sys, time
+def reply(number, data):
+    print(json.dumps({"jsonrpc": "2.0", "id": number, "result": data}), flush=True)
+assert json.loads(input())["method"] == "initialize"
+reply(1, {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+          "serverInfo": {"name": "server", "version": "1"}})
+assert json.loads(input())["method"] == "notifications/initialized"
+assert json.loads(input())["method"] == "tools/list"
+reply(2, {"tools": [{"name": "sample", "inputSchema": {"type": "object"}}]})
+assert json.loads(input())["method"] == "tools/call"
+reply(3, {"content": [{"type": "text", "text": "result"}]})
+assert sys.stdin.read() == ""
+"""
+
+    def invoke(self, source):
+        return stdio_bridge.invoke([sys.executable, "-I", "-B", "-c", source], self.envelope, 8192, 3)
+
+    def test_only_clean_shutdown_completes_the_call(self):
+        self.assertEqual(self.invoke(self.server)["content"][0]["text"], "result")
+        for end in ["raise SystemExit(9)", "print('extra')", "sys.stdout.write('x')",
+                    "time.sleep(10)", "import os; os.close(1); time.sleep(10)"]:
+            with self.subTest(end=end), self.assertRaises((ValueError, TimeoutError)):
+                self.invoke(self.server + end)
+
+    def test_restores_process_handlers_on_start_failure_and_on_success(self):
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGALRM, signal.SIGTERM)}
+        with patch.object(subprocess, "Popen", side_effect=OSError), self.assertRaises(OSError):
+            self.invoke(self.server)
+        self.assertEqual(signal.alarm(0), 0)
+        self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+        self.invoke(self.server)
+        self.assertEqual({number: signal.getsignal(number) for number in handlers}, handlers)
+
+    def test_termination_during_spawn_is_deferred_until_child_can_be_stopped(self):
+        spawn = subprocess.Popen
+        children = []
+
+        def interrupt_start(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            signal.raise_signal(signal.SIGTERM)
+            time.sleep(0.15)
+            return child
+
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                started = Path(folder) / "started"
+                with patch.object(subprocess, "Popen", interrupt_start), self.assertRaises(TimeoutError):
+                    self.invoke(f"from pathlib import Path; Path({str(started)!r}).touch()")
+                self.assertFalse(started.exists())
+                self.assertIsNotNone(children[0].returncode)
+        finally:
+            for child in children:
+                child.kill()
+                child.wait(timeout=3)
+
+    def test_partial_writes_and_a_server_that_stops_reading(self):
+        write = stdio_bridge.os.write
+        with patch.object(stdio_bridge.os, "write", lambda fd, data: write(fd, data[:7])):
+            self.assertEqual(self.invoke(self.server)["content"][0]["text"], "result")
+        blocked = self.server.split('assert json.loads(input())["method"] == "tools/call"')[0] + "time.sleep(8)"
+        command = [sys.executable, "-I", "-B", "-c", blocked]
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            stdio_bridge.invoke(command, {**self.envelope, "arguments": {"text": "x" * 120000}}, 8192, 1)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_interrupt_during_cleanup_cannot_publish_an_earlier_success(self):
+        stop = stdio_bridge.stop
+        stopped = []
+
+        def cancel(child):
+            signal.raise_signal(signal.SIGTERM)
+            stop(child)
+            stopped.append(child.returncode)
+
+        with patch.object(stdio_bridge, "stop", cancel), self.assertRaises(TimeoutError):
+            self.invoke(self.server)
+        self.assertEqual(stopped, [0])
+
+    def test_session_and_publication_share_the_short_profile_deadline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            payload = Path(folder) / "envelope.json"
+            payload.write_text(json.dumps({**self.envelope, "timeoutSeconds": 1}))
+            env = {"AGAT_TOOL_INPUT_FILE": str(payload), "AGAT_MAX_OUTPUT_BYTES": "8192"}
+            argv = [stdio_bridge.__file__, stdio_bridge.PROTOCOL, sys.executable]
+            with (patch.dict(stdio_bridge.os.environ, env), patch.object(sys, "argv", argv),
+                  patch.object(stdio_bridge.time, "monotonic", side_effect=[10, 10.25, 10.875]),
+                  patch.object(stdio_bridge, "invoke", return_value={}) as invoke, patch.object(sys, "stdout"),
+                  patch.object(stdio_bridge, "write_all") as write,
+                  patch.object(signal, "setitimer") as timer):
+                stdio_bridge.main()
+                self.assertEqual(invoke.call_args.args[-1], 0.75)
+                timer.assert_called_once_with(signal.ITIMER_REAL, 0.125)
+                write.assert_called_once()
+        with (patch.object(stdio_bridge.time, "monotonic", return_value=11),
+              patch.object(stdio_bridge, "write_all") as write, self.assertRaises(TimeoutError)):
+            stdio_bridge.publish({}, 8192, 11)
+        write.assert_not_called()
+
+    def test_blocked_job_stdout_does_not_keep_a_finished_bridge_alive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            payload = Path(folder) / "envelope.json"
+            payload.write_text(json.dumps(self.envelope))
+            source = self.server.replace('"text": "result"', '"text": "x" * 1500000')
+            with subprocess.Popen(
+                [sys.executable, "-I", "-B", stdio_bridge.__file__, stdio_bridge.PROTOCOL,
+                 sys.executable, "-I", "-B", "-c", source],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={"AGAT_TOOL_INPUT_FILE": str(payload), "AGAT_MAX_OUTPUT_BYTES": "2000000"},
+            ) as bridge:
+                try:
+                    self.assertNotEqual(bridge.wait(timeout=5), 0)
+                    stdout, stderr = bridge.communicate(timeout=2)
+                    self.assertTrue(stdout.startswith(b'{"content":'))
+                    self.assertFalse(stdout.endswith(b"\n"))
+                    self.assertEqual(stderr, b"")
+                finally:
+                    if bridge.poll() is None:
+                        bridge.kill()
+                        bridge.wait(timeout=3)
+
+    def test_signal_stops_child_and_grandchild_without_printing_logs(self):
+        # A lock held by the descendant lets us check its lifetime without
+        # looking up or signalling a PID which may already have been reused.
+        import fcntl
+        helper = """
+import fcntl, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("ready", flush=True)
+    time.sleep(10)
+"""
+        server = """
+import signal, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-I", "-B", "-c", sys.argv[1], sys.argv[2]],
+                         stdout=subprocess.PIPE)
+assert child.stdout.readline() == b"ready\\n"
+print("child diagnostic", file=sys.stderr, flush=True)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[3]).touch()
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ready, locked = root / "ready", root / "resource"
+            payload = root / "envelope.json"
+            payload.write_text(json.dumps({**self.envelope, "timeoutSeconds": 12}))
+            with subprocess.Popen(
+                [sys.executable, "-I", "-B", stdio_bridge.__file__, stdio_bridge.PROTOCOL,
+                 sys.executable, "-I", "-B", "-c", server, helper, str(locked), str(ready)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={"AGAT_TOOL_INPUT_FILE": str(payload), "AGAT_MAX_OUTPUT_BYTES": "8192"},
+            ) as bridge:
+                try:
+                    until = time.monotonic() + 4
+                    while not ready.exists() and bridge.poll() is None and time.monotonic() < until:
+                        time.sleep(0.01)
+                    self.assertTrue(ready.exists())
+                    bridge.terminate()
+                    self.assertEqual(bridge.communicate(timeout=3), (b"", b""))
+                    self.assertNotEqual(bridge.returncode, 0)
+                finally:
+                    if bridge.poll() is None:
+                        bridge.kill()
+                        bridge.wait(timeout=3)
+            with locked.open() as file:
+                until = time.monotonic() + 2
+                while True:
+                    try:
+                        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            self.fail("descendant outlived the interrupted bridge")
+                        time.sleep(0.01)
 
 
 class GitWorkspaceTest(unittest.TestCase):

@@ -8,8 +8,23 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 PROTOCOL = "2025-11-25"
+
+# Start only the same isolated interpreter until the parent owns the session
+# handle. The configured server (including its exec) starts under the alarm.
+# Read exactly one byte, leaving subsequent MCP frames for the new executable.
+LAUNCH = """
+import os, signal, sys
+if os.read(0, 1) != b"+":
+    raise SystemExit(1)
+# Match Popen(restore_signals=True) for non-Python servers, too.
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execve(sys.argv[1], sys.argv[1:], {"LANG": "C.UTF-8"})
+"""
 
 
 def unique(pairs: list[tuple]) -> dict:
@@ -27,9 +42,19 @@ def encode(value: dict) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
+def write_all(fd: int, data: bytes) -> None:
+    # A buffered flush interrupted by SIGTERM can be retried by close()
+    # against a full pipe. Never queue bytes outside the interruptible loop.
+    pending = memoryview(data)
+    while pending:
+        written = os.write(fd, pending)
+        if not written:
+            raise BrokenPipeError()
+        pending = pending[written:]
+
+
 def exchange(child: subprocess.Popen, request: dict, maximum: int) -> dict:
-    child.stdin.write(encode({"jsonrpc": "2.0", **request}))
-    child.stdin.flush()
+    write_all(child.stdin.fileno(), encode({"jsonrpc": "2.0", **request}))
     if "id" not in request:
         return {}
     line = child.stdout.readline(maximum + 1)
@@ -82,36 +107,104 @@ def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
             "isError": response.get("isError", False)}
 
 
-def interrupt(*_args) -> None:
-    raise TimeoutError()
+def finish(child: subprocess.Popen) -> None:
+    # The server must finish the single session on EOF, with no further
+    # messages or diagnostics on stdout. Keep the original alarm as a cap.
+    remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+    if remaining <= 0:
+        raise TimeoutError()
+    signal.setitimer(signal.ITIMER_REAL, min(remaining, 0.5))
+    child.stdin.close()
+    if child.stdout.read(1):
+        raise ValueError("unexpected stdout after response")
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        # Keep the session leader's PID reserved until its group is stopped.
+        status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        success = status.si_code == os.CLD_EXITED and status.si_status == 0
+    else:
+        success = child.wait() == 0
+    if not success:
+        raise ValueError("server exit")
 
 
-def invoke(command: list[str], envelope: dict, maximum: int, seconds: int) -> dict:
-    signal.signal(signal.SIGALRM, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
-    signal.alarm(seconds)
-    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env={"LANG": "C.UTF-8"}, start_new_session=True)
+def stop(child: subprocess.Popen) -> None:
     try:
-        return session(child, envelope, maximum)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        child.stdin.close()
+        child.stdout.close()
+        child.wait(timeout=1)
+
+
+def invoke(command: list[str], envelope: dict, maximum: int, seconds: float) -> dict:
+    child = None
+    active = cancelled = False
+
+    def interrupt(*_args) -> None:
+        # Do not raise between fork and assignment of the process handle,
+        # or while cleaning up a previous interrupt.
+        nonlocal cancelled, active
+        cancelled = True
+        if active:
+            active = False
+            raise TimeoutError()
+
+    previous = {number: signal.signal(number, interrupt) for number in (signal.SIGALRM, signal.SIGTERM)}
+    try:
+        if seconds <= 0:
+            raise TimeoutError()
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        launcher = [sys.executable, "-I", "-S", "-B", "-c", LAUNCH, *command]
+        child = subprocess.Popen(launcher, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env={"LANG": "C.UTF-8"}, start_new_session=True)
+        try:
+            active = True
+            if cancelled:
+                raise TimeoutError()
+            write_all(child.stdin.fileno(), b"+")
+            result = session(child, envelope, maximum)
+            finish(child)
+        finally:
+            active = False
     finally:
         signal.alarm(0)
-        # Never block flushing a pipe to a hung server.
         try:
-            child.stdin.close()
-            child.wait(timeout=0.25)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            if child is not None:
+                stop(child)
         finally:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.stdout.close()
-            child.wait(timeout=1)
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+    if cancelled:
+        raise TimeoutError()
+    return result
+
+
+def publish(result: dict, maximum: int, deadline: float) -> None:
+    # Write without buffering so exiting after a partial write never retries it.
+    # Short profiles may have less than a second left after the session.
+    def interrupt(*_args) -> None:
+        raise TimeoutError()
+
+    previous = {number: signal.signal(number, interrupt) for number in (signal.SIGALRM, signal.SIGTERM)}
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        signal.setitimer(signal.ITIMER_REAL, min(1.0, remaining))
+        encoded = encode(result)
+        if len(encoded) > maximum:
+            raise ValueError("output too large")
+        write_all(sys.stdout.fileno(), encoded)
+    finally:
+        signal.alarm(0)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def main() -> None:
+    started = time.monotonic()
     if sys.argv[1] != PROTOCOL or not os.path.isabs(sys.argv[2]):
         raise ValueError("unsupported revision or executable")
     maximum = min(4 * 1024 * 1024, max(1, int(os.environ["AGAT_MAX_OUTPUT_BYTES"])))
@@ -120,11 +213,11 @@ def main() -> None:
     if len(payload) > 128 * 1024:
         raise ValueError("input too large")
     envelope = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
-    result = invoke(sys.argv[2:], envelope, maximum, min(115, max(1, int(envelope["timeoutSeconds"]) - 2)))
-    encoded = encode(result)
-    if len(encoded) > maximum:
-        raise ValueError("output too large")
-    sys.stdout.buffer.write(encoded)
+    duration = int(envelope["timeoutSeconds"])
+    deadline = started + duration
+    seconds = min(115, max(1, duration - 2), deadline - time.monotonic())
+    result = invoke(sys.argv[2:], envelope, maximum, seconds)
+    publish(result, maximum, deadline)
 
 
 if __name__ == "__main__":
