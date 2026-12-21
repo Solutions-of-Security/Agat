@@ -11,6 +11,27 @@ const outcomes: Record<RunMcpAction["outcome"] | RunHttpAction["outcome"], strin
   unknown: "Исход неизвестен",
 };
 
+function CleanupStatus({ action }: { action: RunMcpAction }) {
+  const status = action.sandboxCleanup;
+  // Older coordinators and HTTP calls have no cleanup field. Never infer
+  // successful cleanup from an operation outcome or a manual receipt.
+  if (status === undefined) return null;
+  if (status === "pending" && action.outcome === "executing") {
+    return <div className="run-mcp__cleanup">Ожидается отчёт об очистке среды.</div>;
+  }
+  if (status === "requested" && action.outcome !== "executing") {
+    return <div className="run-mcp__cleanup">Удаление ресурсов запрошено. Завершение очистки ещё не подтверждено.</div>;
+  }
+  if (status === "not_started" && action.outcome === "unknown") {
+    return <div className="run-mcp__cleanup">По отчёту среды создание ресурсов не начиналось.</div>;
+  }
+  return <div className="run-mcp__cleanup run-mcp__cleanup--check">
+    {status === "missing"
+      ? <><strong>Нет отчёта об очистке.</strong> Обновите статусы. Если отчёт не появился, проверьте ресурсы по идентификатору вызова.</>
+      : <><strong>Проверьте очистку среды.</strong> Сверьте задание и связанные ресурсы по идентификатору вызова.</>}
+  </div>;
+}
+
 function RequestKey({value, stage}: {value: string; stage: number}) {
   const [message, setMessage] = useState("");
   async function copy() {
@@ -152,6 +173,7 @@ export function RunExternalActions({run, projectId, accessRevision, canReconcile
                   <span className={item.outcome === "unknown" ? "run-mcp__unknown" : undefined}>{item.receipt && item.outcome === "unknown" ? "Нет подтверждения инструмента" : outcomes[item.outcome]}</span>
                   <span>{stage ? "Этап " + (stage.position + 1) + " · " + stage.agent.name : item.stageId} · <time dateTime={item.startedAt}>{new Date(item.startedAt).toLocaleString("ru-RU", {timeZone: "UTC"})} UTC</time></span>
                   <span>Вызов <code>{item.callId}</code></span>
+                  <CleanupStatus action={item} />
                   {form}
                 </li>
               );
