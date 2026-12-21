@@ -17,12 +17,12 @@ import {
   WorkflowIdConflictPolicy,
   WorkflowIdReusePolicy,
 } from "@temporalio/client";
-// The high-level update in SDK 1.24 omits conflictToken. Use its own encoders
+// The high-level update in SDK 1.28 omits conflictToken. Use its own encoders
 // with the configured converter so conditional writes match schedule.create.
 import {
   compileUpdatedScheduleOptions, encodeScheduleAction, encodeSchedulePolicies,
   encodeScheduleSpec, encodeScheduleState,
-} from "@temporalio/client/lib/schedule-helpers.js";
+} from "@temporalio/client/lib/schedule-helpers";
 
 import type { CoordinatorConfig } from "./config.js";
 

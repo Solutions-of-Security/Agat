@@ -325,7 +325,7 @@ test("refresh does not change the selected external agent or move the draft to a
   await form.getByLabel("Ключ API").fill("temporary-local-draft");
   registry.endpoints=[cloud,local];
   await refresh.click();
-  await expect(url.locator("option").first()).toHaveValue(cloud);
+  await expect(url.locator("option").first()).toHaveJSProperty("value",cloud);
   await expect(url).toHaveValue(cloud);
   await expect(form.getByLabel("Ключ API")).toHaveValue("temporary-local-draft");
   registry.endpoints=[local];
