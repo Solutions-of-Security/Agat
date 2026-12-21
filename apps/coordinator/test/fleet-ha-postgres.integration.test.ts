@@ -3,6 +3,7 @@ import { verifyControlJoin } from "./control-join-fixture.js";
 import { issueParallelRequests, verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
+import { decryptCredential, encryptCredential } from "../src/credentials.js";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -27,7 +28,7 @@ import { AgatStore, McpSettingsConflict, POSTGRES_SCHEMA_CONTRACT, POSTGRES_SCHE
 import { migratePostgresSchemaAndAdmit } from "../src/postgres-schema-migrator.js";
 import { approvalGraph } from "./helpers/programmatic-access.js";
 import { startupDiagnostic } from "./helpers/startup-diagnostic.js";
-import { MCP_PROTOCOL_VERSION, normalizeCatalogTools } from "../src/mcp.js";
+import { MCP_PROTOCOL_VERSION, McpGateway, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
 import { EXECUTOR, ModelRevisionConflict } from "../src/model-connections.js";
 import { reconcileModelCall } from "../src/model-reconciliation.js";
@@ -531,7 +532,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           await changeSchema("ALTER TABLE events ALTER COLUMN connection_target DROP EXPRESSION");
           assert.throws(() => open().close(), /unexpected generation of events.connection_target/i);
         } finally {
-          await changeSchema(`DROP INDEX idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history,
+          await changeSchema(`DROP INDEX idx_events_project_stream, idx_events_shared_stream,
+            idx_model_calls_history, idx_mcp_calls_history, idx_a2a_outbound_history,
             idx_connection_setting_events, idx_model_setting_changes;
             ALTER TABLE events DROP COLUMN connection_target`);
         }
@@ -553,8 +555,8 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       try {
         const indexes = restored.db.prepare(`SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()
           AND indexname IN ('idx_model_calls_history','idx_mcp_calls_history','idx_mcp_calls_starts','idx_a2a_outbound_history',
-            'idx_connection_setting_events','idx_model_setting_changes')`).all();
-        assert.equal(indexes.length,6);
+            'idx_connection_setting_events','idx_model_setting_changes','idx_events_project_stream','idx_events_shared_stream')`).all();
+        assert.equal(indexes.length,8);
         checkLegacy(restored);
       } finally { restored.close(); }
     } finally { fs.rmSync(dir,{recursive:true,force:true}); }
@@ -3695,6 +3697,362 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("applies one MCP emergency switch to pending calls across both PostgreSQL projects", async () => {
+    const suffix = randomUUID().slice(0, 8), name = "switch-" + suffix, key = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-switch-"));
+    const owner = new AgatStore(":postgresql:", { ...storeOptions(name, artifacts), credentialsKey: key });
+    const previous = owner.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(owner.getSetting("global_max_concurrency"));
+    const projects = [name + "-a", name + "-b"] as const;
+    const pending: { project: string; id: string; run: string }[] = [];
+    const cleanup: Array<() => void> = [];
+    let child: Awaited<ReturnType<typeof startCoordinatorProcess>> | undefined;
+    try {
+      assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+      owner.updateScheduler("parallel", 10);
+      for (const project of projects) {
+        owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+        const server = owner.createMcpServer({ name: project, namespace: "approval",
+          endpoint: "https://fixture.invalid/mcp", defaultPolicy: "approval" }, project);
+        cleanup.push(() => owner.updateMcpServer(String(server.id), { enabled: false }, project));
+        owner.saveMcpCatalog(String(server.id), normalizeCatalogTools("approval", [
+          { name: "store", inputSchema: { type: "object" } },
+        ]), 600_000, "private");
+        const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+        const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+          maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+        cleanup.push(() => owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id));
+        const run = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
+        cleanup.push(() => owner.cancelRun(run, project));
+        const lease = owner.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, run);
+        const { call } = owner.beginMcpToolCall({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "approval__store",
+          clientCallId: randomUUID(), arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60 })!;
+        assert.equal(call.status, "waiting_approval");
+        pending.push({ project, id: call.callId, run });
+      }
+      child = await startCoordinatorProcess(coordinatorProcessEnvironment(name + "-http", artifacts, {
+        AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+      }));
+      const base = `http://127.0.0.1:${child.port}/api/v1/mcp`;
+      const headers = (project: string) => ({ "content-type": "application/json", "x-agat-project-id": project, "x-agat-admin-token": key });
+      const change = (project: string, enabled: boolean, expectedRevision?: string, origin = base) => fetch(origin + (enabled ? "/emergency-deny" : "/emergency-deny/release"), {
+        method: "PUT", headers: headers(project), signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify({ enabled, reason: name, expectedRevision }),
+      });
+      const waiting = owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval'").all();
+      assert.deepEqual(waiting.map(row => String(row.id)).sort(), pending.map(row => row.id).sort());
+      const result = await change(projects[0], true);
+      if (result.status !== 200) assert.fail(`MCP switch returned ${result.status}: ${await result.text()}`);
+      const state = await result.json();
+      assert.equal(state.enabled, true);
+      assert.equal(state.pendingCallsDenied, 2);
+      for (const { project, id, run } of pending) {
+        const read = await fetch(base + "/policy", { headers: headers(project), signal: AbortSignal.timeout(10_000) });
+        assert.equal(read.status, 200);
+        const saved = (await read.json()).emergencyDeny;
+        assert.equal(saved.enabled, true);
+        assert.equal(saved.reason, name);
+        assert.equal(saved.revision, state.revision);
+        const record = owner.db.prepare("SELECT status FROM mcp_tool_calls WHERE project_id = ? AND id = ?").get(project, id);
+        assert.equal(record?.status, "rejected");
+        const events = owner.db.prepare("SELECT data_json FROM events WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'")
+          .all(project, run);
+        assert.deepEqual(events.map(event => JSON.parse(String(event.data_json)).callId), [id]);
+      }
+      assert.match(state.revision, /^[0-9a-f]{64}$/);
+      assert.equal((await change(projects[1], false)).status, 409);
+      assert.equal((await change(projects[1], false, "bad")).status, 400);
+      assert.equal(owner.getMcpEmergencyDenyState().revision, state.revision);
+      const peer = await startCoordinatorProcess(coordinatorProcessEnvironment(name + "-peer", artifacts, {
+        AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+      }));
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      const releases: Promise<Response>[] = [];
+      try {
+        await locker.connect();
+        await locker.query("BEGIN");
+        await locker.query("SELECT pg_advisory_xact_lock(867530907)");
+        releases.push(change(projects[0], false, state.revision),
+          change(projects[1], false, state.revision, `http://127.0.0.1:${peer.port}/api/v1/mcp`));
+        await eventually(async () => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const blocked = await locker.query(`SELECT DISTINCT a.application_name FROM pg_stat_activity a
+            JOIN pg_locks l ON a.pid = l.pid WHERE l.locktype = 'advisory' AND NOT l.granted
+            AND a.application_name = ANY($1::text[])`, [[`agat-${name}-http-system`, `agat-${name}-peer-system`]]);
+          return blocked.rowCount === 2;
+        }, "Both coordinators must wait for the same emergency switch");
+        await locker.query("COMMIT");
+        const responses = await Promise.all(releases);
+        assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+        const lifted = await responses.find(response => response.status === 200)!.json();
+        assert.equal(lifted.enabled, false);
+        assert.notEqual(lifted.revision, state.revision);
+        const conflict = await responses.find(response => response.status === 409)!.json();
+        assert.equal(conflict.code, "MCP_EMERGENCY_CONFLICT");
+        assert.deepEqual(owner.getMcpEmergencyDenyState(), lifted);
+      } finally {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end();
+        await Promise.allSettled(releases);
+        await peer.stop();
+      }
+    } finally {
+      await child?.stop();
+      try {
+        const current = owner.getMcpEmergencyDenyState();
+        if (current.enabled && current.reason === name) {
+          owner.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+        }
+        for (const release of cleanup.reverse()) release();
+        owner.updateScheduler(previous, max);
+      } finally {
+        owner.close();
+        fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    }
+  });
+
+  for (const phase of ["request", "rejection", "switch-first"] as const) {
+    const timing = phase === "switch-first" ? "before a competing rejection" : "with an in-flight " + phase;
+    it(`serializes an MCP emergency switch ${timing} on another replica`, async () => {
+      const project = "pause-" + randomUUID().slice(0, 8), token = randomUUID();
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-pause-"));
+      const owner = new AgatStore(":postgresql:", { ...storeOptions(project, dir), credentialsKey: token });
+      const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      const requests: Promise<Response>[] = [];
+      const cleanup: Array<() => void> = [];
+      try {
+        await locker.connect();
+        assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+        assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval' LIMIT 1").get(), undefined);
+        owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+        for (const suffix of ["call", "switch"]) {
+          children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(project + "-" + suffix, dir, {
+            AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+          })));
+        }
+        const server = owner.createMcpServer({ name: project, namespace: "pause",
+          endpoint: "https://fixture.invalid/mcp", defaultPolicy: "approval" }, project);
+        cleanup.push(() => owner.updateMcpServer(String(server.id), { enabled: false }, project));
+        owner.saveMcpCatalog(String(server.id), normalizeCatalogTools("pause", [
+          { name: "check", inputSchema: { type: "object" } },
+        ]), 600_000, "private");
+        const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+        const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+          maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+        cleanup.push(() => owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id));
+        const run = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+        cleanup.push(() => owner.cancelRun(run.id, project));
+        const lease = owner.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, run.id);
+        const call = { publicName: "pause__check", clientCallId: randomUUID(), arguments: {} };
+        const admin = { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project };
+        const base = `http://127.0.0.1:${children[0]!.port}/api/v1`;
+        const ask = () => fetch(base + "/leases/" + lease.leaseId + "/mcp/tools/call", {
+          method: "POST", signal: AbortSignal.timeout(15_000), body: JSON.stringify(call),
+          headers: { "content-type": "application/json", authorization: "Bearer " + worker.token },
+        });
+        const waiting = async (suffix: string) => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const result = await locker.query(`WITH RECURSIVE chain(pid) AS (
+            SELECT pg_backend_pid()
+            UNION
+            SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid))
+          )
+          SELECT 1 FROM pg_stat_activity JOIN chain USING (pid) WHERE application_name LIKE $1`,
+          ["agat-" + project + "-" + suffix + "-%"]);
+          return !!result.rowCount;
+        };
+        const deny = () => fetch(`http://127.0.0.1:${children[1]!.port}/api/v1/mcp/emergency-deny`, {
+          method: "PUT", headers: admin, signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({ enabled: true, reason: project }),
+        });
+        const reject = (id: string) => fetch(base + "/mcp/tool-calls/" + id + "/decision", {
+          method: "POST", headers: admin, signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({ decision: "reject", reason: "Operator" }),
+        });
+        const switchFirst = phase === "switch-first";
+        let next = deny;
+        let pendingId: string | undefined;
+        await locker.query("BEGIN");
+        if (phase === "request") {
+          // Pause the claim after the policy read, before the first insert.
+          await locker.query("SELECT id FROM mcp_servers WHERE id = $1 FOR UPDATE", [server.id]);
+          requests.push(ask());
+        } else {
+          const response = await ask();
+          assert.equal(response.status, 202);
+          const pending = await response.json();
+          assert.equal(pending.status, "waiting_approval");
+          pendingId = pending.callId;
+          if (switchFirst) {
+            // Pause the switch with the call locked, before the event checks its foreign keys.
+            await locker.query("LOCK TABLE events IN SHARE MODE");
+            requests.push(deny());
+            next = () => reject(pending.callId);
+          } else {
+            // Pause the operator after locking the pending row, before the vote commits.
+            await locker.query("LOCK TABLE mcp_tool_call_approvals IN SHARE MODE");
+            requests.push(reject(pending.callId));
+          }
+        }
+        await eventually(() => waiting(switchFirst ? "switch" : "call"), "First handler did not reach the barrier");
+        let completed = false;
+        requests.push(next().then(response => { completed = true; return response; }));
+        await eventually(async () => completed || await waiting(switchFirst ? "call" : "switch"),
+          "Second handler did not reach the competing request");
+        await locker.query("COMMIT");
+        const [operation, change] = await Promise.all(switchFirst ? [requests[1]!, requests[0]!] : [requests[0]!, requests[1]!]);
+        if (change.status !== 200) assert.fail(`Emergency switch returned ${change.status}: ${await change.text()}`);
+        const expected = phase === "request" ? 202 : switchFirst ? 409 : 200;
+        if (operation.status !== expected) assert.fail(`MCP ${phase} returned ${operation.status}: ${await operation.text()}`);
+        const outcome = await operation.json();
+        const id = pendingId ?? outcome.callId;
+        const state = await change.json();
+        assert.equal(state.enabled, true);
+        assert.equal(owner.getMcpToolCallForLease(worker.id, lease.leaseId, id)?.status, "rejected");
+        assert.equal(state.pendingCallsDenied, phase === "rejection" ? 0 : 1);
+        const events = owner.db.prepare(`SELECT type, data_json FROM events WHERE project_id = ? AND run_id = ?
+          AND type IN ('mcp.approval.rejected', 'mcp.call.emergency_denied')`).all(project, run.id);
+        assert.deepEqual(events.map(event => [event.type, JSON.parse(String(event.data_json)).callId]),
+          [[phase === "rejection" ? "mcp.approval.rejected" : "mcp.call.emergency_denied", id]]);
+      } finally {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end();
+        await Promise.allSettled(requests);
+        await Promise.all(children.map(child => child.stop()));
+        try {
+          const current = owner.getMcpEmergencyDenyState();
+          if (current.enabled && current.reason === project) {
+            owner.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+          }
+          for (const release of cleanup.reverse()) release();
+        } finally {
+          owner.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    });
+  }
+
+  it("settles detached MCP work on SIGTERM before a restarted coordinator returns the same receipt", async () => {
+    const project = "drain-" + randomUUID().slice(0, 8), key = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-drain-mcp-"));
+    const owner = new AgatStore(":postgresql:", { ...storeOptions(project, artifacts), credentialsKey: key });
+    const start = (instance: string) => startCoordinatorProcess(coordinatorProcessEnvironment(project + instance, artifacts, {
+      AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+    }));
+    let child: Awaited<ReturnType<typeof start>> | undefined;
+    let workerId: string | undefined, runId: string | undefined, serverId: string | undefined;
+    let finish!: () => void, admitted!: () => void;
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const started = new Promise<void>(resolve => { admitted = resolve; });
+    const tool = { name: "lookup", inputSchema: { type: "object" as const }, annotations: { readOnlyHint: true } };
+    const content = [{ type: "text", text: "Receipt " + randomUUID() }];
+    let executions = 0;
+    const upstream = http.createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const message = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      if (message.method === "tools/call") {
+        executions++;
+        admitted();
+        await release;
+      }
+      const result = message.method === "server/discover" ? {
+        resultType: "complete", ttlMs: 600_000, cacheScope: "private", supportedVersions: [MCP_PROTOCOL_VERSION],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "drain", version: "1.0.0" } },
+      } : message.method === "tools/list" ? {
+        resultType: "complete", ttlMs: 600_000, cacheScope: "private", tools: [tool],
+      } : { resultType: "complete", content };
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+    });
+    try {
+      upstream.listen(0, "127.0.0.1");
+      await once(upstream, "listening");
+      const address = upstream.address();
+      assert.ok(address && typeof address !== "string");
+      owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+      child = await start("-first");
+      const server = owner.createMcpServer({ name: project, namespace: "drain",
+        endpoint: `http://127.0.0.1:${address.port}/mcp`, allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "auto" }, project);
+      serverId = String(server.id);
+      owner.saveMcpCatalog(serverId, normalizeCatalogTools("drain", [tool]), 600_000, "private");
+      const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      runId = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
+      const lease = owner.leaseNext(worker.id)!;
+      assert.equal(lease.run.id, runId);
+      const clientCallId = randomUUID();
+      const invoke = (port: number, signal: AbortSignal) => fetch(`http://127.0.0.1:${port}/api/v1/leases/${lease.leaseId}/mcp/tools/call`, {
+        method: "POST", signal, headers: { "content-type": "application/json", authorization: `Bearer ${worker.token}` },
+        body: JSON.stringify({ publicName: "drain__lookup", clientCallId, arguments: {} }),
+      });
+      const client = new AbortController();
+      const { port } = child;
+      const pending = invoke(port, client.signal).then(r => r.status, error => (error as Error).name);
+      assert.equal(await within(Promise.race([started, pending]), 10_000, "Tool not started"), undefined);
+      const call = owner.db.prepare("SELECT id, status FROM mcp_tool_calls WHERE lease_id = ? AND client_call_id = ?")
+        .get(lease.leaseId, clientCallId)!;
+      assert.equal(call.status, "executing");
+      client.abort();
+      assert.equal(await pending, "AbortError");
+      assert.equal(child.signal(), true);
+      // Observe actual listener shutdown while the synthetic upstream is
+      // still blocked. A fixed delay would also pass before SIGTERM ran.
+      await eventually(async () => {
+        try {
+          const health = await fetch(`http://127.0.0.1:${port}/api/v1/health`, {
+            headers: { connection: "close" }, signal: AbortSignal.timeout(1000),
+          });
+          await health.arrayBuffer();
+          return false;
+        } catch (error) {
+          return (error as { cause?: NodeJS.ErrnoException }).cause?.code === "ECONNREFUSED";
+        }
+      }, "Coordinator did not close its listener");
+      assert.equal(await Promise.race([child.closed, delay(100, "waiting")]), "waiting");
+      finish();
+      assert.deepEqual(await within(child.closed, 5_000, "Coordinator did not finish MCP"), { code: 0, signal: null });
+      const stored = owner.getMcpToolCallForLease(worker.id, lease.leaseId, String(call.id))!;
+      assert.equal(stored.status, "completed");
+      assert.deepEqual((stored.result as { content: unknown }).content, content);
+      child = await start("-second");
+      const response = await invoke(child.port, AbortSignal.timeout(5_000));
+      assert.equal(response.status, 200);
+      const replay = await response.json();
+      assert.equal(replay.status, "completed");
+      assert.equal(replay.callId, call.id);
+      assert.deepEqual(replay.result, stored.result);
+      assert.equal(executions, 1);
+      const events = owner.db.prepare(`SELECT type, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type IN ('mcp.call.started', 'mcp.call.completed')
+        ORDER BY id`).all(project, runId);
+      assert.deepEqual(events.map(event => [event.type, JSON.parse(String(event.data_json)).callId]),
+        [["mcp.call.started", call.id], ["mcp.call.completed", call.id]]);
+      assert.deepEqual(await child.stop(), { code: 0, signal: null });
+      child = undefined;
+    } finally {
+      finish();
+      await child?.stop();
+      upstream.closeAllConnections();
+      upstream.close();
+      try {
+        if (serverId) owner.updateMcpServer(serverId, { enabled: false }, project);
+        if (runId) owner.cancelRun(runId, project);
+        if (workerId) owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      } finally {
+        owner.close();
+        fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("deduplicates MCP starts under contention without mixing arguments between two coordinator replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "repeat-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-repeat-"));
@@ -4870,6 +5228,351 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps project metadata out of shared PostgreSQL notices before limiting the stream", async () => {
+    const project = "scope-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-scope-"));
+    let opened: AgatStore | undefined;
+    try {
+      const reader = opened = store(project, dir);
+      reader.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const insert = reader.db.prepare(`INSERT INTO events (project_id, type, level, message, data_json, created_at)
+        VALUES ('global','fixture.scope','info',?,?,?) RETURNING id`);
+      const now = new Date().toISOString();
+      const cursor = Number(insert.get("scope", '{"projectId":"global"}', now)!.id) - 1;
+      for (const data of ['{"processId":"old"}', '{"agentId":"missing"}', '{"credentialId":"old"}',
+        '{"projectId":null}', '{"pr\\u006fjectId":"old"}', '{"key":"\\u0000"}', '{', '[]']) {
+        insert.get("scope", data, now);
+      }
+      insert.get("scope", '{"projectId":"other"}', now);
+      insert.get("scope", '{"projectId":"other","projectId":"global"}', now);
+      insert.get("scope", '{"projectId":"global","extra":{"key":1,"key":2}}', now);
+      const first = reader.recordPlatformEvent("system.ready", "shared", { identityActor: { credentialId: "actor" } });
+      const second = reader.recordPlatformEvent("system.status", "shared");
+      assert.deepEqual(reader.listEvents(cursor, 1, project).map(e => e.id), [first.id]);
+      assert.deepEqual(reader.listEvents(first.id, 1, project).map(e => e.id), [second.id]);
+      const events = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+      assert.deepEqual(events.filter(e => e.id > cursor).map(e => e.id), [first.id, second.id]);
+      assert.equal(reader.listEvents(cursor, 200, "global").some(e => e.message === "scope"), true);
+      const owned = reader.recordPlatformEvent("fixture.owned", "owned", { projectId: project });
+      // A tenant role still cannot read shared platform events in PostgreSQL.
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.deepEqual(reader.listEvents(cursor, 200, project).map(e => e.id), [owned.id]);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("global");
+        assert.deepEqual(reader.listEvents(cursor, 200, "global").map(e => e.id), [cursor + 1, first.id, second.id]);
+        const action = (eventId: number) => reader.recordPlatformEvent("siem.dead_letter.replayed", "replay",
+          { projectId: "global", eventId });
+        action(first.id);
+        const verified = action(cursor + 1);
+        action(verified.id);
+        assert.deepEqual(reader.listEvents(owned.id, 200, "global").map(e => e.id), [verified.id]);
+      });
+      const localAgain = reader.recordPlatformEvent("fixture.owned", "next", { projectId: project });
+      const sharedAgain = reader.recordPlatformEvent("system.ready", "next");
+      assert.deepEqual(reader.listEvents(cursor, 3, project).map(e => e.id), [first.id, second.id, owned.id]);
+      assert.deepEqual(reader.listEvents(owned.id, 3, project).map(e => e.id), [localAgain.id, sharedAgain.id]);
+      const tail = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+      assert.deepEqual(tail.slice(-5).map(e => e.id), [first.id, second.id, owned.id, localAgain.id, sharedAgain.id]);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.deepEqual(reader.listEvents(cursor, 3, project).map(e => e.id), [owned.id, localAgain.id]);
+      });
+      // Exercise each branch limit and the final limit, then roll back the
+      // shared notices so other integration tests see their own fixtures.
+      const rollback = new Error("fixture complete");
+      assert.throws(() => reader.atomic(() => {
+        const batch = reader.db.prepare(`INSERT INTO events (project_id, type, level, message, created_at)
+          SELECT CASE WHEN n % 2 = 0 THEN ? ELSE 'global' END, 'fixture.merge', 'info', 'notice', ?
+          FROM generate_series(1, 210) AS series(n) ORDER BY n RETURNING id`).all(project, now);
+        const expected = batch.map(e => Number(e.id)).sort((a, b) => a - b);
+        assert.equal(expected.length, 210);
+        const events = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+        assert.deepEqual(events.map(e => e.id), expected.slice(-80));
+        assert.deepEqual(reader.listEvents(sharedAgain.id, 81, project).map(e => e.id), expected.slice(0, 81));
+        assert.deepEqual(reader.listEvents(expected[80]!, 81, project).map(e => e.id), expected.slice(81, 162));
+        throw rollback;
+      }), error => error === rollback);
+      assert.deepEqual(reader.listEvents(sharedAgain.id, 1, project), []);
+    } finally {
+      await releaseResources(() => opened?.close(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
+  it("keeps run events scoped by project and stage on PostgreSQL before paging", async () => {
+    const project = "events-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-events-"));
+    const cleanup: (() => unknown)[] = [];
+    try {
+      const writer = store(project + "-writer", dir);
+      cleanup.push(() => writer.close());
+      const reader = store(project + "-reader", dir);
+      cleanup.push(() => reader.close());
+      writer.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const agent = writer.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const create = () => {
+        const run = writer.createRun({ name: project, input: "fixture", agentIds: [String(agent.id)], approvalRequired: true }, project);
+        assert.equal(writer.cancelRun(run.id, project), true);
+        const stage = writer.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run.id)!;
+        return { id: run.id, stage: String(stage.id) };
+      };
+      const owner = create(), other = create();
+      const insert = writer.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at)
+        VALUES (?, ?, ?, 'info', 'fixture.history', ?, ?) RETURNING id`);
+      const now = new Date().toISOString();
+      const cursor = Number(insert.get(owner.id, owner.stage, "global", "wrong scope", now)!.id) - 1;
+      insert.get(owner.id, other.stage, project, "wrong stage", now);
+      insert.get(owner.id, owner.stage, project, "visible", now);
+      const verify = () => {
+        const trace = reader.getRunTrace(owner.id, project)!;
+        for (const events of [reader.listEvents(cursor, 1, project), trace.events, reader.getOverview(project).events]) {
+          const fixture = (events as ReturnType<typeof reader.listEvents>).filter(e => e.type === "fixture.history");
+          assert.deepEqual(fixture.map(e => e.message), ["visible"]);
+        }
+      };
+      verify();
+      assert.equal(reader.listEvents(cursor, 200, "default").some(e => e.runId === owner.id), false);
+      runWithPostgresSystemScope(() => { enterPostgresTenantScope(project); verify(); });
+    } finally {
+      await releaseResources(...cleanup.reverse(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
+  for (const change of ["identity", "reactivation"] as const) it(`preserves the recorded MCP Git trace across replicas and tenant scopes (${change})`, async () => {
+    const project = "git-trace-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-git-trace-"));
+    const credentialsKey = randomUUID();
+    const cleanup: Array<() => void> = [];
+    const open = (side: string) => {
+      const store = new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+      cleanup.push(() => store.close());
+      return store;
+    };
+    try {
+      const first = open("-a"), second = open("-b");
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+      const patch = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-a\n+b\n";
+      const baseCommit = "d".repeat(40), beforeSha256 = hash("a\n");
+      const receipt = {
+        contract: "agat.git-workspace.v1", operation: "verify", repository: "demo", baseCommit,
+        command: ["/usr/local/bin/python", "-B", "-s", "-S", "test.py"], cwd: ".", python: "3.13",
+        passed: false, exitCode: 1, timedOut: false, truncated: false, stdout: "", stderr: "test failure",
+        patch, patchSha256: hash(patch), changes: { "demo.py": { beforeSha256, afterSha256: hash("b\n") } },
+      };
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      const gateway = new McpGateway(first, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+      }, undefined, {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "jobs", wasiImage: "test",
+          runtimeClass: null, networkPolicyEnforced: true }),
+        execute: async request => {
+          request.assertAllowed("before-submit");
+          if (request.arguments.mode === "catalog") return {
+            protocolVersion: "2025-11-25", verified: true, directCall: true, profile: request.profile.profileSha256,
+            serverSha256: "1".repeat(64),
+          };
+          assert.equal(request.arguments.serverSha256, "1".repeat(64));
+          return { serverSha256: "1".repeat(64), isError: true, content: [{ type: "text", text: JSON.stringify(receipt) }] };
+        },
+      });
+      const registered = await gateway.createServer({ name: "Developer", namespace: "dev", transport: "container",
+        defaultPolicy: "approval", sandbox: {
+          image: "example.invalid/developer@sha256:" + "a".repeat(64),
+          command: ["/opt/agat/stdio-bridge", "2025-11-25", "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"],
+          tool: { name: "verify", inputSchema: { type: "object" } },
+        } }, project);
+      const agent = first.createAgent({ name: "Tester", role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      cleanup.push(() => { first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id); });
+      const run = first.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+      cleanup.push(() => { first.cancelRun(run.id, project); });
+      const lease = first.leaseNext(worker.id)!;
+      assert.equal(lease.run.id, run.id);
+      const pending = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "dev__verify",
+        clientCallId: randomUUID(), arguments: { baseCommit, edits: [{ path: "demo.py", beforeSha256, text: "b\n" }] } });
+      assert.equal(pending.status, "waiting_approval");
+      const read = () => second.developerWorkspaceEvidence(pending.callId, project);
+      await runWithPostgresSystemScope(async () => {
+        enterPostgresTenantScope(project);
+        const probe = () => second.getMcpServerConnection(String(registered.id), project)!.catalog[0]!;
+        const recorded = probe();
+        assert.equal(recorded.verifiedStdioServer, "1".repeat(64));
+        assert.ok(recorded.verifiedStdioRevision);
+        await gateway.syncServer(String(registered.id), project);
+        assert.equal(probe().verifiedStdioRevision, recorded.verifiedStdioRevision);
+        const result = await gateway.decideCall(pending.callId, "approve", project, "reviewer");
+        assert.equal(result.status, "completed", result.error ?? "expected a receipt for a failing test");
+        assert.deepEqual(read()?.trace, { id: lease.traceContext.traceId, href: "/api/v1/runs/" + run.id + "/trace", binding: "sealed" });
+        assert.deepEqual(read()?.evidence, receipt);
+      });
+      runWithPostgresSystemScope(() => { enterPostgresTenantScope("default"); assert.equal(read(), null); });
+      const result = first.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId);
+      const blob = String(result!.result_blob);
+      const legacy = decryptCredential(blob, credentialsKey);
+      delete legacy.workspaceOrigin;
+      const save = first.db.prepare("UPDATE mcp_tool_calls SET result_blob = ? WHERE id = ?");
+      save.run(encryptCredential(legacy, credentialsKey), pending.callId);
+      // More recent completions force a second cursor fetch. Both a tenant
+      // reader and the system reader must keep the cursor open until then.
+      first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        SELECT ?, ?, ?, 'info', 'mcp.call.completed', 'fixture', ?, '{}' FROM generate_series(1, 35)`)
+        .run(run.id, lease.stage.id, project, new Date().toISOString());
+      assert.equal(read()?.trace.binding, "legacy");
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.equal(read()?.trace.binding, "legacy");
+      });
+      save.run(blob, pending.callId);
+      const late = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "dev__verify",
+        clientCallId: randomUUID(), arguments: { baseCommit, edits: [{ path: "demo.py", beforeSha256, text: "b\n" }] } });
+      assert.equal(late.status, "waiting_approval");
+      const id = String(registered.id);
+      const revision = second.getMcpServerConnection(id, project)!.catalog[0]!.verifiedStdioRevision!;
+      assert.ok(revision);
+      telemetry.withMcpRequest = async (_input, execute) => {
+        const value = await execute();
+        if (change === "identity") second.revokeStdioProbe(id, project, revision);
+        else {
+          second.updateMcpServer(id, { enabled: false }, project);
+          second.updateMcpServer(id, { enabled: true }, project);
+          await gateway.syncServer(id, project);
+        }
+        return value;
+      };
+      const refused = await gateway.decideCall(late.callId, "approve", project, "reviewer");
+      assert.equal(refused.status, "failed");
+      assert.equal(second.developerWorkspaceEvidence(late.callId, project), null);
+      const active = first.getMcpServerConnection(id, project)!;
+      assert.equal(active.catalogFailed, change === "identity");
+      if (change === "reactivation") {
+        assert.ok(active.catalog[0]?.verifiedStdioRevision);
+        assert.notEqual(active.catalog[0].verifiedStdioRevision, revision);
+      }
+      assert.deepEqual(read()?.evidence, receipt);
+      first.db.prepare("UPDATE runs SET trace_id = ? WHERE id = ?").run("0".repeat(32), run.id);
+      assert.equal(read(), null);
+    } finally {
+      await releaseResources(...cleanup.reverse(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
+  it("keeps MCP probe cleanup in the original tenant after another replica removes the server", async () => {
+    // Catalog probes do not need a worker. Reserving a lease in this test
+    // would block the next project under the shared sequential scheduler.
+    const project = "probe-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-probe-"));
+    const credentialsKey = randomUUID();
+    const stores: AgatStore[] = [];
+    const open = (side: string) => {
+      const store = new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+      stores.push(store);
+      return store;
+    };
+    try {
+      const first = open("-a"), second = open("-b");
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const id = String(first.createMcpServer({ name: "Probe", namespace: "probe", transport: "container",
+        defaultPolicy: "approval", sandbox: {
+          image: "example.invalid/probe@sha256:" + "c".repeat(64),
+          command: ["/opt/agat/stdio-bridge", "2025-11-25", "/opt/tool"],
+          tool: { name: "list", inputSchema: { type: "object" } },
+        } }, project).id);
+      const digest = first.getMcpServerConnection(id, project)!.sandbox!.profileSha256;
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      let probeId = "";
+      const gateway = new McpGateway(second, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+      }, undefined, {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "jobs", wasiImage: "test",
+          runtimeClass: null, networkPolicyEnforced: true }),
+        execute: async request => {
+          request.assertAllowed("submitted");
+          probeId = request.callId;
+          assert.equal(runWithPostgresSystemScope(() => first.deleteMcpServer(id, project)), true);
+          request.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+          return { protocolVersion: "2025-11-25", verified: true, directCall: true, profile: digest, serverSha256: "1".repeat(64) };
+        },
+      });
+      await runWithPostgresSystemScope(async () => {
+        enterPostgresTenantScope(project);
+        await assert.rejects(gateway.syncServer(id, project), /профиль изменён/);
+        const events = second.listEvents(0, 200, project).filter(e => e.type === "mcp.catalog.cleanup");
+        assert.ok(probeId);
+        assert.deepEqual(events.map(e => [e.data?.serverId, e.data?.probeId, e.data?.sandboxProfileSha256,
+          e.data?.status, e.data?.networkPolicy]), [[id, probeId, digest, "review", "retained"]]);
+      });
+      assert.equal(first.getMcpServerConnection(id, project), null);
+      const audit = first.db.prepare("SELECT id, project_id FROM events WHERE type = 'mcp.catalog.cleanup' AND project_id = ?")
+        .all(project);
+      assert.equal(audit.length, 1);
+      assert.equal(first.listEvents(Number(audit[0]!.id) - 1, 200, "default").some(e => e.id === Number(audit[0]!.id)), false);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.equal(second.db.prepare("SELECT id FROM events WHERE id = ?").get(Number(audit[0]!.id)), undefined);
+      });
+    } finally {
+      await releaseResources(...stores.reverse().map(store => () => store.close()),
+        () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
+  it("keeps MCP emergency deny available after a managed worker disappears", () => {
+    const { first, second, project, nodeId, lease, close } = isolatedMcpLease();
+    try {
+      assert.equal(first.getMcpEmergencyDenyState().enabled, false);
+      assert.equal(first.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval' LIMIT 1").get(), undefined);
+      const { call } = first.beginMcpToolCall({ nodeId, leaseId: lease.leaseId, publicName: "storage__store",
+        clientCallId: randomUUID(), arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60 })!;
+      first.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+        .run(JSON.stringify({ managed: "local-launcher", pool: project }), nodeId);
+      first.db.prepare("UPDATE stages SET lease_expires_at = ?, max_attempts = 3 WHERE lease_id = ?")
+        .run(new Date(Date.now() - 1_000).toISOString(), lease.leaseId);
+      assert.equal(first.markWorkerPoolOffline(project), 1);
+      // A scheduler poll releases the expired lease before the next MCP maintenance pass.
+      assert.equal(first.leaseNext(nodeId), null);
+      assert.equal(first.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "queued");
+      assert.equal(first.deleteWorkerPoolNodes(project), 1);
+      const status = () => first.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.status;
+      assert.equal(status(), "waiting_approval");
+      // Only an absent node may be omitted. A broken stage reference
+      // must abort the whole switch, including the rejection and its audit.
+      const move = first.db.prepare("UPDATE mcp_tool_calls SET stage_id = ? WHERE id = ?");
+      const deny = () => second.setMcpEmergencyDeny(true, project, { subject: "admin", display: "Administrator" });
+      move.run(randomUUID(), call.callId);
+      try {
+        assert.throws(deny, { code: "23503", constraint: "events_stage_id_fkey" });
+        assert.equal(first.getMcpEmergencyDenyState().enabled, false);
+        assert.equal(status(), "waiting_approval");
+        assert.equal(first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'mcp.call.emergency_denied'")
+          .get(lease.run.id), undefined);
+      } finally { move.run(lease.stage.id, call.callId); }
+      const state = deny();
+      assert.equal(state.enabled, true);
+      assert.equal(state.pendingCallsDenied, 1);
+      assert.equal(status(), "rejected");
+      assert.equal(first.db.prepare("SELECT node_id FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.node_id, nodeId);
+      const events = first.db.prepare(`SELECT node_id, stage_id, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'`).all(project, lease.run.id);
+      assert.deepEqual(events.map(row => [row.node_id, row.stage_id, JSON.parse(String(row.data_json)).callId]),
+        [[null, lease.stage.id, call.callId]]);
+    } finally {
+      try {
+        const current = first.getMcpEmergencyDenyState();
+        if (current.enabled && current.reason === project) {
+          first.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+        }
+        first.cancelRun(lease.run.id, project);
+      } finally { close(); }
+    }
+  });
+
   it("expires MCP calls under tenant privileges after a managed node is removed", () => {
     const { first, second, project, nodeId, lease, begin, close } = isolatedMcpLease();
     try {
@@ -4890,6 +5593,109 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal(first.deleteWorkerPoolNodes(project), 1);
       finish(after);
       assert.deepEqual(events().map(e => e.node_id), [null, null]);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        second.recordMcpSandboxCleanup(after, { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+      });
+      const cleanup = first.db.prepare(`SELECT node_id, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type = 'mcp.sandbox.cleanup'`).all(project, lease.run.id);
+      assert.deepEqual(cleanup.map(e => [e.node_id, JSON.parse(String(e.data_json)).callId]), [[null, after]]);
+    } finally { close(); }
+  });
+
+  it("reads MCP cleanup for the requested PostgreSQL page without crossing tenant boundaries", () => {
+    const { first, second, project, lease, begin, close } = isolatedMcpLease();
+    try {
+      const one = begin(), two = begin();
+      const run = lease.run.id;
+      const actions = () => second.listRunMcpActions(run, project)!.actions;
+      assert.deepEqual(actions().map(row => row.sandboxCleanup), ["pending", "pending"]);
+      first.failMcpToolCall(one, "fixture");
+      first.failMcpToolCall(two, "fixture");
+      assert.deepEqual(actions().map(row => row.sandboxCleanup), ["missing", "missing"]);
+      first.recordMcpSandboxCleanup(one, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+      first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        SELECT ?, ?, ?, 'info', 'mcp.sandbox.cleanup', 'fixture', ?, '{}' FROM generate_series(1, 130)`)
+        .run(run, lease.stage.id, project, new Date().toISOString());
+      first.recordMcpSandboxCleanup(two, { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+      const expected = new Map([[one, "requested"], [two, "review"]]);
+      const both = actions();
+      assert.equal(both.length, 2);
+      for (const action of both) assert.equal(action.sandboxCleanup, expected.get(action.callId));
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const next = second.listRunMcpActions(run, project, both[0]!.callId);
+        assert.deepEqual(next?.actions, [both[1]]);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.equal(second.listRunMcpActions(run, project), null);
+      });
+      first.recordMcpSandboxCleanup(one, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+      assert.ok(actions().every(action => action.sandboxCleanup === "review"));
+      const add = () => {
+        const id = begin();
+        first.failMcpToolCall(id, "fixture");
+        return id;
+      };
+      // Both top-level IDs must be treated as disputed, including the one
+      // the database's usual single-key JSON lookup would ignore.
+      const a = add(), b = add();
+      const extra = first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        VALUES (?, ?, ?, 'info', 'mcp.sandbox.cleanup', 'fixture', ?, ?)`);
+      extra.run(run, lease.stage.id, project, new Date().toISOString(), `{"callId":"${a}","callId":"${b}"}`);
+      expected.set(one, "review");
+      expected.set(a, "review");
+      expected.set(b, "review");
+      for (let index = 0; index < 19; index++) {
+        const id = add();
+        if (index % 2 === 0) {
+          first.recordMcpSandboxCleanup(id, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+        }
+        expected.set(id, index % 2 === 0 ? "requested" : "missing");
+      }
+      first.db.prepare("UPDATE mcp_tool_calls SET started_at = ? WHERE run_id = ?").run(new Date().toISOString(), run);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const page = second.listRunMcpActions(run, project)!;
+        assert.equal(page.actions.length, 20);
+        assert.equal(page.nextBefore, page.actions[19]!.callId);
+        const tail = second.listRunMcpActions(run, project, page.nextBefore!)!;
+        assert.equal(tail.actions.length, 3);
+        assert.equal(tail.nextBefore, null);
+        const all = [...page.actions, ...tail.actions];
+        assert.equal(new Set(all.map(item => item.startedAt)).size, 1);
+        assert.deepEqual(all.map(item => item.callId), [...expected.keys()].sort().reverse());
+        for (const item of all) assert.equal(item.sandboxCleanup, expected.get(item.callId));
+      });
+      first.cancelRun(run, project);
+    } finally { close(); }
+  });
+
+  it("applies the MCP shutdown checkpoint only once across replicas", () => {
+    const { first, second, project, nodeId, lease, begin, close } = isolatedMcpLease();
+    try {
+      const cancelled = begin(), sent = begin(), unsent = begin();
+      second.cancelMcpToolCallForLease(nodeId, lease.leaseId, cancelled);
+      first.failMcpToolCall(cancelled, "stopping", "before-submit");
+      first.failMcpToolCall(unsent, "stopping", "before-submit");
+      const read = (id: string) => second.getMcpToolCallForLease(nodeId, lease.leaseId, id)!;
+      assert.equal(read(unsent).status, "rejected");
+      const before = read(unsent).error!;
+      assert.match(before, /до отправки/);
+      // Even an identical diagnostic cannot prove that a Job wasn't sent.
+      second.failMcpToolCall(sent, before);
+      first.failMcpToolCall(sent, before, "before-submit");
+      assert.equal(read(cancelled).status, "expired");
+      assert.equal(read(sent).status, "failed");
+      assert.match(read(sent).error ?? "", /неизвестен/);
+      const failures = first.listEvents(0, 100, project).filter(e => e.type === "mcp.call.failed" && e.data?.callId === sent);
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0]?.data?.error, read(sent).error);
+      const actions = second.listRunMcpActions(lease.run.id, project)!.actions;
+      assert.deepEqual(new Set(actions.map(item => item.callId)), new Set([cancelled, sent]));
+      assert.ok(actions.every(item => item.outcome === "unknown"));
+      assert.equal(first.failLease(nodeId, lease.leaseId, "worker stopped").retrying, false);
     } finally { close(); }
   });
 
@@ -6635,6 +7441,21 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.equal((await post(0, "pdf", foreign)).status, 404);
       assert.equal(first.listRunArtifacts(runId).filter(row => row.kind === "business_report_export").length, 2);
       assert.equal(first.listEvents(0, 1000, project).filter(event => event.type === "business.report.exported").length, 2);
+      const exportedId = String(exported.id);
+      const change = first.db.prepare("UPDATE artifacts SET project_id = ?, rendering_json = ? WHERE id = ?");
+      const metadata = exported.rendering as Record<string, unknown>;
+      try {
+        change.run(foreign, JSON.stringify(metadata), exportedId);
+        assert.equal((await post(1)).status, 503);
+        for (const bad of ["{", null, "{}", JSON.stringify({ ...metadata, sourceSha256: "0".repeat(64) }),
+          `{"sourceSha256":null,${JSON.stringify(metadata).slice(1)}`]) {
+          change.run(project, bad, exportedId);
+          assert.equal((await post(0)).status, 503);
+          assert.equal(first.getArtifactDownload(exportedId, project), null);
+          assert.ok(!first.listRunArtifacts(runId).some(row => row.id === exportedId));
+        }
+      } finally { change.run(project, JSON.stringify(metadata), exportedId); }
+      assert.equal((await post(1)).status, 200);
       enterPostgresTenantScope(foreign);
       assert.equal(first.db.prepare("SELECT rendering_json, content_blob FROM artifacts WHERE run_id = ?").all(runId).length, 0);
       assert.equal(first.db.prepare("UPDATE artifacts SET rendering_json = rendering_json WHERE run_id = ?").run(runId).changes, 0);
@@ -6706,6 +7527,17 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         expectedRevision: index === 0 ? 2 : 0, decision: "accepted" }, report)));
       assert.deepEqual(acrossArtifacts.map(response => response.status).sort(), [201, 409], (await Promise.all(acrossArtifacts.map(response => response.text()))).join("\n"));
       assert.equal((await post(1, input, reports[0], foreign)).status, 404);
+      const original = reports[0]!, other = reports[1]!;
+      const rebind = first.db.prepare("UPDATE artifacts SET run_id = ?, stage_id = ? WHERE id = ?");
+      try {
+        rebind.run(other.runId, String(other.canonical.stageId), String(original.canonical.id));
+        runWithPostgresSystemScope(() => {
+          enterPostgresTenantScope(project);
+          assert.equal(first.getBusinessReportDecisions(String(original.canonical.id), project), null);
+          assert.equal(first.getBusinessReportReworkTask(receipts[0]!.reworkTask.id, project), null);
+        });
+      } finally { rebind.run(original.runId, String(original.canonical.stageId), String(original.canonical.id)); }
+      assert.ok(first.getBusinessReportDecisions(String(original.canonical.id), project)!.sourceReady);
       const task = `http://127.0.0.1:${children[1]!.port}/api/v1/report-rework-tasks/${receipts[0]!.reworkTask.id}`;
       assert.equal((await fetch(task, { headers: headers(foreign) })).status, 404);
       assert.equal(first.listEvents(0, 1000, project).filter(event => event.type === "business.report.decision.recorded").length, 3);
@@ -10409,6 +11241,31 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       assert.ok(download);
       assert.equal(download.filePath.startsWith(secondArtifacts), true);
       assert.equal(fs.readFileSync(download.filePath, "utf8").length > 0, true);
+      const stage = first.db.prepare("SELECT stage_id FROM artifacts WHERE id = ?").get(artifact.id)!.stage_id;
+      assert.ok(stage === null || typeof stage === "string");
+      const adjacent = String(first.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(secondRun.id)!.id);
+      const update = first.db.prepare("UPDATE artifacts SET project_id = ?, stage_id = ? WHERE id = ?");
+      const hidden = () => {
+        const list = second.getRunArtifacts(firstRun.id, projectId)!.artifacts;
+        assert.ok(list.length > 0 && list.every(row => row.id !== artifact.id));
+        assert.deepEqual(second.getRunTrace(firstRun.id, projectId)!.artifacts, list);
+        assert.equal(second.getArtifactDownload(artifact.id, projectId), null);
+      };
+      try {
+        for (const [owner, stageId] of [[foreignProjectId, stage], [projectId, adjacent]] as const) {
+          update.run(owner, stageId, artifact.id);
+          hidden();
+          runWithPostgresSystemScope(() => { enterPostgresTenantScope(projectId); hidden(); });
+          assert.equal(second.getArtifactDownload(artifact.id, foreignProjectId), null);
+        }
+      } finally { update.run(projectId, stage, artifact.id); }
+      fs.unlinkSync(download.filePath);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(projectId);
+        const restored = second.getArtifactDownload(artifact.id, projectId)!;
+        assert.equal(restored.filePath, download.filePath);
+        assert.ok(fs.readFileSync(restored.filePath).length > 0);
+      });
 
       const snapshot = first.getFleetSnapshot(projectId);
       assert.equal((snapshot.cell as Record<string, unknown>).haReady, true);

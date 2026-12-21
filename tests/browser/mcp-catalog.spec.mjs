@@ -75,7 +75,11 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
     expect(current.catalog[0].description).toBe(definition);
     expect(current.catalog[0].inputSchema.additionalProperties).toBe(false);
     expect(current.catalogIssue).toBeFalsy();
-  });
+  }, { sandbox: {
+    snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "test",
+      wasiImage: "test", runtimeClass: null, networkPolicyEnforced: false }),
+    execute: async () => { throw new Error("Catalog repair must not run the tool"); },
+  } });
 });
 
 test("repair output, annotations and risk without losing custom fields or reusing an old confirmation", async ({ page }, info) => {
@@ -217,6 +221,101 @@ test("switching transports restores the HTTP draft without sharing credentials o
   });
 });
 
+test("MCP availability follows the executor and network isolation through STDIO reactivation", async ({ page }, info) => {
+  let state = { enabled: true, available: true, reason: null, namespace: "test",
+    wasiImage: "test", runtimeClass: "test", networkPolicyEnforced: true };
+  let probes = 0;
+  const sandbox = {
+    snapshot: () => state,
+    execute: async request => {
+      expect(request.arguments.mode).toBe("catalog");
+      probes++;
+      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true,
+        directCall: true, serverSha256: "1".repeat(64) };
+    },
+  };
+  await withCatalog(async ({ store, gateway, origin }) => {
+    const tool = { name: "check", inputSchema: { type: "object" } };
+    const image = "example.invalid/tool@sha256:" + "a".repeat(64);
+    const remote = store.createMcpServer({ name: "Поиск документов", namespace: "remote",
+      endpoint: "https://remote.invalid", defaultPolicy: "approval" });
+    store.saveMcpCatalog(remote.id, normalizeCatalogTools("remote", [tool]), 60_000, "private");
+    const wasi = store.createMcpServer({ name: "Обработка таблиц", namespace: "calc", transport: "wasi",
+      defaultPolicy: "approval", sandbox: { tool, moduleBase64: "AGFzbQEAAAA=" } });
+    const oci = store.createMcpServer({ name: "Сравнение файлов", namespace: "files", transport: "container",
+      defaultPolicy: "approval", sandbox: { tool, image, command: ["/tool"] } });
+    const stdio = await gateway.createServer({ name: "Проверка изменений", namespace: "checks", transport: "container",
+      defaultPolicy: "approval", sandbox: { tool, image, command: ["/opt/agat/stdio-bridge", "2025-11-25", "/opt/test"] } }, "default");
+    const revision = () => store.getMcpServerConnection(stdio.id).catalog[0]?.verifiedStdioRevision;
+    const original = revision();
+    expect(original).toBeTruthy();
+    const card = server => page.locator("#mcp-server-" + server.id);
+    const health = server => card(server).locator(".mcp-health");
+    const probe = card(stdio).getByRole("button", { name: "Проверить STDIO" });
+    const count = page.locator(".mcp-summary strong").nth(2);
+    await page.goto(origin + "/#tools");
+    await expect(count).toHaveText("4");
+    const active = state;
+    await expect(card(stdio).locator(".mcp-tool__decision")).toHaveText("1 согласование");
+    for (const unavailable of [null, { ...active, enabled: false }, { ...active, available: false, reason: "Исполнитель остановлен" }]) {
+      state = unavailable;
+      await page.reload();
+      await expect(count).toHaveText("1");
+      await expect(health(remote)).toHaveText("готов");
+      for (const server of [wasi, oci, stdio]) {
+        await expect(health(server)).toHaveText("нет исполнителя");
+        await expect(health(server)).not.toHaveClass(/mcp-health--ok/);
+        await expect(card(server).locator(".mcp-tool__decision")).toHaveText("приостановлено");
+      }
+      await expect(probe).toBeDisabled();
+      await expect(page.getByText(/Изолированная среда недоступна/)).toBeVisible();
+    }
+    state = { ...active, networkPolicyEnforced: false };
+    await page.reload();
+    await expect(count).toHaveText("2");
+    await expect(health(wasi)).toHaveText("готов");
+    await expect(health(remote)).toHaveText("готов");
+    await expect(health(oci)).toHaveText("изоляция не подтверждена");
+    await expect(health(stdio)).toHaveText("изоляция не подтверждена");
+    await expect(probe).toBeDisabled();
+    await expect(page.getByText(/Для запуска контейнеров/)).toBeVisible();
+    await card(stdio).evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+    for (const target of [health(stdio), probe, card(stdio).locator(".mcp-tool__decision")]) {
+      await expect(target).toBeInViewport({ ratio: 0.9 });
+      expect(await target.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      })).toBe(true);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: info.outputPath("sandbox-status.png"), animations: "disabled", scale: "css" });
+    state = active;
+    await page.reload();
+    await expect(count).toHaveText("4");
+    const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+    const enabled = dialog.getByRole("checkbox", { name: /^Сервер включён/ });
+    for (const turnOn of [false, true]) {
+      await card(stdio).getByRole("button", { name: "Настроить сервер" }).click();
+      await enabled.setChecked(turnOn);
+      await expect(dialog.getByText(/повторно проверить STDIO/)).toBeVisible();
+      await dialog.getByRole("button", { name: "Сохранить" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(health(stdio)).toHaveText(turnOn ? "нужна проверка" : "выключен");
+      await expect(count).toHaveText("3");
+      expect(revision()).toBeUndefined();
+      expect(probes).toBe(1);
+      if (!turnOn) await expect(probe).toBeDisabled();
+    }
+    await expect(probe).toBeEnabled();
+    await probe.click();
+    await expect(health(stdio)).toHaveText("готов");
+    await expect(count).toHaveText("4");
+    expect(revision()).toBeTruthy();
+    expect(revision()).not.toBe(original);
+    expect(probes).toBe(2);
+  }, { sandbox });
+});
+
 test("managed STDIO recovery requires an administrator probe and refreshes after a failed handshake", async ({ page }, info) => {
   const updatedImage = "example.invalid/runner@sha256:" + "c".repeat(64);
   let probes = 0;
@@ -225,8 +324,9 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
       runtimeClass: "test", networkPolicyEnforced: true }),
     execute: async request => {
       expect(request.arguments.mode).toBe("catalog");
-      if (++probes === 1) throw new Error("Нет ответа от инструмента");
-      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true, ...(request.profile.image === updatedImage && { directCall: true }) };
+      if (++probes === 1) throw new Error("PRIVATE_FIXTURE_STDIO_DIAGNOSTIC");
+      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true,
+        ...(probes >= 3 && { directCall: true }), ...(request.profile.image === updatedImage && { serverSha256: "1".repeat(64) }) };
     },
   };
   await withCatalog(async ({ store, origin }) => {
@@ -249,7 +349,8 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     expect(probes).toBe(0);
     await probe.click();
     await expect(status).toHaveText("ошибка");
-    await expect(page.locator(".mcp-server__error")).toContainText("Нет ответа");
+    await expect(page.locator(".mcp-server__error")).toContainText("Не удалось подтвердить каталог изолированного инструмента");
+    await expect(page.locator("body")).not.toContainText("PRIVATE_FIXTURE_STDIO_DIAGNOSTIC");
     await expect(page.locator(".mcp-page__error")).toHaveCount(0);
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
     await probe.scrollIntoViewIfNeeded();
@@ -257,6 +358,8 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     await page.screenshot({ path: info.outputPath("stdio-probe.png") });
     await probe.click();
     await expect(page.locator(".mcp-server__error")).toContainText("Обновите образ");
+    await probe.click();
+    await expect(page.locator(".mcp-server__error")).toContainText("имя и версию сервера");
     await expect(status).toHaveText("ошибка");
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
     await page.getByRole("button", { name: "Настроить сервер" }).click();
@@ -266,10 +369,11 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     await probe.click();
     await expect(status).toHaveText("готов");
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("1");
-    expect(probes).toBe(3);
+    expect(probes).toBe(4);
     const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id);
     const entries = JSON.parse(row.catalog_json);
-    delete entries[0].verifiedStdioProfile;
+    expect(entries[0].verifiedStdioServer).toBe("1".repeat(64));
+    delete entries[0].verifiedStdioServer;
     store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(JSON.stringify(entries), id);
     await page.reload();
     await expect(status).toHaveText("нужна проверка");
@@ -277,7 +381,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
     await probe.click();
     await expect(status).toHaveText("готов");
-    expect(probes).toBe(4);
+    expect(probes).toBe(5);
     const previous=store.getMcpServerConnection(id).settingsRevision;
     const pending = page.waitForResponse(response => response.url().endsWith("/"+id+"/sync"));
     await page.route("**/mcp/servers/"+id+"/sync",async route=>{
@@ -289,7 +393,7 @@ test("managed STDIO recovery requires an administrator probe and refreshes after
     expect(rejected.request().postDataJSON()).toEqual({expectedTransport:"stdio",expectedSettingsRevision:previous});
     expect(rejected.status()).toBe(409);
     await expect(page.locator(".mcp-page__error")).toContainText("Синхронизация отклонена");
-    expect(probes).toBe(4);
+    expect(probes).toBe(5);
   }, { sandbox });
 });
 

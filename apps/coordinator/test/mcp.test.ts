@@ -23,7 +23,7 @@ import { MCP_DATA_DENIED } from "../src/mcp-http-arguments.js";
 import { setProjectPolicy, TransferPolicyError } from "../src/project-transfer-policy.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { KubernetesSandboxExecutor, type SandboxExecution, type SandboxExecutor } from "../src/sandbox.js";
-import type { KubernetesTransport } from "../src/local-workers.js";
+import { KubernetesApiError, type KubernetesTransport } from "../src/local-workers.js";
 
 const stores: AgatStore[] = [];
 const temporaryFiles: string[] = [];
@@ -335,6 +335,43 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.getMcpServerConnection(healthy)!.catalog.length, 1);
   });
 
+  it("finishes admitted HTTP operations and skips the remaining catalog refresh batch on shutdown", async () => {
+    const { gateway, store, upstream } = setup();
+    upstream.tools = [readTool()];
+    const servers: string[] = [];
+    for (const namespace of ["a_tools", "b_tools"]) {
+      servers.push(String((await gateway.createServer({ namespace, name: namespace, endpoint: "https://tools.invalid",
+        defaultPolicy: "approval" }, "default")).id));
+    }
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "a_tools__find_customer",
+      arguments: { id: "1" }, clientCallId: "one" });
+    const seen: string[] = [];
+    store.dueMcpServerIds = () => servers;
+    const list = upstream.listTools.bind(upstream);
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    upstream.listTools = async server => {
+      seen.push(server.id);
+      await barrier;
+      return list(server);
+    };
+    const refreshing = gateway.refreshDueServers();
+    const call = gateway.decideCall(pending.callId, "approve", "default", "operator");
+    let closed = false;
+    const stopping = gateway.shutdown().then(() => { closed = true; });
+    assert.equal((await call).status, "completed");
+    assert.equal(upstream.calls.length, 1);
+    assert.equal(closed, false);
+    release();
+    await stopping;
+    await refreshing;
+    await gateway.refreshDueServers();
+    assert.deepEqual(seen, [servers[0]]);
+    assert.equal(closed, true);
+    assert.equal(store.getMcpServerConnection(servers[0]!)?.catalogFailed, false);
+  });
+
   it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
     for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
       const { store, gateway, upstream } = setup();
@@ -352,6 +389,24 @@ describe("MCP gateway and risk policy", () => {
       await gateway.syncServer(id);
       assert.ok(active());
       assert.deepEqual(upstream.calls, []);
+    }
+  });
+
+  it("retains healthy HTTP, WASI and ordinary container catalogs across a disable and re-enable", async () => {
+    for (const transport of ["http", "wasi", "container"] as const) {
+      const { gateway, upstream, store } = setup();
+      upstream.tools = [readTool()];
+      const tool = { name: "find_customer", inputSchema: { type: "object" } };
+      const sandbox = transport === "http" ? undefined : { tool, ...(transport === "wasi"
+        ? { moduleBase64: "AGFzbQEAAAA=" } : { image: "example.invalid/tool@sha256:" + "a".repeat(64), command: ["/tool"] }) };
+      const id = String(store.createMcpServer({ name: "CRM", namespace: "crm", transport, sandbox,
+        endpoint: "https://crm.invalid", defaultPolicy: "approval" }).id);
+      if (transport === "http") await gateway.syncServer(id);
+      const original = store.getMcpServerConnection(id)!.catalog;
+      assert.equal(original.length, 1);
+      gateway.updateServer(id, { enabled: false }, "default");
+      gateway.updateServer(id, { enabled: true }, "default");
+      assert.deepEqual(store.getMcpServerConnection(id)!.catalog, original);
     }
   });
 
@@ -386,6 +441,26 @@ describe("MCP gateway and risk policy", () => {
         await gateway.syncServer(id);
       }
       assert.equal(store.getMcpServerConnection(id)!.catalog.length, 1);
+    }
+  });
+
+  it("uses the updated row for catalog audit when removal follows the write", () => {
+    const { store } = setup();
+    store.createProject({ id: "team", name: "Team" });
+    for (const success of [false, true]) {
+      const id = String(store.createMcpServer({ name: "Fixture", namespace: "test", defaultPolicy: "approval",
+        endpoint: "https://example.invalid/mcp" }, "team").id);
+      const server = store.getMcpServerConnection(id, "team")!;
+      store.db.exec(`CREATE TRIGGER remove_catalog AFTER UPDATE OF last_error ON mcp_servers
+        BEGIN DELETE FROM mcp_servers WHERE id = NEW.id; END;`);
+      if (success) store.saveMcpCatalog(id, normalizeCatalogTools("test", [readTool()]), 60_000, "private", server);
+      else store.saveMcpCatalogError(id, "fixture", server);
+      store.db.exec("DROP TRIGGER remove_catalog");
+      assert.equal(store.getMcpServerConnection(id), null);
+      const event = success ? "mcp.catalog.synced" : "mcp.catalog.failed";
+      const audit = (project: string) => store.listEvents(0, 200, project).filter(e => e.type === event && e.data?.serverId === id);
+      assert.deepEqual(audit("team").map(e => e.data?.projectId), ["team"]);
+      assert.deepEqual(audit("global"), []);
     }
   });
 
@@ -2552,6 +2627,7 @@ describe("MCP gateway and risk policy", () => {
       {[sent]: "response_received", [lost]: "unknown", [expired]: "unknown"});
     assert.equal(result.actions[0]!.stageId, lease.stage.id);
     assert.equal(result.actions[0]!.publicName, "crm__send");
+    assert.ok(result.actions.every(item => !("sandboxCleanup" in item)));
     assert.ok(result.actions.every(item => item.startedAt));
     assert.doesNotMatch(JSON.stringify(result), /sensitive|mcp.example|argument|operator|result|error/);
     store.createProject({id: "team-b", name: "Team B"});
@@ -2729,8 +2805,8 @@ describe("MCP gateway and risk policy", () => {
   });
 
   for (const transport of ["wasi", "container"] as const) {
-    for (const when of ["before", "submitted", "log", "cleanup"] as const) {
-      it(`tracks uncertain ${transport} writes only after submission (revocation point: ${when})`, async () => {
+    for (const stop of [false, true]) for (const when of ["before", "submitted", "log", "cleanup"] as const) {
+      it(`tracks uncertain ${transport} writes only after submission (${stop ? "shutdown" : "revocation"} point: ${when})`, async () => {
         const { store } = setup();
         const tool = { name: "persist", inputSchema: { type: "object" }, annotations: { idempotentHint: true } };
         const sandbox = { tool, ...(transport === "container" ? {
@@ -2738,20 +2814,38 @@ describe("MCP gateway and risk policy", () => {
         } : { moduleBase64: "AGFzbQEAAAA=" }) };
         const id = String(store.createMcpServer({ name: "Local", namespace: "local", transport, sandbox, defaultPolicy: "approval" }).id);
         const requests: string[] = [];
-        const revoke = () => store.updateMcpServer(id, { enabled: false });
+        const revoke = (): void => {
+          if (stop) void gateway.shutdown();
+          else store.updateMcpServer(id, { enabled: false });
+        };
         const api: KubernetesTransport = {
-          async request<T>(method: string, path: string): Promise<T> {
+          async request<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
             requests.push(method + " " + path);
             if (method === "POST" && path.endsWith("/networkpolicies") && when === "before") revoke();
             if (method === "POST" && path.endsWith("/jobs") && when === "submitted") revoke();
-            if (method === "GET" && path.includes("/jobs/")) return { status: { succeeded: 1 } } as T;
-            if (method === "GET" && path.includes("/pods?")) return { items: requests.some(r => r.startsWith("DELETE"))
-              ? [] : [{ metadata: { name: "task" } }] } as T;
+            if (method === "POST") return { metadata: { ...(body?.metadata as object), uid: path.split("/").at(-1) } } as T;
+            if (method === "GET" && path.includes("/jobs/")) {
+              const name = path.split("/").at(-1);
+              if (requests.some(r => r.startsWith("DELETE"))) {
+                throw new KubernetesApiError(404, { kind: "Status", code: 404, reason: "NotFound", details: { group: "batch", kind: "jobs", name } });
+              }
+              return { metadata: { name, namespace: "isolated", uid: "jobs" }, status: { succeeded: 1, conditions: [{ type: "Complete", status: "True" }] } } as T;
+            }
+            if (method === "GET" && path.includes("/pods?")) {
+              const job = requests.find(r => r.startsWith("GET") && r.includes("/jobs/"))?.split("/").at(-1);
+              return { kind: "PodList", metadata: { resourceVersion: "3" }, items: requests.some(r => r.startsWith("DELETE"))
+                ? [] : [{ metadata: { name: "task", uid: "task-uid", namespace: "isolated",
+                  ownerReferences: [{ apiVersion: "batch/v1", kind: "Job", controller: true, name: job, uid: "jobs" }] },
+                  status: { phase: "Succeeded", containerStatuses: [{ name: "tool", restartCount: 0, state: { terminated: { exitCode: 0 } } }] } }] } as T;
+            }
             if (method === "GET" && path.includes("/log?")) {
               if (when === "log") revoke();
               return { content: [{ type: "text", text: "private late reply" }] } as T;
             }
-            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") revoke();
+            if (method === "DELETE" && path.includes("/secrets/") && when === "cleanup") {
+              revoke();
+              throw new Error("private cleanup failure");
+            }
             return {} as T;
           },
         };
@@ -2766,14 +2860,29 @@ describe("MCP gateway and risk policy", () => {
         const pending = await gateway.callLeaseTool(request);
         assert.equal(pending.status, "waiting_approval");
         const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        if (stop) {
+          await gateway.shutdown();
+          assert.equal(gateway.sandboxSnapshot()?.available, false);
+          assert.match(result.error ?? "", when === "before" ? /до отправки/ : /неизвестен/);
+        }
         const sent = when !== "before";
         assert.equal(requests.filter(r => r.startsWith("POST") && r.endsWith("/jobs")).length, sent ? 1 : 0);
         assert.equal(requests.filter(r => r.startsWith("DELETE")).length, sent ? 3 : 2);
         assert.equal(result.status, sent ? "failed" : "rejected");
-        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, result.status);
+        assert.equal(store.getMcpToolCallForLease(nodeId, lease.leaseId, pending.callId)?.status, result.status);
         assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId)!.result_blob, null);
         const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
-        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply/);
+        assert.doesNotMatch(JSON.stringify([result, events]), /private late reply|private cleanup failure/);
+        const reports = events.filter(e => e.type === "mcp.sandbox.cleanup");
+        assert.equal(reports.length, 1);
+        const report = reports[0]!;
+        assert.equal(report.runId, lease.run.id);
+        assert.equal(report.level, when === "cleanup" ? "warn" : "info");
+        assert.equal(report.data?.transport, transport);
+        assert.equal(report.data?.job, sent ? "stopped" : "not_submitted");
+        assert.equal(report.data?.secret, when === "cleanup" ? "unconfirmed" : "delete_requested");
+        assert.equal(report.data?.networkPolicy, "delete_requested");
+        assert.equal(report.data?.status, when === "cleanup" ? "review" : "requested");
         assert.equal(events.filter(e => e.type === "mcp.call.failed").length, sent ? 1 : 0);
         assert.equal(events.filter(e => e.type === "mcp.call.execution_blocked").length, sent ? 0 : 1);
         const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
@@ -2794,11 +2903,13 @@ describe("MCP gateway and risk policy", () => {
         sandbox: { moduleBase64: "AGFzbQEAAAA=", tool: { name: "store", inputSchema: { type: "object" } } },
       }).id);
       let rejectedDuringRequest = false;
+      let diagnosis: string | null = null;
       const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
       telemetry.withMcpRequest = async (_input, execute) => {
         try { return await execute(); }
         catch (error) {
           rejectedDuringRequest = true;
+          diagnosis = error instanceof Error ? error.message : null;
           throw error;
         }
       };
@@ -2830,6 +2941,7 @@ describe("MCP gateway and risk policy", () => {
       const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
       store.setRunIdentityGuard(undefined);
       assert.equal(rejectedDuringRequest, true);
+      assert.match(diagnosis ?? "", mode === "before" ? /до отправки задания/ : /неизвестен/);
       assert.equal(result.status, mode === "before" ? "rejected" : "failed");
       assert.doesNotMatch(JSON.stringify([result, store.listEvents()]), /private identity details|late reply/);
       const actions = store.listRunMcpActions(lease.run.id, "default")!.actions;
@@ -2972,6 +3084,77 @@ describe("MCP gateway and risk policy", () => {
     const server = gateway.listServers("default")[0] as { tools: Array<{ policy: string; policyVersion: number }> };
     assert.equal(server.tools[0]?.policy, "deny");
     assert.equal(server.tools[0]?.policyVersion, 1);
+  });
+
+  it("keeps MCP emergency deny available after a managed worker disappears", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const project = "default";
+    store.updateScheduler("parallel", 2);
+    await gateway.createServer({ name: "Retired", namespace: "retired", endpoint: "https://retired.invalid/mcp",
+      defaultPolicy: "approval" }, project);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "retired__find_customer",
+      clientCallId: "pending", arguments: { id: "7" } });
+    const agent = store.createAgent({ name: "Other", role: "Test", systemPrompt: "Fixture", model: "other-model" });
+    const worker = store.registerNode({ name: "other", enrollmentToken: "unused", platform: "test", models: ["other-model"] });
+    store.createRun({ name: "Other", input: "Synthetic", approvalRequired: false, agentIds: [String(agent.id)] });
+    const other = store.leaseNext(worker.id);
+    assert.ok(other);
+    const active = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: other.leaseId,
+      publicName: "retired__find_customer", clientCallId: "active", arguments: { id: "9" } });
+    assert.equal(active.status, "waiting_approval");
+    store.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+      .run(JSON.stringify({ managed: "local-launcher", pool: project }), nodeId);
+    store.db.prepare("UPDATE stages SET lease_expires_at = ?, max_attempts = 3 WHERE lease_id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), lease.leaseId);
+    assert.equal(store.markWorkerPoolOffline(project), 1);
+    // A scheduler poll releases the expired lease before the next MCP maintenance pass.
+    assert.equal(store.leaseNext(nodeId), null);
+    assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "queued");
+    assert.equal(store.deleteWorkerPoolNodes(project), 1);
+    const status = () => store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.status;
+    assert.equal(status(), "waiting_approval");
+    const state = store.setMcpEmergencyDeny(true, project, { subject: "admin", display: "Administrator" });
+    assert.equal(state.enabled, true);
+    assert.equal(state.pendingCallsDenied, 2);
+    assert.equal(status(), "rejected");
+    assert.equal(store.db.prepare("SELECT node_id FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.node_id, nodeId);
+    assert.equal(gateway.getLeaseCall(worker.id, other.leaseId, active.callId)?.status, "rejected");
+    const otherEvent = store.db.prepare("SELECT node_id FROM events WHERE run_id = ? AND type = 'mcp.call.emergency_denied'")
+      .get(other.run.id);
+    assert.equal(otherEvent?.node_id, worker.id);
+    const events = store.db.prepare(`SELECT node_id, stage_id, data_json FROM events
+      WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'`).all(project, lease.run.id);
+    assert.deepEqual(events.map(row => [row.node_id, row.stage_id, JSON.parse(String(row.data_json)).callId]),
+      [[null, lease.stage.id, call.callId]]);
+  });
+
+  it("binds an MCP release to one emergency command even for identical reasons and timestamps", t => {
+    const { store } = setup();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const actor = { subject: "admin", display: "Administrator" };
+    const initial = store.getMcpEmergencyDenyState();
+    assert.ok(initial.revision);
+    assert.match(initial.revision, /^[a-f0-9]{64}$/);
+    const one = store.setMcpEmergencyDeny(true, "Pause", actor, initial.revision);
+    assert.ok(one.revision);
+    const off = store.setMcpEmergencyDeny(false, "Ready", actor, one.revision);
+    assert.ok(off.revision);
+    const two = store.setMcpEmergencyDeny(true, "Pause", actor, off.revision);
+    assert.ok(two.revision);
+    assert.notEqual(one.revision, two.revision);
+    assert.deepEqual({ ...one, revision: two.revision }, two);
+    const events = () => store.db.prepare("SELECT id FROM events WHERE type LIKE 'mcp.emergency_deny.%' ORDER BY id").all();
+    const before = events();
+    assert.equal(before.length, 3);
+    const stale = one.revision, initialVersion = initial.revision;
+    assert.throws(() => store.setMcpEmergencyDeny(false, "Ready", actor, stale), /Запрет MCP изменился/);
+    assert.throws(() => store.setMcpEmergencyDeny(true, "Pause", actor, initialVersion), /Запрет MCP изменился/);
+    assert.deepEqual(events(), before);
+    assert.deepEqual(store.getMcpEmergencyDenyState(), two);
+    assert.equal(store.setMcpEmergencyDeny(false, "Ready", actor, two.revision).enabled, false);
+    assert.equal(events().length, 4);
   });
 
   it("central emergency deny rejects pending and stale-lease calls without contacting upstream", async () => {

@@ -1,0 +1,75 @@
+.git-review {
+  width: min(850px, calc(100vw - 36px));
+  max-width: none;
+  max-height: min(900px, calc(100dvh - 48px));
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 20px 64px #102d3033;
+  color: var(--text);
+  background: var(--surface);
+  font-size: 14px;
+}
+.git-review[open] { display: flex; flex-direction: column; overflow: hidden; }
+.git-review::backdrop { background: rgb(13 32 32 / 42%); }
+.git-review > header, .git-review > footer, .git-review__status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.git-review > header, .git-review > footer { flex: none; padding: 16px 24px; }
+.git-review > header { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.git-review > header div { min-width: 0; }
+.git-review > header code { color: var(--muted-strong); overflow-wrap: anywhere; font-size: 12px; }
+.git-review > footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.git-review h2 { margin: 0 0 4px; font-size: 20px; }
+.git-review h3 { margin: 0 0 10px; font-size: 15px; }
+.git-review h3 span { color: var(--muted-strong); margin-left: 4px; font-weight: 400; }
+.git-review h4, .git-review p { margin: 12px 0 8px; font-size: 13px; color: var(--muted-strong); }
+.git-review__body { overflow-y: auto; overscroll-behavior: contain; padding: 20px 24px; }
+.git-review__body section { margin-top: 22px; }
+.git-review .git-review__saving { align-self: center; margin: 8px; }
+.git-review__status { flex-wrap: wrap; gap: 8px 16px; font-size: 13px; color: var(--muted-strong); }
+.git-review__status strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--danger);
+  background: #fff0ee;
+}
+.git-review__status strong[data-passed="true"] { background: var(--surface-soft); color: var(--lime-dark); }
+.git-review pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface-raised);
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: 13px/1.6 var(--mono);
+}
+.git-review .git-review__patch { max-height: min(36dvh, 380px); overflow: auto; padding: 10px 0; background: #f8faf9; }
+.git-review__patch span { display: block; padding: 0 14px; }
+.git-review__patch [data-line="add"] { color: #135c44; background: #e0f3e8; }
+.git-review__patch [data-line="remove"] { color: #922f32; background: #ffebeb; }
+.git-review__patch [data-line="range"] { color: #215e75; background: #e3eff6; }
+.git-review .git-review__command { background: #173031; color: #f0faf6; }
+.git-review details { margin-top: 22px; border-top: 1px solid var(--line); font-size: 13px; }
+.git-review summary { cursor: pointer; font-weight: 600; padding: 15px 0 3px; }
+.git-review dl { display: grid; grid-template-columns: max-content 1fr; gap: 10px 16px; }
+.git-review dt { color: var(--muted-strong); }
+.git-review dd { margin: 0; font: 12px/1.55 var(--mono); overflow-wrap: anywhere; }
+@media (max-width: 580px) {
+  .git-review { width: calc(100vw - 16px); max-height: calc(100dvh - 20px); }
+  .git-review > header, .git-review > footer { padding: 12px 14px; gap: 8px; }
+  .git-review > footer { flex-wrap: wrap; }
+  .git-review > footer button { flex: 1 0 auto; min-height: 42px; }
+  .git-review__body { padding: 14px; }
+  .git-review dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .git-review dt:not(:first-child) { margin-top: 6px; }
+  .git-review pre { font-size: 12px; }
+  .git-review__patch span { padding: 0 10px; }
+}

@@ -757,6 +757,7 @@ export interface McpPolicyVersion {
 }
 
 export interface McpEmergencyDenyState {
+  revision: string | null;
   enabled: boolean;
   reason: string;
   actor: string | null;
@@ -872,6 +873,9 @@ export interface UpdateMcpServerInput extends Partial<CreateMcpServerInput> {
 export interface McpCatalogTool {
   /** Pinned managed STDIO profile that passed a direct-call probe. */
   verifiedStdioProfile?: string;
+  /** Fingerprint of the reported implementation, and opaque generation of the matching probe. */
+  verifiedStdioServer?: string;
+  verifiedStdioRevision?: string;
   name: string;
   publicName: string;
   title: string | null;

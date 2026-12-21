@@ -1,3 +1,4 @@
+import { isolatedCallText, sandboxText } from "./sandbox-messages.js";
 import { assertCatalogText, requireDirectExecution, toolAnnotations, toolDescription, toolInputSchema, toolOutputSchema } from "./mcp-catalog.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -6,6 +7,7 @@ import { BlockList, isIP } from "node:net";
 import type { CoordinatorConfig } from "./config.js";
 import {
   InClusterKubernetesTransport,
+  KubernetesApiError,
   type KubernetesTransport,
 } from "./local-workers.js";
 import type {
@@ -59,6 +61,36 @@ export interface SandboxSnapshot {
 export type McpExecutionPhase = "before-submit" | "submitted";
 export type McpExecutionCheck = (phase?: McpExecutionPhase) => void;
 
+type ResourceCleanup = "not_submitted" | "delete_requested" | "unconfirmed";
+
+export interface SandboxCleanup {
+  job: "not_submitted" | "stopped" | "unconfirmed";
+  secret: ResourceCleanup;
+  networkPolicy: ResourceCleanup | "retained";
+}
+
+// A transport can report only the lifecycle facts, never a name, UID,
+// response body or exception. Treat conflicting observations as unknown.
+export function sandboxCleanup(report?: unknown): SandboxCleanup {
+  try {
+    if (report && typeof report === "object" && "job" in report && "secret" in report && "networkPolicy" in report) {
+      const { job, secret, networkPolicy } = report;
+      const deletion = (value: unknown) => value === "delete_requested" || value === "unconfirmed";
+      if (job === "not_submitted" && networkPolicy === "not_submitted" && secret === "not_submitted") {
+        return { job, secret, networkPolicy };
+      }
+      if (deletion(secret)) {
+        if (job === "not_submitted" && (networkPolicy === "not_submitted" || deletion(networkPolicy))) {
+          return { job, secret, networkPolicy };
+        }
+        if (job === "stopped" && deletion(networkPolicy)) return { job, secret, networkPolicy };
+        if (job === "unconfirmed" && networkPolicy === "retained") return { job, secret, networkPolicy };
+      }
+    }
+  } catch { /* invalid report */ }
+  return { job: "unconfirmed", secret: "unconfirmed", networkPolicy: "unconfirmed" };
+}
+
 export interface SandboxExecution {
   callId: string;
   transport: Exclude<McpTransport, "http">;
@@ -67,6 +99,7 @@ export interface SandboxExecution {
   credential: null | { type: string; data: Record<string, string> };
   maxResponseBytes: number;
   assertAllowed: McpExecutionCheck;
+  onCleanup?: (report: SandboxCleanup) => void;
 }
 
 export interface SandboxExecutor {
@@ -267,8 +300,8 @@ function callLabels(callId: string): Record<string, string> {
 export function buildSandboxSecret(input: SandboxExecution, namespace: string): JsonObject {
   const inputJson = JSON.stringify(input.arguments);
   const credentialJson = JSON.stringify(input.credential ?? {});
-  if (Buffer.byteLength(inputJson, "utf8") > MAX_INPUT_BYTES) throw new Error(`Sandbox arguments превышают ${MAX_INPUT_BYTES} байт`);
-  if (Buffer.byteLength(credentialJson, "utf8") > MAX_SECRET_BYTES) throw new Error(`Scoped credentials превышают ${MAX_SECRET_BYTES} байт`);
+  if (Buffer.byteLength(inputJson, "utf8") > MAX_INPUT_BYTES) throw new Error(sandboxText.argumentsLimit);
+  if (Buffer.byteLength(credentialJson, "utf8") > MAX_SECRET_BYTES) throw new Error(sandboxText.credentialLimit);
   const data = {
     "input.json": Buffer.from(inputJson, "utf8").toString("base64"),
     "credential.json": Buffer.from(credentialJson, "utf8").toString("base64"),
@@ -277,7 +310,7 @@ export function buildSandboxSecret(input: SandboxExecution, namespace: string): 
       : {}),
   };
   if (Object.values(data).reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0) > 900 * 1024) {
-    throw new Error("Sandbox invocation не помещается в безопасный лимит Kubernetes Secret");
+    throw new Error(isolatedCallText.secret);
   }
   return {
     apiVersion: "v1",
@@ -382,16 +415,90 @@ export function buildSandboxJob(input: SandboxExecution, options: SandboxOptions
   };
 }
 
-interface JobStatus {
+interface ObjectIdentity {
+  metadata?: { uid?: string; name?: string; namespace?: string };
+}
+
+function confirmedUid(result: ObjectIdentity, namespace: string, name: string): string {
+  const metadata = result?.metadata;
+  if (metadata?.namespace !== namespace || metadata.name !== name || typeof metadata.uid !== "string" || !metadata.uid.trim()) {
+    throw new Error(sandboxText.identity);
+  }
+  return metadata.uid;
+}
+
+function deleteOptions(uid: string): JsonObject {
+  return { apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid } };
+}
+
+function jobAbsent(error: unknown, name: string): boolean {
+  return error instanceof KubernetesApiError && error.isNotFound("batch", "jobs", name);
+}
+
+interface JobStatus extends ObjectIdentity {
   status?: {
     succeeded?: number;
     failed?: number;
-    conditions?: Array<{ type?: string; status?: string; reason?: string; message?: string }>;
+    active?: number;
+    terminating?: number;
+    conditions?: Array<{ type?: string; status?: string }>;
+  };
+}
+
+interface SandboxPod {
+  metadata?: {
+    name?: string; uid?: string; namespace?: string;
+    ownerReferences?: Array<{ controller?: boolean; apiVersion?: string; kind?: string; name?: string; uid?: string }>;
+  };
+  status?: {
+    phase?: string;
+    containerStatuses?: Array<{ name?: string; restartCount?: number; state?: { terminated?: { exitCode?: number } } }>;
   };
 }
 
 interface PodList {
-  items?: Array<{ metadata?: { name?: string } }>;
+  kind?: string;
+  metadata?: { resourceVersion?: string; continue?: string; remainingItemCount?: number };
+  items?: SandboxPod[];
+}
+
+function completeList(pods: PodList): SandboxPod[] {
+  if (pods?.kind !== "PodList" || !Array.isArray(pods.items) || typeof pods.metadata?.resourceVersion !== "string"
+    || !pods.metadata.resourceVersion || (pods.metadata.continue ?? "") !== "" || (pods.metadata.remainingItemCount ?? 0) !== 0) {
+    throw new Error(sandboxText.incompleteList);
+  }
+  return pods.items;
+}
+
+function jobComplete(job: JobStatus, namespace: string, name: string, uid: string): boolean {
+  if (confirmedUid(job, namespace, name) !== uid) throw new Error(sandboxText.replaced);
+  const status = job.status;
+  const conditions = status?.conditions?.filter(entry => entry.status === "True") ?? [];
+  if ((status?.failed ?? 0) !== 0 || conditions.some(c => c.type === "Failed" || c.type === "FailureTarget")) {
+    throw new Error(sandboxText.failed);
+  }
+  if (!conditions.some(c => c.type === "Complete")) return false;
+  if (status?.succeeded !== 1 || (status.active ?? 0) !== 0 || (status.terminating ?? 0) !== 0) {
+    throw new Error(sandboxText.ambiguous);
+  }
+  return true;
+}
+
+function resultPod(list: PodList, namespace: string, job: string, jobUid: string) {
+  const items = completeList(list);
+  const pod = items.length === 1 ? items[0] : undefined;
+  const meta = pod?.metadata;
+  const owners = meta?.ownerReferences?.filter(owner => owner.controller === true);
+  const owner = owners?.length === 1 ? owners[0] : undefined;
+  const tools = pod?.status?.containerStatuses?.filter(container => container.name === "tool");
+  const tool = tools?.length === 1 ? tools[0] : undefined;
+  if (meta?.namespace !== namespace || typeof meta.name !== "string" || !/^[a-z0-9][a-z0-9.-]{0,252}$/.test(meta.name)
+    || typeof meta.uid !== "string" || !meta.uid.trim() || owner?.apiVersion !== "batch/v1" || owner.kind !== "Job"
+    || owner.name !== job || owner.uid !== jobUid || pod?.status?.phase !== "Succeeded"
+    || tool?.restartCount !== 0 || tool.state?.terminated?.exitCode !== 0) {
+    throw new Error(sandboxText.source);
+  }
+  return { name: meta.name, uid: meta.uid };
 }
 
 export class KubernetesSandboxExecutor implements SandboxExecutor {
@@ -399,6 +506,7 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     private readonly options: SandboxOptions,
     private readonly transport: KubernetesTransport,
     private readonly wait: (milliseconds: number) => Promise<void> = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+    private readonly now: () => number = () => performance.now(),
   ) {}
 
   snapshot(): SandboxSnapshot {
@@ -413,99 +521,154 @@ export class KubernetesSandboxExecutor implements SandboxExecutor {
     };
   }
 
-  async execute(input: SandboxExecution): Promise<unknown> {
-    if (!this.options.enabled) throw new Error("Изолированное выполнение tools выключено");
-    if (input.transport === "container" && !this.options.networkPolicyEnforced) {
-      throw new Error("Container sandbox заблокирован: CNI enforcement NetworkPolicy не подтверждён оператором");
+  // Socket inactivity timeouts are insufficient for a slow response that
+  // continues to deliver bytes. The same budget covers setup and all reads.
+  private async request<T>(deadline: number, method: string, url: string, body?: JsonObject,
+    hooks: { observe?: () => void; submitting?: () => void; remember?: (value: T) => void; maxLogBytes?: number } = {}): Promise<T> {
+    const { observe, submitting, remember } = hooks;
+    const start = this.now();
+    const expires = Math.min(deadline, start + 8_000);
+    const remaining = expires - start;
+    if (remaining <= 0) throw new Error(sandboxText.deadline);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const stopped = new Promise<never>((_, reject) => {
+      const cancel = (error: unknown) => {
+        reject(error);
+        controller.abort();
+      };
+      timer = setTimeout(() => cancel(new Error(sandboxText.apiTimeout)), Math.ceil(remaining));
+      if (observe) {
+        poll = setInterval(() => {
+          try { observe(); } catch (error) { cancel(error); }
+        }, 200);
+      }
+    });
+    try {
+      submitting?.();
+      const response = this.transport.request<T>(method, url, body, undefined, controller.signal, hooks.maxLogBytes);
+      const value = await Promise.race([response, stopped]);
+      // A delayed event loop can deliver the response before an overdue
+      // timer. Retain confirmed object IDs for cleanup only in that case.
+      remember?.(value);
+      if (this.now() >= expires) throw new Error(sandboxText.apiTimeout);
+      return value;
+    } finally {
+      clearTimeout(timer);
+      clearInterval(poll);
     }
+  }
+
+  private async pause(deadline: number): Promise<void> {
+    const remaining = deadline - this.now();
+    if (remaining > 0) await this.wait(Math.min(200, remaining));
+  }
+
+  private async stopJob(jobUrl: string, podsUrl: string, name: string, uid: string): Promise<boolean> {
+    const deadline = this.now() + 5_000;
+    // A successful foreground DELETE only starts deletion. A Pod count alone
+    // is also inconclusive while the Job can still create a replacement.
+    try {
+      await this.request(deadline, "DELETE", jobUrl, {
+        ...deleteOptions(uid), propagationPolicy: "Foreground", gracePeriodSeconds: 0,
+      });
+    } catch (error) {
+      if (!jobAbsent(error, name)) return false;
+    }
+    for (let attempt = 0; attempt < 25 && this.now() < deadline; attempt += 1) {
+      try {
+        const job = await this.request<JobStatus>(deadline, "GET", jobUrl);
+        if (confirmedUid(job, this.options.namespace, name) !== uid) return false;
+      } catch (error) {
+        if (!jobAbsent(error, name)) return false;
+        const pods = await this.request<PodList>(deadline, "GET", podsUrl);
+        if (completeList(pods).length === 0 && this.now() < deadline) return true;
+      }
+      await this.pause(deadline);
+    }
+    return false;
+  }
+
+  async execute(input: SandboxExecution): Promise<unknown> {
+    if (!this.options.enabled) throw new Error(sandboxText.disabled);
+    if (input.transport === "container" && !this.options.networkPolicyEnforced) {
+      throw new Error(sandboxText.enforcement);
+    }
+    const deadline = this.now() + (input.profile.timeoutSeconds + 5) * 1_000;
     input.assertAllowed("before-submit");
     const name = resourceName(input.callId);
     const namespace = encodeURIComponent(this.options.namespace);
     const secretPath = `/api/v1/namespaces/${namespace}/secrets`;
     const networkPolicyPath = `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
     const jobPath = `/apis/batch/v1/namespaces/${namespace}/jobs`;
-    let secretMayExist = false;
-    let policyMayExist = false;
-    let jobMayExist = false;
-    let jobTerminal = false;
+    const jobUrl = `${jobPath}/${encodeURIComponent(name)}`;
+    const podsUrl = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
+    const installed: Partial<Record<"secret" | "policy" | "job", string>> = {};
+    const attempted = new Set<keyof typeof installed>();
+    const create = async (key: keyof typeof installed, path: string, spec: JsonObject) => {
+      await this.request<ObjectIdentity>(deadline, "POST", path, spec, {
+        submitting: () => { attempted.add(key); },
+        remember: resource => { installed[key] = confirmedUid(resource, this.options.namespace, name); },
+      });
+    };
     try {
-      const secret = buildSandboxSecret(input, this.options.namespace);
-      secretMayExist = true;
-      await this.transport.request("POST", secretPath, secret);
-      const networkPolicy = buildSandboxNetworkPolicy(input, this.options.namespace);
-      policyMayExist = true;
-      await this.transport.request("POST", networkPolicyPath, networkPolicy);
+      await create("secret", secretPath, buildSandboxSecret(input, this.options.namespace));
       input.assertAllowed("before-submit");
-      const jobSpec = buildSandboxJob(input, this.options);
-      jobMayExist = true;
-      await this.transport.request("POST", jobPath, jobSpec);
-      const deadline = Date.now() + (input.profile.timeoutSeconds + 5) * 1_000;
-      let succeeded = false;
-      while (Date.now() < deadline) {
+      await create("policy", networkPolicyPath, buildSandboxNetworkPolicy(input, this.options.namespace));
+      input.assertAllowed("before-submit");
+      await create("job", jobPath, buildSandboxJob(input, this.options));
+      const uid = installed.job!;
+      const observe = () => {
         input.assertAllowed("submitted");
-        const job = await this.transport.request<JobStatus>("GET", `${jobPath}/${encodeURIComponent(name)}`);
-        if ((job.status?.succeeded ?? 0) > 0) {
-          jobTerminal = true;
-          succeeded = true;
-          break;
-        }
-        if ((job.status?.failed ?? 0) > 0) {
-          jobTerminal = true;
-          const condition = job.status?.conditions?.find((entry) => entry.status === "True");
-          throw new Error(`Sandbox Job завершился с ошибкой${condition?.reason ? `: ${condition.reason}` : ""}`);
-        }
-        await this.wait(200);
+        if (this.now() >= deadline) throw new Error(sandboxText.deadline);
+      };
+      const read = async <T>(url: string, maxLogBytes?: number) => {
+        observe();
+        const response = await this.request<T>(deadline, "GET", url, undefined, { observe, maxLogBytes });
+        observe();
+        return response;
+      };
+      const complete = async () => jobComplete(await read<JobStatus>(jobUrl), this.options.namespace, name, uid);
+      while (!await complete()) await this.pause(deadline);
+      const source = async () => resultPod(await read<PodList>(podsUrl), this.options.namespace, name, uid);
+      const pod = await source();
+      const result = await read<unknown>(
+        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(pod.name)}/log?container=tool`, input.maxResponseBytes,
+      );
+      // The log endpoint addresses a Pod by name, not UID. Check both
+      // identities again before accepting a result observed across the gap.
+      const current = await source();
+      if (current.name !== pod.name || current.uid !== pod.uid || !await complete()) {
+        throw new Error(sandboxText.changed);
       }
-      if (!succeeded) throw new Error("Sandbox Job не завершился в установленный срок");
-      input.assertAllowed("submitted");
-      const pods = await this.transport.request<PodList>(
-        "GET",
-        `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`,
-      );
-      const podName = pods.items?.[0]?.metadata?.name;
-      if (!podName) throw new Error("Sandbox Job завершён, но Pod не найден");
-      const result = await this.transport.request<unknown>(
-        "GET",
-        `/api/v1/namespaces/${namespace}/pods/${encodeURIComponent(podName)}/log?container=tool&limitBytes=${input.maxResponseBytes + 1}`,
-      );
       const encoded = JSON.stringify(result);
       if (encoded === undefined || Buffer.byteLength(encoded, "utf8") > input.maxResponseBytes) {
-        throw new Error(`Sandbox output превышает ${input.maxResponseBytes} байт`);
+        throw new Error(sandboxText.outputLimit);
       }
+      observe();
       return result;
     } finally {
-      let podTerminationConfirmed = !jobMayExist || jobTerminal;
-      if (jobMayExist) {
-        await this.transport.request("DELETE", `${jobPath}/${encodeURIComponent(name)}`, {
-          apiVersion: "v1",
-          kind: "DeleteOptions",
-          propagationPolicy: "Foreground",
-          gracePeriodSeconds: 0,
-        }).catch(() => undefined);
-        if (!podTerminationConfirmed) {
-          const podPath = `/api/v1/namespaces/${namespace}/pods?labelSelector=${encodeURIComponent(`${CALL_LABEL}=${name.slice(-20)}`)}`;
-          for (let attempt = 0; attempt < 25; attempt += 1) {
-            let pods: PodList;
-            try {
-              pods = await this.transport.request<PodList>("GET", podPath);
-            } catch {
-              break;
-            }
-            if ((pods.items?.length ?? 0) === 0) {
-              podTerminationConfirmed = true;
-              break;
-            }
-            await this.wait(200);
-          }
-        }
-      }
-      if (secretMayExist) {
-        await this.transport.request("DELETE", `${secretPath}/${encodeURIComponent(name)}`).catch(() => undefined);
-      }
-      // Never remove the egress boundary while an aborted Pod may still be alive.
-      if (policyMayExist && podTerminationConfirmed) {
-        await this.transport.request("DELETE", `${networkPolicyPath}/${encodeURIComponent(name)}`).catch(() => undefined);
-      }
+      // A lost POST response is not permission to delete by name. Keep
+      // the network boundary if submission or termination is uncertain.
+      const { job: jobUid, secret: secretUid, policy: policyUid } = installed;
+      const job = !attempted.has("job") ? "not_submitted"
+        : jobUid && await this.stopJob(jobUrl, podsUrl, name, jobUid).catch(() => false) ? "stopped" : "unconfirmed";
+      // Give cleanup its own finite budget even if the execution ran out of time.
+      const cleanupDeadline = this.now() + 5_000;
+      const remove = async (key: "secret" | "policy", path: string, uid?: string): Promise<ResourceCleanup> => {
+        if (!uid) return attempted.has(key) ? "unconfirmed" : "not_submitted";
+        try {
+          await this.request(cleanupDeadline, "DELETE", `${path}/${encodeURIComponent(name)}`, deleteOptions(uid));
+          return "delete_requested";
+        } catch { return "unconfirmed"; }
+      };
+      const [secret, networkPolicy] = await Promise.all([
+        remove("secret", secretPath, secretUid),
+        job === "unconfirmed" ? "retained" as const : remove("policy", networkPolicyPath, policyUid),
+      ]);
+      try { input.onCleanup?.({ job, secret, networkPolicy }); }
+      catch { console.warn("Не удалось передать состояние очистки sandbox"); }
     }
   }
 }
@@ -538,16 +701,16 @@ export function createSandboxExecutor(config: CoordinatorConfig): SandboxExecuto
     runtimeClass: config.sandboxRuntimeClass,
     networkPolicyEnforced: config.sandboxNetworkPolicyEnforced,
   };
-  if (!config.sandboxEnabled) return new DisabledSandboxExecutor(options, "Изолированное выполнение tools выключено");
+  if (!config.sandboxEnabled) return new DisabledSandboxExecutor(options, sandboxText.disabled);
   if (!/^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/.test(options.namespace)) {
-    return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_NAMESPACE не является Kubernetes namespace");
+    return new DisabledSandboxExecutor(options, sandboxText.namespace);
   }
-  if (!options.wasiImage) return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_WASI_IMAGE не настроен");
+  if (!options.wasiImage) return new DisabledSandboxExecutor(options, sandboxText.image);
   if (options.runtimeClass && !/^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$/.test(options.runtimeClass)) {
-    return new DisabledSandboxExecutor(options, "AGAT_SANDBOX_RUNTIME_CLASS некорректен");
+    return new DisabledSandboxExecutor(options, sandboxText.runtime);
   }
   if (!fs.existsSync(`${SERVICE_ACCOUNT_DIR}/token`) || !fs.existsSync(`${SERVICE_ACCOUNT_DIR}/ca.crt`)) {
-    return new DisabledSandboxExecutor(options, "Coordinator не запущен с Kubernetes service account для sandbox");
+    return new DisabledSandboxExecutor(options, sandboxText.account);
   }
   return new KubernetesSandboxExecutor(options, new InClusterKubernetesTransport());
 }

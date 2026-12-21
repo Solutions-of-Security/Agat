@@ -56,11 +56,13 @@ export function replayStudyEvidence(task:Task,hits:unknown,attempts:readonly num
     "values" in contextFor(sources.filter(s=>s.stageId===String(i))).tableEvidence!);
   const cells = "error" in coverage ? coverage.error : coverage.values.map(c=>c.address);
   if (Array.isArray(cells)) assert.deepEqual(cells,task.cells);
-  return {cells,stagesWithBothCells,rule(){
+  const validate = (output:string)=>validateBusinessReportOutput(output,{...context,
+    sourceMarkers:new Set(sources.map(s=>s.marker)),artifactSha256:()=>null});
+  const fragments = sources.map(source=>({marker:source.marker,content:source.content!}));
+  return {cells,stagesWithBothCells,fragments,validate,rule(){
     const draft = tableRulesDraft(input,sources);
     if (!draft) return null;
-    const check = validateBusinessReportOutput(JSON.stringify(draft),{...context,
-      sourceMarkers:new Set(sources.map(s=>s.marker)),artifactSha256:()=>null});
+    const check = validate(JSON.stringify(draft));
     const calc = draft.calculations[0];
     const answer = check.codes[0]==="insufficient_evidence" && draft.status==="insufficient"
       ? {status:"insufficient"} : check.status==="validated" && calc && check.tableCells

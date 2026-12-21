@@ -23,3 +23,10 @@ export interface SyncDatabase {
   exec(sql: string): void;
   prepare(sql: string): SyncStatement;
 }
+
+// Replicas may have different local clocks. Use a single database clock on
+// PostgreSQL, including for cleanup. A transaction timestamp predates waits.
+export function databaseTimeMs(db: SyncDatabase) {
+  if (db.dialect === "sqlite") return Date.now();
+  return Number(db.prepare("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms").get()?.now_ms);
+}

@@ -30,6 +30,7 @@ export interface ArtifactObjectPutInput {
   sha256: string;
   projectHash: string;
   retentionUntil?: string;
+  extendExistingRetention?: boolean;
 }
 
 export interface ArtifactObjectMetadata {
@@ -40,6 +41,7 @@ export interface ArtifactObjectMetadata {
   etag: string | null;
   lastModified: string | null;
   retentionUntil: string | null;
+  objectLockMode?: "GOVERNANCE" | "COMPLIANCE" | null;
   legalHold: boolean;
 }
 

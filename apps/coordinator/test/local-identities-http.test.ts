@@ -7,6 +7,7 @@ import { connect } from "node:net";
 import { once } from "node:events";
 import test from "node:test";
 import { loadConfig } from "../src/config.js";
+import type { ChatConfig } from "../src/chat-transport.js";
 import { AgatStore } from "../src/database.js";
 import { createCoordinatorServer } from "../src/server.js";
 import { createDatabaseProcessRuntime } from "../src/process-runtime.js";
@@ -16,12 +17,12 @@ import { McpGateway, normalizeCatalogTools, type McpUpstreamClient } from "../sr
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 
 const origin = "https://agat.example";
-async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
-  const f = await setup();
+async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, chat?: ChatConfig) {
+  const f = await setup(chat);
   try { await run(f); }
   finally { f.server.closeAllConnections(); await new Promise<void>(resolve => f.server.close(() => resolve())); f.store.close(); fs.rmSync(f.directory, { recursive: true, force: true }); }
 }
-async function setup() {
+async function setup(chat: ChatConfig = { enabled: false }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agat-local-http-"));
   const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "local-http-fixture-key",
     modelCredentialsKey:"synthetic-local-model-fixture", modelEndpoints:["https://provider.invalid/v1"], artifactsDir: path.join(directory, "artifacts") });
@@ -41,7 +42,7 @@ async function setup() {
   const gateway = new McpGateway(store, new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" }), { enabled: true, requestTimeoutSeconds: 5, maxResponseBytes: 100000, approvalTtlSeconds: 300 }, upstream);
   const shutdown = new AbortController();
   const runtime = createDatabaseProcessRuntime();
-  const server = createCoordinatorServer({ ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, authMode: "local", deploymentProfile: "lite", localAuthOrigin: origin,
+  const server = createCoordinatorServer({ ...loadConfig(), chat, host: "127.0.0.1", port: 0, serveWeb: false, authMode: "local", deploymentProfile: "lite", localAuthOrigin: origin,
     adminToken: "unused-legacy-token", oidcEnabled: false, temporalEnabled: false, mcpEnabled: true, mcpApprovalTtlSeconds: 600, sandboxEnabled: false, a2aEnabled: false, localWorkerLauncherEnabled: false, allowedOrigins: [origin] }, store, undefined, runtime, gateway, undefined, undefined, shutdown.signal);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string"); const base = `http://127.0.0.1:${address.port}/api/v1`;
@@ -329,6 +330,7 @@ test("installation-wide changes require an unrestricted local admin and admin sc
     ["PUT", "/settings/data-policy", { enabled: true }],
     ["PUT", "/nodes/missing/model-data-policy", { zone: "internal" }],
     ["PUT", "/mcp/emergency-deny", { enabled: true, reason: "Fixture" }],
+    ["PUT", "/mcp/emergency-deny/release", { enabled: false, expectedRevision: "a".repeat(64), reason: "Fixture" }],
     ["PATCH", "/fleet/nodes/missing/ring", { ring: "test" }],
     ["POST", "/nodes/missing/remote-wipe", { reason: "Fixture" }],
   ] as const;
@@ -651,3 +653,195 @@ test("agent model checks require design rights and cannot create agents, spend m
   assert.equal((await check(input)).status,400);
   assert.equal((await f.api("/agents",user.token,project,"POST",{...agent,name:"Ordinary editor"})).status,201);
 }));
+
+test("channel bindings require exact routes, unambiguous identifiers and the active administrator", async () => fixture(async f => {
+  const path = "/auth/channel-bindings";
+  const admin = f.keys[0]!.token;
+  const binding = { provider: "telegram", installationId: "123456", externalUserId: "23456", subject: f.principals[0]!.subject };
+  const post = (body: unknown) => f.api(path, admin, "alpha", "POST", body);
+  const limited = f.issue(f.principals[0]!, { scopes: ["read"] });
+  assert.equal((await f.api(path, limited.token, "alpha", "POST", binding)).status, 403);
+  for (const body of [null, [], {}, { ...binding, projectId: null }, { ...binding, externalUserId: 23456 },
+    { ...binding, installationId: "123456 " }, { ...binding, provider: "\udabc" }, { ...binding, subject: binding.subject + "\0" },
+    { ...binding, subject: [binding.subject] }, { ...binding, id: "supplied" }, { ...binding, externalUserId: "9".repeat(129) }]) {
+    assert.equal((await post(body)).status, 400);
+  }
+  for (const externalUserId of ["0", "00123", "-1", "9.0", "9007199254740992", "user"]) {
+    assert.equal((await post({ ...binding, externalUserId })).status, 400);
+  }
+  assert.equal((await post({ ...binding, projectId: "beta" })).status, 403);
+  assert.equal((await post({ ...binding, externalUserId: "9".repeat(4096) })).status, 413);
+  const duplicate = await fetch(f.base + path, { method: "POST", headers: { authorization: "Bearer " + admin,
+    "x-agat-project-id": "alpha", "content-type": "application/json" },
+    body: '{"subj\\u0065ct":"other",' + JSON.stringify(binding).slice(1) });
+  assert.equal(duplicate.status, 400);
+  for (const suffix of ["/", "/nested/path"]) {
+    assert.equal((await f.api(path + suffix, admin, "alpha", "GET")).status, 405);
+    assert.equal((await f.api(path + suffix, admin, "alpha", "POST", binding)).status, 405);
+  }
+  const login = await f.api("/auth/local/login", undefined, "alpha", "POST", { token: admin }, { origin });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const csrf = (await login.json()).csrfToken;
+  const list = (token: string) => f.api(path, undefined, "alpha", "GET", undefined, { cookie, "x-agat-csrf-token": token });
+  assert.equal((await list("previous-tab")).status, 403);
+  assert.deepEqual(await (await list(csrf)).json(), { bindings: [] });
+  assert.equal((await post({ ...binding, externalUserId: "9007199254740991" })).status, 201);
+  assert.equal((await post({ ...binding, provider: "other", externalUserId: "abc" })).status, 201);
+}));
+
+test("one project binding wins and an old deletion cannot remove its replacement", async () => fixture(async f => {
+  const path = "/auth/channel-bindings";
+  const token = f.keys[0]!.token;
+  const subject = f.principals[0]!.subject;
+  const alternate = f.owner.principal.subject;
+  const values = { provider: "telegram", installationId: "123456", externalUserId: "23456", projectId: "alpha" };
+  const add = (subject: string) => f.api(path, token, "alpha", "POST", { ...values, subject });
+  const remove = (id: string, body?: unknown) => f.api(path + "/" + id, token, "alpha", "DELETE", body);
+  const results = await Promise.all([add(subject), add(alternate)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+  const first = await results.find(r => r.status === 201)!.json();
+  assert.match(await results.find(r => r.status === 409)!.text(), /Привязка уже существует/);
+  assert.deepEqual(f.identities.listBindings("alpha"), [first]);
+  assert.equal((await remove(first.id, {})).status, 400);
+  assert.equal((await remove(first.id + "%00")).status, 404);
+  assert.equal((await remove(first.id)).status, 204);
+  const nextSubject = first.subject === subject ? alternate : subject;
+  const next = await add(nextSubject);
+  assert.equal(next.status, 201);
+  const replacement = await next.json();
+  assert.notEqual(replacement.id, first.id);
+  assert.equal((await remove(first.id)).status, 404);
+  assert.deepEqual(f.identities.listBindings("alpha"), [{ ...values, subject: nextSubject, id: replacement.id }]);
+  const events = (await (await f.api("/auth/audit", f.owner.token)).json()).events;
+  assert.deepEqual(events.filter((e: { type: string }) => e.type.startsWith("identity.binding."))
+    .map((e: { type: string }) => e.type).sort(), ["identity.binding.created", "identity.binding.created", "identity.binding.deleted"]);
+}));
+
+test("channel binding operations see revocation between body validation and SQLite lock acquisition", async t => fixture(async f => {
+  const { db } = f.store;
+  const exec = db.exec.bind(db);
+  let pending: { sql: string; revoke: () => void } | undefined;
+  t.mock.method(db, "exec", (sql: string) => {
+    if (pending?.sql === sql) {
+      const { revoke } = pending;
+      pending = undefined;
+      revoke();
+    }
+    exec(sql);
+  });
+  const path = "/auth/channel-bindings";
+  const binding = { provider: "telegram", installationId: "123456", externalUserId: "23456", projectId: "alpha", subject: f.principals[0]!.subject };
+  const existing = f.identities.createBinding(binding);
+  for (const method of ["POST", "DELETE", "GET"]) {
+    const admin = f.issue(f.principals[0]!);
+    pending = { sql: method === "GET" ? "BEGIN" : "BEGIN IMMEDIATE", revoke: () => f.identities.revokeCredential(admin.credential.id) };
+    const result = await f.api(method === "DELETE" ? path + "/" + existing.id : path, admin.token, "alpha", method,
+      method === "POST" ? { ...binding, externalUserId: "98765" } : undefined);
+    assert.equal(pending, undefined, method);
+    assert.equal(result.status, 401, method);
+    assert.deepEqual(f.identities.listBindings("alpha"), [existing]);
+  }
+}));
+
+function projectBot(): ChatConfig {
+  return { enabled: true, telegram: { installation: "123456", project: "alpha",
+    token: "123456:" + "t".repeat(32), secret: "s".repeat(32) } };
+}
+
+test("project admin manages only the configured bot even when the installation admin paused delivery", async () => fixture(async f => {
+  const token = f.keys[0]!.token;
+  const subset = f.issue(f.principals[0]!, { scopes: ["read"] }).token;
+  const project = { installationId: "123456", projectId: "alpha" };
+  const config = async (key: string, name = "alpha") => (await f.api("/chat/config", key, name)).json();
+  assert.deepEqual((await config(token)).telegramBindingAdmin, project);
+  assert.equal((await config(token)).telegramAdmin, undefined);
+  assert.equal((await config(subset)).telegramBindingAdmin, undefined);
+  assert.equal((await config(f.keys[1]!.token, "beta")).telegramBindingAdmin, undefined);
+  assert.equal((await f.api("/chat/telegram/control", token, "alpha", "POST", {})).status, 403);
+  const control = await f.api("/chat/telegram/control", f.owner.token, "alpha", "POST", {});
+  assert.equal(control.status, 200);
+  const { controlVersion } = await control.json();
+  const disabled = await f.api("/chat/telegram/disable", f.owner.token, "alpha", "POST", { controlVersion, confirmClose: true });
+  assert.equal(disabled.status, 200);
+  const settings = await config(token);
+  assert.equal(settings.telegram, null);
+  assert.deepEqual(settings.telegramBindingAdmin, project);
+  const path = "/auth/channel-bindings";
+  const query = "?telegram=123456";
+  const body = { ...project, subject: f.principals[0]!.subject, provider: "telegram", externalUserId: "23456" };
+  const post = (value: unknown, target = query) => f.api(path + target, token, "alpha", "POST", value);
+  for (const value of [{ ...body, provider: "callback" }, { ...body, installationId: "9876" }, { ...body, projectId: undefined }]) {
+    assert.equal((await post(value)).status, 409);
+  }
+  assert.equal((await post({ ...body, installationId: "9876" }, "?telegram=9876")).status, 409);
+  assert.equal((await f.api(path + query, f.keys[1]!.token, "beta")).status, 409);
+  assert.equal((await f.api(path + query, subset, "alpha", "POST", body)).status, 403);
+  const registered = await post(body);
+  assert.equal(registered.status, 201);
+  const { id } = await registered.json();
+  const different = [
+    f.identities.createBinding({ ...body, installationId: "9876" }),
+    f.identities.createBinding({ ...body, provider: "callback" }),
+    f.identities.createBinding({ ...body, subject: f.principals[1]!.subject, projectId: "beta" }),
+  ];
+  const list = await f.api(path + query, token, "alpha");
+  assert.deepEqual(await list.json(), { ...project, bindings: [{ id, subject: body.subject, externalUserId: body.externalUserId }], next: null });
+  const remove = (key: string, target = query) => f.api(path + "/" + key + target, token, "alpha", "DELETE");
+  for (const other of different) assert.equal((await remove(other.id)).status, 404);
+  assert.equal((await remove(id, "?telegram=9876")).status, 409);
+  assert.equal((await remove(id, query + "&after=" + id)).status, 400);
+  assert.equal((await remove(id)).status, 204);
+  assert.deepEqual(f.identities.listBindings("alpha").map(item => item.id).sort(), different.slice(0, 2).map(item => item.id).sort());
+  assert.deepEqual(f.identities.listBindings("beta"), [different[2]]);
+  assert.equal((await config(token)).telegram, null);
+}, projectBot()));
+
+test("bot binding list checks the browser session and uses an exclusive cursor even after removal", async () => fixture(async f => {
+  const path = "/auth/channel-bindings?";
+  const query = "telegram=123456";
+  const admin = f.keys[0]!.token;
+  const login = await f.api("/auth/local/login", undefined, "alpha", "POST", { token: admin }, { origin });
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  const { csrfToken } = await login.json();
+  const list = (params: string, csrf?: string) => f.api(path + params, undefined, "alpha", "GET", undefined,
+    { cookie, ...(csrf ? { "x-agat-csrf-token": csrf } : {}) });
+  assert.equal((await list(query)).status, 403);
+  assert.equal((await list(query, "stale")).status, 403);
+  const subject = f.principals[0]!.subject;
+  const items = Array.from({ length: 52 }, (_, index) => {
+    const externalUserId = String(12345 + index);
+    const { id } = f.identities.createBinding({ subject, externalUserId, provider: "telegram", installationId: "123456", projectId: "alpha" });
+    return { id, externalUserId, subject };
+  }).sort((a, b) => a.id < b.id ? -1 : 1);
+  // A pre-index database keeps the same personal choices after the additive upgrade.
+  f.store.db.exec("DROP INDEX idx_local_telegram_page");
+  const restored = new LocalIdentityProvider(f.store.db, origin);
+  assert.ok(f.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_local_telegram_page'").get());
+  assert.deepEqual(restored.personalTelegramBindings("alpha", "123456", subject),
+    items.map(({ id, externalUserId }) => ({ id, externalUserId })));
+  assert.deepEqual(restored.personalTelegramBindings("alpha", "123456", f.owner.principal.subject), []);
+  assert.deepEqual(restored.personalTelegramBindings("alpha", "654321", subject), []);
+  const after = items[49]!.id;
+  for (const params of ["telegram=", "telegram=0123", "after=" + after, query + "&other=x", query + "&" + query, query + "&after=",
+    query + "&after=x", query + "&after=" + after + "&after=" + after]) {
+    assert.equal((await list(params, csrfToken)).status, 400);
+  }
+  const first = await (await list(query, csrfToken)).json();
+  assert.deepEqual(first.bindings, items.slice(0, 50));
+  assert.equal(first.next, after);
+  assert.equal(f.identities.deleteBinding(after, "alpha"), true);
+  const last = await (await list(query + "&after=" + first.next, csrfToken)).json();
+  assert.deepEqual(last.bindings, items.slice(50));
+  assert.equal(last.next, null);
+}, projectBot()));
+
+test("failure to reconcile running jobs after a binding removal does not report a rejected command", async t => fixture(async f => {
+  const binding = f.identities.createBinding({ subject: f.principals[0]!.subject, projectId: "alpha", provider: "telegram",
+    installationId: "123456", externalUserId: "23456" });
+  t.mock.method(f.store, "enforceRunIdentities", () => { throw new Error("synthetic failure"); });
+  const result = await f.api("/auth/channel-bindings/" + binding.id + "?telegram=123456", f.keys[0]!.token, "alpha", "DELETE");
+  assert.equal(result.status, 503);
+  assert.match(await result.text(), /Привязка отозвана/);
+  assert.deepEqual(f.identities.listBindings("alpha"), []);
+}, projectBot()));

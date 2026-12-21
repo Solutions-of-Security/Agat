@@ -46,6 +46,11 @@ export interface IssueLocalCredential {
   scopes: LocalScope[];
   expiresAt: string;
 }
+// The private Telegram transport compares decimal strings with JSON safe integers.
+export function telegramUserId(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,15}$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
 export interface ChannelBinding {
   id: string;
   provider: string;

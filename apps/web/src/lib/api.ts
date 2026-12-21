@@ -520,7 +520,29 @@ function deliveryPath(target: DeliveryTarget) {
 export const api = {
   reviewLaunch,
   packReleaseSession,
-  chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`, init, false),
+  chat: <T>(path: string, init: RequestOptions = {}) => requestAction<T>(`/chat/${path}`,
+    (init.method ?? "GET") === "GET"
+      ? { ...init, headers: sessionReadHeaders() }
+      : init, false),
+  telegramBindings: async (installationId: string, action:
+    { method: "GET"; after?: string } | { method: "POST"; body: string } | { method: "DELETE"; id: string }, init: RequestOptions) => {
+    const query = new URLSearchParams({ telegram: installationId });
+    if (action.method === "GET" && action.after) query.set("after", action.after);
+    const part = action.method === "DELETE" ? "/" + encodeURIComponent(action.id) : "";
+    const response = await authorizedFetch("/auth/channel-bindings" + part + "?" + query, {
+      ...init, method: action.method, headers: sessionReadHeaders(), body: action.method === "POST" ? action.body : undefined,
+      redirect: "error", cache: "no-store", attemptTimeoutMs: 15_000,
+    }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
+  telegramControl: async (action: "control" | "disable" | "enable" | "check" | "register" | "unregister", init: RequestOptions) => {
+    const response = await authorizedFetch(`/chat/telegram/${action}`, {
+      ...init, method: "POST", redirect: "error", cache: "no-store", attemptTimeoutMs: 30_000,
+    }, false);
+    if (!response.ok) return parseResponse<never>(response);
+    return response;
+  },
   runSubscription: async (runId: string, action: "read" | "subscribe" | "disable", init: RequestOptions) => {
     const path = `/chat/run-subscriptions/${encodeURIComponent(runId)}` + (action === "disable" ? "/disable" : "");
     const response = await authorizedFetch(path, { ...init, headers: sessionReadHeaders(), method: action === "read" ? "GET" : "POST",
@@ -561,7 +583,8 @@ export const api = {
   },
   scenarioPreflight: (kind: "processes" | "process-templates", id: string, payload: ScenarioPreflightInput & { catalogTemplateVersion?: number; templateBindings?: Record<string, string> }, signal?: AbortSignal) =>
     request<ScenarioPreflight>(`/${kind}/${encodeURIComponent(id)}/preflight`, { method: "POST", body: JSON.stringify(payload), signal }),
-  me: () => request<AuthUser>("/auth/me", undefined, false),
+  me: (signal?: AbortSignal) => request<AuthUser>("/auth/me", signal
+    ? { signal, cache: "no-store", redirect: "error", attemptTimeoutMs: 10_000 } : undefined, false),
   projects: () => request<{ projects: ProjectSummary[]; activeProjectId: string }>("/projects"),
   createProject: (name: string, id?: string) => request<ProjectSummary>("/projects", {
     method: "POST",
@@ -806,6 +829,9 @@ export const api = {
         if (page.nextBefore !== null && (page.actions.length !== 20 || page.nextBefore !== page.actions.at(-1)?.stageId)) throw invalid;
         return page;
       }),
+  workspaceEvidence: (callId: string, signal: AbortSignal, checkContext: () => void) =>
+    requestAction<unknown>("/mcp/tool-calls/" + encodeURIComponent(callId) + "/workspace-evidence",
+      { headers: sessionReadHeaders(), signal, checkContext, attemptTimeoutMs: 15_000 }, false),
   runMcpActions: (runId: string, before: string | null, signal: AbortSignal, promptForToken: boolean) =>
     requestAction<RunMcpPage>(`/runs/${encodeURIComponent(runId)}/mcp-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
       .then(page => {
@@ -1082,11 +1108,22 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ document, baseSha256 }),
     }),
-  setMcpEmergencyDeny: (enabled: boolean, reason: string) =>
-    request<McpEmergencyDenyState>("/mcp/emergency-deny", {
-      method: "PUT",
-      body: JSON.stringify({ enabled, reason }),
-    }),
+  setMcpEmergencyDeny: async (enabled: boolean, reason: string, expectedRevision?: string) => {
+    try {
+      // Older replicas ignore expectedRevision on the original endpoint.
+      return await requestAction<McpEmergencyDenyState>(enabled ? "/mcp/emergency-deny" : "/mcp/emergency-deny/release", {
+        method: "PUT",
+        body: JSON.stringify({ enabled, reason, expectedRevision }),
+      }, false);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401 && !oidcEnabled() && !localAuthEnabled()) {
+        window.localStorage.removeItem(TOKEN_KEY);
+        // A different administrator must see the current state and confirm independently.
+        if (await requestAdminToken()) throw new ApiError(401, "Проверьте состояние запрета и подтвердите команду заново.");
+      }
+      throw error;
+    }
+  },
   processTemplates: () => request<ProcessTemplateCatalog>("/process-templates"),
   startReportTask: (processId: string, input: ReportTaskInput) =>
     request<ReportTaskReceipt>(`/processes/${encodeURIComponent(processId)}/report-tasks`, { method: "POST", body: JSON.stringify(input) }),

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError } from "../lib/api";
-import { activeProjectId, activeProjectRevision, localSessionRevision } from "../lib/auth";
 import { readChatReceipt, validHistoryVersion, type ChatMessage } from "../lib/chatTurns";
 import { needsReview, readReplayReceipt, type ChatDelivery } from "../lib/chatDeliveries";
 import type { Agent } from "../types";
 import { Icon } from "./Icon";
+import { chatContext, TelegramControl } from "./TelegramControl";
+import { TelegramBindings } from "./TelegramBindings";
+import { botTarget } from "../lib/telegramBindings";
+import { activeProjectId } from "../lib/auth";
 import { ChatDeliveries } from "./ChatDeliveries";
 import "./chat-dialog.css";
 
@@ -15,7 +18,7 @@ interface History extends Conversation {
   deliveryIssues?: number;
   deliveries: { eventId: string; status: string; type: string; attempts: number; deliveryVersion?: string }[];
 }
-interface Settings { enabled: boolean; callback: boolean; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
+interface Settings { enabled: boolean; callback: boolean; telegramAdmin?: true; telegramBindingAdmin?: unknown; telegram: { bindings: { id: string; externalUserId: string }[] } | null }
 const states: Record<string, string> = {
   queued: "В очереди", running: "В работе", waiting_approval: "Нужно согласование", completed: "Завершён",
   cancelled: "Отменён", failed: "Ошибка", pending: "Ожидает отправки", sending: "Отправка", retry: "Повтор",
@@ -28,6 +31,16 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const log = useRef<HTMLDivElement>(null);
   const [sessions, setSessions] = useState<Conversation[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [manageBot, setManageBot] = useState<"control" | "bindings">();
+  const bot = settings?.enabled ? botTarget(settings.telegramBindingAdmin, activeProjectId()) : undefined;
+  const bindingButton = useRef<HTMLButtonElement>(null);
+  const fromBindings = useRef(false);
+  const [settingsRevision, reloadSettings] = useState(0);
+  const [settingsPhase, setSettingsPhase] = useState<"loading" | "ready" | "failed">("loading");
+  const initialSelection = useRef(true);
+  const restoreFocus = useRef(false);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const selectDialog = useRef<HTMLSelectElement>(null);
   const [id, setId] = useState("");
   const [agentId, setAgentId] = useState(agents[0]?.id ?? "");
   const [bindingId, setBindingId] = useState("");
@@ -35,14 +48,7 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const [consent, setConsent] = useState<string | null>(null);
   const [history, setHistory] = useState<History & { request: number }>();
   const [text, setText] = useState("");
-  const [checkContext] = useState(() => {
-    const project = activeProjectId(), revision = activeProjectRevision(), session = localSessionRevision();
-    return () => {
-      if (project !== activeProjectId() || revision !== activeProjectRevision() || session !== localSessionRevision()) {
-        throw new DOMException("Проект или сеанс изменился. Откройте диалог заново.", "AbortError");
-      }
-    };
-  });
+  const [checkContext] = useState(chatContext);
   const [draftVersion, setDraftVersion] = useState<string | null>(null);
   const [retry, setRetry] = useState<ChatMessage | null>(null);
   const writing = useRef<AbortController | null>(null);
@@ -51,7 +57,8 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
   const [replayRevision, setReplayRevision] = useState(0);
   const [receipt, setReceipt] = useState<{ eventId: string; text: string; error?: boolean }>();
   const receiptLabel = useRef<HTMLParagraphElement>(null);
-  const [pending, setPending] = useState(false);
+  const [saving, setPending] = useState(false);
+  const pending = saving || settingsPhase !== "ready";
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const path = "conversations/" + encodeURIComponent(id);
@@ -72,16 +79,31 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     if (!modal.open) modal.showModal();
     const controller = new AbortController();
     const { signal } = controller;
-    void Promise.all([api.chat<Settings>("config", { signal, checkContext }), api.chat<{ conversations: Conversation[] }>("conversations", { signal, checkContext })])
+    const options = { signal, checkContext, attemptTimeoutMs: 10_000 };
+    void Promise.all([api.chat<Settings>("config", options), api.chat<{ conversations: Conversation[] }>("conversations", options)])
       .then(([options, result]) => {
         if (signal.aborted) return;
         checkContext();
+        if (!options?.enabled || !Array.isArray(result?.conversations)) throw new Error();
+        if (initialSelection.current) {
+          setId(result.conversations.find(session => !session.closed)?.id ?? "");
+          initialSelection.current = false;
+        } else setBindingId(previous => options.telegram?.bindings.some(item => item.id === previous) ? previous : "");
         setSettings(options);
         setSessions(result.conversations);
-        setId(result.conversations.find(session => !session.closed)?.id ?? "");
-      }).catch(reason => { if (!signal.aborted) setError(failure(reason)); });
+        setSettingsPhase("ready");
+      }).catch(() => { if (!signal.aborted) setSettingsPhase("failed"); });
     return () => { controller.abort(); writing.current?.abort(); };
-  }, [checkContext]);
+  }, [checkContext, settingsRevision]);
+
+  useEffect(() => {
+    if (settingsPhase === "loading" || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body || document.activeElement === dialog.current) {
+      const entry = fromBindings.current ? bindingButton.current : null;
+      (entry ?? settingsButton.current ?? selectDialog.current ?? dialog.current)?.focus();
+    }
+  }, [settingsPhase]);
 
   useEffect(() => {
     if (!id) return;
@@ -97,8 +119,8 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         }
         setHistory({ ...result, request: reload });
         setReadError("");
-        if (!result.closed && (result.bindingId || ["queued", "running", "waiting_approval"].includes(result.turns.at(-1)?.status ?? "")
-          || result.deliveries.some(item => ["pending", "sending", "retry"].includes(item.status)))) {
+        if ((!result.closed && result.bindingId) || ["queued", "running", "waiting_approval"].includes(result.turns.at(-1)?.status ?? "")
+          || result.deliveries.some(item => ["pending", "sending", "retry"].includes(item.status))) {
           timer = window.setTimeout(() => void load(), 2000);
         }
       } catch (reason) { if (!controller.signal.aborted) setReadError(failure(reason)); }
@@ -134,6 +156,13 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
     setReadError("");
     setReload(value => value + 1);
   }, []);
+  function updateSettings() {
+    restoreFocus.current = true;
+    setSettingsPhase("loading");
+    setSettings(null);
+    reloadSettings(value => value + 1);
+    refresh();
+  }
   function beginWrite() {
     if (writing.current || pending) return;
     const operation = new AbortController();
@@ -242,13 +271,31 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         <div><h2 id="chat-title">Диалоги</h2><p>Сообщения и ответы сохраняются в запусках проекта.</p></div>
         <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть окно диалогов"><Icon name="close" /></button>
       </div>
-      {sessions.length > 0 && <label className="field"><span>Диалог</span>
-        <select value={id} disabled={pending || Boolean(retry)} onChange={event => select(event.target.value)}>
+      {settingsPhase === "failed" && <div className="chat-dialog__retry">
+        <p role="alert">Не удалось загрузить настройки и список диалогов. Проверьте сеанс и повторите чтение.</p>
+        <button className="button button--secondary" type="button" ref={settingsButton} onClick={updateSettings}>
+          Обновить настройки диалогов
+        </button>
+      </div>}
+      {settings?.enabled && settings.telegramAdmin === true && <button type="button" ref={settingsButton}
+        className="button button--secondary chat-dialog__manage" disabled={pending || Boolean(retry)}
+        onClick={() => { fromBindings.current = false; setManageBot("control"); }}><Icon name="plug" />Управление Telegram</button>}
+      {bot && <button type="button" ref={bindingButton} className="button button--secondary chat-dialog__manage"
+        disabled={pending || Boolean(retry)} onClick={() => { fromBindings.current = true; setManageBot("bindings"); }}>
+        Пользователи Telegram
+      </button>}
+      {(sessions.length > 0 || !!id) && <label className="field"><span id="chat-conversation-title">Диалог</span>
+        <select value={id} ref={selectDialog} aria-labelledby="chat-conversation-title"
+          aria-describedby={text ? "chat-conversation-hint" : undefined} disabled={pending || Boolean(retry)} onChange={event => select(event.target.value)}>
           <option value="">Новый диалог</option>
+          {id && !sessions.some(session => session.id === id) && <option value={id}>
+            Текущий диалог · {id.slice(0, 6)} · вне списка
+          </option>}
           {sessions.map(session => <option key={session.id} value={session.id}>
             {agentName(session.agentId)} · {session.bindingId ? "Telegram" : "Агат"} · {session.id.slice(0, 6)}{session.closed ? " · закрыт" : ""}
           </option>)}
         </select>
+        {!!text && <small id="chat-conversation-hint">Скопируйте черновик перед сменой диалога.</small>}
       </label>}
       {!id && settings && <>
         <label className="field"><span>Агент диалога</span>
@@ -267,7 +314,9 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         <button className="button button--primary" disabled={pending || !agentId}>{bindingId ? "Подключить Telegram" : "Начать диалог"}</button>
       </>}
       {current && <>
-        {current.bindingId && !current.closed && <p>Пишите боту в личном чате Telegram. Команды — /status, /cancel и /new.</p>}
+        {current.bindingId && !current.closed && settingsPhase === "ready" && (settings?.telegram?.bindings.some(item => item.id === current.bindingId)
+          ? <p>Пишите боту в личном чате Telegram. Команды — /status, /cancel и /new.</p>
+          : <p>Привязка Telegram недоступна. Проверьте доступ и откройте новый диалог.</p>)}
         {current.turns.length > 0 && <div className="chat-dialog__history" ref={log} role="log" aria-label="История диалога">
           {current.turns.map(turn => <article key={turn.id}>
             <p className="chat-dialog__prompt">{turn.prompt}</p>
@@ -291,7 +340,7 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         {current.closed && !!text && <p role="status">Диалог закрыт. Скопируйте черновик перед выходом.</p>}
         {!current.bindingId && (!current.closed || !!text) && <label className="field"><span>Сообщение</span>
           <textarea required maxLength={8192} rows={3} placeholder="Задайте вопрос агенту" value={text}
-            disabled={pending} readOnly={Boolean(retry) || current.closed || !versioned} onChange={event => {
+            disabled={saving} readOnly={pending || Boolean(retry) || current.closed || !versioned} onChange={event => {
               if (retry || writing.current || current.closed || !versioned) return;
               if (!text.trim()) setDraftVersion(current.historyVersion);
               setConsent(null);
@@ -344,8 +393,16 @@ export function ChatDialog({ agents, onClose, onRun }: { agents: Agent[]; onClos
         <p role="alert">{readError}</p>
         <button type="button" className="button button--secondary" disabled={pending} onClick={refresh}>Обновить историю</button>
       </div>}
-      {!error && !readError && (!settings || id && !current) && <p role="status">Загружаем диалог…</p>}
+      {!error && !readError && (settingsPhase === "loading" || (settingsPhase === "ready" && id && !current)) && <p role="status">Загружаем диалог…</p>}
       {error && <p role="alert" className="form-error">{error}</p>}
     </form>
+    {manageBot === "bindings" && bot && <TelegramBindings target={bot} checkContext={checkContext} onInvalid={onClose} onClose={() => {
+      setManageBot(undefined);
+      updateSettings();
+    }} />}
+    {manageBot === "control" && <TelegramControl checkContext={checkContext} onInvalid={onClose} onClose={() => {
+      setManageBot(undefined);
+      updateSettings();
+    }} />}
   </dialog>;
 }

@@ -1,8 +1,9 @@
+import { bridgeCatalogText, isolatedCallText } from "./sandbox-messages.js";
 import { isDeepStrictEqual } from "node:util";
 import { checkStoredText } from "./stored-text.js";
 import { catalogPrefix, encodeMcpCatalog } from "./mcp-catalog.js";
 import { connectorEffect, MCP_CONNECTOR_VERSION, readConnector, requireConnector, storedBinding } from "./mcp-connector.js";
-import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, storedMcpError } from "./mcp-diagnostics.js";
+import { McpDiagnosticError, httpCatalogDiagnostic, httpToolDiagnostic, mcpEventData, sandboxCatalogDiagnostic, sandboxToolDiagnostic, storedMcpError } from "./mcp-diagnostics.js";
 import { contextLimitHints, isContextLimit, type ContextLimit } from "./context-limits.js";
 import { ApprovalConflict } from "./approval-decisions.js";
 import { httpActivityFailureMessage, httpTestMissingKey } from "./http-activity-failure.js";
@@ -41,7 +42,9 @@ import { intentCommand } from "./process-intent.js";
 import { ProcessIntentInspector } from "./process-intent-inspector.js";
 import { CheckpointConflict, StageCheckpoints, checkpointCapability, checkpointWrite, teamBinding, teamProfileDigest, type CheckpointCapability, type CheckpointConfig } from "./stage-checkpoints.js";
 import type { TeamTerms } from "./team-delegation.js";
-import type { SyncDatabase } from "./sync-database.js";
+import { databaseTimeMs, type SyncDatabase } from "./sync-database.js";
+import { deliverArtifactDeletes } from "./artifact-deletions.js";
+import { POSTGRES_CELL_MARKER, validatePostgresCell } from "./postgres-cell.js";
 import { MCP_START_DENIED, McpStartLimitExceeded, mcpStartLimit, mcpStartWindow } from "./mcp-start-limit.js";
 import { migrateProjectNames, needsProjectNameMigration, projectTableColumns, verifySqliteProjectIndexes } from "./project-names.js";
 import { createDecisionShadowLease, normalizeDecisionShadowConfig, supportsDecisionShadow,
@@ -56,6 +59,7 @@ import {
   S3ArtifactObjectStoreSync,
   artifactObjectKey,
   normalizeArtifactObjectPrefix,
+  type ArtifactObjectMetadata,
   type ArtifactObjectStore,
   type ArtifactObjectStoreOptions,
 } from "./artifact-object-store.js";
@@ -79,6 +83,8 @@ import { activePackRevision, processPackState, ProcessPackHistoryError, type Pro
 import { inspectPackRelease, releaseTarget, type ReleasePreview } from "./process-pack-release.js";
 import { reportEvaluationStamp } from "./process-pack-receipts.js";
 import { connectionChangeTypes, connectionEventTarget } from "./connection-audit.js";
+import { EVENT_STAGE_SCOPE, projectEventQuery } from "./project-events.js";
+import { artifactOwnership, S3_ARTIFACT_IDENTITY } from "./artifact-ownership.js";
 import { PACK_DECISION } from "./process-pack-journal.js";
 import { checkPackGolden, packGoldenInput, reportCaseStamp, type PackGoldenResult } from "./process-pack-golden.js";
 import { blockedPackDefinition, holdPackDefinition, readPackResources } from "./process-pack-definition.js";
@@ -106,7 +112,7 @@ import { renderProcessTemplate } from "./process-expressions.js";
 import { type PreparedFormFiles, ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { createToken, hashToken, tokensEqual } from "./security.js";
-import { CoordinatorTelemetry, type SpanCompletion } from "./telemetry.js";
+import { CoordinatorTelemetry, traceparentComponents, type SpanCompletion } from "./telemetry.js";
 import {
   chunkKnowledgeText,
   embeddingChunkByteLimit,
@@ -130,6 +136,7 @@ import {
   type McpApprovalExecution,
   type McpApprovalResult,
   type McpCallRequest,
+  type McpCatalogCleanup,
   type McpDecisionActor,
   type McpHttpAction,
   type RecordMcpDecision,
@@ -137,7 +144,7 @@ import {
   type ResolvedMcpLeaseTool,
   type StoredMcpCall,
 } from "./mcp.js";
-import { type McpExecutionPhase, sandboxSummary } from "./sandbox.js";
+import { type McpExecutionPhase, type SandboxCleanup, sandboxCleanup, sandboxSummary } from "./sandbox.js";
 import { checkedWorkspaceEvidence, isManagedStdio, isWorkspaceVerifier, STDIO_PROTOCOL } from "./managed-stdio.js";
 import {
   DEFAULT_MCP_POLICY,
@@ -266,7 +273,7 @@ type Row = Record<string, SqlScalar>;
 const RUN_SELECT = `SELECT runs.*, CASE
   WHEN runs.status = 'cancelled' AND EXISTS (
     SELECT 1 FROM events e WHERE e.run_id = runs.id AND e.project_id = runs.project_id
-      AND e.type = 'identity.run.blocked'
+      AND e.type = 'identity.run.blocked' AND e.stage_id IS NULL
   ) THEN 'authorization_lost'
   END AS stop_reason`;
 const RUN_LIST_ORDER = `CASE status
@@ -303,6 +310,19 @@ function toolsForGraph(tools: McpLeaseCandidate[], graph: ProcessGraph): McpLeas
 
 // Compare the effective offer, not catalog timestamps, discovery order or display names.
 // A tool can influence a model's answer even if the model never calls it.
+// A workspace receipt remains readable after a server or worker is removed.
+// Its owning run and stage must still be in the project that performed the call.
+const WORKSPACE_ORIGIN = `
+  FROM mcp_tool_calls c
+  JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
+  JOIN stages s ON s.id = c.stage_id AND s.run_id = r.id
+  WHERE c.id = ? AND c.transport = 'container' AND c.tool_name = 'verify'`;
+const WORKSPACE_COLUMNS = `c.project_id, c.run_id, c.stage_id, c.server_id, c.public_name, r.trace_id`;
+
+function workspaceOrigin(row: Row): string {
+  return JSON.stringify(["git-review.v1", row.project_id, row.run_id, row.stage_id, row.server_id, row.public_name, row.trace_id]);
+}
+
 function mcpOfferSha256(tools: McpLeaseCandidate[]): string {
   return sha256Text(canonicalJson(Object.fromEntries(tools.map(tool => [tool.publicName, [
     tool.contractSha256, tool.riskTier, tool.policy, tool.requiredApprovals, tool.policyVersion, tool.policySha256,
@@ -343,6 +363,7 @@ function mcpToolContract(server: Record<string, unknown>, tool: McpCatalogTool &
     transport: server.transport, protocol: server.protocolVersion,
     credentialId: server.credentialId, credentialUpdatedAt: server.credentialUpdatedAt,
     profile: (server.sandbox as { profileSha256?: string } | null)?.profileSha256 ?? null,
+    ...(tool.verifiedStdioServer && { stdio: [tool.verifiedStdioServer, tool.verifiedStdioRevision] }),
     name: tool.name, publicName: tool.publicName, title: tool.title,
     description: tool.description, inputSchema: tool.inputSchema, outputSchema: tool.outputSchema,
     annotations: tool.annotations, risk: tool.risk,
@@ -527,8 +548,15 @@ const PROCESS_INSTANCE_FIELDS = `pi.id, pi.process_id, pi.process_version, pi.ru
   pi.status, pi.current_node_id, pi.loop_counts_json, pi.transition_count, pi.error, pi.runtime, pi.workflow_id,
   pi.replay_of_instance_id, pi.replay_mode, pi.compensation_error, pi.created_at, pi.updated_at, pi.started_at, pi.completed_at`;
 
+// Keep admission and installation in agreement even for an already
+// admitted cell on the same schema version, before the offline upgrade.
+const ARTIFACT_HOLD_DENIED = "Artifact legal hold prevents deletion";
+const ARTIFACT_DELETE_GUARD = `IF OLD.storage_backend = 's3' AND OLD.legal_hold IS DISTINCT FROM 0 THEN
+            RAISE EXCEPTION '${ARTIFACT_HOLD_DENIED}' USING ERRCODE = '23514';
+          END IF;`;
 const ARTIFACT_METADATA_FIELDS = ["id", "run_id", "stage_id", "name", "kind", "media_type", "relative_path", "size_bytes", "sha256",
   "storage_backend", "storage_state", "retention_until", "legal_hold", "deleted_at", "created_at", "rendering_json", "source_artifact_id", "export_key", "project_id"];
+const ARTIFACT_METADATA_SELECT = ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ");
 
 class IncompatibleServerModel extends Error {}
 export class ProcessDraftConflict extends Error {}
@@ -558,6 +586,12 @@ export class A2AOutboundConflict extends Error {
   static registrationChanged() {
     return new A2AOutboundConflict("Настройки A2A изменились до отправки. Откройте форму заново.",
       undefined, "A2A_REGISTRATION_CHANGED");
+  }
+}
+
+export class McpEmergencyConflict extends Error {
+  constructor() {
+    super("Запрет MCP изменился или его версия не подтверждена. Проверьте причину и подтвердите действие заново.");
   }
 }
 
@@ -1575,6 +1609,9 @@ export interface StoreOptions {
   postgresSchemaMode?: "migration" | "runtime";
   postgresRuntimeRole?: string;
   schemaOnly?: boolean;
+  // Validate an activated cell during offline schema admission without
+  // creating a bucket client or accepting S3 credentials in the migrator.
+  schemaOnlyS3Bucket?: string;
   requirePostgresAdmission?: boolean;
   coordinatorInstanceId?: string;
   region?: string;
@@ -1711,6 +1748,7 @@ export class AgatStore {
   private readonly artifactRetentionDays: number;
   private readonly artifactObjectPrefix: string;
   private readonly artifactObjectBucket: string;
+  private readonly artifactRequireVersioning: boolean;
   private readonly artifactObjectLockMode: "none" | "GOVERNANCE" | "COMPLIANCE";
   private artifactObjectStore: ArtifactObjectStore | null;
   private transactionDepth = 0;
@@ -1746,7 +1784,15 @@ export class AgatStore {
     this.artifactObjectPrefix = options.artifactS3
       ? normalizeArtifactObjectPrefix(options.artifactS3.prefix)
       : "agat";
-    this.artifactObjectBucket = options.artifactS3?.bucket ?? "";
+    const admissionBucket = options.schemaOnlyS3Bucket;
+    if (admissionBucket !== undefined && (!this.schemaOnly || this.postgresSchemaMode !== "runtime"
+      || this.stateStoreDriver !== "postgresql" || this.artifactStoreDriver !== "s3"
+      || !options.regionLossDrActivationId?.trim() || options.artifactS3 || options.artifactObjectStore
+      || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(admissionBucket) || admissionBucket.includes(".."))) {
+      throw new Error("Проверка имени корзины без клиента S3 допустима только при допуске восстановленной схемы");
+    }
+    this.artifactObjectBucket = options.artifactS3?.bucket ?? admissionBucket ?? "";
+    this.artifactRequireVersioning = options.artifactS3?.requireVersioning ?? false;
     this.artifactObjectLockMode = options.artifactS3?.objectLockMode ?? "none";
     this.artifactObjectStore = options.artifactObjectStore ?? null;
     if (this.artifactStoreDriver === "filesystem" && this.stateStoreDriver !== "sqlite") {
@@ -1755,7 +1801,7 @@ export class AgatStore {
     if (this.artifactStoreDriver === "postgresql" && this.stateStoreDriver !== "postgresql") {
       throw new Error("PostgreSQL Artifact Store требует PostgreSQL state store");
     }
-    if (this.artifactStoreDriver === "s3") {
+    if (this.artifactStoreDriver === "s3" && admissionBucket === undefined) {
       if (this.stateStoreDriver !== "postgresql" || !options.artifactS3) {
         throw new Error("S3 Artifact Store требует PostgreSQL state store и S3 configuration");
       }
@@ -1865,7 +1911,7 @@ export class AgatStore {
         this.configure();
         this.migrateSqlite();
       }
-      if (this.artifactStoreDriver === "s3" && !this.artifactObjectStore) {
+      if (this.artifactStoreDriver === "s3" && admissionBucket === undefined && !this.artifactObjectStore) {
         this.artifactObjectStore = new S3ArtifactObjectStoreSync(options.artifactS3!);
       }
       if (this.schemaOnly) return;
@@ -3022,6 +3068,9 @@ export class AgatStore {
         (${connectionEventTarget(true)}) STORED`);
     }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_events_project_stream ON events(project_id, id);
+      CREATE INDEX IF NOT EXISTS idx_events_shared_stream ON events(id)
+      WHERE project_id = 'global' AND run_id IS NULL AND stage_id IS NULL;
       CREATE INDEX IF NOT EXISTS idx_connection_setting_events ON events(project_id, ${postgresEvents ? "connection_target" : connectionEventTarget(false)}, id DESC)
       WHERE type IN (${connectionChangeTypes});
       CREATE INDEX IF NOT EXISTS idx_approval_decisions_project ON events(project_id, id DESC)
@@ -3702,6 +3751,7 @@ export class AgatStore {
         LANGUAGE plpgsql SECURITY DEFINER
         SET search_path = pg_catalog, public AS $$
         BEGIN
+          ${ARTIFACT_DELETE_GUARD}
           IF OLD.storage_backend = 's3' AND OLD.object_bucket IS NOT NULL AND OLD.object_key IS NOT NULL THEN
             INSERT INTO artifact_storage_outbox(
               id, dedupe_key, artifact_id, project_id, operation,
@@ -3891,6 +3941,12 @@ export class AgatStore {
       ORDER BY kind, object_name, definition
     `).all() as Row[];
     if (rows.length === 0) throw new Error("PostgreSQL schema manifest пуст");
+    const guarded = rows.some(row => row.kind === "function" && row.object_name === "agat_enqueue_artifact_delete()"
+      && String(row.definition).replaceAll("\r\n", "\n").includes(ARTIFACT_DELETE_GUARD));
+    if (!guarded && (this.artifactStoreDriver === "s3"
+      || this.db.prepare("SELECT 1 FROM artifacts WHERE storage_backend = 's3' LIMIT 1").get())) {
+      throw new Error("PostgreSQL schema manifest drift: для защиты S3 от удаления требуется migration Job");
+    }
     return sha256Text(canonicalJson(rows));
   }
 
@@ -4066,44 +4122,13 @@ export class AgatStore {
   }
 
   private validatePostgresCellRuntime(): void {
-    const marker = this.db.prepare(`
-      SELECT c.active_region, c.residency_domain, c.write_epoch, c.activation_id,
-        a.status AS activation_status, a.target_region, a.residency_domain AS activation_residency_domain,
-        a.write_epoch AS activation_write_epoch, a.target_bucket
-      FROM agat_cell_runtime c
-      LEFT JOIN region_loss_dr_activations a ON a.id = c.activation_id
-      WHERE c.id = 'current'
-    `).get() as Row | undefined;
-    if (!marker) throw new Error("PostgreSQL cell runtime marker отсутствует");
-    if (marker.active_region !== this.region || marker.residency_domain !== this.residencyDomain) {
-      throw new Error("PostgreSQL cell runtime marker не совпадает с configured region/residency");
-    }
-    const writeEpoch = Number(marker.write_epoch);
-    if (writeEpoch !== this.regionLossDrWriteEpoch) {
-      throw new Error("PostgreSQL cell write epoch не совпадает с configured region-loss DR epoch");
-    }
-    const activationId = typeof marker.activation_id === "string" ? marker.activation_id : "";
-    if (!activationId) {
-      if (this.regionLossDrActivationId || writeEpoch !== 1) {
-        throw new Error("Primary cell marker не допускает region-loss DR activation config");
-      }
-      return;
-    }
-    if (!this.regionLossDrActivationId || activationId !== this.regionLossDrActivationId) {
-      throw new Error("Region-loss recovered cell требует exact activation ID");
-    }
-    if (marker.activation_status !== "active"
-      || marker.target_region !== this.region
-      || marker.activation_residency_domain !== this.residencyDomain
-      || Number(marker.activation_write_epoch) !== writeEpoch) {
-      throw new Error("Region-loss DR activation marker повреждён или superseded");
-    }
-    if (this.artifactStoreDriver !== "s3") {
-      throw new Error("Recovered cell требует S3 Artifact Store из DR activation");
-    }
-    if (marker.target_bucket !== this.artifactObjectBucket) {
-      throw new Error("Recovered cell настроена на object bucket, не совпадающий с DR activation");
-    }
+    validatePostgresCell(this.db.prepare(POSTGRES_CELL_MARKER).get(), {
+      region: this.region,
+      residencyDomain: this.residencyDomain,
+      regionLossDrWriteEpoch: this.regionLossDrWriteEpoch,
+      regionLossDrActivationId: this.regionLossDrActivationId,
+      recoveryBucket: this.artifactStoreDriver === "s3" ? this.artifactObjectBucket : null,
+    });
   }
 
   private installPostgresTenantPolicies(): void {
@@ -4516,19 +4541,41 @@ export class AgatStore {
       .filter(Number.isFinite);
 
     this.transaction(() => {
+      let retained = false;
       if (createdTimes.length > 0) {
-        const candidates = this.db
-          .prepare("SELECT id, name, input, created_at FROM runs")
-          .all() as Row[];
+        const matches = fixtureRuns.map(() => "(name = ? AND input = ?)").join(" OR ");
+        const fixtures = this.db.prepare(`SELECT id, created_at FROM runs
+          WHERE project_id = 'default' AND (${matches})`);
+        const candidates = this.stateStoreDriver === "postgresql"
+          ? fixtures.iterate(...fixtureRuns.flat()) : fixtures.all(...fixtureRuns.flat());
         const deleteRun = this.db.prepare("DELETE FROM runs WHERE id = ?");
         for (const run of candidates) {
-          const matchesFixture = fixtureRuns.some(([name, input]) => run.name === name && run.input === input);
           const createdAt = new Date(String(run.created_at)).getTime();
           const createdWithFixtures = createdTimes.some((nodeCreatedAt) => Math.abs(nodeCreatedAt - createdAt) <= 10_000);
-          if (matchesFixture && createdWithFixtures) deleteRun.run(String(run.id));
+          if (!createdWithFixtures) continue;
+          if (this.stateStoreDriver !== "postgresql") {
+            deleteRun.run(String(run.id));
+            continue;
+          }
+          this.db.exec("SAVEPOINT agat_demo_cleanup");
+          try {
+            deleteRun.run(String(run.id));
+          } catch (error) {
+            if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== "23514"
+              || error.message !== ARTIFACT_HOLD_DENIED) throw error;
+            this.db.exec("ROLLBACK TO SAVEPOINT agat_demo_cleanup");
+            retained = true;
+          }
+          this.db.exec("RELEASE SAVEPOINT agat_demo_cleanup");
         }
       }
-      this.db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      // Retain the original timestamps and stage references for the next
+      // startup, but keep the synthetic workers out of the scheduler.
+      if (retained) {
+        this.db.prepare(`UPDATE nodes SET status = 'offline', credential_state = 'revoked' WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      } else {
+        this.db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...demoNodeIds);
+      }
     });
   }
 
@@ -5824,11 +5871,26 @@ export class AgatStore {
   }
 
   getMcpEmergencyDenyState(): McpPolicySnapshot["emergencyDeny"] {
-    const stored = parseJson<Record<string, unknown>>(this.getSetting("mcp_emergency_deny"), {});
+    const raw = this.getSetting("mcp_emergency_deny");
     const executing = Number((this.db.prepare(
       "SELECT COUNT(*) AS count FROM mcp_tool_calls WHERE status = 'executing'",
     ).get() as Row).count);
+    let stored: Record<string, unknown>;
+    try {
+      stored = storedMcpJson(raw ?? "") as Record<string, unknown>;
+      if (!stored || typeof stored.enabled !== "boolean") throw new Error("invalid flag");
+    } catch {
+      // Keep the overview readable, but never issue a release revision
+      // for an ambiguous flag or offer tools under an unconfirmed policy.
+      return {
+        revision: null, enabled: true, reason: "Не удалось подтвердить состояние общего запрета MCP",
+        actor: null, changedAt: null, pendingCallsDenied: 0, executingCalls: executing,
+      };
+    }
     return {
+      // Existing installations have no changeId. Bind the first revision
+      // to that saved record too, independently of live execution counts.
+      revision: createHash("sha256").update(JSON.stringify(stored)).digest("hex"),
       enabled: stored.enabled === true,
       reason: typeof stored.reason === "string" ? stored.reason : "",
       actor: typeof stored.actor === "string" ? stored.actor : null,
@@ -5987,32 +6049,49 @@ export class AgatStore {
     }
   }
 
-  setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor): McpPolicySnapshot["emergencyDeny"] {
+  setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor,
+    expectedRevision?: string): McpPolicySnapshot["emergencyDeny"] {
     const reason = typeof reasonValue === "string" ? reasonValue.trim().slice(0, 500) : "";
     if (!reason) throw new Error("Причина изменения emergency deny обязательна");
-    const timestamp = nowIso();
     return this.transaction(() => {
       this.lockMcpEmergency("write");
+      if (expectedRevision !== undefined && expectedRevision !== this.getMcpEmergencyDenyState().revision) {
+        throw new McpEmergencyConflict();
+      }
+      if (enabled && this.db.dialect === "postgresql") {
+        // The event FK will need KEY SHARE on the stage. Take it before
+        // changing calls, in the same order as voting and lease completion.
+        // No new pending calls can appear while the switch is exclusive.
+        this.db.prepare(`SELECT count(*) FROM (
+          SELECT id FROM stages WHERE id IN (
+            SELECT stage_id FROM mcp_tool_calls WHERE status = 'waiting_approval'
+          ) ORDER BY id FOR KEY SHARE
+        ) pending_stages`).get();
+      }
+      const timestamp = nowIso();
+      // A vote may have committed while this UPDATE waited on its row.
+      // Count and audit only the calls that this operation actually rejected.
       const pending = enabled
-        ? this.db.prepare("SELECT id, run_id, stage_id, node_id, public_name FROM mcp_tool_calls WHERE status = 'waiting_approval'")
-          .all() as Row[]
+        ? this.db.prepare(`
+          UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
+          WHERE status = 'waiting_approval'
+          RETURNING id, run_id, stage_id, node_id, public_name
+        `).all(`Emergency deny: ${reason}`, timestamp, timestamp) as Row[]
         : [];
       for (const call of pending) {
-        this.db.prepare(`
-          UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
-          WHERE id = ? AND status = 'waiting_approval'
-        `).run(`Emergency deny: ${reason}`, timestamp, timestamp, String(call.id));
-        this.addEvent(
+        this.withMcpEventNode(String(call.node_id), node => this.addEvent(
           String(call.run_id),
           String(call.stage_id),
-          typeof call.node_id === "string" ? call.node_id : null,
+          node,
           "error",
           "mcp.call.emergency_denied",
           `MCP-вызов ${String(call.public_name)} остановлен emergency deny`,
           { callId: call.id, tool: call.public_name, actor: actor.display.slice(0, 200), reason },
-        );
+        ));
       }
       const state = {
+        // Even two identical commands in the same millisecond are distinct.
+        changeId: randomUUID(),
         enabled,
         reason,
         actor: actor.display.slice(0, 200),
@@ -6031,7 +6110,7 @@ export class AgatStore {
         pendingCallsDenied: pending.length,
       });
       return this.getMcpEmergencyDenyState();
-    });
+    }, "read_committed");
   }
 
   listMcpServers(projectId = "default"): Array<Record<string, unknown>> {
@@ -6134,7 +6213,7 @@ export class AgatStore {
         catalogExpiresAt: needsProbe ? null : row.catalog_expires_at,
         lastSyncAt: needsProbe ? null : row.last_sync_at,
         lastError: row.last_error == null ? issue ?? null : row.transport === "http"
-          ? httpCatalogDiagnostic(row.last_error) : String(row.last_error).trim() || "Ошибка синхронизации MCP",
+          ? httpCatalogDiagnostic(row.last_error) : sandboxCatalogDiagnostic(row.last_error),
         tools,
         totalCalls: Number(row.total_calls),
         waitingCalls: Number(row.waiting_calls),
@@ -6398,7 +6477,8 @@ export class AgatStore {
       }
       throw error;
     }
-    return this.recordMcpServerEdit(id, project, actor, resetCatalog);
+    const clearedProbe = isManagedStdio(current.sandbox) && current.catalog.length > 0 && catalog.length === 0;
+    return this.recordMcpServerEdit(id, project, actor, resetCatalog || clearedProbe);
   }
 
   private recordMcpServerEdit(id: string, project: string, actor: string, resetCatalog: boolean) {
@@ -6632,12 +6712,11 @@ export class AgatStore {
     const result = this.db.prepare(`
       UPDATE mcp_servers SET catalog_json = ?, catalog_scope = ?,
         catalog_expires_at = ?, last_sync_at = ?, last_error = NULL, updated_at = ?
-      WHERE id = ?${guard.sql}
-    `).run(encodeMcpCatalog(tools), cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id, ...guard.args);
-    if (Number(result.changes) === 0) throw new McpDiagnosticError("settings");
-    const server = this.getMcpServerConnection(id);
-    this.addEvent(null, null, null, "info", "mcp.catalog.synced", `Каталог MCP «${server?.name ?? id}» синхронизирован`, {
-      projectId: server?.projectId ?? "global",
+      WHERE id = ?${guard.sql} RETURNING project_id, name
+    `).get(encodeMcpCatalog(tools), cacheScope === "private" ? "private" : "public", expiresAt, timestamp, timestamp, id, ...guard.args);
+    if (!result) throw new McpDiagnosticError("settings");
+    this.addEvent(null, null, null, "info", "mcp.catalog.synced", `Каталог MCP «${String(result.name)}» синхронизирован`, {
+      projectId: String(result.project_id),
       serverId: id,
       tools: tools.length,
       ttlMs: boundedTtl,
@@ -6645,20 +6724,42 @@ export class AgatStore {
     });
   }
 
+  revokeStdioProbe(id: string, project: string, revision: string, reason?: "interrupted"): void {
+    // A late job can revoke only its own generation. Refreshes of that
+    // generation share the same revision even if their timestamps differ.
+    this.guardedWrite(() => {
+      const lock = this.db.dialect === "postgresql" ? " FOR NO KEY UPDATE" : "";
+      const row = this.db.prepare(`SELECT * FROM mcp_servers
+        WHERE id = ? AND project_id = ? AND transport = 'container'` + lock).get(id, project) as Row | undefined;
+      if (!row) return;
+      const { profile, consistent } = this.storedMcpProfile(row);
+      if (!consistent || !isManagedStdio(profile)) return;
+      const tool = readConnector(row, profile, consistent).tools[0];
+      if (!tool || !revision || tool.verifiedStdioRevision !== revision) return;
+      const timestamp = connectionRevisionTime(String(row.updated_at));
+      const message = reason === "interrupted" ? bridgeCatalogText.interrupted : bridgeCatalogText.changedIdentity;
+      this.db.prepare(`UPDATE mcp_servers SET catalog_json = '[]', catalog_expires_at = NULL,
+        last_sync_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND project_id = ?`)
+        .run(message, timestamp, id, project);
+      this.addEvent(null, null, null, "warn", "mcp.catalog.failed", "Повторите проверку версии сервера MCP STDIO", {
+        projectId: project, serverId: id, transport: "container", error: message,
+      });
+    }, this.transactionDepth ? "default" : "read_committed");
+  }
+
   saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void {
     const guard = catalogWriteGuard(expected);
     const timestamp = connectionRevisionTime(expected?.updatedAt);
     // PostgreSQL TEXT rejects NUL. A malformed error must still revoke the catalog.
     const safe = (expected?.transport ?? "http") === "http" ? httpCatalogDiagnostic(message)
-      : message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").trim().slice(0, 2_000)
-      .replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD") || "Ошибка синхронизации MCP";
-    const result = this.db.prepare(`UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?${guard.sql}`).run(safe, timestamp, id, ...guard.args);
-    if (Number(result.changes) === 0) return;
-    const server = this.getMcpServerConnection(id);
-    this.addEvent(null, null, null, "warn", "mcp.catalog.failed", `Не удалось синхронизировать MCP «${server?.name ?? id}»`, {
-      projectId: server?.projectId ?? "global",
+      : sandboxCatalogDiagnostic(message);
+    const result = this.db.prepare(`UPDATE mcp_servers SET last_error = ?, updated_at = ?
+      WHERE id = ?${guard.sql} RETURNING project_id, name, transport`).get(safe, timestamp, id, ...guard.args);
+    if (!result) return;
+    this.addEvent(null, null, null, "warn", "mcp.catalog.failed", `Не удалось синхронизировать MCP «${String(result.name)}»`, {
+      projectId: String(result.project_id),
       serverId: id,
-      transport: server?.transport,
+      transport: result.transport,
       error: safe,
     });
   }
@@ -6792,6 +6893,9 @@ export class AgatStore {
     executionTtlSeconds: number;
   }): McpApprovalResult | null {
     return this.guardedWrite(() => {
+      // Read the policy and publish a new call on the same side of a global
+      // switch. A writer waiting on this claim must see it after commit.
+      this.lockMcpEmergency("read");
       // Serialize retries for this lease across replicas. The lock is released
       // before contacting the tool. Only the transaction inserting a call can claim it.
       const stage = this.activeMcpStage(input.nodeId, input.leaseId, true);
@@ -7241,21 +7345,46 @@ export class AgatStore {
     });
   }
 
+  private historicalWorkspaceCompletion(row: Row, callId: string): boolean {
+    // Older envelopes did not record the project, run and stage. Check the
+    // original completion at that exact location, including the result hash.
+    const events = this.db.prepare(`
+      SELECT data_json FROM events WHERE project_id = ? AND run_id = ? AND stage_id = ?
+        AND type = 'mcp.call.completed' ORDER BY id DESC
+    `);
+    const scope = [String(row.project_id), String(row.run_id), String(row.stage_id)];
+    for (const event of events.iterateBatched?.(32, ...scope) ?? events.iterate(...scope)) {
+      const data = parseJson<Record<string, unknown> | null>(event.data_json, null);
+      if (data?.callId === callId && data.tool === row.public_name && data.resultSha256 === row.result_sha256) return true;
+    }
+    return false;
+  }
+
   developerWorkspaceEvidence(callId: string, projectId: string) {
+    // Keep the ownership join and the legacy event cursor in one read snapshot.
+    const read = () => this.readWorkspaceEvidence(callId, projectId);
+    return this.transactionDepth ? read() : this.readSnapshot("Git workspace evidence", read);
+  }
+
+  private readWorkspaceEvidence(callId: string, projectId: string) {
     const row = this.db.prepare(`
-      SELECT id, run_id, stage_id, public_name, sandbox_profile_sha256, arguments_blob, result_blob, result_sha256
-      FROM mcp_tool_calls WHERE id = ? AND project_id = ? AND transport = 'container'
-        AND tool_name = 'verify' AND status = 'completed'
+      SELECT ${WORKSPACE_COLUMNS}, c.sandbox_profile_sha256, c.arguments_blob, c.result_blob, c.result_sha256
+      ${WORKSPACE_ORIGIN} AND c.project_id = ? AND c.status = 'completed'
     `).get(callId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || typeof row.result_blob !== "string") return null;
     // The coordinator binds the receipt outside the untrusted tool payload.
     // Old calls and ordinary OCI tools named "verify" carry no such receipt.
     const sealed = decryptCredential(row.result_blob, this.credentialsKey);
     if (sealed.workspaceCallId !== callId || !sealed.workspaceProfile || sealed.workspaceProfile !== row.sandbox_profile_sha256) return null;
+    const recorded = Object.hasOwn(sealed, "workspaceOrigin");
+    if (recorded && sealed.workspaceOrigin !== workspaceOrigin(row)) return null;
     if (!sealed.payload || sha256Text(sealed.payload) !== row.result_sha256) throw new Error("Контрольная сумма MCP-вызова не совпала");
     const evidence = checkedWorkspaceEvidence(JSON.parse(sealed.payload), decryptJson(row.arguments_blob, this.credentialsKey));
-    if (!evidence) return null;
-    return { callId, runId: row.run_id, stageId: row.stage_id, tool: row.public_name,
+    if (!evidence || (!recorded && !this.historicalWorkspaceCompletion(row, callId))) return null;
+    const runId = String(row.run_id);
+    return { callId, projectId: String(row.project_id), runId, stageId: String(row.stage_id), tool: String(row.public_name),
+      trace: { id: row.trace_id ? String(row.trace_id) : null, href: "/api/v1/runs/" + encodeURIComponent(runId) + "/trace",
+        binding: recorded ? "sealed" : "legacy" },
       profileSha256: row.sandbox_profile_sha256, resultSha256: row.result_sha256, evidence };
   }
 
@@ -7314,48 +7443,118 @@ export class AgatStore {
       envelope.workspaceCallId = callId;
       envelope.workspaceProfile = profile.profileSha256;
     }
-    const blob = encryptCredential(envelope, this.credentialsKey);
+    const ordinary = envelope.workspaceCallId ? null : encryptCredential(envelope, this.credentialsKey);
     const completed = this.settleMcpExecution(callId, (_active, timestamp) => {
+      if (isManagedStdio(profile)) this.checkMcpExecution(callId, "settle");
+      let blob = ordinary;
+      if (envelope.workspaceCallId) {
+        // Read the trace from the owning run, never from the returned tool data
+        // or the caller's traceparent. The call and stage are already locked.
+        const source = this.db.prepare(`SELECT ${WORKSPACE_COLUMNS}, s.lease_traceparent
+          ${WORKSPACE_ORIGIN} AND c.status = 'executing'`).get(callId) as Row | undefined;
+        const trace = traceparentComponents(typeof source?.lease_traceparent === "string" ? source.lease_traceparent : null);
+        if (!source || !trace || trace.traceId !== source.trace_id) throw new Error("Не подтверждено происхождение проверки Git");
+        blob = encryptCredential({ ...envelope, workspaceOrigin: workspaceOrigin(source) }, this.credentialsKey);
+      }
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
           result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'
         RETURNING run_id, stage_id, node_id, public_name, transport, tool_name, sandbox_profile_sha256, arguments_blob
       `).get(blob, resultSha256, resultBytes, timestamp, timestamp, callId) as Row | undefined;
       if (!row) throw new Error("Активный MCP-вызов не найден");
+      let workspaceEvidenceSha256: string | undefined;
       if (envelope.workspaceCallId) {
         if (row.transport !== "container" || row.tool_name !== "verify" || row.sandbox_profile_sha256 !== envelope.workspaceProfile) {
           throw new Error("Изменился профиль проверки Git");
         }
-        if (!checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey))
-          && (result as {isError?: boolean} | null)?.isError !== true) throw new Error("Нет протокола проверки Git");
+        const receipt = checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey));
+        if (receipt) workspaceEvidenceSha256 = sha256Text(JSON.stringify(receipt));
       }
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
-        `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });
+        `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes,
+          ...(workspaceEvidenceSha256 ? { workspaceProfileSha256: envelope.workspaceProfile, workspaceEvidenceSha256 } : {}) });
     });
     // A late response is an error to the gateway. Throw after committing
     // expiry so subsequent failure handling cannot replace that outcome.
     if (!completed) throw new Error("Активный MCP-вызов не найден");
   }
 
-  failMcpToolCall(callId: string, message: string): void {
+  failMcpToolCall(callId: string, message: string, phase: McpExecutionPhase = "submitted"): void {
     this.settleMcpExecution(callId, (current, timestamp) => {
-      const safe = current.transport === "wasi" || current.transport === "container"
-        ? message.replace(/Bearer\s+[^\s,;]+/gi, "Bearer [redacted]").slice(0, 4_000)
-        : httpToolDiagnostic(message);
+      const isolated = current.transport === "wasi" || current.transport === "container";
+      // Only the gateway's explicit checkpoint can exclude a possible write.
+      // Adapter diagnostics alone never change retry eligibility.
+      const blocked = isolated && phase === "before-submit";
+      const safe = blocked ? isolatedCallText.before
+        : isolated ? sandboxToolDiagnostic(message === isolatedCallText.before ? null : message) : httpToolDiagnostic(message);
       const row = this.db.prepare(`
-        UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
+        UPDATE mcp_tool_calls SET status = ?, error = ?, completed_at = ?, updated_at = ?
         WHERE id = ? AND status = 'executing' RETURNING run_id, stage_id, node_id, public_name
-      `).get(safe, timestamp, timestamp, callId) as Row | undefined;
+      `).get(blocked ? "rejected" : "failed", safe, timestamp, timestamp, callId) as Row | undefined;
       if (!row) return;
+      if (blocked) {
+        this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.execution_blocked",
+          safe, { callId, tool: row.public_name, reason: safe });
+        return;
+      }
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed",
         `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, transport: current.transport, error: safe });
     });
   }
 
+  private cleanupEvent(report: unknown) {
+    const { job, secret, networkPolicy } = sandboxCleanup(report);
+    const uncertain = job === "unconfirmed" || secret === "unconfirmed" ||
+      networkPolicy === "unconfirmed" || networkPolicy === "retained";
+    const status = uncertain ? "review" : secret === "not_submitted" ? "not_started" : "requested";
+    const message = uncertain ? "Требуется проверить очистку ресурсов sandbox"
+      : status === "not_started" ? "Создание ресурсов sandbox не начато" : "Запросы на удаление ресурсов sandbox приняты";
+    return { message, data: { status, uncertain, job, secret, networkPolicy } as const };
+  }
+
+  recordMcpCatalogCleanup(probe: McpCatalogCleanup, report: SandboxCleanup): void {
+    const { projectId, serverId, probeId, sandboxProfileSha256 } = probe;
+    const { message, data } = this.cleanupEvent(report);
+    this.addEvent(null, null, null, data.uncertain ? "warn" : "info",
+      "mcp.catalog.cleanup", `Проверка каталога STDIO. ${message}`, {
+        projectId, serverId, probeId, sandboxProfileSha256, transport: "container", ...data,
+      });
+  }
+
+  recordMcpSandboxCleanup(callId: string, report: SandboxCleanup): void {
+    this.transaction(() => {
+      // Keep the original run and profile even if the server has since been
+      // disabled, the lease expired or the call was cancelled during cleanup.
+      const row = this.db.prepare(`
+        SELECT run_id, stage_id, node_id, transport, sandbox_profile_sha256 FROM mcp_tool_calls
+        WHERE id = ? AND transport IN ('container', 'wasi')
+      `).get(callId) as Row | undefined;
+      if (!row) return;
+      const { message, data } = this.cleanupEvent(report);
+      this.withMcpEventNode(String(row.node_id), node => this.addEvent(
+        String(row.run_id), String(row.stage_id), node, data.uncertain ? "warn" : "info", "mcp.sandbox.cleanup", message, {
+          callId, transport: row.transport, sandboxProfileSha256: row.sandbox_profile_sha256,
+          ...data,
+        },
+      ));
+    });
+  }
+
   assertMcpToolCallExecutable(callId: string, phase: McpExecutionPhase = "before-submit"): void {
+    this.checkMcpExecution(callId, phase);
+  }
+
+  private checkMcpExecution(callId: string, phase: McpExecutionPhase | "settle"): void {
     const row = this.db.prepare("SELECT * FROM mcp_tool_calls WHERE id = ? AND status = 'executing'")
       .get(callId) as Row | undefined;
     if (!row) throw new Error("MCP-вызов больше не разрешён к выполнению");
+    // The last poll can precede a refresh on a different replica. Lock the
+    // server after the stage and call, then re-read the current grant.
+    if (phase === "settle" && this.db.dialect === "postgresql") {
+      const locked = this.db.prepare("SELECT id FROM mcp_servers WHERE id = ? AND project_id = ? FOR SHARE")
+        .get(String(row.server_id), String(row.project_id));
+      if (!locked) throw new Error(isolatedCallText.revoked);
+    }
     let current: ReturnType<AgatStore["currentMcpLeaseTool"]>;
     try {
       current = this.currentMcpLeaseTool(String(row.node_id), String(row.lease_id), String(row.public_name));
@@ -7386,6 +7585,11 @@ export class AgatStore {
         : approvalCount < requiredNow
           ? `Актуальная policy требует approvals ${approvalCount}/${requiredNow}`
           : null;
+    if (phase === "settle") {
+      // settleMcpExecution rechecks both deadlines after writing the audit event.
+      if (reason || !resolved || row.server_id !== resolved.server.id) throw new Error(isolatedCallText.revoked);
+      return;
+    }
     // Catalog and policy reads can outlive the lease or a concurrent cancellation.
     const live = this.db.prepare(`
       SELECT c.expires_at, s.lease_expires_at AS lease_end
@@ -7401,7 +7605,7 @@ export class AgatStore {
     if (phase === "submitted") {
       // A failed observation of an already submitted job must stay in
       // reconciliation and block automatic retries of possible writes.
-      const message = "После отправки задания MCP доступ отозван. Результат выполнения неизвестен.";
+      const message = isolatedCallText.revoked;
       this.failMcpToolCall(callId, message);
       throw new Error(message);
     }
@@ -16793,7 +16997,8 @@ export class AgatStore {
     });
   }
 
-  failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit): { retrying: boolean; processInstanceId: string | null } {
+  failLease(nodeId: string, leaseId: string, errorMessage: string, contextLimit?: ContextLimit,
+    modelFailure?: "budget"): { retrying: boolean; processInstanceId: string | null } {
     let failedRunId: string | null = null;
     const settle = () => {
       const stage = this.db
@@ -16869,7 +17074,9 @@ export class AgatStore {
         retrying ? "stage.retrying" : "stage.failed",
         errorMessage.slice(0, 4_000),
         { attempt: stage.attempt, maxAttempts: stage.max_attempts, sideEffectGuard, ...(interruptedAssignment && {interruptedAssignment}),
-          ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}), ...(contextLimit && { contextLimit }) },
+          ...(teamExpired && {teamExpired}), ...(problem && {reason: problem}), ...(contextLimit && { contextLimit }),
+          ...(nodeId === EXECUTOR && !retrying && !contextLimit && !problem && !sideEffectGuard &&
+            !interruptedAssignment && modelFailure === "budget" && { modelFailure }) },
       );
       const parentLink = processInstance ? this.db.prepare(`
         SELECT parent_instance_id FROM process_subprocess_links WHERE child_instance_id = ?
@@ -17074,14 +17281,8 @@ export class AgatStore {
       .all(project) as Row[];
     const inspect = this.queueInspector(project, workerRows, schedulerMode);
     const runs = runRows.map((run) => this.runDto(run, inspect, false));
-    const events = this.overviewRows(`
-      SELECT e.* FROM events e
-      LEFT JOIN runs r ON r.id = e.run_id
-      WHERE e.project_id IN ('global', ?)
-      ORDER BY e.id DESC LIMIT 80
-    `, [project])
-      .reverse()
-      .map((row) => this.eventDto(row));
+    const eventQuery = projectEventQuery(this.stateStoreDriver === "postgresql", project);
+    const events = this.eventDtos(this.overviewRows(eventQuery.sql, eventQuery.params).reverse());
     // The inbox may include runs outside the overview window. Read just the
     // saved agent name so large prompts stay out of the approval query.
     const savedAgentName = this.stateStoreDriver === "postgresql"
@@ -17394,7 +17595,60 @@ export class AgatStore {
     return {actions, nextBefore: rows.length > actions.length ? actions.at(-1)!.stageId : null};
   }
 
+  private mcpActionCleanup(runId: string, project: string, page: Row[]) {
+    const targets = new Map(page.filter(row => row.transport === "wasi" || row.transport === "container")
+      .map(row => [String(row.id), row]));
+    const reports = new Map<string, "pending" | "missing" | "review" | "not_started" | "requested">();
+    if (!targets.size) return reports;
+    // Expand top-level keys in the original JSON, including duplicate callId
+    // keys. Each ID on the page gets at most one small record over the bridge.
+    const pg = this.db.dialect === "postgresql";
+    const fields = pg
+      ? `json_each_text(CASE WHEN pg_input_is_valid(e.data_json, 'jsonb') AND e.data_json IS JSON OBJECT
+          THEN e.data_json::json ELSE '{}'::json END)`
+      : `json_each(CASE WHEN json_valid(e.data_json) THEN e.data_json ELSE '{}' END)`;
+    const size = pg ? "octet_length(e.data_json)" : "length(CAST(e.data_json AS BLOB))";
+    const selected = [...targets.values()];
+    const audit = this.db.prepare(`
+      WITH wanted(call_id, stage_id) AS (VALUES ${selected.map(() => "(?, ?)").join(", ")})
+      SELECT w.call_id, COUNT(*) AS observations,
+             MAX(CASE WHEN ${size} <= 4096 THEN e.data_json END) AS payload
+      FROM events e
+      JOIN ${fields} f ON f.key = 'callId'
+      JOIN wanted w ON w.call_id = f.value AND w.stage_id = e.stage_id
+      WHERE e.run_id = ? AND e.project_id = ? AND e.type = 'mcp.sandbox.cleanup'
+      GROUP BY w.call_id
+    `).all(...selected.flatMap(row => [String(row.id), String(row.stage_id)]), runId, project);
+    for (const event of audit) {
+      const id = String(event.call_id);
+      const call = targets.get(id);
+      if (!call) continue;
+      reports.set(id, "review");
+      if (Number(event.observations) !== 1 || typeof event.payload !== "string") continue;
+      let data: Record<string, unknown>;
+      try { data = parseStrictJsonText(event.payload) as Record<string, unknown>; }
+      catch { continue; }
+      if (data?.callId !== id) continue;
+      const checked = this.cleanupEvent(data).data;
+      const consistent = !checked.uncertain &&
+        typeof call.sandbox_profile_sha256 === "string" && /^[0-9a-f]{64}$/.test(call.sandbox_profile_sha256) &&
+        call.transport === data.transport && call.sandbox_profile_sha256 === data.sandboxProfileSha256 &&
+        (call.status !== "completed" || checked.job === "stopped") &&
+        checked.status === data.status && data.uncertain === false;
+      if (consistent) reports.set(id, checked.status);
+    }
+    for (const [id, call] of targets) {
+      if (!reports.has(id)) reports.set(id, call.status === "executing" ? "pending" : "missing");
+    }
+    return reports;
+  }
+
   listRunMcpActions(runId: string, projectId: string, before?: string) {
+    const read = () => this.readMcpActions(runId, projectId, before);
+    return this.transactionDepth ? read() : this.readSnapshot("MCP action history", read);
+  }
+
+  private readMcpActions(runId: string, projectId: string, before?: string) {
     const project = normalizeProjectId(projectId);
     const run = this.db.prepare(`
       SELECT 1 FROM runs r WHERE r.id = ? AND r.project_id = ?
@@ -17405,19 +17659,26 @@ export class AgatStore {
     // A rejected preflight can have a started_at even though the gateway never sent the request.
     const attempted = `project_id = ? AND run_id = ? AND risk <> 'read' AND started_at IS NOT NULL
       AND status IN ('executing', 'completed', 'failed', 'expired')`;
+    // A missing stage or one from another run makes the page unreliable.
+    // Refuse the page rather than hiding an attempted external write.
+    const owned = "EXISTS (SELECT 1 FROM stages s WHERE s.id = mcp_tool_calls.stage_id AND s.run_id = mcp_tool_calls.run_id)";
     const cursor = before === undefined ? null : this.db.prepare(`
-      SELECT started_at FROM mcp_tool_calls WHERE ${attempted} AND id = ?
+      SELECT started_at FROM mcp_tool_calls WHERE ${attempted} AND id = ? AND ${owned}
     `).get(project, runId, before);
     if (before !== undefined && !cursor) return null;
     const rows = this.db.prepare(`
-      SELECT id, stage_id, public_name, status, started_at FROM mcp_tool_calls
+      SELECT id, stage_id, public_name, status, started_at, transport, sandbox_profile_sha256,
+             CASE WHEN ${owned} THEN 1 ELSE 0 END AS stage_owned FROM mcp_tool_calls
       WHERE ${attempted} ${cursor ? "AND (started_at, id) < (?, ?)" : ""}
       ORDER BY started_at DESC, id DESC LIMIT 21
     `).all(project, runId, ...(cursor ? [String(cursor.started_at), before!] : [])) as Row[];
+    if (rows.some(row => Number(row.stage_owned) !== 1)) return null;
     const page = rows.slice(0, 20);
     const receipts = this.actionReceipts("mcp", runId, project, page.map(row => String(row.id)));
+    const cleanup = this.mcpActionCleanup(runId, project, page);
     const actions = page.map(row => ({
       callId: String(row.id),
+      ...(cleanup.has(String(row.id)) && { sandboxCleanup: cleanup.get(String(row.id))! }),
       receipt: receipts.get(String(row.id))?.receipt ?? null,
       stageId: String(row.stage_id),
       publicName: String(row.public_name),
@@ -17432,10 +17693,13 @@ export class AgatStore {
     const project = normalizeProjectId(projectId);
     const run = this.db.prepare(`${RUN_SELECT} FROM runs WHERE id = ? AND project_id = ?`).get(runId, project) as Row | undefined;
     if (!run) return null;
-    const eventRows = this.overviewRows("SELECT * FROM events WHERE run_id = ? ORDER BY id ASC LIMIT 10001", [runId]);
+    const eventRows = this.overviewRows(`
+      SELECT e.* FROM events e WHERE e.run_id = ? AND e.project_id = ? AND ${EVENT_STAGE_SCOPE}
+      ORDER BY e.id ASC LIMIT 10001
+    `, [runId, project]);
     const truncated = eventRows.length > 10_000;
-    const events = eventRows.slice(0, 10_000).map((row) => this.eventDto(row));
-    const artifacts = this.listRunArtifacts(runId);
+    const events = this.eventDtos(eventRows.slice(0, 10_000));
+    const artifacts = this.listRunArtifacts(runId, project);
     const goldenEvaluation = this.goldenEvaluationForRun(runId, project);
     const decisionStageRows = this.db.prepare("SELECT id, status, attempt, lease_id, lease_expires_at, activity_json FROM stages WHERE run_id = ? ORDER BY position")
       .all(runId) as Row[];
@@ -17822,27 +18086,36 @@ export class AgatStore {
     };
   }
 
-  listRunArtifacts(runId: string): Array<Record<string, unknown>> {
-    return (this.db
-      .prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.join(", ")} FROM artifacts WHERE run_id = ? ORDER BY created_at ASC, name ASC`)
-      .all(runId) as Row[]).map((row) => this.artifactDto(row));
+  listRunArtifacts(runId: string, projectId?: string): Array<Record<string, unknown>> {
+    const params = projectId === undefined ? [runId] : [runId, normalizeProjectId(projectId)];
+    const rows = this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT} ${artifactOwnership(this.stateStoreDriver).files}
+      WHERE a.run_id = ? ${projectId === undefined ? "" : "AND r.project_id = ?"}
+      ORDER BY a.created_at ASC, a.name ASC`).all(...params) as Row[];
+    return rows.map(row => this.artifactDto(row));
   }
 
   getRunArtifacts(runId: string, projectId = "default") {
-    if (!this.db.prepare("SELECT id FROM runs WHERE id = ? AND project_id = ?").get(runId, normalizeProjectId(projectId))) return null;
-    return { artifacts: this.listRunArtifacts(runId) };
+    const project = normalizeProjectId(projectId);
+    if (!this.db.prepare("SELECT id FROM runs WHERE id = ? AND project_id = ?").get(runId, project)) return null;
+    return { artifacts: this.listRunArtifacts(runId, project) };
   }
 
   private legacyBusinessReportReceipt(row: Row): Record<string, unknown> | null {
     if (row.kind !== "process_artifact" || !String(row.media_type).startsWith("text/markdown") || !row.stage_id || row.source_artifact_id) return null;
     const stage = this.db.prepare(`SELECT s.output, s.process_node_id, pi.graph_json FROM stages s
-      JOIN process_instances pi ON pi.run_id = s.run_id WHERE s.id = ? AND s.run_id = ? AND s.stage_kind = 'artifact' AND s.status = 'completed'`)
-      .get(String(row.stage_id), String(row.run_id)) as Row | undefined;
+      JOIN process_instances pi ON pi.run_id = s.run_id
+      JOIN runs r ON r.id = s.run_id AND r.project_id = ?
+      WHERE s.id = ? AND s.run_id = ? AND s.stage_kind = 'artifact' AND s.status = 'completed'`)
+      .get(String(row.project_id), String(row.stage_id), String(row.run_id)) as Row | undefined;
     if (!stage || sha256Text(String(stage.output)) !== row.sha256) return null;
     const graph = parseJson<ProcessGraph>(stage.graph_json, { nodes: [], edges: [] });
     if (!graph.nodes.some(node => node.id === stage.process_node_id && node.type === "artifact" && node.config.reportFormat === "business-report-markdown.v1")) return null;
-    const candidates = (this.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND type = 'business.report.rendered' ORDER BY id LIMIT 201")
-      .all(String(row.run_id)) as Row[]);
+    const candidates = (this.db.prepare(`
+      SELECT e.data_json FROM events e
+      WHERE e.run_id = ? AND e.project_id = ? AND e.type = 'business.report.rendered'
+        AND (e.stage_id IS NULL OR e.stage_id = ?)
+      ORDER BY e.id LIMIT 201
+    `).all(String(row.run_id), String(row.project_id), String(row.stage_id)) as Row[]);
     if (candidates.length > 200) return null;
     const receipts = candidates.map(event => parseJson<Record<string, unknown>>(event.data_json, {})).filter(receipt => this.validBusinessReportReceipt(receipt, row));
     return receipts.length && new Set(receipts.map(receipt => receipt.inputSha256)).size === 1 ? receipts[0]! : null;
@@ -17855,9 +18128,9 @@ export class AgatStore {
   }
 
   private businessReportArtifactSource(artifactId: string, projectId: string, lock = false): Row | undefined {
-    const row = this.db.prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")}, r.status AS run_status, r.artifact_path
-      FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE a.id = ? AND r.project_id = ? AND a.project_id = ?
-      ${lock && this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF a" : ""}`).get(artifactId, projectId, projectId) as Row | undefined;
+    const row = this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT}, r.status AS run_status, r.artifact_path
+      ${artifactOwnership(this.stateStoreDriver).reports} WHERE a.id = ? AND r.project_id = ?
+      ${lock && this.stateStoreDriver === "postgresql" ? "FOR UPDATE OF a" : ""}`).get(artifactId, projectId) as Row | undefined;
     if (!row) return undefined;
     if (row.run_status !== "completed" || row.storage_state !== "ready" || row.deleted_at || row.kind !== "process_artifact" || !row.stage_id) {
       throw new BusinessReportOfficeError("report_not_ready", "Действие доступно для сохранённого проверенного отчёта завершённого запуска", 409);
@@ -17876,8 +18149,8 @@ export class AgatStore {
 
   getBusinessReportDecisions(artifactId: string, projectId = "default", beforeRevision: number | null = null) {
     const project = this.requireProject(projectId);
-    const source = this.db.prepare(`SELECT a.sha256, a.storage_state, a.deleted_at FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.id = ? AND a.project_id = ? AND r.project_id = ?`).get(artifactId, project, project) as Row | undefined;
+    const source = this.db.prepare(`SELECT a.sha256, a.storage_state, a.deleted_at ${artifactOwnership(this.stateStoreDriver).reports}
+      WHERE a.id = ? AND r.project_id = ?`).get(artifactId, project) as Row | undefined;
     if (!source) return null;
     if (beforeRevision !== null && (!Number.isInteger(beforeRevision) || beforeRevision < 1 || beforeRevision > BUSINESS_REPORT_DECISION_LIMIT + 1)) {
       throw new BusinessReportDecisionError("invalid_cursor", "Некорректная ревизия истории");
@@ -17902,8 +18175,9 @@ export class AgatStore {
   getBusinessReportReworkTask(taskId: string, projectId = "default") {
     const project = this.requireProject(projectId);
     const row = this.db.prepare(`SELECT d.*, t.id AS task_id, a.storage_state, a.deleted_at, a.sha256 AS current_sha256
-      FROM business_report_rework_tasks t JOIN business_report_decisions d ON d.id = t.decision_id
-      JOIN artifacts a ON a.id = d.artifact_id JOIN runs r ON r.id = d.run_id
+      ${artifactOwnership(this.stateStoreDriver).reports}
+      JOIN business_report_decisions d ON d.artifact_id = a.id AND d.run_id = a.run_id AND d.artifact_sha256 = a.sha256
+      JOIN business_report_rework_tasks t ON d.id = t.decision_id
       WHERE t.id = ? AND t.project_id = ? AND d.project_id = ? AND r.project_id = ?`)
       .get(taskId, project, project, project) as Row | undefined;
     if (!row) return null;
@@ -17928,6 +18202,8 @@ export class AgatStore {
         if (prior.artifact_id !== artifactId || prior.request_sha256 !== input.requestSha256) {
           throw new BusinessReportDecisionError("idempotency_conflict", "Этот request ID уже использован для другого решения", 409);
         }
+        if (!this.db.prepare(`SELECT 1 ${artifactOwnership(this.stateStoreDriver).reports}
+          WHERE a.id = ? AND r.project_id = ?`).get(artifactId, project)) return null;
         return { decision: this.businessReportDecisionDto(prior), reworkTask: prior.rework_task_id ? this.getBusinessReportReworkTask(String(prior.rework_task_id), project) : null, created: false };
       }
       return null;
@@ -18127,9 +18403,16 @@ export class AgatStore {
     if (!source) return null;
     if (source.sha256 !== input.expectedSha256) throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился. Обновите список артефактов", 409);
     const exportKey = sha256Text(JSON.stringify({ artifactId, sha256: source.sha256, format, origin, renderer: BUSINESS_REPORT_OFFICE_RENDERER_SHA256 }));
-    const cached = () => this.db.prepare(`SELECT ${ARTIFACT_METADATA_FIELDS.join(", ")} FROM artifacts WHERE export_key = ? AND project_id = ?`).get(exportKey, project) as Row | undefined;
+    // A mismatched row still occupies the unique export key. Return an
+    // unavailable result instead of rendering or uploading a duplicate.
+    const cached = () => this.db.prepare(`SELECT ${ARTIFACT_METADATA_SELECT} FROM artifacts occupied
+      LEFT JOIN artifacts a ON a.id = occupied.id AND a.project_id = ?
+      WHERE occupied.export_key = ?`).get(project, exportKey) as Row | undefined;
     const available = (row: Row) => {
-      if (row.storage_state !== "ready" || row.deleted_at || !this.getArtifactDownload(String(row.id), project)) throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+      if (row.source_artifact_id !== source.id || row.run_id !== source.run_id || row.stage_id !== source.stage_id
+        || row.storage_state !== "ready" || row.deleted_at || !this.getArtifactDownload(String(row.id), project)) {
+        throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+      }
       return { artifact: this.artifactDto(row), created: false };
     };
     const existing = cached(); if (existing) return available(existing);
@@ -18140,7 +18423,9 @@ export class AgatStore {
     const rendered = await renderBusinessReportOffice({ format, markdown, canonicalSha256: input.expectedSha256, canonicalArtifactId: artifactId, origin, createdAt: String(source.created_at) });
     return this.transaction(() => {
       const current = this.businessReportArtifactSource(artifactId, project, true);
-      if (!current || current.sha256 !== input.expectedSha256) throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился во время экспорта", 409);
+      if (!current || current.sha256 !== input.expectedSha256 || current.run_id !== source.run_id || current.stage_id !== source.stage_id) {
+        throw new BusinessReportOfficeError("source_changed", "Исходный отчёт изменился во время экспорта", 409);
+      }
       const prior = cached(); if (prior) return available(prior);
       // Preserve an exact historical receipt recovered from the original stage and audit event.
       this.db.prepare("UPDATE artifacts SET rendering_json = ? WHERE id = ? AND rendering_json IS NULL").run(String(current.rendering_json), artifactId);
@@ -18165,7 +18450,7 @@ export class AgatStore {
     const size = Number(row.size_bytes);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Некорректный размер артефакта");
     const read = this.db.prepare(`
-      SELECT substr(a.content_blob, ?, ?) AS chunk FROM artifacts a JOIN runs r ON r.id = a.run_id
+      SELECT substr(a.content_blob, ?, ?) AS chunk ${artifactOwnership(this.stateStoreDriver).files}
       WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 'postgresql'
         AND a.storage_state = 'ready' AND a.sha256 = ? AND a.size_bytes = ?
     `);
@@ -18184,11 +18469,12 @@ export class AgatStore {
 
   getArtifactDownload(artifactId: string, projectId = "default"): { artifact: Record<string, unknown>; filePath: string } | null {
     const row = this.db.prepare(`
-      SELECT ${ARTIFACT_METADATA_FIELDS.map(field => `a.${field}`).join(", ")},
+      SELECT ${ARTIFACT_METADATA_SELECT},
              a.object_bucket, a.object_key, a.object_version_id, r.project_id AS run_project_id
-      FROM artifacts a JOIN runs r ON r.id = a.run_id
+      ${artifactOwnership(this.stateStoreDriver).files}
       WHERE a.id = ? AND r.project_id = ?
-    `).get(artifactId, normalizeProjectId(projectId)) as Row | undefined;
+        AND (a.storage_backend <> 's3' OR ${this.artifactStoreDriver === "s3" ? `(${S3_ARTIFACT_IDENTITY})` : "FALSE"})
+    `).get(artifactId, normalizeProjectId(projectId), ...(this.artifactStoreDriver === "s3" ? this.artifactObjectScope() : [])) as Row | undefined;
     if (!row || row.storage_state !== "ready") return null;
     const storageBackend = String(row.storage_backend ?? "filesystem");
     if (!(["filesystem", "postgresql", "s3"] as const).includes(storageBackend as "filesystem" | "postgresql" | "s3")) {
@@ -18267,6 +18553,23 @@ export class AgatStore {
     return { artifact: this.artifactDto(row), filePath: candidate };
   }
 
+  private verifyArtifactLock(actual: ArtifactObjectMetadata, expected: {
+    key: string; sizeBytes: number; sha256: string; versionId?: string; retentionUntil: string; legalHold: boolean;
+  }): void {
+    if (this.artifactObjectLockMode === "none") return;
+    const until = Date.parse(actual.retentionUntil ?? "");
+    if (actual.key !== expected.key || actual.sha256 !== expected.sha256 || actual.sizeBytes !== expected.sizeBytes
+      || !actual.versionId || (expected.versionId !== undefined && actual.versionId !== expected.versionId)
+      || actual.objectLockMode !== this.artifactObjectLockMode || actual.legalHold !== expected.legalHold
+      || !Number.isFinite(until) || until < Date.parse(expected.retentionUntil)) {
+      throw new Error("S3 Object Lock не подтвердил версию и условия хранения файла");
+    }
+  }
+
+  private artifactObjectScope(): [string, string, number] {
+    return [this.artifactObjectBucket, this.artifactObjectPrefix, this.artifactRequireVersioning ? 1 : 0];
+  }
+
   setArtifactRetention(
     artifactId: string,
     projectId: string,
@@ -18281,27 +18584,27 @@ export class AgatStore {
       throw new Error("Artifact retentionUntil должен быть будущим ISO timestamp");
     }
     const normalizedRetention = retentionTimestamp.toISOString();
-    const row = this.db.prepare(`
-      SELECT a.* FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 's3' AND a.storage_state = 'ready'
-    `).get(artifactId, normalizedProject) as Row | undefined;
-    if (!row) throw new Error("Активный S3 artifact не найден");
-    if (!this.artifactObjectStore || row.object_bucket !== this.artifactObjectBucket || typeof row.object_key !== "string") {
-      throw new Error("S3 Artifact Store или object metadata недоступны");
-    }
-    if (this.artifactObjectLockMode !== "none") {
-      const protectedObject = this.artifactObjectStore.setProtection(
-        row.object_key,
-        typeof row.object_version_id === "string" ? row.object_version_id : null,
-        normalizedRetention,
-        legalHold,
-      );
-      if (!protectedObject.retentionUntil || Date.parse(protectedObject.retentionUntil) < retentionTimestamp.getTime()
-        || protectedObject.legalHold !== legalHold) {
-        throw new Error("S3 Object Lock не подтвердил retention/legal hold");
+    const objectStore = this.artifactObjectStore;
+    if (this.artifactStoreDriver !== "s3" || !objectStore) throw new Error("S3 Artifact Store не настроен");
+    return this.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT ${ARTIFACT_METADATA_SELECT}, a.object_key, a.object_version_id
+        ${artifactOwnership(this.stateStoreDriver).files}
+        WHERE a.id = ? AND r.project_id = ? AND a.storage_backend = 's3' AND a.storage_state = 'ready'
+          AND ${S3_ARTIFACT_IDENTITY}
+        FOR UPDATE OF a
+      `).get(artifactId, normalizedProject, ...this.artifactObjectScope()) as Row | undefined;
+      if (!row) throw new Error("Активный S3 artifact не найден");
+      if (retentionTimestamp.getTime() <= Date.now()) throw new Error("Artifact retentionUntil должен быть в будущем");
+      if (this.artifactObjectLockMode !== "none") {
+        if (typeof row.object_version_id !== "string" || !row.object_version_id) throw new Error("Нет версии объекта S3");
+        const key = String(row.object_key);
+        const protectedObject = objectStore.setProtection(key, row.object_version_id, normalizedRetention, legalHold);
+        this.verifyArtifactLock(protectedObject, {
+          key, versionId: row.object_version_id, sizeBytes: Number(row.size_bytes), sha256: String(row.sha256),
+          retentionUntil: normalizedRetention, legalHold,
+        });
       }
-    }
-    this.transaction(() => {
       const updated = this.db.prepare(`
         UPDATE artifacts SET retention_until = ?, legal_hold = ?, last_storage_error = NULL
         WHERE id = ? AND storage_state = 'ready'
@@ -18315,8 +18618,8 @@ export class AgatStore {
         actor: normalizedActor,
         protection: this.artifactObjectLockMode === "none" ? "application" : "s3_object_lock",
       });
+      return this.artifactDto({ ...row, retention_until: normalizedRetention, legal_hold: legalHold ? 1 : 0 });
     });
-    return this.artifactDto(this.db.prepare("SELECT * FROM artifacts WHERE id = ?").get(artifactId) as Row);
   }
 
   inspectArtifactBucket(): Record<string, unknown> {
@@ -18335,41 +18638,62 @@ export class AgatStore {
   migratePostgresArtifactsToS3(limit = 20): { selected: number; migrated: number; bytes: number } {
     if (this.artifactStoreDriver !== "s3" || !this.artifactObjectStore) throw new Error("S3 Artifact Store не настроен");
     const boundedLimit = clampInteger(limit, 1, 200, 20);
+    const objectStore = this.artifactObjectStore;
+    const eligible = `${artifactOwnership(this.stateStoreDriver).files}
+      WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL`;
+    // A zero-sized batch means completion only if no ready PostgreSQL
+    // payload remains. Use one snapshot even during concurrent repairs.
     const rows = this.db.prepare(`
-      SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
-             r.project_id, r.residency_domain FROM artifacts a
-      JOIN runs r ON r.id = a.run_id
-      WHERE a.storage_backend = 'postgresql' AND a.storage_state = 'ready' AND a.content_blob IS NOT NULL
-      ORDER BY a.created_at, a.id LIMIT ?
+      WITH batch AS MATERIALIZED (
+        SELECT a.id, a.created_at ${eligible} ORDER BY a.created_at, a.id LIMIT ?
+      )
+      SELECT id, created_at FROM batch
+      UNION ALL
+      SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM batch)
+        AND EXISTS (SELECT 1 FROM artifacts WHERE storage_backend = 'postgresql' AND storage_state = 'ready')
+      ORDER BY created_at, id
     `).all(boundedLimit) as Row[];
+    if (rows[0]?.id === null) {
+      throw new Error("Перенос в S3 не завершён. Проверьте связи и содержимое оставшихся файлов PostgreSQL");
+    }
     let migrated = 0;
     let bytes = 0;
-    for (const row of rows) {
-      const payload = this.postgresArtifactPayload(row, String(row.project_id));
-      const sha256 = String(row.sha256);
-      if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
-        throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);
-      }
-      const objectKey = artifactObjectKey(
-        this.artifactObjectPrefix,
-        String(row.residency_domain),
-        sha256Text(String(row.project_id)),
-        String(row.id),
-        sha256,
-      );
-      const originalExpiry = Date.parse(String(row.created_at)) + this.artifactRetentionDays * 86_400_000;
-      const retentionUntil = new Date(originalExpiry > Date.now()
-        ? originalExpiry
-        : Date.now() + this.artifactRetentionDays * 86_400_000).toISOString();
-      const stored = this.artifactObjectStore.put({
-        key: objectKey,
-        body: payload,
-        mediaType: String(row.media_type),
-        sha256,
-        projectHash: sha256Text(String(row.project_id)),
-        ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
-      });
+    // Keep one lock per transfer. Another replica may already have completed
+    // the copy or corrected a legacy record after we selected the batch.
+    for (const candidate of rows) {
       this.transaction(() => {
+        const row = this.db.prepare(`
+          SELECT a.id, a.run_id, a.stage_id, a.sha256, a.size_bytes, a.created_at, a.media_type,
+                 r.project_id, r.residency_domain ${eligible} AND a.id = ?
+          FOR UPDATE OF a
+        `).get(String(candidate.id)) as Row | undefined;
+        if (!row) return;
+        const payload = this.postgresArtifactPayload(row, String(row.project_id));
+        const sha256 = String(row.sha256);
+        if (payload.byteLength !== Number(row.size_bytes) || createHash("sha256").update(payload).digest("hex") !== sha256) {
+          throw new Error(`Artifact ${row.id} не прошёл hash/size reconciliation`);
+        }
+        const objectKey = artifactObjectKey(
+          this.artifactObjectPrefix,
+          String(row.residency_domain),
+          sha256Text(String(row.project_id)),
+          String(row.id),
+          sha256,
+        );
+        const originalExpiry = Date.parse(String(row.created_at)) + this.artifactRetentionDays * 86_400_000;
+        const retentionUntil = new Date(originalExpiry > Date.now()
+          ? originalExpiry
+          : Date.now() + this.artifactRetentionDays * 86_400_000).toISOString();
+        const stored = objectStore.put({
+          key: objectKey,
+          body: payload,
+          mediaType: String(row.media_type),
+          sha256,
+          projectHash: sha256Text(String(row.project_id)),
+          ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil, extendExistingRetention: true }),
+        });
+        if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии перенесённого объекта S3");
+        this.verifyArtifactLock(stored, { key: objectKey, sizeBytes: payload.byteLength, sha256, retentionUntil, legalHold: false });
         const updated = this.db.prepare(`
           UPDATE artifacts SET
             storage_backend = 's3', object_bucket = ?, object_key = ?, object_version_id = ?,
@@ -18388,9 +18712,9 @@ export class AgatStore {
           sizeBytes: payload.byteLength,
           retentionUntil,
         });
+        migrated += 1;
+        bytes += payload.byteLength;
       });
-      migrated += 1;
-      bytes += payload.byteLength;
     }
     return { selected: rows.length, migrated, bytes };
   }
@@ -18475,16 +18799,19 @@ export class AgatStore {
       return { staged: 0, delivered: 0, retried: 0, dead: 0 };
     }
     const boundedLimit = clampInteger(limit, 1, 500, 50);
-    const timestamp = nowIso();
-    const candidates = this.db.prepare(`
-      SELECT a.id, a.object_bucket, a.object_key, a.object_version_id, r.project_id
-      FROM artifacts a JOIN runs r ON r.id = a.run_id
-      WHERE a.storage_backend = 's3' AND a.storage_state = 'ready'
-        AND a.legal_hold = 0 AND a.retention_until IS NOT NULL AND a.retention_until <= ?
-      ORDER BY a.retention_until, a.id LIMIT ?
-    `).all(timestamp, boundedLimit) as Row[];
+    const timestamp = new Date(databaseTimeMs(this.db)).toISOString();
     let staged = 0;
     this.transaction(() => {
+      const candidates = this.db.prepare(`
+        SELECT a.id, a.object_bucket, a.object_key, a.object_version_id, r.project_id
+        ${artifactOwnership(this.stateStoreDriver).files}
+        WHERE a.storage_backend = 's3' AND a.storage_state = 'ready' AND ${S3_ARTIFACT_IDENTITY}
+          AND r.residency_domain = ? AND a.legal_hold = 0 AND a.deleted_at IS NULL
+          AND a.retention_until IS NOT NULL AND a.retention_until <= ?
+          AND NOT EXISTS (SELECT 1 FROM artifact_storage_outbox existing
+            WHERE existing.dedupe_key = a.id || ':' || COALESCE(a.object_version_id, 'current'))
+        ORDER BY a.retention_until, a.id LIMIT ? FOR UPDATE OF a SKIP LOCKED
+      `).all(...this.artifactObjectScope(), this.residencyDomain, timestamp, boundedLimit) as Row[];
       for (const candidate of candidates) {
         if (typeof candidate.object_bucket !== "string" || typeof candidate.object_key !== "string") continue;
         const dedupeKey = `${candidate.id}:${candidate.object_version_id ?? "current"}`;
@@ -18513,86 +18840,17 @@ export class AgatStore {
       }
     });
 
-    const lockExpiresAt = new Date(Date.now() + 60_000).toISOString();
-    const claimed = this.db.prepare(`
-      WITH claim AS (
-        SELECT id FROM artifact_storage_outbox
-        WHERE (status = 'pending' AND available_at <= ?)
-          OR (status = 'delivering' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
-        ORDER BY available_at, created_at
-        FOR UPDATE SKIP LOCKED
-        LIMIT ?
-      )
-      UPDATE artifact_storage_outbox AS outbox SET
-        status = 'delivering', attempts = outbox.attempts + 1,
-        locked_by = ?, lock_expires_at = ?, updated_at = ?
-      FROM claim WHERE outbox.id = claim.id
-      RETURNING outbox.*
-    `).all(timestamp, timestamp, boundedLimit, this.coordinatorInstanceId, lockExpiresAt, timestamp) as Row[];
-    let delivered = 0;
-    let retried = 0;
-    let dead = 0;
-    for (const item of claimed) {
-      try {
-        if (item.operation !== "delete" || item.object_bucket !== this.artifactObjectBucket || typeof item.object_key !== "string") {
-          throw new Error("Artifact outbox command не соответствует configured S3 bucket");
-        }
-        this.artifactObjectStore.delete(
-          item.object_key,
-          typeof item.object_version_id === "string" ? item.object_version_id : null,
-        );
-        const completedAt = nowIso();
-        this.transaction(() => {
-          const completed = this.db.prepare(`
-            UPDATE artifact_storage_outbox SET
-              status = 'delivered', delivered_at = ?, locked_by = NULL,
-              lock_expires_at = NULL, last_error = NULL, updated_at = ?
-            WHERE id = ? AND status = 'delivering' AND locked_by = ?
-          `).run(completedAt, completedAt, String(item.id), this.coordinatorInstanceId);
-          if (Number(completed.changes) !== 1) {
-            throw new Error(`Artifact outbox ${item.id} lease потерян после object delete`);
-          }
-          if (typeof item.artifact_id === "string") {
-            const artifact = this.db.prepare("SELECT run_id, stage_id FROM artifacts WHERE id = ?")
-              .get(item.artifact_id) as Row | undefined;
-            this.db.prepare(`
-              UPDATE artifacts SET storage_state = 'deleted', deleted_at = ?, content_blob = NULL,
-                last_storage_error = NULL
-              WHERE id = ? AND storage_state = 'delete_pending'
-            `).run(completedAt, item.artifact_id);
-            if (artifact) {
-              this.addEvent(String(artifact.run_id), artifact.stage_id == null ? null : String(artifact.stage_id), null, "info", "artifact.deleted", "Истёкший артефакт удалён из object store", {
-                kind: "artifact",
-                artifactId: item.artifact_id,
-                outboxId: item.id,
-              });
-            }
-          }
+    const delivery = deliverArtifactDeletes({
+      db: this.db, store: this.artifactObjectStore, scope: this.artifactObjectScope(),
+      coordinator: this.coordinatorInstanceId, domain: this.residencyDomain,
+      transaction: write => this.transaction(write),
+      deleted: (runId, stageId, artifactId, outboxId) => {
+        this.addEvent(runId, stageId, null, "info", "artifact.deleted", "Истёкший артефакт удалён из object store", {
+          kind: "artifact", artifactId, outboxId,
         });
-        delivered += 1;
-      } catch (error) {
-        const attempts = Number(item.attempts ?? 1);
-        const terminal = attempts >= 10;
-        const failure = (error instanceof Error ? error.message : "S3 delete failed").slice(0, 1_000);
-        const retryAt = new Date(Date.now() + Math.min(3_600, 2 ** Math.min(attempts, 12)) * 1_000).toISOString();
-        this.transaction(() => {
-          this.db.prepare(`
-            UPDATE artifact_storage_outbox SET status = ?, available_at = ?, locked_by = NULL,
-              lock_expires_at = NULL, last_error = ?, updated_at = ?
-            WHERE id = ? AND status = 'delivering' AND locked_by = ?
-          `).run(terminal ? "dead" : "pending", retryAt, failure, nowIso(), String(item.id), this.coordinatorInstanceId);
-          if (terminal && typeof item.artifact_id === "string") {
-            this.db.prepare(`
-              UPDATE artifacts SET storage_state = 'delete_failed', last_storage_error = ?
-              WHERE id = ? AND storage_state = 'delete_pending'
-            `).run(failure, item.artifact_id);
-          }
-        });
-        if (terminal) dead += 1;
-        else retried += 1;
-      }
-    }
-    return { staged, delivered, retried, dead };
+      },
+    }, timestamp, boundedLimit);
+    return { staged, ...delivery };
   }
 
   listApprovalHistory(projectId: string, params: URLSearchParams) {
@@ -18600,16 +18858,16 @@ export class AgatStore {
   }
 
   listEvents(afterId = 0, limit = 200, projectId = "default"): EventRecord[] {
-    return this.overviewRows(`
-      SELECT e.* FROM events e LEFT JOIN runs r ON r.id = e.run_id
-      WHERE e.id > ? AND e.project_id IN ('global', ?)
-      ORDER BY e.id ASC LIMIT ?
-    `, [afterId, normalizeProjectId(projectId), clampInteger(limit, 1, 1_000, 200)]).map(row => this.eventDto(row));
+    const project = normalizeProjectId(projectId);
+    const { sql, params } = projectEventQuery(this.stateStoreDriver === "postgresql", project, {
+      afterId, limit: clampInteger(limit, 1, 1_000, 200),
+    });
+    return this.eventDtos(this.overviewRows(sql, params));
   }
 
   listIdentityAudit(afterId = 0, limit = 200): EventRecord[] {
-    return this.db.prepare("SELECT * FROM events WHERE type LIKE 'identity.%' AND id > ? ORDER BY id LIMIT ?")
-      .all(afterId, clampInteger(limit, 1, 1000, 200)).map(row => this.eventDto(row as Row));
+    return this.eventDtos(this.db.prepare("SELECT * FROM events WHERE type LIKE 'identity.%' AND id > ? ORDER BY id LIMIT ?")
+      .all(afterId, clampInteger(limit, 1, 1000, 200)) as Row[]);
   }
 
   claimAuditExportBatch(limit = 100): Array<Record<string, unknown>> {
@@ -18861,8 +19119,8 @@ export class AgatStore {
       const result = this.db.prepare(`
         UPDATE audit_export_dead_letters SET status = 'resolved', resolved_at = ?, resolved_by = ?,
           resolution_reason_sha256 = ?, retained_until = ?, updated_at = ?
-        WHERE event_id = ? AND status = 'open'
-      `).run(
+        WHERE event_id = ? AND status = 'open' RETURNING project_id
+      `).get(
         timestamp,
         normalizedActor,
         sha256Text(normalizedReason),
@@ -18870,8 +19128,9 @@ export class AgatStore {
         timestamp,
         eventId,
       );
-      if (result.changes !== 1) return false;
+      if (!result) return false;
       this.addEvent(null, null, null, "warn", "siem.dead_letter.resolved", "SIEM dead-letter закрыт оператором", {
+        projectId: String(result.project_id),
         actor: normalizedActor,
         eventId,
         reason: normalizedReason,
@@ -19373,6 +19632,26 @@ export class AgatStore {
     }, this.transactionDepth ? "default" : "read_committed");
   }
 
+  private withMcpEventNode(nodeId: string, record: (node: string | null) => void): void {
+    // Calls keep historical node IDs after managed pool removal.
+    // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
+    // node explicitly, so let the FK arbitrate a concurrent deletion.
+    if (this.stateStoreDriver !== "postgresql") {
+      record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
+      return;
+    }
+    this.db.exec("SAVEPOINT agat_mcp_event");
+    try {
+      record(nodeId);
+    } catch (error) {
+      const failure = error as { code?: string; constraint?: string };
+      if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
+      this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
+      record(null);
+    }
+    this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
+  }
+
   private expireMcpCalls(timestamp: string, locked?: Row): void {
     // A single call has already failed the locked deadline check. Batch
     // maintenance follows lease cleanup and must not race a timely renewal.
@@ -19405,23 +19684,7 @@ export class AgatStore {
             : `MCP-вызов ${String(call.public_name)} истёк и не будет выполнен`,
           { callId: call.id, tool: call.public_name, outcomeUnknown: wasExecuting },
         );
-        // Calls keep historical node IDs after managed pool removal.
-        // SQLite holds the writer lock. A PostgreSQL tenant cannot lock a
-        // node explicitly, so let the FK arbitrate a concurrent deletion.
-        if (this.stateStoreDriver !== "postgresql") {
-          record(this.db.prepare("SELECT id FROM nodes WHERE id = ?").get(nodeId) ? nodeId : null);
-          continue;
-        }
-        this.db.exec("SAVEPOINT agat_mcp_event");
-        try {
-          record(nodeId);
-        } catch (error) {
-          const failure = error as { code?: string; constraint?: string };
-          if (failure?.code !== "23503" || failure.constraint !== "events_node_id_fkey") throw error;
-          this.db.exec("ROLLBACK TO SAVEPOINT agat_mcp_event");
-          record(null);
-        }
-        this.db.exec("RELEASE SAVEPOINT agat_mcp_event");
+        this.withMcpEventNode(nodeId, record);
       }
     }
   }
@@ -21502,6 +21765,7 @@ export class AgatStore {
     let objectVersionId: string | null = null;
     let retentionUntil: string | null = null;
     let local: {file: string; temporary: string} | undefined;
+    let uploadExport: (() => string | null) | undefined;
 
     if (this.artifactStoreDriver === "s3") {
       if (!this.artifactObjectStore) throw new Error("S3 Artifact Store недоступен");
@@ -21513,16 +21777,25 @@ export class AgatStore {
         sha256,
       );
       retentionUntil = new Date(Date.parse(createdAt) + this.artifactRetentionDays * 86_400_000).toISOString();
-      const stored = this.artifactObjectStore.put({
+      const objectStore = this.artifactObjectStore;
+      const until = retentionUntil;
+      const input = {
         key: objectKey,
         body: buffer,
         mediaType,
         sha256,
         projectHash: sha256Text(String(artifactRun.project_id)),
         ...(this.artifactObjectLockMode === "none" ? {} : { retentionUntil }),
-      });
+      };
       objectBucket = this.artifactObjectBucket;
-      objectVersionId = stored.versionId;
+      const upload = () => {
+        const stored = objectStore.put(input);
+        if (this.artifactRequireVersioning && !stored.versionId) throw new Error("Нет версии записанного объекта S3");
+        this.verifyArtifactLock(stored, { key: input.key, sizeBytes: buffer.byteLength, sha256, retentionUntil: until, legalHold: false });
+        return stored.versionId;
+      };
+      if (exportKey === null) objectVersionId = upload();
+      else uploadExport = upload;
       contentBlob = null;
     } else {
       fs.mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });
@@ -21550,7 +21823,9 @@ export class AgatStore {
 
     this.transaction(() => {
       try {
-        if (local) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
+        // The tenant may not see an occupied global export key. Claim its
+        // unique row before publishing a local file or uploading an object.
+        if (local && exportKey === null) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
         const inserted = this.db.prepare(`
             INSERT INTO artifacts(
               id, run_id, stage_id, name, kind, media_type, relative_path,
@@ -21558,6 +21833,7 @@ export class AgatStore {
               object_bucket, object_key, object_version_id, retention_until,
               legal_hold, deleted_at, last_storage_error, project_id, created_at, rendering_json, source_artifact_id, export_key
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, ?)
+            ${exportKey === null ? "" : "ON CONFLICT DO NOTHING"}
           `).run(
             artifactId,
             String(stage.run_id),
@@ -21580,7 +21856,17 @@ export class AgatStore {
             sourceArtifactId,
             exportKey,
           );
-        if (Number(inserted.changes) !== 1) throw new Error("Метаданные артефакта не записаны");
+        if (Number(inserted.changes) !== 1) {
+          if (exportKey !== null) throw new BusinessReportOfficeError("export_unavailable", "Сохранённый экспорт недоступен. Проверьте Artifact Store", 503);
+          throw new Error("Метаданные артефакта не записаны");
+        }
+        if (local && exportKey !== null) publishArtifactFile(this.transactionFiles, artifactId, local.temporary, local.file, buffer, sha256);
+        if (uploadExport && exportKey !== null) {
+          const version = uploadExport();
+          const updated = this.db.prepare(`UPDATE artifacts SET object_version_id = ?
+            WHERE id = ? AND export_key = ? AND storage_backend = 's3'`).run(version, artifactId, exportKey);
+          if (Number(updated.changes) !== 1) throw new Error("Версия объекта экспорта не сохранена");
+        }
         this.addEvent(
           String(stage.run_id),
           stage.id === null || stage.id === undefined ? null : String(stage.id),
@@ -21798,7 +22084,31 @@ export class AgatStore {
     };
   }
 
-  private eventDto(row: Row): EventRecord {
+  private eventDtos(rows: Row[]): EventRecord[] {
+    const records = rows.map(row => row.type === PACK_DECISION ? null : parseJson<Record<string, unknown> | null>(row.data_json, null));
+    // Older failures had no transport. Batch only those lookups and use the
+    // immutable call in the same run, never a mutable server definition.
+    const ids = new Set<string>();
+    for (const [index, row] of rows.entries()) {
+      const data = records[index];
+      if (row.type === "mcp.call.failed" && data?.transport == null && typeof row.run_id === "string"
+        && typeof data?.callId === "string" && /^[0-9a-f-]{36}$/.test(data.callId)) ids.add(data.callId);
+    }
+    const calls = new Map<string, Row>();
+    const unique = [...ids];
+    for (let offset = 0; offset < unique.length; offset += 250) {
+      const batch = unique.slice(offset, offset + 250);
+      const query = `SELECT id, run_id, transport FROM mcp_tool_calls WHERE id IN (${batch.map(() => "?").join(",")})`;
+      for (const call of this.db.prepare(query).all(...batch) as Row[]) calls.set(String(call.id), call);
+    }
+    return rows.map((row, index) => {
+      const data = records[index] ?? null;
+      const call = typeof data?.callId === "string" ? calls.get(data.callId) : undefined;
+      return this.eventDto(row, data, call && call.run_id === row.run_id ? call.transport : undefined);
+    });
+  }
+
+  private eventDto(row: Row, data: Record<string, unknown> | null, linkedTransport?: unknown): EventRecord {
     return {
       id: Number(row.id),
       runId: typeof row.run_id === "string" ? row.run_id : null,
@@ -21809,7 +22119,7 @@ export class AgatStore {
       message: String(row.message),
       // The general feed is also visible to viewers. Requests and actor
       // bindings stay in the internal ledger read by the decision service.
-      data: row.type === PACK_DECISION ? null : mcpEventData(row.type, parseJson<Record<string, unknown> | null>(row.data_json, null)),
+      data: mcpEventData(row.type, data, linkedTransport),
       createdAt: String(row.created_at),
     };
   }
@@ -21851,7 +22161,7 @@ export class AgatStore {
     const initiator = runId ? this.runIdentityGuard?.runAudit(runId) : undefined;
     if (actor || initiator) data = { ...data, ...(actor ? { identityActor: actor } : {}), ...(initiator ? { initiator } : {}) };
     const createdAt = type === PACK_DECISION && typeof data?.decidedAt === "string" ? data.decidedAt : nowIso();
-    let projectId = "global";
+    let projectId: string | undefined;
     if (runId) {
       if (typeof run?.project_id === "string") projectId = run.project_id;
     } else if (typeof data?.projectId === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(data.projectId)) {
@@ -21867,6 +22177,9 @@ export class AgatStore {
       if (typeof credential?.project_id === "string") projectId = credential.project_id;
     }
     if (!runId && type.startsWith("identity.") && !data?.projectId) projectId = "__identity__";
+    // Preserve a resolved owner after deletion of the original object.
+    if (!runId && projectId === "global" && data?.projectId === undefined) data = { ...data, projectId };
+    projectId ??= "global";
     const result = this.db
       .prepare(`
         INSERT INTO events(run_id, stage_id, node_id, level, type, message, data_json, project_id, created_at)

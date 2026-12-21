@@ -109,9 +109,11 @@ export function connectorFor(binding: Binding, tools: readonly McpCatalogTool[])
     if (typeof tool.name !== "string" || tool.publicName !== publicMcpToolName(namespace, tool.name) ||
         names.has(tool.publicName)) return null;
     names.add(tool.publicName);
-    if (stdio ? !hasStdioProbe(sandbox!, tool) : tool.verifiedStdioProfile !== undefined) return null;
+    if (stdio ? !hasStdioProbe(sandbox!, tool) : tool.verifiedStdioProfile !== undefined
+      || tool.verifiedStdioServer !== undefined || tool.verifiedStdioRevision !== undefined) return null;
     if (sandbox) {
-      const { verifiedStdioProfile: _probe, ...definition } = tool;
+      const { verifiedStdioProfile: _probe, verifiedStdioServer: _implementation,
+        verifiedStdioRevision: _revision, ...definition } = tool;
       if (!isDeepStrictEqual(definition, sandboxCatalogTool(sandbox, tool.publicName))) return null;
     } else {
       checkHttpParameterHeaders(tool.inputSchema);

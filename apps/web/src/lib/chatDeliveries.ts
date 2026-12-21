@@ -44,8 +44,8 @@ function isDelivery(item: unknown, telegram: boolean): item is ChatDelivery {
     time(item.created) && time(item.due) && count(item.attempts) && count(item.replays) && validPart(item.telegramPart, telegram);
 }
 
-export async function chatJson(response: Response): Promise<unknown> {
-  if (response.status !== 200 || response.redirected || response.headers.has("content-range") ||
+export async function chatJson(response: Response, status: 200 | 201 = 200): Promise<unknown> {
+  if (response.status !== status || response.redirected || response.headers.has("content-range") ||
     response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return;
   return parseStrictJson(new Uint8Array(await response.arrayBuffer()), "unsigned-integer");
 }

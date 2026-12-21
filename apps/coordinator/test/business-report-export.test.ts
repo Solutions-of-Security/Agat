@@ -49,6 +49,39 @@ test("legacy report receipts are recovered only from the exact generated stage; 
   try {
     const { canonical, runId } = completedOfficeReport(store);
     store.db.prepare("UPDATE artifacts SET rendering_json = NULL WHERE id = ?").run(String(canonical.id));
+    const reassign = store.db.prepare("UPDATE events SET project_id = ? WHERE run_id = ? AND type = 'business.report.rendered'");
+    reassign.run("global", runId);
+    assert.equal(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering, null);
+    const changeOwner = store.db.prepare("UPDATE artifacts SET project_id = ? WHERE id = ?");
+    store.createProject({ id: "other", name: "Other" });
+    reassign.run("other", runId);
+    changeOwner.run("other", String(canonical.id));
+    assert.ok(!store.listRunArtifacts(runId).find(row => row.id === canonical.id)?.rendering);
+    changeOwner.run("default", String(canonical.id));
+    reassign.run("default", runId);
+    const wrongStage = store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND id <> ? LIMIT 1")
+      .get(runId, String(canonical.stageId))!;
+    const move = store.db.prepare("UPDATE events SET stage_id = ? WHERE run_id = ? AND type = 'business.report.rendered'");
+    move.run(String(wrongStage.id), runId);
+    assert.equal(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering, null);
+    move.run(String(canonical.stageId), runId);
+    assert.ok(store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering);
+    move.run(null, runId);
+    const duplicates = store.db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+      INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at, data_json)
+      SELECT ?, run_id, ?, type, level, 'duplicate', created_at, data_json FROM
+        (SELECT * FROM events WHERE run_id = ? AND type = 'business.report.rendered' ORDER BY id LIMIT 1) original
+        CROSS JOIN seq`);
+    reassign.run("other", runId);
+    duplicates.run(201, "other", null, runId);
+    duplicates.run(201, "default", String(wrongStage.id), runId);
+    duplicates.run(200, "default", null, runId);
+    const rendering = () => store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering;
+    assert.ok(rendering());
+    duplicates.run(1, "default", String(canonical.stageId), runId);
+    assert.equal(rendering(), null);
+    store.db.prepare("DELETE FROM events WHERE run_id = ? AND type = 'business.report.rendered' AND message = 'duplicate'").run(runId);
+    reassign.run("default", runId);
     assert.equal((store.listRunArtifacts(runId).find(row => row.id === canonical.id)!.rendering as { contentSha256: string }).contentSha256, canonical.sha256);
     const input = { format: "pdf", expectedSha256: canonical.sha256, origin: "https://agat.example" };
     assert.equal((await store.exportBusinessReportArtifact(String(canonical.id), input))!.created, true);
@@ -59,11 +92,48 @@ test("legacy report receipts are recovered only from the exact generated stage; 
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("an export must still match the receipt even when the linked source is a valid report", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "agat-office-binding-"));
+  const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: root });
+  try {
+    const first = completedOfficeReport(store), second = completedOfficeReport(store);
+    const source = first.canonical;
+    const result = (await store.exportBusinessReportArtifact(String(source.id), {
+      format: "pdf", expectedSha256: source.sha256, origin: "https://agat.example",
+    }))!;
+    const id = String(result.artifact.id);
+    assert.ok(store.getArtifactDownload(id));
+    const move = store.db.prepare("UPDATE artifacts SET run_id = ?, stage_id = ?, source_artifact_id = ? WHERE id = ?");
+    move.run(second.runId, String(second.canonical.stageId), String(second.canonical.id), id);
+    assert.ok(!store.listRunArtifacts(second.runId).some(row => row.id === id));
+    assert.equal(store.getArtifactDownload(id), null);
+    move.run(first.runId, String(source.stageId), String(source.id), id);
+    const receipt = store.db.prepare("UPDATE artifacts SET rendering_json = ? WHERE id = ?");
+    const metadata = result.artifact.rendering as Record<string, unknown>;
+    for (const bad of ["{", null, "{}", JSON.stringify({ ...metadata, sourceSha256: "0".repeat(64) }),
+      JSON.stringify({ ...metadata, sourceArtifactId: second.canonical.id }),
+      `{"sourceSha256":null,${JSON.stringify(metadata).slice(1)}`]) {
+      receipt.run(bad, id);
+      assert.ok(!store.listRunArtifacts(first.runId).some(row => row.id === id));
+      assert.equal(store.getArtifactDownload(id), null);
+    }
+    receipt.run(JSON.stringify(metadata), id);
+    assert.ok(store.getArtifactDownload(id));
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("source removal during rendering aborts persistence instead of publishing a stale derivative", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "agat-office-race-"));
   const store = new AgatStore(":memory:", { seedDemo: false, artifactsDir: root });
   try {
     const { canonical, runId } = completedOfficeReport(store);
+    const adjacent = String(store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND id <> ? LIMIT 1")
+      .get(runId, String(canonical.stageId))!.id);
+    const stage = store.db.prepare("UPDATE artifacts SET stage_id = ? WHERE id = ?");
+    const moved = store.exportBusinessReportArtifact(String(canonical.id), { format: "pdf", expectedSha256: canonical.sha256, origin: "https://agat.example" });
+    stage.run(adjacent, String(canonical.id));
+    await assert.rejects(moved, (error: unknown) => error instanceof BusinessReportOfficeError && error.code === "source_changed");
+    stage.run(String(canonical.stageId), String(canonical.id));
     const pending = store.exportBusinessReportArtifact(String(canonical.id), { format: "pdf", expectedSha256: canonical.sha256, origin: "https://agat.example" });
     store.db.prepare("UPDATE artifacts SET storage_state = 'deleted', deleted_at = ? WHERE id = ?").run(new Date().toISOString(), String(canonical.id));
     await assert.rejects(pending, (error: unknown) => error instanceof BusinessReportOfficeError && error.code === "report_not_ready");
@@ -100,5 +170,42 @@ test("HTTP export pins expected bytes and this installation's origin; list and d
     store.createProject({ id: "foreign", name: "Foreign" });
     assert.equal((await post(body, { "x-agat-project-id": "foreign" })).status, 404);
     assert.equal((await fetch(`${origin}/api/v1/runs/${runId}/artifacts`, { headers: { ...headers, "x-agat-project-id": "foreign" } })).status, 404);
+    const sibling = store.createRun({ name: "Another run", input: "fixture", agentIds: ["editor"], approvalRequired: true });
+    const siblingStage = String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(sibling.id)!.id);
+    const assign = store.db.prepare("UPDATE artifacts SET project_id = ?, stage_id = ? WHERE id = ?");
+    const exportedId = String(result.artifact.id), sourceId = String(canonical.id);
+    const visible = async (name: "artifacts" | "trace") => {
+      const response = await fetch(`${origin}/api/v1/runs/${runId}/${name}`, { headers });
+      assert.equal(response.status, 200);
+      const payload = await response.json() as { artifacts: { id: string }[] };
+      return payload.artifacts.map(item => item.id);
+    };
+    const download = (id: string) => fetch(`${origin}/api/v1/artifacts/${id}/download`, { headers });
+    for (const [project, stage] of [["foreign", String(canonical.stageId)], ["default", siblingStage]] as const) {
+      assign.run(project, stage, sourceId);
+      assert.equal(store.getBusinessReportDecisions(sourceId), null);
+      assert.equal((await post()).status, 404);
+      for (const id of [sourceId, exportedId]) {
+        assert.equal((await download(id)).status, 404);
+        assert.ok(!(await visible("artifacts")).includes(id));
+        assert.ok(!(await visible("trace")).includes(id));
+      }
+    }
+    assign.run("default", String(canonical.stageId), sourceId);
+    assign.run("foreign", String(canonical.stageId), exportedId);
+    const unavailable = await post();
+    assert.equal(unavailable.status, 503);
+    assert.equal((await download(exportedId)).status, 404);
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE source_artifact_id = ?").get(sourceId)!.n, 1);
+    assign.run("default", siblingStage, exportedId);
+    assert.equal((await post()).status, 503);
+    assert.equal((await download(exportedId)).status, 404);
+    assert.ok((await visible("trace")).includes(sourceId));
+    assert.ok(!(await visible("artifacts")).includes(exportedId));
+    assign.run("default", String(canonical.stageId), exportedId);
+    assert.equal((await post()).status, 200);
+    assert.ok((await visible("trace")).includes(exportedId));
+    assert.ok((await visible("artifacts")).includes(sourceId));
+    assert.equal((await download(exportedId)).status, 200);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); rmSync(root, { recursive: true, force: true }); }
 });
