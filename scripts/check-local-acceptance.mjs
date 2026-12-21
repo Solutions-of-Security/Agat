@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+const interruption = "built lite recovers an interrupted Python model call after offline lease expiration";
 export const liteTests = Object.freeze([
+  interruption,
   "built lite chat resumes an accepted turn once and keeps reset history out of Python model calls",
   "built lite preserves retries, cancellation and credential revocation across coordinator restarts",
   "built lite installation returns the first Python worker results to two local operators",
@@ -72,7 +74,9 @@ function checkTotals(rows, mark, count) {
   return duration(rows.at(-1).slice(prefix.length));
 }
 
-function checkLite(rows) {
+export function checkLite(raw) {
+  assert.ok(raw instanceof Uint8Array && raw.length <= maxBytes);
+  const rows = lines(raw);
   // test-lite-install emits npm build output followed by one TAP stream.
   const i = rows.indexOf("TAP version 13");
   const testOutput = /^(?:not ok\b|ok \d|1\.\.|# (?:Subtest:|tests|fail|skipped) |Bail out!|[✖✔﹣] |ℹ (?:\{|tests |pass |fail |skipped |cancelled |duration_ms ))/;
@@ -90,12 +94,15 @@ function checkLite(rows) {
     assert.equal(body.shift(), "  ---");
     const timing = body.shift();
     assert.ok(timing?.startsWith("  duration_ms: "));
-    longest = Math.max(longest, duration(timing.slice("  duration_ms: ".length)));
+    const elapsed = duration(timing.slice("  duration_ms: ".length));
+    // This scenario waits out a real five-second lease, starting before the claim.
+    if (name === interruption) assert.ok(elapsed >= 5000);
+    longest = Math.max(longest, elapsed);
     if (body[0] === "  type: 'test'") body.shift(); // Absent in Node 22.13.
     assert.equal(body.shift(), "  ...");
   }
   assert.equal(body.shift(), "1.." + liteTests.length);
-  // The four lite tests may overlap.
+  // The lite tests may overlap.
   assert.ok(longest <= checkTotals(body, "#", liteTests.length));
   return { passed: seen.size };
 }
@@ -202,11 +209,11 @@ function checkGit(log) {
 // This checks internal consistency of the two local logs only. They do not
 // establish provenance, operator acceptance, cluster cleanup or readiness.
 export function summarizeLocalChecks(liteLog, gitLog) {
-  const report = { format: "agat.local-checks.v1" };
-  for (const [key, raw, check] of [["lite", liteLog, checkLite], ["git", gitLog, checkGit]]) {
+  const report = { format: "agat.local-checks.v2" };
+  for (const [key, raw, check] of [["lite", liteLog, checkLite], ["git", gitLog, bytes => checkGit(lines(bytes))]]) {
     try {
       assert.ok(raw instanceof Uint8Array && raw.length <= maxBytes);
-      report[key] = { sha256: sha(raw), ...check(lines(raw)) };
+      report[key] = { sha256: sha(raw), ...check(raw) };
     } catch {
       throw new Error("Incomplete or inconsistent " + key + " test log");
     }

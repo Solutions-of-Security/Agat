@@ -15,11 +15,12 @@ function totals(marker, count) {
     "skipped 0", "todo 0", "duration_ms 14000.3"].map(line => marker + " " + line);
 }
 
-function lite(type = true) {
-  return ["build output", "TAP version 13", ...liteTests.flatMap((name, i) => [
-    "# Subtest: " + name, "ok " + (i + 1) + " - " + name, "  ---", "  duration_ms: 82.3",
+function lite(type = true, cases = liteTests) {
+  return ["build output", "TAP version 13", ...cases.flatMap((name, i) => [
+    "# Subtest: " + name, "ok " + (i + 1) + " - " + name, "  ---",
+    "  duration_ms: " + (name.includes("offline lease expiration") ? "7512.6" : "82.3"),
     ...(type ? ["  type: 'test'"] : []), "  ...",
-  ]), "1..4", ...totals("#", 4)].join("\n");
+  ]), "1.." + cases.length, ...totals("#", cases.length)].join("\n");
 }
 
 function developer(mutator = () => {}) {
@@ -52,7 +53,8 @@ test("local checks summarize only aggregate measurements on Node 22 and 24", () 
   const git = bytes(developer());
   for (const input of [lite(), lite(false).replaceAll("\n", "\r\n")]) {
     const result = summarizeLocalChecks(bytes(input), git);
-    assert.equal(result.lite.passed, 4);
+    assert.equal(result.format, "agat.local-checks.v2");
+    assert.equal(result.lite.passed, 5);
     assert.match(result.lite.sha256, /^[a-f0-9]{64}$/);
     assert.match(result.git.sha256, /^[a-f0-9]{64}$/);
     const { sha256, timing, ...counts } = result.git;
@@ -64,12 +66,12 @@ test("local checks summarize only aggregate measurements on Node 22 and 24", () 
   }
 });
 
-test("a different test, skip, cancellation or duplicate run cannot supply the four lite results", () => {
+test("a different test, skip, cancellation or duplicate run cannot supply the five lite results", () => {
   const git = bytes(developer());
-  for (const text of ["✖ earlier run\n" + lite(), "ℹ fail 1\n" + lite(),
+  for (const text of [lite(true, liteTests.slice(1)), "✖ earlier run\n" + lite(), "ℹ fail 1\n" + lite(),
     lite().replaceAll(liteTests[0], liteTests[1]), lite().replace("ok 2", "not ok 2"),
     lite().replace("ok 3", "# SKIP ok 3"), lite().replace("# skipped 0", "# skipped 1"),
-    lite().replace("14000.3", "80"), lite().replace("82.3", "0"),
+    lite().replace("7512.6", "4999.99"), lite().replace("14000.3", "80"), lite().replace("82.3", "0"),
     lite().replace("# cancelled 0", "# cancelled 1"), lite() + "\n" + lite(), lite().slice(0, -14)]) {
     assert.throws(() => summarizeLocalChecks(bytes(text), git), /inconsistent lite/);
   }

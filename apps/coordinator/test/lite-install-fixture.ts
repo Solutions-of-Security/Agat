@@ -131,11 +131,12 @@ export async function installLite(lifetimeMs = 180000, privateMarkers: readonly 
     return remember(parse(result.stdout).token);
   }
   async function start(options: {
-    profile?: DeploymentProfile; legacy?: boolean; noOrigin?: boolean; chat?: boolean;
+    profile?: DeploymentProfile; legacy?: boolean; noOrigin?: boolean; chat?: boolean; leaseTtlSeconds?: number;
   } = {}) {
     assert.ok(!instance);
     const proc = command(process.execPath, [join(root, "apps/coordinator/dist/server.js")], cwd, {
       ...config, AGAT_DEPLOYMENT_PROFILE: options.profile ?? "lite", AGAT_AUTH_MODE: options.legacy ? "legacy" : "local",
+      AGAT_LEASE_TTL_SECONDS: options.leaseTtlSeconds?.toString(),
       AGAT_LOCAL_AUTH_ORIGIN: options.noOrigin ? undefined : origin, AGAT_CHAT_ENABLED: options.chat === undefined ? undefined : String(options.chat),
     }, lifetimeMs);
     instance = proc;
@@ -163,16 +164,44 @@ export async function installLite(lifetimeMs = 180000, privateMarkers: readonly 
     logs.push(...proc.output());
     assert.equal(code, 0, "Coordinator did not stop cleanly");
   }
-  async function worker(model: string, port: number) {
+  function offlineLease(runId: string, stageId: string) {
+    assert.ok(!instance, "Stop the coordinator before reading the saved lease");
+    const query = `
+import json, sqlite3, sys
+with sqlite3.connect("file:agat.db?mode=ro", uri=True) as db:
+    row = db.execute("SELECT status, lease_id, lease_expires_at FROM stages WHERE run_id=? AND id=?",
+                     (sys.argv[1], sys.argv[2])).fetchone()
+    print(json.dumps(row))
+`;
+    const result = spawnSync("python3", ["-I", "-B", "-c", query, runId, stageId],
+      { cwd, env: base, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL" });
+    assert.equal(result.status, 0, "Cannot read the saved lease");
+    const row: unknown = JSON.parse(result.stdout);
+    assert.ok(Array.isArray(row) && row.length === 3 && row[0] === "running" &&
+      typeof row[1] === "string" && row[1] && typeof row[2] === "string", "Missing active stage record");
+    return { leaseId: row[1] as string, deadline: Date.parse(row[2]) };
+  }
+  async function worker(model: string, port: number, interrupt?: AbortSignal) {
+    interrupt?.throwIfAborted();
     const proc = command("python3", ["-B", join(root, "workers/agat_worker.py"), "--once"], cwd, {
       ...base, AGAT_COORDINATOR_URL: origin, AGAT_ENROLLMENT_TOKEN: enrollment,
       AGAT_WORKER_CREDENTIALS: join(cwd, "worker.json"), AGAT_WORKER_NAME: "lite-install",
       AGAT_WORKER_MODELS: model, AGAT_MODEL_BASE_URL: `http://${host}:${port}/v1`,
       AGAT_MODEL_API_KEY: "synthetic-model-key", AGAT_MODEL_DISCOVERY: "off", AGAT_POLL_INTERVAL: "0.2",
     }, 60000);
+    let interrupted = false;
+    const kill = () => { interrupted = proc.child.kill("SIGKILL"); };
+    interrupt?.addEventListener("abort", kill, { once: true });
     const code = await proc.closed;
+    interrupt?.removeEventListener("abort", kill);
     logs.push(...proc.output());
-    assert.equal(code, 0, "Python worker failed to process one lease");
+    if (interrupt) {
+      assert.ok(interrupted, "The model request must trigger the interruption");
+      assert.equal(proc.child.signalCode, "SIGKILL");
+      assert.equal(code, null);
+    } else {
+      assert.equal(code, 0, "Python worker failed to process one lease");
+    }
     remember(parse(readFileSync(join(cwd, "worker.json"), "utf8")).token);
   }
   function getRun(id: string, project: string, token: string) {
@@ -240,5 +269,5 @@ export async function installLite(lifetimeMs = 180000, privateMarkers: readonly 
       assert.ok(logs.every(log => secrets.every(value => !log.includes(value))), "Credential or private marker in child process log");
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   }
-  return { bootstrap, start, stop, request, login, worker, operator, dispose };
+  return { bootstrap, start, stop, request, login, worker, offlineLease, operator, dispose };
 }
