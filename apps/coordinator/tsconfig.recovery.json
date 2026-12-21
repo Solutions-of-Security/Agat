@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/worker-context-local.test.ts",
     "test/worker-context-trial.test.ts",
     "test/worker-context-cases.test.ts",
     "test/worker-context-ledger.test.ts",

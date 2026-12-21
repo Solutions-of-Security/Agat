@@ -70,3 +70,17 @@ test("revocation stops new reads in both modes, including after one successful c
     }
   }
 });
+
+test("a slow first turn can still read, and the local lease eventually expires", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const ledger = await openLedger("available", true);
+  try {
+    t.mock.timers.tick(330_000);
+    assert.equal((await ledger.read("ledger__reserved", "R01", "slow")).status, "completed");
+    t.mock.timers.tick(271_000);
+    await assert.rejects(ledger.read("ledger__reserved", "R01", "late"), /MCP-инструмент не разрешён для этой аренды/);
+    assert.equal(ledger.reads(), 1);
+  } finally {
+    ledger.close();
+  }
+});

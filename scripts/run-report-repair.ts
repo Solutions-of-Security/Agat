@@ -13,7 +13,7 @@ import { repairLimits } from "./lib/report-repair-trial.js";
 // and numeric checks in the original study fingerprint.
 export function repairCode() {
   const files = [
-    "./run-report-repair.ts", "./lib/report-repair-case.ts", "./lib/report-repair-local.ts",
+    "./run-report-repair.ts", "./lib/report-repair-case.ts", "./lib/report-repair-local.ts", "./lib/offline-ollama.ts",
     "./lib/report-repair-trial.ts", "./lib/report-repair-journal.ts", "./lib/report-study-log.ts",
     "./lib/report-study-trial.ts", "./lib/report-study-evidence.ts", "./lib/report-trial-checks.ts",
     "../apps/coordinator/test/report-study-runtime.ts", "../apps/coordinator/src/context-limits.ts",

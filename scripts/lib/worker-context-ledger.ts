@@ -71,7 +71,9 @@ function selection(lease: { leaseId: string; mcpTools: McpLeaseTool[] }, server:
 }
 
 export async function openLedger(task: string, onDemand: boolean) {
-  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: randomUUID() });
+  // Cover the cold start, inventory checks and both 90 s turns in this
+  // in-memory fixture. The gateway still enforces expiration and revocation.
+  const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: randomUUID(), leaseTtlSeconds: 600 });
   const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "context-test", exporterEndpoint: "" });
   let reads = 0;
   const upstream: McpUpstreamClient = {

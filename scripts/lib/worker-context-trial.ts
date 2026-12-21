@@ -40,7 +40,7 @@ function object(value: unknown): value is Row {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function checkMeasurement(call: ContextMeasurement) {
+export function checkContextMeasurement(call: ContextMeasurement) {
   fields(call, ["message", "finish", "inputTokens", "cachedTokens", "outputTokens", "elapsedMs"]);
   const { message, finish, inputTokens, cachedTokens, outputTokens, elapsedMs } = call;
   assert.ok(object(message) && message.role === "assistant" && typeof message.content === "string",
@@ -82,7 +82,7 @@ export async function runContextTrial(slot: ContextSlot, generate: ContextGenera
     async function ask(turn: Turn) {
       const body = prepare(slot, messages, turn === "select" ? ledger.definitions : undefined);
       const data = await generate(turn, body);
-      checkMeasurement(data);
+      checkContextMeasurement(data);
       const { message, ...usage } = data;
       costs.push({ turn, requestSha256: sha(body), messageSha256: sha(JSON.stringify(message)),
         requestBytes: Buffer.byteLength(body), ...usage });
