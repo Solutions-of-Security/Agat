@@ -3697,6 +3697,86 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("applies one MCP emergency switch to pending calls across both PostgreSQL projects", async () => {
+    const suffix = randomUUID().slice(0, 8), name = "switch-" + suffix, key = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-switch-"));
+    const owner = new AgatStore(":postgresql:", { ...storeOptions(name, artifacts), credentialsKey: key });
+    const previous = owner.getSetting("scheduler_mode") as "auto" | "parallel" | "sequential";
+    const max = Number(owner.getSetting("global_max_concurrency"));
+    const projects = [name + "-a", name + "-b"] as const;
+    const pending: { project: string; id: string; run: string }[] = [];
+    const cleanup: Array<() => void> = [];
+    let child: Awaited<ReturnType<typeof startCoordinatorProcess>> | undefined;
+    try {
+      assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+      owner.updateScheduler("parallel", 10);
+      for (const project of projects) {
+        owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+        const server = owner.createMcpServer({ name: project, namespace: "approval",
+          endpoint: "https://fixture.invalid/mcp", defaultPolicy: "approval" }, project);
+        cleanup.push(() => owner.updateMcpServer(String(server.id), { enabled: false }, project));
+        owner.saveMcpCatalog(String(server.id), normalizeCatalogTools("approval", [
+          { name: "store", inputSchema: { type: "object" } },
+        ]), 600_000, "private");
+        const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+        const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+          maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+        cleanup.push(() => owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id));
+        const run = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
+        cleanup.push(() => owner.cancelRun(run, project));
+        const lease = owner.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, run);
+        const { call } = owner.beginMcpToolCall({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "approval__store",
+          clientCallId: randomUUID(), arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60 })!;
+        assert.equal(call.status, "waiting_approval");
+        pending.push({ project, id: call.callId, run });
+      }
+      child = await startCoordinatorProcess(coordinatorProcessEnvironment(name + "-http", artifacts, {
+        AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+      }));
+      const base = `http://127.0.0.1:${child.port}/api/v1/mcp`;
+      const headers = (project: string) => ({ "content-type": "application/json", "x-agat-project-id": project, "x-agat-admin-token": key });
+      const change = (project: string, enabled: boolean) => fetch(base + "/emergency-deny", {
+        method: "PUT", headers: headers(project), signal: AbortSignal.timeout(10_000),
+        body: JSON.stringify({ enabled, reason: name }),
+      });
+      const waiting = owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval'").all();
+      assert.deepEqual(waiting.map(row => String(row.id)).sort(), pending.map(row => row.id).sort());
+      const result = await change(projects[0], true);
+      if (result.status !== 200) assert.fail(`MCP switch returned ${result.status}: ${await result.text()}`);
+      const state = await result.json();
+      assert.equal(state.enabled, true);
+      assert.equal(state.pendingCallsDenied, 2);
+      for (const { project, id, run } of pending) {
+        const read = await fetch(base + "/policy", { headers: headers(project), signal: AbortSignal.timeout(10_000) });
+        assert.equal(read.status, 200);
+        assert.equal((await read.json()).emergencyDeny.reason, name);
+        const record = owner.db.prepare("SELECT status FROM mcp_tool_calls WHERE project_id = ? AND id = ?").get(project, id);
+        assert.equal(record?.status, "rejected");
+        const events = owner.db.prepare("SELECT data_json FROM events WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'")
+          .all(project, run);
+        assert.deepEqual(events.map(event => JSON.parse(String(event.data_json)).callId), [id]);
+      }
+      const lifted = await change(projects[1], false);
+      assert.equal(lifted.status, 200);
+      assert.equal((await lifted.json()).enabled, false);
+      assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+    } finally {
+      await child?.stop();
+      try {
+        const current = owner.getMcpEmergencyDenyState();
+        if (current.enabled && current.reason === name) {
+          owner.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+        }
+        for (const release of cleanup.reverse()) release();
+        owner.updateScheduler(previous, max);
+      } finally {
+        owner.close();
+        fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("settles detached MCP work on SIGTERM before a restarted coordinator returns the same receipt", async () => {
     const project = "drain-" + randomUUID().slice(0, 8), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-drain-mcp-"));

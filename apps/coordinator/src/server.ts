@@ -2132,12 +2132,15 @@ export function createCoordinatorServer(
       if (request.method === "PUT" && pathname === "/api/v1/mcp/emergency-deny") {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const body = await readJson<{ enabled?: unknown; reason?: unknown }>(request);
-        if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled должен быть boolean");
-        if (typeof body.reason !== "string") throw new HttpError(400, "reason обязателен");
-        json(response, 200, store.setMcpEmergencyDeny(body.enabled, body.reason, {
+        if (!hasInstallationAdminAccess(auth)) throw new HttpError(403, "Аварийный запрет MCP доступен только администратору установки");
+        const { enabled, reason } = body;
+        if (typeof enabled !== "boolean") throw new HttpError(400, "enabled должен быть boolean");
+        if (typeof reason !== "string") throw new HttpError(400, "reason обязателен");
+        // The flag and the pending calls in every project must change in one transaction.
+        json(response, 200, runWithPostgresSystemScope(() => store.setMcpEmergencyDeny(enabled, reason, {
           subject: auth.subject,
           display: auth.username,
-        }));
+        })));
         return;
       }
 
