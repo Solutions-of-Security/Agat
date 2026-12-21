@@ -28,7 +28,8 @@ import { checkTransfer, checkTransferRevision, decodePolicy, projectPolicy, requ
 import { modelLeaseContext, modelStageInput, type LaunchActor, type LaunchConfirmation, type ModelConfirmation, type ModelGrant } from "./model-approval.js";
 import { ModelConnections, MODEL_SCHEMA, EXECUTOR, SERVER_REPORT_CONSTRAINT, isBinding, pinned } from "./model-connections.js";
 import { manifestModel } from "./model-manifest.js";
-import { evaluationReceipt, lockEvaluationModels } from "./model-evaluation-receipt.js";
+import { checkEvaluationReceipts, lockEvaluationModels } from "./model-evaluation-receipt.js";
+import { assessEvalTerms } from "./eval-terms.js";
 import { REPORT_PILOT_SCHEMA, reportTaskOrigin } from "./business-report-pilot.js";
 import { PRODUCT_USAGE_LEDGER, reportCompleted, reportDecided, reportExampleAllowed, reportReplayed } from "./product-usage-store.js";
 import { DATA_POLICY_SCHEMA, modelEndpoint, type ProtectedLease } from "./data-policy.js";
@@ -1393,10 +1394,6 @@ function normalizeEvalScore(value: unknown, field: string): number {
     throw new Error(`${field} должен быть числом от 0 до 100`);
   }
   return Math.round(score * 100) / 100;
-}
-
-function normalizedEvalText(value: string): string {
-  return value.normalize("NFKC").toLocaleLowerCase("ru").replace(/\s+/g, " ").trim();
 }
 
 function parseJudgeOutput(value: string): Record<string, unknown> | null {
@@ -10419,44 +10416,27 @@ export class AgatStore {
     const rubric = parseJson<NormalizedEvalRubricCriterion[]>(rubricRow.rubric_json, []);
     const items = this.db.prepare(`
       SELECT i.*, r.status AS candidate_status,
+        ex.id AS scoring_example_id, ex.required_terms_json, ex.forbidden_terms_json,
         (SELECT output FROM stages WHERE run_id = r.id ORDER BY position DESC LIMIT 1) AS candidate_output,
         jr.status AS judge_status,
         (SELECT output FROM stages WHERE run_id = jr.id ORDER BY position DESC LIMIT 1) AS judge_output,
         (SELECT agent_snapshot_json FROM stages WHERE run_id = jr.id ORDER BY position DESC LIMIT 1) AS judge_snapshot_json
       FROM eval_experiment_items i
       JOIN runs r ON r.id = i.run_id
+      LEFT JOIN eval_examples ex ON ex.id = i.example_id
       LEFT JOIN runs jr ON jr.id = i.judge_run_id
       WHERE i.experiment_id = ?
     `).all(experimentId) as Row[];
     const timestamp = nowIso();
     for (const item of items) {
       const candidateStatus = String(item.candidate_status);
-      let deterministicScore: number | null = null;
-      let deterministicDetails: Array<Record<string, unknown>> = [];
-      if (candidateStatus === "completed") {
-        const example = this.db.prepare("SELECT * FROM eval_examples WHERE id = ?")
-          .get(String(item.example_id)) as Row;
-        const output = normalizedEvalText(String(item.candidate_output ?? ""));
-        const requiredTerms = parseJson<string[]>(example.required_terms_json, []);
-        const forbiddenTerms = parseJson<string[]>(example.forbidden_terms_json, []);
-        deterministicDetails = [
-          ...requiredTerms.map((term) => ({
-            kind: "required_term",
-            term,
-            pass: output.includes(normalizedEvalText(term)),
-          })),
-          ...forbiddenTerms.map((term) => ({
-            kind: "forbidden_term",
-            term,
-            pass: !output.includes(normalizedEvalText(term)),
-          })),
-        ];
-        if (deterministicDetails.length > 0) {
-          deterministicScore = Math.round(
-            deterministicDetails.filter((check) => check.pass === true).length / deterministicDetails.length * 10_000,
-          ) / 100;
-        }
+      if (candidateStatus === "completed" && item.scoring_example_id == null) {
+        throw new Error("Не найден пример для оценки");
       }
+      const {deterministicScore, deterministicDetails} = candidateStatus === "completed"
+        ? assessEvalTerms(String(item.candidate_output ?? ""),
+          parseJson<string[]>(item.required_terms_json, []), parseJson<string[]>(item.forbidden_terms_json, []))
+        : {deterministicScore: null, deterministicDetails: []};
       this.db.prepare(`
         UPDATE eval_experiment_items
         SET status = ?, deterministic_score = ?, deterministic_details_json = ?, updated_at = ?
@@ -10611,7 +10591,6 @@ export class AgatStore {
           } catch { return true; }
         });
     let receiptFailure=false, staleCandidate=false, staleJudge=false;
-    const project=String(experiment.project_id);
     const items = rows.map((row) => {
       const reviews = (this.db.prepare(`
         SELECT * FROM eval_reviews WHERE item_id = ? ORDER BY created_at DESC, id DESC
@@ -10631,32 +10610,14 @@ export class AgatStore {
       const human = manual && manual.runId===null && manual.model===null && manual.rawOutputSha256===null
         ? manual : undefined;
       const invalidManual = !!manual && !human;
-      let judge = reviews.find((review) => review.kind === "model_judge" &&
+      const storedJudge = reviews.find((review) => review.kind === "model_judge" &&
         review.runId === row.judge_run_id && row.judge_status === "completed");
-      const serverCandidate = row.candidate_status==="completed" &&
-        (row.candidate_node===EXECUTOR || isBinding(experiment.model));
-      const candidate = serverCandidate
-        ? evaluationReceipt(this.db,project,String(row.run_id),EXECUTOR,"evaluation") : null;
-      const invalidCandidate = serverCandidate && (!candidate || candidate.reference!==experiment.model ||
-        !candidate.matchesConfig);
-      const serverJudge = row.judge_status==="completed" && (row.judge_node===EXECUTOR || isBinding(judge?.model));
-      const assessed = serverJudge
-        ? evaluationReceipt(this.db,project,String(row.judge_run_id),EXECUTOR,"model_judge") : null;
-      let invalidJudge = serverJudge && (!assessed || !assessed.matchesConfig || (!!judge && row.judge_error != null));
-      if (assessed && judge) {
-        const event=this.db.prepare(`SELECT data_json,count(*) OVER () AS total FROM events
-          WHERE project_id=? AND run_id=? AND type='eval.judge.review.created' AND stage_id IS NULL LIMIT 1`)
-          .get(project,String(row.judge_run_id));
-        try {
-          const score=parseStrictJsonText(String(event?.data_json)) as Row;
-          invalidJudge ||= Number(event?.total)!==1 || assessed.pin!==judge.model ||
-            assessed.outputSha256!==judge.rawOutputSha256 || score.rawOutputSha256!==assessed.outputSha256 ||
-            score.overallScore!==judge.overallScore || score.itemId!==row.id || score.experimentId!==experiment.id;
-        } catch { invalidJudge=true; }
-      }
-      if (invalidJudge) judge=undefined;
-      if (candidate && !candidate.current) staleCandidate=true;
-      if (assessed && judge && !human && !assessed.current) staleJudge=true;
+      const receipts = checkEvaluationReceipts(this.db, experiment, row, storedJudge);
+      const {invalidCandidate} = receipts;
+      const invalidJudge = receipts.invalidJudge || receipts.judge?.matchesConfig === false;
+      const judge = invalidJudge ? undefined : storedJudge;
+      if (receipts.staleCandidate) staleCandidate = true;
+      if (judge && !human && receipts.judge?.current === false) staleJudge = true;
       if (invalidCandidate || invalidManual || (invalidJudge && !human)) receiptFailure=true;
       const deterministicScore = row.deterministic_score === null ? null : Number(row.deterministic_score);
       // Once a judge was requested its missing verdict cannot silently

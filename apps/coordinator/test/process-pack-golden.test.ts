@@ -38,6 +38,22 @@ test("the exact role gates are stable across reads, bind reselection and cannot 
   } finally { store.close(); }
 });
 
+test("a golden case uses the stamped stage metrics even when the event omits its metrics copy", () => {
+  const store = new AgatStore(":memory:", {seedDemo:false});
+  try {
+    const {command, items} = goldenFixture(store);
+    const before = store.evaluatePackRelease(command);
+    assert.ok(before.goldenSha256);
+    const run = String(store.db.prepare("SELECT run_id FROM eval_experiment_items WHERE id = ?").get(items.analyst!)!.run_id);
+    const change = store.db.prepare(`UPDATE events SET data_json=json_remove(data_json,'$.metrics')
+      WHERE run_id=? AND type='stage.completed' AND json_type(data_json,'$.metrics')='object'`).run(run);
+    assert.equal(change.changes, 1);
+    assert.equal(store.evaluatePackRelease(command).goldenSha256, before.goldenSha256);
+    store.db.prepare("UPDATE stages SET attempt=attempt+1 WHERE run_id=?").run(run);
+    assert.equal(store.evaluatePackRelease(command).goldenSha256, null);
+  } finally { store.close(); }
+});
+
 test("missing, repeated, unrelated or swapped experiment IDs never cover a role", () => {
   const store = new AgatStore(":memory:", {seedDemo:false});
   try {

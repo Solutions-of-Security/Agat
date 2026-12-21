@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { BusinessReportDecisionError } from "./business-report-decisions.js";
 import type { AgatStore } from "./database.js";
+import { matchesEvalTermScore } from "./eval-terms.js";
 import { getInternalReportPack, type ProcessPackHistoryEntry } from "./process-packs.js";
-import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { workerCompletion } from "./process-pack-receipts.js";
 import { releaseTarget, type ReleasePreview, type ReleaseTarget } from "./process-pack-release.js";
 import { parseStrictJsonText } from "./strict-json.js";
 import type { DatabaseValue, SyncDatabase } from "./sync-database.js";
@@ -47,14 +48,9 @@ function currentKnowledge(raw: unknown, ids: string[], fingerprint: unknown) {
 }
 
 function hasReceipt(row: State, project: string, outputSha256: string, model: string): boolean {
-  if (!row.node_id || !row.lease_id || typeof row.metrics_json !== "string" || typeof row.receipt !== "string"
-    || Number(row.completions) !== 1 || row.stage_input !== null) return false;
-  const metrics = parseStrictJsonText(row.metrics_json);
-  const end = parseStrictJsonText(row.receipt);
-  return record(end) && record(metrics) && metrics.model === model && typeof metrics.modelCalls === "number"
-    && Number.isSafeInteger(metrics.modelCalls) && metrics.modelCalls > 0
-    && end.reportEvaluationSha256 === reportEvaluationStamp({ ...row, project_id:project, id:row.stage_id },
-      outputSha256, row.metrics_json, model);
+  if (!row.node_id || !row.lease_id || Number(row.completions) !== 1 || row.stage_input !== null) return false;
+  const stage = {...row, project_id: project, id: row.stage_id};
+  return workerCompletion(stage, outputSha256, model, row.receipt) !== null;
 }
 
 // Capture the immutable case as queued, including the reference and scoring threshold.
@@ -79,13 +75,7 @@ function verifiedCase(db: SyncDatabase, row: State, experiment: State, item: Sta
     : item.output;
   const required = parseStrictJsonText(String(row.required_terms_json));
   const forbidden = parseStrictJsonText(String(row.forbidden_terms_json));
-  if (typeof text !== "string" || !Array.isArray(required) || !Array.isArray(forbidden)) return false;
-  const total = required.length + forbidden.length;
-  const normalized = (s: string) => s.normalize("NFKC").toLocaleLowerCase("ru").replace(/\s+/g, " ").trim();
-  const output = normalized(text);
-  if (!total || !output || ![...required, ...forbidden].every(value => typeof value === "string" && normalized(value))) return false;
-  const correct = required.filter(s => output.includes(normalized(s))).length + forbidden.filter(s => !output.includes(normalized(s))).length;
-  return item.qualityScore === Math.round(correct / total * 10_000) / 100;
+  return typeof text === "string" && matchesEvalTermScore(text, required, forbidden, item.qualityScore);
 }
 
 function scoreEvent(db: SyncDatabase, project: string, item: State, kind: "human" | "model_judge") {
