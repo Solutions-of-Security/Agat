@@ -55,30 +55,13 @@ test("built lite installation returns the first Python worker results to two loc
 
   const runs: { id: string; project: string; subject: string; user: typeof admin }[] = [];
   for (const project of projects) {
-    await admin("/projects", { id: project, name: project });
-    const scope = { projectIds: [project], roles: ["operator"] };
-    const principal = await admin("/auth/principals", { username: "user-" + project, kind: "user", ...scope });
-    const key = await admin(`/auth/principals/${principal.subject}/credentials`, {
-      label: "Install", purpose: "personal", application: "browser", scopes: ["read", "run"], ...scope,
-      expiresAt: new Date(Date.now() + 3600000).toISOString(),
-    });
-    const agent = await admin("/agents", { name: "Reader", role: "Reader", systemPrompt: "Read synthetic input",
-      model }, 201, project);
-    const user = await lite.login(key.token, project);
-    const me = await user("/auth/me");
-    assert.equal(me.subject, principal.subject);
-    assert.equal(me.globalProjectAccess, false);
-    assert.deepEqual(me.roles, ["operator"]);
-    assert.equal(me.activeProjectId, project);
-    assert.equal(me.identitySource, "local-session");
-    assert.equal(me.authenticationMode, "local");
-    assert.deepEqual((await user("/projects")).projects.map((p: { id: string }) => p.id), [project]);
-    const run = await user("/runs", { name: `First ${project}`, input: `input-${project}`, agentIds: [agent.id],
+    const { user, agentId, subject, readRun } = await lite.operator(admin, project, model, "Read synthetic input");
+    const run = await user("/runs", { name: `First ${project}`, input: `input-${project}`, agentIds: [agentId],
       approvalRequired: false });
     assert.ok(typeof run.id === "string" && run.id.length > 0);
-    runs.push({ project, user, id: run.id, subject: principal.subject });
+    runs.push({ project, user, id: run.id, subject });
     await lite.worker(model, port);
-    const result = lite.getRun(run.id, project, key.token);
+    const result = readRun(run.id);
     assert.equal(result.id, run.id);
     assert.equal(result.status, "completed");
     assert.equal(result.stages[0].output, `answer-${project}`);

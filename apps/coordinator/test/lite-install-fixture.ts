@@ -46,7 +46,30 @@ function command(executable: string, args: string[], cwd: string, env: NodeJS.Pr
   return { child, closed, output: () => [output.stdout, output.stderr] };
 }
 
-export async function installLite() {
+export function loopbackClient(port: number) {
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+  return async function request(path: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
+    // The parent may have enabled an HTTP proxy. Never route test credentials through it.
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = httpRequest({ host, port, path, method: options.method, headers: options.headers,
+        agent: false, signal: AbortSignal.timeout(10000) }, resolve);
+      req.once("error", reject);
+      req.end(options.body);
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) throw new Error("Unexpectedly large lite response");
+      chunks.push(chunk);
+    }
+    const body = Buffer.concat(chunks).toString("utf8");
+    return { status: response.statusCode, cookies: response.headers["set-cookie"] ?? [],
+      text: () => body, json: () => parse(body) };
+  };
+}
+
+export async function installLite(lifetimeMs = 180000) {
   assert.ok(!process.env.NODE_DEBUG, "Run without Node debug logging of child process options");
   const reservation = createServer();
   const port = await listen(reservation);
@@ -84,7 +107,7 @@ export async function installLite() {
   }
   async function start() {
     assert.ok(!instance);
-    const proc = command(process.execPath, [join(root, "apps/coordinator/dist/server.js")], cwd, config, 180000);
+    const proc = command(process.execPath, [join(root, "apps/coordinator/dist/server.js")], cwd, config, lifetimeMs);
     instance = proc;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Coordinator startup timeout")), 30000);
@@ -131,25 +154,7 @@ export async function installLite() {
     assert.equal(result.status, 0, "agat runs get failed");
     return parse(result.stdout);
   }
-  async function request(path: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
-    // The parent may have enabled an HTTP proxy. Never route test credentials through it.
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const req = httpRequest({ host, port, path, method: options.method, headers: options.headers,
-        agent: false, signal: AbortSignal.timeout(10000) }, resolve);
-      req.once("error", reject);
-      req.end(options.body);
-    });
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of response) {
-      size += chunk.length;
-      if (size > 2 * 1024 * 1024) throw new Error("Unexpectedly large lite response");
-      chunks.push(chunk);
-    }
-    const body = Buffer.concat(chunks).toString("utf8");
-    return { status: response.statusCode, cookies: response.headers["set-cookie"] ?? [],
-      text: () => body, json: () => parse(body) };
-  }
+  const request = loopbackClient(port);
   async function login(token: string, project = "default") {
     const response = await request("/api/v1/auth/local/login", { method: "POST",
       headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ token: remember(token) }) });
@@ -169,11 +174,32 @@ export async function installLite() {
       return result.json();
     };
   }
+  async function operator(admin: Awaited<ReturnType<typeof login>>, project: string, model: string, systemPrompt: string) {
+    await admin("/projects", { id: project, name: project });
+    const scope = { projectIds: [project], roles: ["operator"] };
+    const principal = await admin("/auth/principals", { username: "user-" + project, kind: "user", ...scope });
+    const key = await admin(`/auth/principals/${principal.subject}/credentials`, {
+      label: "Install", purpose: "personal", application: "browser", scopes: ["read", "run"], ...scope,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    });
+    const agent = await admin("/agents", { name: "Reader", role: "Reader", systemPrompt, model }, 201, project);
+    const user = await login(key.token, project);
+    const me = await user("/auth/me");
+    assert.equal(me.subject, principal.subject);
+    assert.equal(me.globalProjectAccess, false);
+    assert.deepEqual(me.roles, ["operator"]);
+    assert.equal(me.activeProjectId, project);
+    assert.equal(me.identitySource, "local-session");
+    assert.equal(me.authenticationMode, "local");
+    assert.deepEqual((await user("/projects")).projects.map((p: { id: string }) => p.id), [project]);
+    return { user, agentId: String(agent.id), subject: String(principal.subject),
+      readRun: (id: string) => getRun(id, project, key.token) };
+  }
   async function dispose() {
     try {
       await stop();
       assert.ok(logs.every(log => secrets.every(value => !log.includes(value))), "Credential in child process log");
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   }
-  return { bootstrap, start, stop, request, login, worker, getRun, dispose };
+  return { bootstrap, start, stop, request, login, worker, operator, dispose };
 }

@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/integration/lite-ollama.test.ts",
     "test/lite-install.integration.test.ts",
     "test/developer-workspace.integration.test.ts",
     "test/region-loss-dr-postgres.integration.test.ts",
