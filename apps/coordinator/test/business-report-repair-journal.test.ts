@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { repairCode, runRepair } from "../../../scripts/run-report-repair.js";
 import { sha } from "../../../scripts/lib/report-comparison-cases.js";
 import { models, study } from "../../../scripts/lib/report-profile-study.js";
+import { replayRepair } from "../../../scripts/lib/report-repair-replay.js";
 import { localVersion } from "../../../scripts/lib/report-repair-local.js";
 import { journalLimit, newJournal, privatePath, readRecording } from "../../../scripts/lib/report-repair-journal.js";
 import { studySeries } from "./report-study-log-fixture.js";
@@ -76,10 +77,15 @@ async function experiment(t: TestContext, failAtEnd: boolean) {
     assert.equal(report.calls, expectedCalls);
     assert.equal(report.positions, 120);
     assert.equal(report.sha256, sha(readFileSync(privatePath(destination))));
+    const replayed = await replayRepair([...args, report.sha256]);
+    assert.equal(replayed.calls, report.calls);
+    assert.equal(replayed.comparisons.length, report.positions);
+    assert.equal(replayed.comparisons[0]!.branch, "paired");
   }
   assert.equal(calls, expectedCalls);
   assert.equal(checks, expectedCalls * 2);
   const bytes = readFileSync(privatePath(destination));
+  if (failAtEnd) await assert.rejects(replayRepair([...args, sha(bytes)]));
   if (process.platform !== "win32") assert.equal(statSync(privatePath(destination)).mode & 0o077, 0);
   await assert.rejects(run());
   assert.equal(calls, expectedCalls);
