@@ -18,7 +18,7 @@ function parse(body: string) {
   catch { throw new Error("Expected JSON from lite installation"); }
 }
 
-export async function readModelMarker(request: IncomingMessage, model: string, markers: readonly string[], prefix = "") {
+export async function readModelMessages(request: IncomingMessage, model: string) {
   if (request.method !== "POST" || request.url !== "/v1/chat/completions") throw Error("Unexpected fixture request");
   let raw = "";
   request.setEncoding("utf8");
@@ -28,9 +28,14 @@ export async function readModelMarker(request: IncomingMessage, model: string, m
   }
   const body = parse(raw);
   if (body.model !== model || !Array.isArray(body.messages)) throw Error("Unexpected model request");
-  const messages = JSON.stringify(body.messages);
-  const matches = markers.filter(value => messages.includes(prefix + value));
-  if (matches.length !== 1 || !body.messages.some((item: { role: string; content: string }) =>
+  return body.messages as Array<{ role: string; content: string }>;
+}
+
+export async function readModelMarker(request: IncomingMessage, model: string, markers: readonly string[], prefix = "") {
+  const messages = await readModelMessages(request, model);
+  const text = JSON.stringify(messages);
+  const matches = markers.filter(value => text.includes(prefix + value));
+  if (matches.length !== 1 || !messages.some(item =>
     item?.role === "user" && typeof item.content === "string" && item.content.includes(prefix + matches[0]))) {
     throw Error("Expected one user task marker");
   }
@@ -192,11 +197,12 @@ export async function installLite(lifetimeMs = 180000, privateMarkers: readonly 
     const pair = cookie.split(";")[0]!;
     remember(pair.slice(pair.indexOf("=") + 1));
     const csrf = remember(response.json().csrfToken);
-    return async (path: string, body?: unknown, status = body === undefined ? 200 : 201, target = project) => {
+    return async (path: string, body?: unknown, status = body === undefined ? 200 : 201, target = project,
+      method: "GET" | "POST" | "DELETE" = body === undefined ? "GET" : "POST") => {
       const result = await request("/api/v1" + path, {
         headers: { origin, cookie: pair, "x-agat-csrf-token": csrf, "x-agat-project-id": target,
           "content-type": "application/json" },
-        method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+        method, body: JSON.stringify(body),
       });
       assert.equal(result.status, status, path);
       return status === 204 ? undefined : result.json();

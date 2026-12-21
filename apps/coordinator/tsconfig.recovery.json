@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/lite-chat.integration.test.ts",
     "test/lite-failures.integration.test.ts",
     "test/lite-readiness.integration.test.ts",
     "test/integration/lite-upgrade.test.ts",
