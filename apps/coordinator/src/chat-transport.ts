@@ -130,7 +130,7 @@ export interface Delivery {
   telegram?: { recipient: string; text: string };
 }
 export type Outcome = { status: "delivered" | "dead-letter" | "unknown" | "retry"; delaySeconds?: number };
-type ChatDispatch = (start: () => void) => void;
+export type ChatDispatch = (start: () => void) => void;
 export type ChatSender = (delivery: Delivery, beforeSend: () => void, dispatch?: ChatDispatch) => Promise<Outcome>;
 
 const policy = { allowLoopback: false, maxResponseBytes: 64 * 1024, timeoutMs: 10_000 };
@@ -255,17 +255,87 @@ export function createChatSender(config: ChatConfig, post = postJson): ChatSende
   };
 }
 
-/** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
-export async function registerWebhook(bot: NonNullable<ChatConfig["telegram"]>, origin: string, beforeSend: () => void, post = postJson): Promise<void> {
+type TelegramBot = NonNullable<ChatConfig["telegram"]>;
+
+function webhookUrl(origin: string) {
   const url = new URL("/api/v1/chat/telegram/webhook", origin);
-  if (url.protocol !== "https:") throw new Error("Для Telegram требуется публичный HTTPS origin");
+  if (url.protocol !== "https:" || url.username || url.password || !["", "80", "88", "8443"].includes(url.port)) {
+    throw new Error("Для Telegram требуется публичный HTTPS origin на порту 443, 80, 88 или 8443");
+  }
+  return url.href;
+}
+
+// The webhook secret is write-only. Even a matching configuration does not
+// confirm the secret, a working endpoint, or the delivery of any update.
+export interface TelegramWebhookInfo {
+  configuration: "absent" | "other-address" | "other-settings" | "matches";
+  pendingUpdateCount: number;
+  lastErrorAt: number | null;
+  lastSynchronizationErrorAt: number | null;
+}
+
+function optionalUnixSeconds(value: unknown) {
+  if (value === undefined) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 253402300799) {
+    throw new Error("Некорректное время события");
+  }
+  return value;
+}
+
+function validWebhookFields(info: ObjectRecord) {
+  const count = info.max_connections;
+  const updates = info.allowed_updates;
+  return typeof info.url === "string" && (info.url === "" || URL.canParse(info.url)) &&
+    typeof info.has_custom_certificate === "boolean" &&
+    (count === undefined || (typeof count === "number" && Number.isSafeInteger(count) && count > 0 && count <= 100)) &&
+    (updates === undefined || (Array.isArray(updates) && updates.every(name => typeof name === "string" && name !== ""))) &&
+    (info.ip_address === undefined || typeof info.ip_address === "string") &&
+    (info.last_error_message === undefined || typeof info.last_error_message === "string");
+}
+
+export async function checkWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
+  post = postJson, dispatch?: ChatDispatch): Promise<TelegramWebhookInfo> {
+  const expected = webhookUrl(origin);
   try {
-    const response = await post(`https://api.telegram.org/bot${bot.token}/setWebhook`, JSON.stringify({
-      url: url.href, secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
-    }), {}, beforeSend);
+    const response = await post(`https://api.telegram.org/bot${bot.token}/getWebhookInfo`, "{}", {}, beforeSend, dispatch);
+    const payload = telegramResponse(response);
+    const info = record(payload?.result);
+    const pending = info.pending_update_count;
+    if (response.status === 200 && payload?.ok === true && payload.error_code === undefined && payload.parameters === undefined &&
+        validWebhookFields(info) && typeof pending === "number" && Number.isSafeInteger(pending) && pending >= 0) {
+      const settings = !info.has_custom_certificate && info.max_connections === 1 &&
+        Array.isArray(info.allowed_updates) && info.allowed_updates.length === 1 && info.allowed_updates[0] === "message";
+      return {
+        configuration: info.url === "" ? "absent" : info.url !== expected ? "other-address"
+          : settings ? "matches" : "other-settings",
+        pendingUpdateCount: pending, lastErrorAt: optionalUnixSeconds(info.last_error_date),
+        lastSynchronizationErrorAt: optionalUnixSeconds(info.last_synchronization_error_date),
+      };
+    }
+  } catch { /* The response, including URLs, error messages and IPs, stays private. */ }
+  throw new Error("Telegram не подтвердил состояние webhook");
+}
+
+async function changeWebhook(bot: TelegramBot, method: "setWebhook" | "deleteWebhook", body: object,
+  beforeSend: () => void, post: PostJson, dispatch?: ChatDispatch): Promise<void> {
+  try {
+    const response = await post(`https://api.telegram.org/bot${bot.token}/${method}`, JSON.stringify(body), {}, beforeSend, dispatch);
     const payload = telegramResponse(response);
     if (response.status === 200 && payload?.ok === true && payload.result === true &&
-      payload.error_code === undefined && payload.parameters === undefined) return;
+        payload.error_code === undefined && payload.parameters === undefined) return;
   } catch { /* No upstream URL, token or response in the API error. */ }
-  throw new Error("Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
+  throw new Error(method === "deleteWebhook" ? "Telegram не подтвердил удаление webhook"
+    : "Telegram не подтвердил регистрацию webhook. Проверьте конфигурацию и статус у провайдера.");
+}
+
+export function unregisterWebhook(bot: TelegramBot, beforeSend: () => void, post = postJson, dispatch?: ChatDispatch) {
+  return changeWebhook(bot, "deleteWebhook", { drop_pending_updates: false }, beforeSend, post, dispatch);
+}
+
+/** Called only by an installation admin. Never interpolate Telegram errors (may contain secrets). */
+export async function registerWebhook(bot: TelegramBot, origin: string, beforeSend: () => void,
+  post = postJson, dispatch?: ChatDispatch): Promise<void> {
+  return changeWebhook(bot, "setWebhook", {
+    url: webhookUrl(origin), secret_token: bot.secret, allowed_updates: ["message"], max_connections: 1,
+  }, beforeSend, post, dispatch);
 }

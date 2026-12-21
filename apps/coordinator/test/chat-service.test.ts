@@ -14,7 +14,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { a2aHttpRequest } from "../src/a2a-transport.js";
 import { ChatService, ChatError } from "../src/chat-service.js";
-import { chatConfig, createChatSender, registerWebhook, splitTelegram, telegramHeading, telegramParts, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
+import { chatConfig, checkWebhook, createChatSender, registerWebhook, splitTelegram, telegramHeading, telegramParts, type ChatSender, type Delivery, type Outcome } from "../src/chat-transport.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
 import { AgatStore } from "../src/database.js";
 import { LocalIdentityProvider } from "../src/local-identities.js";
@@ -1418,7 +1418,11 @@ test("revoking a binding cancels active runs, invalidates the previous owner and
   f.store.enforceRunIdentities();
   await f.chat.pump();
   assert.equal(f.sent.length, 0);
-  assert.equal((await f.read(url)).turns[0]?.status, "cancelled");
+  const result = await f.read(url);
+  assert.equal(result.turns[0]?.status, "cancelled");
+  assert.deepEqual(result.deliveries.map(row => [row.type, row.status]), [
+    ["cancelled", "dead-letter"], ["accepted", "dead-letter"],
+  ]);
   f.receive(2, "test");
   assert.equal(f.count(), 1);
 });
@@ -2343,3 +2347,741 @@ for (const budget of ["project","connection"] as const) test(
     assert.equal(summary().spentMicros,shared);
     assert.equal(summary().heldMicros,reserve);
   });
+
+const hookInfo = {
+  url: origin + base + "telegram/webhook", has_custom_certificate: false, pending_update_count: 3,
+  last_error_date: 1700000000, last_error_message: secret, last_synchronization_error_date: 1700000001,
+  ip_address: "192.0.2.42", max_connections: 1, allowed_updates: ["message"],
+};
+const expectedInfo = { configuration: "matches", pendingUpdateCount: 3, lastErrorAt: 1700000000,
+  lastSynchronizationErrorAt: 1700000001 };
+
+test("the Telegram webhook check projects only configuration, queue length and timestamps", async () => {
+  for (const [patch, configuration] of [
+    [{}, "matches"], [{ url: "" }, "absent"], [{ url: "https://elsewhere.invalid/" + token }, "other-address"],
+    [{ url: hookInfo.url + "?secret=" + secret }, "other-address"],
+    [{ max_connections: 2 }, "other-settings"], [{ has_custom_certificate: true }, "other-settings"],
+    [{ allowed_updates: ["message", "poll"] }, "other-settings"], [{ allowed_updates: undefined }, "other-settings"],
+  ] as const) {
+    const result = await checkWebhook(config.telegram!, origin, () => {}, async (url, body) => {
+      assert.equal(url, "https://api.telegram.org/bot" + token + "/getWebhookInfo");
+      assert.equal(body, "{}");
+      return { status: 200, headers: { "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ ok: true, result: { ...hookInfo, ...patch }, description: token })) };
+    });
+    assert.deepEqual(result, { ...expectedInfo, configuration });
+  }
+});
+
+test("the Telegram webhook check rejects incomplete or contradictory responses without exposing details", async () => {
+  for (const raw of [
+    '{"ok":true,"ok":false}', '{"ok":true,"result":true}', token,
+    JSON.stringify({ ok: true, result: hookInfo, error_code: 409 }),
+    JSON.stringify({ ok: true, result: hookInfo, parameters: {} }),
+    ...[null, -1, 1.2, "3", Number.MAX_SAFE_INTEGER + 1].map(pending_update_count =>
+      JSON.stringify({ ok: true, result: { ...hookInfo, pending_update_count } })),
+    ...[{ url: null }, { url: "invalid" }, { has_custom_certificate: "yes" }, { last_error_date: null },
+      { max_connections: "1" }, { max_connections: 101 }, { allowed_updates: [null] }, { allowed_updates: {} },
+      { ip_address: false }, { last_error_message: {} },
+      { last_synchronization_error_date: -1 }].map(patch => JSON.stringify({ ok: true, result: { ...hookInfo, ...patch } })),
+  ]) {
+    await assert.rejects(checkWebhook(config.telegram!, origin, () => {}, async () => ({
+      status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(raw),
+    })), { message: "Telegram не подтвердил состояние webhook" });
+  }
+  for (const status of [200, 206, 302, 503]) {
+    await assert.rejects(checkWebhook(config.telegram!, origin, () => {}, async () => ({
+      status, headers: { "content-type": "application/json" }, duplicateHeaders: status === 200 ? ["content-type"] : [],
+      body: Buffer.from(JSON.stringify({ ok: true, result: hookInfo })),
+    })), { message: "Telegram не подтвердил состояние webhook" });
+  }
+  for (const manage of [registerWebhook, checkWebhook]) {
+    for (const invalid of ["http://127.0.0.1", "https://agat.example:3000"]) {
+      let posted = false;
+      await assert.rejects(manage(config.telegram!, invalid, () => {}, async () => {
+        posted = true;
+        throw new Error(token + secret);
+      }), /HTTPS origin/);
+      assert.equal(posted, false);
+    }
+  }
+});
+
+function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup = () => {},
+  trace: (phase: string) => void = () => {}) {
+  const calls: string[] = [];
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(dns, "lookup", async () => {
+    trace("dns");
+    lookup();
+    return [{ address: "2001:4860:abcd::1", family: 6 }];
+  });
+  t.mock.method(https, "request", (options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
+    trace("open");
+    const path = String(options.path);
+    calls.push(path);
+    let body = "";
+    const request = new EventEmitter();
+    return Object.assign(request, {
+      setTimeout() {},
+      write(bytes: Buffer) { trace("write"); body += bytes.toString(); },
+      end() {
+        trace("end");
+        queueMicrotask(() => {
+          trace("ack");
+          const payload = response(path, body);
+          if (payload instanceof Error) {
+            request.emit("error", payload);
+            return;
+          }
+          const reply = Object.assign(new EventEmitter(), { statusCode: 200, headers: { "content-type": "application/json" } });
+          receive(reply);
+          reply.emit("data", Buffer.from(JSON.stringify(payload)));
+          reply.emit("end");
+        });
+      },
+    });
+  });
+  syncBuiltinESMExports();
+  return calls;
+}
+
+for (const operation of ["register", "check"] as const) {
+  const path = base + "telegram/" + operation;
+  const route = "/bot" + token + (operation === "register" ? "/setWebhook" : "/getWebhookInfo");
+
+  test("Telegram " + operation + " locks only through request.end and rechecks the configuration", async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    peer.db.exec("PRAGMA busy_timeout = 0");
+    t.after(() => peer.close());
+    const trace: [string, boolean][] = [];
+    let payload: unknown;
+    const calls = telegramStub(t, (_path, body) => {
+      payload = JSON.parse(body);
+      return { ok: true, result: operation === "register" ? true : hookInfo };
+    }, undefined, phase => {
+      try { peer.db.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if (!(error instanceof Error) || !/locked|busy/i.test(error.message)) throw error;
+        trace.push([phase, false]);
+        return;
+      }
+      peer.db.exec("ROLLBACK");
+      trace.push([phase, true]);
+    });
+    const result = await f.chat.request(f.actor, "POST", path, {});
+    assert.deepEqual(calls, [route]);
+    assert.deepEqual(result, operation === "register" ? { registered: true } : expectedInfo);
+    assert.deepEqual(payload, operation === "register"
+      ? { url: hookInfo.url, secret_token: secret, allowed_updates: ["message"], max_connections: 1 } : {});
+    assert.deepEqual(trace, [["dns", true], ["open", false], ["write", false], ["end", false], ["ack", true]]);
+  });
+
+  for (const change of ["revoke", "scope", "project", "rotate", "stop", "late", "uncertain"] as const) {
+    test("Telegram " + operation + " handles " + change + " without retry or upstream details", async t => {
+      const f = fixture(t);
+      const peer = f.newStore();
+      const current = structuredClone(config);
+      const service = new ChatService(f.store, f.ids, current);
+      t.after(() => { service.stop(); peer.close(); });
+      const revoke = () => peer.db.prepare("UPDATE local_identity_credentials SET expires_at = 0 WHERE id = ?")
+        .run(f.principal.credential.id);
+      const calls = telegramStub(t, () => {
+        if (change === "late") revoke();
+        return change === "uncertain" ? { ok: false, description: secret + token }
+          : { ok: true, result: operation === "register" ? true : hookInfo };
+      }, () => {
+        if (change === "revoke") revoke();
+        if (change === "scope") peer.db.prepare("UPDATE local_identity_credentials SET scopes_json = ? WHERE id = ?")
+          .run('["read","run"]', f.principal.credential.id);
+        if (change === "project") current.telegram!.project = "other";
+        if (change === "rotate") current.telegram!.secret += "_";
+        if (change === "stop") service.stop();
+      });
+      const status = { revoke: 401, scope: 403, project: 409, rotate: 409, stop: 503, late: 401, uncertain: 502 }[change];
+      await assert.rejects(service.request(f.actor, "POST", path, {}), (error: Error & { status?: number }) => {
+        assert.equal(error.status, status);
+        assert.ok(!error.message.includes(secret) && !error.message.includes(token));
+        return true;
+      });
+      assert.deepEqual(calls, change === "late" || change === "uncertain" ? [route] : []);
+    });
+  }
+}
+
+test("webhook administration accepts only the installation administrator and fixed settings over HTTP", async t => {
+  const f = fixture(t);
+  const calls = telegramStub(t, path => ({ ok: true, result: path.endsWith("getWebhookInfo") ? hookInfo : true }));
+  const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+    deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const key = (projects: string[], scopes: ("admin" | "read" | "run")[]) => f.ids.issueCredential(f.actor.subject, {
+      roles: ["admin"], projectIds: projects, purpose: "personal", label: "test", application: "test", scopes,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    }).token;
+    const projectKey = key(["alpha"], ["admin", "read", "run"]);
+    const limited = key(["*"], ["read", "run"]);
+    const post = (action: string, token: string | null = f.principal.token, input: unknown = {}, project = "alpha") =>
+      fetch(`http://127.0.0.1:${address.port}${base}telegram/${action}`, { method: "POST",
+        headers: { "x-agat-project-id": project, "content-type": "application/json",
+          ...(token && { authorization: "Bearer " + token }) }, body: JSON.stringify(input) });
+    for (const action of ["register", "check", "control", "disable", "enable", "unregister"]) {
+      assert.equal((await post(action, null)).status, 401);
+      assert.equal((await post(action, projectKey)).status, 403);
+      assert.equal((await post(action, limited)).status, 403);
+      assert.equal((await post(action, undefined, {}, "default")).status, 403);
+      assert.equal((await post(action + "?url=redirect")).status, 400);
+      for (const input of [[], null, "url", { url: "https://elsewhere.invalid" }, { secret_token: "other" }]) {
+        assert.equal((await post(action, undefined, input)).status, 400);
+      }
+    }
+    assert.deepEqual(calls, []);
+    for (const action of ["register", "check"]) {
+      const result = await post(action);
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await result.json(), action === "register" ? { registered: true } : expectedInfo);
+    }
+    const preview = await (await post("control")).json();
+    assert.equal(preview.enabled, true);
+    f.store.db.exec(`CREATE TRIGGER fail_outbound_audit BEFORE INSERT ON events WHEN NEW.type = 'chat.telegram.disabled'
+      BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`);
+    const failed = await post("disable", undefined, { controlVersion: preview.controlVersion, confirmClose: true });
+    assert.equal(failed.status, 503);
+    assert.doesNotMatch(await failed.text(), /audit unavailable/);
+    f.store.db.exec("DROP TRIGGER fail_outbound_audit");
+    const disabled = await post("disable", undefined, { controlVersion: preview.controlVersion, confirmClose: true });
+    assert.equal(disabled.status, 200);
+    const send = () => fetch(`http://127.0.0.1:${address.port}${base}telegram/webhook`, {
+      method: "POST", headers: { "x-telegram-bot-api-secret-token": secret, "content-type": "application/json" },
+      body: JSON.stringify(update(3, "hello")),
+    });
+    assert.equal((await send()).status, 503);
+    const paused = await (await post("control")).json();
+    assert.equal(paused.enabled, false);
+    assert.equal((await post("enable", undefined, { controlVersion: paused.controlVersion })).status, 200);
+    assert.equal((await send()).status, 200);
+    assert.deepEqual(calls, ["/bot" + token + "/setWebhook", "/bot" + token + "/getWebhookInfo"]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+for (const operation of ["register", "check"]) {
+  for (const phase of ["dns", "ack"]) {
+    test("webhook administration rechecks the UI session at " + phase + " for " + operation, async t => {
+      const f = fixture(t);
+      const peer = f.newStore();
+      t.after(() => peer.close());
+      let changed = 0;
+      const calls = telegramStub(t, () => ({ ok: true, result: operation === "register" ? true : hookInfo }),
+        undefined, current => {
+          if (current === phase) changed += Number(peer.db.prepare("DELETE FROM local_identity_sessions WHERE credential_id = ?")
+            .run(f.principal.credential.id).changes);
+        });
+      const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+        deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+      try {
+        const address = server.address();
+        assert.ok(address && typeof address !== "string");
+        const host = "http://127.0.0.1:" + address.port;
+        const headers = { origin, "content-type": "application/json", "x-agat-project-id": "alpha" };
+        const login = await fetch(host + "/api/v1/auth/local/login", { method: "POST", headers,
+          body: JSON.stringify({ token: f.principal.token }) });
+        assert.equal(login.status, 200);
+        const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+        const { csrfToken } = await login.json();
+        const result = await fetch(host + base + "telegram/" + operation, { method: "POST", body: "{}",
+          headers: { ...headers, cookie, "x-agat-csrf-token": csrfToken } });
+        assert.equal(changed, 1);
+        assert.equal(f.ids.verify(f.principal.token).subject, f.actor.subject);
+        assert.equal(result.status, 401);
+        assert.doesNotMatch(await result.text(), /pendingUpdateCount|configuration|registered/);
+        assert.equal(calls.length, phase === "dns" ? 0 : 1);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  }
+}
+
+test("webhook administration requires an existing project even with a global administrator", async t => {
+  const f = fixture(t);
+  const calls = telegramStub(t, () => ({ ok: true, result: true }));
+  const current = structuredClone(config);
+  current.telegram!.project = "absent";
+  const chat = new ChatService(f.store, f.ids, current);
+  t.after(() => chat.stop());
+  for (const operation of ["register", "check"]) {
+    const actor = { ...f.actor, projectId: "absent" };
+    await assert.rejects(chat.request(actor, "POST", base + "telegram/" + operation, {}), { status: 409 });
+  }
+  assert.deepEqual(calls, []);
+});
+
+function localBot(f: ReturnType<typeof fixture>) {
+  const post = (op: string, data: unknown = {}) => f.chat.request(f.actor, "POST", base + "telegram/" + op, data);
+  const read = () => post("control") as Promise<{
+    controlVersion: string; installationId: string; enabled: boolean; openConversations: number;
+  }>;
+  const disable = async () => post("disable", { controlVersion: (await read()).controlVersion, confirmClose: true });
+  const enable = async () => post("enable", { controlVersion: (await read()).controlVersion });
+  return { post, read, disable, enable };
+}
+
+test("local bot control survives restarts, keeps an accepted run and never resumes the closed queue", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "private prompt");
+  const first = await f.read(url);
+  const run = first.turns[0]!.runId;
+  const preview = await control.read();
+  assert.equal(preview.openConversations, 1);
+  assert.equal(preview.enabled, true);
+  assert.equal(preview.installationId, "123456");
+  assert.deepEqual(Object.keys(preview).sort(), ["controlVersion", "enabled", "installationId", "openConversations"]);
+  const disabled = { installationId: "123456", enabled: false, closedConversations: 1 };
+  assert.deepEqual(await control.disable(), disabled);
+  assert.equal(f.store.getRun(run, "alpha")!.status, "queued");
+  f.restart();
+  assert.equal((await control.read()).enabled, false);
+  const settings = await f.chat.request(f.actor, "GET", base + "config") as { telegram: unknown; telegramAdmin: boolean };
+  assert.equal(settings.telegram, null);
+  assert.equal(settings.telegramAdmin, true);
+  assert.throws(() => f.receive(2, "/new"), { status: 503 });
+  await assert.rejects(f.create({ bindingId: f.binding.id }), { status: 409 });
+  assert.equal(f.finish("kept").run.id, run);
+  await f.chat.pump();
+  const saved = f.store.db.prepare("SELECT status, answer FROM chat_turns WHERE run = ?").get(run);
+  assert.equal(saved?.status, "completed");
+  assert.equal(saved?.answer, "kept");
+  const after = await f.read(url);
+  assert.equal(after.turns[0]!.answer, "kept");
+  assert.deepEqual(after.deliveries.map(d => d.status), ["dead-letter"]);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(await control.enable(), { installationId: "123456", enabled: true, closedConversations: 0 });
+  f.restart();
+  f.receive(3, "orphan");
+  const next = await f.create({ bindingId: f.binding.id });
+  await f.chat.pump();
+  assert.equal(f.sent.length, 0);
+  const prior = after.deliveries[0]!;
+  await assert.rejects(f.chat.request(f.actor, "POST", url + "/replay",
+    { eventId: prior.eventId, deliveryVersion: prior.deliveryVersion }), { status: 409 });
+  f.receive(4, "new prompt");
+  await f.chat.pump();
+  assert.equal((await f.read(next)).turns.length, 1);
+  assert.equal(f.sent.length, 1);
+  assert.notEqual(f.sent[0]!.event.eventId, prior.eventId);
+  const audit = f.store.db.prepare("SELECT type, data_json FROM events WHERE type LIKE 'chat.telegram.%' ORDER BY id").all();
+  assert.deepEqual(audit.map(row => row.type), ["chat.telegram.disabled", "chat.telegram.enabled"]);
+  for (const value of [token, secret, preview.controlVersion, "private prompt", f.binding.id]) {
+    assert.ok(!JSON.stringify(audit).includes(value));
+  }
+});
+
+test("local bot control is explicit and bound to the exact conversations, credential, configuration and time", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const first = await f.create({ bindingId: f.binding.id });
+  const initial = (await control.read()).controlVersion;
+  const disable = (controlVersion: string) => ({ controlVersion, confirmClose: true });
+  for (const input of [{}, { controlVersion: initial }, { ...disable(initial), confirmClose: false },
+    { ...disable(initial), installationId: "123456" }]) {
+    await assert.rejects(control.post("disable", input), { status: 400 });
+  }
+  const nextKey = f.ids.issueCredential(f.actor.subject, { label: "other key", purpose: "personal", roles: ["admin"],
+    projectIds: ["*"], application: "test", scopes: ["admin", "read"], expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+  const other = { ...f.ids.verify(nextKey.token), projectId: "alpha" };
+  await assert.rejects(f.chat.request(other, "POST", base + "telegram/disable", disable(initial)), { status: 409 });
+  const rotated = structuredClone(config);
+  rotated.telegram!.token += "_";
+  const changed = new ChatService(f.store, f.ids, rotated);
+  t.after(() => changed.stop());
+  await assert.rejects(changed.request(f.actor, "POST", base + "telegram/disable", disable(initial)), { status: 409 });
+  await f.chat.request(f.actor, "POST", first + "/close", {});
+  await f.create({ bindingId: f.binding.id });
+  assert.equal((await control.read()).openConversations, 1);
+  await assert.rejects(control.post("disable", disable(initial)), { status: 409 });
+  const past = (await control.read()).controlVersion;
+  f.advance(900_000);
+  await assert.rejects(control.post("disable", disable(past)), { status: 409 });
+  await control.disable();
+  const saved = (await control.read()).controlVersion;
+  await control.enable();
+  await control.disable();
+  await assert.rejects(control.post("enable", { controlVersion: saved }), { status: 409 });
+  assert.equal((await control.read()).enabled, false);
+});
+
+test("local bot control is scoped to one bot and leaves the web dialog and callback active", async t => {
+  const f = fixture(t);
+  const other = structuredClone(config);
+  other.telegram!.installation = "777";
+  other.telegram!.token = "777:" + "y".repeat(40);
+  other.telegram!.secret = "Y".repeat(40);
+  const peer = new ChatService(f.store, f.ids, other);
+  t.after(() => peer.stop());
+  const binding = f.ids.createBinding({ subject: f.actor.subject, projectId: "alpha", installationId: "777",
+    externalUserId: "23456", provider: "telegram" });
+  const otherSession = await peer.request(f.actor, "POST", base + "conversations",
+    { bindingId: binding.id, agentId: f.agent.id }) as { id: string };
+  const url = await f.create({ bindingId: f.binding.id });
+  const web = await f.create({ callback: true });
+  f.receive(10, "/help");
+  const state = localBot(f);
+  const prior = await state.read();
+  assert.equal(prior.openConversations, 1);
+  await assert.rejects(peer.request(f.actor, "POST", base + "telegram/disable",
+    { controlVersion: prior.controlVersion, confirmClose: true }), { status: 409 });
+  await state.disable();
+  assert.equal(f.store.db.prepare("SELECT closed FROM chat_sessions WHERE id = ?").get(otherSession.id)!.closed, 0);
+  assert.equal((await f.read(url)).deliveries[0]!.status, "dead-letter");
+  await f.chat.request(f.actor, "POST", web + "/turns", { eventId: "next", text: "web message" });
+  f.finish("web result");
+  await f.chat.pump();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0]!.telegram, undefined);
+  assert.equal(f.sent[0]!.event.type, "completed");
+});
+
+test("local bot control rolls back on failed queue, session, state or audit writes", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "/help");
+  const state = localBot(f);
+  const preview = await state.read();
+  for (const fragment of [
+    "INSERT ON chat_telegram_controls BEGIN SELECT RAISE(IGNORE)",
+    "UPDATE OF status ON chat_outbox BEGIN SELECT RAISE(IGNORE)",
+    "UPDATE OF closed ON chat_sessions BEGIN SELECT RAISE(IGNORE)",
+    "INSERT ON events WHEN NEW.type = 'chat.telegram.disabled' BEGIN SELECT RAISE(ABORT, 'audit unavailable')",
+  ]) {
+    f.store.db.exec("CREATE TRIGGER no_change BEFORE " + fragment + "; END");
+    await assert.rejects(state.disable(), (error: ChatError) => {
+      assert.equal(error.status, 503);
+      assert.doesNotMatch(error.message, /audit unavailable/);
+      return true;
+    });
+    f.store.db.exec("DROP TRIGGER no_change");
+    assert.deepEqual(await state.read(), preview);
+    assert.equal((await f.read(url)).deliveries[0]!.status, "pending");
+  }
+  await state.disable();
+  assert.equal((await state.read()).enabled, false);
+  f.store.db.exec("CREATE TRIGGER no_enable BEFORE UPDATE ON chat_telegram_controls BEGIN SELECT RAISE(IGNORE); END");
+  await assert.rejects(state.enable(), { status: 503 });
+  assert.equal((await state.read()).enabled, false);
+});
+
+for (const phase of ["before", "after"] as const) {
+  test("local bot control from another connection during delivery " + phase + " handoff", async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    const service = new ChatService(peer, new LocalIdentityProvider(peer.db, origin), config);
+    t.after(() => { service.stop(); peer.close(); });
+    const url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "/help");
+    let starts = 0, disabled = false;
+    const worker = new ChatService(f.store, f.ids, config, async (_item, check, dispatch) => {
+      check();
+      const start = () => dispatch!(() => { starts++; });
+      if (phase === "after") start();
+      const preview = await service.request(f.actor, "POST", base + "telegram/control", {}) as { controlVersion: string };
+      await service.request(f.actor, "POST", base + "telegram/disable",
+        { controlVersion: preview.controlVersion, confirmClose: true });
+      disabled = true;
+      if (phase === "before") start();
+      return { status: "retry", delaySeconds: 2 };
+    }, () => Date.now() + 5000);
+    t.after(() => worker.stop());
+    await worker.pump();
+    assert.equal(disabled, true);
+    assert.equal(starts, phase === "after" ? 1 : 0);
+    assert.equal((await f.read(url)).deliveries[0]!.status, "dead-letter");
+    await localBot(f).enable();
+    f.advance(60000);
+    await f.chat.pump();
+    assert.equal(f.sent.length, 0);
+  });
+}
+
+for (const variant of ["installation", "project"] as const) {
+  test("local bot control leaves queued messages for another " + variant + " on shared SQLite", async t => {
+    const f = fixture(t);
+    const current = structuredClone(config);
+    const bot = current.telegram!;
+    if (variant === "installation") {
+      bot.installation = "777";
+      bot.token = "777:" + "K".repeat(40);
+    } else bot.project = "default";
+    const actor = { ...f.actor, projectId: bot.project };
+    const agent = f.store.createAgent({ name: "Other", role: "Analyst", systemPrompt: "Test", model: "synthetic" }, bot.project);
+    const binding = f.ids.createBinding({ subject: actor.subject, projectId: bot.project, installationId: bot.installation,
+      externalUserId: "23456", provider: "telegram" });
+    const peer = f.newStore();
+    const sent: Delivery[] = [];
+    let now = Date.now();
+    const service = new ChatService(peer, new LocalIdentityProvider(peer.db, origin), current, async (entry, check, dispatch) => {
+      check();
+      dispatch!(() => sent.push(entry));
+      return { status: "delivered" };
+    }, () => now);
+    t.after(() => { service.stop(); peer.close(); });
+    const opened = await service.request(actor, "POST", base + "conversations",
+      { bindingId: binding.id, agentId: agent.id }) as { id: string };
+    const incoming = update(10, "/help");
+    now += 1000;
+    incoming.message.date = Math.floor(now / 1000);
+    service.receiveTelegram(bot.secret, incoming);
+    const status = () => f.store.db.prepare("SELECT status FROM chat_outbox WHERE session = ?").get(opened.id)!.status;
+    assert.equal(status(), "pending");
+    f.advance(5000);
+    await localBot(f).disable();
+    await f.chat.pump();
+    assert.equal(status(), "pending");
+    assert.equal(f.sent.length, 0);
+    await service.pump();
+    assert.equal(sent.length, 1);
+    assert.equal(status(), "delivered");
+  });
+}
+
+for (const cleanup of ["delete", "expire"] as const) {
+  test("local bot control preserves an accepted run after closed history cleanup by " + cleanup, async t => {
+    const f = fixture(t);
+    const url = await f.create({ bindingId: f.binding.id });
+    f.receive(1, "keep this run");
+    const turn = (await f.read(url)).turns[0]!;
+    await localBot(f).disable();
+    if (cleanup === "delete") await f.chat.request(f.actor, "DELETE", url, { turnId: turn.id });
+    else {
+      f.advance(31 * 86_400_000);
+      await f.chat.pump();
+    }
+    assert.equal(f.store.db.prepare("SELECT 1 FROM chat_turns WHERE run = ?").get(turn.runId), undefined);
+    assert.equal(f.store.getRun(turn.runId, "alpha")!.status, "queued");
+    assert.equal(f.finish("standalone").run.id, turn.runId);
+    assert.equal(f.store.getRun(turn.runId, "alpha")!.status, "completed");
+  });
+}
+
+async function webhookRemoval(f: ReturnType<typeof fixture>) {
+  const control = localBot(f);
+  await control.disable();
+  const preview = await control.read();
+  const data = { controlVersion: preview.controlVersion, confirmRemove: true };
+  return { control, data, remove: () => control.post("unregister", data) };
+}
+
+for (const state of ["matches", "settings", "absent", "other", "ambiguous", "failed"] as const) {
+  test("webhook removal checks the configured destination and keeps pending updates for " + state, async t => {
+    const f = fixture(t);
+    const { control, remove, data } = await webhookRemoval(f);
+    const info = "/bot" + token + "/getWebhookInfo";
+    const drop = "/bot" + token + "/deleteWebhook";
+    const bodies: unknown[] = [];
+    const calls = telegramStub(t, (route, body) => {
+      bodies.push(JSON.parse(body));
+      if (route === info) {
+        if (state === "failed") return { ok: false, description: secret };
+        const address = state === "absent" ? "" : state === "other" ? "https://other.invalid/" + token : hookInfo.url;
+        return { ok: true, result: { ...hookInfo, url: address, max_connections: state === "settings" ? 5 : 1 } };
+      }
+      return state === "ambiguous" ? { ok: true, result: true, error_code: 500, description: token } : { ok: true, result: true };
+    });
+    if (state === "other" || state === "failed" || state === "ambiguous") {
+      await assert.rejects(remove(), (error: ChatError) => {
+        assert.equal(error.status, state === "other" ? 409 : 502);
+        assert.ok(!error.message.includes(secret) && !error.message.includes(token));
+        return true;
+      });
+    } else assert.deepEqual(await remove(), { registered: false, removed: state !== "absent" });
+    const changed = ["matches", "settings", "ambiguous"].includes(state);
+    assert.deepEqual(calls, changed ? [info, drop] : [info]);
+    assert.deepEqual(bodies, changed ? [{}, { drop_pending_updates: false }] : [{}]);
+    const after = await control.read();
+    assert.equal(after.enabled, false);
+    assert.notEqual(after.controlVersion, data.controlVersion);
+    assert.equal("webhookBusy" in after, state === "ambiguous");
+    await assert.rejects(remove(), { status: 409 });
+    assert.equal(calls.length, changed ? 2 : 1);
+  });
+}
+
+test("webhook removal requires a stopped channel, a live preview and explicit acknowledgement", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: true }));
+  const old = (await control.read()).controlVersion;
+  await assert.rejects(control.post("unregister", { controlVersion: old, confirmRemove: true }), { status: 409 });
+  const { data, remove } = await webhookRemoval(f);
+  for (const bad of [{}, { confirmRemove: true }, { ...data, confirmRemove: false }, { ...data, drop_pending_updates: true }]) {
+    await assert.rejects(control.post("unregister", bad), { status: 400 });
+  }
+  await assert.rejects(control.post("unregister", { ...data, controlVersion: old }), { status: 409 });
+  f.advance(900_000);
+  await assert.rejects(remove(), { status: 409 });
+  await assert.rejects(control.post("register", { controlVersion: old }), { status: 409 });
+  assert.deepEqual(calls, []);
+});
+
+test("webhook removal blocks overlapping mutations and local enable, including on a second connection", async t => {
+  const f = fixture(t);
+  const { remove, control, data } = await webhookRemoval(f);
+  const peer = f.newStore();
+  const service = new ChatService(peer, new LocalIdentityProvider(peer.db, origin), config);
+  t.after(() => { service.stop(); peer.close(); });
+  const post = (action: string, body: object) => service.request(f.actor, "POST", base + "telegram/" + action, body);
+  const calls = telegramStub(t, path => ({ ok: true, result: path.endsWith("getWebhookInfo") ? hookInfo : true }));
+  const working = remove();
+  const attempts = [
+    post("register", {}), post("unregister", data), post("check", {}),
+    post("enable", { controlVersion: data.controlVersion }),
+  ];
+  await Promise.all(attempts.map(work => assert.rejects(work, { status: 409 })));
+  assert.deepEqual(await working, { registered: false, removed: true });
+  assert.equal(calls.length, 2);
+  assert.equal((await control.read()).enabled, false);
+  await control.enable();
+  assert.equal((await control.read()).enabled, true);
+});
+
+for (const change of ["token", "revoke", "expire", "replace", "version"] as const) {
+  test("webhook removal rechecks " + change + " between the query and delete handoff", async t => {
+    const f = fixture(t);
+    const { control, data } = await webhookRemoval(f);
+    if (change === "version") f.advance(899_000);
+    const current = structuredClone(config);
+    const now = Number(data.controlVersion.split(".")[0]) - (change === "version" ? 1000 : 900_000);
+    let time = now, queries = 0;
+    const service = new ChatService(f.store, f.ids, current, undefined, () => time);
+    t.after(() => service.stop());
+    const calls = telegramStub(t, () => ({ ok: true, result: hookInfo }), () => {
+      if (++queries !== 2) return;
+      if (change === "expire") time += 60_000;
+      if (change === "version") time += 1000;
+      if (change === "replace") f.store.db.exec("UPDATE chat_telegram_webhooks SET id = 'new-operation'");
+      if (change === "token") current.telegram!.token += "_";
+      if (change === "revoke") f.store.db.prepare("UPDATE local_identity_credentials SET expires_at = 0 WHERE id = ?")
+        .run(f.principal.credential.id);
+    });
+    await assert.rejects(service.request(f.actor, "POST", base + "telegram/unregister", data),
+      { status: change === "revoke" ? 401 : 409 });
+    assert.equal(queries, 2);
+    assert.deepEqual(calls, ["/bot" + token + "/getWebhookInfo"]);
+    if (change !== "revoke") {
+      const status = await control.read();
+      assert.equal(status.enabled, false);
+      assert.equal("webhookBusy" in status, change === "replace");
+    }
+  });
+}
+
+test("webhook removal after a lost receipt never repeats on restart or expires a newer operation", async t => {
+  const f = fixture(t);
+  const { remove, control } = await webhookRemoval(f);
+  const calls = telegramStub(t, path => path.endsWith("getWebhookInfo")
+    ? { ok: true, result: hookInfo } : new Error("connection closed " + secret));
+  await assert.rejects(remove(), (error: ChatError) => {
+    assert.equal(error.status, 502);
+    assert.ok(!error.message.includes(secret));
+    return true;
+  });
+  f.restart();
+  const pending = await control.read();
+  assert.equal("webhookBusy" in pending, true);
+  await assert.rejects(control.enable(), { status: 409 });
+  await assert.rejects(control.post("register"), { status: 409 });
+  f.advance(60_000);
+  await f.chat.pump();
+  assert.deepEqual(calls, ["/bot" + token + "/getWebhookInfo", "/bot" + token + "/deleteWebhook"]);
+  assert.equal("webhookBusy" in await control.read(), false);
+  await assert.rejects(control.post("enable", { controlVersion: pending.controlVersion }), { status: 409 });
+  assert.deepEqual(await control.post("check"), expectedInfo);
+  assert.equal((await control.read()).enabled, false);
+  assert.equal(calls.length, 3);
+});
+
+test("webhook removal controls allow a local stop while a register request is resolving DNS", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: true }));
+  const registration = control.post("register", { controlVersion: (await control.read()).controlVersion });
+  const stopped = control.disable();
+  await assert.rejects(registration, { status: 409 });
+  assert.deepEqual(await stopped, { installationId: "123456", enabled: false, closedConversations: 0 });
+  assert.equal((await control.read()).enabled, false);
+  assert.equal(calls.length, 0);
+});
+
+for (const source of ["enabled", "binding", "late"] as const) {
+  test("webhook removal respects another project's use of the same bot via " + source, async t => {
+    const f = fixture(t);
+    const peer = f.newStore();
+    t.after(() => peer.close());
+    const auth = new LocalIdentityProvider(peer.db, origin);
+    const other = () => auth.createBinding({ subject: f.actor.subject, projectId: "default", installationId: "123456",
+      externalUserId: "789", provider: "telegram" });
+    if (source === "enabled") peer.db.exec(`INSERT INTO chat_telegram_controls(project,installation,enabled,revision)
+      VALUES ('default','123456',1,'revision')`);
+    if (source === "binding") other();
+    const { remove, control } = await webhookRemoval(f);
+    let dns = 0;
+    const calls = telegramStub(t, path => ({ ok: true, result: path.endsWith("getWebhookInfo") ? hookInfo : true }),
+      () => { if (++dns === 2 && source === "late") other(); });
+    await assert.rejects(remove(), { status: 409 });
+    await assert.rejects(control.post("register"), { status: 409 });
+    assert.deepEqual(calls, source === "late" ? ["/bot" + token + "/getWebhookInfo"] : []);
+    const status = await control.read();
+    assert.equal(status.enabled, false);
+    assert.ok("webhookShared" in status);
+    assert.ok(!JSON.stringify(status).includes("default"));
+    peer.db.exec(`INSERT INTO chat_telegram_controls(project,installation,enabled,revision)
+      VALUES ('default','123456',0,'disabled') ON CONFLICT(project,installation)
+      DO UPDATE SET enabled = 0, revision = excluded.revision`);
+    const fresh = await control.read();
+    assert.equal("webhookShared" in fresh, false);
+    assert.deepEqual(await control.post("unregister", { controlVersion: fresh.controlVersion, confirmRemove: true }),
+      { registered: false, removed: true });
+  });
+}
+
+test("webhook removal reserves time for the mutation even after a long preflight pause", async t => {
+  const f = fixture(t);
+  const { remove, control } = await webhookRemoval(f);
+  let dns = 0;
+  const calls = telegramStub(t, path => path.endsWith("getWebhookInfo") ? { ok: true, result: hookInfo }
+    : new Error("lost confirmation"), () => { if (++dns === 2) f.advance(59_999); });
+  await assert.rejects(remove(), { status: 502 });
+  assert.equal(calls.length, 2);
+  f.advance(59_999);
+  await assert.rejects(control.enable(), { status: 409 });
+  assert.equal("webhookBusy" in await control.read(), true);
+  f.advance(1);
+  assert.equal("webhookBusy" in await control.read(), false);
+});
+
+for (const failure of ["ignored", "commit"] as const) {
+  test("webhook removal never starts a mutation when reserving time fails at " + failure, async t => {
+    const f = fixture(t);
+    const { remove, control } = await webhookRemoval(f);
+    const calls = telegramStub(t, path => ({ ok: true, result: path.endsWith("getWebhookInfo") ? hookInfo : true }));
+    const db = f.store.db;
+    db.exec(`CREATE TABLE delayed_check (project TEXT REFERENCES projects(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fail_renew BEFORE UPDATE OF deadline ON chat_telegram_webhooks WHEN NEW.deadline > 0
+      BEGIN ${failure === "ignored" ? "SELECT RAISE(IGNORE)" : "INSERT INTO delayed_check VALUES ('absent')"}; END;`);
+    await assert.rejects(remove(), { status: 503 });
+    assert.deepEqual(calls, ["/bot" + token + "/getWebhookInfo"]);
+    assert.equal(db.prepare("SELECT 1 FROM delayed_check").get(), undefined);
+    const after = await control.read();
+    assert.equal(after.enabled, false);
+    assert.equal("webhookBusy" in after, false);
+  });
+}
