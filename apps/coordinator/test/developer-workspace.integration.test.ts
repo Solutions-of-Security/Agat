@@ -2,7 +2,7 @@
 // The immutable Git snapshot, MCP gateway, Job payload, isolated bridge,
 // program under test and persisted receipts all use the regular code.
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,9 +10,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { AgatStore } from "../src/database.js";
+import { ApprovalConflict } from "../src/approval-decisions.js";
+import { AgatStore, McpCallConflict } from "../src/database.js";
 import { KubernetesApiError, parseSandboxLog, type KubernetesTransport } from "../src/local-workers.js";
-import { managedTools } from "../src/managed-stdio.js";
+import { checkedWorkspaceEvidence, managedTools } from "../src/managed-stdio.js";
 import { McpGateway } from "../src/mcp.js";
 import { KubernetesSandboxExecutor } from "../src/sandbox.js";
 import { CoordinatorTelemetry } from "../src/telemetry.js";
@@ -48,7 +49,7 @@ class LocalJobs implements KubernetesTransport {
   private live = false;
   private readonly resources = new Map<string, string>();
 
-  constructor(readonly image: string) {}
+  constructor(readonly image: string, private interrupt?: (stop: "claimed" | "produced") => void) {}
 
   private run(body: Json) {
     const spec = object(object(object(body.spec).template).spec);
@@ -97,6 +98,7 @@ class LocalJobs implements KubernetesTransport {
       const metadata = object(body?.metadata);
       assert.equal(metadata.namespace, namespace);
       if (resource === "secrets") {
+        this.interrupt?.("claimed");
         assert.equal(this.resources.size, 0);
         this.name = String(metadata.name);
         const data = object(body?.data);
@@ -160,8 +162,82 @@ class LocalJobs implements KubernetesTransport {
     assert.match(url, /\/pods\/tool-pod\/log\?container=tool$/);
     assert.equal(limit, maxBytes);
     assert.ok(this.log);
-    return parseSandboxLog(this.log, maxBytes) as T;
+    const result = parseSandboxLog(this.log, maxBytes);
+    if (this.interrupt) {
+      const envelope = object(JSON.parse(this.ticket));
+      const { serverSha256, ...reply } = object(result);
+      assert.equal(serverSha256, envelope.serverSha256);
+      const receipt = checkedWorkspaceEvidence(reply, envelope.arguments);
+      assert.ok(receipt);
+      assert.equal(receipt.passed, true);
+      this.interrupt("produced");
+    }
+    return result as T;
   }
+}
+
+const stops = { claimed: 81, produced: 82, saved: 83, settled: 84 } as const;
+type Stop = keyof typeof stops;
+
+function openStore(root: string) {
+  return new AgatStore(path.join(root, "coordinator.db"), {
+    artifactsDir: path.join(root, "artifacts"), credentialsKey: "fixture-only",
+  });
+}
+
+function connectStore(store: AgatStore, jobs: LocalJobs) {
+  const sandbox = new KubernetesSandboxExecutor({
+    enabled: true, namespace, wasiImage: "unused", runtimeClass: "", networkPolicyEnforced: true,
+  }, jobs, async ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 50))));
+  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "fixture", exporterEndpoint: "" });
+  return new McpGateway(store, telemetry, {
+    enabled: true, requestTimeoutSeconds: 35, maxResponseBytes: maxBytes, approvalTtlSeconds: 300,
+  }, undefined, sandbox);
+}
+
+// Exit without closing SQLite or unwinding the gateway. The Docker container
+// is either not started or already finished, so it cannot outlive this child.
+async function interruptApproval(input: { root: string; image: string; id: string; stop: Stop }) {
+  const { root, image, id, stop } = input;
+  assert.ok(Object.hasOwn(stops, stop));
+  assert.match(image, /^sha256:[0-9a-f]{64}$/);
+  const store = openStore(root);
+  const interrupt = (position: Stop) => {
+    if (position !== stop) return;
+    const row = store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(id);
+    fs.writeSync(1, JSON.stringify({ position, id, status: row?.status, invoked: jobs.invoked, closed: jobs.closed.length }));
+    process.exit(stops[stop]);
+  };
+  const jobs = new LocalJobs(image, interrupt);
+  const gateway = connectStore(store, jobs);
+  const commit = store.completeMcpToolCall.bind(store);
+  store.completeMcpToolCall = (...args) => {
+    commit(...args);
+    interrupt("saved");
+  };
+  const result = await gateway.decideCall(id, "approve", "default", "operator");
+  assert.equal(result.status, "completed");
+  interrupt("settled");
+  throw new Error("The coordinator did not reach the interruption point");
+}
+
+function runChild(root: string, image: string, id: string, stop: Stop) {
+  const child = spawnSync(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), "--interrupt-git"], {
+    input: JSON.stringify({ root, image, id, stop }), encoding: "utf8", timeout: 60_000,
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, stops[stop], child.stderr);
+  const saved = stop === "saved" || stop === "settled";
+  const interrupted = JSON.parse(child.stdout);
+  assert.deepEqual(interrupted, {
+    position: stop, id, status: saved ? "completed" : "executing",
+    invoked: stop === "claimed" ? [] : ["call/verify"], closed: saved ? 1 : 0,
+  });
+}
+
+if (process.argv[2] === "--interrupt-git") {
+  assert.equal(process.env.AGAT_TEST_DEVELOPER_DOCKER, "1");
+  await interruptApproval(JSON.parse(fs.readFileSync(0, "utf8")));
 }
 
 type WorkspaceTask = {
@@ -241,16 +317,8 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
   }).trim().split("\n").map(line => JSON.parse(line) as CreateMcpServerInput);
 
   const jobs = new LocalJobs(image);
-  const sandbox = new KubernetesSandboxExecutor({
-    enabled: true, namespace, wasiImage: "unused", runtimeClass: "", networkPolicyEnforced: true,
-  }, jobs, async ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 50))));
-  const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "fixture", exporterEndpoint: "" });
-  const open = () => new AgatStore(path.join(root, "coordinator.db"), {
-    artifactsDir: path.join(root, "artifacts"), credentialsKey: "fixture-only",
-  });
-  const connect = (store: AgatStore) => new McpGateway(store, telemetry, {
-    enabled: true, requestTimeoutSeconds: 35, maxResponseBytes: maxBytes, approvalTtlSeconds: 300,
-  }, undefined, sandbox);
+  const open = () => openStore(root);
+  const connect = (store: AgatStore) => connectStore(store, jobs);
   let store = open();
   t.after(() => store.close());
   let gateway = connect(store);
@@ -388,6 +456,86 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
     assert.ok(calls.delete(event.callId), "expected one cleanup per executed call");
   }
   assert.deepEqual([...calls], [cancelled]);
+  // Each cut gets a fresh stage so a prior write cannot mask a retry.
+  store.completeLease(nodeId, leaseId, "done");
+  for (const stop of Object.keys(stops) as Stop[]) {
+    const trial = store.createRun({ name: "interruption", input: "check", agentIds: ["collector"], approvalRequired: false });
+    const active = store.leaseNext(nodeId)!;
+    assert.equal(active.run.id, trial.id);
+    const input = { ...request("verify", changes("correct")), leaseId: active.leaseId };
+    const pending = await gateway.callLeaseTool(input);
+    assert.equal(pending.status, "waiting_approval");
+    const id = pending.callId;
+    const submitted = jobs.invoked.length;
+    store.close();
+    try {
+      runChild(root, image, id, stop);
+    } finally {
+      store = open();
+      gateway = connect(store);
+    }
+    const saved = stop === "saved" || stop === "settled";
+    const assertNoResult = (response: McpToolCallResponse) => {
+      assert.equal(response.callId, id);
+      assert.equal(response.result, undefined);
+      const row = store.db.prepare("SELECT result_blob, result_sha256, result_bytes FROM mcp_tool_calls WHERE id = ?").get(id);
+      assert.ok(row);
+      assert.deepEqual([row.result_blob, row.result_sha256, row.result_bytes], [null, null, null]);
+      assert.equal(store.developerWorkspaceEvidence(id, "default"), null);
+    };
+    const replay = await gateway.callLeaseTool(input);
+    assert.equal(replay.callId, id);
+    assert.equal(replay.status, saved ? "completed" : "executing");
+    await assert.rejects(approve(id), ApprovalConflict);
+    await assert.rejects(gateway.callLeaseTool({ ...input, arguments: changes("incorrect") }), McpCallConflict);
+    if (saved) {
+      const receipt = toolData(replay);
+      assert.equal(receipt.passed, true);
+      assert.equal(receipt.snapshotSha256, snapshotSha256);
+      assert.equal(receipt.patch, task.patch("correct"));
+      assert.deepEqual(store.developerWorkspaceEvidence(id, "default")?.evidence, receipt);
+    } else {
+      assertNoResult(replay);
+      // Advance only this execution window. Keep the worker lease alive.
+      assert.equal(store.db.prepare("UPDATE mcp_tool_calls SET expires_at = ? WHERE id = ? AND status = 'executing'")
+        .run(new Date(0).toISOString(), id).changes, 1);
+      const expired = await gateway.callLeaseTool(input);
+      assert.equal(expired.status, "expired");
+      assertNoResult(expired);
+    }
+    reopen();
+    const final = await gateway.callLeaseTool(input);
+    assert.equal(final.callId, id);
+    assert.equal(final.status, saved ? "completed" : "expired");
+    if (saved) assert.deepEqual(final.result, replay.result);
+    else assertNoResult(final);
+    assert.equal(jobs.invoked.length, submitted);
+    const actions = store.listRunMcpActions(trial.id, "default")!.actions;
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]!.callId, id);
+    assert.equal(actions[0]!.outcome, saved ? "response_received" : "unknown");
+    const events = store.db.prepare("SELECT type, data_json FROM events WHERE run_id = ?").all(trial.id)
+      .filter(row => JSON.parse(String(row.data_json)).callId === id);
+    const count = (name: string) => events.filter(event => event.type === name).length;
+    assert.equal(count("mcp.approval.approved"), 1);
+    assert.equal(count("mcp.call.completed"), saved ? 1 : 0);
+    assert.equal(count("mcp.call.outcome_unknown"), saved ? 0 : 1);
+    assert.equal(count("mcp.sandbox.cleanup"), stop === "settled" ? 1 : 0);
+    if (stop === "settled") {
+      const cleanup = JSON.parse(String(events.find(row => row.type === "mcp.sandbox.cleanup")!.data_json));
+      assert.deepEqual([cleanup.job, cleanup.secret, cleanup.networkPolicy, cleanup.uncertain],
+        ["stopped", "delete_requested", "delete_requested", false]);
+    }
+    assert.equal(store.failLease(nodeId, active.leaseId, "interrupted worker").retrying, false);
+    const failure = store.db.prepare("SELECT data_json FROM events WHERE run_id = ? AND stage_id = ? AND type = 'stage.failed'")
+      .get(trial.id, active.stage.id);
+    const reason = JSON.parse(String(failure?.data_json));
+    assert.equal(reason.sideEffectGuard, true);
+    assert.ok(reason.attempt < reason.maxAttempts);
+    assert.equal(store.leaseNext(nodeId), null);
+    t.diagnostic(JSON.stringify({ stop, task: task.title, callId: id, runId: trial.id, outcome: actions[0]!.outcome,
+      cleanup: count("mcp.sandbox.cleanup"), replayedJobs: jobs.invoked.length - submitted }));
+  }
   assert.equal(git(["status", "--porcelain"]), "");
   assert.equal(git(["rev-parse", "HEAD"]).trim(), baseCommit);
   for (const file of files) assert.equal(fs.readFileSync(path.join(repo, file.path), "utf8"), file.before);
