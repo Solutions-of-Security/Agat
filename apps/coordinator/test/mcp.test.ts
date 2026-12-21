@@ -3130,6 +3130,33 @@ describe("MCP gateway and risk policy", () => {
       [[null, lease.stage.id, call.callId]]);
   });
 
+  it("binds an MCP release to one emergency command even for identical reasons and timestamps", t => {
+    const { store } = setup();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const actor = { subject: "admin", display: "Administrator" };
+    const initial = store.getMcpEmergencyDenyState();
+    assert.ok(initial.revision);
+    assert.match(initial.revision, /^[a-f0-9]{64}$/);
+    const one = store.setMcpEmergencyDeny(true, "Pause", actor, initial.revision);
+    assert.ok(one.revision);
+    const off = store.setMcpEmergencyDeny(false, "Ready", actor, one.revision);
+    assert.ok(off.revision);
+    const two = store.setMcpEmergencyDeny(true, "Pause", actor, off.revision);
+    assert.ok(two.revision);
+    assert.notEqual(one.revision, two.revision);
+    assert.deepEqual({ ...one, revision: two.revision }, two);
+    const events = () => store.db.prepare("SELECT id FROM events WHERE type LIKE 'mcp.emergency_deny.%' ORDER BY id").all();
+    const before = events();
+    assert.equal(before.length, 3);
+    const stale = one.revision, initialVersion = initial.revision;
+    assert.throws(() => store.setMcpEmergencyDeny(false, "Ready", actor, stale), /Запрет MCP изменился/);
+    assert.throws(() => store.setMcpEmergencyDeny(true, "Pause", actor, initialVersion), /Запрет MCP изменился/);
+    assert.deepEqual(events(), before);
+    assert.deepEqual(store.getMcpEmergencyDenyState(), two);
+    assert.equal(store.setMcpEmergencyDeny(false, "Ready", actor, two.revision).enabled, false);
+    assert.equal(events().length, 4);
+  });
+
   it("central emergency deny rejects pending and stale-lease calls without contacting upstream", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];

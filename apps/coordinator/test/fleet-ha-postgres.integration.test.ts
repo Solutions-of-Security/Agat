@@ -3736,9 +3736,9 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       }));
       const base = `http://127.0.0.1:${child.port}/api/v1/mcp`;
       const headers = (project: string) => ({ "content-type": "application/json", "x-agat-project-id": project, "x-agat-admin-token": key });
-      const change = (project: string, enabled: boolean) => fetch(base + "/emergency-deny", {
+      const change = (project: string, enabled: boolean, expectedRevision?: string, origin = base) => fetch(origin + (enabled ? "/emergency-deny" : "/emergency-deny/release"), {
         method: "PUT", headers: headers(project), signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ enabled, reason: name }),
+        body: JSON.stringify({ enabled, reason: name, expectedRevision }),
       });
       const waiting = owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval'").all();
       assert.deepEqual(waiting.map(row => String(row.id)).sort(), pending.map(row => row.id).sort());
@@ -3750,17 +3750,53 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       for (const { project, id, run } of pending) {
         const read = await fetch(base + "/policy", { headers: headers(project), signal: AbortSignal.timeout(10_000) });
         assert.equal(read.status, 200);
-        assert.equal((await read.json()).emergencyDeny.reason, name);
+        const saved = (await read.json()).emergencyDeny;
+        assert.equal(saved.enabled, true);
+        assert.equal(saved.reason, name);
+        assert.equal(saved.revision, state.revision);
         const record = owner.db.prepare("SELECT status FROM mcp_tool_calls WHERE project_id = ? AND id = ?").get(project, id);
         assert.equal(record?.status, "rejected");
         const events = owner.db.prepare("SELECT data_json FROM events WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'")
           .all(project, run);
         assert.deepEqual(events.map(event => JSON.parse(String(event.data_json)).callId), [id]);
       }
-      const lifted = await change(projects[1], false);
-      assert.equal(lifted.status, 200);
-      assert.equal((await lifted.json()).enabled, false);
-      assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+      assert.match(state.revision, /^[0-9a-f]{64}$/);
+      assert.equal((await change(projects[1], false)).status, 409);
+      assert.equal((await change(projects[1], false, "bad")).status, 400);
+      assert.equal(owner.getMcpEmergencyDenyState().revision, state.revision);
+      const peer = await startCoordinatorProcess(coordinatorProcessEnvironment(name + "-peer", artifacts, {
+        AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+      }));
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      const releases: Promise<Response>[] = [];
+      try {
+        await locker.connect();
+        await locker.query("BEGIN");
+        await locker.query("SELECT pg_advisory_xact_lock(867530907)");
+        releases.push(change(projects[0], false, state.revision),
+          change(projects[1], false, state.revision, `http://127.0.0.1:${peer.port}/api/v1/mcp`));
+        await eventually(async () => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const blocked = await locker.query(`SELECT DISTINCT a.application_name FROM pg_stat_activity a
+            JOIN pg_locks l ON a.pid = l.pid WHERE l.locktype = 'advisory' AND NOT l.granted
+            AND a.application_name = ANY($1::text[])`, [[`agat-${name}-http-system`, `agat-${name}-peer-system`]]);
+          return blocked.rowCount === 2;
+        }, "Both coordinators must wait for the same emergency switch");
+        await locker.query("COMMIT");
+        const responses = await Promise.all(releases);
+        assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+        const lifted = await responses.find(response => response.status === 200)!.json();
+        assert.equal(lifted.enabled, false);
+        assert.notEqual(lifted.revision, state.revision);
+        const conflict = await responses.find(response => response.status === 409)!.json();
+        assert.equal(conflict.code, "MCP_EMERGENCY_CONFLICT");
+        assert.deepEqual(owner.getMcpEmergencyDenyState(), lifted);
+      } finally {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end();
+        await Promise.allSettled(releases);
+        await peer.stop();
+      }
     } finally {
       await child?.stop();
       try {

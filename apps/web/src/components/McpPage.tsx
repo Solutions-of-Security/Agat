@@ -558,9 +558,13 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     } catch (requestError) {
       // A failed sync updates the server state. A stale edit should keep its
       // local form but show current settings when the operator reopens it.
-      if (key.startsWith("sync:") || key === "save") await onChanged().catch(() => undefined);
+      if (key.startsWith("sync:") || key === "save" || key === "emergency-deny") await onChanged().catch(() => undefined);
       const message = (requestError instanceof Error && requestError.message) || "Операция MCP завершилась ошибкой";
-      if (key.startsWith("sync:") && requestError instanceof ApiError && [403,409].includes(requestError.status)) {
+      if (key === "emergency-deny" && !(requestError instanceof ApiError)) {
+        setError("Подтверждение команды не получено. Проверьте состояние запрета перед новой командой.");
+      } else if (key === "emergency-deny" && requestError instanceof ApiError && requestError.status === 404) {
+        setError("Команда недоступна. Обновите все координаторы и проверьте текущее состояние запрета.");
+      } else if (key.startsWith("sync:") && requestError instanceof ApiError && [403,409].includes(requestError.status)) {
         setError("Синхронизация отклонена. Проверьте адрес сервера и разрешения проекта.");
       } else if (key.startsWith("sync:")) {
         const id = key.slice(5);
@@ -638,15 +642,22 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     }
   }
 
+  const emergency = mcp.policy.emergencyDeny;
+  const emergencyRevision = typeof emergency.revision === "string" && /^[a-f0-9]{64}$/.test(emergency.revision)
+    ? emergency.revision : undefined;
+  const releaseUnavailable = emergency.enabled && !emergencyRevision;
+
   async function toggleEmergencyDeny() {
-    if (!canEmergencyDeny) return;
-    const enabling = !mcp.policy.emergencyDeny.enabled;
+    if (!canEmergencyDeny || releaseUnavailable) return;
+    const enabling = !emergency.enabled;
+    // Keep the revision that was shown when the user opened the dialog.
+    const expectedRevision = emergencyRevision;
     const decision = await requestAction({
       title: enabling ? "Включить аварийный запрет MCP?" : "Снять аварийный запрет MCP?",
       description: enabling
         ? "Все проекты этой установки перестанут принимать новые вызовы MCP."
         : "Все проекты этой установки снова смогут вызывать инструменты по своим правилам.",
-      subject: enabling ? "HTTP, WASI, OCI и STDIO" : mcp.policy.emergencyDeny.reason || "Причина не указана",
+      subject: enabling ? "HTTP, WASI, OCI и STDIO" : emergency.reason || "Причина не указана",
       subjectLabel: enabling ? "Транспорты" : "Причина запрета",
       focusSubject: !enabling,
       impact: enabling
@@ -657,7 +668,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
         : "При необходимости снова включите запрет. Это не отменит уже выполненные действия.",
       confirmLabel: enabling ? "Включить запрет" : "Снять запрет",
       tone: "danger",
-      acknowledgement: enabling ? undefined : "Я проверил условия снятия запрета для всех проектов",
+      acknowledgement: enabling ? undefined : "Условия проверены для всех проектов",
       input: {
         label: "Причина изменения",
         placeholder: enabling ? "Обнаружена ошибка в настройках" : "Правила проверены",
@@ -671,7 +682,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     const reason = decision.value;
     if (!decision.confirmed || !reason) return;
     try {
-      await run("emergency-deny", () => api.setMcpEmergencyDeny(enabling, reason));
+      await run("emergency-deny", () => api.setMcpEmergencyDeny(enabling, reason, expectedRevision));
     } catch {
       // Page-level error is already set.
     }
@@ -747,7 +758,10 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
             <strong>Новые вызовы MCP запрещены во всех проектах.</strong>{" "}
             Отклонено при включении запрета — {mcp.policy.emergencyDeny.pendingCallsDenied}.
             {" "}Выполняется по данным страницы — {mcp.policy.emergencyDeny.executingCalls}.
-            {" "}Причина — <bdi>{mcp.policy.emergencyDeny.reason || "не указана"}</bdi>
+            {" "}Причина — <bdi>{emergency.reason || "не указана"}</bdi>
+            {canEmergencyDeny && releaseUnavailable && (
+              <strong> Версия запрета не подтверждена. Обновите координатор и страницу перед снятием запрета.</strong>
+            )}
           </span>
         </p>
       ) : null}
@@ -756,7 +770,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
       <section className="mcp-policy-card" aria-label="MCP policy as code">
         <header>
           <div><span className="eyebrow">POLICY AS CODE</span><h2>{mcp.policy.document.name} · v{mcp.policy.version}</h2><p><code>{mcp.policy.sha256.slice(0, 16)}</code> · {mcp.policy.actor}</p></div>
-          {canEmergencyDeny ? <button className={`button ${mcp.policy.emergencyDeny.enabled ? "button--secondary" : "button--danger"}`} type="button" disabled={busyKey !== null} onClick={() => void toggleEmergencyDeny()}><Icon name="warning" size={15} />{mcp.policy.emergencyDeny.enabled ? "Снять emergency deny" : "Emergency deny"}</button> : null}
+          {canEmergencyDeny ? <button className={`button ${mcp.policy.emergencyDeny.enabled ? "button--secondary" : "button--danger"}`} type="button" disabled={busyKey !== null || releaseUnavailable} onClick={() => void toggleEmergencyDeny()}><Icon name="warning" size={15} />{mcp.policy.emergencyDeny.enabled ? "Снять emergency deny" : "Emergency deny"}</button> : null}
         </header>
         <div className="mcp-policy-editor">
           <textarea aria-label="MCP policy JSON" spellCheck={false} value={policyText} readOnly={!canPreviewPolicy} onChange={(event) => { setPolicyText(event.target.value); setPolicyPreview(null); }} />

@@ -330,6 +330,7 @@ test("installation-wide changes require an unrestricted local admin and admin sc
     ["PUT", "/settings/data-policy", { enabled: true }],
     ["PUT", "/nodes/missing/model-data-policy", { zone: "internal" }],
     ["PUT", "/mcp/emergency-deny", { enabled: true, reason: "Fixture" }],
+    ["PUT", "/mcp/emergency-deny/release", { enabled: false, expectedRevision: "a".repeat(64), reason: "Fixture" }],
     ["PATCH", "/fleet/nodes/missing/ring", { ring: "test" }],
     ["POST", "/nodes/missing/remote-wipe", { reason: "Fixture" }],
   ] as const;

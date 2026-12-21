@@ -86,7 +86,7 @@ import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { McpStartLimitExceeded } from "./mcp-start-limit.js";
-import { A2AOutboundConflict, CredentialRevisionConflict } from "./database.js";
+import { A2AOutboundConflict, CredentialRevisionConflict, McpEmergencyConflict } from "./database.js";
 import { DirectMessageError, reviewDirectMessage } from "./a2a-message-review.js";
 import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { connectionStatus } from "./connection-status.js";
@@ -2129,18 +2129,29 @@ export function createCoordinatorServer(
         return;
       }
 
-      if (request.method === "PUT" && pathname === "/api/v1/mcp/emergency-deny") {
+      const releaseMcpDeny = pathname === "/api/v1/mcp/emergency-deny/release";
+      if (request.method === "PUT" && (pathname === "/api/v1/mcp/emergency-deny" || releaseMcpDeny)) {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<{ enabled?: unknown; reason?: unknown }>(request);
+        const body = await readJson<{ enabled?: unknown; reason?: unknown; expectedRevision?: unknown }>(
+          request, JSON_LIMIT_BYTES, true);
         if (!hasInstallationAdminAccess(auth)) throw new HttpError(403, "Аварийный запрет MCP доступен только администратору установки");
-        const { enabled, reason } = body;
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Ожидается объект");
+        const { enabled, reason, expectedRevision } = body;
         if (typeof enabled !== "boolean") throw new HttpError(400, "enabled должен быть boolean");
-        if (typeof reason !== "string") throw new HttpError(400, "reason обязателен");
+        if (typeof reason !== "string" || !reason.trim() || reason.trim().length > 500) {
+          throw new HttpError(400, "Укажите причину длиной до 500 символов");
+        }
+        if (releaseMcpDeny && enabled) throw new HttpError(400, "Для снятия запрета требуется enabled=false");
+        // An emergency stop must remain available without a prior read.
+        if (!enabled && expectedRevision === undefined) throw new McpEmergencyConflict();
+        if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
+          throw new HttpError(400, "Неверная версия аварийного запрета MCP");
+        }
         // The flag and the pending calls in every project must change in one transaction.
         json(response, 200, runWithPostgresSystemScope(() => store.setMcpEmergencyDeny(enabled, reason, {
           subject: auth.subject,
           display: auth.username,
-        })));
+        }, expectedRevision)));
         return;
       }
 
@@ -4203,6 +4214,10 @@ export function createCoordinatorServer(
       }
       if (error instanceof CredentialRevisionConflict) {
         json(response, 409, { error: safeMessage(error), code: "CREDENTIAL_REVISION_CONFLICT" });
+        return;
+      }
+      if (error instanceof McpEmergencyConflict) {
+        json(response, 409, { error: safeMessage(error), code: "MCP_EMERGENCY_CONFLICT" });
         return;
       }
       if (error instanceof McpSettingsConflict) {

@@ -983,6 +983,7 @@ export interface McpPolicyDecision extends McpRiskDecision {
 }
 
 export interface McpEmergencyDenyState {
+  revision: string | null;
   enabled: boolean;
   reason: string;
   actor: string | null;

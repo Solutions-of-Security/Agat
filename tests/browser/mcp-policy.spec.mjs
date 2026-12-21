@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { LocalIdentityProvider } from "../../apps/coordinator/dist/local-identities.js";
 import { normalizeCatalogTools } from "../../apps/coordinator/dist/mcp.js";
 import { setProjectPolicy } from "../../apps/coordinator/dist/project-transfer-policy.js";
 import { withCatalog } from "./mcp-fixture.mjs";
@@ -251,7 +252,8 @@ test("emergency deny covers all projects and lifting it never resumes rejected c
       projects.push({ ask, status: () => gateway.getLeaseCall(nodeId, leaseId, pending.callId).status });
     }
 
-    const put = request => request.url() === origin + "/api/v1/mcp/emergency-deny" && request.method() === "PUT";
+    const initialRevision = store.getMcpEmergencyDenyState().revision;
+    const put = request => request.url().startsWith(origin + "/api/v1/mcp/emergency-deny") && request.method() === "PUT";
     const writes = [];
     page.on("request", request => { if (put(request)) writes.push(request.postDataJSON()); });
     await page.goto(origin + "/#tools");
@@ -301,7 +303,9 @@ test("emergency deny covers all projects and lifting it never resumes rejected c
       expect(project.status()).toBe("rejected");
       expect(await project.ask("blocked")).toMatchObject({ status: "rejected", error: expect.stringContaining("emergency-deny") });
     }
-    expect(store.getMcpPolicySnapshot("second").emergencyDeny).toMatchObject({ enabled: true, reason, pendingCallsDenied: 2 });
+    const denied = store.getMcpPolicySnapshot("second").emergencyDeny;
+    expect(denied).toMatchObject({ enabled: true, reason, pendingCallsDenied: 2 });
+    expect(denied.revision).not.toBe(initialRevision);
     await page.reload();
     await disable.click();
     await expect(dialog).toContainText(reason);
@@ -322,11 +326,185 @@ test("emergency deny covers all projects and lifting it never resumes rejected c
     await expect(enable).toBeVisible();
     await expect(banner).toHaveCount(0);
     await expect(summary.nth(2)).toHaveText("1");
-    expect(writes).toEqual([{ enabled: true, reason }, { enabled: false, reason: "Проверены правила" }]);
+    expect(writes).toEqual([
+      { enabled: true, reason, expectedRevision: initialRevision },
+      { enabled: false, reason: "Проверены правила", expectedRevision: denied.revision },
+    ]);
     for (const project of projects) {
       expect(project.status()).toBe("rejected");
       expect((await project.ask("fresh")).status).toBe("waiting_approval");
     }
     expect(contacts).toEqual([]);
   }, { upstream });
+});
+
+test("an old MCP confirmation cannot lift a newer emergency switch from a second administrator", async ({ page, request }, info) => {
+  await withCatalog(async ({ store, origin, owner }) => {
+    const users = new LocalIdentityProvider(store.db, origin);
+    const roles = ["admin"], projectIds = ["*"];
+    const peer = users.createPrincipal({ username: "second-admin", kind: "user", roles, projectIds });
+    const key = users.issueCredential(peer.subject, { label: "Fixture", purpose: "personal", application: "browser",
+      roles, projectIds, scopes: ["read", "admin"], expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+    const url = origin + "/api/v1/mcp/emergency-deny";
+    const login = async (client, token) => {
+      const response = await client.post(origin + "/api/v1/auth/local/login", { headers: { origin }, data: { token } });
+      expect(response.status()).toBe(200);
+      const headers = { origin, "x-agat-project-id": "default", "x-agat-csrf-token": (await response.json()).csrfToken };
+      return data => client.put(url, { headers, data });
+    };
+    const primary = await login(page.request, owner.token);
+    const other = await login(request, key.token);
+    const first = await primary({ enabled: true, reason: "Проверка отчётов" });
+    expect(first.status()).toBe(200);
+    const original = await first.json();
+    await page.goto(origin + "/#tools");
+    const writes = [];
+    page.on("request", r => { if (r.method() === "PUT" && r.url().startsWith(url)) writes.push(r.postDataJSON()); });
+    const disable = button(page, "Снять emergency deny");
+    const dialog = page.getByRole("dialog");
+    const confirm = async reason => {
+      await dialog.getByRole("checkbox").check();
+      await dialog.getByRole("textbox").fill(reason);
+      const result = page.waitForResponse(r => r.url() === url + "/release" && r.request().method() === "PUT");
+      await button(dialog, "Снять запрет").click();
+      return result;
+    };
+    await disable.click();
+    await expect(dialog).toContainText(original.reason);
+    const replacement = await other({ enabled: true, reason: "Проверка хранилища", expectedRevision: original.revision });
+    expect(replacement.status()).toBe(200);
+    const current = await replacement.json();
+    expect(current.actor).not.toBe(original.actor);
+    const stale = await confirm("Отчёты проверены");
+    expect(stale.status()).toBe(409);
+    expect((await stale.json()).code).toBe("MCP_EMERGENCY_CONFLICT");
+    expect(store.getMcpEmergencyDenyState()).toMatchObject(current);
+    await expect(page.locator(".mcp-page__error")).toContainText("Запрет MCP изменился");
+    await expect(page.locator(".mcp-banner--error")).toContainText(current.reason);
+    await disable.click();
+    await expect(dialog.locator(".action-dialog__subject")).toBeFocused();
+    await expect(dialog).toContainText(current.reason);
+    await expect(dialog.getByRole("textbox")).toHaveValue("");
+    await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+    await expect(button(dialog, "Снять запрет")).toBeDisabled();
+    await page.screenshot({ path: info.outputPath("emergency-review.png"), animations: "disabled", scale: "css" });
+    expect((await confirm("Обе проверки завершены")).status()).toBe(200);
+    await expect(button(page, "Emergency deny")).toBeVisible();
+    expect(writes).toEqual([
+      { enabled: false, expectedRevision: original.revision, reason: "Отчёты проверены" },
+      { enabled: false, expectedRevision: current.revision, reason: "Обе проверки завершены" },
+    ]);
+    expect(store.getMcpEmergencyDenyState().enabled).toBe(false);
+  }, { local: true });
+});
+
+test("an unversioned MCP overview cannot authorize lifting the emergency switch", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const url = origin + "/api/v1/mcp/emergency-deny";
+    const change = data => page.request.put(url, { data });
+    const legacy = await change({ enabled: true, reason: "Ручная остановка" });
+    expect(legacy.status()).toBe(200);
+    const active = await legacy.json();
+    expect((await change({ enabled: false, reason: "Вернуть доступ" })).status()).toBe(409);
+    for (const expectedRevision of [null, 1, "", "x".repeat(64)]) {
+      expect((await change({ enabled: false, reason: "Вернуть доступ", expectedRevision })).status()).toBe(400);
+    }
+    expect((await change({ enabled: false, reason: "Я".repeat(501), expectedRevision: active.revision })).status()).toBe(400);
+    await page.route("**/api/v1/overview*", async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      delete json.mcp.policy.emergencyDeny.revision;
+      await route.fulfill({ response, json });
+    });
+    await page.goto(origin + "/#tools");
+    await expect(button(page, "Снять emergency deny")).toBeDisabled();
+    await expect(page.getByText(/Версия запрета не подтверждена/)).toBeVisible();
+    expect(store.getMcpEmergencyDenyState()).toMatchObject(active);
+  });
+});
+
+test("an ambiguous emergency record gives no release revision and can be stopped without one", async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const base = origin + "/api/v1/mcp";
+    const write = data => page.request.put(base + "/emergency-deny", { data });
+    const server = store.createMcpServer(settings);
+    store.saveMcpCatalog(server.id, tools, 600_000, "private");
+    expect(store.listMcpServers()[0].tools[0].policy).toBe("approval");
+    const corrupt = store.db.prepare("UPDATE settings SET value=? WHERE key='mcp_emergency_deny'");
+    for (const raw of ["{", '{"enabled":"false"}', '{"enabled":true,"enabled":false}']) {
+      const old = store.getMcpEmergencyDenyState();
+      corrupt.run(raw);
+      const result = await page.request.get(base + "/policy");
+      if (result.ok()) {
+        const state = (await result.json()).emergencyDeny;
+        expect(state.enabled).toBe(true);
+        expect(state.revision).toBeNull();
+        expect(store.listMcpServers()[0].tools[0].policy).toBe("deny");
+      } else {
+        expect((await result.json()).error).toContain("подтвердить состояние");
+      }
+      const release = await write({ enabled: false, reason: "Пересмотр", expectedRevision: old.revision });
+      expect([400, 409]).toContain(release.status());
+      expect(store.getSetting("mcp_emergency_deny")).toBe(raw);
+      const stopped = await write({ enabled: true, reason: "Проверить состояние" });
+      expect(stopped.status()).toBe(200);
+      expect(await stopped.json()).toMatchObject({ enabled: true, revision: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    }
+  });
+});
+
+for (const status of [404, 307, 308]) test(`no fallback from the MCP release endpoint after HTTP ${status}`, async ({ page }) => {
+  await withCatalog(async ({ store, origin }) => {
+    const base = origin + "/api/v1/mcp/emergency-deny";
+    const state = store.setMcpEmergencyDeny(true, "Проверка сети", { subject: "test", display: "Test" });
+    expect((await page.request.put(base + "/release", { data: {
+      enabled: true, expectedRevision: state.revision, reason: "Ошибка действия",
+    } })).status()).toBe(400);
+    const writes = [];
+    page.on("request", req => { if (req.method() === "PUT" && req.url().startsWith(base)) writes.push(req.url()); });
+    await page.route(base + "/release", route => route.fulfill(status === 404
+      ? { status, json: { error: "Missing route" } }
+      : { status, headers: { location: base } }));
+    await page.goto(origin + "/#tools");
+    await button(page, "Снять emergency deny").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("textbox").fill("Проверено");
+    await button(dialog, "Снять запрет").click();
+    await expect(page.locator(".mcp-page__error")).toContainText(status === 404
+      ? "Обновите все координаторы" : "Проверьте состояние запрета", { timeout: 5_000 });
+    expect(writes).toEqual([base + "/release"]);
+    expect(store.getMcpEmergencyDenyState()).toMatchObject(state);
+  });
+});
+
+test("legacy MCP admin login prompts without replaying an emergency switch", async ({ page }) => {
+  const adminToken = "ephemeral-mcp-test-only";
+  await withCatalog(async ({ store, origin }) => {
+    const base = origin + "/api/v1/mcp/emergency-deny";
+    const attempts = [];
+    page.on("response", response => {
+      if (response.url() === base && response.request().method() === "PUT") attempts.push(response.status());
+    });
+    await page.goto(origin + "/#tools");
+    const dialog = page.locator(".action-dialog[open]");
+    const stop = async () => {
+      await button(page, "Emergency deny").click();
+      await expect(dialog.getByRole("textbox")).toHaveValue("");
+      await dialog.getByRole("textbox").fill("Проверка среды");
+      await button(dialog, "Включить запрет").click();
+    };
+    await stop();
+    const prompt = page.locator(".admin-token-dialog[open]");
+    await expect(prompt).toBeVisible({ timeout: 5_000 });
+    await prompt.getByLabel("Admin token").fill(adminToken);
+    await button(prompt, "Продолжить").click();
+    await expect(page.locator(".mcp-page__error")).toContainText("подтвердите команду заново");
+    expect(attempts).toEqual([401]);
+    expect(store.getMcpEmergencyDenyState().enabled).toBe(false);
+    await stop();
+    await expect(button(page, "Снять emergency deny")).toBeVisible();
+    expect(attempts).toEqual([401, 200]);
+    expect(store.getMcpEmergencyDenyState().enabled).toBe(true);
+  }, { adminToken });
 });

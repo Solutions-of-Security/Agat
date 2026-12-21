@@ -304,7 +304,7 @@ export class LocalIdentityProvider {
     if (humanDecision && context.principalKind !== "user") throw new AuthenticationError(403, "Service principal не участвует в human decisions");
     const globalOperation = /^\/api\/v1\/(?:local-workers|fleet\/(?:releases|siem)|auth\/(?:principals|credentials|audit))/.test(path)
       || write && (
-        path === "/api/v1/projects" || path === "/api/v1/mcp/emergency-deny"
+        path === "/api/v1/projects" || path === "/api/v1/mcp/emergency-deny" || path === "/api/v1/mcp/emergency-deny/release"
         || path === "/api/v1/settings/scheduler" || path === "/api/v1/settings/model-router" || path === "/api/v1/settings/data-policy"
         || /^\/api\/v1\/(?:fleet\/nodes\/[^/]+\/ring|nodes\/[^/]+\/(?:remote-wipe|model-data-policy))$/.test(path)
       );

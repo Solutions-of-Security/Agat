@@ -589,6 +589,12 @@ export class A2AOutboundConflict extends Error {
   }
 }
 
+export class McpEmergencyConflict extends Error {
+  constructor() {
+    super("Запрет MCP изменился или его версия не подтверждена. Проверьте причину и подтвердите действие заново.");
+  }
+}
+
 export class McpSettingsConflict extends Error {
   constructor() {
     super("Настройки или каталог MCP изменились. Обновите данные сервера и сверьте правки.");
@@ -5865,11 +5871,26 @@ export class AgatStore {
   }
 
   getMcpEmergencyDenyState(): McpPolicySnapshot["emergencyDeny"] {
-    const stored = parseJson<Record<string, unknown>>(this.getSetting("mcp_emergency_deny"), {});
+    const raw = this.getSetting("mcp_emergency_deny");
     const executing = Number((this.db.prepare(
       "SELECT COUNT(*) AS count FROM mcp_tool_calls WHERE status = 'executing'",
     ).get() as Row).count);
+    let stored: Record<string, unknown>;
+    try {
+      stored = storedMcpJson(raw ?? "") as Record<string, unknown>;
+      if (!stored || typeof stored.enabled !== "boolean") throw new Error("invalid flag");
+    } catch {
+      // Keep the overview readable, but never issue a release revision
+      // for an ambiguous flag or offer tools under an unconfirmed policy.
+      return {
+        revision: null, enabled: true, reason: "Не удалось подтвердить состояние общего запрета MCP",
+        actor: null, changedAt: null, pendingCallsDenied: 0, executingCalls: executing,
+      };
+    }
     return {
+      // Existing installations have no changeId. Bind the first revision
+      // to that saved record too, independently of live execution counts.
+      revision: createHash("sha256").update(JSON.stringify(stored)).digest("hex"),
       enabled: stored.enabled === true,
       reason: typeof stored.reason === "string" ? stored.reason : "",
       actor: typeof stored.actor === "string" ? stored.actor : null,
@@ -6028,11 +6049,15 @@ export class AgatStore {
     }
   }
 
-  setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor): McpPolicySnapshot["emergencyDeny"] {
+  setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor,
+    expectedRevision?: string): McpPolicySnapshot["emergencyDeny"] {
     const reason = typeof reasonValue === "string" ? reasonValue.trim().slice(0, 500) : "";
     if (!reason) throw new Error("Причина изменения emergency deny обязательна");
     return this.transaction(() => {
       this.lockMcpEmergency("write");
+      if (expectedRevision !== undefined && expectedRevision !== this.getMcpEmergencyDenyState().revision) {
+        throw new McpEmergencyConflict();
+      }
       if (enabled && this.db.dialect === "postgresql") {
         // The event FK will need KEY SHARE on the stage. Take it before
         // changing calls, in the same order as voting and lease completion.
@@ -6065,6 +6090,8 @@ export class AgatStore {
         ));
       }
       const state = {
+        // Even two identical commands in the same millisecond are distinct.
+        changeId: randomUUID(),
         enabled,
         reason,
         actor: actor.display.slice(0, 200),

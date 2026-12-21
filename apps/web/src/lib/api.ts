@@ -1108,11 +1108,22 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ document, baseSha256 }),
     }),
-  setMcpEmergencyDeny: (enabled: boolean, reason: string) =>
-    request<McpEmergencyDenyState>("/mcp/emergency-deny", {
-      method: "PUT",
-      body: JSON.stringify({ enabled, reason }),
-    }),
+  setMcpEmergencyDeny: async (enabled: boolean, reason: string, expectedRevision?: string) => {
+    try {
+      // Older replicas ignore expectedRevision on the original endpoint.
+      return await requestAction<McpEmergencyDenyState>(enabled ? "/mcp/emergency-deny" : "/mcp/emergency-deny/release", {
+        method: "PUT",
+        body: JSON.stringify({ enabled, reason, expectedRevision }),
+      }, false);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401 && !oidcEnabled() && !localAuthEnabled()) {
+        window.localStorage.removeItem(TOKEN_KEY);
+        // A different administrator must see the current state and confirm independently.
+        if (await requestAdminToken()) throw new ApiError(401, "Проверьте состояние запрета и подтвердите команду заново.");
+      }
+      throw error;
+    }
+  },
   processTemplates: () => request<ProcessTemplateCatalog>("/process-templates"),
   startReportTask: (processId: string, input: ReportTaskInput) =>
     request<ReportTaskReceipt>(`/processes/${encodeURIComponent(processId)}/report-tasks`, { method: "POST", body: JSON.stringify(input) }),
