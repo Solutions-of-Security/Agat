@@ -37,7 +37,7 @@ function checkNumbers(value: unknown, argument = false): number {
 
 // Never ask the model again. Rebuild both prompts using the actual worker,
 // tool catalog and a new in-memory gateway for each position.
-export async function replayContext(args: readonly string[]) {
+export async function replayContextWithSchedule(args: readonly string[]) {
   const [name, recordingSha256] = args;
   assert.ok(name && recordingSha256 && args.length === 2, "Expected a recording and its independent digest");
   const raw = readRecording(name, recordingSha256, journalLimit);
@@ -106,5 +106,10 @@ export async function replayContext(args: readonly string[]) {
   assert.ok(cursor === lines.length && calls === results.length + reads &&
     implementation === contextCode(), "Unexpected events or changed implementation");
   expectRow(footer, { event: "complete", positions: results.length, calls, reads, contentSha256 });
-  return { metadata, recordingSha256, contentSha256, calls, reads, results };
+  const replay = { metadata, recordingSha256, contentSha256, calls, reads, results };
+  return { replay, schedule };
+}
+
+export async function replayContext(args: readonly string[]) {
+  return (await replayContextWithSchedule(args)).replay;
 }
