@@ -156,6 +156,84 @@ assert sys.stdin.read() == ""
             stdio_bridge.invoke(command, {**self.envelope, "arguments": {"text": "x" * 120000}}, 8192, 1)
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_clean_exit_first_observed_at_or_after_the_deadline_times_out(self):
+        runner = {"command": ["fixture"], "environment": {}, "timeoutSeconds": 10}
+        process = SimpleNamespace(pid=1234, wait=lambda timeout: None, returncode=0)
+        for instant in [9.999, 10, 10.001]:
+            clock = [0.0]
+
+            def complete(*_args):
+                clock[0] = instant
+                return object()
+
+            with (self.subTest(instant=instant), patch.object(workspace, "require_container"),
+                  patch.object(subprocess, "Popen", return_value=process), patch.object(os, "killpg"),
+                  patch.object(os, "P_PID", 1, create=True), patch.object(os, "waitid", complete, create=True),
+                  patch.object(time, "monotonic", lambda: clock[0])):
+                self.assertEqual(workspace._run_test_process(runner, ".", None, None), (0, instant >= 10))
+
+    def test_workspace_collects_its_group_on_cancel_even_during_spawn_and_cleanup(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        for stage in ("spawn", "poll", "kill", "wait", "success", "timeout"):
+            events = []
+
+            def seen(operation):
+                events.append(operation)
+                if stage == operation:
+                    signal.raise_signal(signal.SIGTERM)
+                    signal.raise_signal(signal.SIGTERM)
+
+            def start(command, **kwargs):
+                self.assertTrue(kwargs["start_new_session"])
+                self.assertIs(kwargs["preexec_fn"], workspace.limit_test)
+                seen("spawn")
+                return SimpleNamespace(pid=1234, wait=lambda timeout: seen("wait"), returncode=0)
+
+            def observe(kind, pid, flags):
+                self.assertEqual(pid, 1234)
+                self.assertTrue(flags & os.WNOWAIT)
+                seen("poll")
+                return object()
+
+            def terminate(pid, number):
+                self.assertEqual((pid, number), (1234, signal.SIGKILL))
+                seen("kill")
+
+            with (self.subTest(stage=stage), patch.object(workspace, "require_container"),
+                  patch.object(subprocess, "Popen", start), patch.object(os, "killpg", terminate),
+                  patch.object(os, "P_PID", 1, create=True), patch.object(os, "waitid", observe, create=True)):
+                runner = {"command": ["fixture"], "timeoutSeconds": 0 if stage == "timeout" else 10, "environment": {}}
+                if stage in ("success", "timeout"):
+                    self.assertEqual(workspace._run_test_process(runner, ".", None, None), (0, stage == "timeout"))
+                else:
+                    with self.assertRaises(SystemExit):
+                        workspace._run_test_process(runner, ".", None, None)
+                expected = ["spawn"] + ([] if stage in ("spawn", "timeout") else ["poll"]) + ["kill", "wait"]
+                self.assertEqual(events, expected)
+                self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_workspace_grace_is_bounded_and_never_replaces_forced_shutdown(self):
+        server = ["/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"]
+        for command in [server, [*server, "extra"]]:
+            events = []
+            stream = SimpleNamespace(fileno=lambda: 0, close=lambda: None)
+            child = SimpleNamespace(pid=1234, stdin=stream, stdout=stream, wait=lambda timeout: events.append("wait"))
+
+            def cancel(*args):
+                signal.raise_signal(signal.SIGTERM)
+
+            with (self.subTest(command=command), patch.object(sys, "platform", "linux"),
+                  patch.object(subprocess, "Popen", return_value=child),
+                  patch.object(stdio_bridge, "session", cancel), patch.object(stdio_bridge, "write_all"),
+                  patch.object(os, "kill", lambda pid, number: events.append((pid, number))),
+                  patch.object(os, "killpg", lambda pid, number: events.append((-pid, number))),
+                  patch.object(os, "P_PID", 1, create=True), patch.object(os, "waitid", return_value=None, create=True),
+                  patch.object(time, "monotonic", side_effect=[0, 0.1, 0.4]), patch.object(time, "sleep"),
+                  self.assertRaises(TimeoutError)):
+                stdio_bridge.invoke(command, self.envelope, 8192, 3)
+            first = [(1234, signal.SIGTERM)] if command == server else []
+            self.assertEqual(events, first + [(-1234, signal.SIGKILL), "wait"])
+
     def test_interrupt_during_cleanup_cannot_publish_an_earlier_success(self):
         stop = stdio_bridge.stop
         stopped = []

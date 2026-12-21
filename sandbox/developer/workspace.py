@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 PROTOCOL = "2025-11-25"
 ROOT = Path(__file__).resolve().parent
@@ -179,11 +180,59 @@ def decode_output(raw: bytes) -> tuple[str, bool]:
         return "", True
 
 
-def run_test(snapshot: dict, files: dict[str, str]) -> dict:
+def require_container() -> None:
     # Reject accidental direct host execution. Isolation itself is enforced by
     # the OCI executor, never by this check or the Python interpreter.
     if sys.platform != "linux" or ROOT != Path("/opt/agat") or os.getuid() != 65532:
         raise RuntimeError("container required")
+
+
+def _run_test_process(runner: dict, directory: str, out, err) -> tuple[int, bool]:
+    # Do not raise from the handler between fork and receipt of the handle,
+    # or while collecting the whole group after a timeout or cancellation.
+    require_container()
+    cancelled = False
+
+    def cancel(*_args) -> None:
+        nonlocal cancelled
+        cancelled = True
+
+    previous = signal.signal(signal.SIGTERM, cancel)
+    timed_out = False
+    try:
+        if cancelled:
+            raise SystemExit(1)
+        process = subprocess.Popen(runner["command"], cwd=directory, env=runner["environment"], stdin=subprocess.DEVNULL,
+                                   stdout=out, stderr=err, start_new_session=True, preexec_fn=limit_test)
+        try:
+            deadline = time.monotonic() + runner["timeoutSeconds"]
+            while not cancelled:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                # Keep the leader's PID reserved until its descendants are
+                # stopped, including after an otherwise successful test.
+                if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                    timed_out = time.monotonic() >= deadline
+                    break
+                time.sleep(min(0.01, remaining))
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                process.wait(timeout=1)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if cancelled:
+        raise SystemExit(1)
+    return process.returncode, timed_out
+
+
+def run_test(snapshot: dict, files: dict[str, str]) -> dict:
+    require_container()
     runner = runner_spec(safe_path(snapshot["test"]))
     command = runner["command"]
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -194,19 +243,7 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
             with target.open("x", encoding="utf-8", newline="") as stream:
                 stream.write(text)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            process = subprocess.Popen(command, cwd=tmp, env=runner["environment"], stdin=subprocess.DEVNULL,
-                                       stdout=out, stderr=err, start_new_session=True, preexec_fn=limit_test)
-            timed_out = False
-            try:
-                process.wait(timeout=runner["timeoutSeconds"])
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=1)
+            exit_code, timed_out = _run_test_process(runner, tmp, out, err)
             out.seek(0)
             err.seek(0)
             stdout, stderr = out.read(MAX_OUTPUT + 1), err.read(MAX_OUTPUT + 1)
@@ -215,9 +252,9 @@ def run_test(snapshot: dict, files: dict[str, str]) -> dict:
             errors, bad_errors = decode_output(stderr)
             invalid = bad_output or bad_errors
             return {"command": command, "cwd": ".", "python": sys.version.split()[0],
-                    "exitCode": process.returncode, "timedOut": timed_out, "truncated": truncated,
+                    "exitCode": exit_code, "timedOut": timed_out, "truncated": truncated,
                     "stdout": output, "stderr": errors, "invalidUtf8": invalid,
-                    "passed": process.returncode == 0 and not timed_out and not truncated and not invalid}
+                    "passed": exit_code == 0 and not timed_out and not truncated and not invalid}
 
 
 def execute(snapshot: dict, tool: str, args: dict) -> dict:

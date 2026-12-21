@@ -239,6 +239,20 @@ def finish(child: subprocess.Popen) -> None:
         raise ValueError("server exit")
 
 
+def interrupt_workspace(child: subprocess.Popen) -> None:
+    # The Git server owns a separate test group. Let it terminate that group
+    # first, reserving the server PID for the unconditional group kill in stop.
+    try:
+        os.kill(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 0.35
+    while time.monotonic() < deadline:
+        if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+            return
+        time.sleep(0.01)
+
+
 def stop(child: subprocess.Popen) -> None:
     try:
         os.killpg(child.pid, signal.SIGKILL)
@@ -304,7 +318,12 @@ def invoke(command: list[str], envelope: dict, maximum: int, seconds: float) -> 
         signal.alarm(0)
         try:
             if child is not None:
-                stop(child)
+                try:
+                    if (cancelled and sys.platform == "linux" and
+                            command == ["/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"]):
+                        interrupt_workspace(child)
+                finally:
+                    stop(child)
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
