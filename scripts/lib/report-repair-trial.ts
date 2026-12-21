@@ -10,8 +10,8 @@ export const repairLimits = Object.freeze({
   paidRequests: 0, toolCalls: 0,
 });
 export type Arm = "original" | "repair" | "repeat";
-export type Generation = Readonly<{ arm: Arm; body: string }>;
-export type Reply = { text: string; finish: "stop" | "length"; inputTokens: number; outputTokens: number };
+export type Generation = Readonly<{ id: string; trial: number; arm: Arm; body: string }>;
+export type Reply = { text: string; finish: "stop" | "length"; inputTokens: number; cachedTokens: number; outputTokens: number };
 export type Measurement = Reply & { elapsedMs: number };
 export type Measure = (request: Generation) => Promise<Measurement>;
 export type ObservedCall = Readonly<Measurement & {
@@ -48,25 +48,27 @@ function request(item: RepairCase, arm: Arm, messages: ReturnType<RepairCase["or
   const seed = parseInt(sha(JSON.stringify([item.id, item.trial, phase])).slice(0, 7), 16);
   const body = JSON.stringify({ model: models[0].name, messages, stream: false, think: false,
     options: { temperature: study.temperature, num_predict: repairLimits.outputTokens, num_ctx: repairLimits.context, seed } });
-  return Object.freeze({ arm, body });
+  return Object.freeze({ id: item.id, trial: item.trial, arm, body });
 }
 
 async function capture(item: RepairCase, generation: Generation, measure: Measure, record?: RecordCall) {
   assert.ok(Buffer.byteLength(generation.body) <= repairLimits.requestBytes, "Request exceeds local budget");
   const result = await measure(generation);
-  fields({ ...result }, ["text", "finish", "inputTokens", "outputTokens", "elapsedMs"]);
-  const { text, finish, inputTokens, outputTokens, elapsedMs } = result;
+  fields({ ...result }, ["text", "finish", "inputTokens", "cachedTokens", "outputTokens", "elapsedMs"]);
+  const { text, finish, inputTokens, cachedTokens, outputTokens, elapsedMs } = result;
   assert.ok(typeof text === "string" && Buffer.byteLength(text) <= repairLimits.replyBytes &&
     Buffer.from(text).toString("utf8") === text, "Unusable reply");
   assert.ok(finish === "stop" || finish === "length", "Unknown stop reason");
   assert.ok(Number.isSafeInteger(inputTokens) && inputTokens > 0 &&
     inputTokens + repairLimits.outputTokens <= repairLimits.context, "Missing or excessive input token count");
+  assert.ok(Number.isSafeInteger(cachedTokens) && cachedTokens >= 0 &&
+    cachedTokens <= inputTokens, "Missing or invalid cached input count");
   assert.ok(Number.isSafeInteger(outputTokens) && outputTokens > 0 &&
     outputTokens <= repairLimits.outputTokens, "Missing or excessive output token count");
   assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs > 0 &&
     elapsedMs <= repairLimits.timeoutMs, "Missing duration or generation timeout");
   // Persist the measured cost before scoring or dispatching the next arm.
-  const call = { arm: generation.arm, requestSha256: sha(generation.body), text, finish, inputTokens, outputTokens, elapsedMs };
+  const call = { arm: generation.arm, requestSha256: sha(generation.body), text, finish, inputTokens, cachedTokens, outputTokens, elapsedMs };
   await record?.(Object.freeze({ id: item.id, trial: item.trial, ...call }));
   // Never grant credit for a partial JSON reply, even if it happens to parse.
   return { ...call, score: finish === "stop" ? item.score(text) : null };

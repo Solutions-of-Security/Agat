@@ -13,7 +13,7 @@ const cases = repairCases(log, sample.header.codeSha256, sha(log));
 const first = cases[0]!;
 const refusal = JSON.stringify({ schemaVersion: "business-report.v1", status: "insufficient",
   summary: "Недостаточно данных.", claims: [], calculations: [], artifactRefs: [], limitations: ["Нет пары."] });
-const invalid: Measurement = { text: "broken", finish: "stop", inputTokens: 10, outputTokens: 3, elapsedMs: 40 };
+const invalid: Measurement = { text: "broken", finish: "stop", inputTokens: 10, cachedTokens: 0, outputTokens: 3, elapsedMs: 40 };
 
 test("one paired correction and one repeat, same source, separate measurements and no best-of selection", async () => {
   const seen: Generation[] = [];
@@ -66,6 +66,7 @@ test("invalid usage, missing measurements and exhausted budgets stop the series 
   for (const changes of [
     { outputTokens: 0 }, { outputTokens: 0.4 }, { outputTokens: repairLimits.outputTokens + 1 },
     { inputTokens: repairLimits.context - repairLimits.outputTokens + 1 }, { inputTokens: NaN },
+    { cachedTokens: undefined }, { cachedTokens: -1 }, { cachedTokens: 11 }, { cachedTokens: 0.5 },
     { elapsedMs: 0 }, { elapsedMs: repairLimits.timeoutMs + 1 }, { text: "x".repeat(repairLimits.replyBytes + 1) },
     { text: "\ud800" }, { text: undefined }, { finish: "unknown" }, { cost: null },
   ]) {
