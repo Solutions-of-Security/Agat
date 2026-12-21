@@ -1490,3 +1490,144 @@ test("preparation and output limits remain actionable in the isolated tool diagn
   assert.equal(result.status, "failed");
   assert.match(result.error ?? "", /превышает лимит байтов/);
 });
+
+test("shutdown drains a tool and a catalog probe through cleanup, refusing new work before mutations", async t => {
+  const { gateway, store, sandbox, lease } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const pending = await gateway.callLeaseTool(request);
+  const waiting = await gateway.callLeaseTool({ ...request, clientCallId: "another" });
+  const execute = sandbox.execute.bind(sandbox);
+  function latch() {
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    return { wait, release };
+  }
+  const tool = latch(), probe = latch(), entered = latch();
+  let count = 0;
+  sandbox.execute = async input => {
+    const result = await execute(input);
+    input.assertAllowed("submitted");
+    if (++count === 2) entered.release();
+    await (input.arguments.mode === "catalog" ? probe : tool).wait;
+    input.onCleanup?.({ job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+    return result;
+  };
+  const call = gateway.decideCall(pending.callId, "approve", "default", "operator");
+  const syncing = assert.rejects(gateway.syncServer(id), { message: bridgeCatalogText.interrupted, status: 503 });
+  await entered.wait;
+  const stop = gateway.shutdown();
+  assert.equal(gateway.shutdown(), stop);
+  let done = false;
+  const drained = stop.then(() => { done = true; });
+  assert.equal(gateway.sandboxSnapshot()?.available, false);
+  await assert.rejects(gateway.createServer(profile("inspect"), "default"), { status: 503 });
+  await assert.rejects(gateway.syncServer(id), { status: 503 });
+  await assert.rejects(gateway.callLeaseTool({ ...request, clientCallId: "late" }), { status: 503 });
+  await assert.rejects(gateway.decideCall(waiting.callId, "approve", "default", "operator"), { status: 503 });
+  const original = store.listMcpServers("default");
+  for (const access of [
+    () => gateway.updateServer(id, { enabled: false }, "default"),
+    () => gateway.setToolPolicy(id, "verify", "deny", "default"),
+    () => gateway.deleteServer(id, "default"),
+    () => gateway.listServers("default"),
+    () => gateway.getLeaseCall(request.nodeId, request.leaseId, waiting.callId),
+    () => gateway.cancelLeaseCall(request.nodeId, request.leaseId, waiting.callId),
+  ]) assert.throws(access, { status: 503 });
+  assert.equal(original.length, 1);
+  assert.deepEqual(store.listMcpServers("default"), original);
+  assert.equal(store.getMcpToolCallForLease(request.nodeId, request.leaseId, waiting.callId)?.status, "waiting_approval");
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_calls").get()?.n, 2);
+  assert.equal(done, false);
+  tool.release();
+  const failed = await call;
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error ?? "", /неизвестен/);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+  assert.equal(done, false);
+  probe.release();
+  await drained;
+  assert.equal(store.getMcpServerConnection(id)?.catalogFailed, true);
+  const events = store.listEvents(0, 200, "default");
+  for (const type of ["mcp.catalog.cleanup", "mcp.sandbox.cleanup"]) {
+    assert.deepEqual(events.filter(e => e.type === type).map(e => e.data?.status), ["requested"]);
+  }
+  await syncing;
+  assert.equal(count, 2);
+});
+
+test("shutdown before a probe submission preserves the verified catalog", async t => {
+  const { gateway, store, sandbox } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const revision = store.getMcpServerConnection(id)!.catalog[0]!.verifiedStdioRevision;
+  assert.ok(revision);
+  sandbox.execute = async request => {
+    void gateway.shutdown();
+    try { request.assertAllowed("before-submit"); }
+    finally { request.onCleanup?.({ job: "not_submitted", secret: "delete_requested", networkPolicy: "not_submitted" }); }
+    throw new Error("unexpected submit");
+  };
+  await assert.rejects(gateway.syncServer(id), { message: bridgeCatalogText.interrupted, status: 503 });
+  await gateway.shutdown();
+  const current = store.getMcpServerConnection(id)!;
+  assert.equal(current.catalogFailed, false);
+  assert.equal(current.catalog[0]!.verifiedStdioRevision, revision);
+  assert.equal(store.listEvents().filter(e => e.type === "mcp.catalog.cleanup").length, 1);
+});
+
+test("shutdown between adapter return and settlement discards the result and waits for audit", async t => {
+  const { gateway, telemetry, store, lease } = fixture(t, input => {
+    input.onCleanup?.({ job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+    return textResult(evidence);
+  });
+  await gateway.createServer(profile(), "default");
+  const pending = await gateway.callLeaseTool(lease());
+  let drain!: Promise<void>;
+  telemetry.withMcpRequest = async (_input, execute) => {
+    const result = await execute();
+    drain = gateway.shutdown();
+    return result;
+  };
+  const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+  await drain;
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /неизвестен/);
+  assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+  assert.equal(store.listEvents().filter(e => e.type === "mcp.sandbox.cleanup").length, 1);
+});
+
+test("shutdown revokes exactly the probed generation across a concurrent rename or new probe", async t => {
+  for (const replaced of [false, true]) {
+    const { gateway, store, sandbox, identity } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const original = store.getMcpServerConnection(id)!.catalog[0]!.verifiedStdioRevision;
+    assert.ok(original);
+    const execute = sandbox.execute.bind(sandbox);
+    sandbox.execute = async request => {
+      const result = await execute(request);
+      request.assertAllowed("submitted");
+      sandbox.execute = execute;
+      if (replaced) {
+        identity.probe = "2".repeat(64);
+        await gateway.syncServer(id);
+      } else {
+        store.updateMcpServer(id, { name: "renamed" }, "default");
+      }
+      void gateway.shutdown();
+      return result;
+    };
+    await assert.rejects(gateway.syncServer(id), { status: 503, message: bridgeCatalogText.interrupted });
+    await gateway.shutdown();
+    const current = store.getMcpServerConnection(id)!;
+    assert.equal(current.catalogFailed, !replaced);
+    if (replaced) {
+      assert.equal(current.catalog[0]!.verifiedStdioServer, identity.probe);
+      assert.notEqual(current.catalog[0]!.verifiedStdioRevision, original);
+    } else {
+      assert.equal(current.name, "renamed");
+      assert.equal(current.catalog.length, 0);
+    }
+    const failures = store.listEvents().filter(e => e.type === "mcp.catalog.failed");
+    assert.deepEqual(failures.map(e => e.data?.error), replaced ? [] : [bridgeCatalogText.interrupted]);
+  }
+});

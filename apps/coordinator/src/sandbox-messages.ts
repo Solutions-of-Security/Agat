@@ -26,6 +26,7 @@ export const sandboxText = {
 } as const;
 
 export const bridgeCatalogText = {
+  interrupted: "Проверка MCP STDIO прервана при остановке координатора. Повторите проверку каталога.",
   definition: "Проверьте описание, входную и выходную схемы, аннотации. Задайте определение изолированного инструмента заново.",
   changed: "MCP STDIO отключён или профиль изменён",
   protocol: "MCP STDIO не подтвердил версию протокола и схему",
@@ -37,6 +38,7 @@ export const bridgeCatalogText = {
 } as const;
 
 export const isolatedCallText = {
+  interrupted: "Координатор остановлен после отправки задания MCP. Результат неизвестен. Проверьте задание перед повтором.",
   revoked: "После отправки задания MCP доступ отозван. Результат выполнения неизвестен.",
   input: "Аргументы MCP STDIO не соответствуют схеме",
   context: "Некорректный контекст MCP STDIO",

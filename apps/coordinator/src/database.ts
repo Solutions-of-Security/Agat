@@ -6685,7 +6685,7 @@ export class AgatStore {
     });
   }
 
-  revokeStdioProbe(id: string, project: string, revision: string): void {
+  revokeStdioProbe(id: string, project: string, revision: string, reason?: "interrupted"): void {
     // A late job can revoke only its own generation. Refreshes of that
     // generation share the same revision even if their timestamps differ.
     this.guardedWrite(() => {
@@ -6698,11 +6698,12 @@ export class AgatStore {
       const tool = readConnector(row, profile, consistent).tools[0];
       if (!tool || !revision || tool.verifiedStdioRevision !== revision) return;
       const timestamp = connectionRevisionTime(String(row.updated_at));
+      const message = reason === "interrupted" ? bridgeCatalogText.interrupted : bridgeCatalogText.changedIdentity;
       this.db.prepare(`UPDATE mcp_servers SET catalog_json = '[]', catalog_expires_at = NULL,
         last_sync_at = NULL, last_error = ?, updated_at = ? WHERE id = ? AND project_id = ?`)
-        .run(bridgeCatalogText.changedIdentity, timestamp, id, project);
+        .run(message, timestamp, id, project);
       this.addEvent(null, null, null, "warn", "mcp.catalog.failed", "Повторите проверку версии сервера MCP STDIO", {
-        projectId: project, serverId: id, transport: "container", error: bridgeCatalogText.changedIdentity,
+        projectId: project, serverId: id, transport: "container", error: message,
       });
     }, this.transactionDepth ? "default" : "read_committed");
   }
@@ -7436,16 +7437,24 @@ export class AgatStore {
     if (!completed) throw new Error("Активный MCP-вызов не найден");
   }
 
-  failMcpToolCall(callId: string, message: string): void {
+  failMcpToolCall(callId: string, message: string, phase: McpExecutionPhase = "submitted"): void {
     this.settleMcpExecution(callId, (current, timestamp) => {
-      const safe = current.transport === "wasi" || current.transport === "container"
-        ? sandboxToolDiagnostic(message)
-        : httpToolDiagnostic(message);
+      const isolated = current.transport === "wasi" || current.transport === "container";
+      // Only the gateway's explicit checkpoint can exclude a possible write.
+      // Adapter diagnostics alone never change retry eligibility.
+      const blocked = isolated && phase === "before-submit";
+      const safe = blocked ? isolatedCallText.before
+        : isolated ? sandboxToolDiagnostic(message === isolatedCallText.before ? null : message) : httpToolDiagnostic(message);
       const row = this.db.prepare(`
-        UPDATE mcp_tool_calls SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
+        UPDATE mcp_tool_calls SET status = ?, error = ?, completed_at = ?, updated_at = ?
         WHERE id = ? AND status = 'executing' RETURNING run_id, stage_id, node_id, public_name
-      `).get(safe, timestamp, timestamp, callId) as Row | undefined;
+      `).get(blocked ? "rejected" : "failed", safe, timestamp, timestamp, callId) as Row | undefined;
       if (!row) return;
+      if (blocked) {
+        this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.execution_blocked",
+          safe, { callId, tool: row.public_name, reason: safe });
+        return;
+      }
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "error", "mcp.call.failed",
         `MCP-инструмент ${String(row.public_name)} завершился ошибкой`, { callId, tool: row.public_name, transport: current.transport, error: safe });
     });

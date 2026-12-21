@@ -335,6 +335,43 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(store.getMcpServerConnection(healthy)!.catalog.length, 1);
   });
 
+  it("finishes admitted HTTP operations and skips the remaining catalog refresh batch on shutdown", async () => {
+    const { gateway, store, upstream } = setup();
+    upstream.tools = [readTool()];
+    const servers: string[] = [];
+    for (const namespace of ["a_tools", "b_tools"]) {
+      servers.push(String((await gateway.createServer({ namespace, name: namespace, endpoint: "https://tools.invalid",
+        defaultPolicy: "approval" }, "default")).id));
+    }
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const pending = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "a_tools__find_customer",
+      arguments: { id: "1" }, clientCallId: "one" });
+    const seen: string[] = [];
+    store.dueMcpServerIds = () => servers;
+    const list = upstream.listTools.bind(upstream);
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    upstream.listTools = async server => {
+      seen.push(server.id);
+      await barrier;
+      return list(server);
+    };
+    const refreshing = gateway.refreshDueServers();
+    const call = gateway.decideCall(pending.callId, "approve", "default", "operator");
+    let closed = false;
+    const stopping = gateway.shutdown().then(() => { closed = true; });
+    assert.equal((await call).status, "completed");
+    assert.equal(upstream.calls.length, 1);
+    assert.equal(closed, false);
+    release();
+    await stopping;
+    await refreshing;
+    await gateway.refreshDueServers();
+    assert.deepEqual(seen, [servers[0]]);
+    assert.equal(closed, true);
+    assert.equal(store.getMcpServerConnection(servers[0]!)?.catalogFailed, false);
+  });
+
   it("clearing an unexpected local profile cannot restore HTTP tools from an incompatible cache", async () => {
     for (const column of ["sandbox_summary_json", "sandbox_blob"]) {
       const { store, gateway, upstream } = setup();
@@ -2750,8 +2787,8 @@ describe("MCP gateway and risk policy", () => {
   });
 
   for (const transport of ["wasi", "container"] as const) {
-    for (const when of ["before", "submitted", "log", "cleanup"] as const) {
-      it(`tracks uncertain ${transport} writes only after submission (revocation point: ${when})`, async () => {
+    for (const stop of [false, true]) for (const when of ["before", "submitted", "log", "cleanup"] as const) {
+      it(`tracks uncertain ${transport} writes only after submission (${stop ? "shutdown" : "revocation"} point: ${when})`, async () => {
         const { store } = setup();
         const tool = { name: "persist", inputSchema: { type: "object" }, annotations: { idempotentHint: true } };
         const sandbox = { tool, ...(transport === "container" ? {
@@ -2759,7 +2796,10 @@ describe("MCP gateway and risk policy", () => {
         } : { moduleBase64: "AGFzbQEAAAA=" }) };
         const id = String(store.createMcpServer({ name: "Local", namespace: "local", transport, sandbox, defaultPolicy: "approval" }).id);
         const requests: string[] = [];
-        const revoke = () => store.updateMcpServer(id, { enabled: false });
+        const revoke = (): void => {
+          if (stop) void gateway.shutdown();
+          else store.updateMcpServer(id, { enabled: false });
+        };
         const api: KubernetesTransport = {
           async request<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
             requests.push(method + " " + path);
@@ -2802,11 +2842,16 @@ describe("MCP gateway and risk policy", () => {
         const pending = await gateway.callLeaseTool(request);
         assert.equal(pending.status, "waiting_approval");
         const result = await gateway.decideCall(pending.callId, "approve", "default", "reviewer");
+        if (stop) {
+          await gateway.shutdown();
+          assert.equal(gateway.sandboxSnapshot()?.available, false);
+          assert.match(result.error ?? "", when === "before" ? /до отправки/ : /неизвестен/);
+        }
         const sent = when !== "before";
         assert.equal(requests.filter(r => r.startsWith("POST") && r.endsWith("/jobs")).length, sent ? 1 : 0);
         assert.equal(requests.filter(r => r.startsWith("DELETE")).length, sent ? 3 : 2);
         assert.equal(result.status, sent ? "failed" : "rejected");
-        assert.equal(gateway.getLeaseCall(nodeId, lease.leaseId, pending.callId)?.status, result.status);
+        assert.equal(store.getMcpToolCallForLease(nodeId, lease.leaseId, pending.callId)?.status, result.status);
         assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId)!.result_blob, null);
         const events = store.listEvents().filter(e => e.data?.callId === pending.callId);
         assert.doesNotMatch(JSON.stringify([result, events]), /private late reply|private cleanup failure/);

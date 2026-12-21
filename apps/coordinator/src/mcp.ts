@@ -198,7 +198,7 @@ export interface McpGatewayStore {
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
   saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void;
-  revokeStdioProbe(id: string, project: string, revision: string): void;
+  revokeStdioProbe(id: string, project: string, revision: string, reason?: "interrupted"): void;
   recordMcpCatalogCleanup?(probe: McpCatalogCleanup, report: SandboxCleanup): void;
   beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
@@ -220,7 +220,7 @@ export interface McpGatewayStore {
   ): StoredMcpCall | null;
   cancelMcpToolCallForLease(nodeId: string, leaseId: string, callId: string): StoredMcpCall | null;
   completeMcpToolCall(callId: string, result: unknown, profile?: McpSandboxProfile | null): void;
-  failMcpToolCall(callId: string, message: string): void;
+  failMcpToolCall(callId: string, message: string, phase?: McpExecutionPhase): void;
   recordMcpSandboxCleanup?(callId: string, report: SandboxCleanup): void;
   assertMcpToolCallExecutable(callId: string, phase?: McpExecutionPhase): void;
 }
@@ -744,7 +744,43 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
   }
 }
 
+interface McpSyncExpected {
+  expectedPolicyRevision?: number;
+  expectedSettingsRevision: string;
+  expectedTransport?: "http" | "stdio";
+}
+
+const gatewayStopping = "Координатор останавливается. Новые операции MCP временно недоступны.";
+
 export class McpGateway {
+  private active = 0;
+  private stopping?: Promise<void>;
+  private drained?: () => void;
+
+  // An HTTP connection can go away before its tool, cleanup or catalog
+  // write finishes. Keep the store alive until the last admitted operation.
+  shutdown(): Promise<void> {
+    return this.stopping ??= new Promise<void>(resolve => {
+      if (!this.active) resolve();
+      else this.drained = resolve;
+    });
+  }
+
+  private assertAccepting(): void {
+    if (this.stopping) throw new WorkerLauncherError(503, gatewayStopping);
+  }
+
+  private async track<T>(start: () => Promise<T>): Promise<T> {
+    this.assertAccepting();
+    this.active++;
+    try {
+      return await start();
+    } finally {
+      this.active--;
+      if (!this.active) this.drained?.();
+    }
+  }
+
   private readonly upstream: McpUpstreamClient;
 
   constructor(
@@ -758,33 +794,40 @@ export class McpGateway {
   }
 
   sandboxSnapshot(): SandboxSnapshot | null {
-    return this.sandbox?.snapshot() ?? null;
+    const state = this.sandbox?.snapshot();
+    return state && this.stopping ? { ...state, available: false, reason: gatewayStopping } : state ?? null;
   }
 
   listServers(projectId: string): Array<Record<string, unknown>> {
+    this.assertAccepting();
     return this.store.listMcpServers(projectId);
   }
 
   async createServer(input: CreateMcpServerInput, projectId: string, actor?: string): Promise<Record<string, unknown>> {
-    if (!this.options.enabled) throw new Error("MCP gateway выключен");
-    const created = this.store.createMcpServer(input, projectId, actor);
-    await this.syncServer(String(created.id),projectId,{
-      expectedSettingsRevision:String(created.settingsRevision),
-      expectedPolicyRevision:created.transport === "http" ? input.expectedPolicyRevision : undefined,
-    }).catch(() => undefined);
-    return this.store.listMcpServers(projectId).find((server) => server.id === created.id) ?? created;
+    return this.track(async () => {
+      if (!this.options.enabled) throw new Error("MCP gateway выключен");
+      const created = this.store.createMcpServer(input, projectId, actor);
+      await this.syncServer(String(created.id),projectId,{
+        expectedSettingsRevision:String(created.settingsRevision),
+        expectedPolicyRevision:created.transport === "http" ? input.expectedPolicyRevision : undefined,
+      }).catch(() => undefined);
+      return this.store.listMcpServers(projectId).find((server) => server.id === created.id) ?? created;
+    });
   }
 
   updateServer(id: string, input: UpdateMcpServerInput, projectId: string, actor?: string): Record<string, unknown> | null {
+    this.assertAccepting();
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
     return this.store.updateMcpServer(id, input, projectId, actor);
   }
 
   deleteServer(id: string, projectId: string, expectedRevision?: string, actor?: string): boolean {
+    this.assertAccepting();
     return this.store.deleteMcpServer(id, projectId, expectedRevision, actor);
   }
 
   setToolPolicy(serverId: string, toolName: string, policy: McpToolPolicy, projectId: string, actor?: string): Record<string, unknown> | null {
+    this.assertAccepting();
     if (!(["allow", "approval", "deny"] as const).includes(policy)) throw new Error("Неизвестная policy инструмента");
     return this.store.setMcpToolPolicy(serverId, toolName, policy, projectId, actor);
   }
@@ -798,11 +841,13 @@ export class McpGateway {
     return { revision, dispatch };
   }
 
-  async syncServer(id: string, projectId?: string, expected?: {
-    expectedPolicyRevision?: number;
-    expectedSettingsRevision: string;
-    expectedTransport?: "http" | "stdio";
-  }, authorize?: (server: McpServerConnection) => void): Promise<Record<string, unknown> | null> {
+  syncServer(id: string, projectId?: string, expected?: McpSyncExpected,
+    authorize?: (server: McpServerConnection) => void): Promise<Record<string, unknown> | null> {
+    return this.track(() => this.syncCatalog(id, projectId, expected, authorize));
+  }
+
+  private async syncCatalog(id: string, projectId?: string, expected?: McpSyncExpected,
+    authorize?: (server: McpServerConnection) => void): Promise<Record<string, unknown> | null> {
     if (!this.options.enabled) throw new Error("MCP gateway выключен");
     const startedAt = performance.now();
     const server = this.store.getMcpServerConnection(id, projectId);
@@ -831,6 +876,7 @@ export class McpGateway {
     const cleanup = cleanupAudit();
     let submitted = false;
     let blockedBeforeSubmit = false;
+    const interrupted = new WorkerLauncherError(503, bridgeCatalogText.interrupted);
     try {
       if (server.transport !== "http" && server.catalogIssue) throw new Error(server.catalogIssue);
       // A phase-less check from a legacy executor can follow submission,
@@ -839,6 +885,10 @@ export class McpGateway {
         if (dispatch) return dispatch(() => {});
         if (!isManagedStdio(server.sandbox)) return;
         submitted ||= phase === "submitted";
+        if (this.stopping) {
+          blockedBeforeSubmit ||= !submitted;
+          throw interrupted;
+        }
         const current = this.store.getMcpServerConnection(id, server.projectId);
         if (!current?.enabled || current.namespace !== server.namespace ||
             current.sandbox?.profileSha256 !== server.sandbox?.profileSha256 ||
@@ -854,6 +904,17 @@ export class McpGateway {
       if (dispatch) dispatch(save);
       else { assertCurrent(); save(); }
     } catch (cause) {
+      // If no Job was sent there is no new observation. Once submitted,
+      // an interrupted probe cannot rule out a change of implementation.
+      if (cause === interrupted) {
+        if (!submitted) throw interrupted;
+        const revision = server.catalog[0]?.verifiedStdioRevision;
+        if (revision) {
+          // A concurrent rename changes updatedAt without changing the grant.
+          this.store.revokeStdioProbe(id, server.projectId, revision, "interrupted");
+          throw interrupted;
+        }
+      }
       let error: Error;
       if (server.transport === "http") {
         error = cause instanceof McpDiagnosticError || cause instanceof TransferPolicyError ? cause : new McpDiagnosticError("sync");
@@ -878,31 +939,36 @@ export class McpGateway {
   }
 
   async refreshDueServers(): Promise<void> {
-    if (!this.options.enabled) return;
+    if (!this.options.enabled || this.stopping) return;
     for (const id of this.store.dueMcpServerIds(10)) {
+      if (this.stopping) break;
       await this.syncServer(id).catch(() => undefined);
     }
   }
 
   async callLeaseTool(input: McpCallRequest): Promise<McpToolCallResponse> {
-    if (!this.options.enabled) throw new Error("MCP gateway выключен");
-    if (typeof input.clientCallId !== "string" || !input.clientCallId.trim() || input.clientCallId.length > 200 ||
-        /[\u0000\uD800-\uDFFF]/u.test(input.clientCallId)) throw new Error("Некорректный clientCallId");
-    const start = this.store.beginMcpToolCall({
-      ...input,
-      arguments: callArguments(input.arguments),
-      approvalTtlSeconds: this.options.approvalTtlSeconds,
-      executionTtlSeconds: this.options.requestTimeoutSeconds + 30,
+    return this.track(async () => {
+      if (!this.options.enabled) throw new Error("MCP gateway выключен");
+      if (typeof input.clientCallId !== "string" || !input.clientCallId.trim() || input.clientCallId.length > 200 ||
+          /[\u0000\uD800-\uDFFF]/u.test(input.clientCallId)) throw new Error("Некорректный clientCallId");
+      const start = this.store.beginMcpToolCall({
+        ...input,
+        arguments: callArguments(input.arguments),
+        approvalTtlSeconds: this.options.approvalTtlSeconds,
+        executionTtlSeconds: this.options.requestTimeoutSeconds + 30,
+      });
+      if (!start) throw new Error("MCP-инструмент не разрешён для этой аренды");
+      return start.execution ? this.executeCall(start.execution) : start.call;
     });
-    if (!start) throw new Error("MCP-инструмент не разрешён для этой аренды");
-    return start.execution ? this.executeCall(start.execution) : start.call;
   }
 
   getLeaseCall(nodeId: string, leaseId: string, callId: string): McpToolCallResponse | null {
+    this.assertAccepting();
     return this.store.getMcpToolCallForLease(nodeId, leaseId, callId);
   }
 
   cancelLeaseCall(nodeId: string, leaseId: string, callId: string): McpToolCallResponse | null {
+    this.assertAccepting();
     return this.store.cancelMcpToolCallForLease(nodeId, leaseId, callId);
   }
 
@@ -913,20 +979,22 @@ export class McpGateway {
     actorInput: McpDecisionActor | string,
     recordDecision?: RecordMcpDecision,
   ): Promise<McpToolCallResponse> {
-    const actor = typeof actorInput === "string"
-      ? { subject: actorInput, display: actorInput }
-      : actorInput;
-    if (decision === "reject") {
-      const call = this.store.rejectMcpToolCall(callId, projectId, actor, recordDecision);
-      if (!call) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
-      return call;
-    }
-    const approved = this.store.approveMcpToolCall(
-      callId, projectId, actor, this.options.requestTimeoutSeconds + 30, recordDecision,
-    );
-    if (!approved) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
-    if (!approved.execution) return approved.call;
-    return this.executeCall(approved.execution);
+    return this.track(async () => {
+      const actor = typeof actorInput === "string"
+        ? { subject: actorInput, display: actorInput }
+        : actorInput;
+      if (decision === "reject") {
+        const call = this.store.rejectMcpToolCall(callId, projectId, actor, recordDecision);
+        if (!call) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
+        return call;
+      }
+      const approved = this.store.approveMcpToolCall(
+        callId, projectId, actor, this.options.requestTimeoutSeconds + 30, recordDecision,
+      );
+      if (!approved) throw new ApprovalConflict("MCP approval не найден, истёк или уже обработан");
+      if (!approved.execution) return approved.call;
+      return this.executeCall(approved.execution);
+    });
   }
 
   private async executeCall(execution: McpApprovalExecution): Promise<McpToolCallResponse> {
@@ -934,6 +1002,7 @@ export class McpGateway {
     const cleanup = cleanupAudit();
     let submitted = false;
     let blockedBeforeSubmit = false;
+    let stoppedBeforeSubmit = false;
     try {
       this.store.assertMcpToolCallExecutable(execution.callId);
       requireMcpHttpArguments(execution.server, execution.arguments);
@@ -945,6 +1014,10 @@ export class McpGateway {
       const check: McpExecutionCheck = (phase = isolated ? "submitted" : "before-submit") => {
         submitted ||= phase === "submitted";
         try {
+          if (isolated && this.stopping) {
+            stoppedBeforeSubmit ||= !submitted;
+            throw new Error(submitted ? isolatedCallText.interrupted : isolatedCallText.before);
+          }
           this.store.assertMcpToolCallExecutable(execution.callId, submitted ? "submitted" : "before-submit");
         } catch (error) {
           blockedBeforeSubmit ||= isolated && !submitted;
@@ -965,6 +1038,7 @@ export class McpGateway {
         traceparent: execution.traceparent,
       }, async () => {
         try {
+          if (isolated && this.stopping) check("before-submit");
           const response = await this.upstream.callTool(
             scopedServer, execution.tool, execution.arguments,
             check, execution.callId, dispatch,
@@ -981,16 +1055,18 @@ export class McpGateway {
           // Never pass a remote exception name, cause or stack into telemetry.
           if (blockedBeforeSubmit && !submitted) throw new Error(isolatedCallText.before);
           const detail = adapterMessage(error);
-          throw new Error(isolated ? sandboxToolDiagnostic(detail) : httpToolDiagnostic(detail));
+          const diagnostic = detail === isolatedCallText.before ? null : detail;
+          throw new Error(isolated ? sandboxToolDiagnostic(diagnostic) : httpToolDiagnostic(detail));
         }
       });
+      if (isolated && this.stopping) check("submitted");
       this.store.completeMcpToolCall(execution.callId, result, execution.server.sandbox);
       return { callId: execution.callId, status: "completed", result };
     } catch (error) {
       const detail = adapterMessage(error);
       const message = (execution.server.transport ?? "http") === "http"
         ? httpToolDiagnostic(detail) : sandboxToolDiagnostic(detail);
-      this.store.failMcpToolCall(execution.callId, message);
+      this.store.failMcpToolCall(execution.callId, message, stoppedBeforeSubmit && !submitted ? "before-submit" : "submitted");
       return this.store.getMcpToolCallForLease(execution.nodeId, execution.leaseId, execution.callId)
         ?? { callId: execution.callId, status: "failed", error: message };
     } finally {

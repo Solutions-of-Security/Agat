@@ -5256,6 +5256,33 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { close(); }
   });
 
+  it("applies the MCP shutdown checkpoint only once across replicas", () => {
+    const { first, second, project, nodeId, lease, begin, close } = isolatedMcpLease();
+    try {
+      const cancelled = begin(), sent = begin(), unsent = begin();
+      second.cancelMcpToolCallForLease(nodeId, lease.leaseId, cancelled);
+      first.failMcpToolCall(cancelled, "stopping", "before-submit");
+      first.failMcpToolCall(unsent, "stopping", "before-submit");
+      const read = (id: string) => second.getMcpToolCallForLease(nodeId, lease.leaseId, id)!;
+      assert.equal(read(unsent).status, "rejected");
+      const before = read(unsent).error!;
+      assert.match(before, /до отправки/);
+      // Even an identical diagnostic cannot prove that a Job wasn't sent.
+      second.failMcpToolCall(sent, before);
+      first.failMcpToolCall(sent, before, "before-submit");
+      assert.equal(read(cancelled).status, "expired");
+      assert.equal(read(sent).status, "failed");
+      assert.match(read(sent).error ?? "", /неизвестен/);
+      const failures = first.listEvents(0, 100, project).filter(e => e.type === "mcp.call.failed" && e.data?.callId === sent);
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0]?.data?.error, read(sent).error);
+      const actions = second.listRunMcpActions(lease.run.id, project)!.actions;
+      assert.deepEqual(new Set(actions.map(item => item.callId)), new Set([cancelled, sent]));
+      assert.ok(actions.every(item => item.outcome === "unknown"));
+      assert.equal(first.failLease(nodeId, lease.leaseId, "worker stopped").retrying, false);
+    } finally { close(); }
+  });
+
   it("preserves uncertain MCP outcomes across revocation and cancellation on separate replicas", () => {
     const { first, second, project, id, nodeId, lease, begin, close } = isolatedMcpLease();
     try {
