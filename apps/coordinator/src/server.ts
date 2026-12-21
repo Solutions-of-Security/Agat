@@ -789,8 +789,10 @@ export function createCoordinatorServer(
   }, undefined, createSandboxExecutor(config)),
   edgeAttestation: EdgeAttestationVerifier = createEdgeAttestationVerifier(config),
   knowledgeSearch?: KnowledgeSearchService,
-  shutdownSignal?: AbortSignal,
-): http.Server {
+  externalShutdown?: AbortSignal,
+): http.Server & { closeAndDrain(): Promise<void> } {
+  const serverStop = new AbortController();
+  const shutdownSignal = externalShutdown ? AbortSignal.any([externalShutdown, serverStop.signal]) : serverStop.signal;
   const localIdentities = authenticationMode(config) === "local" && store.stateStoreDriver === "sqlite"
     ? new LocalIdentityProvider(store.db, config.localAuthOrigin, (type, data) => store.recordPlatformEvent(type, "Изменение индивидуального доступа", data)) : null;
   store.setRunIdentityGuard(localIdentities ?? undefined);
@@ -799,6 +801,8 @@ export function createCoordinatorServer(
     ? new ChatService(store, localIdentities, config.chat ?? { enabled: false }) : null;
   const eventStreams = new Set<ServerResponse>();
   const awaitingFirstRequest = new Set<IncomingMessage["socket"]>();
+  // A socket can receive just one unfinished message at a time.
+  const incoming = new Map<IncomingMessage["socket"], IncomingMessage>();
   const localEventStreams = new Map<ServerResponse, { request: IncomingMessage; projectId: string }>();
   const closeInvalidIdentityStreams = (): void => {
     if (!localIdentities) return;
@@ -809,7 +813,7 @@ export function createCoordinatorServer(
   };
   const trackEventStream = (response: ServerResponse, a2aTaskId?: string): void => {
     // Authentication/body parsing may have completed after shutdown began.
-    if (shutdownSignal?.aborted) {
+    if (shutdownSignal.aborted) {
       if (a2aTaskId) throw a2aShutdownError(a2aTaskId);
       throw new HttpError(503, "Coordinator останавливается");
     }
@@ -817,6 +821,7 @@ export function createCoordinatorServer(
     response.once("close", () => { eventStreams.delete(response); localEventStreams.delete(response); });
   };
   const drainConnections = (): void => {
+    void mcpGateway.shutdown();
     // Browser preconnects have no HTTP request or keep-alive timeout yet.
     // Once Node dispatches a request its connection belongs to the HTTP drain.
     for (const socket of awaitingFirstRequest) socket.destroy();
@@ -830,14 +835,15 @@ export function createCoordinatorServer(
     }
     eventStreams.clear();
   };
-  shutdownSignal?.addEventListener("abort", drainConnections, { once: true });
+  if (shutdownSignal.aborted) drainConnections();
+  else shutdownSignal.addEventListener("abort", drainConnections, { once: true });
   const deploymentStatus = (projectId?: string, runtime = processRuntime.snapshot()) => deploymentSnapshot(config, { runtime, sandbox: mcpGateway.sandboxSnapshot(),
     projectId,
     managedTools: projectId && mcpGateway.sandboxSnapshot()?.available ? managedTools(mcpGateway.listServers(projectId)) : undefined,
     localIdentityAvailable: localIdentities?.available, localIdentityInitialized: localIdentitiesExist(store.db) });
   const liveRuntime = async (request: IncomingMessage) => {
     const runtime = await processRuntime.probe();
-    if (shutdownSignal?.aborted) throw new HttpError(503, "Coordinator останавливается");
+    if (shutdownSignal.aborted) throw new HttpError(503, "Coordinator останавливается");
     requestAuthorizationGuards.get(request)?.();
     return runtime;
   };
@@ -943,7 +949,16 @@ export function createCoordinatorServer(
     maxResponseBytes: config.a2aMaxResponseBytes,
   };
   const server = http.createServer((request, response) => {
-    awaitingFirstRequest.delete(request.socket);
+    const socket = request.socket;
+    awaitingFirstRequest.delete(socket);
+    if (!request.complete) {
+      incoming.set(socket, request);
+      request.once("close", () => {
+        if (incoming.get(socket) === request) incoming.delete(socket);
+      });
+    } else {
+      incoming.delete(socket);
+    }
     const requestTask = withLocalIdentityScope(() => runWithPostgresSystemScope(async () => {
     setSecurityHeaders(response, config);
     const corsAllowed = setCors(request, response, config);
@@ -960,7 +975,7 @@ export function createCoordinatorServer(
     const { pathname } = url;
 
     try {
-      if (shutdownSignal?.aborted) {
+      if (shutdownSignal.aborted) {
         response.shouldKeepAlive = false;
         response.setHeader("connection", "close");
         if (pathname.startsWith("/a2a/")) throw a2aShutdownError();
@@ -4241,7 +4256,7 @@ export function createCoordinatorServer(
     server.once("close", unsubscribe);
   }
   const providerStop = new AbortController();
-  const providerSignal = shutdownSignal ? AbortSignal.any([shutdownSignal, providerStop.signal]) : providerStop.signal;
+  const providerSignal = AbortSignal.any([shutdownSignal, providerStop.signal]);
   let providerBusy = false;
   const providerTimer = store.modelConnections.allowlist.length || runWithPostgresSystemScope(() =>
     store.db.prepare("SELECT id FROM model_connections LIMIT 1").get()) ? setInterval(() => {
@@ -4253,17 +4268,23 @@ export function createCoordinatorServer(
       .finally(() => { providerBusy = false; });
   }, 500) : undefined;
   providerTimer?.unref();
-  if (shutdownSignal) {
-    server.on("connection", socket => {
-      awaitingFirstRequest.add(socket);
-      socket.once("close", () => awaitingFirstRequest.delete(socket));
+  server.on("connection", socket => {
+    if (serverStop.signal.aborted) {
+      socket.destroy();
+      return;
+    }
+    awaitingFirstRequest.add(socket);
+    socket.once("close", () => {
+      awaitingFirstRequest.delete(socket);
+      // An early response may finish before the client closes mid-upload.
+      incoming.delete(socket);
     });
-  }
+  });
   server.once("close", () => { clearInterval(providerTimer); providerStop.abort(); });
 
   let pushPumpRunning = false;
   const pushTimer = setInterval(() => {
-    if (shutdownSignal?.aborted || !config.a2aEnabled || localIdentities || !deploymentStatus().controlPlaneAvailable || pushPumpRunning) return;
+    if (shutdownSignal.aborted || !config.a2aEnabled || localIdentities || !deploymentStatus().controlPlaneAvailable || pushPumpRunning) return;
     pushPumpRunning = true;
     let deliveries: ReturnType<AgatStore["claimA2APushDeliveries"]>;
     try {
@@ -4286,20 +4307,50 @@ export function createCoordinatorServer(
   pushTimer.unref();
   server.once("close", () => {
     clearInterval(pushTimer);
-    shutdownSignal?.removeEventListener("abort", drainConnections);
+    shutdownSignal.removeEventListener("abort", drainConnections);
   });
   if (chat) {
     const timer = setInterval(() => {
-      if (!shutdownSignal?.aborted && deploymentStatus().controlPlaneAvailable) {
+      if (!shutdownSignal.aborted && deploymentStatus().controlPlaneAvailable) {
         void chat.pump().catch(() => console.warn("Ошибка сверки диалогов. Проверьте состояние очереди доставки."));
       }
     }, 1000);
     timer.unref();
     const stopChat = () => { clearInterval(timer); chat.stop(); };
     server.once("close", stopChat);
-    shutdownSignal?.addEventListener("abort", stopChat, { once: true });
+    if (shutdownSignal.aborted) stopChat();
+    else shutdownSignal.addEventListener("abort", stopChat, { once: true });
   }
-  return server;
+  // A disconnected client can leave work running after the last socket
+  // closes. Wait for MCP settlement and cleanup before releasing the store.
+  let closing: Promise<void> | undefined;
+  return Object.assign(server, {
+    closeAndDrain(): Promise<void> {
+      if (closing) return closing;
+      // An external abort still permits a final HTTP 503. New idle
+      // connections may therefore exist when the owner closes the listener.
+      const wasAborted = shutdownSignal.aborted;
+      let finish!: () => void;
+      const httpClosed = new Promise<void>(resolve => { finish = resolve; });
+      closing = Promise.all([httpClosed, mcpGateway.shutdown()]).then(() => undefined);
+      serverStop.abort();
+      if (wasAborted) drainConnections();
+      // Node stops its request timeout checks when the listener closes.
+      // Allow a final five seconds for bodies already being uploaded. A
+      // complete request can still be waiting for its handler or response.
+      const bodyDeadline = setTimeout(() => {
+        for (const request of incoming.values()) {
+          if (!request.complete) request.destroy();
+        }
+      }, 5_000);
+      bodyDeadline.unref();
+      server.close(() => {
+        clearTimeout(bodyDeadline);
+        finish();
+      });
+      return closing;
+    },
+  });
 }
 
 async function main(): Promise<void> {
@@ -4415,8 +4466,7 @@ async function main(): Promise<void> {
     maxResponseBytes: config.mcpMaxResponseBytes,
     approvalTtlSeconds: config.mcpApprovalTtlSeconds,
   }, undefined, createSandboxExecutor(config));
-  const httpShutdown = new AbortController();
-  const server = createCoordinatorServer(config, store, localWorkerLauncher, processRuntime, mcpGateway, undefined, knowledgeSearch, httpShutdown.signal);
+  const server = createCoordinatorServer(config, store, localWorkerLauncher, processRuntime, mcpGateway, undefined, knowledgeSearch);
 
   void localWorkerLauncher.snapshot().then((snapshot) => {
     if (!snapshot.available) return;
@@ -4561,17 +4611,19 @@ async function main(): Promise<void> {
     clearInterval(mcpRefreshTimer);
     clearInterval(siemTimer);
     clearInterval(siemRetentionTimer);
-    httpShutdown.abort();
-    // Close admission and reject queued work before waiting for HTTP responses.
-    // The active transaction retains its deadline and may finish normally.
+    // Reject queued retrievals before waiting for HTTP and MCP. An active
+    // retrieval retains its deadline and may still finish normally.
+    const serverClosed = server.closeAndDrain();
     const retrievalClosed = knowledgeSearch?.close();
-    server.close(() => void (async () => {
-      await retrievalClosed;
+    void Promise.all([serverClosed, retrievalClosed]).then(async () => {
       store.close();
       await processRuntime.close();
       await telemetry.shutdown();
       process.exit(0);
-    })());
+    }).catch(() => {
+      console.error("Не удалось штатно остановить координатор");
+      process.exit(1);
+    });
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

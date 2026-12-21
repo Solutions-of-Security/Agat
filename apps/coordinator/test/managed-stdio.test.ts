@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import { test, type TestContext } from "node:test";
 import { WorkerLauncherError, KubernetesApiError, parseSandboxLog } from "../src/local-workers.js";
 import { createCoordinatorServer } from "../src/server.js";
@@ -1491,6 +1494,12 @@ test("preparation and output limits remain actionable in the isolated tool diagn
   assert.match(result.error ?? "", /превышает лимит байтов/);
 });
 
+function latch() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
 test("shutdown drains a tool and a catalog probe through cleanup, refusing new work before mutations", async t => {
   const { gateway, store, sandbox, lease } = fixture(t);
   const id = String((await gateway.createServer(profile(), "default")).id);
@@ -1498,11 +1507,6 @@ test("shutdown drains a tool and a catalog probe through cleanup, refusing new w
   const pending = await gateway.callLeaseTool(request);
   const waiting = await gateway.callLeaseTool({ ...request, clientCallId: "another" });
   const execute = sandbox.execute.bind(sandbox);
-  function latch() {
-    let release!: () => void;
-    const wait = new Promise<void>(resolve => { release = resolve; });
-    return { wait, release };
-  }
   const tool = latch(), probe = latch(), entered = latch();
   let count = 0;
   sandbox.execute = async input => {
@@ -1629,5 +1633,143 @@ test("shutdown revokes exactly the probed generation across a concurrent rename 
     }
     const failures = store.listEvents().filter(e => e.type === "mcp.catalog.failed");
     assert.deepEqual(failures.map(e => e.data?.error), replaced ? [] : [bridgeCatalogText.interrupted]);
+  }
+});
+
+function coordinatorWithGateway(store: AgatStore, gateway: McpGateway, signal?: AbortSignal) {
+  const adminToken = "shutdown-test-only";
+  const server = createCoordinatorServer({
+    ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, deploymentProfile: "single-user",
+    authMode: "legacy", adminToken, oidcEnabled: false, temporalEnabled: false, mcpEnabled: true,
+    a2aEnabled: false, localWorkerLauncherEnabled: false,
+  }, store, undefined, undefined, gateway, undefined, undefined, signal);
+  return { server, headers: { "content-type": "application/json", "x-agat-admin-token": adminToken } };
+}
+
+for (const mode of ["call", "probe"] as const) {
+  test(`coordinator waits for detached MCP ${mode} cleanup after the HTTP server closes`, { timeout: 10_000 }, async t => {
+    const { store, gateway, sandbox, lease } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const pending = mode === "call" ? await gateway.callLeaseTool(lease()) : undefined;
+    const entered = latch(), resume = latch(), detached = latch();
+    const execute = sandbox.execute.bind(sandbox);
+    sandbox.execute = async input => {
+      const result = await execute(input);
+      input.assertAllowed("submitted");
+      entered.release();
+      await resume.wait;
+      input.onCleanup?.({ job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+      return result;
+    };
+    const { server, headers } = coordinatorWithGateway(store, gateway);
+    const base = await listen(server);
+    const client = new AbortController();
+    server.once("request", (_request, response) => {
+      response.once("close", () => { if (!response.writableFinished) detached.release(); });
+    });
+    try {
+      const path = pending ? "tool-calls/" + pending.callId + "/decision" : "servers/" + id + "/sync";
+      const request = fetch(base + "/api/v1/mcp/" + path, {
+        method: "POST", body: JSON.stringify(pending ? { decision: "approve" } : {}), headers, signal: client.signal,
+      }).then(response => response.status, error => (error as Error).name);
+      assert.equal(await Promise.race([entered.wait, request]), undefined);
+      client.abort();
+      assert.equal(await request, "AbortError");
+      await detached.wait;
+      const closed = once(server, "close");
+      const stopping = server.closeAndDrain();
+      assert.equal(server.closeAndDrain(), stopping);
+      let drained = false;
+      void stopping.then(() => { drained = true; });
+      await closed;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(drained, false);
+      assert.equal(gateway.sandboxSnapshot()?.available, false);
+      resume.release();
+      await stopping;
+      const events = store.listEvents(0, 200, "default");
+      const cleanup = pending ? "mcp.sandbox.cleanup" : "mcp.catalog.cleanup";
+      assert.deepEqual(events.filter(e => e.type === cleanup).map(e => e.data?.status), ["requested"]);
+      if (pending) {
+        assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+        const failed = events.filter(e => e.type === "mcp.call.failed" && e.data?.callId === pending.callId);
+        assert.equal(failed.length, 1);
+        assert.match(String(failed[0]?.data?.error), /неизвестен/);
+      } else {
+        assert.equal(store.getMcpServerConnection(id)?.catalogFailed, true);
+        assert.equal(events.filter(e => e.type === "mcp.catalog.synced").length, 1);
+      }
+    } finally {
+      client.abort();
+      resume.release();
+      await server.closeAndDrain();
+    }
+  });
+}
+
+test("an external stop serves 503 until final close drains even a later browser preconnect", { timeout: 10_000 }, async t => {
+  for (const alreadyStopped of [true, false]) {
+    const { store, gateway } = fixture(t);
+    const stop = new AbortController();
+    if (alreadyStopped) stop.abort();
+    const { server } = coordinatorWithGateway(store, gateway, stop.signal);
+    const base = await listen(server);
+    stop.abort();
+    const accepted = once(server, "connection");
+    const idle = connect(Number(new URL(base).port), "127.0.0.1");
+    try {
+      await accepted;
+      const disconnected = once(idle, "close");
+      assert.equal(gateway.sandboxSnapshot()?.available, false);
+      const refused = await fetch(base + "/api/v1/health");
+      assert.equal(refused.status, 503);
+      await refused.text();
+      await server.closeAndDrain();
+      await disconnected;
+    } finally {
+      idle.destroy();
+      await server.closeAndDrain();
+    }
+  }
+});
+
+test("final shutdown bounds a pending request body and permits a prompt finish", { timeout: 12_000 }, async t => {
+  for (const finish of [true, false]) {
+    const { gateway, store } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const { server, headers } = coordinatorWithGateway(store, gateway);
+    const base = await listen(server);
+    const admission = once(server, "request");
+    const request = httpRequest(base + "/api/v1/mcp/servers/" + id + "/sync", {
+      method: "POST", headers, agent: false,
+    });
+    let body = "";
+    const reply = new Promise<number | string>((resolve, reject) => {
+      request.on("error", error => resolve((error as NodeJS.ErrnoException).code ?? "error"));
+      request.on("response", response => {
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { body += chunk; });
+        response.on("error", reject);
+        response.on("end", () => resolve(response.complete ? response.statusCode! : "incomplete"));
+      });
+    });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      request.write("{");
+      await admission;
+      const stopping = server.closeAndDrain();
+      if (finish) request.end("}");
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Incomplete request blocked shutdown")), 8_000);
+      });
+      const [, status] = await Promise.race([Promise.all([stopping, reply]), timeout]);
+      assert.equal(status, finish ? 503 : "ECONNRESET");
+      if (finish) assert.match(JSON.parse(body).error, /операции MCP временно недоступны/);
+      assert.equal(store.listEvents().filter(e => e.type === "mcp.catalog.synced").length, 1);
+    } finally {
+      clearTimeout(timer);
+      request.destroy();
+      await server.closeAndDrain();
+    }
   }
 });
