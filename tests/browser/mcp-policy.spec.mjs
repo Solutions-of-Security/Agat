@@ -227,3 +227,106 @@ test("older clients use the current project permission for an empty sync request
     expect(contacts).toBe(1);
   },{upstream});
 });
+
+test("emergency deny covers all projects and lifting it never resumes rejected calls", async ({ page }, info) => {
+  const contacts = [];
+  const upstream = { async callTool() { contacts.push("call"); throw new Error("Unexpected call"); } };
+  await withCatalog(async ({ store, origin, gateway }) => {
+    store.createProject({ id: "second", name: "Второй проект" });
+    store.updateScheduler("parallel", 2);
+    const projects = [];
+    for (const project of ["default", "second"]) {
+      const server = store.createMcpServer(settings, project);
+      store.saveMcpCatalog(server.id, tools, 600_000, "private");
+      const model = "model-" + project;
+      const agent = store.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model }, project);
+      const nodeId = store.registerNode({ name: project, enrollmentToken: "unused", platform: "test", models: [model] }).id;
+      store.createRun({ name: project, input: "Проверить", approvalRequired: false, agentIds: [agent.id] }, project);
+      const { leaseId } = store.leaseNext(nodeId, "test", true);
+      const ask = clientCallId => gateway.callLeaseTool({
+        nodeId, leaseId, publicName: "sales__list", clientCallId, arguments: {},
+      });
+      const pending = await ask("first");
+      expect(pending.status).toBe("waiting_approval");
+      projects.push({ ask, status: () => gateway.getLeaseCall(nodeId, leaseId, pending.callId).status });
+    }
+
+    const put = request => request.url() === origin + "/api/v1/mcp/emergency-deny" && request.method() === "PUT";
+    const writes = [];
+    page.on("request", request => { if (put(request)) writes.push(request.postDataJSON()); });
+    await page.goto(origin + "/#tools");
+    const enable = button(page, "Emergency deny");
+    const disable = button(page, "Снять emergency deny");
+    const dialog = page.getByRole("dialog");
+    const field = dialog.getByRole("textbox");
+    const summary = page.locator(".mcp-summary strong");
+    await expect(summary.nth(3)).toHaveText("1");
+    await enable.click();
+    await expect(dialog).toContainText("Все проекты этой установки");
+    await expect(dialog).toContainText("ожидающие согласования");
+    await expect(dialog).toContainText("задачи могут прерваться");
+    await expect(dialog).toContainText("HTTP-запросы отозвать нельзя");
+    await expect(dialog).toContainText("видна во всех проектах");
+    await expect(field).toHaveValue("");
+    await expect(dialog).toContainText("До 500 символов");
+    await expect(dialog).toBeInViewport({ ratio: 0.98 });
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    await page.screenshot({ path: info.outputPath("emergency.png"), animations: "disabled", scale: "css" });
+    await field.fill("   ");
+    const confirm = button(dialog, "Включить запрет");
+    await confirm.click();
+    await expect(dialog).toContainText("Укажите причину");
+    const overLimit = "Я".repeat(499) + "😀";
+    await field.fill(overLimit);
+    await confirm.click();
+    await expect(dialog).toContainText("Не больше 500 символов");
+    await expect(field).toHaveValue(overLimit);
+    await button(dialog, "Отмена").click();
+    expect(writes).toEqual([]);
+    expect(projects.map(x => x.status())).toEqual(["waiting_approval", "waiting_approval"]);
+
+    const reason = "Проверка ".padEnd(500, "Я");
+    await enable.click();
+    await field.fill(reason);
+    await confirm.click();
+    const banner = page.locator(".mcp-banner--error").filter({ hasText: "во всех проектах" });
+    await expect(banner).toContainText(reason);
+    await expect(banner).toContainText("Отклонено при включении запрета — 2");
+    await expect(banner).toContainText("Выполняется по данным страницы — 0");
+    expect(await banner.evaluate(node => node.scrollWidth <= node.clientWidth + 1
+      && node.getBoundingClientRect().right <= innerWidth + 1)).toBe(true);
+    await expect(summary.nth(2)).toHaveText("0");
+    await expect(summary.nth(3)).toHaveText("0");
+    for (const project of projects) {
+      expect(project.status()).toBe("rejected");
+      expect(await project.ask("blocked")).toMatchObject({ status: "rejected", error: expect.stringContaining("emergency-deny") });
+    }
+    expect(store.getMcpPolicySnapshot("second").emergencyDeny).toMatchObject({ enabled: true, reason, pendingCallsDenied: 2 });
+    await page.reload();
+    await disable.click();
+    await expect(dialog).toContainText(reason);
+    await expect(dialog).toContainText("Все проекты этой установки");
+    await expect(dialog).toContainText("не возобновятся");
+    await expect(field).toHaveValue("");
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    const activeReason = dialog.locator(".action-dialog__subject strong");
+    await expect(activeReason).toHaveText(reason);
+    await expect(dialog.locator(".action-dialog__subject")).toBeFocused();
+    await page.screenshot({ path: info.outputPath("release.png"), animations: "disabled", scale: "css" });
+    await expect(activeReason).toBeInViewport({ ratio: 0.95, timeout: 2000 });
+    await field.fill("Проверены правила");
+    const release = button(dialog, "Снять запрет");
+    await expect(release).toBeDisabled();
+    await dialog.getByRole("checkbox", { name: /для всех проектов/ }).check();
+    await release.click();
+    await expect(enable).toBeVisible();
+    await expect(banner).toHaveCount(0);
+    await expect(summary.nth(2)).toHaveText("1");
+    expect(writes).toEqual([{ enabled: true, reason }, { enabled: false, reason: "Проверены правила" }]);
+    for (const project of projects) {
+      expect(project.status()).toBe("rejected");
+      expect((await project.ask("fresh")).status).toBe("waiting_approval");
+    }
+    expect(contacts).toEqual([]);
+  }, { upstream });
+});

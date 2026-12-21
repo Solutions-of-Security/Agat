@@ -642,28 +642,30 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     if (!canEmergencyDeny) return;
     const enabling = !mcp.policy.emergencyDeny.enabled;
     const decision = await requestAction({
-      title: enabling ? "Включить emergency deny?" : "Снять emergency deny?",
+      title: enabling ? "Включить аварийный запрет MCP?" : "Снять аварийный запрет MCP?",
       description: enabling
-        ? "Это глобальный circuit breaker для MCP-вызовов текущего проекта."
-        : "MCP-вызовы снова будут оцениваться и выполняться по активной policy.",
-      subject: "MCP policy текущего проекта",
-      subjectLabel: "Контур",
+        ? "Все проекты этой установки перестанут принимать новые вызовы MCP."
+        : "Все проекты этой установки снова смогут вызывать инструменты по своим правилам.",
+      subject: enabling ? "HTTP, WASI, OCI и STDIO" : mcp.policy.emergencyDeny.reason || "Причина не указана",
+      subjectLabel: enabling ? "Транспорты" : "Причина запрета",
+      focusSubject: !enabling,
       impact: enabling
-        ? "Ожидающие и новые MCP-вызовы будут заблокированы; активные процессы могут завершиться ошибкой."
-        : "Новые MCP-вызовы снова смогут проходить по правилам allow/approval активной policy.",
+        ? "Вызовы, ожидающие согласования, будут отклонены. Начатые задачи могут прерваться. Уже отправленные HTTP-запросы отозвать нельзя."
+        : "Разрешённые вызовы смогут стартовать сразу. Отклонённые вызовы не возобновятся.",
       recovery: enabling
-        ? "Emergency deny можно снять отдельным аудируемым действием после завершения incident response."
-        : "Circuit breaker можно включить повторно, но уже разрешённые side effects автоматически не откатываются.",
-      confirmLabel: enabling ? "Включить emergency deny" : "Снять emergency deny",
+        ? "Снять запрет можно вручную. Проверьте результат начатых операций, прежде чем повторять их."
+        : "При необходимости снова включите запрет. Это не отменит уже выполненные действия.",
+      confirmLabel: enabling ? "Включить запрет" : "Снять запрет",
       tone: "danger",
+      acknowledgement: enabling ? undefined : "Я проверил условия снятия запрета для всех проектов",
       input: {
         label: "Причина изменения",
-        placeholder: enabling ? "Например: подозрение на утечку credential" : "Например: инцидент устранён, policy проверена",
-        defaultValue: enabling ? "Incident response" : "Incident resolved",
-        hint: "Причина попадёт в audit trail и поможет восстановить контекст решения.",
+        placeholder: enabling ? "Обнаружена ошибка в настройках" : "Правила проверены",
+        hint: "До 500 символов. Причина видна во всех проектах и останется в журнале. Не указывайте секретные данные.",
         required: true,
-        requiredMessage: "Укажите причину изменения emergency deny",
-        maxLength: 1_000,
+        requiredMessage: "Укажите причину изменения запрета",
+        maxLength: 500,
+        validateLengthOnSubmit: true,
       },
     });
     const reason = decision.value;
@@ -738,7 +740,17 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
           Для запуска контейнеров и проверки STDIO администратору нужно подтвердить применение NetworkPolicy.
         </p>
       ) : null}
-      {mcp.policy.emergencyDeny.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Emergency deny включён: {mcp.policy.emergencyDeny.reason}. Новые вызовы запрещены; выполняются: {mcp.policy.emergencyDeny.executingCalls}.</p> : null}
+      {mcp.policy.emergencyDeny.enabled ? (
+        <p className="mcp-banner mcp-banner--error" role="status">
+          <Icon name="warning" size={18} />
+          <span style={{ overflowWrap: "anywhere" }}>
+            <strong>Новые вызовы MCP запрещены во всех проектах.</strong>{" "}
+            Отклонено при включении запрета — {mcp.policy.emergencyDeny.pendingCallsDenied}.
+            {" "}Выполняется по данным страницы — {mcp.policy.emergencyDeny.executingCalls}.
+            {" "}Причина — <bdi>{mcp.policy.emergencyDeny.reason || "не указана"}</bdi>
+          </span>
+        </p>
+      ) : null}
       {error && !dialogOpen ? <button className="connection-toast mcp-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
 
       <section className="mcp-policy-card" aria-label="MCP policy as code">
