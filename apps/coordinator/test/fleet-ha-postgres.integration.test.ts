@@ -3697,6 +3697,122 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("settles detached MCP work on SIGTERM before a restarted coordinator returns the same receipt", async () => {
+    const project = "drain-" + randomUUID().slice(0, 8), key = randomUUID();
+    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-drain-mcp-"));
+    const owner = new AgatStore(":postgresql:", { ...storeOptions(project, artifacts), credentialsKey: key });
+    const start = (instance: string) => startCoordinatorProcess(coordinatorProcessEnvironment(project + instance, artifacts, {
+      AGAT_ADMIN_TOKEN: key, AGAT_CREDENTIALS_KEY: key, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+    }));
+    let child: Awaited<ReturnType<typeof start>> | undefined;
+    let workerId: string | undefined, runId: string | undefined, serverId: string | undefined;
+    let finish!: () => void, admitted!: () => void;
+    const release = new Promise<void>(resolve => { finish = resolve; });
+    const started = new Promise<void>(resolve => { admitted = resolve; });
+    const tool = { name: "lookup", inputSchema: { type: "object" as const }, annotations: { readOnlyHint: true } };
+    const content = [{ type: "text", text: "Receipt " + randomUUID() }];
+    let executions = 0;
+    const upstream = http.createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const message = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      if (message.method === "tools/call") {
+        executions++;
+        admitted();
+        await release;
+      }
+      const result = message.method === "server/discover" ? {
+        resultType: "complete", ttlMs: 600_000, cacheScope: "private", supportedVersions: [MCP_PROTOCOL_VERSION],
+        capabilities: { tools: {} }, _meta: { "io.modelcontextprotocol/serverInfo": { name: "drain", version: "1.0.0" } },
+      } : message.method === "tools/list" ? {
+        resultType: "complete", ttlMs: 600_000, cacheScope: "private", tools: [tool],
+      } : { resultType: "complete", content };
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+    });
+    try {
+      upstream.listen(0, "127.0.0.1");
+      await once(upstream, "listening");
+      const address = upstream.address();
+      assert.ok(address && typeof address !== "string");
+      owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+      child = await start("-first");
+      const server = owner.createMcpServer({ name: project, namespace: "drain",
+        endpoint: `http://127.0.0.1:${address.port}/mcp`, allowInsecureHttp: true, trustAnnotations: true, defaultPolicy: "auto" }, project);
+      serverId = String(server.id);
+      owner.saveMcpCatalog(serverId, normalizeCatalogTools("drain", [tool]), 600_000, "private");
+      const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      workerId = worker.id;
+      runId = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project).id;
+      const lease = owner.leaseNext(worker.id)!;
+      assert.equal(lease.run.id, runId);
+      const clientCallId = randomUUID();
+      const invoke = (port: number, signal: AbortSignal) => fetch(`http://127.0.0.1:${port}/api/v1/leases/${lease.leaseId}/mcp/tools/call`, {
+        method: "POST", signal, headers: { "content-type": "application/json", authorization: `Bearer ${worker.token}` },
+        body: JSON.stringify({ publicName: "drain__lookup", clientCallId, arguments: {} }),
+      });
+      const client = new AbortController();
+      const { port } = child;
+      const pending = invoke(port, client.signal).then(r => r.status, error => (error as Error).name);
+      assert.equal(await within(Promise.race([started, pending]), 10_000, "Tool not started"), undefined);
+      const call = owner.db.prepare("SELECT id, status FROM mcp_tool_calls WHERE lease_id = ? AND client_call_id = ?")
+        .get(lease.leaseId, clientCallId)!;
+      assert.equal(call.status, "executing");
+      client.abort();
+      assert.equal(await pending, "AbortError");
+      assert.equal(child.signal(), true);
+      // Observe actual listener shutdown while the synthetic upstream is
+      // still blocked. A fixed delay would also pass before SIGTERM ran.
+      await eventually(async () => {
+        try {
+          const health = await fetch(`http://127.0.0.1:${port}/api/v1/health`, {
+            headers: { connection: "close" }, signal: AbortSignal.timeout(1000),
+          });
+          await health.arrayBuffer();
+          return false;
+        } catch (error) {
+          return (error as { cause?: NodeJS.ErrnoException }).cause?.code === "ECONNREFUSED";
+        }
+      }, "Coordinator did not close its listener");
+      assert.equal(await Promise.race([child.closed, delay(100, "waiting")]), "waiting");
+      finish();
+      assert.deepEqual(await within(child.closed, 5_000, "Coordinator did not finish MCP"), { code: 0, signal: null });
+      const stored = owner.getMcpToolCallForLease(worker.id, lease.leaseId, String(call.id))!;
+      assert.equal(stored.status, "completed");
+      assert.deepEqual((stored.result as { content: unknown }).content, content);
+      child = await start("-second");
+      const response = await invoke(child.port, AbortSignal.timeout(5_000));
+      assert.equal(response.status, 200);
+      const replay = await response.json();
+      assert.equal(replay.status, "completed");
+      assert.equal(replay.callId, call.id);
+      assert.deepEqual(replay.result, stored.result);
+      assert.equal(executions, 1);
+      const events = owner.db.prepare(`SELECT type, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type IN ('mcp.call.started', 'mcp.call.completed')
+        ORDER BY id`).all(project, runId);
+      assert.deepEqual(events.map(event => [event.type, JSON.parse(String(event.data_json)).callId]),
+        [["mcp.call.started", call.id], ["mcp.call.completed", call.id]]);
+      assert.deepEqual(await child.stop(), { code: 0, signal: null });
+      child = undefined;
+    } finally {
+      finish();
+      await child?.stop();
+      upstream.closeAllConnections();
+      upstream.close();
+      try {
+        if (serverId) owner.updateMcpServer(serverId, { enabled: false }, project);
+        if (runId) owner.cancelRun(runId, project);
+        if (workerId) owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(workerId);
+      } finally {
+        owner.close();
+        fs.rmSync(artifacts, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("deduplicates MCP starts under contention without mixing arguments between two coordinator replicas", async () => {
     const suffix = randomUUID().slice(0, 8), project = "repeat-" + suffix, token = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-repeat-"));
