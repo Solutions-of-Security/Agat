@@ -112,7 +112,7 @@ import { renderProcessTemplate } from "./process-expressions.js";
 import { type PreparedFormFiles, ProcessStartFormError, processFormOutput, processStartFormInput, validateProcessFormData } from "./process-forms.js";
 import type { ProcessApprovalForm } from "./types.js";
 import { createToken, hashToken, tokensEqual } from "./security.js";
-import { CoordinatorTelemetry, type SpanCompletion } from "./telemetry.js";
+import { CoordinatorTelemetry, traceparentComponents, type SpanCompletion } from "./telemetry.js";
 import {
   chunkKnowledgeText,
   embeddingChunkByteLimit,
@@ -310,6 +310,19 @@ function toolsForGraph(tools: McpLeaseCandidate[], graph: ProcessGraph): McpLeas
 
 // Compare the effective offer, not catalog timestamps, discovery order or display names.
 // A tool can influence a model's answer even if the model never calls it.
+// A workspace receipt remains readable after a server or worker is removed.
+// Its owning run and stage must still be in the project that performed the call.
+const WORKSPACE_ORIGIN = `
+  FROM mcp_tool_calls c
+  JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
+  JOIN stages s ON s.id = c.stage_id AND s.run_id = r.id
+  WHERE c.id = ? AND c.transport = 'container' AND c.tool_name = 'verify'`;
+const WORKSPACE_COLUMNS = `c.project_id, c.run_id, c.stage_id, c.server_id, c.public_name, r.trace_id`;
+
+function workspaceOrigin(row: Row): string {
+  return JSON.stringify(["git-review.v1", row.project_id, row.run_id, row.stage_id, row.server_id, row.public_name, row.trace_id]);
+}
+
 function mcpOfferSha256(tools: McpLeaseCandidate[]): string {
   return sha256Text(canonicalJson(Object.fromEntries(tools.map(tool => [tool.publicName, [
     tool.contractSha256, tool.riskTier, tool.policy, tool.requiredApprovals, tool.policyVersion, tool.policySha256,
@@ -7266,21 +7279,46 @@ export class AgatStore {
     });
   }
 
+  private historicalWorkspaceCompletion(row: Row, callId: string): boolean {
+    // Older envelopes did not record the project, run and stage. Check the
+    // original completion at that exact location, including the result hash.
+    const events = this.db.prepare(`
+      SELECT data_json FROM events WHERE project_id = ? AND run_id = ? AND stage_id = ?
+        AND type = 'mcp.call.completed' ORDER BY id DESC
+    `);
+    const scope = [String(row.project_id), String(row.run_id), String(row.stage_id)];
+    for (const event of events.iterateBatched?.(32, ...scope) ?? events.iterate(...scope)) {
+      const data = parseJson<Record<string, unknown> | null>(event.data_json, null);
+      if (data?.callId === callId && data.tool === row.public_name && data.resultSha256 === row.result_sha256) return true;
+    }
+    return false;
+  }
+
   developerWorkspaceEvidence(callId: string, projectId: string) {
+    // Keep the ownership join and the legacy event cursor in one read snapshot.
+    const read = () => this.readWorkspaceEvidence(callId, projectId);
+    return this.transactionDepth ? read() : this.readSnapshot("Git workspace evidence", read);
+  }
+
+  private readWorkspaceEvidence(callId: string, projectId: string) {
     const row = this.db.prepare(`
-      SELECT id, run_id, stage_id, public_name, sandbox_profile_sha256, arguments_blob, result_blob, result_sha256
-      FROM mcp_tool_calls WHERE id = ? AND project_id = ? AND transport = 'container'
-        AND tool_name = 'verify' AND status = 'completed'
+      SELECT ${WORKSPACE_COLUMNS}, c.sandbox_profile_sha256, c.arguments_blob, c.result_blob, c.result_sha256
+      ${WORKSPACE_ORIGIN} AND c.project_id = ? AND c.status = 'completed'
     `).get(callId, normalizeProjectId(projectId)) as Row | undefined;
     if (!row || typeof row.result_blob !== "string") return null;
     // The coordinator binds the receipt outside the untrusted tool payload.
     // Old calls and ordinary OCI tools named "verify" carry no such receipt.
     const sealed = decryptCredential(row.result_blob, this.credentialsKey);
     if (sealed.workspaceCallId !== callId || !sealed.workspaceProfile || sealed.workspaceProfile !== row.sandbox_profile_sha256) return null;
+    const recorded = Object.hasOwn(sealed, "workspaceOrigin");
+    if (recorded && sealed.workspaceOrigin !== workspaceOrigin(row)) return null;
     if (!sealed.payload || sha256Text(sealed.payload) !== row.result_sha256) throw new Error("Контрольная сумма MCP-вызова не совпала");
     const evidence = checkedWorkspaceEvidence(JSON.parse(sealed.payload), decryptJson(row.arguments_blob, this.credentialsKey));
-    if (!evidence) return null;
-    return { callId, runId: row.run_id, stageId: row.stage_id, tool: row.public_name,
+    if (!evidence || (!recorded && !this.historicalWorkspaceCompletion(row, callId))) return null;
+    const runId = String(row.run_id);
+    return { callId, projectId: String(row.project_id), runId, stageId: String(row.stage_id), tool: String(row.public_name),
+      trace: { id: row.trace_id ? String(row.trace_id) : null, href: "/api/v1/runs/" + encodeURIComponent(runId) + "/trace",
+        binding: recorded ? "sealed" : "legacy" },
       profileSha256: row.sandbox_profile_sha256, resultSha256: row.result_sha256, evidence };
   }
 
@@ -7339,8 +7377,18 @@ export class AgatStore {
       envelope.workspaceCallId = callId;
       envelope.workspaceProfile = profile.profileSha256;
     }
-    const blob = encryptCredential(envelope, this.credentialsKey);
+    const ordinary = envelope.workspaceCallId ? null : encryptCredential(envelope, this.credentialsKey);
     const completed = this.settleMcpExecution(callId, (_active, timestamp) => {
+      let blob = ordinary;
+      if (envelope.workspaceCallId) {
+        // Read the trace from the owning run, never from the returned tool data
+        // or the caller's traceparent. The call and stage are already locked.
+        const source = this.db.prepare(`SELECT ${WORKSPACE_COLUMNS}, s.lease_traceparent
+          ${WORKSPACE_ORIGIN} AND c.status = 'executing'`).get(callId) as Row | undefined;
+        const trace = traceparentComponents(typeof source?.lease_traceparent === "string" ? source.lease_traceparent : null);
+        if (!source || !trace || trace.traceId !== source.trace_id) throw new Error("Не подтверждено происхождение проверки Git");
+        blob = encryptCredential({ ...envelope, workspaceOrigin: workspaceOrigin(source) }, this.credentialsKey);
+      }
       const row = this.db.prepare(`
         UPDATE mcp_tool_calls SET status = 'completed', result_blob = ?, result_sha256 = ?,
           result_bytes = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'executing'

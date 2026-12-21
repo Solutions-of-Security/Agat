@@ -360,6 +360,8 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
       assert.deepEqual(saved?.evidence, receipt);
       assert.equal(saved?.runId, run.id);
       assert.equal(saved?.stageId, lease.stage.id);
+      assert.equal(saved?.projectId, "default");
+      assert.deepEqual(saved?.trace, { id: lease.traceContext.traceId, href: "/api/v1/runs/" + run.id + "/trace", binding: "sealed" });
       assert.equal(store.developerWorkspaceEvidence(id, "other"), null);
       const replay = await gateway.callLeaseTool(verify);
       assert.equal(replay.status, "completed");

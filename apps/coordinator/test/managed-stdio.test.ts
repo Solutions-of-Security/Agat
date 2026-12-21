@@ -476,6 +476,91 @@ test("approved snapshot is checked on completion and again when reading its stor
   assert.throws(read, /патч/);
 });
 
+test("a Git receipt links to the owning trace and cannot follow a different project, stage or run", async t => {
+  const { gateway, store, lease } = fixture(t, () => textResult(sizedEvidence));
+  const profile = await gateway.createServer(manifestProfile("verify"), "default");
+  const request = { ...lease(), arguments: sizedArgs };
+  const { callId } = await gateway.callLeaseTool(request);
+  assert.equal((await gateway.decideCall(callId, "approve", "default", "operator")).status, "completed");
+  gateway.updateServer(String(profile.id), { enabled: false }, "default");
+  const get = () => store.developerWorkspaceEvidence(callId, "default");
+  const original = get();
+  assert.ok(original);
+  const { runId, stageId } = original;
+  const traceId = store.db.prepare("SELECT trace_id FROM runs WHERE id = ?").get(runId)!.trace_id;
+  assert.ok(typeof traceId === "string" && /^[0-9a-f]{32}$/.test(traceId));
+  assert.deepEqual(original.trace, { id: traceId, href: "/api/v1/runs/" + runId + "/trace", binding: "sealed" });
+  const sibling = store.createRun({ name: "other", input: "other", agentIds: ["collector"], approvalRequired: false });
+  const stage = store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(sibling.id)!.id;
+  assert.ok(typeof stage === "string" && stage !== stageId);
+  const move = store.db.prepare("UPDATE mcp_tool_calls SET project_id = ?, run_id = ?, stage_id = ? WHERE id = ?");
+  move.run("default", runId, stage, callId);
+  assert.equal(get(), null);
+  move.run("default", sibling.id, stage, callId);
+  assert.equal(get(), null);
+  store.createProject({ id: "other", name: "Other" });
+  move.run("other", runId, stageId, callId);
+  assert.equal(store.developerWorkspaceEvidence(callId, "other"), null);
+  move.run("default", runId, stageId, callId);
+  const replaceTrace = store.db.prepare("UPDATE runs SET trace_id = ? WHERE id = ?");
+  replaceTrace.run("f".repeat(32), runId);
+  assert.equal(get(), null);
+  replaceTrace.run(traceId, runId);
+  assert.deepEqual(get(), original);
+
+  const adminToken = "local-git-receipt-fixture";
+  const server = createCoordinatorServer({
+    ...loadConfig(), host: "127.0.0.1", port: 0, serveWeb: false, deploymentProfile: "single-user",
+    authMode: "legacy", adminToken, oidcEnabled: false, temporalEnabled: false, mcpEnabled: true,
+    a2aEnabled: false, localWorkerLauncherEnabled: false,
+  }, store, undefined, undefined, gateway);
+  const base = await listen(server);
+  t.after(() => close(server));
+  const url = base + "/api/v1/mcp/tool-calls/" + callId + "/workspace-evidence";
+  const headers = { "x-agat-admin-token": adminToken };
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), original);
+  const trace = await fetch(base + original.trace.href, { headers });
+  assert.equal(trace.status, 200);
+  const body = await trace.json() as { manifest: {traceId: string}; events: Array<{type: string; data?: {callId?: string}}> };
+  assert.equal(body.manifest.traceId, traceId);
+  assert.ok(body.events.some(event => event.type === "mcp.call.completed" && event.data?.callId === callId));
+  const foreign = await fetch(url, { headers: { ...headers, "x-agat-project-id": "other" } });
+  assert.equal(foreign.status, 404);
+  assert.ok(!(await foreign.text()).includes("demo.py"));
+
+  // A historical envelope can still point to a valid trace but does not attest to that association.
+  const legacy = encryptCredential({ payload: JSON.stringify(textResult(sizedEvidence)),
+    workspaceCallId: callId, workspaceProfile: String(original.profileSha256) }, "test-only");
+  store.db.prepare("UPDATE mcp_tool_calls SET result_blob = ? WHERE id = ?").run(legacy, callId);
+  assert.deepEqual(get()?.trace, { ...original.trace, binding: "legacy" });
+  move.run("default", runId, stage, callId);
+  assert.equal(get(), null);
+  move.run("default", sibling.id, stage, callId);
+  assert.equal(get(), null);
+  move.run("default", runId, stageId, callId);
+  store.db.prepare("UPDATE events SET data_json = ? WHERE type = 'mcp.call.completed' AND run_id = ?")
+    .run(JSON.stringify({ callId, tool: original.tool, resultSha256: sha("different") }), runId);
+  assert.equal(get(), null);
+});
+
+test("a workspace receipt requires a valid trace matching the coordinator's original lease", async t => {
+  for (const id of ["", "malformed", "0".repeat(32), "a".repeat(32)]) {
+    const { gateway, store, lease, executions } = fixture(t, () => textResult(sizedEvidence));
+    await gateway.createServer(manifestProfile("verify"), "default");
+    const pending = await gateway.callLeaseTool({ ...lease(), arguments: sizedArgs });
+    store.db.prepare("UPDATE runs SET trace_id = ?").run(id);
+    const done = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(executions.length, 1);
+    assert.equal(done.status, "failed");
+    assert.equal(store.developerWorkspaceEvidence(done.callId, "default"), null);
+    assert.equal(store.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(done.callId)!.result_blob, null);
+    assert.equal(store.db.prepare("SELECT id FROM events WHERE type = 'mcp.call.completed'").get(), undefined);
+  }
+});
+
 test("a versioned verifier cannot complete with an older receipt for the same commit", async t => {
   const { gateway, store, lease } = fixture(t);
   await gateway.createServer(versionedProfile(), "default");

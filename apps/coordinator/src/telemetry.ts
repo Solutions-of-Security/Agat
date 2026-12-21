@@ -114,7 +114,7 @@ function remoteParent(traceId: string, spanId: string) {
   });
 }
 
-function traceparentComponents(value: string | null | undefined): { traceId: string; spanId: string; sampled: boolean } | null {
+export function traceparentComponents(value: string | null | undefined): { traceId: string; spanId: string; sampled: boolean } | null {
   const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/i.exec(value ?? "");
   if (!match?.[1] || !match[2] || !validTraceId(match[1].toLowerCase()) || !validSpanId(match[2].toLowerCase())) {
     return null;

@@ -3,6 +3,7 @@ import { verifyControlJoin } from "./control-join-fixture.js";
 import { issueParallelRequests, verifyInterruptedLeases, verifyReversedSignals } from "./http-replay-fixture.js";
 import { duplicateReportMember } from "./duplicate-report-member.js";
 import { createHash, randomUUID } from "node:crypto";
+import { decryptCredential, encryptCredential } from "../src/credentials.js";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -4979,6 +4980,92 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       verify();
       assert.equal(reader.listEvents(cursor, 200, "default").some(e => e.runId === owner.id), false);
       runWithPostgresSystemScope(() => { enterPostgresTenantScope(project); verify(); });
+    } finally {
+      await releaseResources(...cleanup.reverse(), () => fs.rmSync(dir, { recursive: true, force: true }));
+    }
+  });
+
+  it("preserves the recorded MCP Git trace across replicas and tenant scopes", async () => {
+    const project = "git-trace-" + randomUUID().slice(0, 8);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-git-trace-"));
+    const credentialsKey = randomUUID();
+    const cleanup: Array<() => void> = [];
+    const open = (side: string) => {
+      const store = new AgatStore(":postgresql:", { ...storeOptions(project + side, dir), credentialsKey });
+      cleanup.push(() => store.close());
+      return store;
+    };
+    try {
+      const first = open("-a"), second = open("-b");
+      first.createProject({ id: project, name: project, homeRegion: cellRegion,
+        allowedRegions: [cellRegion], residencyDomain: cellResidencyDomain });
+      const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+      const patch = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-a\n+b\n";
+      const baseCommit = "d".repeat(40), beforeSha256 = hash("a\n");
+      const receipt = {
+        contract: "agat.git-workspace.v1", operation: "verify", repository: "demo", baseCommit,
+        command: ["/usr/local/bin/python", "-B", "-s", "-S", "test.py"], cwd: ".", python: "3.13",
+        passed: false, exitCode: 1, timedOut: false, truncated: false, stdout: "", stderr: "test failure",
+        patch, patchSha256: hash(patch), changes: { "demo.py": { beforeSha256, afterSha256: hash("b\n") } },
+      };
+      const gateway = new McpGateway(first, new CoordinatorTelemetry({
+        enabled: false, serviceName: "test", exporterEndpoint: "",
+      }), { enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300 }, undefined, {
+        snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "jobs", wasiImage: "test",
+          runtimeClass: null, networkPolicyEnforced: true }),
+        execute: async request => {
+          request.assertAllowed("before-submit");
+          if (request.arguments.mode === "catalog") return {
+            protocolVersion: "2025-11-25", verified: true, directCall: true, profile: request.profile.profileSha256,
+          };
+          return { isError: true, content: [{ type: "text", text: JSON.stringify(receipt) }] };
+        },
+      });
+      await gateway.createServer({ name: "Developer", namespace: "dev", transport: "container",
+        defaultPolicy: "approval", sandbox: {
+          image: "example.invalid/developer@sha256:" + "a".repeat(64),
+          command: ["/opt/agat/stdio-bridge", "2025-11-25", "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"],
+          tool: { name: "verify", inputSchema: { type: "object" } },
+        } }, project);
+      const agent = first.createAgent({ name: "Tester", role: "Test", systemPrompt: "Fixture", model: project }, project);
+      const worker = first.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+        maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+      cleanup.push(() => { first.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id); });
+      const run = first.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+      cleanup.push(() => { first.cancelRun(run.id, project); });
+      const lease = first.leaseNext(worker.id)!;
+      assert.equal(lease.run.id, run.id);
+      const pending = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "dev__verify",
+        clientCallId: randomUUID(), arguments: { baseCommit, edits: [{ path: "demo.py", beforeSha256, text: "b\n" }] } });
+      assert.equal(pending.status, "waiting_approval");
+      const read = () => second.developerWorkspaceEvidence(pending.callId, project);
+      await runWithPostgresSystemScope(async () => {
+        enterPostgresTenantScope(project);
+        const result = await gateway.decideCall(pending.callId, "approve", project, "reviewer");
+        assert.equal(result.status, "completed", result.error ?? "expected a receipt for a failing test");
+        assert.deepEqual(read()?.trace, { id: lease.traceContext.traceId, href: "/api/v1/runs/" + run.id + "/trace", binding: "sealed" });
+        assert.deepEqual(read()?.evidence, receipt);
+      });
+      runWithPostgresSystemScope(() => { enterPostgresTenantScope("default"); assert.equal(read(), null); });
+      const result = first.db.prepare("SELECT result_blob FROM mcp_tool_calls WHERE id = ?").get(pending.callId);
+      const blob = String(result!.result_blob);
+      const legacy = decryptCredential(blob, credentialsKey);
+      delete legacy.workspaceOrigin;
+      const save = first.db.prepare("UPDATE mcp_tool_calls SET result_blob = ? WHERE id = ?");
+      save.run(encryptCredential(legacy, credentialsKey), pending.callId);
+      // More recent completions force a second cursor fetch. Both a tenant
+      // reader and the system reader must keep the cursor open until then.
+      first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        SELECT ?, ?, ?, 'info', 'mcp.call.completed', 'fixture', ?, '{}' FROM generate_series(1, 35)`)
+        .run(run.id, lease.stage.id, project, new Date().toISOString());
+      assert.equal(read()?.trace.binding, "legacy");
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        assert.equal(read()?.trace.binding, "legacy");
+      });
+      save.run(blob, pending.callId);
+      first.db.prepare("UPDATE runs SET trace_id = ? WHERE id = ?").run("0".repeat(32), run.id);
+      assert.equal(read(), null);
     } finally {
       await releaseResources(...cleanup.reverse(), () => fs.rmSync(dir, { recursive: true, force: true }));
     }
