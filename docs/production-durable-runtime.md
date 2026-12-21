@@ -12,7 +12,7 @@
 - интервальные Temporal Schedules запускают parent workflow, который создаёт экземпляр в coordinator и вызывает отдельный child process workflow;
 - на момент 1.0 PostgreSQL был только спроектирован и fail-closed; реализованный 1.7 adapter описан отдельно.
 
-Официальная модель Worker Deployment Versioning и ограничения версий описаны в [Temporal Worker Versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning). Для self-hosted установки нужны как минимум Temporal Server 1.29.1, Temporal CLI 1.4.1 и TypeScript SDK 1.12; АГАТ использует SDK 1.24.0 по файлу зависимостей.
+Официальная модель Worker Deployment Versioning и ограничения версий описаны в [Temporal Worker Versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning). Для self-hosted установки нужны как минимум Temporal Server 1.29.1, Temporal CLI 1.4.1 и TypeScript SDK 1.12; АГАТ использует SDK 1.28.0 по файлу зависимостей.
 
 ## Профили подключения
 

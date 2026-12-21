@@ -100,7 +100,7 @@ Python-исполнитель с LangGraph и отключённым веб-по
 
 ## Установка
 
-Docker image worker уже устанавливает закреплённый `langgraph==1.2.12` из `workers/requirements.txt`.
+Docker image worker уже устанавливает закреплённый `langgraph==1.3.3` из `workers/requirements.txt`.
 
 Для отдельного Python worker:
 

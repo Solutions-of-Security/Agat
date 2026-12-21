@@ -442,14 +442,22 @@ test("provided evidence flows retain reviewed steps without leaking another comp
 
 test("the Data app lockfile supports reproducible clean installs", async () => {
   const lockfile = JSON.parse(await readFile(new URL("../package-lock.json", import.meta.url), "utf8"));
+  // Rolldown 1.4 embeds the WASI runtime. Its binding now depends on the OXC types.
+  const packages = lockfile.packages;
+  const rolldown = packages["node_modules/rolldown"];
+  const binding = packages["node_modules/@rolldown/binding-wasm32-wasi"];
+  assert.equal(rolldown.optionalDependencies["@rolldown/binding-wasm32-wasi"], rolldown.version);
+  assert.equal(binding.version, rolldown.version);
+  assert.equal(binding.dependencies["@oxc-project/types"], packages["node_modules/@oxc-project/types"].version);
   for (const [path, version] of [
-    ["node_modules/@emnapi/core", "1.11.3"],
-    ["node_modules/@emnapi/runtime", "1.11.3"],
-    ["node_modules/@emnapi/core/node_modules/@emnapi/wasi-threads", "1.2.3"],
+    ["node_modules/rolldown", "1.4.0"],
+    ["node_modules/@rolldown/binding-wasm32-wasi", "1.4.0"],
+    ["node_modules/@oxc-project/types", "0.161.0"],
   ]) {
-    assert.equal(lockfile.packages[path]?.version, version, `${path} is missing from the Data app lockfile`);
+    assert.equal(packages[path]?.version, version, `${path} is missing from the Data app lockfile`);
+    assert.match(packages[path].integrity, /^sha512-[a-zA-Z0-9+/]+=*$/u);
     assert.equal(
-      lockfile.packages[path]?.resolved,
+      packages[path]?.resolved,
       undefined,
       `${path} must inherit npm's configured registry without a hard-coded package URL`,
     );
