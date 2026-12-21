@@ -1,76 +1,27 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { existsSync, lstatSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { existsSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { repairCode, runRepair } from "../../../scripts/run-report-repair.js";
 import { sha } from "../../../scripts/lib/report-comparison-cases.js";
-import { models, study } from "../../../scripts/lib/report-profile-study.js";
 import { replayRepair } from "../../../scripts/lib/report-repair-replay.js";
-import { localVersion } from "../../../scripts/lib/report-repair-local.js";
+import { fresh, refusal, reportModel } from "./report-ollama-fixture.js";
 import { journalLimit, newJournal, privatePath, readRecording } from "../../../scripts/lib/report-repair-journal.js";
 import { studySeries } from "./report-study-log-fixture.js";
 
 const fixture = studySeries();
 const raw = fixture.log();
-const model = models[0];
-const refusal = JSON.stringify({ schemaVersion: "business-report.v1", status: "insufficient", summary: "Нет данных",
-  claims: [], calculations: [], artifactRefs: [], limitations: ["Пропуск"] });
-
-function fresh(t: TestContext) {
-  const name = "test-" + randomUUID() + ".jsonl";
-  const path = privatePath(name);
-  assert.ok(!existsSync(path));
-  t.after(() => {
-    // The target may already be gone when cleaning up the symlink test.
-    if (lstatSync(path, { throwIfNoEntry: false })) unlinkSync(path);
-  });
-  return name;
-}
 
 async function experiment(t: TestContext, failAtEnd: boolean) {
   const source = fresh(t), destination = fresh(t);
   writeFileSync(privatePath(source), raw, { flag: "wx", mode: 0o600 });
-  let checks = 0, calls = 0;
   // Include one invalid draft and both follow-ups in the successful series.
   const expectedCalls = failAtEnd ? 120 : 122;
-  const server = createServer((req, res) => {
-    req.resume();
-    let result: object;
-    switch (req.url) {
-      case "/api/status": result = { cloud: { disabled: true } }; break;
-      case "/api/version": result = { version: localVersion }; break;
-      case "/api/tags": result = { models: [model] }; break;
-      case "/api/generate": result = { model: model.name, response: "", done: true, done_reason: "load" }; break;
-      case "/api/ps": {
-        checks++;
-        result = { models: failAtEnd && checks === 240 ? [] : [{ ...model, context_length: study.contextWindow }] };
-        break;
-      }
-      case "/api/chat": {
-        calls++;
-        result = { model: model.name, message: { role: "assistant", content: !failAtEnd && calls === 1 ? "{" : refusal }, done: true, done_reason: "stop",
-          prompt_eval_count: 80, prompt_eval_cached_count: 15, eval_count: 22 };
-        break;
-      }
-      default: res.writeHead(400).end(); return;
-    }
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
-  });
-  const addr = server.listen(0, "127.0.0.1");
-  await once(addr, "listening");
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise<void>(resolve => server.close(() => resolve()));
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
+  const { port, counts } = await reportModel(t, { firstMalformed: !failAtEnd, loseAtCheck: failAtEnd ? 240 : undefined });
   const args = [source, sha(raw), fixture.header.codeSha256, destination];
-  const run = () => runRepair(args, address.port);
+  const run = () => runRepair(args, port);
   if (failAtEnd) {
     const progress: number[] = [];
-    await assert.rejects(runRepair(args, address.port, n => progress.push(n)), /Unexpected model revision/);
+    await assert.rejects(runRepair(args, port, n => progress.push(n)), /Unexpected model revision/);
     assert.equal(progress.at(-1), 119);
   } else {
     const report = await run();
@@ -82,13 +33,13 @@ async function experiment(t: TestContext, failAtEnd: boolean) {
     assert.equal(replayed.comparisons.length, report.positions);
     assert.equal(replayed.comparisons[0]!.branch, "paired");
   }
-  assert.equal(calls, expectedCalls);
-  assert.equal(checks, expectedCalls * 2);
+  assert.equal(counts.calls, expectedCalls);
+  assert.equal(counts.checks, expectedCalls * 2);
   const bytes = readFileSync(privatePath(destination));
   if (failAtEnd) await assert.rejects(replayRepair([...args, sha(bytes)]));
   if (process.platform !== "win32") assert.equal(statSync(privatePath(destination)).mode & 0o077, 0);
   await assert.rejects(run());
-  assert.equal(calls, expectedCalls);
+  assert.equal(counts.calls, expectedCalls);
   assert.ok(readFileSync(privatePath(destination)).equals(bytes));
   return readRecording(destination, sha(bytes), journalLimit).trimEnd().split("\n");
 }
