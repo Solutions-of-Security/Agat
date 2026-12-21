@@ -10,6 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { observeDocker, type DockerTiming } from "./developer-docker-observer.js";
 import { ApprovalConflict } from "../src/approval-decisions.js";
 import { AgatStore, McpCallConflict } from "../src/database.js";
 import { KubernetesApiError, parseSandboxLog, type KubernetesTransport } from "../src/local-workers.js";
@@ -39,6 +40,7 @@ function toolData(response: McpToolCallResponse, failure = false) {
 }
 
 class LocalJobs implements KubernetesTransport {
+  readonly removed: DockerTiming[] = [];
   readonly invoked: string[] = [];
   readonly closed: string[] = [];
   private name = "";
@@ -49,9 +51,9 @@ class LocalJobs implements KubernetesTransport {
   private live = false;
   private readonly resources = new Map<string, string>();
 
-  constructor(readonly image: string, private interrupt?: (stop: "claimed" | "produced") => void) {}
+  constructor(readonly image: string, private root: string, private interrupt?: (stop: "claimed" | "produced") => void) {}
 
-  private run(body: Json) {
+  private async run(body: Json) {
     const spec = object(object(object(body.spec).template).spec);
     assert.equal(spec.automountServiceAccountToken, false);
     assert.equal(spec.restartPolicy, "Never");
@@ -77,18 +79,27 @@ class LocalJobs implements KubernetesTransport {
     this.invoked.push(String(envelope.mode) + "/" + object(envelope.tool).name);
     // Feed only the Secret's input bytes through stdin. No host mounts,
     // network, Docker socket or repository checkout inside the container.
+    const cidFile = path.join(this.root, "cid-" + randomUUID());
     const args = [
-      "run", "--rm", "--pull=never", "--user=65532:65532", "--network=none", "--read-only", "--cap-drop=ALL",
+      "run", "--rm", "--cidfile", cidFile, "--pull=never", "--user=65532:65532", "--network=none", "--read-only", "--cap-drop=ALL",
       "--pids-limit=40", "--memory=256m", "--cpus=1", "--security-opt=no-new-privileges",
       "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "-e", "AGAT_TOOL_INPUT_FILE=/dev/stdin",
       "-e", "AGAT_MAX_OUTPUT_BYTES=" + maxBytes, "-i", "--entrypoint", command[0]!, this.image, ...command.slice(1),
     ];
-    return new Promise<Buffer>((resolve, reject) => {
+    const { output, timing } = await observeDocker(cidFile, () => new Promise<Buffer>((resolve, reject) => {
+      let inputError: Error | undefined;
       const child = execFile("docker", args, { encoding: "buffer", timeout: 35_000, maxBuffer: maxBytes + 2 },
-        (error, output) => error ? reject(error) : resolve(output));
-      child.stdin?.on("error", reject);
+        (error, output) => {
+          const failure = error ?? inputError;
+          if (failure) reject(failure);
+          else resolve(output);
+        });
+      // A broken pipe must not short-circuit waiting for the CLI and CID.
+      child.stdin?.on("error", error => { inputError = error; });
       child.stdin?.end(this.ticket);
-    });
+    }));
+    this.removed.push(timing);
+    return output;
   }
 
   async request<T>(method: string, url: string, body?: Json, _type?: string, signal?: AbortSignal, limit?: number): Promise<T> {
@@ -205,10 +216,11 @@ async function interruptApproval(input: { root: string; image: string; id: strin
   const interrupt = (position: Stop) => {
     if (position !== stop) return;
     const row = store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(id);
-    fs.writeSync(1, JSON.stringify({ position, id, status: row?.status, invoked: jobs.invoked, closed: jobs.closed.length }));
+    fs.writeSync(1, JSON.stringify({ position, id, status: row?.status, invoked: jobs.invoked,
+      removed: jobs.removed.length, closed: jobs.closed.length }));
     process.exit(stops[stop]);
   };
-  const jobs = new LocalJobs(image, interrupt);
+  const jobs = new LocalJobs(image, root, interrupt);
   const gateway = connectStore(store, jobs);
   const commit = store.completeMcpToolCall.bind(store);
   store.completeMcpToolCall = (...args) => {
@@ -231,8 +243,9 @@ function runChild(root: string, image: string, id: string, stop: Stop) {
   const interrupted = JSON.parse(child.stdout);
   assert.deepEqual(interrupted, {
     position: stop, id, status: saved ? "completed" : "executing",
-    invoked: stop === "claimed" ? [] : ["call/verify"], closed: saved ? 1 : 0,
+    invoked: stop === "claimed" ? [] : ["call/verify"], removed: stop === "claimed" ? 0 : 1, closed: saved ? 1 : 0,
   });
+  return interrupted.removed as number;
 }
 
 if (process.argv[2] === "--interrupt-git") {
@@ -244,6 +257,15 @@ type WorkspaceTask = {
   title: string; testSource: string; patch: (kind: "correct" | "incorrect") => string;
   files: Array<{ path: string; before: string; correct: string; incorrect: string }>;
 };
+
+function stockProgram(update: string, predicate: string) {
+  return [
+    "def counts(rows):", "    data = {}", "    for name, amount in rows:", "        data[name] = " + update,
+    "    return data", "", "",
+    "def active(rows):", "    totals = counts(rows)", "    selected = []", "    for name, count in totals.items():",
+    "        if count " + predicate + ":", "            selected.append(name)", "    return selected", "",
+  ].join("\n");
+}
 
 const tasks: WorkspaceTask[] = [
   {
@@ -278,6 +300,33 @@ const tasks: WorkspaceTask[] = [
       " def label(text):", "-    return 'Имя: ' + text", "+    return 'Метка: ' + key(text)",
       "--- a/normalize.py", "+++ b/normalize.py", "@@ -1,2 +1,2 @@", " def key(text):", "-    return text",
       kind === "correct" ? "+    return text.strip().casefold()" : "+    return text.strip()", "",
+    ].join("\n"),
+  },
+  {
+    title: "inventory adjustments in two hunks",
+    testSource: [
+      "from stock import active, counts",
+      "rows = [('z', 3), ('b', 1), ('a', 4), ('z', -1), ('b', -1), ('c', -2)]",
+      "assert counts(rows) == {'z': 2, 'b': 0, 'a': 4, 'c': -2}",
+      "assert active(rows) == ['z', 'a']",
+      "assert active([]) == []",
+      "print('ok')", "",
+    ].join("\n"),
+    files: [{
+      path: "stock.py",
+      before: stockProgram("amount", ">= 0"),
+      correct: stockProgram("data.get(name, 0) + amount", "> 0"),
+      incorrect: stockProgram("data.get(name, 0) + amount", "!= 0"),
+    }],
+    patch: kind => [
+      "--- a/stock.py", "+++ b/stock.py", "@@ -1,7 +1,7 @@",
+      " def counts(rows):", "     data = {}", "     for name, amount in rows:",
+      "-        data[name] = amount", "+        data[name] = data.get(name, 0) + amount",
+      "     return data", " ", " ",
+      "@@ -9,6 +9,6 @@", "     totals = counts(rows)", "     selected = []",
+      "     for name, count in totals.items():", "-        if count >= 0:",
+      kind === "correct" ? "+        if count > 0:" : "+        if count != 0:",
+      "             selected.append(name)", "     return selected", "",
     ].join("\n"),
   },
 ];
@@ -316,7 +365,7 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
     encoding: "utf8", timeout: 10_000,
   }).trim().split("\n").map(line => JSON.parse(line) as CreateMcpServerInput);
 
-  const jobs = new LocalJobs(image);
+  const jobs = new LocalJobs(image, root);
   const open = () => openStore(root);
   const connect = (store: AgatStore) => connectStore(store, jobs);
   let store = open();
@@ -393,7 +442,12 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
       reopen();
       assert.equal(gateway.getLeaseCall(nodeId, leaseId, id)?.status, "waiting_approval");
       const prior = jobs.invoked.length;
+      const started = performance.now();
       const result = await approve(id);
+      const verifyMs = Math.round(performance.now() - started);
+      assert.equal(jobs.removed.length, prior + 1);
+      const { runMs, absenceCheckMs } = jobs.removed[prior]!;
+      assert.ok(verifyMs > 0 && runMs > 0 && absenceCheckMs >= 0 && runMs + absenceCheckMs <= verifyMs + 1);
       assert.equal(result.callId, id);
       assert.equal(jobs.invoked.length, prior + 1);
       const receipt = toolData(result, !passed);
@@ -431,19 +485,22 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
       assert.equal(saved?.projectId, "default");
       assert.deepEqual(saved?.trace, { id: lease.traceContext.traceId, href: "/api/v1/runs/" + run.id + "/trace", binding: "sealed" });
       assert.equal(store.developerWorkspaceEvidence(id, "other"), null);
+      const replayed = performance.now();
       const replay = await gateway.callLeaseTool(verify);
+      const replayMs = Math.round(performance.now() - replayed);
       assert.equal(replay.status, "completed");
       assert.equal(replay.callId, id);
       assert.deepEqual(replay.result, result.result);
       assert.equal(jobs.invoked.length, prior + 1);
       t.diagnostic(JSON.stringify({ task: task.title, attempt, passed, runId: run.id, stageId: lease.stage.id,
-        traceId: lease.traceContext.traceId, callId: id,
+        traceId: lease.traceContext.traceId, callId: id, image, verifyMs, runMs, absenceCheckMs, replayMs,
         baseCommit, snapshotSha256, patchSha256: receipt.patchSha256, command: receipt.command, exitCode: receipt.exitCode }));
     }
   }
   const expected = [...Array<string>(1 + files.length).fill("call/inspect"),
     "call/diff", "call/diff", ...Array<string>(6).fill("call/verify")];
   assert.deepEqual(jobs.invoked.slice(3), expected);
+  assert.equal(jobs.removed.length, jobs.invoked.length);
   assert.equal(jobs.closed.length, jobs.invoked.length);
   assert.equal(new Set(jobs.closed).size, jobs.invoked.length);
   const cleanups = store.db.prepare("SELECT data_json FROM events WHERE type = 'mcp.sandbox.cleanup' AND run_id = ?")
@@ -467,9 +524,10 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
     assert.equal(pending.status, "waiting_approval");
     const id = pending.callId;
     const submitted = jobs.invoked.length;
+    let removed: number;
     store.close();
     try {
-      runChild(root, image, id, stop);
+      removed = runChild(root, image, id, stop);
     } finally {
       store = open();
       gateway = connect(store);
@@ -535,7 +593,7 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
     assert.ok(reason.attempt < reason.maxAttempts);
     assert.equal(store.leaseNext(nodeId), null);
     t.diagnostic(JSON.stringify({ stop, task: task.title, callId: id, runId: trial.id, outcome: actions[0]!.outcome,
-      cleanup: count("mcp.sandbox.cleanup"), replayedJobs: jobs.invoked.length - submitted }));
+      cleanup: count("mcp.sandbox.cleanup"), removed, replayedJobs: jobs.invoked.length - submitted }));
   }
   assert.equal(git(["status", "--porcelain"]), "");
   assert.equal(git(["rev-parse", "HEAD"]).trim(), baseCommit);
