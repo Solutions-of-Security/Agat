@@ -58,6 +58,13 @@ export type ContextSlot = Readonly<{
   text: string; logicalSha256: string; references: number; onDemand: boolean;
 }>;
 
+// A new task mix or ordering requires a new protocol, even if the writer
+// and the reader happen to run the same modified schedule generator.
+export function verifyContextSchedule(slots: readonly ContextSlot[]) {
+  assert.ok(slots.length === 96 && sha(JSON.stringify(slots)) ===
+    "79d434f45650a2b3b07d32104480bedbdeeef81c34a2a6ef7c93a85dbb9c984b", "Changed schedule");
+}
+
 export function contextSchedule(): ContextSlot[] {
   const frames = questions.map((item, i) => frame(item, i < 4));
   // Only the input data cross this boundary. Both encodings are fixed before
@@ -89,6 +96,7 @@ export function contextSchedule(): ContextSlot[] {
       });
     });
   }
+  verifyContextSchedule(plan);
   return plan;
 }
 

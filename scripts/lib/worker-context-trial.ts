@@ -7,6 +7,7 @@ import { fields } from "./report-trial-checks.js";
 import { checkContextAnswer, type ContextSlot } from "./worker-context-cases.js";
 import { openLedger, type LedgerDefinition } from "./worker-context-ledger.js";
 
+export const contextTemperature = 0.2;
 export const contextLimits = Object.freeze({ context: 32768, output: 512, timeoutMs: 90_000,
   responseBytes: 256 * 1024, calls: 2, reads: 1, paidCalls: 0 });
 type Row = Record<string, unknown>;
@@ -26,7 +27,7 @@ const system = "Ты проверяешь данные учебного реес
 function prepare(slot: ContextSlot, messages: Row[], tools?: LedgerDefinition[]) {
   const body = JSON.stringify({
     model: models[0].name, messages, ...(tools ? { tools } : { format: "json" }),
-    stream: false, think: false, options: { temperature: 0.2, num_ctx: contextLimits.context,
+    stream: false, think: false, options: { temperature: contextTemperature, num_ctx: contextLimits.context,
       num_predict: contextLimits.output, seed: slot.seed + (tools ? 0 : 1000) },
   });
   // Include the complete serialized input and reserve for the chat template,
@@ -65,7 +66,11 @@ function selected(message: Row, tool: string, ref: string) {
   return call.id;
 }
 
-export async function runContextTrial(slot: ContextSlot, generate: ContextGenerate) {
+export type ContextRead = Readonly<Pick<ContextSlot, "ref" | "trial" | "arm"> &
+  { event: "read"; tool: string; observationSha256: string }>;
+
+export async function runContextTrial(slot: ContextSlot, generate: ContextGenerate,
+  onRead?: (receipt: ContextRead) => void | Promise<void>) {
   const ledger = await openLedger(slot.skill, slot.onDemand);
   try {
     const catalog = JSON.parse(ledger.instructions) as { requested: string; skills: { name: string; tool: string }[] };
@@ -106,7 +111,10 @@ export async function runContextTrial(slot: ContextSlot, generate: ContextGenera
     const observation = parseStrictJsonText(result.content[0].text, "unsigned-integer");
     assert.ok(object(observation) && observation.ref === slot.ref && Number.isSafeInteger(observation.value) &&
       Object.keys(observation).length === 2, "Invalid record returned");
-    messages.push(first.message, { role: "tool", tool_name: tool, tool_call_id: id, content: JSON.stringify(observation) });
+    const content = JSON.stringify(observation);
+    await onRead?.(Object.freeze({ event: "read", ref: slot.ref, trial: slot.trial, arm: slot.arm,
+      tool, observationSha256: sha(content) }));
+    messages.push(first.message, { role: "tool", tool_name: tool, tool_call_id: id, content });
     const last = await ask("answer");
     if (last.finish === "length") return finish("answer_limit");
     if ("tool_calls" in last.message) {
