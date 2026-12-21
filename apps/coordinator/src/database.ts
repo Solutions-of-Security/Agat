@@ -7451,14 +7451,14 @@ export class AgatStore {
     });
   }
 
-  private cleanupEvent(report: SandboxCleanup) {
+  private cleanupEvent(report: unknown) {
     const { job, secret, networkPolicy } = sandboxCleanup(report);
     const uncertain = job === "unconfirmed" || secret === "unconfirmed" ||
       networkPolicy === "unconfirmed" || networkPolicy === "retained";
     const status = uncertain ? "review" : secret === "not_submitted" ? "not_started" : "requested";
     const message = uncertain ? "Требуется проверить очистку ресурсов sandbox"
       : status === "not_started" ? "Создание ресурсов sandbox не начато" : "Запросы на удаление ресурсов sandbox приняты";
-    return { message, data: { status, uncertain, job, secret, networkPolicy } };
+    return { message, data: { status, uncertain, job, secret, networkPolicy } as const };
   }
 
   recordMcpCatalogCleanup(probe: McpCatalogCleanup, report: SandboxCleanup): void {
@@ -17544,7 +17544,60 @@ export class AgatStore {
     return {actions, nextBefore: rows.length > actions.length ? actions.at(-1)!.stageId : null};
   }
 
+  private mcpActionCleanup(runId: string, project: string, page: Row[]) {
+    const targets = new Map(page.filter(row => row.transport === "wasi" || row.transport === "container")
+      .map(row => [String(row.id), row]));
+    const reports = new Map<string, "pending" | "missing" | "review" | "not_started" | "requested">();
+    if (!targets.size) return reports;
+    // Expand top-level keys in the original JSON, including duplicate callId
+    // keys. Each ID on the page gets at most one small record over the bridge.
+    const pg = this.db.dialect === "postgresql";
+    const fields = pg
+      ? `json_each_text(CASE WHEN pg_input_is_valid(e.data_json, 'jsonb') AND e.data_json IS JSON OBJECT
+          THEN e.data_json::json ELSE '{}'::json END)`
+      : `json_each(CASE WHEN json_valid(e.data_json) THEN e.data_json ELSE '{}' END)`;
+    const size = pg ? "octet_length(e.data_json)" : "length(CAST(e.data_json AS BLOB))";
+    const selected = [...targets.values()];
+    const audit = this.db.prepare(`
+      WITH wanted(call_id, stage_id) AS (VALUES ${selected.map(() => "(?, ?)").join(", ")})
+      SELECT w.call_id, COUNT(*) AS observations,
+             MAX(CASE WHEN ${size} <= 4096 THEN e.data_json END) AS payload
+      FROM events e
+      JOIN ${fields} f ON f.key = 'callId'
+      JOIN wanted w ON w.call_id = f.value AND w.stage_id = e.stage_id
+      WHERE e.run_id = ? AND e.project_id = ? AND e.type = 'mcp.sandbox.cleanup'
+      GROUP BY w.call_id
+    `).all(...selected.flatMap(row => [String(row.id), String(row.stage_id)]), runId, project);
+    for (const event of audit) {
+      const id = String(event.call_id);
+      const call = targets.get(id);
+      if (!call) continue;
+      reports.set(id, "review");
+      if (Number(event.observations) !== 1 || typeof event.payload !== "string") continue;
+      let data: Record<string, unknown>;
+      try { data = parseStrictJsonText(event.payload) as Record<string, unknown>; }
+      catch { continue; }
+      if (data?.callId !== id) continue;
+      const checked = this.cleanupEvent(data).data;
+      const consistent = !checked.uncertain &&
+        typeof call.sandbox_profile_sha256 === "string" && /^[0-9a-f]{64}$/.test(call.sandbox_profile_sha256) &&
+        call.transport === data.transport && call.sandbox_profile_sha256 === data.sandboxProfileSha256 &&
+        (call.status !== "completed" || checked.job === "stopped") &&
+        checked.status === data.status && data.uncertain === false;
+      if (consistent) reports.set(id, checked.status);
+    }
+    for (const [id, call] of targets) {
+      if (!reports.has(id)) reports.set(id, call.status === "executing" ? "pending" : "missing");
+    }
+    return reports;
+  }
+
   listRunMcpActions(runId: string, projectId: string, before?: string) {
+    const read = () => this.readMcpActions(runId, projectId, before);
+    return this.transactionDepth ? read() : this.readSnapshot("MCP action history", read);
+  }
+
+  private readMcpActions(runId: string, projectId: string, before?: string) {
     const project = normalizeProjectId(projectId);
     const run = this.db.prepare(`
       SELECT 1 FROM runs r WHERE r.id = ? AND r.project_id = ?
@@ -17555,19 +17608,26 @@ export class AgatStore {
     // A rejected preflight can have a started_at even though the gateway never sent the request.
     const attempted = `project_id = ? AND run_id = ? AND risk <> 'read' AND started_at IS NOT NULL
       AND status IN ('executing', 'completed', 'failed', 'expired')`;
+    // A missing stage or one from another run makes the page unreliable.
+    // Refuse the page rather than hiding an attempted external write.
+    const owned = "EXISTS (SELECT 1 FROM stages s WHERE s.id = mcp_tool_calls.stage_id AND s.run_id = mcp_tool_calls.run_id)";
     const cursor = before === undefined ? null : this.db.prepare(`
-      SELECT started_at FROM mcp_tool_calls WHERE ${attempted} AND id = ?
+      SELECT started_at FROM mcp_tool_calls WHERE ${attempted} AND id = ? AND ${owned}
     `).get(project, runId, before);
     if (before !== undefined && !cursor) return null;
     const rows = this.db.prepare(`
-      SELECT id, stage_id, public_name, status, started_at FROM mcp_tool_calls
+      SELECT id, stage_id, public_name, status, started_at, transport, sandbox_profile_sha256,
+             CASE WHEN ${owned} THEN 1 ELSE 0 END AS stage_owned FROM mcp_tool_calls
       WHERE ${attempted} ${cursor ? "AND (started_at, id) < (?, ?)" : ""}
       ORDER BY started_at DESC, id DESC LIMIT 21
     `).all(project, runId, ...(cursor ? [String(cursor.started_at), before!] : [])) as Row[];
+    if (rows.some(row => Number(row.stage_owned) !== 1)) return null;
     const page = rows.slice(0, 20);
     const receipts = this.actionReceipts("mcp", runId, project, page.map(row => String(row.id)));
+    const cleanup = this.mcpActionCleanup(runId, project, page);
     const actions = page.map(row => ({
       callId: String(row.id),
+      ...(cleanup.has(String(row.id)) && { sandboxCleanup: cleanup.get(String(row.id))! }),
       receipt: receipts.get(String(row.id))?.receipt ?? null,
       stageId: String(row.stage_id),
       publicName: String(row.public_name),

@@ -514,6 +514,7 @@ for (const task of tasks) test("checks and replays Git workspace receipts for " 
     assert.equal(actions.length, 1);
     assert.equal(actions[0]!.callId, id);
     assert.equal(actions[0]!.outcome, saved ? "response_received" : "unknown");
+    assert.equal(actions[0]!.sandboxCleanup, stop === "settled" ? "requested" : "missing");
     const events = store.db.prepare("SELECT type, data_json FROM events WHERE run_id = ?").all(trial.id)
       .filter(row => JSON.parse(String(row.data_json)).callId === id);
     const count = (name: string) => events.filter(event => event.type === name).length;

@@ -2572,6 +2572,7 @@ describe("MCP gateway and risk policy", () => {
       {[sent]: "response_received", [lost]: "unknown", [expired]: "unknown"});
     assert.equal(result.actions[0]!.stageId, lease.stage.id);
     assert.equal(result.actions[0]!.publicName, "crm__send");
+    assert.ok(result.actions.every(item => !("sandboxCleanup" in item)));
     assert.ok(result.actions.every(item => item.startedAt));
     assert.doesNotMatch(JSON.stringify(result), /sensitive|mcp.example|argument|operator|result|error/);
     store.createProject({id: "team-b", name: "Team B"});

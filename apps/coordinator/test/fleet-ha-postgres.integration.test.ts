@@ -5187,6 +5187,75 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     } finally { close(); }
   });
 
+  it("reads MCP cleanup for the requested PostgreSQL page without crossing tenant boundaries", () => {
+    const { first, second, project, lease, begin, close } = isolatedMcpLease();
+    try {
+      const one = begin(), two = begin();
+      const run = lease.run.id;
+      const actions = () => second.listRunMcpActions(run, project)!.actions;
+      assert.deepEqual(actions().map(row => row.sandboxCleanup), ["pending", "pending"]);
+      first.failMcpToolCall(one, "fixture");
+      first.failMcpToolCall(two, "fixture");
+      assert.deepEqual(actions().map(row => row.sandboxCleanup), ["missing", "missing"]);
+      first.recordMcpSandboxCleanup(one, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+      first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        SELECT ?, ?, ?, 'info', 'mcp.sandbox.cleanup', 'fixture', ?, '{}' FROM generate_series(1, 130)`)
+        .run(run, lease.stage.id, project, new Date().toISOString());
+      first.recordMcpSandboxCleanup(two, { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+      const expected = new Map([[one, "requested"], [two, "review"]]);
+      const both = actions();
+      assert.equal(both.length, 2);
+      for (const action of both) assert.equal(action.sandboxCleanup, expected.get(action.callId));
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const next = second.listRunMcpActions(run, project, both[0]!.callId);
+        assert.deepEqual(next?.actions, [both[1]]);
+      });
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope("default");
+        assert.equal(second.listRunMcpActions(run, project), null);
+      });
+      first.recordMcpSandboxCleanup(one, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+      assert.ok(actions().every(action => action.sandboxCleanup === "review"));
+      const add = () => {
+        const id = begin();
+        first.failMcpToolCall(id, "fixture");
+        return id;
+      };
+      // Both top-level IDs must be treated as disputed, including the one
+      // the database's usual single-key JSON lookup would ignore.
+      const a = add(), b = add();
+      const extra = first.db.prepare(`INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+        VALUES (?, ?, ?, 'info', 'mcp.sandbox.cleanup', 'fixture', ?, ?)`);
+      extra.run(run, lease.stage.id, project, new Date().toISOString(), `{"callId":"${a}","callId":"${b}"}`);
+      expected.set(one, "review");
+      expected.set(a, "review");
+      expected.set(b, "review");
+      for (let index = 0; index < 19; index++) {
+        const id = add();
+        if (index % 2 === 0) {
+          first.recordMcpSandboxCleanup(id, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+        }
+        expected.set(id, index % 2 === 0 ? "requested" : "missing");
+      }
+      first.db.prepare("UPDATE mcp_tool_calls SET started_at = ? WHERE run_id = ?").run(new Date().toISOString(), run);
+      runWithPostgresSystemScope(() => {
+        enterPostgresTenantScope(project);
+        const page = second.listRunMcpActions(run, project)!;
+        assert.equal(page.actions.length, 20);
+        assert.equal(page.nextBefore, page.actions[19]!.callId);
+        const tail = second.listRunMcpActions(run, project, page.nextBefore!)!;
+        assert.equal(tail.actions.length, 3);
+        assert.equal(tail.nextBefore, null);
+        const all = [...page.actions, ...tail.actions];
+        assert.equal(new Set(all.map(item => item.startedAt)).size, 1);
+        assert.deepEqual(all.map(item => item.callId), [...expected.keys()].sort().reverse());
+        for (const item of all) assert.equal(item.sandboxCleanup, expected.get(item.callId));
+      });
+      first.cancelRun(run, project);
+    } finally { close(); }
+  });
+
   it("preserves uncertain MCP outcomes across revocation and cancellation on separate replicas", () => {
     const { first, second, project, id, nodeId, lease, begin, close } = isolatedMcpLease();
     try {

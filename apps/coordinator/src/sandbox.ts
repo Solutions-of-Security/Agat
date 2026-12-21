@@ -71,17 +71,21 @@ export interface SandboxCleanup {
 
 // A transport can report only the lifecycle facts, never a name, UID,
 // response body or exception. Treat conflicting observations as unknown.
-export function sandboxCleanup(report?: SandboxCleanup): SandboxCleanup {
+export function sandboxCleanup(report?: unknown): SandboxCleanup {
   try {
-    if (report) {
+    if (report && typeof report === "object" && "job" in report && "secret" in report && "networkPolicy" in report) {
       const { job, secret, networkPolicy } = report;
       const deletion = (value: unknown) => value === "delete_requested" || value === "unconfirmed";
-      const known = job === "not_submitted"
-        ? (networkPolicy === "not_submitted" && secret === "not_submitted") ||
-          (deletion(secret) && (networkPolicy === "not_submitted" || deletion(networkPolicy)))
-        : deletion(secret) && ((job === "stopped" && deletion(networkPolicy)) ||
-          (job === "unconfirmed" && networkPolicy === "retained"));
-      if (known) return { job, secret, networkPolicy };
+      if (job === "not_submitted" && networkPolicy === "not_submitted" && secret === "not_submitted") {
+        return { job, secret, networkPolicy };
+      }
+      if (deletion(secret)) {
+        if (job === "not_submitted" && (networkPolicy === "not_submitted" || deletion(networkPolicy))) {
+          return { job, secret, networkPolicy };
+        }
+        if (job === "stopped" && deletion(networkPolicy)) return { job, secret, networkPolicy };
+        if (job === "unconfirmed" && networkPolicy === "retained") return { job, secret, networkPolicy };
+      }
     }
   } catch { /* invalid report */ }
   return { job: "unconfirmed", secret: "unconfirmed", networkPolicy: "unconfirmed" };

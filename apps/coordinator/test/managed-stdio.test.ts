@@ -233,7 +233,81 @@ test("cleanup distinguishes a local refusal from an unconfirmed Job POST", async
     assert.deepEqual(audit.map(e => [e.data?.status, e.data?.networkPolicy]), [
       started ? ["review", "retained"] : ["not_started", "not_submitted"],
     ]);
+    const runId = audit[0]!.runId!;
+    assert.equal(store.listRunMcpActions(runId, "default")!.actions[0]!.sandboxCleanup, started ? "review" : "not_started");
   }
+});
+
+test("external actions keep cleanup separate from the result and only trust the original call profile", async t => {
+  const { store, gateway, lease } = fixture(t);
+  await gateway.createServer(profile(), "default");
+  const input = lease();
+  const run = store.resolveMcpLeaseTool(input.nodeId, input.leaseId, input.publicName)!.runId;
+  const pending = await gateway.callLeaseTool(input);
+  const id = pending.callId;
+  const action = () => store.listRunMcpActions(run, "default")!.actions[0]!;
+  assert.equal(store.listRunMcpActions(run, "other"), null);
+  assert.equal(store.listRunMcpActions(run, "default")!.actions.length, 0);
+  assert.equal((await gateway.decideCall(id, "approve", "default", "operator")).status, "completed");
+  assert.equal(action().sandboxCleanup, "missing");
+  const report = { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" } as const;
+  store.recordMcpSandboxCleanup(id, report);
+  const event = store.db.prepare("SELECT id, data_json FROM events WHERE run_id = ? AND type = 'mcp.sandbox.cleanup'").get(run)!;
+  const original = JSON.parse(String(event.data_json));
+  assert.equal(action().sandboxCleanup, "requested");
+  const change = (fields: object) => store.db.prepare("UPDATE events SET data_json = ? WHERE id = ?")
+    .run(JSON.stringify({ ...original, ...fields }), String(event.id));
+  for (const fields of [
+    { transport: "wasi" }, { sandboxProfileSha256: "0".repeat(64) }, { status: "not_started" },
+    { job: "not_submitted" }, { secret: "unconfirmed" }, { uncertain: true },
+    { status: "not_started", job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" },
+  ]) {
+    change(fields);
+    assert.equal(action().sandboxCleanup, "review");
+    assert.equal(action().outcome, "response_received");
+  }
+  change({ callId: "another" });
+  assert.equal(action().sandboxCleanup, "missing");
+  change({ extra: "private-adapter-field" });
+  assert.equal(action().sandboxCleanup, "requested");
+  assert.doesNotMatch(JSON.stringify(action()), /private-adapter-field|sandboxProfileSha256|delete_requested/);
+  store.recordMcpSandboxCleanup(id, report);
+  assert.equal(action().sandboxCleanup, "review");
+  assert.deepEqual(store.developerWorkspaceEvidence(id, "default")?.evidence, evidence);
+});
+
+test("a conflicting or oversized cleanup entry cannot confirm a result, even beside a valid report", async t => {
+  const { store, gateway, lease } = fixture(t);
+  await gateway.createServer(profile(), "default");
+  const input = lease();
+  const run = store.resolveMcpLeaseTool(input.nodeId, input.leaseId, input.publicName)!.runId;
+  const id = (await gateway.callLeaseTool(input)).callId;
+  await gateway.decideCall(id, "approve", "default", "operator");
+  store.recordMcpSandboxCleanup(id, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+  const row = store.db.prepare("SELECT id, stage_id, data_json FROM events WHERE run_id = ? AND type = 'mcp.sandbox.cleanup'").get(run)!;
+  const original = String(row.data_json);
+  const change = (data: string) => store.db.prepare("UPDATE events SET data_json = ? WHERE id = ?").run(data, String(row.id));
+  const read = () => store.listRunMcpActions(run, "default")!.actions[0]!.sandboxCleanup;
+  const duplicate = '{"status":"requested",' + original.slice(1);
+  change(duplicate);
+  assert.equal(read(), "review");
+  change('{"padding":"' + "a".repeat(8192) + '",' + original.slice(1));
+  assert.equal(read(), "review");
+  change(original);
+  store.db.prepare(`WITH RECURSIVE counter(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM counter WHERE n < 10000)
+    INSERT INTO events (run_id, stage_id, project_id, level, type, message, created_at, data_json)
+      SELECT ?, ?, 'default', 'info', 'mcp.sandbox.cleanup', 'fixture', ?, json_object('callId', 'other-' || n)
+      FROM counter`).run(run, String(row.stage_id), new Date().toISOString());
+  assert.equal(read(), "requested");
+  store.recordMcpSandboxCleanup(id, { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" });
+  change(duplicate);
+  assert.equal(read(), "review");
+  const other = store.createRun({ name: "other", input: "other", agentIds: ["collector"], approvalRequired: false });
+  const foreignStage = String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(other.id)!.id);
+  store.db.prepare("UPDATE mcp_tool_calls SET stage_id = ? WHERE id = ?").run(foreignStage, id);
+  store.db.prepare("UPDATE events SET stage_id = ? WHERE id = ?").run(foreignStage, String(row.id));
+  assert.equal(store.listRunMcpActions(run, "default"), null);
+  assert.equal(store.listRunMcpActions(run, "default", id), null);
 });
 
 test("a denied submit cannot report a stopped job", async t => {
@@ -284,6 +358,9 @@ test("a cleanup report cannot change a managed tool result or carry adapter fiel
     const reports = events.filter(e => e.type === "mcp.sandbox.cleanup");
     assert.equal(events.filter(e => e.type === "mcp.call.completed").length, 1);
     assert.equal(reports.length, mode === "write-error" ? 0 : 1, mode);
+    const runId = store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName)!.runId;
+    assert.equal(store.listRunMcpActions(runId, "default")!.actions[0]!.sandboxCleanup,
+      mode === "write-error" ? "missing" : mode === "extra" ? "requested" : "review");
     assert.doesNotMatch(JSON.stringify(events), /private-(field|id|error|db-error)/);
     if (mode !== "write-error") {
       assert.equal(reports[0]?.data?.callId, pending.callId);
@@ -1334,6 +1411,14 @@ for (const kind of ["stdio", "container", "wasi"]) {
     assert.deepEqual(recorded, [["Error", result.error, undefined]]);
     assert.equal(stacks.length, 1);
     assert.doesNotMatch(stacks[0]!, /PRIVATE/);
+    const runId = store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName)!.runId;
+    const action = () => store.listRunMcpActions(runId, "default")!.actions[0]!;
+    assert.equal(action().sandboxCleanup, "missing");
+    store.recordMcpSandboxCleanup(result.callId, {
+      job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested",
+    });
+    assert.equal(action().sandboxCleanup, "requested");
+    assert.equal(action().outcome, "unknown");
     const saved = () => store.db.prepare("SELECT error FROM mcp_tool_calls WHERE id=?").get(result.callId)!.error;
     assert.equal(saved(), result.error);
     const events = store.db.prepare("SELECT id, data_json FROM events WHERE type='mcp.call.failed'").all();
