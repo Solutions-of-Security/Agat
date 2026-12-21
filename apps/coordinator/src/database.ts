@@ -7395,14 +7395,17 @@ export class AgatStore {
         RETURNING run_id, stage_id, node_id, public_name, transport, tool_name, sandbox_profile_sha256, arguments_blob
       `).get(blob, resultSha256, resultBytes, timestamp, timestamp, callId) as Row | undefined;
       if (!row) throw new Error("Активный MCP-вызов не найден");
+      let workspaceEvidenceSha256: string | undefined;
       if (envelope.workspaceCallId) {
         if (row.transport !== "container" || row.tool_name !== "verify" || row.sandbox_profile_sha256 !== envelope.workspaceProfile) {
           throw new Error("Изменился профиль проверки Git");
         }
-        checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey));
+        const receipt = checkedWorkspaceEvidence(result, decryptJson(row.arguments_blob, this.credentialsKey));
+        if (receipt) workspaceEvidenceSha256 = sha256Text(JSON.stringify(receipt));
       }
       this.addEvent(String(row.run_id), String(row.stage_id), String(row.node_id), "info", "mcp.call.completed",
-        `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes });
+        `MCP-инструмент ${String(row.public_name)} завершён`, { callId, tool: row.public_name, resultSha256, resultBytes,
+          ...(workspaceEvidenceSha256 ? { workspaceProfileSha256: envelope.workspaceProfile, workspaceEvidenceSha256 } : {}) });
     });
     // A late response is an error to the gateway. Throw after committing
     // expiry so subsequent failure handling cannot replace that outcome.

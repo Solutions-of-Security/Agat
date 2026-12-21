@@ -2216,6 +2216,7 @@ export function createCoordinatorServer(
       const workspaceCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/workspace-evidence$/);
       if (request.method === "GET" && workspaceCallId) {
         const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);
+        requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте проверку Git заново.");
         const evidence = store.developerWorkspaceEvidence(workspaceCallId, auth.projectId);
         if (!evidence) throw new HttpError(404, "Результат проверки патча не найден");
         json(response, 200, evidence);

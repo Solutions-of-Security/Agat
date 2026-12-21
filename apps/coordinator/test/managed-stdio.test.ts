@@ -140,6 +140,7 @@ test("an ordinary OCI tool called verify cannot mint a workspace receipt through
   assert.deepEqual(result.result, { ...textResult(evidence), workspaceCallId: pending.callId,
     workspaceProfile: executions[0]!.profile.profileSha256 });
   assert.equal(workspaceEvidence(result.result), null);
+  assert.equal(store.listEvents().find(e => e.type === "mcp.call.completed")?.data?.workspaceProfileSha256, undefined);
   assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });
 
@@ -487,6 +488,11 @@ test("a Git receipt links to the owning trace and cannot follow a different proj
   const original = get();
   assert.ok(original);
   const { runId, stageId } = original;
+  const marker = store.listEvents().find(e => e.type === "mcp.call.completed")?.data;
+  assert.equal(marker?.workspaceProfileSha256, original.profileSha256);
+  assert.equal(marker?.resultSha256, original.resultSha256);
+  assert.equal(marker?.workspaceEvidenceSha256, sha(JSON.stringify(original.evidence)));
+  assert.ok(!JSON.stringify(marker).includes("demo.py"));
   const traceId = store.db.prepare("SELECT trace_id FROM runs WHERE id = ?").get(runId)!.trace_id;
   assert.ok(typeof traceId === "string" && /^[0-9a-f]{32}$/.test(traceId));
   assert.deepEqual(original.trace, { id: traceId, href: "/api/v1/runs/" + runId + "/trace", binding: "sealed" });
@@ -610,6 +616,7 @@ test("the runner may reject arguments without reporting that a test ran", async 
   const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
   assert.equal(result.status, "completed");
   assert.deepEqual(result.result, rejected);
+  assert.equal(store.listEvents().find(e => e.type === "mcp.call.completed")?.data?.workspaceProfileSha256, undefined);
   assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
 });
 

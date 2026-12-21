@@ -33,7 +33,7 @@ interface RunsPageProps {
   onOpenLinkedForm?: () => void;
   onStartProcess?: (process: ProcessDefinition) => void;
   canSaveReportFacts?: boolean;
-  access: RoleCapabilities & { canManageProject?: boolean };
+  access: RoleCapabilities & { canManageProject?: boolean; canReviewWorkspace?: boolean };
   onReportRun?: (runId: string) => Promise<void>;
   onSelect: (runId: string) => void;
   onBack: () => void;
@@ -238,6 +238,7 @@ export function RunsPage({
           onReportRun={canStart || undefined}
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
           canPrepareEval={access.canDesign}
+          canReviewWorkspace={access.canReviewWorkspace === true}
           run={selectedRun ?? linked.run ?? null}
           events={overview.events as AgatEvent[]}
           schedulerMode={overview.scheduler.mode}

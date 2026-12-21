@@ -134,6 +134,7 @@ export function workspaceCapabilities(user: AuthUser | null) {
     canReadMemoryHistory: base.canDesign && allowed("read") && (!scoped || user?.principalKind === "user"),
     canReviewExtraction: base.canDesign && allowed("review") && (!scoped || user?.principalKind === "user"),
     canExportKnowledge: (base.canDesign || roles.includes("auditor")) && allowed("read"),
+    canReviewWorkspace: (base.canDesign || roles.includes("auditor")) && allowed("read"),
     canDecideApprovals: base.canDecideApprovals && allowed("approve") && (!scoped || user?.principalKind === "user"),
   };
 }

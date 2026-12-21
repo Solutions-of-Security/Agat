@@ -56,6 +56,13 @@ test("local project and global credentials expose only the applicable operations
   assert.equal(workspaceCapabilities(null).canReadWorkerPools, false);
   assert.equal(narrowed.canReviewExtraction, false);
   assert.equal(narrowed.canExportKnowledge, true);
+  assert.equal(workspaceCapabilities(null).canReviewWorkspace, false);
+  for (const role of ["admin", "designer", "auditor", "operator", "viewer"] as const) {
+    const user = { ...principal, roles: [role] };
+    assert.equal(workspaceCapabilities({ ...user, scopes: ["read"] }).canReviewWorkspace,
+      ["admin", "designer", "auditor"].includes(role));
+    assert.equal(workspaceCapabilities({ ...user, scopes: ["design"] }).canReviewWorkspace, false);
+  }
   assert.equal(narrowed.canCreateRuns, false);
   const reviewer = { ...principal, scopes: ["read", "review"] };
   assert.equal(workspaceCapabilities(reviewer).canReviewExtraction, true);

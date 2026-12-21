@@ -829,6 +829,9 @@ export const api = {
         if (page.nextBefore !== null && (page.actions.length !== 20 || page.nextBefore !== page.actions.at(-1)?.stageId)) throw invalid;
         return page;
       }),
+  workspaceEvidence: (callId: string, signal: AbortSignal, checkContext: () => void) =>
+    requestAction<unknown>("/mcp/tool-calls/" + encodeURIComponent(callId) + "/workspace-evidence",
+      { headers: sessionReadHeaders(), signal, checkContext, attemptTimeoutMs: 15_000 }, false),
   runMcpActions: (runId: string, before: string | null, signal: AbortSignal, promptForToken: boolean) =>
     requestAction<RunMcpPage>(`/runs/${encodeURIComponent(runId)}/mcp-actions${before ? "?before=" + encodeURIComponent(before) : ""}`, { signal, attemptTimeoutMs: 10_000 }, promptForToken)
       .then(page => {
