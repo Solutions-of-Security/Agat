@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/business-report-repair.test.ts",
     "test/lite-interruption.integration.test.ts",
     "../../scripts/replay-temporal-real-rag.ts",
     "test/developer-docker-observer.test.ts",

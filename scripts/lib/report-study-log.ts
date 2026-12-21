@@ -111,7 +111,8 @@ export function verifyStudyLog(raw:string,expectedCode=studyCode()) {
     }
     for (const t of trial.transfers) bind("specialist/"+t.role,t.definition);
     rolling = sha(rolling+"\n"+line);
-    return trial;
+    // Keep the checked locations, never the original report text, for paired replay.
+    return {...trial,hits:row.hits};
   });
   const failures = records.filter(r=>!r.passed).length;
   assert.deepEqual(read(lines.at(-1)!),{completedStudy:planSha256,codeSha256:expectedCode,attempts:records.length,
