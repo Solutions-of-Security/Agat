@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 
 import { AgatStore } from "../src/database.js";
+import { assessEvalTerms, matchesEvalTermScore } from "../src/eval-terms.js";
 
 const stores: AgatStore[] = [];
 
@@ -27,6 +28,63 @@ function addNode(store: AgatStore, name: string, models: string[]): string {
 }
 
 describe("golden eval and prompt registry", () => {
+  it("recomputes term evidence using the same rounding and normalization as scoring", () => {
+    const output = "A\u00a0Б\n и ПРИМЕР";
+    const required = ["Ａ Б", "и пример"];
+    const forbidden = ["пример"];
+    const {deterministicScore} = assessEvalTerms(output, required, forbidden);
+    assert.equal(deterministicScore, 66.67);
+    assert.equal(matchesEvalTermScore(output, required, forbidden, deterministicScore), true);
+    assert.equal(matchesEvalTermScore(output, required, forbidden, 66.66), false);
+    assert.equal(matchesEvalTermScore(output, required, forbidden, "66.67"), false);
+    assert.equal(matchesEvalTermScore("Нет", ["да"], [], 0), true);
+    assert.equal(matchesEvalTermScore("Нет", [], ["да"], 100), true);
+  });
+
+  it("rejects empty or malformed persisted criteria even when a cached score looks valid", () => {
+    for (const invalid of [null, {}, "x", [null], [17], [""], [" \t"], ["valid", ""]]) {
+      assert.equal(matchesEvalTermScore("valid", invalid, [], 100), false);
+      assert.equal(matchesEvalTermScore("valid", [], invalid, 0), false);
+    }
+    assert.equal(matchesEvalTermScore(" \n", [], ["x"], 100), false);
+    assert.equal(matchesEvalTermScore("value", [], [], null), false);
+    assert.equal(matchesEvalTermScore("value", [], [], 0), false);
+  });
+
+  it("scores normalized terms in input order, rounds once and leaves unscored cases pending", () => {
+    const store = createStore();
+    const agent = store.createAgent({ name: "Writer", role: "Editor", systemPrompt: "Answer", model: "local" });
+    const prompt = store.listPromptRegistry().find(p => p.agentId === agent.id)!;
+    const dataset = store.createEvalDataset({
+      name: "Phrase checks",
+      examples: [
+        { input: "One", requiredTerms: ["ДОБРЫЙ день", "ＡＢＣ"], forbiddenTerms: ["запрет"] },
+        { input: "Two", referenceOutput: "For manual review" },
+      ],
+    });
+    const experiment = store.createEvalExperiment({
+      name: "Scoring", datasetId: String(dataset.id), datasetVersion: 1, agentId: String(agent.id),
+      promptId: String(prompt.id), promptVersion: 1, model: "local",
+    });
+    const node = addNode(store, "writer", ["local"]);
+    for (let index = 0; index < 2; index++) {
+      const lease = store.leaseNext(node)!;
+      store.completeLease(node, lease.leaseId, "Добрый\n  день, abc! ЗАПРЕТ");
+    }
+    const result = store.getEvalExperiment(String(experiment.id))!;
+    const items = result.items as Array<{ deterministicScore: number | null; deterministicDetails: unknown[] }>;
+    assert.equal(items[0]?.deterministicScore, 66.67);
+    assert.deepEqual(items[0]?.deterministicDetails, [
+      { kind: "required_term", term: "ДОБРЫЙ день", pass: true },
+      { kind: "required_term", term: "ＡＢＣ", pass: true },
+      { kind: "forbidden_term", term: "запрет", pass: false },
+    ]);
+    assert.equal(items[1]?.deterministicScore, null);
+    assert.deepEqual(items[1]?.deterministicDetails, []);
+    assert.equal(result.qualityScore, null);
+    assert.equal((result.gates as { quality: string }).quality, "pending");
+  });
+
   it("pins a prompt version across a batch and promotes prompt/model only after a passing gate", () => {
     const store = createStore();
     const agent = store.createAgent({
@@ -273,7 +331,9 @@ describe("golden eval and prompt registry", () => {
       model: null,
     }, "research");
 
-    assert.equal(store.getEvalSnapshot().datasets.some((candidate) => candidate.id === dataset.id), false);
+    const {datasets} = store.getEvalSnapshot();
+    assert.ok(Array.isArray(datasets));
+    assert.equal(datasets.some((candidate) => candidate.id === dataset.id), false);
     assert.equal(store.listPromptRegistry().some((candidate) => candidate.id === prompt.id), false);
     assert.equal(store.getEvalExperiment(String(experiment.id)), null);
     assert.equal(store.getEvalExperiment(String(experiment.id), "research")?.name, "Research gate");

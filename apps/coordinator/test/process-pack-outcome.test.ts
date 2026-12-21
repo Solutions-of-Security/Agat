@@ -106,6 +106,8 @@ test("missing or inconsistent records invalidate the receipt in the current snap
     "UPDATE stages SET stage_input='different' WHERE run_id=? AND process_node_id='analyst'",
     "UPDATE stages SET attempt=2 WHERE run_id=? AND process_node_id='researcher'",
     "UPDATE stages SET metrics_json='{}' WHERE run_id=? AND process_node_id='reviewer'",
+    "UPDATE events SET data_json=json_remove(data_json,'$.metrics') WHERE run_id=? AND type='stage.completed'",
+    "UPDATE events SET data_json=json_set(data_json,'$.metrics.modelCalls',9) WHERE run_id=? AND type='stage.completed'",
     "UPDATE knowledge_retrievals SET hits_json='[]' WHERE run_id=?",
     "UPDATE knowledge_retrievals SET queries_json='{}' WHERE run_id=?",
     "UPDATE events SET data_json='{}' WHERE run_id=? AND type='stage.completed'",

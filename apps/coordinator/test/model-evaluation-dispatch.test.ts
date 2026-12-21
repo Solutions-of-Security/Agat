@@ -197,6 +197,42 @@ for (const stage of ["writer","judge"]) test("a second output cannot reuse a "+s
   assert.throws(promote,/quality gate|проверку/);
 });
 
+test("a server judge needs one review event for this exact item and experiment", async t => {
+  const {store, submit, read, promote} = await fixture(t);
+  assert.equal((await runServerModel(store))?.reason, "lease.completed");
+  submit();
+  assert.equal((await runServerModel(store))?.reason, "lease.completed");
+  const result = read();
+  assert.equal(result.qualityScore, 93);
+  const run = (result.items as {judgeRunId: string}[])[0]!.judgeRunId;
+  const original = String(store.db.prepare(`SELECT data_json FROM events
+    WHERE type='eval.judge.review.created' AND run_id=?`).get(run)!.data_json);
+  const event = JSON.parse(original);
+  const update = store.db.prepare("UPDATE events SET data_json=? WHERE type='eval.judge.review.created' AND run_id=?");
+  const expectRejected = () => {
+    assert.notEqual((read().gates as Record<string,unknown>).overall, "pass");
+    assert.throws(promote, /quality gate|проверку/);
+  };
+  for (const data of [
+    JSON.stringify({...event, itemId: "another-item"}),
+    JSON.stringify({...event, experimentId: "another-experiment"}),
+    JSON.stringify({...event, overallScore: 100}),
+    JSON.stringify({...event, rawOutputSha256: "0".repeat(64)}),
+    "{",
+  ]) {
+    assert.equal(update.run(data, run).changes, 1);
+    expectRejected();
+    update.run(original, run);
+    assert.equal(read().qualityScore, 93);
+  }
+  assert.equal(store.db.prepare(`INSERT INTO events(run_id, stage_id, node_id, level, type, message, data_json, project_id, created_at)
+    SELECT run_id, stage_id, node_id, level, type, message, data_json, project_id, created_at
+    FROM events WHERE type='eval.judge.review.created' AND run_id=?`).run(run).changes, 1);
+  expectRejected();
+  assert.equal(store.db.prepare("DELETE FROM events WHERE type='eval.judge.review.created' AND run_id=?").run(run).changes, 2);
+  expectRejected();
+});
+
 test("an unreadable judge response does not report a receipt failure",async t=>{
   const {store,verdict,submit,read,promote}=await fixture(t);
   verdict.text="invalid";

@@ -41,6 +41,7 @@
     "test/chat-recovery.test.ts",
     "test/mcp-connector.test.ts",
     "test/integration/report-team-format.test.ts",
+    "test/evals.test.ts",
     "test/model-evaluation-fixture.ts",
     "test/model-evaluation-dispatch.test.ts",
     "test/chat-service.test.ts",

@@ -5,7 +5,7 @@ import type { AgatStore } from "./database.js";
 import { reportRubric } from "./internal-report-rubric.js";
 import { citationMarkers } from "./knowledge-attempts.js";
 import { renderProcessTemplate } from "./process-expressions.js";
-import { reportEvaluationStamp } from "./process-pack-receipts.js";
+import { workerCompletion } from "./process-pack-receipts.js";
 import { internalReportGraph, type ProcessPackHistoryEntry } from "./process-packs.js";
 import type { ScenarioPreflight } from "./scenario-preflight.js";
 import { parseStrictJsonText } from "./strict-json.js";
@@ -81,13 +81,11 @@ function checkWorker(stage: Row, end: Row, routeEvents: Row[], project: string, 
       || route.selectedModel !== model || route.nodeId !== stage.node_id
       || !Object.entries(route).every(([k,v]) => isDeepStrictEqual(logged[k], v))) return false;
   }
-  const metrics = parse(stage.metrics_json);
-  const data = parse(end.data_json);
-  return text(stage.output) && text(stage.lease_id) && text(stage.node_id) && text(stage.metrics_json)
-    && record(metrics) && metrics.model === model
-    && typeof metrics.modelCalls === "number" && Number.isSafeInteger(metrics.modelCalls) && metrics.modelCalls > 0
-    && record(data) && end.node_id === stage.node_id && isDeepStrictEqual(metrics, data.metrics)
-    && data.reportEvaluationSha256 === reportEvaluationStamp({...stage, project_id:project}, sha(stage.output), stage.metrics_json, model);
+  if (!text(stage.output) || !text(stage.lease_id) || !text(stage.node_id) || end.node_id !== stage.node_id) return false;
+  try {
+    const completion = workerCompletion({...stage, project_id: project}, sha(stage.output), model, end.data_json);
+    return completion !== null && isDeepStrictEqual(completion.metrics, completion.eventMetrics);
+  } catch { return false; }
 }
 
 // Each of the two built-in texts fits one chunk. Only accept one retrieval
