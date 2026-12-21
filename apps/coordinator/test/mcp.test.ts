@@ -3086,6 +3086,50 @@ describe("MCP gateway and risk policy", () => {
     assert.equal(server.tools[0]?.policyVersion, 1);
   });
 
+  it("keeps MCP emergency deny available after a managed worker disappears", async () => {
+    const { store, upstream, gateway } = setup();
+    upstream.tools = [readTool()];
+    const project = "default";
+    store.updateScheduler("parallel", 2);
+    await gateway.createServer({ name: "Retired", namespace: "retired", endpoint: "https://retired.invalid/mcp",
+      defaultPolicy: "approval" }, project);
+    const { nodeId, lease } = addWorkerAndLease(store);
+    const call = await gateway.callLeaseTool({ nodeId, leaseId: lease.leaseId, publicName: "retired__find_customer",
+      clientCallId: "pending", arguments: { id: "7" } });
+    const agent = store.createAgent({ name: "Other", role: "Test", systemPrompt: "Fixture", model: "other-model" });
+    const worker = store.registerNode({ name: "other", enrollmentToken: "unused", platform: "test", models: ["other-model"] });
+    store.createRun({ name: "Other", input: "Synthetic", approvalRequired: false, agentIds: [String(agent.id)] });
+    const other = store.leaseNext(worker.id);
+    assert.ok(other);
+    const active = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: other.leaseId,
+      publicName: "retired__find_customer", clientCallId: "active", arguments: { id: "9" } });
+    assert.equal(active.status, "waiting_approval");
+    store.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+      .run(JSON.stringify({ managed: "local-launcher", pool: project }), nodeId);
+    store.db.prepare("UPDATE stages SET lease_expires_at = ?, max_attempts = 3 WHERE lease_id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), lease.leaseId);
+    assert.equal(store.markWorkerPoolOffline(project), 1);
+    // A scheduler poll releases the expired lease before the next MCP maintenance pass.
+    assert.equal(store.leaseNext(nodeId), null);
+    assert.equal(store.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "queued");
+    assert.equal(store.deleteWorkerPoolNodes(project), 1);
+    const status = () => store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.status;
+    assert.equal(status(), "waiting_approval");
+    const state = store.setMcpEmergencyDeny(true, project, { subject: "admin", display: "Administrator" });
+    assert.equal(state.enabled, true);
+    assert.equal(state.pendingCallsDenied, 2);
+    assert.equal(status(), "rejected");
+    assert.equal(store.db.prepare("SELECT node_id FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.node_id, nodeId);
+    assert.equal(gateway.getLeaseCall(worker.id, other.leaseId, active.callId)?.status, "rejected");
+    const otherEvent = store.db.prepare("SELECT node_id FROM events WHERE run_id = ? AND type = 'mcp.call.emergency_denied'")
+      .get(other.run.id);
+    assert.equal(otherEvent?.node_id, worker.id);
+    const events = store.db.prepare(`SELECT node_id, stage_id, data_json FROM events
+      WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'`).all(project, lease.run.id);
+    assert.deepEqual(events.map(row => [row.node_id, row.stage_id, JSON.parse(String(row.data_json)).callId]),
+      [[null, lease.stage.id, call.callId]]);
+  });
+
   it("central emergency deny rejects pending and stale-lease calls without contacting upstream", async () => {
     const { store, upstream, gateway } = setup();
     upstream.tools = [readTool()];

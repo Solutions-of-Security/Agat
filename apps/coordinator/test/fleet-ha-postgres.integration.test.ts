@@ -5487,6 +5487,56 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  it("keeps MCP emergency deny available after a managed worker disappears", () => {
+    const { first, second, project, nodeId, lease, close } = isolatedMcpLease();
+    try {
+      assert.equal(first.getMcpEmergencyDenyState().enabled, false);
+      assert.equal(first.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval' LIMIT 1").get(), undefined);
+      const { call } = first.beginMcpToolCall({ nodeId, leaseId: lease.leaseId, publicName: "storage__store",
+        clientCallId: randomUUID(), arguments: {}, approvalTtlSeconds: 300, executionTtlSeconds: 60 })!;
+      first.db.prepare("UPDATE nodes SET labels_json = ? WHERE id = ?")
+        .run(JSON.stringify({ managed: "local-launcher", pool: project }), nodeId);
+      first.db.prepare("UPDATE stages SET lease_expires_at = ?, max_attempts = 3 WHERE lease_id = ?")
+        .run(new Date(Date.now() - 1_000).toISOString(), lease.leaseId);
+      assert.equal(first.markWorkerPoolOffline(project), 1);
+      // A scheduler poll releases the expired lease before the next MCP maintenance pass.
+      assert.equal(first.leaseNext(nodeId), null);
+      assert.equal(first.db.prepare("SELECT status FROM stages WHERE id = ?").get(lease.stage.id)?.status, "queued");
+      assert.equal(first.deleteWorkerPoolNodes(project), 1);
+      const status = () => first.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.status;
+      assert.equal(status(), "waiting_approval");
+      // Only an absent node may be omitted. A broken stage reference
+      // must abort the whole switch, including the rejection and its audit.
+      const move = first.db.prepare("UPDATE mcp_tool_calls SET stage_id = ? WHERE id = ?");
+      const deny = () => second.setMcpEmergencyDeny(true, project, { subject: "admin", display: "Administrator" });
+      move.run(randomUUID(), call.callId);
+      try {
+        assert.throws(deny, { code: "23503", constraint: "events_stage_id_fkey" });
+        assert.equal(first.getMcpEmergencyDenyState().enabled, false);
+        assert.equal(status(), "waiting_approval");
+        assert.equal(first.db.prepare("SELECT id FROM events WHERE run_id = ? AND type = 'mcp.call.emergency_denied'")
+          .get(lease.run.id), undefined);
+      } finally { move.run(lease.stage.id, call.callId); }
+      const state = deny();
+      assert.equal(state.enabled, true);
+      assert.equal(state.pendingCallsDenied, 1);
+      assert.equal(status(), "rejected");
+      assert.equal(first.db.prepare("SELECT node_id FROM mcp_tool_calls WHERE id = ?").get(call.callId)?.node_id, nodeId);
+      const events = first.db.prepare(`SELECT node_id, stage_id, data_json FROM events
+        WHERE project_id = ? AND run_id = ? AND type = 'mcp.call.emergency_denied'`).all(project, lease.run.id);
+      assert.deepEqual(events.map(row => [row.node_id, row.stage_id, JSON.parse(String(row.data_json)).callId]),
+        [[null, lease.stage.id, call.callId]]);
+    } finally {
+      try {
+        const current = first.getMcpEmergencyDenyState();
+        if (current.enabled && current.reason === project) {
+          first.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+        }
+        first.cancelRun(lease.run.id, project);
+      } finally { close(); }
+    }
+  });
+
   it("expires MCP calls under tenant privileges after a managed node is removed", () => {
     const { first, second, project, nodeId, lease, begin, close } = isolatedMcpLease();
     try {

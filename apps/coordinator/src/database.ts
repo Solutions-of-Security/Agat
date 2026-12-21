@@ -6054,15 +6054,15 @@ export class AgatStore {
         `).all(`Emergency deny: ${reason}`, timestamp, timestamp) as Row[]
         : [];
       for (const call of pending) {
-        this.addEvent(
+        this.withMcpEventNode(String(call.node_id), node => this.addEvent(
           String(call.run_id),
           String(call.stage_id),
-          typeof call.node_id === "string" ? call.node_id : null,
+          node,
           "error",
           "mcp.call.emergency_denied",
           `MCP-вызов ${String(call.public_name)} остановлен emergency deny`,
           { callId: call.id, tool: call.public_name, actor: actor.display.slice(0, 200), reason },
-        );
+        ));
       }
       const state = {
         enabled,
