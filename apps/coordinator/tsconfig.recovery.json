@@ -7,6 +7,7 @@
     "checkJs": true
   },
   "include": [
+    "test/lite-readiness.integration.test.ts",
     "test/integration/lite-upgrade.test.ts",
     "test/integration/lite-ollama.test.ts",
     "test/lite-install.integration.test.ts",

@@ -8,6 +8,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { DeploymentProfile } from "../src/deployment-contract.js";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const host = "127.0.0.1";
@@ -105,9 +106,14 @@ export async function installLite(lifetimeMs = 180000) {
     logs.push(result.stderr);
     return remember(parse(result.stdout).token);
   }
-  async function start() {
+  async function start(options: {
+    profile?: DeploymentProfile; legacy?: boolean; noOrigin?: boolean; chat?: boolean;
+  } = {}) {
     assert.ok(!instance);
-    const proc = command(process.execPath, [join(root, "apps/coordinator/dist/server.js")], cwd, config, lifetimeMs);
+    const proc = command(process.execPath, [join(root, "apps/coordinator/dist/server.js")], cwd, {
+      ...config, AGAT_DEPLOYMENT_PROFILE: options.profile ?? "lite", AGAT_AUTH_MODE: options.legacy ? "legacy" : "local",
+      AGAT_LOCAL_AUTH_ORIGIN: options.noOrigin ? undefined : origin, AGAT_CHAT_ENABLED: options.chat === undefined ? undefined : String(options.chat),
+    }, lifetimeMs);
     instance = proc;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Coordinator startup timeout")), 30000);

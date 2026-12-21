@@ -16,11 +16,11 @@ const build = spawnSync("npm", ["run", "build"], {
 });
 assert.equal(build.status, 0, "Build required for the lite installation test");
 const result = spawnSync(process.execPath, ["--import", "tsx", "--test", "--test-reporter=tap",
-  "apps/coordinator/test/lite-install.integration.test.ts"], {
+  "apps/coordinator/test/lite-install.integration.test.ts", "apps/coordinator/test/lite-readiness.integration.test.ts"], {
   cwd, env: { ...env, AGAT_TEST_LITE_INSTALL: "1" }, encoding: "utf8", timeout: 240000, killSignal: "SIGKILL",
 });
 process.stdout.write(result.stdout ?? "");
 process.stderr.write(result.stderr ?? "");
 assert.equal(result.status, 0, "Lite installation test failed");
-assert.ok(/^# pass [1-9]\d*$/m.test(result.stdout) && /^# skipped 0$/m.test(result.stdout),
+assert.ok(/^# pass 2$/m.test(result.stdout) && /^# skipped 0$/m.test(result.stdout),
   "The lite installation test must run without skips");
