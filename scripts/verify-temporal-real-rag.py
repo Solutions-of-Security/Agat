@@ -253,12 +253,42 @@ def verify_resources(plan, launcher, owned, elapsed):
             'measurement': 'sampled_not_peak', 'causalConclusion': 'not_established'}
 
 
-def verify(directory):
+def evidence_json(data):
+    def unique(pairs):
+        item = {}
+        for key, value in pairs:
+            if key in item:
+                raise ValueError('Repeated evidence field')
+            item[key] = value
+        return item
+
+    def invalid_number(_):
+        raise ValueError('Non-finite evidence number')
+
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique, parse_constant=invalid_number)
+
+
+def match_offline_replay(directory, plan_sha, launcher_sha, bundle_sha, phases):
+    # This checks the receipt against the verified files. Replaying Temporal
+    # itself remains the responsibility of the separate SDK command.
+    data = (directory / 'native-replay.json').read_bytes()
+    actual = evidence_json(data)
+    expected = {'schema': 'agat.temporal.real-rag-native-replay.v2', 'status': 'pass',
+                'planSha256': plan_sha, 'launcherSha256': launcher_sha, 'workflowBundleSha256': bundle_sha,
+                'phases': phases}
+    # Ordinary Python equality also equates integers, booleans and floats.
+    assert json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False), \
+        'Offline replay receipt does not match these histories'
+    return {'status': 'matched', 'receiptSha256': sha(data), 'workflowBundleSha256': bundle_sha}
+
+
+def verify(directory, *, require_offline_replay=False):
     if not __debug__:
         raise RuntimeError('Assertions must be enabled')
     directory = directory.resolve()
     assert directory.is_relative_to(ROOT / 'docs')
-    plan, launcher = [json.loads((directory / f'{name}.json').read_text()) for name in ('plan', 'launcher')]
+    plan_bytes, launcher_bytes = [(directory / f'{name}.json').read_bytes() for name in ('plan', 'launcher')]
+    plan, launcher = evidence_json(plan_bytes), evidence_json(launcher_bytes)
     assert plan['schema'] in [f'agat.temporal.real-rag-plan.v{v}' for v in (1, 2, 3, 4, 5)]
     version = int(plan['schema'][-1])
     shadow, runtime_recovery = version >= 2, version >= 3
@@ -310,7 +340,7 @@ def verify(directory):
                                       'OLLAMA_CONTEXT_LENGTH': '8192', 'OLLAMA_KEEP_ALIVE': '5m'}
     assert plan['postgresImage'] == 'postgres:17.6-alpine' and plan['temporalImage'] == 'temporalio/temporal:1.8.1'
     assert launcher['schema'] == f'agat.temporal.real-rag-launcher.v{version}' and launcher['status'] == 'pass' and launcher['failure'] is None
-    plan_sha = sha((directory / 'plan.json').read_bytes())
+    plan_sha = sha(plan_bytes)
     assert launcher['planSha256'] == plan_sha
     assert launcher['cleanupErrors'] == launcher['remainingOwnedPids'] == []
     assert launcher['modelsBefore'] == launcher['modelsAfterUnload'] == {'models': []}
@@ -362,14 +392,19 @@ def verify(directory):
     assert set(launcher['phaseSha256']) == {'isolated.json', 'session.json'}
     if runtime_recovery:
         assert set(launcher['shadowJournalSha256']) == {'isolated.shadow.jsonl', 'session.shadow.jsonl'}
+    replay_phases = []
+    replay_bundle = None
     for transport in plan['transports']:
         phase_path = directory / f'{transport}.json'
-        assert launcher['phaseSha256'][phase_path.name] == sha(phase_path.read_bytes())
-        phase = json.loads(phase_path.read_text())
+        phase_bytes = phase_path.read_bytes()
+        phase_sha = sha(phase_bytes)
+        assert launcher['phaseSha256'][phase_path.name] == phase_sha
+        phase = evidence_json(phase_bytes)
         if runtime_recovery:
             journal = directory / f'{transport}.shadow.jsonl'
-            assert sha(journal.read_bytes()) == launcher['shadowJournalSha256'][journal.name]
-            assert [json.loads(line) for line in journal.read_text().splitlines()] == phase['decisionCalls']
+            journal_bytes = journal.read_bytes()
+            assert sha(journal_bytes) == launcher['shadowJournalSha256'][journal.name]
+            assert [evidence_json(line) for line in journal_bytes.splitlines()] == phase['decisionCalls']
         assert phase['schema'] == f'agat.temporal.real-rag.v{version}' and phase['status'] == 'pass' and phase['failure'] is None
         assert phase['transport'] == transport and phase['planSha256'] == plan_sha and phase['qualification'] == 'not_assessed'
         assert set(phase['checks']) == {'activityRetried', 'temporalWorkerKilledAndReplaced', 'sameWorkflowRun',
@@ -509,6 +544,15 @@ def verify(directory):
         first = events[0]['workflowExecutionStartedEventAttributes']
         assert first['workflowType']['name'] == 'agatProcessWorkflow' and first['workflowId'] == phase['workflowId'] == 'agat-process-' + phase['instanceId']
         assert first['originalExecutionRunId'] == first['firstExecutionRunId'] == phase['workflowRunId']
+        if require_offline_replay:
+            run_id = phase['workflowRunId']
+            assert isinstance(run_id, str) and re.search(r'[^\s\ufeff]', run_id), 'Missing workflow run ID'
+            if replay_bundle is None:
+                replay_bundle = phase['workflowBundleSha256']
+            assert phase['workflowBundleSha256'] == replay_bundle
+            replay_phases.append({'transport': transport, 'workflowId': phase['workflowId'],
+                                  'workflowRunId': phase['workflowRunId'], 'historyEvents': len(events),
+                                  'phaseSha256': phase_sha, 'status': 'pass'})
         assert payload(first['input'])['instanceId'] == phase['instanceId']
         assert payload(events[-1]['workflowExecutionCompletedEventAttributes']['result'])['status'] == 'completed'
         identities = {event.get('workflowTaskStartedEventAttributes', {}).get('identity') for event in events} - {None}
@@ -539,10 +583,13 @@ def verify(directory):
     assert prompt_sets[0] == prompt_sets[1] and output_sets[0] == output_sets[1]
     assert len(vectors) == 5 and all(len(values) == 1 for values in vectors.values())
     assert len({row['workflowRunId'] for row in summaries}) == 2
+    replay = match_offline_replay(directory, plan_sha, sha(launcher_bytes), replay_bundle, replay_phases) \
+        if require_offline_replay else None
     return {'schema': f'agat.temporal.real-rag-verification.v{version}', 'status': 'pass', 'implementationCommit': plan['implementationCommit'],
             'sourceFiles': len(sources), 'phases': summaries, 'equalPromptsAndOutputs': True, 'equalVectorsForFiveInputs': True,
             'primaryCalls': 6, 'embeddingItems': 10, 'sourceCitations': 12, 'nativeReplay': 'checked_by_live_harness',
             'ownedObservedPids': len(owned), 'ownedContainers': 4, 'qualification': 'not_assessed',
+            **({'offlineReplay': replay} if replay else {}),
             **({'shadowCalls': 6, 'profileSha256': plan['decision']['profile']['profileSha256']} if shadow else {}),
             **({'shadowInferenceCalls': 4, 'unavailableObservations': 2, 'separateWarmupCalls': 3, 'runtimeRestarts': 2}
                if runtime_recovery else {}),
@@ -555,8 +602,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--require-offline-replay', action='store_true',
+                        help='Require native-replay.json from a separate SDK replay with --bind-evidence')
     args = parser.parse_args()
-    result = verify(args.directory)
+    result = verify(args.directory, require_offline_replay=args.require_offline_replay)
     if args.output:
         assert args.output.resolve().is_relative_to(ROOT / 'docs')
         if result['schema'] in ('agat.temporal.real-rag-verification.v4', 'agat.temporal.real-rag-verification.v5'):
