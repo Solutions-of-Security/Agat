@@ -75,7 +75,11 @@ test("obsolete isolated tool stays unavailable until the complete definition is 
     expect(current.catalog[0].description).toBe(definition);
     expect(current.catalog[0].inputSchema.additionalProperties).toBe(false);
     expect(current.catalogIssue).toBeFalsy();
-  });
+  }, { sandbox: {
+    snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "test",
+      wasiImage: "test", runtimeClass: null, networkPolicyEnforced: false }),
+    execute: async () => { throw new Error("Catalog repair must not run the tool"); },
+  } });
 });
 
 test("repair output, annotations and risk without losing custom fields or reusing an old confirmation", async ({ page }, info) => {
@@ -215,6 +219,101 @@ test("switching transports restores the HTTP draft without sharing credentials o
     expect(store.getMcpServerConnection(id)).toMatchObject({ transport: "http", endpoint: "https://other.invalid/mcp",
       trustAnnotations: false, credentialId: key.id });
   });
+});
+
+test("MCP availability follows the executor and network isolation through STDIO reactivation", async ({ page }, info) => {
+  let state = { enabled: true, available: true, reason: null, namespace: "test",
+    wasiImage: "test", runtimeClass: "test", networkPolicyEnforced: true };
+  let probes = 0;
+  const sandbox = {
+    snapshot: () => state,
+    execute: async request => {
+      expect(request.arguments.mode).toBe("catalog");
+      probes++;
+      return { protocolVersion: "2025-11-25", profile: request.profile.profileSha256, verified: true,
+        directCall: true, serverSha256: "1".repeat(64) };
+    },
+  };
+  await withCatalog(async ({ store, gateway, origin }) => {
+    const tool = { name: "check", inputSchema: { type: "object" } };
+    const image = "example.invalid/tool@sha256:" + "a".repeat(64);
+    const remote = store.createMcpServer({ name: "Поиск документов", namespace: "remote",
+      endpoint: "https://remote.invalid", defaultPolicy: "approval" });
+    store.saveMcpCatalog(remote.id, normalizeCatalogTools("remote", [tool]), 60_000, "private");
+    const wasi = store.createMcpServer({ name: "Обработка таблиц", namespace: "calc", transport: "wasi",
+      defaultPolicy: "approval", sandbox: { tool, moduleBase64: "AGFzbQEAAAA=" } });
+    const oci = store.createMcpServer({ name: "Сравнение файлов", namespace: "files", transport: "container",
+      defaultPolicy: "approval", sandbox: { tool, image, command: ["/tool"] } });
+    const stdio = await gateway.createServer({ name: "Проверка изменений", namespace: "checks", transport: "container",
+      defaultPolicy: "approval", sandbox: { tool, image, command: ["/opt/agat/stdio-bridge", "2025-11-25", "/opt/test"] } }, "default");
+    const revision = () => store.getMcpServerConnection(stdio.id).catalog[0]?.verifiedStdioRevision;
+    const original = revision();
+    expect(original).toBeTruthy();
+    const card = server => page.locator("#mcp-server-" + server.id);
+    const health = server => card(server).locator(".mcp-health");
+    const probe = card(stdio).getByRole("button", { name: "Проверить STDIO" });
+    const count = page.locator(".mcp-summary strong").nth(2);
+    await page.goto(origin + "/#tools");
+    await expect(count).toHaveText("4");
+    const active = state;
+    await expect(card(stdio).locator(".mcp-tool__decision")).toHaveText("1 согласование");
+    for (const unavailable of [null, { ...active, enabled: false }, { ...active, available: false, reason: "Исполнитель остановлен" }]) {
+      state = unavailable;
+      await page.reload();
+      await expect(count).toHaveText("1");
+      await expect(health(remote)).toHaveText("готов");
+      for (const server of [wasi, oci, stdio]) {
+        await expect(health(server)).toHaveText("нет исполнителя");
+        await expect(health(server)).not.toHaveClass(/mcp-health--ok/);
+        await expect(card(server).locator(".mcp-tool__decision")).toHaveText("приостановлено");
+      }
+      await expect(probe).toBeDisabled();
+      await expect(page.getByText(/Изолированная среда недоступна/)).toBeVisible();
+    }
+    state = { ...active, networkPolicyEnforced: false };
+    await page.reload();
+    await expect(count).toHaveText("2");
+    await expect(health(wasi)).toHaveText("готов");
+    await expect(health(remote)).toHaveText("готов");
+    await expect(health(oci)).toHaveText("изоляция не подтверждена");
+    await expect(health(stdio)).toHaveText("изоляция не подтверждена");
+    await expect(probe).toBeDisabled();
+    await expect(page.getByText(/Для запуска контейнеров/)).toBeVisible();
+    await card(stdio).evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+    for (const target of [health(stdio), probe, card(stdio).locator(".mcp-tool__decision")]) {
+      await expect(target).toBeInViewport({ ratio: 0.9 });
+      expect(await target.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      })).toBe(true);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({ path: info.outputPath("sandbox-status.png"), animations: "disabled", scale: "css" });
+    state = active;
+    await page.reload();
+    await expect(count).toHaveText("4");
+    const dialog = page.getByRole("dialog", { name: "Настройка MCP-сервера" });
+    const enabled = dialog.getByRole("checkbox", { name: /^Сервер включён/ });
+    for (const turnOn of [false, true]) {
+      await card(stdio).getByRole("button", { name: "Настроить сервер" }).click();
+      await enabled.setChecked(turnOn);
+      await expect(dialog.getByText(/повторно проверить STDIO/)).toBeVisible();
+      await dialog.getByRole("button", { name: "Сохранить" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(health(stdio)).toHaveText(turnOn ? "нужна проверка" : "выключен");
+      await expect(count).toHaveText("3");
+      expect(revision()).toBeUndefined();
+      expect(probes).toBe(1);
+      if (!turnOn) await expect(probe).toBeDisabled();
+    }
+    await expect(probe).toBeEnabled();
+    await probe.click();
+    await expect(health(stdio)).toHaveText("готов");
+    await expect(count).toHaveText("4");
+    expect(revision()).toBeTruthy();
+    expect(revision()).not.toBe(original);
+    expect(probes).toBe(2);
+  }, { sandbox });
 });
 
 test("managed STDIO recovery requires an administrator probe and refreshes after a failed handshake", async ({ page }, info) => {

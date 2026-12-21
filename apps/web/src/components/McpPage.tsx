@@ -46,6 +46,14 @@ const policyCopy = {
   deny: "Запретить",
 };
 
+function toolDecision(tool: McpServer["tools"][number]) {
+  if (tool.policy === "deny") return "запрещено";
+  if (tool.policy === "allow") return "разрешено";
+  if (tool.requiredApprovals === 1) return "1 согласование";
+  if (tool.requiredApprovals === 2) return "2 согласования";
+  return "нужно согласование";
+}
+
 function emptySandbox(transport: SaveMcpServerRequest["transport"]): NonNullable<SaveMcpServerRequest["sandbox"]> {
   return {
     tool: { name: "", description: "", inputSchema: { type: "object", properties: {} }, annotations: {} },
@@ -412,7 +420,9 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
           <input type="number" min={30} max={86_400} value={form.catalogTtlSeconds} onChange={(event) => setForm((current) => ({ ...current, catalogTtlSeconds: Number(event.target.value) }))} />
         </label> : null}
         <div className="mcp-dialog__checks">
-          <label><input type="checkbox" checked={form.enabled} onChange={(event) => setForm((current) => ({ ...current, enabled: event.target.checked }))} /><span><strong>Сервер включён</strong><small>Каталог участвует в lease</small></span></label>
+          <label><input type="checkbox" checked={form.enabled} onChange={(event) => setForm((current) => ({ ...current, enabled: event.target.checked }))} /><span><strong>Сервер включён</strong><small>{server?.managedStdio && form.transport === "container"
+            ? "После отключения администратору нужно повторно проверить STDIO. Старые разрешения перестанут действовать."
+            : "Инструменты доступны агентам согласно правилам проекта."}</small></span></label>
           <label><input type="checkbox" checked={trustAnnotations} disabled={form.transport !== "http"} onChange={(event) => setForm((current) => ({ ...current, trustAnnotations: event.target.checked }))} /><span><strong>Доверять annotations</strong><small>{form.transport === "http" ? "Разрешает risk-классификацию сервера" : trustAnnotations ? "Аннотации сверяет администратор" : "Шлюз считает риск неизвестным"}</small></span></label>
           {form.transport === "http" ? <label><input type="checkbox" checked={form.allowInsecureHttp} onChange={(event) => setForm((current) => ({ ...current, allowInsecureHttp: event.target.checked }))} /><span><strong>Разрешить HTTP</strong><small>Только для контролируемой локальной сети</small></span></label> : <label><input type="checkbox" checked readOnly /><span><strong>Read-only root</strong><small>Non-root, seccomp и drop ALL capabilities</small></span></label>}
         </div>
@@ -583,7 +593,9 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
       subject: server.name,
       subjectLabel: "MCP-сервер",
       impact: "Если уже были вызовы, сервер отключится. Настройки и история сохранятся. Сервер без вызовов будет удалён вместе с каталогом и правилами.",
-      recovery: "Отключённый сервер можно включить снова. Удалённый придётся настроить заново.",
+      recovery: server.managedStdio
+        ? "После включения администратору нужно повторно проверить STDIO. Удалённый сервер придётся настроить заново."
+        : "Отключённый сервер можно включить снова. Удалённый придётся настроить заново.",
       confirmLabel: "Удалить сервер",
       tone: "danger",
     });
@@ -664,10 +676,20 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
   }
 
   const tools = mcp.servers.reduce((sum, server) => sum + server.tools.length, 0);
-  const paused = (server: McpServer) => !mcp.enabled || mcp.policy.emergencyDeny.enabled
-    || (server.transport === "http" && !httpAllowed);
+  const sandboxReady = mcp.sandbox?.enabled === true && mcp.sandbox.available === true;
+  const isolatedNetwork = mcp.sandbox?.networkPolicyEnforced === true;
+  const pauseReason = (server: McpServer) => {
+    if (!mcp.enabled || mcp.policy.emergencyDeny.enabled) return "приостановлен";
+    if (server.transport === "http") return httpAllowed ? null : "приостановлен";
+    if (!sandboxReady) return "нет исполнителя";
+    if (server.transport === "container" && !isolatedNetwork) return "изоляция не подтверждена";
+    return null;
+  };
+  const paused = (server: McpServer) => pauseReason(server) !== null;
+  const canUseCatalog = (server: McpServer) => server.enabled && !paused(server)
+    && !server.requiresToolReview && server.lastError == null;
   const allowed = mcp.servers.reduce((sum, server) =>
-    sum + (server.enabled && !paused(server) && server.lastError == null ? server.tools.filter((tool) => tool.policy !== "deny").length : 0), 0);
+    sum + (canUseCatalog(server) ? server.tools.filter((tool) => tool.policy !== "deny").length : 0), 0);
 
   async function sync(server: McpServer) {
     const expectedSettingsRevision = server.settingsRevision;
@@ -706,8 +728,16 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
 
       {!mcp.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Gateway отключён через AGAT_MCP_ENABLED.</p> : null}
       {recoveryToolMissing && !recoveryServer ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" disabled={!mcp.enabled} onClick={() => openEditor(null)}>Добавить сервер</button> : null}</section> : null}
-      {mcp.sandbox && !mcp.sandbox.available ? <p className="mcp-banner"><Icon name="shield" size={18} />Изолированная среда недоступна. {mcp.sandbox.reason}</p> : null}
-      {mcp.sandbox?.available && !mcp.sandbox.networkPolicyEnforced ? <p className="mcp-banner"><Icon name="warning" size={18} />WASI доступен; OCI tools fail-closed до подтверждения enforcement NetworkPolicy.</p> : null}
+      {!sandboxReady && (mcp.sandbox || mcp.servers.some(server => server.transport !== "http")) ? (
+        <p className="mcp-banner" role="status"><Icon name="shield" size={18} />
+          Изолированная среда недоступна. {mcp.sandbox?.reason ?? "Проверьте настройки исполнителя WASI и контейнеров."}
+        </p>
+      ) : null}
+      {sandboxReady && !isolatedNetwork ? (
+        <p className="mcp-banner" role="status"><Icon name="warning" size={18} />
+          Для запуска контейнеров и проверки STDIO администратору нужно подтвердить применение NetworkPolicy.
+        </p>
+      ) : null}
       {mcp.policy.emergencyDeny.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Emergency deny включён: {mcp.policy.emergencyDeny.reason}. Новые вызовы запрещены; выполняются: {mcp.policy.emergencyDeny.executingCalls}.</p> : null}
       {error && !dialogOpen ? <button className="connection-toast mcp-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
 
@@ -752,9 +782,9 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
                   <p title={server.endpoint}>{server.transport === "http" ? displayEndpoint(server.endpoint) : `${server.transport.toUpperCase()} · ${server.sandbox?.profileSha256?.slice(0, 20) ?? "profile"}`}</p>
                 </div>
                 <span className={`mcp-health ${!server.enabled || paused(server) ? "" : server.lastError != null ? "mcp-health--error" : server.lastSyncAt ? "mcp-health--ok" : ""}`}>
-                  <i />{!server.enabled ? "выключен" : paused(server) ? "приостановлен" : server.requiresToolReview ? "нужна сверка"
-                    : server.lastError != null ? "ошибка" : server.managedStdio && !server.tools.length ? "нужна проверка"
-                    : server.lastSyncAt ? "готов" : "не синхронизирован"}
+                  <i />{!server.enabled ? "выключен" : server.requiresToolReview ? "нужна сверка"
+                    : pauseReason(server) ?? (server.lastError != null ? "ошибка" : server.managedStdio && !server.tools.length ? "нужна проверка"
+                    : server.lastSyncAt ? "готов" : "не синхронизирован")}
                 </span>
                 <div className="mcp-server__actions">
                   {(server.transport === "http" || (server.managedStdio && canManageSandbox && !server.requiresToolReview)) ? (
@@ -791,17 +821,19 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
                 <p className="mcp-server__error" role="alert"><Icon name="warning" size={15} />{syncError.message}</p>
               ) : null}
               <div className="mcp-tools">
-                <div className="mcp-tools__head"><strong>Tools · {server.tools.length}</strong><span>Effective policy применяется до передачи схемы worker</span></div>
+                <div className="mcp-tools__head"><strong>Tools · {server.tools.length}</strong><span>Права проверяются до передачи схемы исполнителю</span></div>
                 {server.tools.length === 0 ? <p className="mcp-tools__empty">
                   {server.requiresToolReview ? "Администратору нужно сверить описание, схемы и аннотации в настройках сервера."
+                    : server.managedStdio && !server.enabled ? "После включения администратору нужно повторно проверить STDIO."
+                    : server.managedStdio && paused(server) ? "Проверка STDIO временно недоступна."
                     : server.managedStdio ? "Для допуска инструмента администратору нужно проверить подключение STDIO."
                     : "Каталог пуст. Проверьте адрес сервера и реквизиты, затем синхронизируйте каталог."}
                 </p> : server.tools.map((tool) => (
                   <div className="mcp-tool" id={`mcp-tool-${server.id}-${tool.publicName}`} tabIndex={-1} key={tool.name}>
                     <div><code>{tool.publicName}</code><p>{tool.nameConflict ? tool.policyReason : tool.title || tool.description || tool.name}</p></div>
                     <span className={`mcp-risk mcp-risk--${tool.risk}`}>{riskCopy[tool.risk]} · {tool.riskTier}</span>
-                    <span className="mcp-tool__decision">{paused(server) || !server.enabled ? "приостановлено"
-                      : `${tool.policy} · ${tool.requiredApprovals} eyes`}</span>
+                    <span className="mcp-tool__decision">{!canUseCatalog(server) ? "приостановлено"
+                      : toolDecision(tool)}</span>
                     <select aria-label={`Legacy policy ${tool.publicName}`} value={tool.policyOverride ?? tool.legacyPolicy} disabled={!canManageMcp || busyKey !== null} onChange={(event) => void run(`policy:${server.id}:${tool.name}`, () => api.setMcpToolPolicy(server.id, tool.name, event.target.value as McpToolPolicy)).catch(() => undefined)}>
                       {(Object.keys(policyCopy) as McpToolPolicy[]).map((policy) => <option value={policy} key={policy}>{policyCopy[policy]}</option>)}
                     </select>
