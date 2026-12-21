@@ -5008,20 +5008,23 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         passed: false, exitCode: 1, timedOut: false, truncated: false, stdout: "", stderr: "test failure",
         patch, patchSha256: hash(patch), changes: { "demo.py": { beforeSha256, afterSha256: hash("b\n") } },
       };
-      const gateway = new McpGateway(first, new CoordinatorTelemetry({
-        enabled: false, serviceName: "test", exporterEndpoint: "",
-      }), { enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300 }, undefined, {
+      const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "test", exporterEndpoint: "" });
+      const gateway = new McpGateway(first, telemetry, {
+        enabled: true, requestTimeoutSeconds: 10, maxResponseBytes: 100_000, approvalTtlSeconds: 300,
+      }, undefined, {
         snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "jobs", wasiImage: "test",
           runtimeClass: null, networkPolicyEnforced: true }),
         execute: async request => {
           request.assertAllowed("before-submit");
           if (request.arguments.mode === "catalog") return {
             protocolVersion: "2025-11-25", verified: true, directCall: true, profile: request.profile.profileSha256,
+            serverSha256: "1".repeat(64),
           };
-          return { isError: true, content: [{ type: "text", text: JSON.stringify(receipt) }] };
+          assert.equal(request.arguments.serverSha256, "1".repeat(64));
+          return { serverSha256: "1".repeat(64), isError: true, content: [{ type: "text", text: JSON.stringify(receipt) }] };
         },
       });
-      await gateway.createServer({ name: "Developer", namespace: "dev", transport: "container",
+      const registered = await gateway.createServer({ name: "Developer", namespace: "dev", transport: "container",
         defaultPolicy: "approval", sandbox: {
           image: "example.invalid/developer@sha256:" + "a".repeat(64),
           command: ["/opt/agat/stdio-bridge", "2025-11-25", "/usr/local/bin/python", "-I", "-B", "/opt/agat/workspace.py"],
@@ -5041,6 +5044,12 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
       const read = () => second.developerWorkspaceEvidence(pending.callId, project);
       await runWithPostgresSystemScope(async () => {
         enterPostgresTenantScope(project);
+        const probe = () => second.getMcpServerConnection(String(registered.id), project)!.catalog[0]!;
+        const recorded = probe();
+        assert.equal(recorded.verifiedStdioServer, "1".repeat(64));
+        assert.ok(recorded.verifiedStdioRevision);
+        await gateway.syncServer(String(registered.id), project);
+        assert.equal(probe().verifiedStdioRevision, recorded.verifiedStdioRevision);
         const result = await gateway.decideCall(pending.callId, "approve", project, "reviewer");
         assert.equal(result.status, "completed", result.error ?? "expected a receipt for a failing test");
         assert.deepEqual(read()?.trace, { id: lease.traceContext.traceId, href: "/api/v1/runs/" + run.id + "/trace", binding: "sealed" });
@@ -5064,6 +5073,22 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
         assert.equal(read()?.trace.binding, "legacy");
       });
       save.run(blob, pending.callId);
+      const late = await gateway.callLeaseTool({ nodeId: worker.id, leaseId: lease.leaseId, publicName: "dev__verify",
+        clientCallId: randomUUID(), arguments: { baseCommit, edits: [{ path: "demo.py", beforeSha256, text: "b\n" }] } });
+      assert.equal(late.status, "waiting_approval");
+      const id = String(registered.id);
+      const revision = second.getMcpServerConnection(id, project)!.catalog[0]!.verifiedStdioRevision!;
+      assert.ok(revision);
+      telemetry.withMcpRequest = async (_input, execute) => {
+        const value = await execute();
+        second.revokeStdioProbe(id, project, revision);
+        return value;
+      };
+      const refused = await gateway.decideCall(late.callId, "approve", project, "reviewer");
+      assert.equal(refused.status, "failed");
+      assert.equal(second.developerWorkspaceEvidence(late.callId, project), null);
+      assert.equal(first.getMcpServerConnection(id, project)?.catalogFailed, true);
+      assert.deepEqual(read()?.evidence, receipt);
       first.db.prepare("UPDATE runs SET trace_id = ? WHERE id = ?").run("0".repeat(32), run.id);
       assert.equal(read(), null);
     } finally {
@@ -5106,7 +5131,7 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
           probeId = request.callId;
           assert.equal(runWithPostgresSystemScope(() => first.deleteMcpServer(id, project)), true);
           request.onCleanup?.({ job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
-          return { protocolVersion: "2025-11-25", verified: true, directCall: true, profile: digest };
+          return { protocolVersion: "2025-11-25", verified: true, directCall: true, profile: digest, serverSha256: "1".repeat(64) };
         },
       });
       await runWithPostgresSystemScope(async () => {

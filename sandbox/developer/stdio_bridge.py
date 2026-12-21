@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import hashlib
 import json
 import math
 import os
@@ -124,6 +125,10 @@ def valid_label(value: object) -> bool:
             and all(ord(char) >= 32 and not 127 <= ord(char) <= 159 for char in value))
 
 
+class ProbeChanged(ValueError):
+    """The live handshake or declaration no longer supports the checked tool."""
+
+
 def check_hello(hello: dict) -> None:
     capabilities = hello.get("capabilities")
     tools = capabilities.get("tools") if isinstance(capabilities, dict) else None
@@ -132,7 +137,7 @@ def check_hello(hello: dict) -> None:
             or not isinstance(tools.get("listChanged", False), bool)
             or not isinstance(server, dict) or not valid_label(server.get("name"))
             or not valid_label(server.get("version"))):
-        raise ValueError("incompatible handshake")
+        raise ProbeChanged("incompatible handshake")
 
 
 def object_schema(schema: object) -> bool:
@@ -147,11 +152,11 @@ def object_schema(schema: object) -> bool:
 def check_catalog(catalog: dict, expected: dict) -> None:
     tools = catalog.get("tools")
     if "nextCursor" in catalog or not isinstance(tools, list) or not 1 <= len(tools) <= 64:
-        raise ValueError("expected single page")
+        raise ProbeChanged("expected single page")
     by_name = {}
     for tool in tools:
         if not isinstance(tool, dict) or not valid_label(tool.get("name")) or tool["name"] in by_name:
-            raise ValueError("invalid or duplicate tool")
+            raise ProbeChanged("invalid or duplicate tool")
         schema = tool.get("inputSchema")
         hints = tool.get("annotations", {})
         if (not object_schema(schema) or not isinstance(tool.get("_meta", {}), dict)
@@ -160,21 +165,26 @@ def check_catalog(catalog: dict, expected: dict) -> None:
                 or not isinstance(hints, dict) or not isinstance(hints.get("title", ""), str)
                 or any(not isinstance(hints.get(key, False), bool) for key in
                        ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))):
-            raise ValueError("invalid declaration")
+            raise ProbeChanged("invalid declaration")
         # Other tools may require tasks. We never dispatch them.
         execution = tool.get("execution", {})
         if not isinstance(execution, dict) or execution.get("taskSupport", "forbidden") not in (
                 "forbidden", "optional", "required"):
-            raise ValueError("expected direct MCP tool")
+            raise ProbeChanged("expected direct MCP tool")
         by_name[tool["name"]] = tool
     selected = by_name.get(expected["name"])
     if not selected:
-        raise ValueError("tool missing")
+        raise ProbeChanged("tool missing")
     if selected.get("execution", {}).get("taskSupport") == "required":
-        raise ValueError("expected direct MCP tool")
+        raise ProbeChanged("expected direct MCP tool")
     for key in ("inputSchema", "outputSchema", "annotations"):
         if json.dumps(expected.get(key), sort_keys=True) != json.dumps(selected.get(key), sort_keys=True):
-            raise ValueError("contract changed")
+            raise ProbeChanged("contract changed")
+
+
+def server_fingerprint(name: str, version: str) -> str:
+    identity = ["agat.stdio.server.v1", PROTOCOL, name, version]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
@@ -182,12 +192,17 @@ def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
         "protocolVersion": PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "agat.managed-stdio", "version": "1.0.0"}}}, maximum)
     check_hello(hello)
+    server = hello["serverInfo"]
+    identity = server_fingerprint(server["name"], server["version"])
+    if envelope["mode"] == "call" and envelope.get("serverSha256") != identity:
+        raise ProbeChanged("server changed")
     exchange(child, {"method": "notifications/initialized"}, maximum)
     catalog = exchange(child, {"id": request_id(2), "method": "tools/list", "params": {}}, maximum)
     expected = envelope["tool"]
     check_catalog(catalog, expected)
     if envelope["mode"] == "catalog":
-        return {"protocolVersion": PROTOCOL, "profile": envelope["profile"], "verified": True, "directCall": True}
+        return {"protocolVersion": PROTOCOL, "profile": envelope["profile"], "verified": True, "directCall": True,
+                "serverSha256": identity}
     if envelope["mode"] != "call":
         raise ValueError("invalid action")
     response = exchange(child, {"id": request_id(3), "method": "tools/call",
@@ -201,7 +216,7 @@ def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
                    for item in response["content"])):
         raise ValueError("expected text tool result")
     return {"content": [{"type": "text", "text": item["text"]} for item in response["content"]],
-            "isError": response.get("isError", False)}
+            "isError": response.get("isError", False), "serverSha256": identity}
 
 
 def finish(child: subprocess.Popen) -> None:
@@ -229,6 +244,18 @@ def stop(child: subprocess.Popen) -> None:
         os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin can return EPERM for a group containing only the exited
+        # leader. Reap it first and require the entire group to be gone.
+        if sys.platform != "darwin":
+            raise
+        child.wait(timeout=0.2)
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise
     finally:
         child.stdin.close()
         child.stdout.close()
@@ -261,8 +288,16 @@ def invoke(command: list[str], envelope: dict, maximum: int, seconds: float) -> 
             if cancelled:
                 raise TimeoutError()
             write_all(child.stdin.fileno(), b"+")
-            result = session(child, envelope, maximum)
-            finish(child)
+            try:
+                result = session(child, envelope, maximum)
+            except ProbeChanged:
+                if envelope.get("mode") != "call":
+                    raise
+                # A changed server cannot suppress revocation by hanging or
+                # closing badly. Send no tool result. Always stop it below.
+                result = {"serverChanged": True}
+            else:
+                finish(child)
         finally:
             active = False
     finally:

@@ -32,8 +32,8 @@ async function withReview(page, passed, check, local = false) {
   const sandbox = {
     snapshot: () => ({ enabled: true, available: true, networkPolicyEnforced: true, namespace: "fixture", runtimeClass: null }),
     execute: async request => request.arguments.mode === "catalog"
-      ? { protocolVersion: "2025-11-25", verified: true, profile: request.profile.profileSha256, directCall: true }
-      : { isError: !passed, content: [{ type: "text", text: JSON.stringify(receipt) }] },
+      ? { protocolVersion: "2025-11-25", verified: true, profile: request.profile.profileSha256, directCall: true, serverSha256: "1".repeat(64) }
+      : { serverSha256: "1".repeat(64), isError: !passed, content: [{ type: "text", text: JSON.stringify(receipt) }] },
   };
   await withCatalog(async ({ store, origin, gateway, owner }) => {
     await gateway.createServer({ name: "Git", namespace: "developer", transport: "container", defaultPolicy: "approval",

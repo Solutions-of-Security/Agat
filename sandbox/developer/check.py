@@ -41,18 +41,29 @@ def main() -> None:
                       "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "-e", "AGAT_TOOL_INPUT_FILE=/dev/stdin",
                       "-e", "AGAT_MAX_OUTPUT_BYTES=1000000", "-i", name]
 
+            identities = {}
+
             def invoke(mode: str, tool: str, args: dict, failure: bool = False) -> dict:
                 payload = json.dumps({"mode": mode, "profile": "check", "tool": tools[tool],
-                                      "arguments": args, "timeoutSeconds": 25})
+                                      "arguments": args, "timeoutSeconds": 25,
+                                      **({"serverSha256": identities[tool]} if mode == "call" else {})})
                 result = json.loads(subprocess.check_output(docker, input=payload.encode(), timeout=35))
                 if mode == "catalog":
                     assert result["verified"] is True and result["protocolVersion"] == "2025-11-25"
                     assert result["directCall"] is True and result["profile"] == "check"
+                    identities[tool] = result["serverSha256"]
                     return result
+                assert result["serverSha256"] == identities[tool]
                 assert result["isError"] is failure
                 return json.loads(result["content"][0]["text"])
 
-            invoke("catalog", "inspect", {})
+            for tool in ("inspect", "diff", "verify"):
+                invoke("catalog", tool, {})
+            assert len(set(identities.values())) == 1 and len(identities["verify"]) == 64
+            mismatch = json.dumps({"mode": "call", "profile": "check", "tool": tools["inspect"],
+                                   "arguments": {"baseCommit": base, "path": "lib.py"}, "timeoutSeconds": 25,
+                                   "serverSha256": "0" * 64})
+            assert json.loads(subprocess.check_output(docker, input=mismatch.encode(), timeout=35)) == {"serverChanged": True}
             read = invoke("call", "inspect", {"baseCommit": base, "path": "lib.py"})
             assert read["text"] == original and read["sha256"] == sha(original)
             edit = {"path": "lib.py", "text": original.replace("a-b", "a+b"), "beforeSha256": read["sha256"]}

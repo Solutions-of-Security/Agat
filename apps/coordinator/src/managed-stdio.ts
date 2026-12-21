@@ -19,9 +19,16 @@ export function isManagedStdio(profile?: Pick<McpSandboxProfile, "command"> | nu
   return profile?.command?.[0] === ENTRY;
 }
 
-export function hasStdioProbe(profile: Pick<McpSandboxProfile, "profileSha256" | "tool">, tool: McpCatalogTool): boolean {
-  return tool.name === profile.tool.name && typeof tool.verifiedStdioProfile === "string" &&
-    /^[a-f0-9]{64}$/.test(tool.verifiedStdioProfile) && tool.verifiedStdioProfile === profile.profileSha256;
+function serverDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+export function hasStdioProbe(profile: Pick<McpSandboxProfile, "profileSha256" | "tool">,
+  tool: McpCatalogTool): tool is McpCatalogTool & { verifiedStdioServer: string; verifiedStdioRevision: string } {
+  return tool.name === profile.tool.name && serverDigest(tool.verifiedStdioProfile)
+    && tool.verifiedStdioProfile === profile.profileSha256 && serverDigest(tool.verifiedStdioServer)
+    && typeof tool.verifiedStdioRevision === "string"
+    && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(tool.verifiedStdioRevision);
 }
 
 function workspace(profile: McpSandboxProfile): boolean {
@@ -66,8 +73,9 @@ export function managedTools(servers: Array<Record<string, unknown>>) {
     if (!tool || (tool.policy !== "approval" && tool.policy !== "allow") || !hasStdioProbe(profile, tool)) continue;
     stdio = true;
     if (!workspace(profile)) continue;
-    const key = checkout(profile)?.key;
-    if (!key) continue;
+    const source = checkout(profile)?.key;
+    if (!source) continue;
+    const key = JSON.stringify([source, tool.verifiedStdioServer]);
     const names = sources.get(key) ?? new Set<string>();
     names.add(profile.tool.name);
     sources.set(key, names);
@@ -75,7 +83,11 @@ export function managedTools(servers: Array<Record<string, unknown>>) {
   return { stdio, workspace: [...sources.values()].some(names => ["inspect", "diff", "verify"].every(name => names.has(name))) };
 }
 
-type BridgeOperation = { mode: "catalog" } | { mode: "call"; args: Record<string, unknown> };
+export class StdioIdentityMismatch extends Error {
+  constructor() { super(isolatedCallText.identity); }
+}
+
+type BridgeOperation = { mode: "catalog" } | { mode: "call"; args: Record<string, unknown>; serverSha256: string };
 
 export async function executeBridge(
   sandbox: SandboxExecutor,
@@ -85,22 +97,33 @@ export async function executeBridge(
   assertAllowed: McpExecutionCheck,
   maxResponseBytes: number,
   onCleanup?: SandboxExecution["onCleanup"],
-): Promise<unknown> {
+): Promise<{ serverSha256: string; result: Record<string, unknown> | null }> {
   const state = sandbox.snapshot();
   if (!state.available || !state.networkPolicyEnforced) throw new Error(sandboxText.stdioUnavailable);
   assertAllowed("before-submit");
   const validate = validateBridge(profile, null);
   if (operation.mode === "call" && !validate(operation.args)) throw new Error(isolatedCallText.input);
+  if (operation.mode === "call" && !serverDigest(operation.serverSha256)) throw new Error(isolatedCallText.context);
   const result = await sandbox.execute({
     transport: "container", profile, callId, maxResponseBytes, credential: null, assertAllowed, onCleanup,
     arguments: {
       mode: operation.mode, profile: profile.profileSha256, tool: profile.tool,
-      timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args } : {}),
+      timeoutSeconds: profile.timeoutSeconds, ...(operation.mode === "call" ? { arguments: operation.args, serverSha256: operation.serverSha256 } : {}),
     },
   });
-  assertAllowed("submitted");
-  if (!result || typeof result !== "object") throw new Error(sandboxText.noReply);
-  const record = result as Record<string, unknown>;
+  const reply = result && typeof result === "object" ? result as Record<string, unknown> : null;
+  const changed = operation.mode === "call" && reply !== null &&
+    (reply.serverSha256 !== operation.serverSha256 || reply.serverChanged === true);
+  try {
+    assertAllowed("submitted");
+  } catch (error) {
+    // Cancellation can race with cleanup. Still notify the store of a
+    // verified negative response, without accepting data from that job.
+    if (!changed) throw error;
+  }
+  if (changed) throw new StdioIdentityMismatch();
+  if (!reply) throw new Error(sandboxText.noReply);
+  const { serverSha256, ...record } = reply;
   if (operation.mode === "catalog") {
     if (record.protocolVersion !== STDIO_PROTOCOL || record.profile !== profile.profileSha256 || record.verified !== true) {
       throw new Error(bridgeCatalogText.protocol);
@@ -108,7 +131,8 @@ export async function executeBridge(
     if (record.directCall !== true) {
       throw new Error(bridgeCatalogText.directCall);
     }
-    return result;
+    if (!serverDigest(serverSha256)) throw new Error(bridgeCatalogText.identity);
+    return { serverSha256, result: null };
   }
   if (typeof record.isError !== "boolean" || !Array.isArray(record.content) || record.content.length === 0 ||
       !record.content.every((item) => item?.type === "text" && typeof item.text === "string")) {
@@ -128,7 +152,8 @@ export async function executeBridge(
       throw new Error(isolatedCallText.receipt);
     }
   }
-  return result;
+  // Keep the transport binding outside the model-visible result and historical receipts.
+  return { serverSha256: operation.serverSha256, result: record };
 }
 
 // Only one text block can be checked against the pinned Git workspace.

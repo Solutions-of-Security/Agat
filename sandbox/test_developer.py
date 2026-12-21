@@ -21,7 +21,8 @@ from developer.prepare import profiles, snapshot
 class DirectToolTest(unittest.TestCase):
     def session(self, mode, changes):
         tool = {"name": "inspect", "inputSchema": {"type": "object"}}
-        envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {}}
+        envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {},
+                    "serverSha256": stdio_bridge.server_fingerprint("local", "1")}
         replies = [
             {"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
              "serverInfo": {"name": "local", "version": "1"}},
@@ -57,7 +58,8 @@ class DirectToolTest(unittest.TestCase):
 
 class StdioLifecycleTest(unittest.TestCase):
     tool = {"name": "sample", "inputSchema": {"type": "object"}}
-    envelope = {"mode": "call", "tool": tool, "arguments": {}, "timeoutSeconds": 5}
+    envelope = {"mode": "call", "tool": tool, "arguments": {}, "timeoutSeconds": 5,
+                "serverSha256": stdio_bridge.server_fingerprint("server", "1")}
     server = """
 import json, sys, time
 ids = {}
@@ -81,6 +83,28 @@ assert sys.stdin.read() == ""
 
     def invoke(self, source):
         return stdio_bridge.invoke([sys.executable, "-I", "-B", "-c", source], self.envelope, 8192, 3)
+
+    def test_darwin_termination_error_is_ignored_only_when_the_whole_group_is_gone(self):
+        stream = SimpleNamespace(close=lambda: None)
+        events = []
+        child = SimpleNamespace(pid=1234, stdin=stream, stdout=stream, wait=lambda timeout: events.append(("wait", timeout)))
+
+        def signal_group(pid, number):
+            events.append((pid, number))
+            if number:
+                raise PermissionError()
+            raise ProcessLookupError()
+
+        with patch.object(sys, "platform", "darwin"):
+            with patch.object(os, "killpg", side_effect=signal_group):
+                stdio_bridge.stop(child)
+                self.assertEqual(events, [(1234, signal.SIGKILL), ("wait", 0.2), (1234, 0), ("wait", 1)])
+            for state in [None, PermissionError()]:
+                with patch.object(os, "killpg", side_effect=[PermissionError(), state]), self.assertRaises(PermissionError):
+                    stdio_bridge.stop(child)
+        with patch.object(sys, "platform", "linux"), patch.object(os, "killpg", side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                stdio_bridge.stop(child)
 
     def test_only_clean_shutdown_completes_the_call(self):
         self.assertEqual(self.invoke(self.server)["content"][0]["text"], "result")
@@ -288,7 +312,8 @@ class StdioProtocolTest(unittest.TestCase):
         self.methods = []
         with patch.object(stdio_bridge, "exchange", side_effect=pending) as exchange:
             try:
-                return stdio_bridge.session(None, {**StdioLifecycleTest.envelope, "mode": mode, "profile": "f" * 64}, 8192)
+                return stdio_bridge.session(None, {**StdioLifecycleTest.envelope, "mode": mode, "profile": "f" * 64,
+                                                  "serverSha256": stdio_bridge.server_fingerprint("fixture", "1.0")}, 8192)
             finally:
                 self.methods = [call.args[1]["method"] for call in exchange.call_args_list]
 
@@ -389,13 +414,57 @@ Path(sys.argv[1]).touch()
             ]:
                 with self.subTest(after=after):
                     command = [sys.executable, "-I", "-B", "-c", server.replace(before, after)]
-                    with self.assertRaises(ValueError):
-                        stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
+                    if before == '"id": number':
+                        with self.assertRaises(ValueError):
+                            stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
+                    else:
+                        self.assertEqual(stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3),
+                                         {"serverChanged": True})
                     self.assertFalse(marker.exists())
             command = [sys.executable, "-I", "-B", "-c", server]
             reply = stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
             self.assertTrue(marker.exists())
             self.assertFalse(reply["isError"])
+
+    def test_server_name_and_version_must_still_match_before_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "called"
+            source = StdioLifecycleTest.server.replace(
+                'reply(3,', f'from pathlib import Path\nPath({str(marker)!r}).touch()\nreply(3,')
+            source = source.replace('receive(3, "tools/call")',
+                                    'try:\n    receive(3, "tools/call")\nexcept EOFError:\n    raise SystemExit(0)')
+            command = [sys.executable, "-I", "-B", "-c", source]
+            base = {**StdioLifecycleTest.envelope, "profile": "1" * 64}
+            probe = stdio_bridge.invoke(command, {**base, "mode": "catalog"}, 8192, 3)
+            self.assertEqual(probe["serverSha256"], base["serverSha256"])
+            self.assertNotIn("serverInfo", probe)
+            for key, value in [("name", "worker"), ("version", "next")]:
+                old = "server" if key == "name" else "1"
+                changed = source.replace(f'"{key}": "{old}"', f'"{key}": "{value}"')
+                with self.subTest(key=key):
+                    self.assertEqual(stdio_bridge.invoke([*command[:-1], changed], base, 8192, 3),
+                                     {"serverChanged": True})
+                self.assertFalse(marker.exists())
+            del base["serverSha256"]
+            self.assertEqual(stdio_bridge.invoke(command, base, 8192, 3), {"serverChanged": True})
+            self.assertFalse(marker.exists())
+            response = stdio_bridge.invoke(command, {**base, "serverSha256": probe["serverSha256"]}, 8192, 3)
+            self.assertEqual(response["serverSha256"], probe["serverSha256"])
+            self.assertTrue(marker.exists())
+
+    def test_changed_server_is_rejected_even_if_its_catalog_or_shutdown_is_broken(self):
+        server = StdioLifecycleTest.server
+        changed = server.replace('"version": "1"', '"version": "new"')
+        for source in [
+            changed.replace('"name": "sample"', '"name": "moved"'),
+            changed.split('receive(0,')[0] + 'time.sleep(10)\n',
+            changed.split('receive(0,')[0] + 'sys.exit(2)\n',
+            server.replace('"name": "sample"', '"name": "removed"'),
+        ]:
+            with self.subTest(source=source[-50:]):
+                command = [sys.executable, "-I", "-B", "-c", source]
+                self.assertEqual(stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 1),
+                                 {"serverChanged": True})
 
     def test_only_text_tool_result_is_exported(self):
         for change in [
@@ -407,7 +476,8 @@ Path(sys.argv[1]).touch()
                 self.session(response=change)
         self.assertEqual(self.session(hello={"capabilities": {"tools": {"listChanged": False}}},
                                       response={"_meta": {"debug": "internal"}, "isError": True}),
-                         {"content": [{"type": "text", "text": "OK"}], "isError": True})
+                         {"content": [{"type": "text", "text": "OK"}], "isError": True,
+                          "serverSha256": stdio_bridge.server_fingerprint("fixture", "1.0")})
 
 
 class GitWorkspaceTest(unittest.TestCase):
@@ -715,9 +785,14 @@ class GitWorkspaceTest(unittest.TestCase):
         (self.repo / "workspace.json").write_text(json.dumps(changed))
         for tool in workspace.catalog(self.manifest):
             for mode in ("catalog", "call"):
-                envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {"baseCommit": self.commit}}
-                with self.subTest(mode=mode, tool=tool["name"]), self.assertRaisesRegex(ValueError, "contract changed"):
-                    stdio_bridge.invoke(command, envelope, 65536, 5)
+                envelope = {"mode": mode, "profile": "a" * 64, "tool": tool, "arguments": {"baseCommit": self.commit},
+                            "serverSha256": stdio_bridge.server_fingerprint("agat.git-workspace", "1.3.0")}
+                with self.subTest(mode=mode, tool=tool["name"]):
+                    if mode == "call":
+                        self.assertEqual(stdio_bridge.invoke(command, envelope, 65536, 5), {"serverChanged": True})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "contract changed"):
+                            stdio_bridge.invoke(command, envelope, 65536, 5)
 
     def test_previous_catalog_for_the_same_snapshot_cannot_enable_the_new_profiles(self):
         current = workspace.catalog(self.manifest)
@@ -726,7 +801,8 @@ class GitWorkspaceTest(unittest.TestCase):
             del tool["inputSchema"]["$id"]
         for expected in current:
             for mode in ("catalog", "call"):
-                envelope = {"mode": mode, "profile": "a" * 64, "tool": expected, "arguments": {}}
+                envelope = {"mode": mode, "profile": "a" * 64, "tool": expected, "arguments": {},
+                            "serverSha256": stdio_bridge.server_fingerprint("agat.git-workspace", "1.2.0")}
                 replies = [{"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
                             "serverInfo": {"name": "agat.git-workspace", "version": "1.2.0"}},
                            None, {"tools": previous}]
@@ -743,8 +819,11 @@ class GitWorkspaceTest(unittest.TestCase):
         envelope = {"mode": "call", "tool": tool, "arguments": {"baseCommit": self.commit, "path": "lib.py"}}
         probe = stdio_bridge.invoke(command, {**envelope, "mode": "catalog", "profile": "a" * 64}, 65536, 3)
         self.assertEqual(probe, {"profile": "a" * 64, "protocolVersion": "2025-11-25",
-                                 "verified": True, "directCall": True})
+                                 "verified": True, "directCall": True,
+                                 "serverSha256": stdio_bridge.server_fingerprint("agat.git-workspace", "1.3.0")})
+        envelope["serverSha256"] = probe["serverSha256"]
         result = stdio_bridge.invoke(command, envelope, 65536, 3)
+        self.assertEqual(result["serverSha256"], probe["serverSha256"])
         receipt = json.loads(result["content"][0]["text"])
         self.assertEqual(receipt["text"], "value = 1\n")
         self.assertEqual(receipt["snapshot"], workspace.snapshot_manifest(self.manifest))
@@ -752,8 +831,7 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertNotEqual(extra.returncode, 0)
         self.assertEqual(extra.stdout, b"")
         tool["inputSchema"]["required"] = []
-        with self.assertRaisesRegex(ValueError, "changed"):
-            stdio_bridge.invoke(command, envelope, 65536, 3)
+        self.assertEqual(stdio_bridge.invoke(command, envelope, 65536, 3), {"serverChanged": True})
 
     def test_malformed_oversized_and_hung_startup(self):
         for code in ['print("invalid")', 'print("a" * 1000)', 'print(\'{"jsonrpc":"2.0","id":1,"id":1,"result":{}}\')',

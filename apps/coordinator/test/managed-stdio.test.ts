@@ -60,6 +60,7 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
   const store = new AgatStore(":memory:", { seedDemo: false, credentialsKey: "test-only" });
   t.after(() => store.close());
   const executions: SandboxExecution[] = [];
+  const identity = { probe: "1".repeat(64), response: "1".repeat(64) };
   const sandbox: SandboxExecutor = {
     snapshot: () => ({ enabled: true, available: true, reason: null, namespace: "isolated", wasiImage: "test",
       runtimeClass: "gvisor", networkPolicyEnforced: true }),
@@ -67,9 +68,11 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
       request.assertAllowed("before-submit");
       assert.equal(request.credential, null);
       if (request.arguments.mode === "catalog") return { protocolVersion: badHandshake ? "other" : "2025-11-25",
-        profile: request.profile.profileSha256, verified: true, ...(directCall && { directCall }) };
+        serverSha256: identity.probe, profile: request.profile.profileSha256, verified: true, ...(directCall && { directCall }) };
       executions.push(request);
-      return run ? run(request) : textResult(evidence);
+      const reply = run ? await run(request) : textResult(evidence);
+      if (request.profile.command[0] !== "/opt/agat/stdio-bridge") return reply;
+      return reply && typeof reply === "object" ? { ...reply, serverSha256: identity.response } : reply;
     },
   };
   const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "fixture", exporterEndpoint: "" });
@@ -83,7 +86,7 @@ function fixture(t: TestContext, run?: (request: SandboxExecution) => unknown, b
     assert.ok(job);
     return { nodeId, leaseId: job.leaseId, publicName: "dev_verify__verify", clientCallId: "verify-1", arguments: args };
   }
-  return { store, gateway, sandbox, executions, lease, telemetry };
+  return { store, gateway, sandbox, executions, lease, telemetry, identity };
 }
 
 test("managed stdio never registers secrets, egress or an unpinned command", () => {
@@ -333,7 +336,7 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
 
   const { gateway, store, lease, executions } = fixture(t);
   const id = String((await gateway.createServer(profile(), "default")).id);
-  const request = lease();
+  let request = lease();
   const allowed = () => store.resolveMcpLeaseTool(request.nodeId, request.leaseId, request.publicName);
   const connection = () => store.getMcpServerConnection(id)!;
   const connector = store.listMcpServers()[0]!.connector as Record<string, unknown>;
@@ -345,11 +348,15 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
   assert.equal(connector.cancelRunning, "request-stop");
   const fingerprint = connection().sandbox!.profileSha256;
   assert.equal(connection().catalog[0]?.verifiedStdioProfile, fingerprint);
-  const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;
-  for (const probe of [undefined, "legacy", "b".repeat(64)]) {
+  for (const [field, value] of [
+    ["verifiedStdioProfile", undefined], ["verifiedStdioProfile", "legacy"], ["verifiedStdioProfile", "b".repeat(64)],
+    ["verifiedStdioServer", undefined], ["verifiedStdioServer", "old"], ["verifiedStdioRevision", undefined],
+    ["verifiedStdioRevision", "wrong"],
+  ] as const) {
     assert.ok(allowed());
+    const row = store.db.prepare("SELECT catalog_json FROM mcp_servers WHERE id = ?").get(id)!;
     const entries = JSON.parse(String(row.catalog_json));
-    entries[0].verifiedStdioProfile = probe;
+    entries[0][field] = value;
     store.db.prepare("UPDATE mcp_servers SET catalog_json = ? WHERE id = ?").run(JSON.stringify(entries), id);
     assert.equal(allowed(), null);
     assert.deepEqual(connection().catalog, []);
@@ -361,9 +368,163 @@ test("managed STDIO requires a direct-call probe for the pinned profile before p
     await gateway.syncServer(id);
     assert.equal(connection().catalog[0]?.verifiedStdioProfile, fingerprint);
     assert.ok(store.listMcpServers()[0]?.lastSyncAt);
+    assert.equal(allowed(), null);
+    store.completeLease(request.nodeId, request.leaseId, "New probe");
+    request = lease();
     assert.ok(allowed());
   }
   assert.equal(executions.length, 0);
+});
+
+test("only a continuous probe of the same STDIO implementation preserves the pending approval", async t => {
+  for (const transition of ["same", "version", "rollback"]) {
+    const { gateway, store, lease, identity, executions } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const probe = () => store.getMcpServerConnection(id)!.catalog[0]!;
+    const first = probe();
+    assert.equal(first.verifiedStdioServer, identity.probe);
+    assert.ok(first.verifiedStdioRevision);
+    const request = lease();
+    const pending = await gateway.callLeaseTool(request);
+    assert.equal(pending.status, "waiting_approval");
+    if (transition !== "same") identity.probe = "2".repeat(64);
+    await gateway.syncServer(id);
+    if (transition === "rollback") {
+      assert.notEqual(probe().verifiedStdioRevision, first.verifiedStdioRevision);
+      identity.probe = "1".repeat(64);
+      await gateway.syncServer(id);
+    }
+    assert.equal(probe().verifiedStdioServer, identity.probe);
+    assert.equal(probe().verifiedStdioRevision === first.verifiedStdioRevision, transition === "same");
+    identity.response = identity.probe;
+    const decided = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    if (transition === "same") {
+      assert.equal(decided.status, "completed");
+      assert.equal(executions[0]?.arguments.serverSha256, identity.probe);
+      assert.deepEqual(decided.result, textResult(evidence));
+    } else {
+      assert.equal(decided.status, "rejected");
+      assert.equal(executions.length, 0);
+      assert.ok(store.listEvents().some(e => e.type === "mcp.call.profile_changed" && e.data?.callId === pending.callId));
+      store.completeLease(request.nodeId, request.leaseId, "Changed");
+      const next = await gateway.callLeaseTool(lease());
+      assert.equal(next.status, "waiting_approval");
+      assert.equal((await gateway.decideCall(next.callId, "approve", "default", "operator")).status, "completed");
+      assert.equal(executions[0]?.arguments.serverSha256, identity.probe);
+    }
+    assert.equal(executions.length, 1);
+  }
+});
+
+test("an old bridge cannot advertise a server and a different implementation cannot return a result", async t => {
+  const old = fixture(t);
+  old.identity.probe = "";
+  const unavailable = await old.gateway.createServer(profile(), "default");
+  assert.deepEqual(unavailable.tools, []);
+  assert.match(String(unavailable.lastError), /имя и версию/);
+  assert.equal(old.executions.length, 0);
+
+  for (const response of ["", "2".repeat(64)]) {
+    const { gateway, store, lease, identity, executions } = fixture(t);
+    await gateway.createServer(profile(), "default");
+    const request = lease();
+    const pending = await gateway.callLeaseTool(request);
+    identity.response = response;
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, "failed");
+    assert.equal(store.developerWorkspaceEvidence(pending.callId, "default"), null);
+    assert.ok(!JSON.stringify(result).includes("demo.py"));
+    assert.equal(gateway.getLeaseCall(request.nodeId, request.leaseId, pending.callId)?.status, "failed");
+    await assert.rejects(gateway.callLeaseTool(request), /не разрешён/);
+    assert.equal(executions.length, 1);
+  }
+});
+
+test("settlement checks the probe again after telemetry and before saving the result", async t => {
+  for (const changed of [false, true]) {
+    const { gateway, store, telemetry, lease, identity, executions } = fixture(t);
+    const id = String((await gateway.createServer(profile(), "default")).id);
+    const request = lease();
+    const pending = await gateway.callLeaseTool(request);
+    telemetry.withMcpRequest = async (_input, execute) => {
+      const value = await execute();
+      if (changed) {
+        identity.probe = "2".repeat(64);
+        await gateway.syncServer(id);
+        identity.probe = "1".repeat(64);
+      }
+      await gateway.syncServer(id);
+      return value;
+    };
+    const result = await gateway.decideCall(pending.callId, "approve", "default", "operator");
+    assert.equal(result.status, changed ? "failed" : "completed");
+    assert.equal(!!store.developerWorkspaceEvidence(pending.callId, "default"), !changed);
+    assert.equal(gateway.getLeaseCall(request.nodeId, request.leaseId, pending.callId)?.status, result.status);
+    if (changed) await assert.rejects(gateway.callLeaseTool(request), /не разрешён/);
+    else assert.equal((await gateway.callLeaseTool(request)).status, result.status);
+    assert.equal(executions.length, 1);
+  }
+});
+
+test("a late report can revoke only the checked generation in the original project", async t => {
+  const { gateway, store, identity, lease, executions } = fixture(t, () => ({ serverChanged: true }));
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const current = () => store.getMcpServerConnection(id)!.catalog[0]!;
+  const old = current().verifiedStdioRevision!;
+  assert.ok(old);
+  store.revokeStdioProbe(id, "other", old);
+  assert.equal(current().verifiedStdioRevision, old);
+  const pending = await gateway.callLeaseTool(lease());
+  assert.equal((await gateway.decideCall(pending.callId, "approve", "default", "operator")).status, "failed");
+  assert.equal(store.getMcpServerConnection(id)?.catalogFailed, true);
+  assert.equal(executions.length, 1);
+  await gateway.syncServer(id);
+  const renewed = current();
+  assert.equal(renewed.verifiedStdioServer, identity.probe);
+  assert.notEqual(renewed.verifiedStdioRevision, old);
+  store.revokeStdioProbe(id, "default", old);
+  assert.deepEqual(current(), renewed);
+  assert.equal(managedTools(gateway.listServers("default")).stdio, true);
+});
+
+test("an observed version change revokes the probe even if the call is cancelled during cleanup", async t => {
+  const { gateway, store, sandbox, lease } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const first = await gateway.callLeaseTool(request);
+  const second = await gateway.callLeaseTool({ ...request, clientCallId: "verify-2" });
+  const original = sandbox.execute;
+  let calls = 0;
+  sandbox.execute = async input => {
+    if (input.arguments.mode === "catalog") return original(input);
+    calls++;
+    input.assertAllowed("submitted");
+    gateway.cancelLeaseCall(request.nodeId, request.leaseId, first.callId);
+    return { serverChanged: true };
+  };
+  assert.equal((await gateway.decideCall(first.callId, "approve", "default", "operator")).status, "expired");
+  assert.equal(store.developerWorkspaceEvidence(first.callId, "default"), null);
+  assert.equal(store.getMcpServerConnection(id)?.catalogFailed, true);
+  await gateway.syncServer(id);
+  assert.equal((await gateway.decideCall(second.callId, "approve", "default", "operator")).status, "rejected");
+  assert.equal(calls, 1);
+});
+
+test("a live identity mismatch invalidates other approvals even after a refresh of the original version", async t => {
+  const { gateway, store, lease, identity, executions } = fixture(t);
+  const id = String((await gateway.createServer(profile(), "default")).id);
+  const request = lease();
+  const first = await gateway.callLeaseTool(request);
+  const second = await gateway.callLeaseTool({ ...request, clientCallId: "verify-2" });
+  assert.equal(second.status, "waiting_approval");
+  identity.response = "2".repeat(64);
+  assert.equal((await gateway.decideCall(first.callId, "approve", "default", "operator")).status, "failed");
+  assert.equal(store.getMcpServerConnection(id)?.catalogFailed, true);
+  assert.equal(managedTools(gateway.listServers("default")).stdio, false);
+  identity.response = identity.probe;
+  await gateway.syncServer(id);
+  assert.equal((await gateway.decideCall(second.callId, "approve", "default", "operator")).status, "rejected");
+  assert.equal(executions.length, 1);
 });
 
 test("a failed STDIO handshake remains blocking across edits until a successful probe", async t => {
@@ -382,7 +543,10 @@ test("a failed STDIO handshake remains blocking across edits until a successful 
   }
   sandbox.execute = execute;
   await gateway.syncServer(id);
-  assert.ok(allowed());
+  assert.equal(allowed(), null);
+  store.completeLease(request.nodeId, request.leaseId, "New probe");
+  const next = lease();
+  assert.ok(store.resolveMcpLeaseTool(next.nodeId, next.leaseId, next.publicName));
 });
 
 test("an old STDIO profile cannot promote a truncated description even with an empty catalog", async t => {
@@ -929,6 +1093,7 @@ test("Git readiness cannot combine probes for different checkouts or edit schema
   const probe = (match.tools as Record<string, unknown>[])[0]!;
   for (const invalid of [
     { tools: [{ ...probe, verifiedStdioProfile: "0".repeat(64) }] },
+    { tools: [{ ...probe, verifiedStdioServer: "2".repeat(64) }] },
     { tools: [] }, { requiresToolReview: true }, { enabled: false }, { lastError: "offline" },
   ]) assert.deepEqual(managedTools(servers.map(row => row === match ? { ...row, ...invalid } : row)), unavailable);
   gateway.setToolPolicy(String(settings.id), "verify", "deny", "default");

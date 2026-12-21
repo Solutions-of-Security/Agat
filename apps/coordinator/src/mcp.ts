@@ -8,7 +8,7 @@ import { requireMcpHttpArguments } from "./mcp-http-arguments.js";
 import { TransferPolicyError } from "./project-transfer-policy.js";
 import { globMatches } from "./mcp-policy.js";
 import { ApprovalConflict } from "./approval-decisions.js";
-import { executeBridge, hasStdioProbe, isManagedStdio, STDIO_PROTOCOL, validateBridge } from "./managed-stdio.js";
+import { executeBridge, hasStdioProbe, isManagedStdio, STDIO_PROTOCOL, StdioIdentityMismatch, validateBridge } from "./managed-stdio.js";
 
 import {
   Client,
@@ -198,6 +198,7 @@ export interface McpGatewayStore {
   getMcpServerConnection(id: string, projectId?: string): McpServerConnection | null;
   saveMcpCatalog(id: string, tools: McpCatalogTool[], ttlMs: number, cacheScope: string, expected?: McpServerConnection): void;
   saveMcpCatalogError(id: string, message: string, expected?: McpServerConnection): void;
+  revokeStdioProbe(id: string, project: string, revision: string): void;
   recordMcpCatalogCleanup?(probe: McpCatalogCleanup, report: SandboxCleanup): void;
   beginMcpToolCall(input: McpCallRequest & {
     approvalTtlSeconds: number;
@@ -656,12 +657,18 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
       if (server.sandbox && isManagedStdio(server.sandbox)) {
         if (!this.sandbox || !assertAllowed) throw new Error(bridgeCatalogText.probe);
         if (server.credentialId || server.credential) throw new Error(bridgeCatalogText.credentials);
-        await executeBridge(this.sandbox, server.sandbox, probe?.id ?? randomUUID(), { mode: "catalog" },
-          assertAllowed, this.options.maxResponseBytes, probe?.onCleanup);
+        const { serverSha256 } = await executeBridge(this.sandbox, server.sandbox, probe?.id ?? randomUUID(),
+          { mode: "catalog" }, assertAllowed, this.options.maxResponseBytes, probe?.onCleanup);
+        // An unchanged refresh preserves existing grants. A version change
+        // followed by a rollback must never restore a previously issued one.
+        const last = server.catalog[0];
+        const revision = !server.catalogFailed && last && hasStdioProbe(server.sandbox, last)
+          && last.verifiedStdioServer === serverSha256 ? last.verifiedStdioRevision : randomUUID();
         return {
           tools: [{
             ...sandboxCatalogTool(server.sandbox, publicMcpToolName(server.namespace, server.sandbox.tool.name)),
-            verifiedStdioProfile: server.sandbox.profileSha256,
+            verifiedStdioProfile: server.sandbox.profileSha256, verifiedStdioServer: serverSha256,
+            verifiedStdioRevision: revision,
           }],
           ttlMs: 86_400_000, cacheScope: "private",
         };
@@ -697,8 +704,10 @@ export class SdkMcpUpstreamClient implements McpUpstreamClient {
         if (!assertAllowed || server.credential || server.credentialId || !hasStdioProbe(server.sandbox, tool)) {
           throw new Error(isolatedCallText.context);
         }
-        return executeBridge(this.sandbox, server.sandbox, callId, { mode: "call", args: argumentsValue },
-          assertAllowed, this.options.maxResponseBytes, onCleanup) as Promise<CallToolResult>;
+        const { result } = await executeBridge(this.sandbox, server.sandbox, callId,
+          { mode: "call", args: argumentsValue, serverSha256: tool.verifiedStdioServer },
+          assertAllowed, this.options.maxResponseBytes, onCleanup);
+        return result as CallToolResult;
       }
       return this.sandbox.execute({
         callId,
@@ -966,6 +975,9 @@ export class McpGateway {
           if (isolated) check("submitted");
           return response;
         } catch (error) {
+          if (error instanceof StdioIdentityMismatch && execution.tool.verifiedStdioRevision) {
+            this.store.revokeStdioProbe(execution.server.id, execution.projectId, execution.tool.verifiedStdioRevision);
+          }
           // Never pass a remote exception name, cause or stack into telemetry.
           if (blockedBeforeSubmit && !submitted) throw new Error(isolatedCallText.before);
           const detail = adapterMessage(error);
