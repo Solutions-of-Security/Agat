@@ -6031,18 +6031,29 @@ export class AgatStore {
   setMcpEmergencyDeny(enabled: boolean, reasonValue: string, actor: McpDecisionActor): McpPolicySnapshot["emergencyDeny"] {
     const reason = typeof reasonValue === "string" ? reasonValue.trim().slice(0, 500) : "";
     if (!reason) throw new Error("Причина изменения emergency deny обязательна");
-    const timestamp = nowIso();
     return this.transaction(() => {
       this.lockMcpEmergency("write");
+      if (enabled && this.db.dialect === "postgresql") {
+        // The event FK will need KEY SHARE on the stage. Take it before
+        // changing calls, in the same order as voting and lease completion.
+        // No new pending calls can appear while the switch is exclusive.
+        this.db.prepare(`SELECT count(*) FROM (
+          SELECT id FROM stages WHERE id IN (
+            SELECT stage_id FROM mcp_tool_calls WHERE status = 'waiting_approval'
+          ) ORDER BY id FOR KEY SHARE
+        ) pending_stages`).get();
+      }
+      const timestamp = nowIso();
+      // A vote may have committed while this UPDATE waited on its row.
+      // Count and audit only the calls that this operation actually rejected.
       const pending = enabled
-        ? this.db.prepare("SELECT id, run_id, stage_id, node_id, public_name FROM mcp_tool_calls WHERE status = 'waiting_approval'")
-          .all() as Row[]
+        ? this.db.prepare(`
+          UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
+          WHERE status = 'waiting_approval'
+          RETURNING id, run_id, stage_id, node_id, public_name
+        `).all(`Emergency deny: ${reason}`, timestamp, timestamp) as Row[]
         : [];
       for (const call of pending) {
-        this.db.prepare(`
-          UPDATE mcp_tool_calls SET status = 'rejected', error = ?, completed_at = ?, updated_at = ?
-          WHERE id = ? AND status = 'waiting_approval'
-        `).run(`Emergency deny: ${reason}`, timestamp, timestamp, String(call.id));
         this.addEvent(
           String(call.run_id),
           String(call.stage_id),
@@ -6072,7 +6083,7 @@ export class AgatStore {
         pendingCallsDenied: pending.length,
       });
       return this.getMcpEmergencyDenyState();
-    });
+    }, "read_committed");
   }
 
   listMcpServers(projectId = "default"): Array<Record<string, unknown>> {
@@ -6855,6 +6866,9 @@ export class AgatStore {
     executionTtlSeconds: number;
   }): McpApprovalResult | null {
     return this.guardedWrite(() => {
+      // Read the policy and publish a new call on the same side of a global
+      // switch. A writer waiting on this claim must see it after commit.
+      this.lockMcpEmergency("read");
       // Serialize retries for this lease across replicas. The lock is released
       // before contacting the tool. Only the transaction inserting a call can claim it.
       const stage = this.activeMcpStage(input.nodeId, input.leaseId, true);

@@ -3777,6 +3777,130 @@ describe("PostgreSQL Fleet/HA integration", { skip: !migrationUrl || !systemUrl 
     }
   });
 
+  for (const phase of ["request", "rejection", "switch-first"] as const) {
+    const timing = phase === "switch-first" ? "before a competing rejection" : "with an in-flight " + phase;
+    it(`serializes an MCP emergency switch ${timing} on another replica`, async () => {
+      const project = "pause-" + randomUUID().slice(0, 8), token = randomUUID();
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-pause-"));
+      const owner = new AgatStore(":postgresql:", { ...storeOptions(project, dir), credentialsKey: token });
+      const children: Array<Awaited<ReturnType<typeof startCoordinatorProcess>>> = [];
+      const locker = new pg.Client({ connectionString: systemUrl, statement_timeout: 10_000 });
+      const requests: Promise<Response>[] = [];
+      const cleanup: Array<() => void> = [];
+      try {
+        await locker.connect();
+        assert.equal(owner.getMcpEmergencyDenyState().enabled, false);
+        assert.equal(owner.db.prepare("SELECT id FROM mcp_tool_calls WHERE status = 'waiting_approval' LIMIT 1").get(), undefined);
+        owner.createProject({ id: project, name: project, homeRegion: cellRegion, residencyDomain: cellResidencyDomain });
+        for (const suffix of ["call", "switch"]) {
+          children.push(await startCoordinatorProcess(coordinatorProcessEnvironment(project + "-" + suffix, dir, {
+            AGAT_ADMIN_TOKEN: token, AGAT_CREDENTIALS_KEY: token, AGAT_MCP_ENABLED: "true", AGAT_MCP_REFRESH_SECONDS: "300",
+          })));
+        }
+        const server = owner.createMcpServer({ name: project, namespace: "pause",
+          endpoint: "https://fixture.invalid/mcp", defaultPolicy: "approval" }, project);
+        cleanup.push(() => owner.updateMcpServer(String(server.id), { enabled: false }, project));
+        owner.saveMcpCatalog(String(server.id), normalizeCatalogTools("pause", [
+          { name: "check", inputSchema: { type: "object" } },
+        ]), 600_000, "private");
+        const agent = owner.createAgent({ name: project, role: "Test", systemPrompt: "Fixture", model: project }, project);
+        const worker = owner.registerNode({ enrollmentToken: "test", name: project, platform: "test", models: [project],
+          maxConcurrency: 1, region: cellRegion, residencyDomain: cellResidencyDomain });
+        cleanup.push(() => owner.db.prepare("UPDATE nodes SET status = 'offline' WHERE id = ?").run(worker.id));
+        const run = owner.createRun({ name: project, input: "Synthetic", agentIds: [String(agent.id)], approvalRequired: false }, project);
+        cleanup.push(() => owner.cancelRun(run.id, project));
+        const lease = owner.leaseNext(worker.id)!;
+        assert.equal(lease.run.id, run.id);
+        const call = { publicName: "pause__check", clientCallId: randomUUID(), arguments: {} };
+        const admin = { "content-type": "application/json", "x-agat-admin-token": token, "x-agat-project-id": project };
+        const base = `http://127.0.0.1:${children[0]!.port}/api/v1`;
+        const ask = () => fetch(base + "/leases/" + lease.leaseId + "/mcp/tools/call", {
+          method: "POST", signal: AbortSignal.timeout(15_000), body: JSON.stringify(call),
+          headers: { "content-type": "application/json", authorization: "Bearer " + worker.token },
+        });
+        const waiting = async (suffix: string) => {
+          await locker.query("SELECT pg_stat_clear_snapshot()");
+          const result = await locker.query(`WITH RECURSIVE chain(pid) AS (
+            SELECT pg_backend_pid()
+            UNION
+            SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid))
+          )
+          SELECT 1 FROM pg_stat_activity JOIN chain USING (pid) WHERE application_name LIKE $1`,
+          ["agat-" + project + "-" + suffix + "-%"]);
+          return !!result.rowCount;
+        };
+        const deny = () => fetch(`http://127.0.0.1:${children[1]!.port}/api/v1/mcp/emergency-deny`, {
+          method: "PUT", headers: admin, signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({ enabled: true, reason: project }),
+        });
+        const reject = (id: string) => fetch(base + "/mcp/tool-calls/" + id + "/decision", {
+          method: "POST", headers: admin, signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({ decision: "reject", reason: "Operator" }),
+        });
+        const switchFirst = phase === "switch-first";
+        let next = deny;
+        let pendingId: string | undefined;
+        await locker.query("BEGIN");
+        if (phase === "request") {
+          // Pause the claim after the policy read, before the first insert.
+          await locker.query("SELECT id FROM mcp_servers WHERE id = $1 FOR UPDATE", [server.id]);
+          requests.push(ask());
+        } else {
+          const response = await ask();
+          assert.equal(response.status, 202);
+          const pending = await response.json();
+          assert.equal(pending.status, "waiting_approval");
+          pendingId = pending.callId;
+          if (switchFirst) {
+            // Pause the switch with the call locked, before the event checks its foreign keys.
+            await locker.query("LOCK TABLE events IN SHARE MODE");
+            requests.push(deny());
+            next = () => reject(pending.callId);
+          } else {
+            // Pause the operator after locking the pending row, before the vote commits.
+            await locker.query("LOCK TABLE mcp_tool_call_approvals IN SHARE MODE");
+            requests.push(reject(pending.callId));
+          }
+        }
+        await eventually(() => waiting(switchFirst ? "switch" : "call"), "First handler did not reach the barrier");
+        let completed = false;
+        requests.push(next().then(response => { completed = true; return response; }));
+        await eventually(async () => completed || await waiting(switchFirst ? "call" : "switch"),
+          "Second handler did not reach the competing request");
+        await locker.query("COMMIT");
+        const [operation, change] = await Promise.all(switchFirst ? [requests[1]!, requests[0]!] : [requests[0]!, requests[1]!]);
+        if (change.status !== 200) assert.fail(`Emergency switch returned ${change.status}: ${await change.text()}`);
+        const expected = phase === "request" ? 202 : switchFirst ? 409 : 200;
+        if (operation.status !== expected) assert.fail(`MCP ${phase} returned ${operation.status}: ${await operation.text()}`);
+        const outcome = await operation.json();
+        const id = pendingId ?? outcome.callId;
+        const state = await change.json();
+        assert.equal(state.enabled, true);
+        assert.equal(owner.getMcpToolCallForLease(worker.id, lease.leaseId, id)?.status, "rejected");
+        assert.equal(state.pendingCallsDenied, phase === "rejection" ? 0 : 1);
+        const events = owner.db.prepare(`SELECT type, data_json FROM events WHERE project_id = ? AND run_id = ?
+          AND type IN ('mcp.approval.rejected', 'mcp.call.emergency_denied')`).all(project, run.id);
+        assert.deepEqual(events.map(event => [event.type, JSON.parse(String(event.data_json)).callId]),
+          [[phase === "rejection" ? "mcp.approval.rejected" : "mcp.call.emergency_denied", id]]);
+      } finally {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end();
+        await Promise.allSettled(requests);
+        await Promise.all(children.map(child => child.stop()));
+        try {
+          const current = owner.getMcpEmergencyDenyState();
+          if (current.enabled && current.reason === project) {
+            owner.setMcpEmergencyDeny(false, "Fixture complete", { subject: "test", display: "Test" });
+          }
+          for (const release of cleanup.reverse()) release();
+        } finally {
+          owner.close();
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    });
+  }
+
   it("settles detached MCP work on SIGTERM before a restarted coordinator returns the same receipt", async () => {
     const project = "drain-" + randomUUID().slice(0, 8), key = randomUUID();
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "agat-pg-drain-mcp-"));
