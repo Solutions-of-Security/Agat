@@ -72,7 +72,8 @@ test("independent source extraction and real gateway results agree with every an
       for (const patch of [{ sources: [hits[0]!.id] }, { value: value + 1 }, { result: result + 1 }, { extra: true }]) {
         assert.equal(checkContextAnswer(ref, name, observed, JSON.stringify({ ...answer, ...patch })), "inexact");
       }
-      for (const other of [json.slice(1), json.replace("{", '{"ref":"R01",'), json.replace(',"sources"', '.0,"sources"')]) {
+      const duplicateRef = '{"ref":"R01",' + json.slice(1);
+      for (const other of [json.slice(1), duplicateRef, json.replace(',"sources"', '.0,"sources"')]) {
         assert.equal(checkContextAnswer(ref, name, observed, other), "invalid_json");
       }
       assert.equal(checkContextAnswer(ref, name, observed, " ".repeat(4096) + json), "oversized");

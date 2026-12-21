@@ -78,6 +78,10 @@ jobs:
           done
 
   browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -93,15 +97,16 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run build --workspace @agat/coordinator && npm run build --workspace @agat/web
       - name: Clean SQLite startup and first run on desktop and mobile
-        run: npm run test:browser
+        run: npm run test:browser -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
       - name: Report pack install, update, rollback and document report on desktop and mobile
+        if: matrix.shard == 1
         env:
           AGAT_PACK_UI_SCREENSHOTS: ${{ runner.temp }}/agat-pack-ui-evidence
         run: npm run test:process-pack:ui
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: browser-smoke
+          name: browser-smoke-${{ matrix.shard }}
           path: |
             playwright-report/
             test-results/
