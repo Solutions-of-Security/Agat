@@ -18,6 +18,25 @@ function parse(body: string) {
   catch { throw new Error("Expected JSON from lite installation"); }
 }
 
+export async function readModelMarker(request: IncomingMessage, model: string, markers: readonly string[], prefix = "") {
+  if (request.method !== "POST" || request.url !== "/v1/chat/completions") throw Error("Unexpected fixture request");
+  let raw = "";
+  request.setEncoding("utf8");
+  for await (const chunk of request) {
+    if (Buffer.byteLength(raw) + Buffer.byteLength(chunk) > 65536) throw Error("Unexpected model input size");
+    raw += chunk;
+  }
+  const body = parse(raw);
+  if (body.model !== model || !Array.isArray(body.messages)) throw Error("Unexpected model request");
+  const messages = JSON.stringify(body.messages);
+  const matches = markers.filter(value => messages.includes(prefix + value));
+  if (matches.length !== 1 || !body.messages.some((item: { role: string; content: string }) =>
+    item?.role === "user" && typeof item.content === "string" && item.content.includes(prefix + matches[0]))) {
+    throw Error("Expected one user task marker");
+  }
+  return matches[0]!;
+}
+
 export async function listen(server: Server) {
   server.listen(0, host);
   await once(server, "listening");
@@ -70,7 +89,7 @@ export function loopbackClient(port: number) {
   };
 }
 
-export async function installLite(lifetimeMs = 180000) {
+export async function installLite(lifetimeMs = 180000, privateMarkers: readonly string[] = []) {
   assert.ok(!process.env.NODE_DEBUG, "Run without Node debug logging of child process options");
   const reservation = createServer();
   const port = await listen(reservation);
@@ -81,7 +100,7 @@ export async function installLite(lifetimeMs = 180000) {
     NO_PROXY: "*", no_proxy: "*", PYTHONNOUSERSITE: "1" };
   const enrollment = randomUUID();
   const key = randomUUID();
-  const secrets = [enrollment, key, "synthetic-model-key"];
+  const secrets = [enrollment, key, "synthetic-model-key", ...privateMarkers];
   const config = {
     ...base, AGAT_DEPLOYMENT_PROFILE: "lite", AGAT_AUTH_MODE: "local", AGAT_LOCAL_AUTH_ORIGIN: origin,
     AGAT_HOST: host, AGAT_PORT: String(port), AGAT_ALLOWED_ORIGINS: origin,
@@ -161,9 +180,12 @@ export async function installLite(lifetimeMs = 180000) {
     return parse(result.stdout);
   }
   const request = loopbackClient(port);
-  async function login(token: string, project = "default") {
-    const response = await request("/api/v1/auth/local/login", { method: "POST",
+  function submitLogin(token: string) {
+    return request("/api/v1/auth/local/login", { method: "POST",
       headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ token: remember(token) }) });
+  }
+  async function login(token: string, project = "default") {
+    const response = await submitLogin(token);
     assert.equal(response.status, 200, "Local login");
     const [cookie] = response.cookies;
     assert.ok(cookie && cookie.includes("HttpOnly"));
@@ -177,7 +199,7 @@ export async function installLite(lifetimeMs = 180000) {
         method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
       });
       assert.equal(result.status, status, path);
-      return result.json();
+      return status === 204 ? undefined : result.json();
     };
   }
   async function operator(admin: Awaited<ReturnType<typeof login>>, project: string, model: string, systemPrompt: string) {
@@ -198,13 +220,18 @@ export async function installLite(lifetimeMs = 180000) {
     assert.equal(me.identitySource, "local-session");
     assert.equal(me.authenticationMode, "local");
     assert.deepEqual((await user("/projects")).projects.map((p: { id: string }) => p.id), [project]);
-    return { user, agentId: String(agent.id), subject: String(principal.subject),
+    return { user, agentId: String(agent.id), subject: String(principal.subject), credentialId: String(key.credential.id),
+      async expectRevoked() {
+        const response = await submitLogin(key.token);
+        assert.equal(response.status, 401);
+        assert.equal(response.cookies.length, 0);
+      },
       readRun: (id: string) => getRun(id, project, key.token) };
   }
   async function dispose() {
     try {
       await stop();
-      assert.ok(logs.every(log => secrets.every(value => !log.includes(value))), "Credential in child process log");
+      assert.ok(logs.every(log => secrets.every(value => !log.includes(value))), "Credential or private marker in child process log");
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   }
   return { bootstrap, start, stop, request, login, worker, operator, dispose };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { close, installLite, listen } from "./lite-install-fixture.js";
+import { close, installLite, listen, readModelMarker } from "./lite-install-fixture.js";
 
 const enabled = process.env.AGAT_TEST_LITE_INSTALL === "1";
 const model = "lite-fixture";
@@ -11,21 +11,11 @@ test("built lite installation returns the first Python worker results to two loc
   const calls: string[] = [];
   const upstream = createServer(async (request, response) => {
     try {
-      if (request.method !== "POST" || request.url !== "/v1/chat/completions") throw Error();
-      let raw = "";
-      for await (const chunk of request) {
-        if (raw.length + chunk.length > 65536) throw Error();
-        raw += chunk;
-      }
-      const body = JSON.parse(raw);
-      const inputs = projects.filter(project => JSON.stringify(body.messages).includes(`input-${project}`));
-      if (body.model !== model || inputs.length !== 1 || !Array.isArray(body.messages)
-        || !body.messages.some((item: { role: string; content: string }) =>
-          item.role === "user" && typeof item.content === "string" && item.content.includes("input-" + inputs[0]))) throw Error();
-      calls.push(inputs[0]!);
+      const project = await readModelMarker(request, model, projects, "input-");
+      calls.push(project);
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ model, choices: [{ finish_reason: "stop",
-        message: { role: "assistant", content: `answer-${inputs[0]}` } }],
+        message: { role: "assistant", content: `answer-${project}` } }],
         usage: { prompt_tokens: 16, completion_tokens: 4, total_tokens: 20 } }));
     } catch {
       calls.push("unexpected");
