@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
 import { AgatStore, POSTGRES_SCHEMA_VERSION } from "../src/database.js";
+import { projectEventQuery } from "../src/project-events.js";
 import type { AgentRuntime, AgentRuntimeProfile, ProcessGraph } from "../src/types.js";
 
 const stores: AgatStore[] = [];
@@ -330,6 +331,180 @@ describe("scheduler", () => {
     assert.equal(store.getRun(run.id)?.status, "completed");
   });
 
+  it("restores event indexes and merges both streams in id order after reopening SQLite", () => {
+    const directory = fs.mkdtempSync("/tmp/agat-event-stream-");
+    temporaryDirectories.push(directory);
+    const file = directory + "/state.db";
+    const original = new AgatStore(file, { seedDemo: false });
+    const shared: number[] = [], named: number[] = [], local: number[] = [];
+    let cursor: number;
+    try {
+      original.createProject({ id: "global", name: "Team" });
+      const record = (projectId?: string) =>
+        original.recordPlatformEvent("fixture.merge", "notice", projectId ? { projectId } : null).id;
+      cursor = record();
+      original.atomic(() => {
+        for (let i = 0; i < 105; i++) {
+          shared.push(record());
+          named.push(record("global"));
+          if (i % 3 === 0) local.push(record("default"));
+        }
+      });
+      original.db.exec("DROP INDEX idx_events_project_stream; DROP INDEX idx_events_shared_stream");
+    } finally { original.close(); }
+    for (let pass = 0; pass < 2; pass++) {
+      const reader = new AgatStore(file, { seedDemo: false });
+      try {
+        for (const project of ["default", "global"]) {
+          const expected = shared.concat(project === "default" ? local : named).sort((a, b) => a - b);
+          const actual: number[] = [];
+          let after = cursor;
+          while (actual.length < expected.length) {
+            const page = reader.listEvents(after, 17, project).map(event => event.id);
+            assert.deepEqual(page, expected.slice(actual.length, actual.length + 17));
+            actual.push(...page);
+            after = page.at(-1)!;
+          }
+          assert.deepEqual(reader.listEvents(after, 17, project), []);
+          const overview = reader.getOverview(project).events as ReturnType<typeof reader.listEvents>;
+          assert.deepEqual(overview.map(event => event.id), expected.slice(-80));
+        }
+        for (const page of [undefined, { afterId: cursor, limit: 17 }]) {
+          const { sql, params } = projectEventQuery(false, "default", page);
+          const plan = reader.db.prepare("EXPLAIN QUERY PLAN " + sql).all(...params).map(row => row.detail).join("\n");
+          assert.match(plan, /idx_events_project_stream/, plan);
+          assert.match(plan, /idx_events_shared_stream/, plan);
+          assert.doesNotMatch(plan, /TEMP B-TREE FOR ORDER BY/, plan);
+        }
+      } finally { reader.close(); }
+    }
+  });
+
+  it("keeps project metadata separate from shared notices even for a project named global", () => {
+    const store = createStore();
+    const cursor = Number(store.db.prepare("SELECT coalesce(MAX(id), 0) AS id FROM events").get()!.id);
+    const project = "global";
+    store.createProject({ id: project, name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, project);
+    store.createProcess({ name: "Team process", graph: linearProcessGraph(String(agent.id)) }, project);
+    const credential = store.createCredential({ name: "Team credential", type: "api_key", data: { apiKey: "fixture" } }, project);
+    assert.ok(store.deleteCredential(String(credential.id), project));
+    const record = store.db.prepare(`INSERT INTO events (project_id,type,level,message,data_json,created_at)
+      VALUES ('global','fixture.scope','info',?,?,?)`);
+    const at = new Date().toISOString();
+    for (const text of ['{"projectId":null}', '{"processId":"old"}', '{"credentialId":"removed"}',
+      '{"ag\\u0065ntId":"hidden"}', '{"projectId":"global","projectId":null}', '[]', '{']) {
+      record.run("local", text, at);
+    }
+    record.run("foreign", JSON.stringify({ projectId: "default" }), at);
+    record.run("legacy", JSON.stringify({ agentId: agent.id }), at);
+    record.run("gone", JSON.stringify({ credentialId: credential.id }), at);
+    record.run("duplicate", '{"projectId":"default","projectId":"global"}', at);
+    record.run("nested duplicate", '{"projectId":"global","extra":{"key":1,"key":2}}', at);
+    record.run("non-string", '{"projectId":["global"]}', at);
+    const first = store.recordPlatformEvent("system.ready", "shared", { identityActor: { credentialId: "actor" } });
+    const second = store.recordPlatformEvent("system.status", "shared");
+    const projectEvents = store.listEvents(cursor, 200, project).map(event => event.type);
+    for (const type of ["project.created", "agent.created", "process.created", "credential.created"]) {
+      assert.ok(projectEvents.includes(type), type);
+    }
+    const own = store.listEvents(cursor, 200, project);
+    assert.deepEqual(own.filter(e => e.type === "fixture.scope").map(e => e.message), ["legacy"]);
+    assert.equal(own.find(e => e.type === "credential.created")?.data?.projectId, project);
+    assert.ok(own.some(e => e.id === first.id));
+    for (const events of [store.listEvents(cursor), store.getOverview().events as ReturnType<typeof store.listEvents>]) {
+      assert.deepEqual(events.filter(e => e.id > cursor).map(e => e.id), [first.id, second.id]);
+    }
+    assert.deepEqual(store.listEvents(cursor, 1).map(e => e.id), [first.id]);
+    assert.deepEqual(store.listEvents(first.id, 1).map(e => e.id), [second.id]);
+  });
+
+  it("requires the original run and stage for a global dead-letter action", () => {
+    const store = createStore();
+    const project = "global";
+    store.createProject({ id: project, name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, project);
+    const run = () => {
+      const { id } = store.createRun({name: project, input: "fixture", approvalRequired: true, agentIds: [String(agent.id)]}, project);
+      return { id, stage: String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(id)!.id) };
+    };
+    const source = run(), other = run();
+    const row = store.db.prepare(`INSERT INTO events (type,level,message,project_id,run_id,stage_id,created_at)
+      VALUES ('fixture.source','info','example','global',?,?,?) RETURNING id`)
+      .get(source.id, source.stage, new Date().toISOString())!;
+    const eventId = Number(row.id);
+    const action = store.recordPlatformEvent("siem.dead_letter.resolved", "fixture", { projectId: project, eventId });
+    const visible = () => store.listEvents(eventId, 20, project).some(e => e.id === action.id);
+    assert.equal(visible(), true);
+    store.db.prepare("UPDATE events SET stage_id = ? WHERE id = ?").run(other.stage, eventId);
+    assert.equal(visible(), false);
+    store.db.prepare("DELETE FROM events WHERE id = ?").run(eventId);
+    assert.equal(visible(), false);
+  });
+
+  it("keeps run history with its project and stage before applying limits or advancing the stream", () => {
+    const store = createStore();
+    store.createProject({ id: "global", name: "Team" });
+    const agent = store.createAgent({ name: "Team", role: "Test", systemPrompt: "Fixture", model: "test-model" }, "global");
+    const other = store.createRun({ name: "Other", input: "Other", agentIds: [String(agent.id)], approvalRequired: false }, "global");
+    const own = store.createRun({ name: "Own", input: "Own", agentIds: ["collector"], approvalRequired: false });
+    const stage = (id: string) => String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(id)!.id);
+    const timestamp = new Date().toISOString();
+    const insert = store.db.prepare(`INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      VALUES (?, ?, ?, 'fixture.run', 'info', ?, ?)`);
+    const cursor = Number(store.db.prepare("SELECT MAX(id) n FROM events").get()!.n);
+    insert.run("default", other.id, stage(other.id), "wrong project", timestamp);
+    insert.run("global", own.id, stage(own.id), "wrong scope", timestamp);
+    insert.run("default", null, stage(other.id), "missing run", timestamp);
+    insert.run("global", null, stage(other.id), "not a notice", timestamp);
+    // If these rows count towards a page, both the first stream item and
+    // the tail of the 10,000-event trace can be lost.
+    store.db.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 10001)
+      INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      SELECT 'default', ?, ?, 'fixture.run', 'info', 'wrong stage', ? FROM seq`).run(own.id, stage(other.id), timestamp);
+    insert.run("global", other.id, stage(other.id), "team", timestamp);
+    insert.run("default", own.id, stage(own.id), "own", timestamp);
+    for (const [project, run, message, hidden] of [
+      ["global", other, "team", own], ["default", own, "own", other],
+    ] as const) {
+      const trace = store.getRunTrace(run.id, project)!;
+      assert.equal(trace.truncated, false);
+      assert.equal(store.getRunTrace(hidden.id, project), null);
+      const first = store.listEvents(cursor, 1, project);
+      assert.equal(first[0]?.message, message);
+      assert.deepEqual(store.listEvents(first[0]!.id, 1, project), []);
+      for (const events of [trace.events, store.getOverview(project).events, store.listEvents(0, 200, project)]) {
+        const items = events as ReturnType<typeof store.listEvents>;
+        assert.equal(items.some(e => e.runId === hidden.id), false);
+        assert.deepEqual(items.filter(e => e.type === "fixture.run").map(e => e.message), [message]);
+      }
+    }
+  });
+
+  it("only a run-level event of the same project attributes a cancellation to loss of access", () => {
+    const store = createStore();
+    const create = () => {
+      const run = store.createRun({ name: "History", input: "Input", agentIds: ["collector"], approvalRequired: false });
+      assert.equal(store.cancelRun(run.id), true);
+      return { id: run.id, stage: String(store.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(run.id)!.id) };
+    };
+    const run = create(), other = create();
+    const insert = store.db.prepare(`INSERT INTO events (project_id, run_id, stage_id, type, level, message, created_at)
+      VALUES (?, ?, ?, 'identity.run.blocked', 'warn', 'fixture', ?)`);
+    const now = new Date().toISOString();
+    const check = (reason?: string) => {
+      const listed = (store.getOverview().runs as Array<Record<string, unknown>>).find(r => r.id === run.id)!;
+      const trace = store.getRunTrace(run.id)!.run as Record<string, unknown>;
+      for (const row of [listed, trace, store.getRun(run.id)!]) assert.equal(row.stopReason, reason);
+    };
+    insert.run("global", run.id, null, now);
+    insert.run("default", run.id, other.stage, now);
+    insert.run("default", run.id, run.stage, now);
+    check();
+    insert.run("default", run.id, null, now);
+    check("authorization_lost");
+  });
+
   it("persists a full run trace with exact input and observable worker calls", () => {
     const store = createStore();
     const nodeId = addNode(store, "trace-node");
@@ -545,6 +720,38 @@ describe("scheduler", () => {
       assert.equal(download.artifact.name, artifact.name);
       assert.equal(fs.statSync(download.filePath).isFile(), true);
     }
+  });
+
+  it("restores a missing project for legacy files but keeps unrelated stage references out", () => {
+    const directory = fs.mkdtempSync("/tmp/agat-file-owner-");
+    temporaryDirectories.push(directory);
+    const file = directory + "/state.db";
+    const options = { seedDemo: false, artifactsDir: directory + "/files" };
+    const writer = new AgatStore(file, options);
+    let runId: string, id: string, stage: string;
+    try {
+      const node = addNode(writer, "artifact-node");
+      const run = writer.createRun({ name: "Report", input: "input", agentIds: ["editor"],
+        approvalRequired: false, resultDestination: "artifacts" });
+      runId = run.id;
+      const lease = writer.leaseNext(node)!;
+      writer.completeLease(node, lease.leaseId, "saved");
+      const result = writer.listRunArtifacts(runId).find(row => row.kind === "result")!;
+      id = String(result.id);
+      const sibling = writer.createRun({ name: "Other", input: "input", agentIds: ["editor"], approvalRequired: true });
+      stage = String(writer.db.prepare("SELECT id FROM stages WHERE run_id = ?").get(sibling.id)!.id);
+      writer.db.prepare("UPDATE artifacts SET project_id = NULL, stage_id = NULL WHERE id = ?").run(id);
+      assert.equal(writer.getArtifactDownload(id), null);
+    } finally { writer.close(); }
+    const reader = new AgatStore(file, options);
+    stores.push(reader);
+    assert.equal(fs.readFileSync(reader.getArtifactDownload(id)!.filePath, "utf8"), "saved");
+    assert.equal(reader.listRunArtifacts(runId).find(row => row.id === id)!.stageId, null);
+    reader.db.prepare("UPDATE artifacts SET stage_id = ? WHERE id = ?").run(stage, id);
+    assert.equal(reader.getArtifactDownload(id), null);
+    assert.ok(!reader.listRunArtifacts(runId).some(row => row.id === id));
+    assert.deepEqual(reader.listRunArtifacts(runId, "other"), []);
+    assert.deepEqual(reader.getRunTrace(runId)!.artifacts, reader.getRunArtifacts(runId)!.artifacts);
   });
 
   it("rejects artifact paths that can escape the configured store", () => {

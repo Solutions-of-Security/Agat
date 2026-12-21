@@ -13,8 +13,7 @@ import {
   verifyPostgresEvidence,
   type SignedPostgresEvidence,
 } from "./postgres-resilience.js";
-
-const REGION_LOSS_LOCK_ID = 867_530_906;
+import { REGION_LOSS_LOCK_ID } from "./postgres-cell.js";
 
 export interface RegionLossDrPolicy {
   schemaVersion: 1;
@@ -650,7 +649,20 @@ export async function applyRegionLossActivation(
   }
   await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
   try {
-    await client.query("SELECT pg_advisory_xact_lock($1)", [REGION_LOSS_LOCK_ID]);
+    const lock = await client.query<{ acquired: boolean }>(
+      "SELECT pg_try_advisory_xact_lock($1) AS acquired", [REGION_LOSS_LOCK_ID],
+    );
+    if (!lock.rows[0]?.acquired) throw new Error("Region-loss activation conflicts with schema migration or another activation");
+    const admission = await client.query(`
+      SELECT version, contract_id, admission_status, admission_report_sha256, admission_checked_at
+      FROM agat_schema_migrations ORDER BY version DESC LIMIT 1 FOR SHARE
+    `);
+    const schema = admission.rows[0];
+    if (!schema || Number(schema.version) !== POSTGRES_SCHEMA_VERSION || schema.contract_id !== POSTGRES_SCHEMA_CONTRACT
+      || schema.admission_status !== "passed" || !schema.admission_checked_at
+      || typeof schema.admission_report_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(schema.admission_report_sha256)) {
+      throw new Error("Region-loss activation requires current PostgreSQL schema admission");
+    }
     const existing = await client.query<{ status: string }>(`
       SELECT status FROM region_loss_dr_activations WHERE id = $1 AND plan_sha256 = $2
     `, [plan.activationId, planEnvelope.payloadSha256]);

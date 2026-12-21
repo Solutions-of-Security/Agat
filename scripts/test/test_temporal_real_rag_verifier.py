@@ -3,7 +3,9 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -206,6 +208,133 @@ class TemporalShadowRuntimeRecoveryEvidenceTests(TemporalRealShadowEvidenceTests
             launcher['shadowJournalSha256'][journal.name] = hashlib.sha256(journal.read_bytes()).hexdigest()
             file.write_text(json.dumps(launcher))
             with self.assertRaises(AssertionError): verifier.verify(directory)
+
+
+class OfflineReplayReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='offline-replay-', dir=ROOT / 'docs')
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        for name in ('plan.json', 'launcher.json', 'isolated.json', 'session.json', 'tests.log'):
+            (self.directory / name).write_bytes((EVIDENCE / name).read_bytes())
+        self.receipt = self.directory / 'native-replay.json'
+
+    def make_receipt(self):
+        def digest(name):
+            return hashlib.sha256((self.directory / name).read_bytes()).hexdigest()
+        phases = []
+        for transport in ('isolated', 'session'):
+            path = transport + '.json'
+            item = json.loads((self.directory / path).read_text())
+            phases.append({'status': 'pass', 'transport': transport, 'phaseSha256': digest(path),
+                           'workflowId': item['workflowId'], 'workflowRunId': item['workflowRunId'],
+                           'historyEvents': len(item['history']['events'])})
+        return {'schema': 'agat.temporal.real-rag-native-replay.v2', 'planSha256': digest('plan.json'),
+                'launcherSha256': digest('launcher.json'), 'workflowBundleSha256': item['workflowBundleSha256'],
+                'status': 'pass', 'phases': phases}
+
+    def checked(self):
+        return verifier.verify(self.directory, require_offline_replay=True)
+
+    def test_optional_receipt_preserves_the_historical_summary(self):
+        previous = verifier.verify(self.directory)
+        self.assertNotIn('offlineReplay', previous)
+        with self.assertRaises(FileNotFoundError):
+            self.checked()
+        expected = self.make_receipt()
+        self.receipt.write_text(json.dumps(expected))
+        result = self.checked()
+        self.assertEqual(result.pop('offlineReplay'), {
+            'status': 'matched', 'receiptSha256': hashlib.sha256(self.receipt.read_bytes()).hexdigest(),
+            'workflowBundleSha256': expected['workflowBundleSha256']})
+        self.assertEqual(result, previous)
+        self.assertEqual(verifier.verify(self.directory), previous)
+
+    def test_rejects_stale_partial_and_noncanonical_receipts(self):
+        for mutate in (
+            lambda r: r.update(schema='agat.temporal.real-rag-native-replay.v1'),
+            lambda r: r.update(status='fail'),
+            lambda r: r.update(launcherSha256='0' * 64),
+            lambda r: r.update(planSha256='0' * 64),
+            lambda r: r.update(workflowBundleSha256='0' * 64),
+            lambda r: r['phases'].pop(),
+            lambda r: r['phases'].reverse(),
+            lambda r: r['phases'][0].update(status='fail'),
+            lambda r: r['phases'][0].update(phaseSha256=r['phases'][1]['phaseSha256']),
+            lambda r: r['phases'][0].update(historyEvents=float(r['phases'][0]['historyEvents'])),
+            lambda r: r['phases'][1].update(workflowRunId=r['phases'][0]['workflowRunId']),
+            lambda r: r['phases'][1].update(workflowId=r['phases'][0]['workflowId']),
+        ):
+            value = self.make_receipt()
+            mutate(value)
+            self.receipt.write_text(json.dumps(value))
+            with self.assertRaisesRegex(AssertionError, 'Offline replay receipt'):
+                self.checked()
+
+    def test_rejects_duplicate_fields_even_if_the_last_value_matches(self):
+        self.receipt.write_text('{"status":"fail",' + json.dumps(self.make_receipt())[1:])
+        with self.assertRaisesRegex(ValueError, 'Repeated evidence'):
+            self.checked()
+        with self.assertRaisesRegex(ValueError, 'Repeated evidence'):
+            verifier.evidence_json(b'{"phases":[{"status":"fail","status":"pass"}]}')
+
+    def test_rejects_empty_run_id_even_when_all_references_and_digests_agree(self):
+        phase = self.directory / 'isolated.json'
+        launcher = self.directory / 'launcher.json'
+        data = json.loads(phase.read_text())
+        first = data['history']['events'][0]['workflowExecutionStartedEventAttributes']
+        metadata = json.loads(launcher.read_text())
+        for invalid in ('', None, 42, '   ', '\ufeff', '\u0085 \ufeff\u001e'):
+            with self.subTest(invalid=invalid):
+                data['workflowRunId'] = first['originalExecutionRunId'] = first['firstExecutionRunId'] = invalid
+                phase.write_text(json.dumps(data))
+                metadata['phaseSha256']['isolated.json'] = hashlib.sha256(phase.read_bytes()).hexdigest()
+                launcher.write_text(json.dumps(metadata))
+                self.receipt.write_text(json.dumps(self.make_receipt()))
+                with self.assertRaisesRegex(AssertionError, 'Missing workflow run ID'):
+                    self.checked()
+
+    def test_rejects_stale_receipt_after_a_phase_is_reserialized(self):
+        value = self.make_receipt()
+        phase = self.directory / 'session.json'
+        phase.write_bytes(phase.read_bytes() + b'\n')
+        launcher = self.directory / 'launcher.json'
+        data = json.loads(launcher.read_text())
+        data['phaseSha256']['session.json'] = hashlib.sha256(phase.read_bytes()).hexdigest()
+        launcher.write_text(json.dumps(data))
+        # Refresh the launcher binding alone. The old session receipt is still stale.
+        value['launcherSha256'] = hashlib.sha256(launcher.read_bytes()).hexdigest()
+        self.receipt.write_text(json.dumps(value))
+        self.assertEqual(verifier.verify(self.directory)['status'], 'pass')
+        with self.assertRaisesRegex(AssertionError, 'Offline replay receipt'):
+            self.checked()
+
+
+@unittest.skipUnless(os.environ.get('AGAT_TEST_TEMPORAL_REPLAY_DIR'), 'Requires the measured workflows and exact SDK bundle')
+class OfflineReplaySdkTests(unittest.TestCase):
+    def test_native_report_matches_independent_verification(self):
+        private = (ROOT / 'docs/private').resolve()
+        source = (ROOT / os.environ['AGAT_TEST_TEMPORAL_REPLAY_DIR']).resolve()
+        self.assertTrue(source.is_relative_to(private))
+        with tempfile.TemporaryDirectory(prefix='offline-sdk-', dir=private) as temp:
+            directory = Path(temp)
+            for name in ('plan.json', 'launcher.json', 'tests.log', 'isolated.json', 'session.json',
+                         'isolated.shadow.jsonl', 'session.shadow.jsonl'):
+                path = source / name
+                if path.is_file():
+                    self.assertTrue(path.resolve().is_relative_to(source))
+                    (directory / name).write_bytes(path.read_bytes())
+            baseline = verifier.verify(directory)
+            # Run the real SDK without writing into the original experiment.
+            replay = subprocess.run(['node', '--import', 'tsx', 'scripts/replay-temporal-real-rag.ts',
+                                     str(directory), '--bind-evidence'], cwd=ROOT, check=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+            (directory / 'native-replay.json').write_bytes(replay.stdout)
+            checked = verifier.verify(directory, require_offline_replay=True)
+            matched = checked.pop('offlineReplay')
+            self.assertEqual(checked, baseline)
+            self.assertEqual(matched['status'], 'matched')
+            self.assertEqual(matched['receiptSha256'], hashlib.sha256(replay.stdout).hexdigest())
 
 
 if __name__ == '__main__':

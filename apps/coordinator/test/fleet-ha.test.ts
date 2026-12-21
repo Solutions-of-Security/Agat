@@ -351,6 +351,33 @@ describe("Fleet and HA policy", () => {
     }
   });
 
+  it("does not turn a shared notice into a project action when the dead letter is handled", () => {
+    for (const projectOwned of [false, true]) {
+      const store = new AgatStore(":memory:", { coordinatorInstanceId: "siem-project-fixture" });
+      try {
+        store.createProject({ id: "global", name: "Team" });
+        const source = store.recordPlatformEvent("security.poison", "example", projectOwned ? { projectId: "global" } : {});
+        const fail = () => {
+          const batch = store.claimAuditExportBatch(500);
+          assert.ok(batch.some(e => Number(e.id) === source.id));
+          store.completeAuditExport(batch.map(e => Number(e.id)).filter(id => id !== source.id), null);
+          store.completeAuditExport([source.id], "reject", { reasonCode: "http_4xx", terminal: true });
+        };
+        fail();
+        assert.equal(store.replayAuditExportDeadLetter(source.id, "operator", "retry"), true);
+        fail();
+        assert.equal(store.resolveAuditExportDeadLetter(source.id, "operator", "done"), true);
+        const actions = (project: string) => store.listEvents(source.id, 200, project)
+          .filter(e => e.type.startsWith("siem.dead_letter.")).map(e => e.type);
+        assert.deepEqual(actions("default"), []);
+        assert.deepEqual(actions("global"), projectOwned ? ["siem.dead_letter.replayed", "siem.dead_letter.resolved"] : []);
+        // Simulate legacy metadata for which the original owner cannot be established.
+        store.db.prepare("UPDATE events SET data_json = ? WHERE id = ?").run('{"projectId":"other"}', source.id);
+        assert.deepEqual(actions("global"), []);
+      } finally { store.close(); }
+    }
+  });
+
   it("dead-letters poison SIEM events, preserves redaction and requires controlled replay", () => {
     const store = new AgatStore(":memory:", {
       coordinatorInstanceId: "siem-dlq-test",
@@ -360,6 +387,7 @@ describe("Fleet and HA policy", () => {
     });
     try {
       const event = store.recordPlatformEvent("security.poison", "secret-message", {
+        projectId: "default",
         actor: "auditor@example.test",
         reason: "secret-reason",
         secret: "must-not-enter-dlq",
@@ -400,6 +428,14 @@ describe("Fleet and HA policy", () => {
         terminal: true,
       });
       assert.equal(store.resolveAuditExportDeadLetter(eventId, "admin", "documented exception"), true);
+      assert.equal(store.resolveAuditExportDeadLetter(eventId, "admin", "duplicate"), false);
+      const actions = (project: string) => store.listEvents(eventId, 200, project)
+        .filter(e => e.type.startsWith("siem.dead_letter.") && e.data?.eventId === eventId);
+      assert.deepEqual(actions("default").map(e => [e.type, e.data?.projectId]), [
+        ["siem.dead_letter.replayed", "default"], ["siem.dead_letter.resolved", "default"],
+      ]);
+      assert.deepEqual(actions("other"), []);
+      assert.deepEqual(actions("global"), []);
       store.db.prepare("UPDATE audit_export_dead_letters SET retained_until = ? WHERE event_id = ?")
         .run("1970-01-01T00:00:00.000Z", eventId);
       assert.equal(store.runAuditExportRetention().deadLettersPurged, 1);

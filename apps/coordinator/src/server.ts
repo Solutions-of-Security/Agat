@@ -6,6 +6,8 @@ import { CheckpointConflict, checkpointCapability } from "./stage-checkpoints.js
 import { parseStrictJson } from "./strict-json.js";
 import { isWorkerContextLimit } from "./context-limits.js";
 import { ChatError, ChatService } from "./chat-service.js";
+import { telegramNumbers } from "./chat-transport.js";
+import type { NumberMode } from "./strict-json.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -20,7 +22,7 @@ import { fileSanitizationNode, preparePreservedFileStart, type PreparedSanitizat
 import { sanitizeDataIsolated, DataSanitizationError } from "./data-sanitization-service.js";
 import { scheduleDelivery, scheduleEvidence, scenarioTrigger, ScenarioPreflightError, type ScenarioPreflightContext, type ScenarioPreflightInput } from "./scenario-preflight.js";
 import { authenticationMode, deploymentPreflight, deploymentSnapshot } from "./deployment.js";
-import { LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
+import { ChannelBindingConflict, LocalIdentityProvider, localIdentitiesExist } from "./local-identities.js";
 import { enterLocalIdentity, withLocalIdentityScope } from "./local-identity-context.js";
 import type { CreateLocalPrincipal, IssueLocalCredential, ChannelBinding } from "./local-identity-contract.js";
 import { getInternalReportPack, getProcessPackReleases, isDocumentReportPack, type ProcessPackInput, type ProcessPackActivation } from "./process-packs.js";
@@ -84,7 +86,7 @@ import { checkTransferRevision, projectPolicy, requireTransfer, setProjectPolicy
 import { ModelJournalCursorError } from "./model-journal.js";
 import { parseModelJournalQuery } from "./model-journal-query.js";
 import { McpStartLimitExceeded } from "./mcp-start-limit.js";
-import { A2AOutboundConflict, CredentialRevisionConflict } from "./database.js";
+import { A2AOutboundConflict, CredentialRevisionConflict, McpEmergencyConflict } from "./database.js";
 import { DirectMessageError, reviewDirectMessage } from "./a2a-message-review.js";
 import { connectionPage, connectionQuery, connectionTarget, connectionUsage, connectionUsageQuery } from "./connection-registry.js";
 import { connectionStatus } from "./connection-status.js";
@@ -204,6 +206,20 @@ class HttpError extends Error {
   }
 }
 
+const channelBindingId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function bindingQuery(params: URLSearchParams, list: boolean) {
+  if (!params.size) return undefined;
+  const installationId = params.get("telegram");
+  const after = params.get("after");
+  if (!installationId || !/^[1-9]\d{0,19}$/.test(installationId)
+    || (after !== null && (!list || !channelBindingId.test(after)))
+    || params.size !== (after === null ? 1 : 2)) {
+    throw new HttpError(400, "Укажите идентификатор бота и при чтении списка необязательный курсор after");
+  }
+  return { installationId, after: after ?? "" };
+}
+
 function json(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -251,7 +267,7 @@ function attachmentDisposition(filename: string): string {
 }
 
 const requestAuthorizationGuards = new WeakMap<IncomingMessage, () => void>();
-async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict: boolean | "unsigned-integer" | "round-trip" = false): Promise<T> {
+async function readJson<T>(request: IncomingMessage, limitBytes = JSON_LIMIT_BYTES, strict: boolean | NumberMode = false): Promise<T> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
@@ -773,8 +789,10 @@ export function createCoordinatorServer(
   }, undefined, createSandboxExecutor(config)),
   edgeAttestation: EdgeAttestationVerifier = createEdgeAttestationVerifier(config),
   knowledgeSearch?: KnowledgeSearchService,
-  shutdownSignal?: AbortSignal,
-): http.Server {
+  externalShutdown?: AbortSignal,
+): http.Server & { closeAndDrain(): Promise<void> } {
+  const serverStop = new AbortController();
+  const shutdownSignal = externalShutdown ? AbortSignal.any([externalShutdown, serverStop.signal]) : serverStop.signal;
   const localIdentities = authenticationMode(config) === "local" && store.stateStoreDriver === "sqlite"
     ? new LocalIdentityProvider(store.db, config.localAuthOrigin, (type, data) => store.recordPlatformEvent(type, "Изменение индивидуального доступа", data)) : null;
   store.setRunIdentityGuard(localIdentities ?? undefined);
@@ -783,6 +801,8 @@ export function createCoordinatorServer(
     ? new ChatService(store, localIdentities, config.chat ?? { enabled: false }) : null;
   const eventStreams = new Set<ServerResponse>();
   const awaitingFirstRequest = new Set<IncomingMessage["socket"]>();
+  // A socket can receive just one unfinished message at a time.
+  const incoming = new Map<IncomingMessage["socket"], IncomingMessage>();
   const localEventStreams = new Map<ServerResponse, { request: IncomingMessage; projectId: string }>();
   const closeInvalidIdentityStreams = (): void => {
     if (!localIdentities) return;
@@ -793,7 +813,7 @@ export function createCoordinatorServer(
   };
   const trackEventStream = (response: ServerResponse, a2aTaskId?: string): void => {
     // Authentication/body parsing may have completed after shutdown began.
-    if (shutdownSignal?.aborted) {
+    if (shutdownSignal.aborted) {
       if (a2aTaskId) throw a2aShutdownError(a2aTaskId);
       throw new HttpError(503, "Coordinator останавливается");
     }
@@ -801,6 +821,7 @@ export function createCoordinatorServer(
     response.once("close", () => { eventStreams.delete(response); localEventStreams.delete(response); });
   };
   const drainConnections = (): void => {
+    void mcpGateway.shutdown();
     // Browser preconnects have no HTTP request or keep-alive timeout yet.
     // Once Node dispatches a request its connection belongs to the HTTP drain.
     for (const socket of awaitingFirstRequest) socket.destroy();
@@ -814,14 +835,15 @@ export function createCoordinatorServer(
     }
     eventStreams.clear();
   };
-  shutdownSignal?.addEventListener("abort", drainConnections, { once: true });
+  if (shutdownSignal.aborted) drainConnections();
+  else shutdownSignal.addEventListener("abort", drainConnections, { once: true });
   const deploymentStatus = (projectId?: string, runtime = processRuntime.snapshot()) => deploymentSnapshot(config, { runtime, sandbox: mcpGateway.sandboxSnapshot(),
     projectId,
     managedTools: projectId && mcpGateway.sandboxSnapshot()?.available ? managedTools(mcpGateway.listServers(projectId)) : undefined,
     localIdentityAvailable: localIdentities?.available, localIdentityInitialized: localIdentitiesExist(store.db) });
   const liveRuntime = async (request: IncomingMessage) => {
     const runtime = await processRuntime.probe();
-    if (shutdownSignal?.aborted) throw new HttpError(503, "Coordinator останавливается");
+    if (shutdownSignal.aborted) throw new HttpError(503, "Coordinator останавливается");
     requestAuthorizationGuards.get(request)?.();
     return runtime;
   };
@@ -927,7 +949,16 @@ export function createCoordinatorServer(
     maxResponseBytes: config.a2aMaxResponseBytes,
   };
   const server = http.createServer((request, response) => {
-    awaitingFirstRequest.delete(request.socket);
+    const socket = request.socket;
+    awaitingFirstRequest.delete(socket);
+    if (!request.complete) {
+      incoming.set(socket, request);
+      request.once("close", () => {
+        if (incoming.get(socket) === request) incoming.delete(socket);
+      });
+    } else {
+      incoming.delete(socket);
+    }
     const requestTask = withLocalIdentityScope(() => runWithPostgresSystemScope(async () => {
     setSecurityHeaders(response, config);
     const corsAllowed = setCors(request, response, config);
@@ -944,7 +975,7 @@ export function createCoordinatorServer(
     const { pathname } = url;
 
     try {
-      if (shutdownSignal?.aborted) {
+      if (shutdownSignal.aborted) {
         response.shouldKeepAlive = false;
         response.setHeader("connection", "close");
         if (pathname.startsWith("/a2a/")) throw a2aShutdownError();
@@ -1380,7 +1411,7 @@ export function createCoordinatorServer(
         if (request.method === "POST" && pathname === "/api/v1/chat/telegram/webhook") {
           const secret = request.headers["x-telegram-bot-api-secret-token"];
           chat.verifyWebhook(secret);
-          chat.receiveTelegram(secret, await readJson(request, 64 * 1024));
+          chat.receiveTelegram(secret, await readJson(request, 64 * 1024, telegramNumbers));
           json(response, 200, { ok: true });
           return;
         }
@@ -1412,9 +1443,8 @@ export function createCoordinatorServer(
           }
           input = {turnId: turns[0]};
         }
-        if (request.method === "GET" && pathname.startsWith("/api/v1/chat/run-subscriptions/") &&
-            request.headers["x-agat-csrf-token"] !== undefined) {
-          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте уведомления заново.");
+        if (request.method === "GET" && request.headers["x-agat-csrf-token"] !== undefined) {
+          requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Обновите страницу.");
         }
         json(response, 200, await chat.request(auth, request.method ?? "", pathname, input,
           telegramAdmin ? requestAuthorizationGuards.get(request) : undefined));
@@ -1425,14 +1455,47 @@ export function createCoordinatorServer(
         if (!localIdentities?.available) throw new HttpError(404, "Локальные привязки выключены");
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
         const id = routeParam(pathname, /^\/api\/v1\/auth\/channel-bindings\/([^/]+)$/);
-        if (request.method === "GET" && !id) json(response, 200, { bindings: localIdentities.listBindings(auth.projectId) });
-        else if (request.method === "POST" && !id) {
-          const body = await readJson<Omit<ChannelBinding, "id" | "projectId"> & { projectId?: string }>(request);
+        const collection = pathname === "/api/v1/auth/channel-bindings";
+        const query = bindingQuery(url.searchParams, request.method === "GET" && collection);
+        const reauthorize = () => {
+          requestAuthorizationGuards.get(request)?.();
+          if (query) {
+            const bot = config.chat?.enabled && config.chat.telegram;
+            if (!bot || bot.project !== auth.projectId || bot.installation !== query.installationId) {
+              throw new HttpError(409, "Установка Telegram изменилась. Обновите настройки диалогов.");
+            }
+          }
+        };
+        if (request.method === "GET" && collection) {
+          const page = store.chatRead(() => {
+            reauthorize();
+            if (query || request.headers["x-agat-csrf-token"] !== undefined) {
+              requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Обновите страницу.");
+            }
+            return query ? localIdentities.telegramBindingPage(auth.projectId, query.installationId, query.after)
+              : { bindings: localIdentities.listBindings(auth.projectId) };
+          });
+          json(response, 200, page);
+        } else if (request.method === "POST" && collection) {
+          const body = await readJson<Omit<ChannelBinding, "id" | "projectId"> & { projectId?: string }>(request, 4096, true);
+          if (!body || typeof body !== "object" || Array.isArray(body)
+            || Object.keys(body).some(key => !["provider", "installationId", "externalUserId", "subject", "projectId"].includes(key))
+            || (body.projectId !== undefined && typeof body.projectId !== "string")) {
+            throw new HttpError(400, "Некорректные параметры привязки");
+          }
           if (body.projectId !== undefined && body.projectId !== auth.projectId) throw new HttpError(403, "Проект привязки не совпадает с активным");
-          json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }));
+          if (query && (body.provider !== "telegram" || body.installationId !== query.installationId || body.projectId !== auth.projectId)) {
+            throw new HttpError(409, "Проверьте проект и установку Telegram");
+          }
+          json(response, 201, localIdentities.createBinding({ ...body, projectId: auth.projectId }, reauthorize));
         } else if (request.method === "DELETE" && id) {
-          if (!localIdentities.deleteBinding(id, auth.projectId)) throw new HttpError(404, "Привязка не найдена");
-          store.enforceRunIdentities();
+          if (await readText(request, 4096)) throw new HttpError(400, "Удаление привязки не принимает тело запроса");
+          if (!channelBindingId.test(id) || !localIdentities.deleteBinding(id, auth.projectId, reauthorize, query?.installationId)) {
+            throw new HttpError(404, "Привязка не найдена");
+          }
+          // The revocation is already committed. A later reconciliation failure is not a rejected DELETE.
+          try { store.enforceRunIdentities(); }
+          catch { throw new HttpError(503, "Привязка отозвана. Проверьте состояние активных запусков."); }
           noContent(response);
         } else throw new HttpError(405, "Метод привязки не поддерживается");
         return;
@@ -2066,15 +2129,29 @@ export function createCoordinatorServer(
         return;
       }
 
-      if (request.method === "PUT" && pathname === "/api/v1/mcp/emergency-deny") {
+      const releaseMcpDeny = pathname === "/api/v1/mcp/emergency-deny/release";
+      if (request.method === "PUT" && (pathname === "/api/v1/mcp/emergency-deny" || releaseMcpDeny)) {
         const auth = await authorize(request, config, identityProvider, ADMIN_ROLES, true);
-        const body = await readJson<{ enabled?: unknown; reason?: unknown }>(request);
-        if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled должен быть boolean");
-        if (typeof body.reason !== "string") throw new HttpError(400, "reason обязателен");
-        json(response, 200, store.setMcpEmergencyDeny(body.enabled, body.reason, {
+        const body = await readJson<{ enabled?: unknown; reason?: unknown; expectedRevision?: unknown }>(
+          request, JSON_LIMIT_BYTES, true);
+        if (!hasInstallationAdminAccess(auth)) throw new HttpError(403, "Аварийный запрет MCP доступен только администратору установки");
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Ожидается объект");
+        const { enabled, reason, expectedRevision } = body;
+        if (typeof enabled !== "boolean") throw new HttpError(400, "enabled должен быть boolean");
+        if (typeof reason !== "string" || !reason.trim() || reason.trim().length > 500) {
+          throw new HttpError(400, "Укажите причину длиной до 500 символов");
+        }
+        if (releaseMcpDeny && enabled) throw new HttpError(400, "Для снятия запрета требуется enabled=false");
+        // An emergency stop must remain available without a prior read.
+        if (!enabled && expectedRevision === undefined) throw new McpEmergencyConflict();
+        if (expectedRevision !== undefined && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
+          throw new HttpError(400, "Неверная версия аварийного запрета MCP");
+        }
+        // The flag and the pending calls in every project must change in one transaction.
+        json(response, 200, runWithPostgresSystemScope(() => store.setMcpEmergencyDeny(enabled, reason, {
           subject: auth.subject,
           display: auth.username,
-        }));
+        }, expectedRevision)));
         return;
       }
 
@@ -2168,6 +2245,7 @@ export function createCoordinatorServer(
       const workspaceCallId = routeParam(pathname, /^\/api\/v1\/mcp\/tool-calls\/([^/]+)\/workspace-evidence$/);
       if (request.method === "GET" && workspaceCallId) {
         const auth = await authorize(request, config, identityProvider, EXPORT_ROLES, true);
+        requireMatchingSession(request, auth, identityProvider, "Сеанс изменился. Откройте проверку Git заново.");
         const evidence = store.developerWorkspaceEvidence(workspaceCallId, auth.projectId);
         if (!evidence) throw new HttpError(404, "Результат проверки патча не найден");
         json(response, 200, evidence);
@@ -4138,6 +4216,10 @@ export function createCoordinatorServer(
         json(response, 409, { error: safeMessage(error), code: "CREDENTIAL_REVISION_CONFLICT" });
         return;
       }
+      if (error instanceof McpEmergencyConflict) {
+        json(response, 409, { error: safeMessage(error), code: "MCP_EMERGENCY_CONFLICT" });
+        return;
+      }
       if (error instanceof McpSettingsConflict) {
         json(response, 409, { error: safeMessage(error), code: "MCP_SETTINGS_CONFLICT" });
         return;
@@ -4166,7 +4248,7 @@ export function createCoordinatorServer(
         || error instanceof BusinessReportEvalError
         || error instanceof KnowledgeSearchExecutorError
         || error instanceof WorkerLauncherError
-        || error instanceof AuthenticationError
+        || error instanceof AuthenticationError || error instanceof ChannelBindingConflict
         || error instanceof EdgeAttestationError
         ? error.status
         : error instanceof A2ATransportError
@@ -4192,7 +4274,7 @@ export function createCoordinatorServer(
     server.once("close", unsubscribe);
   }
   const providerStop = new AbortController();
-  const providerSignal = shutdownSignal ? AbortSignal.any([shutdownSignal, providerStop.signal]) : providerStop.signal;
+  const providerSignal = AbortSignal.any([shutdownSignal, providerStop.signal]);
   let providerBusy = false;
   const providerTimer = store.modelConnections.allowlist.length || runWithPostgresSystemScope(() =>
     store.db.prepare("SELECT id FROM model_connections LIMIT 1").get()) ? setInterval(() => {
@@ -4204,17 +4286,23 @@ export function createCoordinatorServer(
       .finally(() => { providerBusy = false; });
   }, 500) : undefined;
   providerTimer?.unref();
-  if (shutdownSignal) {
-    server.on("connection", socket => {
-      awaitingFirstRequest.add(socket);
-      socket.once("close", () => awaitingFirstRequest.delete(socket));
+  server.on("connection", socket => {
+    if (serverStop.signal.aborted) {
+      socket.destroy();
+      return;
+    }
+    awaitingFirstRequest.add(socket);
+    socket.once("close", () => {
+      awaitingFirstRequest.delete(socket);
+      // An early response may finish before the client closes mid-upload.
+      incoming.delete(socket);
     });
-  }
+  });
   server.once("close", () => { clearInterval(providerTimer); providerStop.abort(); });
 
   let pushPumpRunning = false;
   const pushTimer = setInterval(() => {
-    if (shutdownSignal?.aborted || !config.a2aEnabled || localIdentities || !deploymentStatus().controlPlaneAvailable || pushPumpRunning) return;
+    if (shutdownSignal.aborted || !config.a2aEnabled || localIdentities || !deploymentStatus().controlPlaneAvailable || pushPumpRunning) return;
     pushPumpRunning = true;
     let deliveries: ReturnType<AgatStore["claimA2APushDeliveries"]>;
     try {
@@ -4237,20 +4325,50 @@ export function createCoordinatorServer(
   pushTimer.unref();
   server.once("close", () => {
     clearInterval(pushTimer);
-    shutdownSignal?.removeEventListener("abort", drainConnections);
+    shutdownSignal.removeEventListener("abort", drainConnections);
   });
   if (chat) {
     const timer = setInterval(() => {
-      if (!shutdownSignal?.aborted && deploymentStatus().controlPlaneAvailable) {
+      if (!shutdownSignal.aborted && deploymentStatus().controlPlaneAvailable) {
         void chat.pump().catch(() => console.warn("Ошибка сверки диалогов. Проверьте состояние очереди доставки."));
       }
     }, 1000);
     timer.unref();
     const stopChat = () => { clearInterval(timer); chat.stop(); };
     server.once("close", stopChat);
-    shutdownSignal?.addEventListener("abort", stopChat, { once: true });
+    if (shutdownSignal.aborted) stopChat();
+    else shutdownSignal.addEventListener("abort", stopChat, { once: true });
   }
-  return server;
+  // A disconnected client can leave work running after the last socket
+  // closes. Wait for MCP settlement and cleanup before releasing the store.
+  let closing: Promise<void> | undefined;
+  return Object.assign(server, {
+    closeAndDrain(): Promise<void> {
+      if (closing) return closing;
+      // An external abort still permits a final HTTP 503. New idle
+      // connections may therefore exist when the owner closes the listener.
+      const wasAborted = shutdownSignal.aborted;
+      let finish!: () => void;
+      const httpClosed = new Promise<void>(resolve => { finish = resolve; });
+      closing = Promise.all([httpClosed, mcpGateway.shutdown()]).then(() => undefined);
+      serverStop.abort();
+      if (wasAborted) drainConnections();
+      // Node stops its request timeout checks when the listener closes.
+      // Allow a final five seconds for bodies already being uploaded. A
+      // complete request can still be waiting for its handler or response.
+      const bodyDeadline = setTimeout(() => {
+        for (const request of incoming.values()) {
+          if (!request.complete) request.destroy();
+        }
+      }, 5_000);
+      bodyDeadline.unref();
+      server.close(() => {
+        clearTimeout(bodyDeadline);
+        finish();
+      });
+      return closing;
+    },
+  });
 }
 
 async function main(): Promise<void> {
@@ -4366,8 +4484,7 @@ async function main(): Promise<void> {
     maxResponseBytes: config.mcpMaxResponseBytes,
     approvalTtlSeconds: config.mcpApprovalTtlSeconds,
   }, undefined, createSandboxExecutor(config));
-  const httpShutdown = new AbortController();
-  const server = createCoordinatorServer(config, store, localWorkerLauncher, processRuntime, mcpGateway, undefined, knowledgeSearch, httpShutdown.signal);
+  const server = createCoordinatorServer(config, store, localWorkerLauncher, processRuntime, mcpGateway, undefined, knowledgeSearch);
 
   void localWorkerLauncher.snapshot().then((snapshot) => {
     if (!snapshot.available) return;
@@ -4512,17 +4629,19 @@ async function main(): Promise<void> {
     clearInterval(mcpRefreshTimer);
     clearInterval(siemTimer);
     clearInterval(siemRetentionTimer);
-    httpShutdown.abort();
-    // Close admission and reject queued work before waiting for HTTP responses.
-    // The active transaction retains its deadline and may finish normally.
+    // Reject queued retrievals before waiting for HTTP and MCP. An active
+    // retrieval retains its deadline and may still finish normally.
+    const serverClosed = server.closeAndDrain();
     const retrievalClosed = knowledgeSearch?.close();
-    server.close(() => void (async () => {
-      await retrievalClosed;
+    void Promise.all([serverClosed, retrievalClosed]).then(async () => {
       store.close();
       await processRuntime.close();
       await telemetry.shutdown();
       process.exit(0);
-    })());
+    }).catch(() => {
+      console.error("Не удалось штатно остановить координатор");
+      process.exit(1);
+    });
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

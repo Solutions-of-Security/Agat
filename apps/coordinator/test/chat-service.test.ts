@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setModelPolicy } from "../src/model-transfer-policy.js";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import http from "node:http";
@@ -9,6 +9,7 @@ import https from "node:https";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { EXECUTOR } from "../src/model-connections.js";
+import { McpGateway, normalizeCatalogTools } from "../src/mcp.js";
 import { runServerModel } from "../src/model-executor.js";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -130,7 +131,7 @@ test("Telegram recovers a completed run after restart, ignores duplicate update 
   assert.equal(f.store.getRun(fresh[0]!.runId, "alpha")!.input, "С чистого листа");
   f.receive(11, "/status");
   await f.chat.pump();
-  assert.match(f.sent.at(-1)!.telegram!.text, /queued/);
+  assert.match(f.sent.at(-1)!.telegram!.text, /в очереди/);
 });
 
 test("a Telegram update from the binding switch second cannot start a run for a new owner", async t => {
@@ -1780,7 +1781,11 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   assert.match(reply, /openrouter/);
   const code = /\/public ([a-f0-9]{12})/.exec(reply)?.[1];
   assert.ok(code);
-  f.receive(2, `/public ${code} Synthetic public message`);
+  f.receive(2, `/public ${code} /approve secret`);
+  await f.chat.pump();
+  assert.equal(f.sent.at(-1)!.event.type, "blocked");
+  assert.equal(f.count(), 0);
+  f.receive(3, `/public ${code} Synthetic public message`);
   const history = await f.read(url);
   assert.equal(history.turns.length, 1);
   const run = history.turns[0]!.runId;
@@ -1790,8 +1795,8 @@ test("external chat requires per-turn consent to the frozen provider and refuses
   assert.deepEqual(grant.targets, [model.reference + ":1"]);
   assert.equal(grant.sources.length,1);
   assert.match(grant.sources[0],/^[0-9a-f]{64}$/);
-  f.receive(3, "/cancel");
-  f.receive(4, `/public ${code} No recycled approval`);
+  f.receive(4, "/cancel");
+  f.receive(5, `/public ${code} No recycled approval`);
   assert.equal(f.count(), 1);
   const direct = await f.create({ agentId: agent.id });
   const payload = { text: "test", eventId: "test" };
@@ -2268,8 +2273,9 @@ for (const budget of ["project","connection"] as const) test(
     const {sent,release,submitted}=chatProvider(t);
     const checkDenied=(run:string|undefined)=>{
       assert.ok(run);
-      const error=f.store.db.prepare("SELECT message FROM events WHERE run_id=? AND type='stage.failed'").get(run);
+      const error=f.store.db.prepare("SELECT message,data_json FROM events WHERE run_id=? AND type='stage.failed'").get(run);
       assert.match(String(error?.message),/Недостаточный бюджет/);
+      assert.equal(JSON.parse(String(error?.data_json)).modelFailure,"budget");
     };
     const denied=await send(b,"small","Below the per-run limit",await code(b));
     assert.equal((await runServerModel(f.store))?.reason,"lease.failed");
@@ -2407,17 +2413,18 @@ test("the Telegram webhook check rejects incomplete or contradictory responses w
   }
 });
 
-function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup = () => {},
-  trace: (phase: string) => void = () => {}) {
+function telegramStub(t: TestContext, response: (route: string, body: string) => unknown, lookup: (name: string) => void = () => {},
+  trace: (phase: string) => void = () => {}, opened?: (options: https.RequestOptions) => void) {
   const calls: string[] = [];
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  t.mock.method(dns, "lookup", async () => {
+  t.mock.method(dns, "lookup", async (name: string) => {
     trace("dns");
-    lookup();
+    lookup(name);
     return [{ address: "2001:4860:abcd::1", family: 6 }];
   });
   t.mock.method(https, "request", (options: https.RequestOptions, receive: (message: EventEmitter) => void) => {
     trace("open");
+    opened?.(options);
     const path = String(options.path);
     calls.push(path);
     let body = "";
@@ -2427,9 +2434,16 @@ function telegramStub(t: TestContext, response: (route: string, body: string) =>
       write(bytes: Buffer) { trace("write"); body += bytes.toString(); },
       end() {
         trace("end");
-        queueMicrotask(() => {
+        queueMicrotask(async () => {
           trace("ack");
-          const payload = response(path, body);
+          let payload: unknown;
+          try {
+            const pending = response(path, body);
+            payload = pending instanceof Promise ? await pending : pending;
+          } catch (error) {
+            request.emit("error", error);
+            return;
+          }
           if (payload instanceof Error) {
             request.emit("error", payload);
             return;
@@ -2539,7 +2553,7 @@ test("webhook administration accepts only the installation administrator and fix
         assert.equal((await post(action, undefined, input)).status, 400);
       }
     }
-    assert.deepEqual(calls, []);
+    assert.equal(calls.length, 0);
     for (const action of ["register", "check"]) {
       const result = await post(action);
       assert.equal(result.status, 200);
@@ -2566,6 +2580,25 @@ test("webhook administration accepts only the installation administrator and fix
     assert.equal((await post("enable", undefined, { controlVersion: paused.controlVersion })).status, 200);
     assert.equal((await send()).status, 200);
     assert.deepEqual(calls, ["/bot" + token + "/setWebhook", "/bot" + token + "/getWebhookInfo"]);
+    calls.length = 0;
+    const { controlVersion } = await (await post("control")).json();
+    const other = key(["*"], ["admin", "read"]);
+    assert.equal((await post("check", other, { controlVersion })).status, 409);
+    const reviewed = await post("check", undefined, { controlVersion });
+    assert.equal(reviewed.status, 200);
+    assert.equal(reviewed.headers.get("cache-control"), "no-store");
+    const info = await reviewed.json();
+    const { webhookVersion } = info;
+    assert.match(webhookVersion, /^[0-9a-f]{64}$/);
+    const binding = { installationId: "123456", controlVersion, webhookVersion };
+    assert.deepEqual(info, { ...expectedInfo, ...binding });
+    const request = { controlVersion, webhookVersion };
+    assert.equal((await post("register", other, request)).status, 409);
+    const registered = await post("register", undefined, request);
+    assert.equal(registered.status, 200);
+    assert.deepEqual(await registered.json(), { registered: true, ...binding });
+    assert.equal((await post("register", undefined, request)).status, 409);
+    assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo", "setWebhook"]);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
@@ -3085,3 +3118,819 @@ for (const failure of ["ignored", "commit"] as const) {
     assert.equal("webhookBusy" in after, false);
   });
 }
+
+async function webhookReview(control: ReturnType<typeof localBot>) {
+  const { controlVersion } = await control.read();
+  const result = await control.post("check", { controlVersion }) as {
+    controlVersion: string; installationId: string; configuration: string; webhookVersion: string;
+  };
+  assert.equal(result.controlVersion, controlVersion);
+  assert.equal(result.installationId, "123456");
+  assert.match(result.webhookVersion, /^[0-9a-f]{64}$/);
+  const receipt = { controlVersion, webhookVersion: result.webhookVersion, installationId: "123456" };
+  return { data: { controlVersion, webhookVersion: result.webhookVersion }, receipt, result };
+}
+
+for (const op of ["register", "unregister"]) {
+  for (const initial of ["matches", "other-settings", "absent"] as const) {
+    test("a reviewed webhook " + op + " checks destination and keeps pending updates from " + initial, async t => {
+      const f = fixture(t);
+      const control = localBot(f);
+      if (op === "unregister") await control.disable();
+      const info = { ...hookInfo, max_connections: initial === "other-settings" ? 5 : 1,
+        url: initial === "absent" ? "" : hookInfo.url };
+      const calls = telegramStub(t, route => ({ ok: true, result: route.endsWith("getWebhookInfo") ? { ...info } : true }));
+      const { data, receipt, result } = await webhookReview(control);
+      assert.equal(result.configuration, initial);
+      info.pending_update_count++;
+      info.last_error_date++;
+      info.ip_address = "192.0.2.49";
+      const remove = op === "unregister";
+      const request = { ...data, ...(remove && { confirmRemove: true }) };
+      const response = await control.post(op, request);
+      assert.deepEqual(response, { ...receipt, registered: !remove, ...(remove && { removed: initial !== "absent" }) });
+      assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo",
+        ...(remove ? initial === "absent" ? [] : ["deleteWebhook"] : ["setWebhook"])]);
+      await assert.rejects(control.post(op, request), { status: 409 });
+    });
+  }
+
+  for (const change of ["destination", "connections", "certificate", "updates", "foreign", "tampered", "disappeared", "error"]) {
+    test("a reviewed webhook " + op + " stops before changing registration after " + change, async t => {
+      const f = fixture(t);
+      const control = localBot(f);
+      if (op === "unregister") await control.disable();
+      const info = { ...hookInfo, max_connections: 3,
+        url: change === "foreign" ? "https://another.invalid/" + secret : hookInfo.url };
+      let failed = false;
+      const calls = telegramStub(t, () => failed ? { ok: false, description: secret } : { ok: true, result: { ...info } });
+      const { data, result } = await webhookReview(control);
+      assert.equal(result.configuration, change === "foreign" ? "other-address" : "other-settings");
+      assert.ok(!JSON.stringify(result).includes(secret));
+      if (change === "destination") info.url = "https://new.invalid";
+      if (change === "disappeared") info.url = "";
+      if (change === "connections") info.max_connections++;
+      if (change === "certificate") info.has_custom_certificate = true;
+      if (change === "updates") info.allowed_updates = ["message", "poll"];
+      if (change === "tampered") data.webhookVersion = "0".repeat(64);
+      if (change === "error") failed = true;
+      await assert.rejects(control.post(op, { ...data, ...(op === "unregister" && { confirmRemove: true }) }),
+        (error: ChatError) => error.status === (failed ? 502 : 409) && !error.message.includes(secret));
+      assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo"]);
+      assert.equal((await control.read()).enabled, op === "register");
+    });
+  }
+}
+
+test("a webhook review requires matching local and remote versions, a fixed address and a live snapshot", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: hookInfo }));
+  const { data } = await webhookReview(control);
+  for (const bad of [{ webhookVersion: data.webhookVersion }, { ...data, webhookVersion: "" },
+    { ...data, webhookVersion: null }, { ...data, webhookVersion: data.webhookVersion + "0" },
+    { ...data, url: "https://other.invalid" }, { ...data, confirmRemove: true }]) {
+    await assert.rejects(control.post("register", bad), { status: 400 });
+  }
+  await assert.rejects(control.post("check", data), { status: 400 });
+  await assert.rejects(control.post("unregister", data), { status: 400 });
+  await assert.rejects(control.post("unregister", { ...data, confirmRemove: true }), { status: 409 });
+  f.advance(900_000);
+  await assert.rejects(control.post("check", { controlVersion: data.controlVersion }), { status: 409 });
+  await assert.rejects(control.post("register", data), { status: 409 });
+  assert.equal(calls.length, 1);
+});
+
+test("a reviewed webhook version cannot be paired with another valid local preview", async t => {
+  const f = fixture(t);
+  const control = localBot(f);
+  const calls = telegramStub(t, () => ({ ok: true, result: hookInfo }));
+  const { data } = await webhookReview(control);
+  f.advance(500);
+  const fresh = await control.read();
+  assert.notEqual(data.controlVersion, fresh.controlVersion);
+  await assert.rejects(control.post("register", { ...data, controlVersion: fresh.controlVersion }), { status: 409 });
+  assert.deepEqual(calls.map(call => call.split("/").at(-1)), ["getWebhookInfo", "getWebhookInfo"]);
+});
+
+for (const phase of ["check-receipt", "register-preflight", "register-dispatch"]) {
+  test("a changed local conversation set stops the reviewed webhook at " + phase, async t => {
+    const f = fixture(t);
+    await f.create({ bindingId: f.binding.id });
+    const control = localBot(f);
+    const close = () => f.store.db.prepare("UPDATE chat_sessions SET closed=1 WHERE binding=?").run(f.binding.id);
+    let replies = 0;
+    let lookups = 0;
+    const calls = telegramStub(t, () => {
+      replies++;
+      if ((phase === "check-receipt" && replies === 1) || (phase === "register-preflight" && replies === 2)) close();
+      return { ok: true, result: hookInfo };
+    }, () => {
+      lookups++;
+      if (phase === "register-dispatch" && lookups === 3) close();
+    });
+    if (phase === "check-receipt") {
+      await assert.rejects(webhookReview(control), { status: 409 });
+    } else {
+      const { data } = await webhookReview(control);
+      await assert.rejects(control.post("register", data), { status: 409 });
+    }
+    assert.equal((await control.read()).openConversations, 0);
+    assert.ok(calls.every(call => call.endsWith("/getWebhookInfo")));
+  });
+}
+
+async function withTelegramIngress(t: TestContext, f: ReturnType<typeof fixture>,
+  run: (post: (body: string, suppliedSecret?: string) => Promise<Response>) => Promise<void>,
+  delivery: "local" | "mock-https" = "local") {
+  // Only the in-process HTTPS fixture exercises the background delivery timer.
+  const paused = delivery === "local" ? t.mock.method(ChatService.prototype, "pump", async () => {}) : undefined;
+  const server = createCoordinatorServer({ ...loadConfig(), localAuthOrigin: origin, authMode: "local", chat: config,
+    deploymentProfile: "lite", oidcEnabled: false, temporalEnabled: false, serveWeb: false, allowedOrigins: [origin] }, f.store);
+  try {
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const address = server.address(); assert.ok(address && typeof address !== "string");
+    await run((body, suppliedSecret = secret) =>
+      fetch("http://127.0.0.1:" + address.port + base + "telegram/webhook", {
+        signal: AbortSignal.any([t.signal, AbortSignal.timeout(12_000)]),
+        method: "POST", headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": suppliedSecret }, body,
+      }));
+  } finally {
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    paused?.mock.restore();
+  }
+}
+
+test("Telegram ingress rejects duplicate fields and rounded identifiers before recording a message", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  const item = update(11, "first");
+  item.message.date += 2;
+  const body = JSON.stringify(item);
+  await withTelegramIngress(t, f, async post => {
+    const ambiguous = [
+      body.replace('"update_id":11', '"update_id":9,"update_id":11'),
+      body.replace('"message":', '"message":{},"message":'),
+      body.replace('"text":"first"', '"te\\u0078t":"/new","text":"first"'),
+      body.replace('"from":', '"from":{"id":1},"from":'),
+      body.replace('"chat":', '"chat":{"id":1},"chat":'),
+      body.replace('"id":23456', '"id":11,"i\\u0064":23456'),
+      body.replace('"update_id":11', '"update_id":11.00000000000000001'),
+      body.replace('"message_id":2011', '"message_id":2011.00000000000001'),
+      body.replace('"id":23456', '"id":23456.00000000000001'),
+      body.replace('"chat":{"id":23456', '"chat":{"id":23456.00000000000001'),
+      body.replace('"id":23456', '"id":2.3456e4'),
+      body.replace('"date":' + item.message.date, '"date":' + item.message.date + '.00000001'),
+      body.replace('"first"', '"\\ud800"'),
+    ];
+    assert.equal((await post(ambiguous[0]!, "wrong")).status, 401);
+    for (const raw of ambiguous) {
+      assert.notEqual(raw, body);
+      const result = await post(raw);
+      assert.equal(result.status, 400);
+      assert.equal(result.headers.get("cache-control"), "no-store");
+      assert.doesNotMatch(await result.text(), /23456|first|\/new/);
+    }
+    assert.equal(f.count(), 0);
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()!.n, 0);
+    // Decimals and quoted text outside the selected fields are not commands or caller identity.
+    const reply = { ...item, message: { ...item.message, reply_to_message: {
+      text: "/new", from: { id: 91 }, location: { longitude: 23.451, latitude: 34.789 },
+    }, quote: { text: "/cancel", position: 0 }, link_preview_options: { is_disabled: true },
+      effect_id: "effect", entities: [{ type: "bold", offset: 0, length: 3 }] } };
+    assert.equal((await post(JSON.stringify(reply))).status, 200);
+    const history = await f.read(url);
+    assert.deepEqual(history.turns.map(turn => turn.prompt), ["first"]);
+    assert.equal(history.deliveries.length, 1);
+    assert.equal((await post(body)).status, 200);
+    assert.deepEqual(await f.read(url), history);
+  });
+});
+
+test("only a single live private Telegram message from the bound user can change the active conversation", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "preserve this");
+  const before = await f.read(url);
+  const item = update(20, "/cancel");
+  item.message.date += 3;
+  await withTelegramIngress(t, f, async post => {
+    const ignore = async (input: unknown) => {
+      const result = await post(JSON.stringify(input));
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), { ok: true });
+    };
+    for (const update_id of [0, -1]) await ignore({ ...item, update_id });
+    await ignore({ ...item, edited_message: item.message });
+    await ignore({ ...item, callback_query: { data: "/new" } });
+    await ignore({ ...item, guest_message: item.message });
+    await ignore({ update_id: 17, edited_message: item.message });
+    await ignore({ ...item, message: { ...item.message, from: { id: 34891, is_bot: false },
+      chat: { id: 34891, type: "private" } } });
+    for (const patch of [
+      { message_thread_id: 1 }, { is_topic_message: true }, { direct_messages_topic: { topic_id: 1 } },
+      { sender_chat: item.message.chat }, { sender_business_bot: item.message.from }, { business_connection_id: "other" },
+      { guest_query_id: "other" }, { guest_bot_caller_user: {} }, { guest_bot_caller_chat: {} },
+      { receiver_user: {} }, { ephemeral_message_id: 1 }, { via_bot: {} }, { is_from_offline: true },
+      { is_automatic_forward: true }, { edit_date: item.message.date }, { forward_origin: { type: "user" } },
+      { forward_from: item.message.from }, { forward_from_chat: {} }, { forward_sender_name: "other" }, { forward_date: 1 },
+      { forward_from_message_id: 13 }, { forward_signature: "other" },
+      { photo: [{}] }, { caption: "text" }, { document: {} }, { poll: {} }, { web_app_data: {} }, { rich_message: {} },
+      { has_protected_content: true }, { future_payload: {} }, { chat: { ...item.message.chat, is_direct_messages: true } },
+      { chat: { id: 23457, type: "private" } }, { chat: { id: -34, type: "supergroup" } },
+      { from: { id: 23456, is_bot: true } }, { from: { id: 23455, is_bot: false } },
+    ]) await ignore({ ...item, message: { ...item.message, ...patch } });
+    assert.deepEqual(await f.read(url), before);
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM chat_inbox").get()!.n, 1);
+    const accepted = await post(JSON.stringify(item));
+    assert.equal(accepted.status, 200);
+    assert.equal((await f.read(url)).turns[0]!.status, "cancelled");
+  });
+});
+
+async function localChatModel(t: TestContext, marker: string, clipped = false) {
+  const port = clipped ? undefined : process.env.AGAT_TEST_CHAT_OLLAMA_PORT;
+  if (port !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) throw new Error("Invalid local Ollama port");
+  }
+  const model = port ? "qwen3:8b" : "local-fixture";
+  const inputs: unknown[] = [];
+  const limits: unknown[] = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    let body;
+    try {
+      request.setEncoding("utf8");
+      for await (const chunk of request) raw += chunk;
+      body = JSON.parse(raw);
+    } catch { response.writeHead(400).end(); return; }
+    if (request.method !== "POST" || request.url !== "/api/chat" || body?.model !== model ||
+        body.stream !== false || !Array.isArray(body.messages)) {
+      response.writeHead(400).end();
+      return;
+    }
+    inputs.push(body.messages);
+    limits.push(body.options?.num_predict);
+    if (port) {
+      try {
+        // Keep the real model on loopback too and record the same message
+        // boundary as in CI. No headers or connection credentials are copied.
+        const result = await fetch("http://127.0.0.1:" + port + "/api/chat", {
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(55_000),
+          headers: { "content-type": "application/json" }, body: raw,
+        });
+        const answer = await result.text();
+        // Record bounded stop diagnostics only, never the response or reasoning.
+        let stats;
+        try { stats = JSON.parse(answer); } catch { /* Forward malformed replies unchanged. */ }
+        t.diagnostic(JSON.stringify({ status: result.status, turn: inputs.length,
+          reason: stats?.done_reason === "stop" ? "stop" : stats?.done_reason === "length" ? "length" : "other",
+          tokens: Number.isSafeInteger(stats?.eval_count) ? stats.eval_count : null }));
+        response.writeHead(result.status, { "content-type": "application/json" }).end(answer);
+      } catch { response.writeHead(502).end(); }
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ model, done: true, done_reason: clipped ? "length" : "stop",
+      message: { role: "assistant", content: marker + " reply " + inputs.length }, prompt_eval_count: 45, eval_count: clipped ? 512 : 4 }));
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { endpoint: "http://127.0.0.1:" + address.port, model, inputs, limits };
+}
+
+// Hold the coordinator's background lease timer until the test explicitly
+// starts the executor. In particular no model response is needed for HTTP 200.
+function controlChatModel(t: TestContext, f: ReturnType<typeof fixture>) {
+  const take = f.store.leaseServerModel.bind(f.store);
+  let permitted = false;
+  t.mock.method(f.store, "leaseServerModel", () => {
+    if (!permitted) return null;
+    permitted = false;
+    return take();
+  });
+  return () => {
+    permitted = true;
+    return runServerModel(f.store);
+  };
+}
+
+test("Telegram HTTP acknowledges two local Ollama turns before inference and keeps commands out of prompts",
+  { timeout: 180_000 }, async t => {
+    const marker = "AGAT-" + randomUUID().slice(0, 8);
+    const { endpoint, model, inputs, limits } = await localChatModel(t, marker);
+    const f = fixture(t, undefined, [endpoint]);
+    const execute = controlChatModel(t, f);
+    const witness = f.newStore();
+    t.after(() => witness.close());
+    const connection = f.store.modelConnections.create("alpha", { name: "Local", provider: "ollama",
+      endpoint, model, maxTokens: 1536 }, "admin");
+    const systemPrompt = "Remember the code from the user. Reply with the code only. /no_think";
+    const agent = f.store.createAgent({ name: "Memory", role: "Answers", model: connection.reference,
+      systemPrompt }, "alpha");
+    const url = await f.create({ agentId: agent.id, bindingId: f.binding.id });
+    const prompts = ["Remember this code and repeat it exactly: " + marker + " /no_think",
+      "What was the code in my previous message? Repeat that exact code. /no_think"];
+    const pump = ChatService.prototype.pump;
+    const started = Date.now();
+    await withTelegramIngress(t, f, async post => {
+      const send = async (id: number, text: string) => {
+        const input = update(id, text);
+        input.message.date += 2;
+        const result = await post(JSON.stringify(input));
+        assert.equal(result.status, 200);
+        assert.deepEqual(await result.json(), { ok: true });
+      };
+      const flush = async () => {
+        f.advance(90_000);
+        await pump.call(f.chat);
+      };
+      await send(1, "/help");
+      await flush();
+      assert.match(f.sent[0]!.telegram!.text, /\/status.*\/cancel.*\/new/);
+      assert.equal(await execute(), null);
+      for (const [index, prompt] of prompts.entries()) {
+        const event = 10 + index * 10;
+        await send(event, prompt);
+        // An independent connection must see a committed turn and its
+        // admission notice immediately, before any retry or model execution.
+        const admitted = witness.db.prepare(`SELECT t.run, r.status FROM chat_inbox i
+          JOIN chat_turns t ON t.id = i.turn_id JOIN runs r ON r.id = t.run
+          JOIN chat_outbox o ON o.session = t.session AND json_extract(o.body, '$.turnId') = t.id
+          WHERE t.prompt = ? AND o.status = 'pending' AND json_extract(o.body, '$.type') = 'accepted'`).all(prompt);
+        assert.equal(admitted.length, 1);
+        assert.equal(admitted[0]!.status, "queued");
+        const history = await f.read(url);
+        assert.equal(history.turns.length, index + 1);
+        const turn = history.turns[index]!;
+        assert.equal(turn.status, "queued");
+        assert.equal(turn.answer, null);
+        assert.equal(turn.prompt, prompt);
+        assert.equal(turn.runId, admitted[0]!.run);
+        await send(event, prompt);
+        assert.deepEqual(await f.read(url), history);
+        const run = f.store.getRun(turn.runId, "alpha")!;
+        assert.equal(f.store.getRun(turn.runId, "default"), null);
+        if (!index) assert.equal(run.input, prompt);
+        else {
+          assert.ok(!prompt.includes(marker));
+          const prior = [{ prompt: prompts[0], answer: history.turns[0]!.answer }];
+          assert.equal(run.input, "История диалога (JSON)\n" + JSON.stringify(prior) + "\nТекущий запрос\n" + prompt);
+        }
+        await send(event + 1, "/status");
+        await flush();
+        assert.deepEqual(f.sent.slice(-2).map(x => x.event.type), ["accepted", "status"]);
+        for (const delivery of f.sent.slice(-2)) {
+          assert.equal(delivery.telegram!.recipient, f.binding.externalUserId);
+          assert.equal(delivery.event.runId, turn.runId);
+          assert.ok(delivery.telegram!.text.includes(origin + "/#runs/" + turn.runId));
+        }
+        assert.match(f.sent.at(-1)!.telegram!.text, /в очереди/);
+        assert.equal((await execute())?.reason, "lease.completed");
+        await flush();
+        const completed = (await f.read(url)).turns[index]!;
+        assert.equal(completed.status, "completed");
+        assert.ok(completed.answer && completed.answer.includes(marker), "The local answer must recover the original code");
+        if (model === "local-fixture") assert.equal(completed.answer, marker + " reply " + (index + 1));
+        assert.deepEqual(inputs[index], [{ role: "system", content: systemPrompt }, { role: "user", content: run.input }]);
+        const delivery = f.sent.at(-1)!;
+        assert.equal(delivery.event.type, "completed");
+        assert.equal(delivery.event.runId, turn.runId);
+        assert.ok(delivery.telegram!.text.includes(completed.answer));
+        assert.ok(delivery.telegram!.text.includes(origin + "/#runs/" + turn.runId));
+      }
+      const cancelTurn = async (id: number, prompt: string, fresh: boolean) => {
+        await send(id, prompt);
+        const queued = await f.read(url);
+        assert.equal(queued.turns.length, fresh ? 1 : 3);
+        const turn = queued.turns.at(-1)!;
+        assert.equal(turn.prompt, prompt);
+        assert.equal(turn.status, "queued");
+        if (fresh) assert.equal(f.store.getRun(turn.runId, "alpha")?.input, prompt);
+        await send(id + 1, "/cancel");
+        await flush();
+        const stopped = (await f.read(url)).turns.at(-1)!;
+        assert.equal(stopped.runId, turn.runId);
+        assert.equal(stopped.status, "cancelled");
+        assert.equal(f.sent.at(-1)!.event.type, "cancelled");
+        assert.equal(f.sent.at(-1)!.event.runId, turn.runId);
+        assert.equal(await execute(), null);
+      };
+      await cancelTurn(30, "Cancel this turn", false);
+      const before = await f.read(url);
+      await send(32, "/new");
+      await flush();
+      const after = await f.read(url);
+      assert.deepEqual(after.turns, []);
+      assert.notEqual(after.historyVersion, before.historyVersion);
+      assert.equal(f.sent.at(-1)!.event.type, "reset");
+      assert.equal(f.store.getRun(before.turns[0]!.runId, "alpha")?.status, "completed");
+      await cancelTurn(33, "A new conversation without context", true);
+      assert.equal(inputs.length, 2);
+      assert.deepEqual(limits, [1536, 1536]);
+      const calls = f.store.db.prepare("SELECT run_id, details_json FROM model_calls WHERE project_id = 'alpha'").all();
+      assert.equal(calls.length, 2);
+      for (const turn of before.turns.slice(0, 2)) {
+        const recorded = calls.find(call => call.run_id === turn.runId);
+        assert.ok(recorded);
+        const details = JSON.parse(String(recorded.details_json));
+        assert.equal(details.provider, "ollama");
+        assert.equal(details.actualModel, model);
+      }
+      assert.deepEqual(f.sent.map(x => x.event.type), [
+        "help", "accepted", "status", "completed", "accepted", "status", "completed",
+        "accepted", "cancelled", "reset", "accepted", "cancelled",
+      ]);
+      assert.ok(f.sent.every(x => x.telegram?.recipient === f.binding.externalUserId && x.event.projectId === "alpha" &&
+        x.event.conversationId === url.split("/").at(-1)));
+      assert.equal(new Set(f.sent.map(entry => entry.event.eventId)).size, f.sent.length);
+      t.diagnostic(JSON.stringify({ model, elapsedMs: Date.now() - started, retained: true,
+        delivery: f.sent.map(x => x.event.type) }));
+    });
+  });
+
+test("background Telegram delivery and OpenRouter inference respect per-turn consent across HTTP",
+  { timeout: 60_000 }, async t => {
+    const f = fixture(t);
+    const connection = f.store.modelConnections.create("alpha", { provider: "openrouter", name: "Chat writer",
+      model: "org/writer", upstream: "vendor", inputMicros: 1, outputMicros: 1, contextWindow: 4096, maxTokens: 256,
+      budgetMicros: 20_000, apiKey: "synthetic-chat-key" }, "admin");
+    f.store.modelConnections.limits("alpha", { revision: 0, budgetMicros: 20_000, runMicros: 5_000 }, "admin");
+    const systemPrompt = "Short answers only.";
+    const agent = f.store.createAgent({ name: "Assistant", role: "Answers", systemPrompt, model: connection.reference }, "alpha");
+    const url = await f.create({ agentId: agent.id, bindingId: f.binding.id });
+    const deliveries: { chat_id: string; text: string; protect_content: boolean; link_preview_options: unknown }[] = [];
+    const requests: { model: string; messages: unknown[]; provider: { only: string[]; allow_fallbacks: boolean } }[] = [];
+    const answers = ["Первый ответ", "Уточнённый ответ"];
+    const prompts = ["Открытый вопрос", "Уточните первый ответ"];
+    const release: (() => void)[] = [];
+    const gates = answers.map(() => new Promise<void>(ready => release.push(ready)));
+    const resolved: string[] = [];
+    const connections: boolean[] = [];
+    const charges = [71, 83];
+    const routes = telegramStub(t, (route, raw) => {
+      const body = JSON.parse(raw);
+      if (route === "/bot" + token + "/sendMessage") {
+        deliveries.push(body);
+        return { ok: true, result: { message_id: 3000 + deliveries.length, date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(body.chat_id), type: "private" }, from: { id: 123456, is_bot: true }, text: body.text } };
+      }
+      if (route === "/api/v1/chat/completions") {
+        const index = requests.length;
+        requests.push(body);
+        return gates[index]?.then(() => ({ model: "org/writer", provider: "vendor",
+          usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101, cost: charges[index]! / 1_000_000 },
+          choices: [{ message: { role: "assistant", content: answers[index] }, finish_reason: "stop" }],
+        })) ?? new Error("Extra model request");
+      }
+      return new Error("Unexpected request");
+    }, host => resolved.push(host), undefined, options => {
+      const model = options.path === "/api/v1/chat/completions";
+      const expected = model ? "openrouter.ai" : "api.telegram.org";
+      const headers = options.headers as Record<string, string>;
+      connections.push(options.method === "POST" && options.hostname === "2001:4860:abcd::1" &&
+        options.servername === expected && options.rejectUnauthorized === true &&
+        headers.host === expected && headers.authorization === (model ? "Bearer synthetic-chat-key" : undefined));
+    });
+    const waitFor = async (reason: string, check: () => boolean) => {
+      const deadline = Date.now() + 12_000;
+      while (!check()) {
+        t.signal.throwIfAborted();
+        assert.ok(Date.now() < deadline, reason);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+    const events = () => f.store.db.prepare("SELECT id, status, body FROM chat_outbox ORDER BY seq").all();
+    const delivered = (count: number) => waitFor("Expected " + count + " confirmed notifications", () => {
+      const rows = events();
+      return rows.length >= count && rows.every(row => row.status === "delivered");
+    });
+    const runIds: string[] = [];
+    await withTelegramIngress(t, f, async post => {
+      const send = async (id: number, text: string) => {
+        const input = update(id, text);
+        input.message.date += 2;
+        const body = JSON.stringify(input);
+        const submit = async () => {
+          const response = await post(body);
+          assert.equal(response.status, 200);
+          assert.deepEqual(await response.json(), { ok: true });
+        };
+        await submit();
+        return submit;
+      };
+      try {
+        let previous = "";
+        for (const [index, prompt] of prompts.entries()) {
+          const n = 1 + index * 4;
+          await send(n, index ? "/public " + previous + " Stale consent" : "Unapproved input");
+          await delivered(n);
+          assert.equal(requests.length, index);
+          assert.equal(f.count(), index);
+          const challenge = deliveries[n - 1]!.text;
+          assert.match(challenge, /openrouter/);
+          const code = /\/public ([0-9a-f]{12})/.exec(challenge)?.[1];
+          assert.ok(code && code !== previous);
+          previous = code;
+          const message = "/public " + code + " " + prompt;
+          const repeat = await send(n + 1, message);
+          assert.equal(f.count(), index + 1);
+          await waitFor("Expected model start without a manual lease", () => {
+            const failed = f.store.db.prepare("SELECT id FROM runs WHERE project_id = 'alpha' AND status = 'failed'").get();
+            assert.ok(!failed, "A model run failed before dispatch");
+            return requests.length > index;
+          });
+          await repeat();
+          await send(n + 2, "/status");
+          await delivered(n + 2);
+          assert.equal(requests.length, index + 1);
+          const active = f.store.db.prepare("SELECT run FROM chat_turns WHERE status='active'").all();
+          assert.equal(active.length, 1);
+          const runId = String(active[0]!.run);
+          runIds.push(runId);
+          const link = origin + "/#runs/" + runId;
+          assert.ok(deliveries[n]!.text.includes(link));
+          assert.ok(deliveries[n + 1]!.text.includes(link));
+          assert.match(deliveries[n + 1]!.text, /выполняется/);
+          const sent = requests[index]!;
+          assert.equal(sent.model, "org/writer");
+          assert.deepEqual(sent.provider.only, ["vendor"]);
+          assert.equal(sent.provider.allow_fallbacks, false);
+          const prior = [{ prompt: prompts[0], answer: answers[0] }];
+          const input = index === 0 ? prompt :
+            "История диалога (JSON)\n" + JSON.stringify(prior) + "\nТекущий запрос\n" + prompt;
+          assert.deepEqual(sent.messages, [{ role: "system", content: systemPrompt }, { role: "user", content: input }]);
+          assert.ok(!JSON.stringify(sent).includes(code));
+          release[index]!();
+          // No owner GET or manual pump should be needed to join the final answer.
+          await delivered(n + 3);
+          assert.ok(deliveries[n + 2]!.text.includes(answers[index]!));
+          assert.ok(deliveries[n + 2]!.text.includes(link));
+        }
+      } finally { for (const ready of release) ready(); }
+    }, "mock-https");
+    const history = await f.read(url);
+    assert.deepEqual(history.turns.map(turn => turn.runId), runIds);
+    assert.deepEqual(history.turns.map(turn => turn.prompt), prompts);
+    assert.deepEqual(history.turns.map(turn => turn.answer), answers);
+    const durable = events();
+    assert.deepEqual(durable.map(row => {
+      const event = JSON.parse(String(row.body));
+      assert.equal(event.eventId, row.id);
+      assert.equal(event.projectId, "alpha");
+      assert.equal(event.conversationId, url.split("/").at(-1));
+      return [event.type, event.runId, event.turnId];
+    }), history.turns.flatMap(turn => [
+      ["blocked", null, null],
+      ...["accepted", "status", "completed"].map(type => [type, turn.runId, turn.id]),
+    ]));
+    assert.equal(deliveries.length, 8);
+    assert.equal(requests.length, 2);
+    assert.equal(routes.length, 10);
+    assert.deepEqual(connections, Array(10).fill(true));
+    assert.deepEqual(resolved.sort(), [...Array(8).fill("api.telegram.org"), "openrouter.ai", "openrouter.ai"]);
+    for (const delivery of deliveries) {
+      assert.equal(delivery.chat_id, f.binding.externalUserId);
+      assert.equal(delivery.protect_content, true);
+      assert.deepEqual(delivery.link_preview_options, { is_disabled: true });
+      assert.doesNotMatch(delivery.text, /synthetic-chat-key|Stale consent|Unapproved input/);
+    }
+    const calls = f.store.db.prepare("SELECT run_id, status, charged_micros, details_json FROM model_calls WHERE project_id='alpha'").all();
+    assert.equal(calls.length, 2);
+    for (const [index, id] of runIds.entries()) {
+      const call = calls.find(item => item.run_id === id);
+      assert.equal(call?.status, "settled");
+      assert.equal(call.charged_micros, charges[index]);
+      const details = JSON.parse(String(call.details_json));
+      assert.equal(details.actualProvider, "vendor");
+      assert.equal(details.actualModel, "org/writer");
+    }
+  });
+
+for (const reason of ["project", "run", "connection", "damaged", "legacy"] as const) {
+  test("Telegram reports a server-side budget refusal without publishing model or error details for " + reason, async t => {
+    const f = fixture(t);
+    const requests = telegramStub(t, () => new Error("Unexpected model request"));
+    const registry = f.store.modelConnections;
+    const model = registry.create("alpha", { provider: "openrouter", name: "Private configuration", model: "org/writer",
+      upstream: "vendor", inputMicros: 1, outputMicros: 1, maxTokens: 256, contextWindow: 4096,
+      budgetMicros: reason === "connection" ? 711 : 20_000, apiKey: "synthetic-only-key" }, "admin");
+    if (reason === "run" || reason === "connection") registry.limits("alpha", { revision: 0,
+      budgetMicros: 20_000, runMicros: reason === "run" ? 812 : 10_000 }, "admin");
+    const agent = f.store.createAgent({ name: "Assistant", role: "Help", systemPrompt: "Answer.", model: model.reference }, "alpha");
+    const url = await f.create({ bindingId: f.binding.id, agentId: agent.id });
+    const info = await f.chat.request(f.actor, "GET", url) as { consentCode: string };
+    f.receive(1, "/public " + info.consentCode + " Synthetic request");
+    const turn = (await f.read(url)).turns[0]!;
+    assert.equal((await runServerModel(f.store))?.reason, "lease.failed");
+    const event = f.store.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='stage.failed'").get(turn.runId);
+    assert.equal(JSON.parse(String(event?.data_json)).modelFailure, "budget");
+    const metadata = reason === "damaged" ? '{"modelFailure":"other","modelFailure":"budget"}'
+      : reason === "legacy" ? "{}" : String(event!.data_json);
+    f.store.db.prepare("UPDATE events SET data_json=?, message='private error detail' WHERE run_id=? AND type='stage.failed'")
+      .run(metadata, turn.runId);
+    f.restart();
+    await f.chat.pump();
+    assert.deepEqual(requests, []);
+    assert.equal(f.store.modelConnections.summary("alpha").calls.length, 0);
+    assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "failed"]);
+    const failure = f.sent[1]!;
+    assert.equal(failure.event.runId, turn.runId);
+    assert.equal(failure.telegram?.recipient, f.binding.externalUserId);
+    const line = failure.telegram!.text;
+    const expected = reason === "damaged" || reason === "legacy" ? "Ошибка выполнения. Проверьте журнал запуска."
+      : "Недостаточно бюджета для вызова модели. Попросите администратора проверить лимиты проекта, запуска и подключения.";
+    assert.equal(line, expected + "\n" + origin + "/#runs/" + turn.runId);
+    const saved = (await f.read(url)).turns[0]!;
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.answer, null);
+    await f.chat.pump();
+    assert.equal(f.sent.length, 2);
+  });
+}
+
+test("a worker's own failure message cannot select a Telegram budget diagnosis", async t => {
+  const f = fixture(t);
+  const url = await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Test worker error");
+  const turn = (await f.read(url)).turns[0]!;
+  for (const retrying of [true, true, false]) {
+    const lease = f.store.leaseNext(f.worker.id);
+    assert.ok(lease);
+    const failure = f.store.failLease(f.worker.id, lease.leaseId,
+      "Недостаточный бюджет проекта, запуска или подключения", undefined, "budget");
+    assert.equal(failure.retrying, retrying);
+  }
+  const event = f.store.db.prepare("SELECT data_json FROM events WHERE run_id=? AND type='stage.failed'").get(turn.runId);
+  assert.equal(JSON.parse(String(event?.data_json)).modelFailure, undefined);
+  f.store.db.prepare("UPDATE events SET data_json=? WHERE run_id=? AND type='stage.failed'")
+    .run('{"modelFailure":"budget"}', turn.runId);
+  await f.chat.pump();
+  assert.equal(f.sent.at(-1)?.telegram?.text, "Ошибка выполнения. Проверьте журнал запуска.\n" + origin + "/#runs/" + turn.runId);
+});
+
+test("Telegram never interprets an unknown command, an attempted vote or misplaced consent as a new turn", async t => {
+  const f = fixture(t);
+  const path = await f.create({ bindingId: f.binding.id });
+  const commands = ["/approve secret", "/reject@some_bot", "/cancel later", "/start test", "  /STATUS  ",
+    "/public abcdefabcdef Private message", "/unknown", "/new now", "/"];
+  for (const [index, command] of commands.entries()) {
+    f.receive(index + 1, command);
+    f.receive(index + 1, command);
+  }
+  f.restart();
+  await f.chat.pump();
+  assert.equal(f.sent.length, commands.length);
+  for (const item of f.sent) {
+    assert.equal(item.event.type, "blocked");
+    assert.equal(item.event.runId, null);
+    assert.match(item.telegram!.text, /Команда не выполнена.*Агат.*\/status.*\/help/);
+    assert.doesNotMatch(item.telegram!.text, /secret|public|abcdef|Private message|some_bot/);
+  }
+  assert.equal(f.count(), 0);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM runs").get()!.n, 0);
+  f.receive(10, "Разберите путь /var/log");
+  f.finish("Проверено");
+  f.receive(11, "/approve");
+  f.receive(12, "/status");
+  await f.chat.pump();
+  assert.deepEqual(f.sent.slice(-4).map(item => item.event.type), ["accepted", "completed", "blocked", "status"]);
+  assert.deepEqual((await f.read(path)).turns.map(item => item.prompt), ["Разберите путь /var/log"]);
+  assert.match(f.sent.at(-1)!.telegram!.text, /завершён\.\nhttps:.*#runs\//);
+  assert.doesNotMatch(f.sent.at(-1)!.telegram!.text, /#approvals/);
+
+  // The browser API accepts free text, even when the first character is a slash.
+  const web = await f.create();
+  await f.chat.request(f.actor, "POST", web + "/turns", { eventId: "file", text: "/var/log" });
+  assert.equal((await f.read(web)).turns[0]!.prompt, "/var/log");
+});
+
+for (const state of ["pending", "no-scope", "lost-role", "voted", "expired", "replaced", "before-send", "at-dispatch"] as const) {
+  test("Telegram only links a live authorized tool vote without acting or exposing inputs: " + state, async t => {
+    const f = fixture(t);
+    const tools = normalizeCatalogTools("fixture", [{ name: "write_note", inputSchema: { type: "object" },
+      annotations: { destructiveHint: true } }]);
+    const telemetry = new CoordinatorTelemetry({ enabled: false, serviceName: "chat", exporterEndpoint: "" });
+    let effects = 0;
+    const gateway = new McpGateway(f.store, telemetry, { enabled: true, requestTimeoutSeconds: 10,
+      maxResponseBytes: 1_000_000, approvalTtlSeconds: 300 }, {
+      async listTools() { return { tools, ttlMs: 60_000, cacheScope: "private" }; },
+      async callTool() { effects++; return assert.fail("A Telegram message must not execute a tool"); },
+    });
+    const server = await gateway.createServer({ name: "Synthetic", namespace: "fixture", endpoint: "https://fixture.invalid/mcp",
+      defaultPolicy: "approval", trustAnnotations: true }, "alpha");
+    f.store.saveMcpCatalog(String(server.id), tools, 600_000, "private");
+    f.ids.deleteBinding(f.binding.id, "alpha");
+    const user = f.ids.createPrincipal({ username: "author", kind: "user", roles: ["designer", "operator"], projectIds: ["alpha"] });
+    const grant = f.ids.issueCredential(user.subject, { label: "Chat", application: "browser", purpose: "personal",
+      roles: user.roles, projectIds: user.projectIds, scopes: state === "no-scope" ? ["read", "run"] : ["read", "run", "approve"],
+      expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+    const actor = { ...f.ids.verify(grant.token), projectId: "alpha" };
+    const binding = f.ids.createBinding({ provider: "telegram", installationId: "123456", externalUserId: "23456",
+      projectId: "alpha", subject: user.subject });
+    await f.chat.request(actor, "POST", base + "conversations", { agentId: f.agent.id, bindingId: binding.id });
+    f.advance(2000);
+    f.receive(1, "Составить заметку");
+    const runId = String(f.store.db.prepare("SELECT run FROM chat_turns").get()!.run);
+    const lease = f.store.leaseNext(f.worker.id, "test", true)!;
+    const call = await gateway.callLeaseTool({ nodeId: f.worker.id, leaseId: lease.leaseId,
+      clientCallId: "private", publicName: "fixture__write_note", arguments: { note: "Private input" } });
+    assert.equal(call.status, "waiting_approval");
+    if (state === "replaced") {
+      const other = await gateway.callLeaseTool({ nodeId: f.worker.id, leaseId: lease.leaseId,
+        clientCallId: "another", publicName: "fixture__write_note", arguments: { note: "Second input" } });
+      assert.equal(other.status, "waiting_approval");
+    }
+    f.receive(2, "/status");
+    f.receive(3, "/approve " + call.callId);
+    f.receive(4, "/reject");
+    f.receive(5, "/cancel now");
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM mcp_tool_call_approvals").get()!.n, 0);
+    assert.equal(f.store.db.prepare("SELECT status FROM mcp_tool_calls WHERE id = ?").get(call.callId)!.status, "waiting_approval");
+    if (state === "before-send" || state === "at-dispatch") {
+      const sent: Delivery[] = [];
+      let now = Date.now() + 3000;
+      let revoked = false;
+      const channel = new ChatService(f.store, f.ids, config, async (entry, verify, dispatch) => {
+        assert.ok(dispatch);
+        if (!revoked && entry.event.type === "status") {
+          assert.match(entry.telegram!.text, /#approvals/);
+          if (state === "at-dispatch") verify();
+          f.ids.updatePrincipal(user.subject, { roles: ["designer"] });
+          revoked = true;
+          if (state === "before-send") verify();
+        }
+        dispatch(() => { sent.push(entry); });
+        return { status: "delivered" };
+      }, () => now);
+      try {
+        await channel.pump();
+        assert.equal(revoked, true);
+        assert.deepEqual(sent.map(item => item.event.type), ["accepted"]);
+        assert.equal(f.store.db.prepare("SELECT status FROM chat_outbox WHERE seq=2").get()!.status, "retry");
+        now += 3000;
+        await channel.pump();
+        await channel.pump();
+        assert.deepEqual(sent.map(item => item.event.type), ["accepted", "status", "blocked", "blocked", "blocked"]);
+        assert.ok(sent[1]!.telegram!.text.endsWith(origin + "/#runs/" + runId));
+        assert.doesNotMatch(sent[1]!.telegram!.text, /#approvals/);
+        assert.equal(effects, 0);
+      } finally { channel.stop(); }
+      return;
+    }
+    if (state === "lost-role") f.ids.updatePrincipal(user.subject, { roles: ["designer"] });
+    if (state === "voted" || state === "replaced") {
+      assert.equal((await gateway.decideCall(call.callId, "approve", "alpha", user.subject)).approvalCount, 1);
+    }
+    if (state === "expired") f.advance(301_000);
+    f.restart();
+    await f.chat.pump();
+    assert.deepEqual(f.sent.map(entry => entry.event.type), ["accepted", "status", "blocked", "blocked", "blocked"]);
+    const report = f.sent[1]!.telegram!.text;
+    assert.ok(report.includes(origin + "/#runs/" + runId));
+    if (state === "pending") {
+      assert.ok(report.endsWith(origin + "/#approvals/" + runId));
+      assert.match(report, /после входа в проект диалога/);
+    } else assert.doesNotMatch(report, /#approvals/);
+    assert.doesNotMatch(JSON.stringify(f.sent), /Private input|Second input|write_note|Составить заметку|statusApproval/);
+    assert.ok(!JSON.stringify(f.sent).includes(call.callId));
+    assert.equal(effects, 0);
+    assert.equal(f.count(), 1);
+  });
+}
+
+test("a running Telegram turn without a pending action only links to the run", async t => {
+  const f = fixture(t);
+  await f.create({ bindingId: f.binding.id });
+  f.receive(1, "Status");
+  assert.ok(f.store.leaseNext(f.worker.id));
+  f.receive(2, "/status");
+  await f.chat.pump();
+  assert.deepEqual(f.sent.map(entry => entry.event.type), ["accepted", "status"]);
+  assert.match(f.sent[1]!.telegram!.text, /выполняется\.\nhttps:.*#runs\//);
+  assert.doesNotMatch(f.sent[1]!.telegram!.text, /#approvals/);
+});
+
+test("Telegram never publishes a partial Ollama answer even if the expected code is already present", async t => {
+  const { endpoint, model, inputs, limits } = await localChatModel(t, "sensitive-marker", true);
+  const f = fixture(t, undefined, [endpoint]);
+  const connection = f.store.modelConnections.create("alpha", { name: "Local", provider: "ollama",
+    endpoint, model, maxTokens: 512 }, "admin");
+  const agent = f.store.createAgent({ name: "Short", role: "Answers", model: connection.reference, systemPrompt: "Answer." }, "alpha");
+  const url = await f.create({ agentId: agent.id, bindingId: f.binding.id });
+  f.receive(1, "Repeat sensitive-marker");
+  assert.equal((await runServerModel(f.store))?.reason, "lease.failed");
+  await f.chat.pump();
+  const turn = (await f.read(url)).turns[0]!;
+  assert.equal(turn.status, "failed");
+  assert.equal(turn.answer, null);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(limits, [512]);
+  const call = f.store.modelConnections.summary("alpha").calls.find(entry => entry.run_id === turn.runId);
+  assert.equal(call?.details.contextLimit, "model_output");
+  assert.deepEqual(f.sent.map(item => item.event.type), ["accepted", "failed"]);
+  assert.doesNotMatch(JSON.stringify(f.sent), /sensitive-marker|reply 1/);
+  assert.ok(f.sent[1]!.telegram!.text.endsWith(origin + "/#runs/" + turn.runId));
+});

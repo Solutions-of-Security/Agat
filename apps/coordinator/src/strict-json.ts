@@ -1,7 +1,6 @@
-// Upstream receipts can include large arrays unrelated to accounting.
-// Inspect only selected accounting objects in the existing key pass,
-// without a recursive JSON.parse reviver.
-type NumberMode = "unsigned-integer" | "round-trip" | {
+// Inspect just the selected objects in the key pass. Unrelated fields can
+// contain large arrays or decimals that the caller does not consume.
+export type NumberMode = "unsigned-integer" | "round-trip" | {
   child: string;
   details?: ReadonlySet<string>;
   record: (parent:Record<string,unknown>, key:string, value:number, source:string)=>void;

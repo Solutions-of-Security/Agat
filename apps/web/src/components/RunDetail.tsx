@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { useProcessResult } from "./useProcessResult";
 import { RunExternalActions } from "./RunExternalActions";
 import { RunModelHistory } from "./RunModelHistory";
+import { workspaceTarget, type WorkspaceTarget } from "../lib/workspaceReview";
 import { RequestDataSummary } from "./ModelDataPolicies";
 import { buildApprovalInboxItems } from "../approvalInbox";
 import { api, subscribeToAdminTokenRequests } from "../lib/api";
@@ -141,7 +142,7 @@ function eventKind(event: AgatEvent): TraceKind {
   if (structuredKind === "input" || event.type === "trace.input") return "input";
   if (structuredKind === "model_call" || event.type === "routing.selected") return "model";
   if (structuredKind === "knowledge" || event.type === "knowledge.retrieved") return "knowledge";
-  if (structuredKind === "tool_call") return "tool";
+  if (structuredKind === "tool_call" || event.type.startsWith("mcp.call.")) return "tool";
   if (structuredKind === "progress") return "progress";
   if (structuredKind === "output" || event.type === "stage.completed") return "output";
   if (structuredKind === "artifact" || event.type === "artifact.created") return "artifact";
@@ -154,7 +155,7 @@ function eventMatchesFilter(event: AgatEvent, filter: TraceFilter) {
   if (filter === "progress") return ["input", "progress", "output", "lifecycle", "artifact"].includes(kind);
   if (filter === "model") return kind === "model";
   if (filter === "knowledge") return kind === "knowledge";
-  if (filter === "tool") return kind === "tool";
+  if (filter === "tool") return kind === "tool" || event.type.startsWith("mcp.call.");
   return kind === "error";
 }
 
@@ -193,7 +194,23 @@ function sourcesThrough(run: Run, position: number, sources: KnowledgeSource[]) 
   return sourcesForAttempts(sources, run.stages.filter(stage => stage.status === "completed" && stage.position <= position));
 }
 
+const WorkspaceReview = lazy(() => import("./WorkspaceReview"));
+
+function ReviewButton({ target }: { target: WorkspaceTarget }) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button type="button" className="button button--secondary" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      <Icon name="terminal" size={16} />Патч и тесты
+    </button>
+    {open && <Suspense fallback={<span role="status">Открываем проверку…</span>}>
+      <WorkspaceReview target={target} download={triggerDownload} onClose={() => setOpen(false)} />
+    </Suspense>}
+  </>;
+}
+
 interface TraceTimelineProps {
+  reviewProject: string | null;
+  accessRevision: number;
   run: Run;
   events: AgatEvent[];
   loading: boolean;
@@ -202,7 +219,7 @@ interface TraceTimelineProps {
   onExport: () => void;
 }
 
-function TraceTimeline({ run, events, loading, error, truncated, onExport }: TraceTimelineProps) {
+function TraceTimeline({ run, events, loading, error, truncated, onExport, reviewProject, accessRevision }: TraceTimelineProps) {
   const [filter, setFilter] = useState<TraceFilter>("all");
   const stageNames = useMemo(
     () => new Map(run.stages.map((stage) => [stage.id, stage.agent.name])),
@@ -254,12 +271,13 @@ function TraceTimeline({ run, events, loading, error, truncated, onExport }: Tra
         ) : filteredEvents.map((event) => {
           const kind = eventKind(event);
           const stageName = event.stageId ? stageNames.get(event.stageId) : null;
+          const target = reviewProject ? workspaceTarget(reviewProject, run, event) : null;
           return (
             <details className={`trace-entry trace-entry--${kind}`} key={event.id}>
               <summary>
                 <time>{eventTime(event.createdAt)}</time>
                 <span className="trace-entry__kind">{traceKindCopy[kind]}</span>
-                <span className="trace-entry__message">{event.message}</span>
+                <span className="trace-entry__message">{event.message}{target ? " · Патч и тесты" : ""}</span>
                 {stageName ? <small>{stageName}</small> : null}
                 <Icon name="chevron" size={14} />
               </summary>
@@ -269,6 +287,7 @@ function TraceTimeline({ run, events, loading, error, truncated, onExport }: Tra
                   <div><dt>Event ID</dt><dd className="mono">{event.id}</dd></div>
                   {event.nodeId ? <div><dt>Node ID</dt><dd className="mono">{event.nodeId}</dd></div> : null}
                 </dl>
+                {target && <ReviewButton key={JSON.stringify([target, accessRevision])} target={target} />}
                 {event.data ? <pre>{JSON.stringify(event.data, null, 2)}</pre> : <p>Дополнительных данных нет.</p>}
               </div>
             </details>
@@ -562,6 +581,7 @@ interface RunDetailProps {
   onRefresh?: () => void;
   usageEnabled?: boolean;
   canPrepareEval?: boolean;
+  canReviewWorkspace?: boolean;
   canSaveReportFacts?: boolean;
   onReportRun?: (runId: string) => Promise<void>;
   run: Run | null;
@@ -596,6 +616,7 @@ function ReportOpening({ artifactId, project }: { artifactId: string; project: s
 export function RunDetail({
   visible,
   subscriptionsEnabled,
+  canReviewWorkspace,
   collections,
   canManageSources,
   canOpenProcesses,
@@ -1194,6 +1215,9 @@ export function RunDetail({
             <TabPanel active={activeTab === "trace"} idPrefix="run-detail" tabId="trace">
               <DecisionObservations observations={trace?.run.id === run.id ? trace.decisionObservations ?? [] : []} stages={detailedRun.stages} />
               <TraceTimeline
+                reviewProject={visible && technicalOpen && activeTab === "trace" && canReviewWorkspace && !staleMessage && !traceError
+                  ? projectId : null}
+                accessRevision={accessRevision}
                 run={detailedRun}
                 events={traceEvents}
                 loading={traceLoading}

@@ -142,3 +142,89 @@ test("extra HTTP fields cannot hide a valid MCP call or its reconciliation", asy
   await expect(list.getByRole("button", {name: /Сверить результат/})).toBeVisible();
   await expect(list.getByRole("button", {name: /Копировать ключ/})).toHaveCount(0);
 });
+
+test("isolated MCP cleanup stays independent of the receipt and updates without another call", async ({ page, recovery }, info) => {
+  const { store, base } = recovery;
+  const model = "audit-test";
+  store.createMcpServer({ name: "Сборка", namespace: "build", transport: "container", defaultPolicy: "approval",
+    sandbox: { image: "example.invalid/build@sha256:" + "a".repeat(64), command: ["/opt/tool"],
+      tool: { name: "verify", inputSchema: { type: "object" } } } });
+  const agent = store.createAgent({ name: "Проверка изменений", role: "Проверка", model, systemPrompt: "Synthetic" });
+  const node = store.registerNode({ name: "fixture", platform: "test", models: [model] });
+  const run = store.createRun({ name: "Проверка сборки", input: "Fixture", agentIds: [agent.id], approvalRequired: false });
+  const lease = store.leaseNext(node.id);
+  const create = (key, completed) => {
+    const { callId } = store.beginMcpToolCall({ nodeId: node.id, leaseId: lease.leaseId, publicName: "build__verify",
+      clientCallId: key, arguments: {}, approvalTtlSeconds: 120, executionTtlSeconds: 60 }).call;
+    expect(store.approveMcpToolCall(callId, "default", "operator", 90).execution).toBeTruthy();
+    if (completed) store.completeMcpToolCall(callId, { message: "PRIVATE result" });
+    else store.failMcpToolCall(callId, "PRIVATE details");
+    return callId;
+  };
+  const stopped = { job: "stopped", secret: "delete_requested", networkPolicy: "delete_requested" };
+  const accepted = create("request", false);
+  store.recordMcpSandboxCleanup(accepted, stopped);
+  const none = create("none", false);
+  store.recordMcpSandboxCleanup(none, { job: "not_submitted", secret: "not_submitted", networkPolicy: "not_submitted" });
+  const unclear = create("unknown", false);
+  store.recordMcpSandboxCleanup(unclear, { job: "unconfirmed", secret: "delete_requested", networkPolicy: "retained" });
+  const missing = create("missing", true);
+  expect(store.failLease(node.id, lease.leaseId, "Interrupted").retrying).toBe(false);
+  await page.goto(base + "/#runs/" + run.id);
+  const list = page.getByRole("region", { name: "Внешние действия MCP" });
+  const row = id => list.getByRole("listitem").filter({ hasText: id });
+  await expect(row(missing)).toContainText("Ответ получен");
+  await expect(row(missing)).toContainText("Нет отчёта об очистке");
+  await expect(row(unclear)).toContainText("Проверьте очистку среды");
+  await expect(row(none)).toContainText("создание ресурсов не начиналось");
+  await expect(row(accepted)).toContainText("Удаление ресурсов запрошено");
+  await expect(row(accepted)).toContainText("Исход неизвестен");
+  await expect(list).not.toContainText(/PRIVATE|delete_requested|unconfirmed|sandboxCleanup/);
+  expect(await list.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  for (const id of [accepted, none, unclear, missing]) {
+    const note = row(id).locator(".run-mcp__cleanup");
+    await note.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+    await expect(note).toBeInViewport({ ratio: 0.99 });
+    expect(await note.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    })).toBe(true);
+  }
+  await page.screenshot({ path: info.outputPath("cleanup.png"), animations: "disabled", scale: "css" });
+  await submit(row(unclear));
+  await expect(row(unclear)).toContainText("Запись подтверждена");
+  await expect(row(unclear)).toContainText("Проверьте очистку среды");
+  store.recordMcpSandboxCleanup(missing, stopped);
+  await list.getByRole("button", { name: "Обновить статусы" }).click();
+  await expect(row(missing)).toContainText("Удаление ресурсов запрошено");
+  await expect(row(missing)).toContainText("Ответ получен");
+  await expect(row(unclear)).toContainText("Запись подтверждена");
+  expect(store.listRunMcpActions(run.id, "default").actions).toHaveLength(4);
+});
+
+test("unknown cleanup metadata cannot confirm removal or hide the original MCP action", async ({ page, recovery }) => {
+  const { store, base } = recovery;
+  const { source, ids } = possibleWrites(store, 6);
+  await page.route("**/runs/*/mcp-actions", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const item of json.actions) {
+      const index = ids.indexOf(item.callId);
+      if (index === 0) continue; // legacy or HTTP
+      item.sandboxCleanup = [null, "not_started", "PRIVATE", { job: "stopped" }, "pending", "pending"][index];
+      if (index === 4) item.outcome = "executing";
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.goto(base + "/#runs/" + source.id);
+  const list = page.getByRole("region", { name: "Внешние действия MCP" });
+  const row = index => list.getByRole("listitem").filter({ hasText: ids[index] });
+  await expect(row(0)).toBeVisible();
+  await expect(row(0).locator(".run-mcp__cleanup")).toHaveCount(0);
+  await expect(row(4)).toContainText("Ожидается отчёт об очистке");
+  for (const index of [1, 2, 3, 5]) {
+    await expect(row(index)).toContainText("Проверьте очистку среды");
+    await expect(row(index).getByRole("button", { name: /Сверить результат/ })).toBeVisible();
+  }
+  await expect(list).not.toContainText(/PRIVATE|stopped|создание ресурсов не начиналось|Удаление ресурсов запрошено/);
+});

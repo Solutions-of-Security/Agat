@@ -24,6 +24,7 @@ import { ProjectDialog } from "./components/ProjectDialog";
 import { NewProcessDialog, StartProcessDialog } from "./components/ProcessDialogs";
 import { retainResultMarkers } from "./runProgress";
 import { RunsPage } from "./components/RunsPage";
+import { RunProjectPicker } from "./components/RunProjectPicker";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar, type PrimaryAction } from "./components/Topbar";
 import { connectionIsCurrent } from "./lib/connectionDirectory";
@@ -250,8 +251,13 @@ export default function App() {
     await logout();
   }
 
-  async function changeProject(projectId: string) {
+  async function changeProject(projectId: string, linkedRun?: string) {
+    const current = connectionIsCurrent();
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    if (linkedRun && (!current() || currentProjectId !== activeProjectId() || projectId === currentProjectId
+      || !accessibleProjects.some(project => project.id === projectId) || (activeView !== "runs" && activeView !== "approvals")
+      || selectedApprovalId !== null || !runDetailOpen || linkedRun !== selectedRunId
+      || window.location.hash !== formatAppRoute(activeView, linkedRun))) return;
     closeAgentDialog();
     setCredentialTarget(null);
     setActiveProjectId(projectId);
@@ -262,17 +268,17 @@ export default function App() {
     setOutboundTaskId(undefined);
     setA2ACreateRequest(0);
     setError(null);
-    setSelectedRunId(null);
+    setSelectedRunId(linkedRun ?? null);
     setCreatedProcessId(null);
     setSelectedApprovalId(null);
     setApprovalHistory(false);
-    setRunDetailOpen(false);
+    setRunDetailOpen(!!linkedRun);
     const sourceTarget = new URLSearchParams(window.location.hash.split("?")[1]);
     const keepForm = activeView === "runs" && formTarget?.projectId === projectId;
     if (!keepForm) setFormTarget(undefined);
     const keepRequest = activeView === "approvals" && approvalTarget !== undefined;
     if (!keepRequest) setApprovalTarget(undefined);
-    if (!keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
+    if (!linkedRun && !keepForm && !keepRequest && !(activeView === "knowledge" && sourceTarget.get("projectId") === projectId && sourceTarget.has("documentId"))) {
       window.history.replaceState(null, "", formatAppRoute(activeView));
       setProcessRoute(window.location.hash);
     }
@@ -777,6 +783,21 @@ export default function App() {
   const canManageAccess = user.authenticationMode === "local" && user.globalProjectAccess && user.scopes?.includes("admin");
   const accessibleProjects = (user.authenticationMode === "local" || user.authenticationMode === "oidc") && !user.globalProjectAccess
     ? projects.filter(project => user.projectIds.includes(project.id)) : projects;
+  // A run-only link carries a UUID. Never discover its project by probing the API.
+  const otherProjects = runDetailOpen && selectedRunId && !selectedApprovalId
+    && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(selectedRunId)
+    && window.location.hash === formatAppRoute(activeView, selectedRunId)
+    ? accessibleProjects.filter(project => project.id !== currentProjectId) : [];
+  const projectPicker = (activeView === "runs" || activeView === "approvals") && selectedRunId && otherProjects.length > 0 ? (
+    <RunProjectPicker
+      key={JSON.stringify([activeView, selectedRunId, user.subject, activeProjectRevision(), localSessionRevision(), otherProjects.map(project => project.id)])}
+      view={activeView}
+      subject={user.subject}
+      projects={otherProjects}
+      busy={busy}
+      onOpen={id => void changeProject(id, selectedRunId)}
+    />
+  ) : null;
   const canViewNodes = canAccessView("nodes", roles);
   // Do not mount a forbidden page or start its requests while the route is being replaced.
   if (!canAccessView(activeView, roles)) return null;
@@ -876,6 +897,7 @@ export default function App() {
               canSaveReportFacts={access.canDecideApprovals && (!user.local || user.principalKind === "user")}
               mode="runs"
               projectId={currentProjectId}
+              projectPicker={projectPicker}
               roles={roles}
               overview={overview}
               selectedRun={selectedRun}
@@ -907,6 +929,7 @@ export default function App() {
               key={currentProjectId}
               projectId={currentProjectId}
               historyOpen={approvalHistory}
+              projectPicker={projectPicker}
               canDecideApprovals={access.canDecideApprovals}
               overview={overview}
               selectedApprovalId={selectedApprovalId}

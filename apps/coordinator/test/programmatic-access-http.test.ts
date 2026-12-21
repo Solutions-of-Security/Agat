@@ -55,6 +55,8 @@ test("machine API enforces all five roles at the backend, including direct calls
     assert.equal((await f.api(access, "/approvals/missing", "POST", { decision: "approve" })).status, approve ? 404 : 403, role);
     assert.equal((await f.api(access, "/mcp/tool-calls/missing/decision", "POST", { decision: "approve" })).status, approve ? 404 : 403, role);
     assert.equal((await f.api(access, "/knowledge/export")).status, ["admin", "designer", "auditor"].includes(role) ? 200 : 403, role);
+    assert.equal((await f.api(access, "/mcp/tool-calls/missing/workspace-evidence")).status,
+      ["admin", "designer", "auditor"].includes(role) ? 404 : 403, role);
   }
 });
 

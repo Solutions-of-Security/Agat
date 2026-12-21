@@ -14,6 +14,7 @@ import {
   runPostgresAdmission,
 } from "./postgres-admission.js";
 import type { PostgresDatabaseOptions } from "./postgres-database.js";
+import { POSTGRES_CELL_MARKER, REGION_LOSS_LOCK_ID, validatePostgresCell } from "./postgres-cell.js";
 
 const POSTGRES_RELEASE_GATE_LOCK_ID = 867_530_904;
 
@@ -26,6 +27,7 @@ interface SchemaMigrationEnvironment {
   residencyDomain: string;
   regionLossDrActivationId: string;
   regionLossDrWriteEpoch: number;
+  recoveryBucket: string | null;
   migrationDatabase: PostgresDatabaseOptions;
   runtimeDatabase: PostgresDatabaseOptions;
   directSsl: ClientConfig["ssl"];
@@ -87,6 +89,12 @@ function environment(): SchemaMigrationEnvironment {
   const sslCert = file(process.env.AGAT_POSTGRES_CLIENT_CERT_PATH);
   const sslKey = file(process.env.AGAT_POSTGRES_CLIENT_KEY_PATH);
   if (Boolean(sslCert) !== Boolean(sslKey)) throw new Error("PostgreSQL client certificate и key задаются вместе");
+  const regionLossDrActivationId = process.env.AGAT_REGION_LOSS_DR_ACTIVATION_ID?.trim() ?? "";
+  const recoveryBucket = regionLossDrActivationId && process.env.AGAT_ARTIFACT_STORE_DRIVER?.trim().toLowerCase() === "s3"
+    ? process.env.AGAT_ARTIFACT_S3_BUCKET?.trim() || null : null;
+  if (recoveryBucket && (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(recoveryBucket) || recoveryBucket.includes(".."))) {
+    throw new Error("Некорректное имя целевой корзины S3");
+  }
   const common = {
     tenantUrl,
     applicationName: "agat-postgres-schema-v25",
@@ -106,7 +114,8 @@ function environment(): SchemaMigrationEnvironment {
     runtimeRole: roles[1]!,
     region: process.env.AGAT_REGION ?? "local",
     residencyDomain: process.env.AGAT_RESIDENCY_DOMAIN ?? process.env.AGAT_REGION ?? "local",
-    regionLossDrActivationId: process.env.AGAT_REGION_LOSS_DR_ACTIVATION_ID ?? "",
+    regionLossDrActivationId,
+    recoveryBucket,
     regionLossDrWriteEpoch: integer(process.env.AGAT_REGION_LOSS_DR_WRITE_EPOCH, 1, 1, 1_000_000_000),
     migrationDatabase: { ...common, systemUrl: migrationUrl, roleMode: "migration" },
     runtimeDatabase: { ...common, systemUrl: runtimeUrl, roleMode: "runtime", statementTimeoutMs: 30_000 },
@@ -116,6 +125,35 @@ function environment(): SchemaMigrationEnvironment {
       ...(sslCert ? { cert: sslCert, key: sslKey } : {}),
     },
   };
+}
+
+// The release gate covers other migrations, while the activation gate
+// keeps the region and write epoch fixed through both admission checks.
+async function checkCellBeforeMigration(connection: pg.Client, config: SchemaMigrationEnvironment): Promise<void> {
+  const lock = await connection.query<{ acquired: boolean }>(
+    "SELECT pg_try_advisory_lock($1) AS acquired", [REGION_LOSS_LOCK_ID],
+  );
+  if (!lock.rows[0]?.acquired) throw new Error("Нельзя обновлять схему во время region-loss DR activation");
+  const presence = await connection.query<{ marker: boolean; ledger: boolean; versions: boolean }>(`
+    SELECT to_regclass(format('%I.%I', current_schema(), 'agat_cell_runtime')) IS NOT NULL AS marker,
+      to_regclass(format('%I.%I', current_schema(), 'region_loss_dr_activations')) IS NOT NULL AS ledger,
+      to_regclass(format('%I.%I', current_schema(), 'agat_schema_migrations')) IS NOT NULL AS versions
+  `);
+  const tables = presence.rows[0];
+  if (!tables || tables.marker !== tables.ledger) throw new Error("PostgreSQL cell runtime marker или журнал отсутствует");
+  if (!tables.marker) {
+    // Schema 24 introduced the marker and ledger together. Do not recreate
+    // a recovered cell as a primary if both identity tables were lost.
+    if (tables.versions && (await connection.query(
+      "SELECT 1 FROM agat_schema_migrations WHERE version >= 24 LIMIT 1",
+    )).rowCount) throw new Error("PostgreSQL cell runtime marker и журнал отсутствуют после обновления");
+    if (config.regionLossDrActivationId || config.regionLossDrWriteEpoch !== 1) {
+      throw new Error("Нет исходного маркера для этого восстановления PostgreSQL");
+    }
+    return;
+  }
+  const marker = await connection.query(POSTGRES_CELL_MARKER);
+  validatePostgresCell(marker.rows[0], config);
 }
 
 async function acquireMigrationGate(config: SchemaMigrationEnvironment): Promise<pg.Client> {
@@ -139,6 +177,7 @@ async function acquireMigrationGate(config: SchemaMigrationEnvironment): Promise
         throw new Error("Schema migration запрещена при active coordinator replicas; scale runtime to zero");
       }
     }
+    await checkCellBeforeMigration(connection, config);
     return connection;
   } catch (error) {
     await connection.end();
@@ -158,18 +197,16 @@ function validateRuntime(config: SchemaMigrationEnvironment, requireAdmission: b
     residencyDomain: config.residencyDomain,
     regionLossDrActivationId: config.regionLossDrActivationId,
     regionLossDrWriteEpoch: config.regionLossDrWriteEpoch,
+    ...(config.recoveryBucket && {
+      artifactStoreDriver: "s3" as const,
+      schemaOnlyS3Bucket: config.recoveryBucket,
+    }),
     coordinatorInstanceId: "schema-runtime-validation",
   });
   store.close();
 }
 
-async function markAdmissionPassed(config: SchemaMigrationEnvironment, reportSha256: string): Promise<void> {
-  const connection = new pg.Client({
-    connectionString: config.migrationUrl,
-    application_name: "agat-schema-admission-finalize",
-    ssl: config.directSsl,
-  });
-  await connection.connect();
+async function markAdmissionPassed(connection: pg.Client, reportSha256: string): Promise<void> {
   try {
     await connection.query("BEGIN");
     await connection.query("SELECT pg_advisory_xact_lock($1)", [867_530_901]);
@@ -185,8 +222,6 @@ async function markAdmissionPassed(config: SchemaMigrationEnvironment, reportSha
   } catch (error) {
     await connection.query("ROLLBACK").catch(() => undefined);
     throw error;
-  } finally {
-    await connection.end();
   }
 }
 
@@ -224,7 +259,7 @@ export async function migratePostgresSchemaAndAdmit(): Promise<{
     if (!admission.success) {
       throw new Error(`PostgreSQL connection admission failed: ${admission.reportSha256}`);
     }
-    await markAdmissionPassed(config, admission.reportSha256);
+    await markAdmissionPassed(gate, admission.reportSha256);
     validateRuntime(config, true);
     return {
       schemaVersion: POSTGRES_SCHEMA_VERSION,
@@ -234,6 +269,7 @@ export async function migratePostgresSchemaAndAdmit(): Promise<{
       admissionP99Ms: admission.load.p99Ms,
     };
   } finally {
+    await gate.query("SELECT pg_advisory_unlock($1)", [REGION_LOSS_LOCK_ID]).catch(() => undefined);
     await gate.query("SELECT pg_advisory_unlock($1)", [POSTGRES_RELEASE_GATE_LOCK_ID]).catch(() => undefined);
     await gate.end().catch(() => undefined);
   }

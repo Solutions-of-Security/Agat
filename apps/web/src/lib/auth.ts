@@ -57,6 +57,21 @@ export function acceptLocalSession(value: { csrfToken: string }): void {
   localAuthenticated = true;
   for (const listener of sessionListeners) listener();
 }
+// A parallel login can replace the cookie without updating this tab.
+// Only compare the session. Never adopt a new token for an earlier intent.
+export async function matchesLocalSession(signal: AbortSignal): Promise<boolean> {
+  if (!localAuthEnabled()) return true;
+  const token = csrfToken();
+  if (!token || !localSessionAuthenticated()) return false;
+  const response = await fetch("/api/v1/auth/local/session", {
+    credentials: "same-origin", cache: "no-store", redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+  });
+  if (response.status === 401 || response.status === 403) return false;
+  if (response.status !== 200 || response.headers.has("content-range")) throw new Error("Не удалось проверить сеанс");
+  const current = await response.json() as { csrfToken?: unknown };
+  return current?.csrfToken === token && csrfToken() === token && !signal.aborted;
+}
 export async function loginLocal(token: string): Promise<void> {
   const response = await fetch("/api/v1/auth/local/login", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) });
   if (!response.ok) {

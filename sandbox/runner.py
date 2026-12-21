@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -27,12 +29,48 @@ def bounded_bytes(path: Path, maximum: int) -> bytes:
     return payload
 
 
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def checked_number(token: str) -> float:
+    # The coordinator stores JSON numbers as binary64. Compare decimal
+    # values before normalization can erase precision or underflow.
+    value = float(token)
+    if value == 0:
+        # A zero coefficient stays zero for any exponent, including values
+        # outside Decimal's exponent range. Reject nonzero underflow.
+        if any(c in "123456789" for c in token.lower().partition("e")[0]):
+            raise ValueError("JSON number underflow")
+        return value
+    if not math.isfinite(value) or Decimal(token) != Decimal(str(value)):
+        raise ValueError("JSON number cannot round-trip")
+    return value
+
+
+def checked_integer(token: str) -> int:
+    checked_number(token)
+    return int(token)
+
+
+def normalized_json(payload: bytes) -> bytes:
+    value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object,
+                       parse_float=checked_number, parse_int=checked_integer, parse_constant=checked_number)
+    # Encoding also rejects unpaired surrogates introduced by JSON escapes.
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
 def main() -> None:
     module_path = required_path("AGAT_WASM_MODULE")
     input_bytes = bounded_bytes(required_path("AGAT_TOOL_INPUT_FILE"), 128 * 1024)
     credential_bytes = bounded_bytes(required_path("AGAT_TOOL_CREDENTIAL_FILE"), 128 * 1024)
-    json.loads(input_bytes)
-    json.loads(credential_bytes)
+    normalized_json(input_bytes)
+    normalized_json(credential_bytes)
 
     max_output = max(1, min(4 * 1024 * 1024, int(os.environ.get("AGAT_MAX_OUTPUT_BYTES", "1048576"))))
     fuel = max(1_000_000, int(os.environ.get("AGAT_WASM_FUEL", "100000000")))
@@ -67,8 +105,7 @@ def main() -> None:
                 if exit_status.code != 0:
                     raise
         output = bounded_bytes(stdout_path, max_output)
-    result = json.loads(output)
-    encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    encoded = normalized_json(output)
     if len(encoded) > max_output:
         raise RuntimeError("tool output is too large")
     sys.stdout.buffer.write(encoded)

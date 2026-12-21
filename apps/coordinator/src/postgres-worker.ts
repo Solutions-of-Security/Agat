@@ -351,9 +351,9 @@ async function executeScoped(
 ): Promise<QueryResult | QueryResult[]> {
   if (!systemPool || !tenantPool) throw new Error("PostgreSQL worker не инициализирован");
   const normalized = postgresSql(sql);
-  // Usage and MCP savepoints never roll back the outer
-  // transaction. After a failed statement even SET LOCAL must wait for this.
-  if (/^ROLLBACK TO SAVEPOINT agat_(?:usage|mcp_result|mcp_event)$/i.test(normalized.trim())) {
+  // Roll back only the named savepoint within this transaction. After a
+  // failed statement even SET LOCAL must wait for this.
+  if (/^ROLLBACK TO SAVEPOINT agat_(?:usage|mcp_result|mcp_event|demo_cleanup)$/i.test(normalized.trim())) {
     if (!transactionClient || !sameScope(transactionScope, scope)) throw new Error("Нет текущей транзакции наблюдения");
     return transactionClient.query(normalized);
   }

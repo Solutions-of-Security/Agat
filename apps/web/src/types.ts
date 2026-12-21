@@ -983,6 +983,7 @@ export interface McpPolicyDecision extends McpRiskDecision {
 }
 
 export interface McpEmergencyDenyState {
+  revision: string | null;
   enabled: boolean;
   reason: string;
   actor: string | null;
@@ -1316,6 +1317,7 @@ export interface RunHttpPage {
 }
 
 export interface RunMcpAction {
+  sandboxCleanup?: "pending" | "missing" | "review" | "not_started" | "requested";
   receipt: import("../../coordinator/src/action-reconciliation").ActionReceipt | null;
   callId: string;
   stageId: string;

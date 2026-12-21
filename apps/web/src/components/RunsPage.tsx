@@ -13,10 +13,12 @@ import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
 
 const ReportSetupDialog = lazy(() => import("./ReportSetupDialog").then(module => ({ default: module.ReportSetupDialog })));
 const ReportLaunchDialog = lazy(() => import("./ReportLaunchDialog").then(module => ({ default: module.ReportLaunchDialog })));
+const TelegramAdminEntry = lazy(() => import("./TelegramControl").then(module => ({ default: module.TelegramAdminEntry })));
 const ChatDialog = lazy(() => import("./ChatDialog").then(module => ({ default: module.ChatDialog })));
 
 interface RunsPageProps {
   projectId?: string;
+  projectPicker?: React.ReactNode;
   mode: "runs" | "approvals";
   roles: AgatRole[];
   overview: Overview;
@@ -31,7 +33,7 @@ interface RunsPageProps {
   onOpenLinkedForm?: () => void;
   onStartProcess?: (process: ProcessDefinition) => void;
   canSaveReportFacts?: boolean;
-  access: RoleCapabilities;
+  access: RoleCapabilities & { canManageProject?: boolean; canReviewWorkspace?: boolean };
   onReportRun?: (runId: string) => Promise<void>;
   onSelect: (runId: string) => void;
   onBack: () => void;
@@ -42,7 +44,7 @@ interface RunsPageProps {
 }
 
 function useLinkedRun(id: string | null, projectId: string, listed: Run | null) {
-  type Lookup = { id: string; projectId: string; run?: Run; error?: string; pending?: boolean };
+  type Lookup = { id: string; projectId: string; run?: Run; error?: string; unavailable?: boolean; pending?: boolean };
   const [loaded, setLoaded] = useState<Lookup | null>(null);
   const [attempt, setAttempt] = useState(0);
   const target = useMemo(() => ({ id, projectId }), [id, projectId]);
@@ -86,7 +88,7 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          setLoaded({ id: runId, projectId, error: "Запуск недоступен в этом проекте." });
+          setLoaded({ id: runId, projectId, error: "Запуск недоступен в этом проекте.", unavailable: error.status !== 401 });
           return;
         }
         // Keep the same form mounted on a transient refresh error, but suspend its actions.
@@ -112,6 +114,7 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
 
 export function RunsPage({
   projectId = "default",
+  projectPicker,
   mode,
   roles,
   overview,
@@ -157,7 +160,8 @@ export function RunsPage({
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
   const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-  const chatEnabled = canCreateRuns && mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
+  const chatAvailable = mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
+  const chatEnabled = canCreateRuns && chatAvailable;
 
   return (
     <main className={`main-column section-page runs-page${detailOpen ? " is-detail-open" : ""}`} id={mode}>
@@ -173,6 +177,8 @@ export function RunsPage({
             <PublishedFormPicker processes={overview.processes} busy={busy} onChoose={onStartProcess} />}
           {mode === "runs" && overview.counts.publishedProcesses > 0 && <button className="button button--secondary"
             type="button" onClick={() => setLookup(true)}>Найти событие</button>}
+          {chatAvailable && !canCreateRuns && access.canManageProject &&
+            <Suspense fallback={null}><TelegramAdminEntry key={projectId} /></Suspense>}
           {chatEnabled && <button type="button" className="button button--secondary chat-dialog__open" onClick={() => setChatOpen(true)}>Диалоги</button>}
           {canCreateRuns && mode === "runs" ? (
             <button className="button button--primary page-title__action" type="button" onClick={onCreate}>
@@ -216,6 +222,7 @@ export function RunsPage({
           <section className="run-detail run-link-status" id="active-run">
             <p role={linked.error ? "alert" : "status"}>{linked.error ?? "Загружаем запуск…"}</p>
             {linked.error && <button className="button button--primary" type="button" disabled={linked.pending} onClick={linked.retry}>Повторить</button>}
+            {linked.unavailable && !linked.pending && projectPicker}
             <button className="button button--secondary" type="button" onClick={onBack}>Все запуски</button>
           </section>
         ) : <RunDetail
@@ -231,6 +238,7 @@ export function RunsPage({
           onReportRun={canStart || undefined}
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
           canPrepareEval={access.canDesign}
+          canReviewWorkspace={access.canReviewWorkspace === true}
           run={selectedRun ?? linked.run ?? null}
           events={overview.events as AgatEvent[]}
           schedulerMode={overview.scheduler.mode}

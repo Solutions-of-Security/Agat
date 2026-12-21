@@ -28,7 +28,7 @@ export function assertReportExport(source: Artifact, file: Artifact, format: Exc
   }
 }
 
-export async function verifyReportBytes(file: Artifact, bytes: Blob): Promise<Blob> {
+export async function verifyReportBytes(file: Pick<Artifact, "sha256" | "sizeBytes">, bytes: Blob): Promise<Blob> {
   const mismatch = "Скачанный файл не совпадает с сохранённой версией. Повторите скачивание.";
   if (file.sizeBytes !== bytes.size || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error(mismatch);
   // The coordinator checks the stored bytes before serving them. On HTTPS

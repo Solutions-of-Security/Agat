@@ -106,6 +106,37 @@ test("history pagination retains every revision and rejects unsupported or ambig
   } finally { f.cleanup(); }
 });
 
+test("report decisions and the manual task stay with the recorded run, stage and bytes", () => {
+  const f = fixture();
+  try {
+    const id = String(f.canonical.id);
+    const saved = f.store.recordBusinessReportDecision(id, f.body)!;
+    const task = saved.reworkTask!.id;
+    const sibling = completedOfficeReport(f.store);
+    const otherStage = String(f.store.db.prepare("SELECT id FROM stages WHERE run_id = ? AND id <> ? LIMIT 1")
+      .get(f.runId, String(f.canonical.stageId))!.id);
+    const original = ["default", f.runId, String(f.canonical.stageId), String(f.canonical.sha256)] as const;
+    f.store.createProject({ id: "other", name: "Other" });
+    const change = f.store.db.prepare("UPDATE artifacts SET project_id = ?, run_id = ?, stage_id = ?, sha256 = ? WHERE id = ?");
+    for (const link of [
+      ["other", f.runId, original[2], original[3]],
+      ["default", f.runId, otherStage, original[3]],
+      ["default", sibling.runId, String(sibling.canonical.stageId), original[3]],
+      ["default", f.runId, original[2], "f".repeat(64)],
+    ]) {
+      change.run(...link, id);
+      assert.equal(f.store.getBusinessReportDecisions(id), null);
+      assert.equal(f.store.getBusinessReportReworkTask(task), null);
+      assert.equal(f.store.recordBusinessReportDecision(id, f.body), null);
+      assert.equal(f.store.recordBusinessReportDecision(id, { ...f.body, requestId: randomUUID(), expectedRevision: 1 }), null);
+    }
+    change.run(...original, id);
+    assert.equal(f.store.getBusinessReportDecisions(id)!.revision, 1);
+    assert.equal(f.store.getBusinessReportReworkTask(task)!.sourceAvailable, true);
+    assert.equal(f.store.recordBusinessReportDecision(id, f.body)!.created, false);
+  } finally { f.cleanup(); }
+});
+
 test("file retention preserves the decision/task history while refusing new decisions for a deleted source", () => {
   const f = fixture();
   try {

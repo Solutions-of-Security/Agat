@@ -23,6 +23,7 @@ export interface ActionDialogInput {
   required?: boolean;
   requiredMessage?: string;
   maxLength?: number;
+  validateLengthOnSubmit?: boolean;
 }
 
 export interface ActionDialogRequest {
@@ -34,6 +35,7 @@ export interface ActionDialogRequest {
   tone?: ActionDialogTone;
   subject?: string;
   subjectLabel?: string;
+  focusSubject?: boolean;
   impact: string;
   recovery: string;
   input?: ActionDialogInput;
@@ -136,7 +138,8 @@ function ActionDialog({
 
           <div className="action-dialog__body">
             {request.subject ? (
-              <div className="action-dialog__subject">
+              <div className="action-dialog__subject" tabIndex={request.focusSubject ? -1 : undefined}
+                data-autofocus={request.focusSubject || undefined}>
                 <span>{request.subjectLabel ?? "Объект"}</span>
                 <strong>{request.subject}</strong>
               </div>
@@ -166,8 +169,8 @@ function ActionDialog({
                 <textarea
                   ref={inputRef}
                   id={inputId}
-                  data-autofocus
-                  maxLength={request.input.maxLength ?? 1_000}
+                  data-autofocus={request.focusSubject && request.subject ? undefined : true}
+                  maxLength={request.input.validateLengthOnSubmit ? undefined : request.input.maxLength ?? 1_000}
                   placeholder={request.input.placeholder}
                   value={value}
                   aria-invalid={validationError ? true : undefined}

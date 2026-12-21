@@ -3126,6 +3126,7 @@ p {
 
 .action-dialog__header p {
   margin: 7px 0 0;
+  overflow-wrap: anywhere;
   color: var(--muted-strong);
   font-size: 14px;
   line-height: 1.5;
@@ -3156,6 +3157,7 @@ p {
 }
 
 .action-dialog__subject span {
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 12px;
 }
