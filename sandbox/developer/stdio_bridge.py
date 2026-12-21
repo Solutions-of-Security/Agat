@@ -2,9 +2,12 @@
 """One MCP stdio session per isolated OCI job. No process pooling or retries."""
 from __future__ import annotations
 
+from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
+import secrets
 import signal
 import subprocess
 import sys
@@ -34,8 +37,31 @@ def unique(pairs: list[tuple]) -> dict:
     return result
 
 
-def invalid_constant(_value: str) -> None:
-    raise ValueError("non-finite JSON")
+def checked_float(text: str) -> float:
+    # The coordinator supplies binary64 values. A rounded number could make
+    # two distinct schemas compare equal, even before tools/call.
+    number = float(text)
+    if number == 0:
+        if any(digit in "123456789" for digit in text.lower().partition("e")[0]):
+            raise ValueError("number underflow")
+    elif not math.isfinite(number) or Decimal(text) != Decimal(str(number)):
+        raise ValueError("number cannot round-trip")
+    return number
+
+
+def checked_integer(text: str) -> int:
+    checked_float(text)
+    return int(text)
+
+
+def decode(payload: bytes) -> dict:
+    value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_float=checked_float,
+                       parse_int=checked_integer, parse_constant=checked_float)
+    if not isinstance(value, dict):
+        raise ValueError("expected object")
+    # Reject unpaired surrogates, including in keys and unused metadata.
+    encode(value)
+    return value
 
 
 def encode(value: dict) -> bytes:
@@ -53,55 +79,126 @@ def write_all(fd: int, data: bytes) -> None:
         pending = pending[written:]
 
 
+def expect_idle(stream) -> None:
+    # select alone misses a second line already prefetched by BufferedReader.
+    # Nonblocking read returns None for an idle pipe and b"" for EOF.
+    fd = stream.fileno()
+    blocking = os.get_blocking(fd)
+    try:
+        os.set_blocking(fd, False)
+        if stream.read(1) is not None:
+            raise ValueError("unexpected data or EOF before request")
+    finally:
+        os.set_blocking(fd, blocking)
+
+
+def request_id(step: int) -> int:
+    # Fresh ids distinguish delayed or premature replies. The low bits
+    # distinguish all three requests even if the random parts coincide.
+    return (secrets.randbits(50) << 2) | step
+
+
 def exchange(child: subprocess.Popen, request: dict, maximum: int) -> dict:
-    write_all(child.stdin.fileno(), encode({"jsonrpc": "2.0", **request}))
+    frame = encode({"jsonrpc": "2.0", **request})
+    expect_idle(child.stdout)
+    write_all(child.stdin.fileno(), frame)
     if "id" not in request:
         return {}
-    line = child.stdout.readline(maximum + 1)
-    if len(line) > maximum or not line.endswith(b"\n"):
+    return read_reply(child.stdout, request["id"], maximum)
+
+
+def read_reply(stream, expected_id: int, maximum: int) -> dict:
+    line = stream.readline(maximum + 1)
+    if len(line) > maximum or not line.endswith(b"\n") or b"\r" in line.removesuffix(b"\r\n"):
         raise ValueError("invalid framing")
-    response = json.loads(line.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
-    if (not isinstance(response, dict) or response.get("jsonrpc") != "2.0"
-            or type(response.get("id")) is not int or response["id"] != request["id"]
-            or "error" in response or not isinstance(response.get("result"), dict)):
+    response = decode(line)
+    if (set(response) != {"jsonrpc", "id", "result"} or response["jsonrpc"] != "2.0"
+            or type(response["id"]) is not int or response["id"] != expected_id
+            or not isinstance(response["result"], dict) or not isinstance(response["result"].get("_meta", {}), dict)):
         raise ValueError("invalid response")
     return response["result"]
 
 
-def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
-    hello = exchange(child, {"id": 1, "method": "initialize", "params": {
-        "protocolVersion": PROTOCOL, "capabilities": {},
-        "clientInfo": {"name": "agat.managed-stdio", "version": "1.0.0"}}}, maximum)
-    if (hello.get("protocolVersion") != PROTOCOL or not isinstance(hello.get("capabilities", {}).get("tools"), dict)
-            or not isinstance(hello.get("serverInfo", {}).get("name"), str)
-            or not isinstance(hello["serverInfo"].get("version"), str)):
+def valid_label(value: object) -> bool:
+    return (isinstance(value, str) and bool(value.strip())
+            and all(ord(char) >= 32 and not 127 <= ord(char) <= 159 for char in value))
+
+
+def check_hello(hello: dict) -> None:
+    capabilities = hello.get("capabilities")
+    tools = capabilities.get("tools") if isinstance(capabilities, dict) else None
+    server = hello.get("serverInfo")
+    if (hello.get("protocolVersion") != PROTOCOL or not isinstance(tools, dict)
+            or not isinstance(tools.get("listChanged", False), bool)
+            or not isinstance(server, dict) or not valid_label(server.get("name"))
+            or not valid_label(server.get("version"))):
         raise ValueError("incompatible handshake")
-    exchange(child, {"method": "notifications/initialized"}, maximum)
-    catalog = exchange(child, {"id": 2, "method": "tools/list", "params": {}}, maximum)
-    tools = catalog["tools"]
+
+
+def object_schema(schema: object) -> bool:
+    if not isinstance(schema, dict) or schema.get("type") != "object" or not isinstance(schema.get("$schema", ""), str):
+        return False
+    properties, required = schema.get("properties", {}), schema.get("required", [])
+    return (isinstance(properties, dict) and all(isinstance(value, (dict, bool)) for value in properties.values())
+            and isinstance(required, list) and all(isinstance(key, str) for key in required)
+            and len(set(required)) == len(required))
+
+
+def check_catalog(catalog: dict, expected: dict) -> None:
+    tools = catalog.get("tools")
     if "nextCursor" in catalog or not isinstance(tools, list) or not 1 <= len(tools) <= 64:
         raise ValueError("expected single page")
-    expected = envelope["tool"]
-    hits = [tool for tool in tools if tool["name"] == expected["name"]]
-    if len(hits) != 1:
-        raise ValueError("tool missing or ambiguous")
-    # Each tool call starts a new child. Check the selected tool again even
-    # when an earlier catalog session allowed a regular tools/call.
-    execution = hits[0].get("execution", {})
-    if not isinstance(execution, dict) or execution.get("taskSupport", "forbidden") not in ("forbidden", "optional"):
+    by_name = {}
+    for tool in tools:
+        if not isinstance(tool, dict) or not valid_label(tool.get("name")) or tool["name"] in by_name:
+            raise ValueError("invalid or duplicate tool")
+        schema = tool.get("inputSchema")
+        hints = tool.get("annotations", {})
+        if (not object_schema(schema) or not isinstance(tool.get("_meta", {}), dict)
+                or ("outputSchema" in tool and not object_schema(tool["outputSchema"]))
+                or not isinstance(tool.get("title", ""), str) or not isinstance(tool.get("description", ""), str)
+                or not isinstance(hints, dict) or not isinstance(hints.get("title", ""), str)
+                or any(not isinstance(hints.get(key, False), bool) for key in
+                       ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))):
+            raise ValueError("invalid declaration")
+        # Other tools may require tasks. We never dispatch them.
+        execution = tool.get("execution", {})
+        if not isinstance(execution, dict) or execution.get("taskSupport", "forbidden") not in (
+                "forbidden", "optional", "required"):
+            raise ValueError("expected direct MCP tool")
+        by_name[tool["name"]] = tool
+    selected = by_name.get(expected["name"])
+    if not selected:
+        raise ValueError("tool missing")
+    if selected.get("execution", {}).get("taskSupport") == "required":
         raise ValueError("expected direct MCP tool")
-    for key in ["inputSchema", "outputSchema", "annotations"]:
-        if json.dumps(expected.get(key), sort_keys=True) != json.dumps(hits[0].get(key), sort_keys=True):
+    for key in ("inputSchema", "outputSchema", "annotations"):
+        if json.dumps(expected.get(key), sort_keys=True) != json.dumps(selected.get(key), sort_keys=True):
             raise ValueError("contract changed")
+
+
+def session(child: subprocess.Popen, envelope: dict, maximum: int) -> dict:
+    hello = exchange(child, {"id": request_id(1), "method": "initialize", "params": {
+        "protocolVersion": PROTOCOL, "capabilities": {},
+        "clientInfo": {"name": "agat.managed-stdio", "version": "1.0.0"}}}, maximum)
+    check_hello(hello)
+    exchange(child, {"method": "notifications/initialized"}, maximum)
+    catalog = exchange(child, {"id": request_id(2), "method": "tools/list", "params": {}}, maximum)
+    expected = envelope["tool"]
+    check_catalog(catalog, expected)
     if envelope["mode"] == "catalog":
         return {"protocolVersion": PROTOCOL, "profile": envelope["profile"], "verified": True, "directCall": True}
     if envelope["mode"] != "call":
         raise ValueError("invalid action")
-    response = exchange(child, {"id": 3, "method": "tools/call",
+    response = exchange(child, {"id": request_id(3), "method": "tools/call",
                                 "params": {"name": expected["name"], "arguments": envelope["arguments"]}}, maximum)
-    if (not isinstance(response.get("content"), list) or not response["content"]
+    if (set(response) - {"content", "isError", "_meta"} or not isinstance(response.get("_meta", {}), dict)
+            or not isinstance(response.get("content"), list) or not response["content"]
             or not isinstance(response.get("isError", False), bool)
-            or any(item.get("type") != "text" or not isinstance(item.get("text"), str) for item in response["content"])):
+            or any(not isinstance(item, dict) or item.get("type") != "text" or not isinstance(item.get("text"), str)
+                   or set(item) - {"type", "text", "_meta", "annotations"}
+                   or not isinstance(item.get("_meta", {}), dict) or not isinstance(item.get("annotations", {}), dict)
+                   for item in response["content"])):
         raise ValueError("expected text tool result")
     return {"content": [{"type": "text", "text": item["text"]} for item in response["content"]],
             "isError": response.get("isError", False)}
@@ -212,7 +309,7 @@ def main() -> None:
         payload = stream.read(128 * 1024 + 1)
     if len(payload) > 128 * 1024:
         raise ValueError("input too large")
-    envelope = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    envelope = decode(payload)
     duration = int(envelope["timeoutSeconds"])
     deadline = started + duration
     seconds = min(115, max(1, duration - 2), deadline - time.monotonic())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from developer import stdio_bridge, workspace
@@ -24,7 +26,7 @@ class DirectToolTest(unittest.TestCase):
             {"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
              "serverInfo": {"name": "local", "version": "1"}},
             None,
-            {"tools": [{"name": "other", "execution": {"taskSupport": "required"}}, {**tool, **changes}]},
+            {"tools": [{**tool, "name": "other", "execution": {"taskSupport": "required"}}, {**tool, **changes}]},
             {"content": [{"type": "text", "text": "OK"}]},
         ]
         with patch.object(stdio_bridge, "exchange", side_effect=replies) as exchange:
@@ -58,15 +60,21 @@ class StdioLifecycleTest(unittest.TestCase):
     envelope = {"mode": "call", "tool": tool, "arguments": {}, "timeoutSeconds": 5}
     server = """
 import json, sys, time
+ids = {}
+def receive(index, method):
+    request = json.loads(input())
+    assert request["method"] == method
+    ids[index] = request.get("id")
 def reply(number, data):
+    number = ids[number]
     print(json.dumps({"jsonrpc": "2.0", "id": number, "result": data}), flush=True)
-assert json.loads(input())["method"] == "initialize"
+receive(1, "initialize")
 reply(1, {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
           "serverInfo": {"name": "server", "version": "1"}})
-assert json.loads(input())["method"] == "notifications/initialized"
-assert json.loads(input())["method"] == "tools/list"
+receive(0, "notifications/initialized")
+receive(2, "tools/list")
 reply(2, {"tools": [{"name": "sample", "inputSchema": {"type": "object"}}]})
-assert json.loads(input())["method"] == "tools/call"
+receive(3, "tools/call")
 reply(3, {"content": [{"type": "text", "text": "result"}]})
 assert sys.stdin.read() == ""
 """
@@ -117,7 +125,7 @@ assert sys.stdin.read() == ""
         write = stdio_bridge.os.write
         with patch.object(stdio_bridge.os, "write", lambda fd, data: write(fd, data[:7])):
             self.assertEqual(self.invoke(self.server)["content"][0]["text"], "result")
-        blocked = self.server.split('assert json.loads(input())["method"] == "tools/call"')[0] + "time.sleep(8)"
+        blocked = self.server.split('receive(3, "tools/call")')[0] + "time.sleep(8)"
         command = [sys.executable, "-I", "-B", "-c", blocked]
         started = time.monotonic()
         with self.assertRaises(TimeoutError):
@@ -235,6 +243,171 @@ time.sleep(10)
                         if time.monotonic() >= until:
                             self.fail("descendant outlived the interrupted bridge")
                         time.sleep(0.01)
+
+
+class StdioProtocolTest(unittest.TestCase):
+    def test_rejects_ambiguous_json_rpc_and_wrong_id_before_handshake(self):
+        hello = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        for raw in [
+            hello.replace(b'"result"', b'"method":"ping","result"'),
+            hello.replace(b'"result"', b'"params":{},"result"'),
+            hello.replace(b'"result"', b'"error":null,"result"'),
+            hello.replace(b'"id":1', b'"id":true'),
+            hello.replace(b'"id":1', b'"id":1.0'),
+            hello.replace(b'"id":1', b'"id":"1"'),
+            hello.replace(b'"id":1', b'"id":2'),
+            hello.replace(b'"id":1', b'"id":1,"id":1'),
+            hello.replace(b'"id":1', b'\r"id":1'),
+            hello.replace(b'{}', b'{"_meta":{"value":1e999}}'),
+            hello.replace(b'{}', b'{"_meta":{"value":1e-999}}'),
+            hello.replace(b'{}', b'{"_meta":{"value":0.10000000000000001}}'),
+            hello.replace(b'{}', b'{"_meta":{"value":"\\ud800"}}'),
+            hello.replace(b'{}', b'{"_meta":{"value":"\xff"}}'),
+        ]:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.receive(raw + b"\n")
+        self.assertEqual(self.receive(hello + b"\r\n"), {})
+        self.assertEqual(self.receive(hello.replace(b'{}', b'{"_meta":{"text":"one\\ntwo"}}') + b"\n"),
+                         {"_meta": {"text": "one\ntwo"}})
+
+    def receive(self, payload):
+        with tempfile.TemporaryFile() as output:
+            output.write(payload)
+            output.seek(0)
+            return stdio_bridge.read_reply(output, 1, 8192)
+
+    def session(self, *, hello=None, tools=None, response=None, mode="call"):
+        tool = StdioLifecycleTest.tool
+        pending = [
+            {"protocolVersion": stdio_bridge.PROTOCOL, "capabilities": {"tools": {}},
+             "serverInfo": {"name": "fixture", "version": "1.0"}, **(hello or {})},
+            None,
+            {"tools": [tool] if tools is None else tools},
+            {"content": [{"type": "text", "text": "OK"}], **(response or {})},
+        ]
+        self.methods = []
+        with patch.object(stdio_bridge, "exchange", side_effect=pending) as exchange:
+            try:
+                return stdio_bridge.session(None, {**StdioLifecycleTest.envelope, "mode": mode, "profile": "f" * 64}, 8192)
+            finally:
+                self.methods = [call.args[1]["method"] for call in exchange.call_args_list]
+
+    def test_negotiation_checks_capability_and_implementation_before_listing(self):
+        for change in [
+            {"protocolVersion": "old"}, {"serverInfo": {"name": "", "version": "1"}},
+            {"serverInfo": {"name": "ok", "version": "   "}}, {"serverInfo": None},
+            {"capabilities": None}, {"capabilities": {"tools": {"listChanged": "yes"}}},
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.session(hello=change)
+            self.assertEqual(self.methods, ["initialize"])
+
+    def test_replies_already_in_the_reader_prevent_the_next_request(self):
+        for stale in [b'{"jsonrpc":"2.0","id":2,"result":{}}\n', b'{"jsonrpc":"2.0","id":3,"result":{}}\n', b"{", b""]:
+            with self.subTest(stale=stale), tempfile.TemporaryFile() as channel:
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as output, os.fdopen(writer, "wb", buffering=0) as server:
+                    server.write(b"previous\n" + stale)
+                    if not stale.endswith(b"\n"):
+                        server.close()
+                    self.assertEqual(output.readline(), b"previous\n")
+                    request = {"id": 3, "method": "tools/call", "params": {}}
+                    with self.assertRaises(ValueError):
+                        stdio_bridge.exchange(SimpleNamespace(stdin=channel, stdout=output), request, 8192)
+                    self.assertEqual(channel.tell(), 0)
+                    self.assertTrue(os.get_blocking(output.fileno()))
+
+    def test_preparing_the_frame_cannot_hide_early_data(self):
+        with tempfile.TemporaryFile() as channel:
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as output, os.fdopen(writer, "wb", buffering=0) as server:
+                def prepare(_request):
+                    server.write(b'{"jsonrpc":"2.0","id":3,"result":{}}\n')
+                    return b"test\n"
+
+                with patch.object(stdio_bridge, "encode", side_effect=prepare), self.assertRaises(ValueError):
+                    stdio_bridge.exchange(SimpleNamespace(stdin=channel, stdout=output),
+                                          {"id": 3, "method": "tools/call", "params": {}}, 8192)
+                self.assertEqual(channel.tell(), 0)
+
+    def test_replies_sent_together_with_catalog_never_count_as_the_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "called"
+            source = StdioLifecycleTest.server.split("reply(2,")[0] + """
+catalog = {"jsonrpc": "2.0", "id": ids[2], "result": {
+           "tools": [{"name": "sample", "inputSchema": {"type": "object"}}]}}
+early = {"jsonrpc": "2.0", "id": 3, "result": {"content": [{"type": "text", "text": "early"}]}}
+print(json.dumps(catalog) + "\\n" + json.dumps(early), flush=True)
+receive(3, "tools/call")
+from pathlib import Path
+Path(sys.argv[1]).touch()
+"""
+            command = [sys.executable, "-I", "-B", "-c", source, str(marker)]
+            with self.assertRaises(ValueError):
+                stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
+            self.assertFalse(marker.exists())
+
+    def test_catalog_accepts_one_full_page_and_no_cursor(self):
+        tool = StdioLifecycleTest.tool
+        full = [{**tool, "name": f"other-{index}"} for index in range(63)] + [tool]
+        stdio_bridge.check_catalog({"tools": full}, tool)
+        for catalog in [{"tools": []}, {"tools": [*full, {**tool, "name": "extra"}]},
+                        {"tools": [tool], "nextCursor": None}, {"tools": [tool], "nextCursor": "more"}]:
+            with self.assertRaises(ValueError):
+                stdio_bridge.check_catalog(catalog, tool)
+
+    def test_bad_declarations_do_not_reach_dispatch(self):
+        tool = StdioLifecycleTest.tool
+        other = {**tool, "name": "other"}
+        for mode in ["catalog", "call"]:
+            for tools in [
+                [tool, other, other], [tool, {**other, "name": None}], [tool, {"name": "other"}],
+                [tool, {**other, "inputSchema": {"type": "array"}}], [tool, {**other, "annotations": []}],
+                [tool, {**other, "execution": {"taskSupport": "unknown"}}],
+                [{**tool, "outputSchema": None}], [{**tool, "annotations": None}],
+                [{**tool, "_meta": []}], [tool, {**other, "inputSchema": {"type": "object", "required": False}}],
+                [tool, {**other, "inputSchema": {"type": "object", "properties": []}}],
+                [tool, {**other, "inputSchema": {"type": "object", "required": ["a", "a"]}}],
+                [{**tool, "title": 7}], [{**tool, "description": False}],
+            ]:
+                with self.subTest(mode=mode, tools=tools), self.assertRaises(ValueError):
+                    self.session(tools=tools, mode=mode)
+                self.assertEqual(self.methods, ["initialize", "notifications/initialized", "tools/list"])
+
+    def test_live_server_must_pass_negotiation_and_catalog_before_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "called"
+            server = StdioLifecycleTest.server.replace(
+                'reply(3,', f'from pathlib import Path\nPath({str(marker)!r}).touch()\nreply(3,')
+            for before, after in [
+                ('"version": "1"', '"version": ""'),
+                ('"tools": {}', '"tools": {"listChanged": 1}'),
+                ('"id": number', '"id": number, "method": "ping"'),
+                ('"name": "sample"', '"name": "sample", "annotations": None'),
+                ('"name": "sample"', '"name": "sample", "execution": {"taskSupport": "required"}'),
+                ('"type": "object"', '"type": "object", "required": ["extra"]'),
+            ]:
+                with self.subTest(after=after):
+                    command = [sys.executable, "-I", "-B", "-c", server.replace(before, after)]
+                    with self.assertRaises(ValueError):
+                        stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
+                    self.assertFalse(marker.exists())
+            command = [sys.executable, "-I", "-B", "-c", server]
+            reply = stdio_bridge.invoke(command, StdioLifecycleTest.envelope, 8192, 3)
+            self.assertTrue(marker.exists())
+            self.assertFalse(reply["isError"])
+
+    def test_only_text_tool_result_is_exported(self):
+        for change in [
+            {"structuredContent": {"data": "ignored"}}, {"task": {}}, {"isError": 0},
+            {"_meta": []}, {"content": [{"type": "text", "text": "a"}, None]},
+            {"content": [{"type": "text", "text": "OK", "structuredContent": {"k": 1}}]},
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.session(response=change)
+        self.assertEqual(self.session(hello={"capabilities": {"tools": {"listChanged": False}}},
+                                      response={"_meta": {"debug": "internal"}, "isError": True}),
+                         {"content": [{"type": "text", "text": "OK"}], "isError": True})
 
 
 class GitWorkspaceTest(unittest.TestCase):
