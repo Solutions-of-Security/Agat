@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { parseStrictJsonText } from "../../apps/coordinator/src/strict-json.js";
+import { environment, eventRow, expectRow } from "./local-recording-checks.js";
 import { repairCode } from "../run-report-repair.js";
 import { sha } from "./report-comparison-cases.js";
 import { models, study } from "./report-profile-study.js";
@@ -7,34 +7,6 @@ import { draftByteLimit } from "./report-repair-case.js";
 import { journalLimit, readRecording, sourceCases } from "./report-repair-journal.js";
 import { localVersion } from "./report-repair-local.js";
 import { compareSeries, repairLimits, type Comparison } from "./report-repair-trial.js";
-
-function row(line: string | undefined) {
-  assert.ok(line && line.length <= 6 * repairLimits.replyBytes + 4096, "Missing or oversized event");
-  let value: unknown;
-  try {
-    value = parseStrictJsonText(line, "round-trip");
-  } catch {
-    throw new Error("Invalid recording JSON");
-  }
-  assert.ok(typeof value === "object" && value !== null && !Array.isArray(value) &&
-    JSON.stringify(value) === line, "Noncanonical recording");
-  return value as Record<string, unknown>;
-}
-
-function expectRow(actual: object, expected: object) {
-  // Compare the exact fields and field order produced by the writer. Never
-  // attach the recorded text to a diagnostic.
-  assert.ok(JSON.stringify(actual) === JSON.stringify(expected), "Unexpected event or content");
-}
-
-function environment({ node, platform, arch }: Record<string, unknown>) {
-  assert.ok(typeof node === "string" && /^v[1-9]\d{0,2}\.\d{1,4}\.\d{1,4}$/.test(node), "Invalid Node version");
-  const [major, minor] = node.slice(1).split(".").map(Number);
-  assert.ok(major! > 22 || major === 22 && minor! >= 13, "Unsupported Node version");
-  assert.ok(typeof platform === "string" && /^[a-z0-9_]{1,24}$/.test(platform) &&
-    typeof arch === "string" && /^[a-z0-9_]{1,24}$/.test(arch), "Invalid runtime labels");
-  return { node, platform, arch };
-}
 
 // Source, original code and comparison digests are provided separately by
 // the operator. The comparison implementation must match the checkout.
@@ -52,7 +24,7 @@ export async function replayRepair(args: readonly string[]) {
   let index = 0, used = 0;
   const next = () => {
     const line = lines[index++];
-    const value = row(line);
+    const value = eventRow(line, 6 * repairLimits.replyBytes + 4096);
     used += Buffer.byteLength(line!) + 1;
     return value;
   };
