@@ -45,7 +45,7 @@ test("block and restore HTTP tools without contacting the server until a version
     await expect(page.locator(".mcp-tool__decision")).toHaveText("приостановлено");
     await expect(page.locator(".mcp-summary strong").nth(2)).toHaveText("0");
     await expect(page.getByText(/Проект запретил MCP по HTTP/)).toBeVisible();
-    for (const locator of [button(page,title),button(page.locator("#tools"),"MCP-сервер")]) {
+    for (const locator of [button(page,title),button(page.locator("#tools"),"Добавить сервер")]) {
       expect(await locator.evaluate(node=>{
         const bounds=node.getBoundingClientRect();
         return bounds.left>=-1 && bounds.right<=innerWidth+1 && node.scrollWidth<=node.clientWidth+1;
@@ -160,24 +160,23 @@ test("a read-only administrator can check HTTP permission without editing it",as
   });
 });
 
-test("a recovery form pins the HTTP revision and a topbar request is consumed only once",async ({page},info)=>{
+test("a recovery form pins the HTTP revision and a topbar request is consumed only once",async ({page})=>{
   await withCatalog(async ({origin})=>{
     await page.goto(origin+"/#tools?tool=reports__read");
     await button(page.locator("#mcp-missing-tool"),"Добавить сервер").click();
     const dialog=page.getByRole("dialog");
     await expect(button(dialog,"Сохранить")).toBeEnabled();
     await button(dialog,"Отмена").click();
-    const action=button(page.getByRole("banner"),"MCP-сервер");
-    if (info.project.name==="chromium") {
-      await action.click();
-      await expect(dialog).toBeVisible();
-      await button(dialog,"Отмена").click();
-      await page.goto(origin+"/#models");
-      await expect(page.locator("#tools")).toHaveCount(0);
-      await page.goto(origin+"/#tools");
-      await expect(button(page,title)).toBeVisible();
-      await expect(dialog).toHaveCount(0);
-    }
+    await button(page.getByRole("banner"),"Поиск и действия").click();
+    await page.getByRole("combobox", {name:"Найти в проекте"}).fill("Новый MCP-сервер");
+    await page.getByRole("option", {name:/Новый MCP-сервер/}).click();
+    await expect(dialog).toBeVisible();
+    await button(dialog,"Отмена").click();
+    await page.goto(origin+"/#models");
+    await expect(page.locator("#tools")).toHaveCount(0);
+    await page.goto(origin+"/#tools");
+    await expect(button(page,title)).toBeVisible();
+    await expect(dialog).toHaveCount(0);
   });
 });
 
@@ -257,8 +256,8 @@ test("emergency deny covers all projects and lifting it never resumes rejected c
     const writes = [];
     page.on("request", request => { if (put(request)) writes.push(request.postDataJSON()); });
     await page.goto(origin + "/#tools");
-    const enable = button(page, "Emergency deny");
-    const disable = button(page, "Снять emergency deny");
+    const enable = button(page, "Блокировать все вызовы");
+    const disable = button(page, "Снять блокировку");
     const dialog = page.getByRole("dialog");
     const field = dialog.getByRole("textbox");
     const summary = page.locator(".mcp-summary strong");
@@ -360,7 +359,7 @@ test("an old MCP confirmation cannot lift a newer emergency switch from a second
     await page.goto(origin + "/#tools");
     const writes = [];
     page.on("request", r => { if (r.method() === "PUT" && r.url().startsWith(url)) writes.push(r.postDataJSON()); });
-    const disable = button(page, "Снять emergency deny");
+    const disable = button(page, "Снять блокировку");
     const dialog = page.getByRole("dialog");
     const confirm = async reason => {
       await dialog.getByRole("checkbox").check();
@@ -389,7 +388,7 @@ test("an old MCP confirmation cannot lift a newer emergency switch from a second
     await expect(button(dialog, "Снять запрет")).toBeDisabled();
     await page.screenshot({ path: info.outputPath("emergency-review.png"), animations: "disabled", scale: "css" });
     expect((await confirm("Обе проверки завершены")).status()).toBe(200);
-    await expect(button(page, "Emergency deny")).toBeVisible();
+    await expect(button(page, "Блокировать все вызовы")).toBeVisible();
     expect(writes).toEqual([
       { enabled: false, expectedRevision: original.revision, reason: "Отчёты проверены" },
       { enabled: false, expectedRevision: current.revision, reason: "Обе проверки завершены" },
@@ -417,7 +416,7 @@ test("an unversioned MCP overview cannot authorize lifting the emergency switch"
       await route.fulfill({ response, json });
     });
     await page.goto(origin + "/#tools");
-    await expect(button(page, "Снять emergency deny")).toBeDisabled();
+    await expect(button(page, "Снять блокировку")).toBeDisabled();
     await expect(page.getByText(/Версия запрета не подтверждена/)).toBeVisible();
     expect(store.getMcpEmergencyDenyState()).toMatchObject(active);
   });
@@ -466,7 +465,7 @@ for (const status of [404, 307, 308]) test(`no fallback from the MCP release end
       ? { status, json: { error: "Missing route" } }
       : { status, headers: { location: base } }));
     await page.goto(origin + "/#tools");
-    await button(page, "Снять emergency deny").click();
+    await button(page, "Снять блокировку").click();
     const dialog = page.getByRole("dialog");
     await dialog.getByRole("checkbox").check();
     await dialog.getByRole("textbox").fill("Проверено");
@@ -489,7 +488,7 @@ test("legacy MCP admin login prompts without replaying an emergency switch", asy
     await page.goto(origin + "/#tools");
     const dialog = page.locator(".action-dialog[open]");
     const stop = async () => {
-      await button(page, "Emergency deny").click();
+      await button(page, "Блокировать все вызовы").click();
       await expect(dialog.getByRole("textbox")).toHaveValue("");
       await dialog.getByRole("textbox").fill("Проверка среды");
       await button(dialog, "Включить запрет").click();
@@ -503,7 +502,7 @@ test("legacy MCP admin login prompts without replaying an emergency switch", asy
     expect(attempts).toEqual([401]);
     expect(store.getMcpEmergencyDenyState().enabled).toBe(false);
     await stop();
-    await expect(button(page, "Снять emergency deny")).toBeVisible();
+    await expect(button(page, "Снять блокировку")).toBeVisible();
     expect(attempts).toEqual([401, 200]);
     expect(store.getMcpEmergencyDenyState().enabled).toBe(true);
   }, { adminToken });

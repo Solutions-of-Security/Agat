@@ -1,3 +1,5 @@
+import { matchesSearch, searchTerms } from "../searchText";
+import { suggestedNamespace } from "../projectId";
 import { mcpStatus as statusCopy } from "../lib/connectionLabels";
 import { annotationRisk, readAnnotations, readSchema, sandboxJson, setAnnotationRisk } from "../lib/mcpToolDefinition";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -125,6 +127,7 @@ function shortDate(value: string | null): string {
 }
 
 interface McpServerDialogProps {
+  namespaces: string[];
   open: boolean;
   server: McpServer | null;
   credentials: CredentialSummary[];
@@ -137,10 +140,11 @@ interface McpServerDialogProps {
   onSubmit: (payload: SaveMcpServerRequest) => void;
 }
 
-function McpServerDialog({ open, server, credentials, busy, error, canManageSandbox, httpAllowed,
+function McpServerDialog({ open, server, namespaces, credentials, busy, error, canManageSandbox, httpAllowed,
   stalePermission, onClose, onSubmit }: McpServerDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<SaveMcpServerRequest>(emptyServer);
+  const [manualNamespace, setManualNamespace] = useState(false);
   const credentialDrafts = useRef<Partial<Record<SaveMcpServerRequest["transport"], string | null>>>({});
   const [definition, setDefinition] = useState(() => definitionFields());
   const risk = useMemo(() => annotationRisk(definition.annotations), [definition.annotations]);
@@ -156,6 +160,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+      setManualNamespace(!!server);
     if (open && !dialog.open) {
       const next = serverForm(server);
       credentialDrafts.current = {};
@@ -174,6 +179,14 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     if (!open && dialog.open) dialog.close();
   }, [open, server]);
 
+  const duplicate = namespaces.some((item) => item === form.namespace && item !== server?.namespace);
+  const eligible = credentials.filter(
+    ({ scope, invalidScope }) => !invalidScope &&
+      (form.transport === "http" || scope.kind === "mcp") &&
+      (scope.kind === "project" || scope.serverNamespaces.includes(form.namespace)),
+  );
+  const invalidCredential = !!form.credentialId && !eligible.some((item) => item.id === form.credentialId);
+
   const trustAnnotations = form.transport === "http" ? form.trustAnnotations
     : server && server.transport !== "http" ? server.trustAnnotations : true;
   const missingVersion = !!server && !/^[0-9a-f]{64}$/.test(server.settingsRevision ?? "");
@@ -181,7 +194,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
     || (form.transport === "wasi" && (readingModule || !!moduleError));
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (blocked || busy) return;
+    if (blocked || busy || duplicate || invalidCredential) return;
     try {
       const payload: SaveMcpServerRequest = {
         ...form,
@@ -281,19 +294,46 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         <div className="dialog-head">
           <div>
             <h2 id="mcp-dialog-title">{server ? "Настройка MCP-сервера" : "Новый MCP-сервер"}</h2>
-            <p>Streamable HTTP, WASI или digest-pinned OCI · единый policy boundary</p>
+            <p>Выберите подключение по HTTP или изолированную среду для инструмента.</p>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Закрыть"><Icon name="close" /></button>
         </div>
         <div className="mcp-dialog__grid">
           <label className="field">
             <span>Название</span>
-            <input required maxLength={100} autoFocus value={form.name} placeholder="Внутренний CRM" onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} />
+            <input
+              required
+              maxLength={100}
+              autoFocus
+              value={form.name}
+              placeholder="Внутренняя CRM"
+              onChange={(event) => {
+                const name = event.target.value;
+                setForm((current) => ({
+                  ...current,
+                  name,
+                  namespace: manualNamespace ? current.namespace : suggestedNamespace(name, namespaces),
+                }));
+              }}
+            />
           </label>
           <label className="field">
-            <span>Namespace</span>
-            <input required maxLength={24} pattern="[a-z][a-z0-9_]{0,23}" value={form.namespace} placeholder="crm" onChange={(event) => setForm((current) => ({ ...current, namespace: event.target.value }))} />
-            <small className="field-hint">Префикс защищает имена tools от коллизий.</small>
+            <span>Префикс инструментов</span>
+            <input
+              required
+              maxLength={24}
+              pattern="[a-z][a-z0-9_]{0,23}"
+              value={form.namespace}
+              placeholder="crm"
+              aria-invalid={duplicate}
+              onChange={(event) => {
+                setManualNamespace(true);
+                setForm((current) => ({ ...current, namespace: event.target.value.toLowerCase() }));
+              }}
+            />
+            <small className="field-hint">
+              {duplicate ? "Этот префикс уже занят." : "Латинские буквы, цифры и знак подчёркивания. Начните с буквы."}
+            </small>
           </label>
         </div>
         <label className="field">
@@ -400,14 +440,29 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         )}
         <div className="mcp-dialog__grid">
           <label className="field">
-            <span>Credentials</span>
-            <select value={form.credentialId ?? ""} onChange={(event) => setForm((current) => ({ ...current, credentialId: event.target.value || null }))}>
-              <option value="">Без credentials</option>
-              {credentials.filter((credential) => (form.transport === "http" || credential.scope.kind === "mcp") && (credential.scope.kind === "project" || credential.scope.serverNamespaces.includes(form.namespace))).map((credential) => <option value={credential.id} key={credential.id}>{credential.name} · {credential.type} · {credential.scope.kind}</option>)}
+            <span>Секрет</span>
+            <select
+              value={form.credentialId ?? ""}
+              onChange={(event) => setForm((current) => ({ ...current, credentialId: event.target.value || null }))}
+            >
+              <option value="">Без секрета</option>
+              {invalidCredential && (
+                <option value={form.credentialId!} disabled>
+                  Секрет не подходит для этого сервера
+                </option>
+              )}
+              {eligible.map((credential) => (
+                <option value={credential.id} key={credential.id}>
+                  {credential.name} · {credential.type} · {credential.scope.kind}
+                </option>
+              ))}
             </select>
+            {invalidCredential && (
+              <small role="alert">Выберите секрет с подходящей областью действия или отключите его.</small>
+            )}
           </label>
           <label className="field">
-            <span>Policy по умолчанию</span>
+            <span>Доступ по умолчанию</span>
             <select value={form.defaultPolicy} onChange={(event) => setForm((current) => ({ ...current, defaultPolicy: event.target.value as SaveMcpServerRequest["defaultPolicy"] }))}>
               <option value="deny">Deny · ничего не выдавать</option>
               <option value="approval">Approval · решение оператора</option>
@@ -436,7 +491,7 @@ function McpServerDialog({ open, server, credentials, busy, error, canManageSand
         {validationError || error ? <p className="form-error" role="alert">{validationError || error}</p> : null}
         <div className="dialog-actions">
           <button className="button button--secondary" type="button" onClick={onClose}>Отмена</button>
-          <button className="button button--primary" type="submit" disabled={busy || blocked}><Icon name={server ? "check" : "plus"} size={17} />{busy ? "Сохраняем…" : "Сохранить"}</button>
+          <button className="button button--primary" type="submit" disabled={busy || blocked || duplicate || invalidCredential}><Icon name={server ? "check" : "plus"} size={17} />{busy ? "Сохраняем…" : "Сохранить"}</button>
         </div>
       </form>
     </dialog>
@@ -525,13 +580,16 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<{ id: string; updatedAt?: string; message: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [policyText, setPolicyText] = useState(() => JSON.stringify(mcp.policy.document, null, 2));
+  const [policyDraft, setPolicyDraft] = useState<{ text: string; base: string } | null>(null);
+  const [expandPolicy, setExpandPolicy] = useState(false);
+  const [query, setQuery] = useState("");
+  const policyText = policyDraft?.text ?? JSON.stringify(mcp.policy.document, null, 2);
+  const policyChanged = !!policyDraft && policyDraft.base !== mcp.policy.sha256;
   const [policyPreview, setPolicyPreview] = useState<McpPolicyPreview | null>(null);
   const [previewSource, setPreviewSource] = useState("");
 
 
   useEffect(() => {
-    setPolicyText(JSON.stringify(mcp.policy.document, null, 2));
     setPolicyPreview(null);
     setPreviewSource("");
   }, [mcp.policy.sha256]);
@@ -613,11 +671,14 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
 
   function parsedPolicy(): McpPolicyDocument {
     const parsed = JSON.parse(policyText) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Policy должна быть JSON-объектом");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error("Правила должны быть оформлены как объект JSON");
     return parsed as McpPolicyDocument;
   }
 
   async function previewPolicy() {
+    if (!canPreviewPolicy || busyKey || policyChanged) return;
+    setBusyKey("preview");
     try {
       const source = policyText;
       const preview = await api.previewMcpPolicy(parsedPolicy());
@@ -625,17 +686,32 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
       setPreviewSource(source);
       setError(null);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось проверить MCP policy");
+      setError(
+        requestError instanceof SyntaxError
+          ? "Проверьте формат JSON в правилах доступа."
+          : requestError instanceof Error
+            ? requestError.message
+            : "Не удалось проверить правила MCP",
+      );
+    } finally {
+      setBusyKey(null);
     }
   }
 
   async function activatePolicy() {
-    if (!policyPreview || previewSource !== policyText) {
-      setError("Policy изменилась после preview. Выполните preview повторно.");
+    if (!canPreviewPolicy || !canManageMcp || busyKey) return;
+    if (
+      !policyPreview ||
+      policyChanged ||
+      previewSource !== policyText ||
+      policyPreview.baseSha256 !== mcp.policy.sha256
+    ) {
+      setError("Правила изменились. Проверьте их ещё раз.");
       return;
     }
     try {
       await run("policy:activate", () => api.activateMcpPolicy(parsedPolicy(), policyPreview.baseSha256));
+      setPolicyDraft(null);
       setPolicyPreview(null);
     } catch {
       // Page-level error is already set.
@@ -653,7 +729,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     // Keep the revision that was shown when the user opened the dialog.
     const expectedRevision = emergencyRevision;
     const decision = await requestAction({
-      title: enabling ? "Включить аварийный запрет MCP?" : "Снять аварийный запрет MCP?",
+      title: enabling ? "Заблокировать вызовы MCP во всех проектах?" : "Снять блокировку MCP во всех проектах?",
       description: enabling
         ? "Все проекты этой установки перестанут принимать новые вызовы MCP."
         : "Все проекты этой установки снова смогут вызывать инструменты по своим правилам.",
@@ -717,29 +793,87 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
     }
   }
 
+  const needle = searchTerms(query);
+  const servers = mcp.servers.flatMap((server) => {
+    if (matchesSearch([server.name, server.namespace].join(" "), needle)) return [server];
+    const matching = server.tools.filter((tool) =>
+      matchesSearch(
+        [server.name, server.namespace, tool.publicName, tool.title, tool.description, tool.name].join(" "),
+        needle,
+      ),
+    );
+    return matching.length ? [{ ...server, tools: matching }] : [];
+  });
+  useEffect(() => { if (recoveryTool || recoveryServer) setQuery(""); }, [recoveryTool, recoveryServer?.id]);
+
   return (
-    <main className="main-column section-page mcp-page" id="tools">
+    <main className="main-column section-page mcp-page admin-page" id="tools">
       <div className="page-title page-title--section">
-        <div><h1>MCP gateway</h1><p>Здесь можно подключить серверы, проверить каталог и настроить доступ к инструментам.</p></div>
-        <div className="mcp-page__actions">
+        <div>
+          <h1>Инструменты MCP</h1>
+          <p>Подключения и правила доступа для агентов проекта</p>
+        </div>
+        <div className="admin-actions">
           {canReadConnections && <TransferPermissionButton channel="mcp" minimumRevision={access.minimum}
             onObserved={observe} onChanged={canManageConnections ? onChanged : undefined}/>}
-          <button className="button button--primary page-title__action page-title__action--always" type="button"
-            disabled={!mcp.enabled || !canManageMcp} onClick={() => openEditor(null)}><Icon name="plus" size={17} />MCP-сервер</button>
-        </div>
+          {onManageCredentials && (
+            <button className="button button--secondary" type="button" onClick={onManageCredentials}>
+              <Icon name="shield" size={16} />
+              Секреты
+            </button>
+          )}
+          {mcp.enabled && canManageMcp && (
+              <button className="button button--primary" type="button" onClick={() => openEditor(null)}>
+                <Icon name="plus" size={17} />
+                Добавить сервер
+              </button>
+            )}
+          </div>
       </div>
+
       {!httpAllowed && <p className="mcp-banner" role="status">
         {httpAllowed === false ? "Проект запретил MCP по HTTP. Обновление каталогов и вызовы по HTTP остановлены."
           : "Разрешение MCP по HTTP не подтверждено. Обновите страницу перед синхронизацией."}
       </p>}
-      <section className="mcp-summary" aria-label="Состояние MCP gateway">
-        <div><strong>{mcp.servers.length}</strong><span>Серверы</span></div>
-        <div><strong>{tools}</strong><span>Инструменты в каталогах</span></div>
-        <div><strong>{allowed}</strong><span>Без запрета на вызов</span></div>
-        <div><strong>{mcp.servers.reduce((sum, server) => sum + server.waitingCalls, 0)}</strong><span>Ожидают решения</span></div>
-      </section>
+      {(mcp.servers.length > 0 || mcp.enabled) && (
+        <section className="mcp-summary" aria-label="Состояние MCP">
+          <div>
+            <strong>{mcp.servers.length}</strong>
+            <span>серверов</span>
+          </div>
+          <div>
+            <strong>{tools}</strong>
+            <span>инструментов</span>
+          </div>
+          <div>
+            <strong>{allowed}</strong>
+            <span>допущены правилами</span>
+          </div>
+          <div>
+            <strong>{mcp.servers.reduce((sum, server) => sum + server.waitingCalls, 0)}</strong>
+            <span>ждут решения</span>
+          </div>
+        </section>
+      )}
 
-      {!mcp.enabled ? <p className="mcp-banner mcp-banner--error"><Icon name="warning" size={18} />Gateway отключён через AGAT_MCP_ENABLED.</p> : null}
+      {!mcp.enabled && (
+        <div className="mcp-banner">
+          <Icon name="warning" size={18} />
+          <div>
+            <strong>Шлюз MCP отключён</strong>
+            <p>
+              {canManageSandbox ? (
+                <>
+                  Для подключения и синхронизации серверов включите <code>AGAT_MCP_ENABLED</code> в конфигурации
+                  координатора.
+                </>
+              ) : (
+                "Чтобы подключить сервер, попросите администратора включить шлюз."
+              )}
+            </p>
+          </div>
+        </div>
+      )}
       {recoveryToolMissing && !recoveryServer ? <section className="mcp-banner" id="mcp-missing-tool" tabIndex={-1}><p>Сценарию нужен <code>{recoveryTool}</code>. Подключите сервер с этим namespace и обновите его каталог.</p>{canManageMcp ? <button type="button" className="button button--secondary" disabled={!mcp.enabled} onClick={() => openEditor(null)}>Добавить сервер</button> : null}</section> : null}
       {!sandboxReady && (mcp.sandbox || mcp.servers.some(server => server.transport !== "http")) ? (
         <p className="mcp-banner" role="status"><Icon name="shield" size={18} />
@@ -765,41 +899,164 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
           </span>
         </p>
       ) : null}
-      {error && !dialogOpen ? <button className="connection-toast mcp-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
+      {error && !dialogOpen ? <button className="mcp-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
 
-      <section className="mcp-policy-card" aria-label="MCP policy as code">
+      <section className="mcp-policy-card" aria-label="Правила доступа MCP">
         <header>
-          <div><span className="eyebrow">POLICY AS CODE</span><h2>{mcp.policy.document.name} · v{mcp.policy.version}</h2><p><code>{mcp.policy.sha256.slice(0, 16)}</code> · {mcp.policy.actor}</p></div>
-          {canEmergencyDeny ? <button className={`button ${mcp.policy.emergencyDeny.enabled ? "button--secondary" : "button--danger"}`} type="button" disabled={busyKey !== null || releaseUnavailable} onClick={() => void toggleEmergencyDeny()}><Icon name="warning" size={15} />{mcp.policy.emergencyDeny.enabled ? "Снять emergency deny" : "Emergency deny"}</button> : null}
-        </header>
-        <div className="mcp-policy-editor">
-          <textarea aria-label="MCP policy JSON" spellCheck={false} value={policyText} readOnly={!canPreviewPolicy} onChange={(event) => { setPolicyText(event.target.value); setPolicyPreview(null); }} />
-          <aside>
-            <h3>Risk tiers</h3>
-            {(Object.entries(mcp.policy.document.defaults) as Array<[string, { tier: string; effect: string; approvals: number }]>).map(([risk, decision]) => <div key={risk}><code>{risk}</code><span>{decision.tier} · {decision.effect} · {decision.approvals} eyes</span></div>)}
-            <p>Critical и destructive всегда требуют два разных OIDC subject либо deny.</p>
-          </aside>
-        </div>
-        {policyPreview ? (
-          <div className="mcp-policy-preview">
-            <strong>Preview diff · {policyPreview.summary.toolsChanged}/{policyPreview.summary.toolsEvaluated} tools</strong>
-            <span>+allow {policyPreview.summary.newlyAllowed} · +deny {policyPreview.summary.newlyDenied} · approvals ↑{policyPreview.summary.approvalsIncreased} ↓{policyPreview.summary.approvalsDecreased}</span>
-            {policyPreview.changes.slice(0, 20).map((change) => <div key={`${change.serverId}:${change.toolName}`}><code>{change.publicName}</code><span>{change.before.tier}/{change.before.effect}/{change.before.approvals} → {change.after.tier}/{change.after.effect}/{change.after.approvals}</span></div>)}
+          <div>
+            <span className="eyebrow">ПРАВИЛА ДОСТУПА</span>
+            <h2>
+              {mcp.policy.document.name} · v{mcp.policy.version}
+            </h2>
+            <p>
+              <code>{mcp.policy.sha256.slice(0, 16)}</code> · {mcp.policy.actor}
+            </p>
           </div>
-        ) : null}
-        {canPreviewPolicy ? <footer><button className="button button--secondary" type="button" disabled={busyKey !== null} onClick={() => void previewPolicy()}>Preview diff</button><button className="button button--primary" type="button" disabled={!canManageMcp || busyKey !== null || !policyPreview || previewSource !== policyText || !policyPreview.changed} onClick={() => void activatePolicy()}>Активировать immutable version</button></footer> : null}
+          <div className="admin-actions">
+            <button
+              className="button button--secondary"
+              type="button"
+              aria-expanded={expandPolicy}
+              aria-controls="mcp-policy-controls"
+              onClick={() => setExpandPolicy(!expandPolicy)}
+            >
+              <Icon name={expandPolicy ? "up" : "down"} size={16} />
+              {expandPolicy ? "Скрыть правила" : "Правила доступа"}
+            </button>
+          {canEmergencyDeny ? <button className={`button ${mcp.policy.emergencyDeny.enabled ? "button--secondary" : "button--danger"}`} type="button" disabled={busyKey !== null || releaseUnavailable} onClick={() => void toggleEmergencyDeny()}><Icon name="warning" size={15} />{mcp.policy.emergencyDeny.enabled ? "Снять блокировку" : "Блокировать все вызовы"}</button> : null}
+          </div>
+        </header>
+        <div hidden={!expandPolicy} id="mcp-policy-controls">
+          {policyChanged && (
+            <p className="admin-hint" role="alert">
+              Правила изменились. Скопируйте свой черновик и загрузите новую версию, прежде чем продолжить.
+            </p>
+          )}
+          <div className="mcp-policy-editor">
+            <textarea
+              aria-label="Правила MCP в формате JSON"
+              spellCheck={false}
+              value={policyText}
+              readOnly={!canPreviewPolicy || busyKey !== null}
+              onChange={(event) => {
+                setPolicyDraft({ text: event.target.value, base: policyDraft?.base ?? mcp.policy.sha256 });
+                setPolicyPreview(null);
+              }}
+            />
+            <aside role="presentation">
+              <h3>Уровни риска</h3>
+              {(
+                Object.entries(mcp.policy.document.defaults) as Array<
+                  [string, { tier: string; effect: string; approvals: number }]
+                >
+              ).map(([risk, decision]) => (
+                <div key={risk}>
+                  <code>{risk}</code>
+                  <span>
+                    {decision.tier} · {decision.effect} · согласований · {decision.approvals}
+                  </span>
+                </div>
+              ))}
+              <p>Для критических и разрушительных операций нужны два разных пользователя OIDC. Иначе вызов запрещён.</p>
+            </aside>
+          </div>
+          {policyPreview ? (
+            <div className="mcp-policy-preview">
+              <strong>
+                Изменения инструментов · {policyPreview.summary.toolsChanged} из {policyPreview.summary.toolsEvaluated}
+              </strong>
+              <span>
+                Разрешено +{policyPreview.summary.newlyAllowed} · запрещено +{policyPreview.summary.newlyDenied} ·
+                согласования ↑{policyPreview.summary.approvalsIncreased} ↓{policyPreview.summary.approvalsDecreased}
+              </span>
+              {policyPreview.changes.slice(0, 20).map((change) => (
+                <div key={`${change.serverId}:${change.toolName}`}>
+                  <code>{change.publicName}</code>
+                  <span>
+                    {change.before.tier}/{change.before.effect}/{change.before.approvals} → {change.after.tier}/
+                    {change.after.effect}/{change.after.approvals}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {canPreviewPolicy && (
+            <footer className="admin-actions">
+              {policyDraft && (
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    setPolicyDraft(null);
+                    setPolicyPreview(null);
+                    setError(null);
+                  }}
+                >
+                  {policyChanged ? "Загрузить новую версию" : "Отменить изменения"}
+                </button>
+              )}
+              <button
+                className="button button--secondary"
+                type="button"
+                disabled={busyKey !== null || policyChanged}
+                onClick={() => void previewPolicy()}
+              >
+                {busyKey === "preview" ? "Проверяем…" : "Проверить изменения"}
+              </button>
+              {canManageMcp && (
+              <button
+                className="button button--primary"
+                type="button"
+                disabled={
+                  busyKey !== null ||
+                  policyChanged ||
+                  !policyPreview ||
+                  previewSource !== policyText ||
+                  !policyPreview.changed ||
+                  policyPreview.baseSha256 !== mcp.policy.sha256
+                }
+                onClick={() => void activatePolicy()}
+              >
+                Применить версию
+              </button>
+              )}
+            </footer>
+          )}
+        </div>
       </section>
 
       {mcp.servers.length === 0 ? (
         <section className="large-empty-state large-empty-state--compact">
           <Icon name="plug" size={32} />
-          <h2>Подключённых MCP-серверов пока нет</h2>
-          <p>Добавьте Streamable HTTP endpoint или admin-managed isolated tool. Новый источник создаётся с deny policy.</p>
-          {canManageMcp ? <button className="button button--primary" type="button" disabled={!mcp.enabled} onClick={() => openEditor(null)}><Icon name="plus" size={16} />Добавить сервер</button> : null}
+          <h2>Пока нет подключённых серверов</h2>
+          <p>
+            {mcp.enabled && canManageMcp
+              ? "Добавьте сервер по HTTP или подключите изолированный инструмент. Для новых источников доступ по умолчанию закрыт."
+              : "После подключения здесь появятся инструменты и их разрешения."}
+          </p>
         </section>
       ) : (
         <section className="mcp-server-list" aria-label="MCP-серверы">
-          {mcp.servers.map((server) => (
+          <label className="search-field">
+            <Icon name="search" size={16} />
+            <span className="sr-only">Найти сервер или инструмент</span>
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Сервер или инструмент"
+            />
+          </label>
+          {!servers.length && (
+            <div className="inventory-filters__empty">
+              <span role="status">Ничего не найдено</span>
+              <button type="button" className="button button--secondary" onClick={() => setQuery("")}>
+                Сбросить поиск
+              </button>
+            </div>
+          )}
+          {servers.map((server) => (
             <article id={`mcp-server-${server.id}`} tabIndex={-1} className={`mcp-server${server.enabled ? "" : " is-disabled"}`} key={server.id}>
               <header className="mcp-server__head">
                 <span className="mcp-server__icon"><Icon name={server.transport === "http" ? "plug" : "shield"} /></span>
@@ -872,7 +1129,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
       )}
 
       <section className="mcp-audit">
-        <div className="mcp-audit__head"><div><span className="eyebrow">AUDIT</span><h2>Последние MCP-вызовы</h2></div>{onManageCredentials ? <button className="button button--secondary" type="button" onClick={onManageCredentials}><Icon name="shield" size={15} />Credentials</button> : null}</div>
+        <div className="mcp-audit__head"><h2>Последние вызовы MCP</h2></div>
         {mcp.recentCalls.length === 0 ? <p className="mcp-audit__empty">Вызовов пока нет.</p> : (
           <div className="mcp-call-list">
             {mcp.recentCalls.slice(0, 30).map((call) => (
@@ -887,7 +1144,7 @@ function McpProject({ mcp, credentials, onChanged, onManageCredentials, createRe
         )}
       </section>
 
-      <McpServerDialog open={dialogOpen && canManageMcp} httpAllowed={httpAllowed}
+      <McpServerDialog namespaces={mcp.servers.map((item) => item.namespace)} open={dialogOpen && canManageMcp} httpAllowed={httpAllowed}
         stalePermission={revision === undefined || formRevision !== revision} server={editing} credentials={credentials} busy={busyKey === "save"} error={dialogOpen ? error : null} canManageSandbox={canManageSandbox} onClose={() => { setDialogOpen(false); setEditing(null); setError(null); }} onSubmit={(payload) => void save(payload)} />
     </main>
   );

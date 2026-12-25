@@ -1,6 +1,23 @@
 import { expect, test } from "@playwright/test";
 import { withEvalModels } from "./eval-model-fixture.mjs";
 
+// The compact layout uses a native select and a separate refresh button.
+async function chooseRecord(page, list, name) {
+  const panel = page.locator(list);
+  const select = panel.getByRole("combobox");
+  const item = panel.getByRole("button", { name });
+  await expect(item.or(select).first()).toBeVisible();
+  if (await item.isVisible()) {
+    await item.click();
+    return;
+  }
+  const option = select.locator("option").filter({ hasText: name });
+  const id = await option.getAttribute("value");
+  if (await select.inputValue() !== id) await select.selectOption(id);
+  else if (list === ".evals-list") await panel.getByRole("button", { name: "Обновить проверку" }).click();
+  await expect(select).toHaveValue(id);
+}
+
 for (const side of ["writer","judge","both"]) test("a previous score explains the changed "+side,async ({page},info)=>{
   await withEvalModels(async ({store,origin,writer,judge,calls,prepare})=>{
     const result=await prepare();
@@ -95,13 +112,13 @@ test("a newer verdict also withdraws the obsolete activation from the registry",
     await prepare(2);
     await page.goto(origin+"/#evals");
     const registry=async()=>{
-      await page.getByRole("tab",{name:/Prompt registry/}).click();
-      await page.locator(".registry-list").getByRole("button",{name:/Редактор сводки/}).click();
+      await page.getByRole("tab",{name:/Инструкции/}).click();
+      await chooseRecord(page, ".registry-list", /Редактор сводки/);
       return page.locator(".registry-versions article").filter({hasText:"Пересчитайте все места."});
     };
     const version=await registry();
-    await expect(version.getByRole("button",{name:/Активировать версию|Promote/})).toBeEnabled();
-    await page.getByRole("tab",{name:/Experiments/}).click();
+    await expect(version.getByRole("button",{name:/Активировать ·/})).toBeEnabled();
+    await page.getByRole("tab",{name:/Проверки/}).click();
     // Rotate between the summary and the detail request.
     await page.route("**/api/v1/evals", async route=>{
       const response=await route.fetch();
@@ -109,15 +126,15 @@ test("a newer verdict also withdraws the obsolete activation from the registry",
       await route.fulfill({response});
     },{times:1});
     const card=name=>page.locator(".evals-list").getByRole("button",{name});
-    await card(/Сводка по залу/).click();
+    await chooseRecord(page, ".evals-list", /Сводка по залу/);
     await expect(page.getByRole("alert").filter({hasText:"подключение модели-судьи"})).toBeVisible();
     await expect(card(/Сводка по залу/).locator(".eval-status--pass")).toHaveCount(0);
-    await expect(page.locator(".evals-summary")).toContainText(/1 прош[её]л/);
-    await expect((await registry()).getByRole("button",{name:"Нужен PASS experiment"})).toBeDisabled();
-    await page.getByRole("tab",{name:/Experiments/}).click();
-    await card(/Первый вариант/).click();
+    await expect(page.locator(".evals-summary")).toContainText("Успешных · 1");
+    await expect((await registry()).getByRole("button",{name:/Активировать/})).toHaveCount(0);
+    await page.getByRole("tab",{name:/Проверки/}).click();
+    await chooseRecord(page, ".evals-list", /Первый вариант/);
     await expect(page.locator(".eval-detail__head")).toContainText("Первый вариант");
-    await expect((await registry()).getByRole("button",{name:"Нужен PASS experiment"})).toBeDisabled();
+    await expect((await registry()).getByRole("button",{name:/Активировать/})).toHaveCount(0);
     expect(calls).toEqual(["writer","writer","judge"]);
   });
 });
@@ -130,11 +147,11 @@ test("a failed detail request cannot restore a prior pass and retries only reads
     store.modelConnections.update("default",judge.id,{revision:judge.revision,enabled:true},"admin");
     await page.route("**/api/v1/evals/experiments/"+result.id,
       route=>route.fulfill({status:503,json:{error:"Нет ответа"}}),{times:1});
-    await page.locator(".evals-list").getByRole("button",{name:/Сводка по залу/}).click();
-    const retry=page.getByRole("button",{name:/Обновить историю/});
+    await chooseRecord(page, ".evals-list", /Сводка по залу/);
+    const retry=page.getByRole("button",{name:/Повторить/});
     await expect(retry).toBeVisible();
     await expect(page.locator(".evals-list .eval-status--pass")).toHaveCount(0);
-    await expect(page.locator(".evals-summary")).not.toContainText("1 прошёл");
+    await expect(page.locator(".evals-summary")).not.toContainText("Успешных · 1");
     await retry.click();
     await expect(page.locator(".eval-detail__score")).toContainText("Прежний балл");
     await expect(page.getByRole("alert").filter({hasText:"подключение модели-судьи"})).toBeVisible();
@@ -155,16 +172,15 @@ test("a second selection keeps activation paused until its detail arrives",async
       await released;
       await route.continue().catch(()=>{ /* first request was cancelled */ });
     });
-    const card=page.locator(".evals-list").getByRole("button",{name:/Сводка по залу/});
     const activate=page.locator(".registry-versions article").filter({hasText:"Пересчитайте все места."})
-      .getByRole("button",{name:/Активировать версию|Promote/});
+      .getByRole("button",{name:/Активировать ·/});
     try {
-      await card.click();
+      await chooseRecord(page, ".evals-list", /Сводка по залу/);
       await expect.poll(()=>requested).toBe(1);
-      await card.click();
+      await chooseRecord(page, ".evals-list", /Сводка по залу/);
       await expect.poll(()=>requested).toBe(2);
-      await page.getByRole("tab",{name:/Prompt registry/}).click();
-      await page.locator(".registry-list").getByRole("button",{name:/Редактор сводки/}).click();
+      await page.getByRole("tab",{name:/Инструкции/}).click();
+      await chooseRecord(page, ".registry-list", /Редактор сводки/);
       await expect(activate).toBeDisabled();
     } finally {
       release();
@@ -182,7 +198,7 @@ test("a temporary background error keeps both manual review criteria",async ({pa
     await complete();
     store.createEvalExperiment({...input,name:"Проверка в очереди"});
     await page.goto(origin+"/#evals");
-    await page.locator(".evals-list").getByRole("button",{name:/Ручная проверка/}).click();
+    await chooseRecord(page, ".evals-list", /Ручная проверка/);
     await page.getByRole("button",{name:"Оценить",exact:true}).click();
     const dialog=page.getByRole("dialog");
     const fields=dialog.getByRole("spinbutton").or(dialog.getByRole("slider"));
@@ -192,7 +208,7 @@ test("a temporary background error keeps both manual review criteria",async ({pa
     const failed=page.waitForResponse(r=>r.url().endsWith("/evals") && r.status()===503);
     await page.route("**/api/v1/evals",route=>route.fulfill({status:503,json:{error:"Нет ответа"}}),{times:1});
     await failed;
-    await expect(page.locator(".evals-error")).toContainText("Нет ответа");
+    await expect(dialog.getByRole("alert")).toContainText("Нет ответа");
     await expect(fields).toHaveCount(2);
     await expect(fields.first()).toHaveValue("87");
     await expect(fields.last()).toHaveValue("94");

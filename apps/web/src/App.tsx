@@ -11,12 +11,10 @@ import type { CheckedAgent } from "./lib/agentModelCheck";
 import { AdminTokenDialog } from "./components/AdminTokenDialog";
 import { AgentsDirectory } from "./components/AgentsDirectory";
 import { BottomNav } from "./components/BottomNav";
-import { Breadcrumbs } from "./components/Breadcrumbs";
 import { CredentialsDialog } from "./components/CredentialsDialog";
 import { DeploymentStatus } from "./components/DeploymentStatus";
 const LocalAccessDialog = lazy(() => import("./components/LocalAccessDialog").then(module => ({ default: module.LocalAccessDialog })));
 import { NewRunDialog } from "./components/NewRunDialog";
-import { NodeRail } from "./components/NodeRail";
 import { NodesPage } from "./components/NodesPage";
 import { OverviewPage } from "./components/OverviewPage";
 import { ApprovalsPage } from "./components/ApprovalsPage";
@@ -26,11 +24,15 @@ import { retainResultMarkers } from "./runProgress";
 import { RunsPage } from "./components/RunsPage";
 import { RunProjectPicker } from "./components/RunProjectPicker";
 import { Sidebar } from "./components/Sidebar";
-import { Topbar, type PrimaryAction } from "./components/Topbar";
+import { Topbar } from "./components/Topbar";
+import { allRuns, runFilterFromHash, type RunQueueFilter } from "./runQueueFilters";
+import type { ProcessSource } from "./processTemplates";
+import type { RunPreset } from "./newRunFlow";
+import type { Command } from "./workspaceSearch";
 import { connectionIsCurrent } from "./lib/connectionDirectory";
 import { api, ApiError, McpVoteLimited, provideAdminToken, subscribeToAdminTokenRequests, subscribeToEvents } from "./lib/api";
 import { activeProjectId, activeProjectRevision, expireLocalSession, localSessionAuthenticated, localSessionRevision, logout, setActiveProjectId } from "./lib/auth";
-import { canAccessView, formatAppRoute, workspaceCapabilities, parseAppRoute } from "./navigation";
+import { canAccessView, formatAppRoute, getViewLabel, workspaceCapabilities, parseAppRoute } from "./navigation";
 import { buildNotifications, createRuntimeObserver, type AppNotification } from "./notifications";
 import type {
   Agent,
@@ -90,7 +92,13 @@ export default function App() {
   const [approvalHistory, setApprovalHistory] = useState(() => routeFromLocation().approvalHistory === true);
   const [runDetailOpen, setRunDetailOpen] = useState(() => routeFromLocation().runId !== null);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
-  const [runInitialAgentIds, setRunInitialAgentIds] = useState<string[] | null>(null);
+  const [runFilter, setRunFilter] = useState(() => runFilterFromHash(window.location.hash));
+  const [quickDraft, setQuickDraft] = useState<RunPreset>({});
+  const [runPreset, setRunPreset] = useState<RunPreset>({});
+  const [processSource, setProcessSource] = useState<ProcessSource>("pack");
+  useEffect(() => {
+    document.title = `${getViewLabel(activeView)} · АГАТ`;
+  }, [activeView]);
   const agentVisit = useRef(0);
   const [agentDialog, setAgentDialog] = useState<{
     agent: Agent | null; initialValue: CreateAgentRequest | null;
@@ -261,6 +269,12 @@ export default function App() {
     closeAgentDialog();
     setCredentialTarget(null);
     setActiveProjectId(projectId);
+    setQuickDraft({});
+    setRunPreset({});
+    setRunFilter(allRuns);
+    setProcessDialogOpen(false);
+    setProjectDialogOpen(false);
+    setProjectError(null);
     setRunDialogOpen(false);
     setRunFormError(null);
     closeStartProcessDialog();
@@ -342,6 +356,8 @@ export default function App() {
       if ((verify || executionFromLocation()) && refreshSequence.current) void refresh();
       setProcessRoute(hash);
       setActiveView(route.view);
+      setRunFilter(runFilterFromHash(hash));
+      if (route.view === "processes") setProcessSource("pack");
       setOutboundTaskId(route.outboundTaskId);
       setApprovalHistory(route.approvalHistory === true);
       setProcessDialogOpen(route.view === "processes" && new URLSearchParams(window.location.hash.split("?")[1]).get("packId") === "internal-report");
@@ -386,13 +402,15 @@ export default function App() {
     setApprovalTarget(undefined);
     setActiveView(view);
     setOutboundTaskId(undefined);
+    setRunFilter(allRuns);
     window.history.pushState(null, "", formatAppRoute(view));
     setProcessRoute(window.location.hash);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [overview?.approvals, overview?.runs, selectedApprovalId]);
 
-  const openRun = useCallback(async (runId: string, approvalId: string | null = null) => {
+  const openRun = useCallback(async (runId: string, approvalId: string | null = null, keepFilter = false) => {
     if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    if (!keepFilter) setRunFilter(allRuns);
     const view = approvalId ? "approvals" : "runs";
     setSelectedRunId(runId);
     setSelectedApprovalId(approvalId);
@@ -414,12 +432,6 @@ export default function App() {
     await openRun(runId);
   }
 
-  const selectedRun = useMemo(
-    () => overview?.runs.find((run) => run.id === selectedRunId) ?? null,
-    [overview?.runs, selectedRunId],
-  );
-
-  const activeApproval = overview?.approvals.find((approval) => approval.runId === selectedRunId) ?? null;
   const notifications = useMemo(() => overview ? buildNotifications(overview, runtimeChange) : [], [overview, runtimeChange]);
   const health = useMemo(() => {
     if (!overview || overview.counts.nodes === 0) return { label: "без узлов", status: "waiting" as const };
@@ -428,8 +440,18 @@ export default function App() {
     return { label: "в норме", status: "online" as const };
   }, [overview]);
 
-  function openRunDialog(agentIds: string[] | null = null) {
-    setRunInitialAgentIds(agentIds);
+  function filterQueue(filter: RunQueueFilter) {
+    setSelectedRunId(null);
+    setSelectedApprovalId(null);
+    setRunFilter(filter);
+    setRunDetailOpen(false);
+    setFormTarget(undefined);
+    window.history.replaceState(null, "", filter.status ? `#runs?status=${filter.status}` : "#runs");
+  }
+
+  function openRunDialog(preset: RunPreset = {}) {
+    if (!canCreateRuns) return;
+    setRunPreset(preset);
     setRunFormError(null);
     setRunDialogOpen(true);
   }
@@ -459,7 +481,9 @@ export default function App() {
     }
   }
 
-  function openProcessDialog() {
+  async function openProcessDialog(source: ProcessSource = "pack") {
+    if (!canDesign || (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current())) return;
+    setProcessSource(source);
     setProcessError(null);
     setProcessDialogOpen(true);
   }
@@ -520,8 +544,10 @@ export default function App() {
   }
 
   async function createRun(payload: CreateRunRequest, confirmation?: LaunchConfirmation) {
-    if (!canCreateRuns || currentProjectId !== activeProjectId()) return;
+    if (busy || !canCreateRuns || currentProjectId !== activeProjectId() || !payload.agentIds.length) return;
     const current = connectionIsCurrent();
+    if (processBeforeLeaveRef.current && !await processBeforeLeaveRef.current()) return;
+    if (!current()) return;
     const route = window.location.hash;
     setBusy(true);
     setRunFormError(null);
@@ -529,6 +555,8 @@ export default function App() {
       const created = await api.createRun(payload, confirmation);
       if (!current()) return;
       setRunDialogOpen(false);
+      if (!runDialogOpen || runPreset.input !== undefined) setQuickDraft({});
+      setRunPreset({});
       await refresh();
       if (current() && currentProjectId === activeProjectId() && window.location.hash === route) await openRun(created.id);
     } catch (requestError) {
@@ -552,7 +580,7 @@ export default function App() {
     }
   }
 
-  async function saveAgent(payload: CreateAgentRequest, checked?: CheckedAgent) {
+  async function saveAgent(payload: CreateAgentRequest, checked?: CheckedAgent, launch = false) {
     if (!agentDialog || busy || !canDesign) return;
     const {agent, visit, projectId, revision, session} = agentDialog;
     const current = () => visit === agentVisit.current && projectId === activeProjectId()
@@ -561,15 +589,18 @@ export default function App() {
     setBusy(true);
     setAgentFormError(null);
     try {
-      if (agent) await api.updateAgent(agent.id, payload);
+      let saved: Agent | undefined;
+      if (agent) saved = await api.updateAgent(agent.id, payload);
       else if (checked) await api.createCheckedAgent(projectId,checked,()=>{
         if (!current()) throw new DOMException("Настройка агента закрыта","AbortError");
       });
-      else await api.createAgent(payload);
+      else saved = await api.createAgent(payload);
       if (!current()) return;
       closeAgentDialog();
       await refresh();
-      if (projectId === activeProjectId() && revision === activeProjectRevision()) navigate("agents");
+      if (projectId !== activeProjectId() || revision !== activeProjectRevision() || session !== localSessionRevision()) return;
+      if (launch && saved && canCreateRuns) openRunDialog({agentIds: [saved.id]});
+      else if (activeView !== "agents") void navigate("agents");
     } catch (requestError) {
       if (current()) setAgentFormError(requestError instanceof Error ? requestError.message : "Не удалось сохранить агента");
     } finally {
@@ -595,8 +626,10 @@ export default function App() {
       await refresh();
       if (left()) return;
       closeProcessDialog();
+      const location = "#processes?processId=" + encodeURIComponent(created.id);
+      window.history.pushState(null, "", location);
+      setProcessRoute(location);
       setCreatedProcessId(created.id);
-      void navigate("processes");
     } catch (requestError) {
       if (!left()) setProcessError(requestError instanceof Error ? requestError.message : "Не удалось создать процесс");
     } finally {
@@ -798,28 +831,37 @@ export default function App() {
       onOpen={id => void changeProject(id, selectedRunId)}
     />
   ) : null;
-  const canViewNodes = canAccessView("nodes", roles);
   // Do not mount a forbidden page or start its requests while the route is being replaced.
   if (!canAccessView(activeView, roles)) return null;
-  const showNodeRail = activeView === "overview";
-  const primaryAction: PrimaryAction = activeView === "agents" && canDesign
-    ? "agent"
-    : activeView === "processes" && canDesign
-      ? "process"
-      : activeView === "tools" && canDesign && overview.mcp.enabled
-        ? "mcp"
-        : activeView === "a2a" && canDesign && outboundTaskId === undefined
-          ? "a2a"
-          : (activeView === "overview" || activeView === "runs") && canCreateRuns
-            ? "run"
-            : null;
+  const pendingCount = overview.approvals.length;
 
-  function triggerPrimaryAction() {
-    if (primaryAction === "agent") openAgentDialog();
-    else if (primaryAction === "process") openProcessDialog();
-    else if (primaryAction === "mcp") setMcpCreateRequest(currentProjectId);
-    else if (primaryAction === "a2a") setA2ACreateRequest((value) => value + 1);
-    else if (primaryAction === "run") openRunDialog();
+  function chooseCommand(command: Command) {
+    switch (command.type) {
+      case "view": return void navigate(command.view);
+      case "run": return void openRun(command.id);
+      case "approval": return void openRun(command.runId, command.id);
+      case "launch":
+        if (canCreateRuns) openRunDialog({ agentIds: command.agentId ? [command.agentId] : undefined });
+        break;
+      case "switchProject":
+        if (!busy && accessibleProjects.some(project => project.id === command.id)) void changeProject(command.id);
+        break;
+      case "newProject":
+        if (canManageGlobal) { setProjectError(null); setProjectDialogOpen(true); }
+        break;
+      case "newAgent": if (canDesign) openAgentDialog(); break;
+      case "newMcp":
+        if (canDesign && overview?.mcp.enabled) {
+          setMcpCreateRequest(currentProjectId);
+          if (activeView !== "tools") void navigate("tools");
+        }
+        break;
+      case "newProcess": if (canDesign) { if (activeView !== "processes") void navigate("processes"); void openProcessDialog(); } break;
+      case "process":
+        if (canDesign) window.location.hash = `#processes?processId=${encodeURIComponent(command.id)}`;
+        break;
+      case "collection": window.location.hash = `#knowledge?collectionId=${encodeURIComponent(command.id)}`; break;
+    }
   }
 
   function openNotification(notification: AppNotification) {
@@ -853,12 +895,13 @@ export default function App() {
       >
         Перейти к основному содержимому
       </a>
-      <Sidebar activeView={activeView} health={health} roles={roles} onNavigate={navigate} />
+      <Sidebar pendingCount={pendingCount} activeView={activeView} health={health} roles={roles} onNavigate={navigate} />
       <div className="workspace">
         <Topbar
           notifications={notifications}
-          primaryAction={activeView === "agents" || activeView === "processes" ? null : primaryAction}
-          onPrimary={triggerPrimaryAction}
+          overview={overview}
+          onCommand={chooseCommand}
+          busy={busy}
           onNotification={openNotification}
           onApprovals={() => navigate("approvals")}
           user={user}
@@ -869,18 +912,28 @@ export default function App() {
           onLogout={() => void leaveSession().catch(failure => setError(failure instanceof Error ? failure.message : "Ошибка выхода"))}
           onManageAccess={canManageAccess ? () => setLocalAccessOpen(true) : undefined}
         />
-        {activeView !== "processes" ? <Breadcrumbs activeView={activeView} onNavigate={navigate} /> : null}
         <DeploymentStatus deployment={overview?.deployment} />
         {activeView === "processes" && error && (
           <button className="connection-toast" type="button" onClick={retryOverview}>{error} · Обновить</button>
         )}
-        <div className={`workspace__body${showNodeRail ? "" : " workspace__body--full"}`} id="main-content" tabIndex={-1}>
+        <div className="workspace__body workspace__body--full" id="main-content" tabIndex={-1}>
           {activeView === "overview" ? (
             <OverviewPage
               overview={overview}
-              onCreateRun={canCreateRuns ? () => openRunDialog() : undefined}
-              canViewAgents={canAccessView("agents", roles)}
-              canViewNodes={canViewNodes}
+              roles={roles}
+              access={access}
+              busy={busy}
+              draft={quickDraft}
+              onDraft={(draft) => { setQuickDraft(draft); setRunFormError(null); }}
+              error={runDialogOpen ? null : runFormError}
+              onCreateRun={request => {
+                const agent = overview.agents.find(item => item.id === request.agentIds[0]);
+                if (overview.modelConnections?.some(c => c.reference === agent?.model && (!c.local || !c.enabled))) {
+                  openRunDialog({ input: request.input, agentIds: request.agentIds });
+                } else void createRun(request);
+              }}
+              onConfigure={openRunDialog}
+              onOpenApproval={(runId, id) => void openRun(runId, id)}
               onNavigate={navigate}
               onOpenRun={(runId) => openRun(runId)}
             />
@@ -896,18 +949,18 @@ export default function App() {
               access={access}
               canSaveReportFacts={access.canDecideApprovals && (!user.local || user.principalKind === "user")}
               mode="runs"
+              filter={runFilter}
+              onFilter={filterQueue}
               projectId={currentProjectId}
               projectPicker={projectPicker}
               roles={roles}
               overview={overview}
-              selectedRun={selectedRun}
               selectedRunId={selectedRunId}
-              approval={activeApproval}
               busy={busy}
               detailOpen={runDetailOpen}
               onCreate={() => openRunDialog()}
-              onSelect={(runId) => openRun(runId)}
-              onBack={() => navigate("runs")}
+              onSelect={(runId) => openRun(runId, null, true)}
+              onBack={() => { filterQueue(runFilter); window.scrollTo({top: 0}); }}
               onCancel={(runId) => cancelRun(runId)}
               onSchedulerChange={(mode) => void changeScheduler(mode)}
               onApproval={decideApproval}
@@ -938,6 +991,7 @@ export default function App() {
               busy={busy}
               onSelect={item => void openRun(item.approval.runId, item.id)}
               onBack={() => navigate("approvals")}
+              onOpenRun={id => void openRun(id)}
               onDecision={decideApproval}
             />
           ) : null}
@@ -950,13 +1004,15 @@ export default function App() {
               nodes={overview.nodes}
               onCreate={() => openAgentDialog()}
               onEdit={(agent) => openAgentDialog(agent)}
-              onRun={(agentId) => openRunDialog([agentId])}
+              onRun={(agentId) => openRunDialog({agentIds: [agentId]})}
               onInstallTemplate={(template) => openAgentDialog(null, template)}
             />
           ) : null}
           {activeView === "processes" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем редактор процессов</strong></div>}>
               <ProcessesPage
+                mcp={overview.mcp}
+                scheduleSupported={overview.processRuntime.mode === "temporal"}
                 canDesign={canDesign}
                 canRun={canCreateRuns}
                 beforeLeaveRef={processBeforeLeaveRef}
@@ -1013,6 +1069,7 @@ export default function App() {
               <KnowledgePage
                 key={currentProjectId}
                 overview={overview.knowledge}
+                onRun={id => openRunDialog({ knowledgeCollectionIds: [id] })}
                 projectId={currentProjectId}
                 agents={overview.agents}
                 nodes={overview.nodes}
@@ -1024,6 +1081,8 @@ export default function App() {
           {activeView === "evals" ? (
             <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем оценку качества</strong></div>}>
               <EvalsPage
+                events={overview.events}
+                canDesign={canDesign}
                 runAccess={canCreateRuns}
                 key={JSON.stringify([currentProjectId,user?.subject,user?.authenticationMode,user?.roles,user?.scopes])}
                 projectId={currentProjectId}
@@ -1037,7 +1096,9 @@ export default function App() {
             </Suspense>
           ) : null}
           {activeView === "a2a" ? (
-            <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем A2A adapter</strong></div>}>
+            <Suspense fallback={<div className="process-page-loading"><span className="boot-mark" /><strong>Загружаем обмен A2A</strong>
+              {canDesign && outboundTaskId === undefined && <button type="button" className="button button--primary"
+                onClick={() => setA2ACreateRequest(n => n + 1)}>Настроить своего</button>}</div>}>
               <A2APage
                 key={JSON.stringify([currentProjectId,user.subject,user.authenticationMode,canManageProject,
                   access.canReadConnections,canDesign,canCreateRuns,roles.includes("admin")])}
@@ -1095,17 +1156,17 @@ export default function App() {
               />
             </Suspense>
           ) : null}
-          {showNodeRail ? <NodeRail nodes={overview.nodes} onManage={canViewNodes ? () => navigate("nodes") : undefined} /> : null}
         </div>
       </div>
-      <BottomNav activeView={activeView} roles={roles} onNavigate={navigate} />
+      <BottomNav pendingCount={pendingCount} activeView={activeView} roles={roles} onNavigate={navigate} />
       <NewRunDialog
         projectId={currentProjectId}
         connections={overview.modelConnections}
         open={canCreateRuns && runDialogOpen}
         agents={overview.agents}
         collections={overview.knowledge.collections}
-        initialAgentIds={runInitialAgentIds}
+        preset={runPreset}
+        nodes={overview.nodes}
         busy={busy}
         error={runFormError}
         onClose={() => { setRunDialogOpen(false); setRunFormError(null); }}
@@ -1130,7 +1191,8 @@ export default function App() {
         onClose={closeAgentDialog}
         projectId={currentProjectId}
         clearError={()=>setAgentFormError(null)}
-        onSubmit={(payload,checked) => void saveAgent(payload,checked)}
+        canRun={canCreateRuns}
+        onSubmit={(payload,checked,launch) => void saveAgent(payload,checked,launch)}
       />
       {access.canManageCredentials && credentialTarget?.project === currentProjectId
         && credentialTarget.revision === activeProjectRevision() && credentialTarget.session === localSessionRevision() && (
@@ -1146,6 +1208,8 @@ export default function App() {
       )}
       {canManageAccess && localAccessOpen ? <Suspense fallback={null}><LocalAccessDialog projects={projects} onClose={() => setLocalAccessOpen(false)} /></Suspense> : null}
       <ProjectDialog
+        projects={accessibleProjects}
+        onOpenExisting={id => { setProjectDialogOpen(false); if (id !== currentProjectId) void changeProject(id); }}
         open={canManageGlobal && projectDialogOpen}
         busy={busy}
         error={projectError}
@@ -1156,10 +1220,12 @@ export default function App() {
         key={currentProjectId}
         onPackInstalled={() => { void refresh(); }}
         onPackRun={openReportRun}
+        initialSource={processSource}
         canRun={canCreateRuns}
         roles={user?.roles ?? []}
         open={canDesign && activeView === "processes" && processDialogOpen}
         processes={overview.processes}
+        nodes={overview.nodes}
         agents={overview.agents}
         busy={busy}
         error={processError}

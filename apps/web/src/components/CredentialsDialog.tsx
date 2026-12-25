@@ -5,6 +5,7 @@ import { api, ApiError } from "../lib/api";
 import { activeProjectId, subscribeLocalSession } from "../lib/auth";
 import { connectionIsCurrent } from "../lib/connectionDirectory";
 import { expiryInstant, localExpiry } from "../lib/credentialExpiry";
+import { useModalFocus } from "../hooks/useModalFocus";
 import { useRecoveryTarget } from "../hooks/useRecoveryTarget";
 import { useActionDialog } from "./ActionDialog";
 import { Icon } from "./Icon";
@@ -21,6 +22,8 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
   const requestAction = useActionDialog();
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<AbortController | null>(null);
+  const [saved, setSaved] = useState(0);
+  const [notice, setNotice] = useState("");
   const [sameSession] = useState(connectionIsCurrent);
   const [editing, setEditing] = useState<CredentialSummary | null>(() => credentials.find(item => item.id === recoveryId) ?? null);
   const [conflict, setConflict] = useState<CredentialSummary | null>(null);
@@ -36,10 +39,8 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
     && !!conflict.invalidScope === !!editing.invalidScope));
   const current = () => sameSession() && projectId === activeProjectId();
 
-  useLayoutEffect(() => {
-    dialog.current?.showModal();
-    return () => { pending.current?.abort(); };
-  }, []);
+  useModalFocus(true, dialog, onClose);
+  useLayoutEffect(() => () => { pending.current?.abort(); }, []);
   useLayoutEffect(() => {
     const close = () => {
       pending.current?.abort();
@@ -56,12 +57,14 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
   function select(item: CredentialSummary | null) {
     if (pending.current) return;
     setError(null);
+    setNotice("");
     setEditing(item);
   }
 
-  async function run(target?: CredentialSummary | null, action?: (signal: AbortSignal) => Promise<unknown>) {
+  async function run(target?: CredentialSummary | null, action?: (signal: AbortSignal) => Promise<unknown>, keepOpen = false) {
     if (pending.current || !current()) return;
     const controller = new AbortController();
+    setNotice("");
     pending.current = controller;
     setBusy(true);
     setError(null);
@@ -87,7 +90,11 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
       }
       await action(controller.signal);
       if (controller.signal.aborted || !current()) return;
-      onClose();
+      if (keepOpen) {
+        setEditing(null);
+        setSaved((count) => count + 1);
+        setNotice("Секрет сохранён.");
+      } else onClose();
       onChanged();
     } catch (reason) {
       if (controller.signal.aborted || !current()) return;
@@ -131,14 +138,14 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
     if (stale) return;
     void run(editing, signal => editing
       ? api.updateCredential(editing.id, { ...payload, expectedUpdatedAt: editing.updatedAt, expectedInvalidScope: !!editing.invalidScope }, signal)
-      : api.createCredential(payload, signal));
+      : api.createCredential(payload, signal), true);
   }
 
   return (
     <dialog className="run-dialog credentials-dialog" ref={dialog} aria-labelledby="credentials-dialog-title" onCancel={onClose}>
       <section>
         <header>
-          <div><span className="eyebrow">СЕКРЕТЫ И ИНТЕГРАЦИИ</span><h2 id="credentials-dialog-title">Реквизиты</h2></div>
+          <div><h2 id="credentials-dialog-title">Секреты проекта</h2></div>
           <button className="icon-button" type="button" aria-label="Закрыть" onClick={onClose}><Icon name="close" size={18} /></button>
         </header>
         <div className="credentials-dialog__body">
@@ -177,7 +184,7 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
               <button type="button" className="button button--secondary" onClick={() => select(null)}>Отмена</button>
             </section>
           ) : (
-            <CredentialForm key={editing?.id ?? "new"} editing={editing} busy={busy} error={error} save={save} cancel={() => select(null)} />
+            <CredentialForm key={editing?.id ?? "new" + saved} notice={notice} editing={editing} busy={busy} error={error} save={save} cancel={() => select(null)} />
           )}
         </div>
       </section>
@@ -188,7 +195,8 @@ export function CredentialsDialog({ credentials, projectId, onClose, onChanged }
 const allRisks: McpToolRisk[] = ["read", "write", "destructive", "unknown"];
 const terms = (text: string) => text.split(/[\s,]+/).filter(Boolean);
 
-function CredentialForm({ editing, busy, error, save, cancel }: {
+function CredentialForm({ editing, busy, error, save, cancel, notice }: {
+  notice: string;
   editing: CredentialSummary | null;
   busy: boolean;
   error: string | null;
@@ -224,6 +232,7 @@ function CredentialForm({ editing, busy, error, save, cancel }: {
         kind, serverNamespaces: terms(namespaces), toolPatterns: terms(patterns), risks, allowCatalog: catalog, expiresAt: expiresAt ?? null,
       } : { kind, serverNamespaces: [], toolPatterns: [], risks: allRisks, allowCatalog: true, expiresAt: null } });
     }}>
+      {notice && <p role="status">{notice}</p>}
       <h3>{editing?.invalidScope ? "Восстановить доступ" : editing ? "Заменить секрет" : "Новый ключ"}</h3>
       {editing?.invalidScope ? (
         <div role="alert" className="dialog-error">Ограничения повреждены. Доступ закрыт. Задайте область, срок и значение заново.</div>
@@ -250,7 +259,7 @@ function CredentialForm({ editing, busy, error, save, cancel }: {
           </select>
         </label>
         {kind === "mcp" && <>
-          <label className="field"><span>Пространства имён MCP</span>
+          <label className="field"><span>Префиксы MCP</span>
             <input required value={namespaces} placeholder="crm, billing" onChange={event => setNamespaces(event.target.value)} />
             <small className="field-hint">Точные имена через запятую без подстановок.</small>
           </label>

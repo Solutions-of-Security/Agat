@@ -27,6 +27,7 @@ const releaseTabs: readonly TabDefinition<ReleaseTab>[] = [
 
 interface ProcessReleasePanelProps {
   embedded?: boolean;
+  scheduleSupported?: boolean;
   canDesign: boolean;
   canRun: boolean;
   initialTab?: ReleaseTab;
@@ -88,7 +89,7 @@ function scheduleFailure(error: unknown) {
   return scheduleBlock(error) ?? "Не удалось прочитать расписание. Обновите статус. Если ошибка повторится, проверьте связь с Temporal вместе с администратором.";
 }
 
-export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesign, canRun, embedded = false, initialTab = "triggers" }: ProcessReleasePanelProps) {
+export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesign, canRun, scheduleSupported = true, embedded = false, initialTab = "triggers" }: ProcessReleasePanelProps) {
   const requestAction = useActionDialog();
   const local = localAuthEnabled();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -137,6 +138,9 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
 
   useEffect(() => { if (open) setTab(initialTab); }, [initialTab, open]);
 
+  // A new published revision invalidates the verification, not a schedule draft in progress.
+  const needsScheduler = !scheduleSupported && !process?.publishedVersion;
+
   const signalNames = useMemo(() => [...new Set((process?.draftGraph.nodes ?? [])
     .filter((node) => node.type === "signal" && node.config.signalName)
     .map((node) => node.config.signalName!))], [process?.draftGraph]);
@@ -163,12 +167,17 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
     setNotice(null);
     setSubmitted(false);
     displaySchedule(null);
+    if (needsScheduler) {
+      setScheduleLoading(false);
+      setScheduleUnavailable("Для запуска по расписанию администратору нужно подключить Temporal к координатору.");
+      return;
+    }
     void readSchedule(process.id)
       .then(result => { if (active) displaySchedule(result); })
       .catch(error => { if (active) setScheduleUnavailable(scheduleFailure(error)); })
       .finally(() => { if (active) setScheduleLoading(false); });
     return () => { active = false; };
-  }, [initialTab, open, process?.id]);
+  }, [initialTab, open, process?.id, needsScheduler]);
 
   useEffect(() => {
     if (!open || !process || tab !== "triggers" || (embedded && initialTab !== "triggers")) return;
@@ -186,7 +195,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
   }, [embedded, initialTab, open, process?.id, tab, webhookRefresh]);
 
   useEffect(() => {
-    if (!open || !process || tab !== "versions") return;
+    if (!open || !process || tab !== "versions" || !process.versions.length) return;
     let active = true;
     setError(null);
     void api.diffProcessVersions(process.id, diffFrom, diffTo)
@@ -198,7 +207,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
         }
       });
     return () => { active = false; };
-  }, [diffFrom, diffTo, open, process?.id, tab]);
+  }, [diffFrom, diffTo, open, process?.id, process?.versions.length, tab]);
 
   function transferEdits() {
     if (!stale || busy || scheduleUnavailable) return;
@@ -507,7 +516,7 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
                   busy={busy} submitted={submitted} onRefresh={() => void refreshSchedule()} />
                 {stale && !scheduleUnavailable ? <ScheduleConflict current={schedule} busy={busy}
                   onTransfer={transferEdits} onDiscard={() => void discardEdits()} /> : null}
-                <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={local || !canRun || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={local || !canDesign || busy || !!scheduleUnavailable || stale || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>
+                {process.publishedVersion > 0 && <footer><button className="button button--secondary" type="button" disabled={!canDesign || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void removeSchedule()}>Удалить</button><button className="button button--secondary" type="button" disabled={local || !canRun || busy || !schedule || !!scheduleUnavailable || stale || modified} onClick={() => void triggerSchedule()}>Запустить сейчас</button><button className="button button--primary" disabled={local || !canDesign || busy || !!scheduleUnavailable || stale || process.publishedVersion < 1} type="submit">Сохранить расписание</button></footer>}
               </form>}
 
               <div className="process-release-card">
@@ -542,8 +551,10 @@ export function ProcessReleasePanel({ open, process, onClose, onChanged, canDesi
           <TabPanel active={tab === "versions"} idPrefix={`process-release-${initialTab}`} tabId="versions">
             <div className="process-release-card process-release-card--wide">
               <header><div><h3>Изменения между версиями</h3><p>Сравните шаги, настройки и связи. Опубликованные версии сохраняются неизменными.</p></div></header>
+              {process.versions.length ? <>
               <div className="process-version-selectors"><label className="field"><span>Откуда</span><select value={diffFrom} onChange={(event) => setDiffFrom(event.target.value === "draft" ? "draft" : Number(event.target.value))}>{versionOptions.map((version) => <option value={version} key={version}>{version === "draft" ? "Черновик" : `v${version}`}</option>)}</select></label><Icon name="chevron" /><label className="field"><span>Куда</span><select value={diffTo} onChange={(event) => setDiffTo(event.target.value === "draft" ? "draft" : Number(event.target.value))}>{versionOptions.map((version) => <option value={version} key={version}>{version === "draft" ? "Черновик" : `v${version}`}</option>)}</select></label></div>
               {diff ? <><div className="process-diff-summary"><span>+{diff.summary.addedNodes} шагов</span><span>−{diff.summary.removedNodes} шагов</span><span>~{diff.summary.changedNodes} шагов</span><span>+{diff.summary.addedEdges}/−{diff.summary.removedEdges} связей</span></div><div className="process-diff-list">{diff.entries.length ? diff.entries.map((entry) => <details key={`${entry.kind}:${entry.id}`}><summary><strong>{entry.kind.replaceAll("_", " ")}</strong><code>{entry.id}</code></summary><pre>{JSON.stringify({ before: entry.before, after: entry.after }, null, 2)}</pre></details>) : <p>Структурных изменений нет.</p>}</div></> : null}
+              </> : <p>Пока есть только черновик. После первой публикации здесь можно сравнить версии процесса.</p>}
             </div>
           </TabPanel>
 

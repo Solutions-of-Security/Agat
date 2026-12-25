@@ -53,10 +53,11 @@ export function knowledgeDocumentHref(projectId: string, documentId: string, sha
   return `#knowledge?${query}`;
 }
 
-export function knowledgeSourceHref(source: KnowledgeSource): string {
+export function knowledgeSourceHref(source: KnowledgeSource, runId?: string): string {
   const p = source.provenance;
   const query = new URLSearchParams({ projectId: p.projectId, documentId: p.documentId, chunkId: p.chunkId, sha256: p.documentSha256 });
   if (p.pageNumber) query.set("page", String(p.pageNumber));
+  if (runId) query.set("fromRunId", runId);
   return `#knowledge?${query}`;
 }
 

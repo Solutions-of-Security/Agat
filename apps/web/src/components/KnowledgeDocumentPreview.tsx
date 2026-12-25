@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { formatAppRoute } from "../navigation";
+import { Icon } from "./Icon";
 import { collectionRevision } from "./CollectionDocuments";
 import { api, ApiError } from "../lib/api";
 import type { KnowledgeCollection, KnowledgeDocumentPreview as Preview } from "../types";
@@ -73,21 +75,22 @@ export function KnowledgePreviewContent({ document, chunkId, expectedSha256, pag
       : "Текст документа изменился с момента открытия списка источников. Сверьте текущую версию перед запуском отчёта."}</p> : null}
     {chunkId && !target ? <p role="alert">Фрагмент из отчёта отсутствует в текущем индексе. Сохранённая цитата доступна в результате запуска.</p> : null}
     {!document.parseError && document.chunks.length > 0 ? <>
-      <label className="field"><span>{document.pages.length ? "Страница PDF" : "Фрагмент документа"}</span>
+      {(document.pages.length || document.chunks.length) > 1 && <label className="field"><span>{document.pages.length ? "Страница PDF" : "Фрагмент документа"}</span>
         <select aria-label={document.pages.length ? "Страница PDF" : "Фрагмент документа"} value={selection} onChange={(event) => setSelection(Number(event.target.value))}>
           {document.pages.length ? document.pages.map((item) => <option key={item.pageNumber} value={item.pageNumber}>Страница {item.pageNumber}</option>)
             : document.chunks.map((item) => <option key={item.id} value={item.ordinal + 1}>Фрагмент {item.ordinal + 1}</option>)}
         </select>
-      </label>
+      </label>}
       <pre className="knowledge-preview__text">{highlight ? <>{document.content.slice(start, highlight.charStart)}<mark>{document.content.slice(highlight.charStart, highlight.charEnd)}</mark>{document.content.slice(highlight.charEnd, end)}</> : document.content.slice(start, end) || "На этой странице нет извлекаемого текста."}</pre>
       <small>Символы {start}–{end} · {document.pages.length ? `${document.pages.length} стр.` : `${document.chunks.length} фрагм.`}</small>
     </> : null}
   </>;
 }
 
-export function KnowledgeDocumentPreview({ documentId, projectId, requestedProjectId, chunkId, expectedSha256, pageNumber, collections, onClose, canReview = false, onReviewed }: {
+export function KnowledgeDocumentPreview({ documentId, projectId, requestedProjectId, chunkId, expectedSha256, pageNumber, collections, fromRunId, onRun, onClose, canReview = false, onReviewed }: {
   documentId: string; projectId: string; requestedProjectId: string | null;
   chunkId: string | null; expectedSha256: string | null; pageNumber: number; collections: KnowledgeCollection[]; onClose: () => void;
+  fromRunId?: string | null; onRun?: (collectionId: string) => void;
   canReview?: boolean; onReviewed?: () => Promise<void>;
 }) {
   const [document, setDocument] = useState<Preview | null>(null);
@@ -141,7 +144,15 @@ export function KnowledgeDocumentPreview({ documentId, projectId, requestedProje
     observed.current = collections;
     if (changed) void reload();
   }, [source, collections, reload]);
-  useEffect(() => { panel.current?.focus(); }, [documentId, chunkId]);
+  const focusedTarget = useRef<string | null>(null);
+  useEffect(() => {
+    const key = JSON.stringify([documentId, chunkId, pageNumber, wrongProject]);
+    if (loading || focusedTarget.current === key || !panel.current) return;
+    focusedTarget.current = key;
+    panel.current.focus({ preventScroll: true });
+    const highlight = panel.current.querySelector("mark");
+    (highlight ?? panel.current).scrollIntoView({ block: highlight ? "center" : "start" });
+  }, [documentId, chunkId, pageNumber, loading, wrongProject]);
 
   async function download() {
     if (!document) return;
@@ -158,20 +169,49 @@ export function KnowledgeDocumentPreview({ documentId, projectId, requestedProje
     finally { setDownloading(false); }
   }
 
+  const origin = requestedProjectId === projectId && chunkId ? fromRunId : null;
+  const collection = collections.find((item) => item.id === document?.collectionId);
+  const ready = !loading && !unavailable && document?.status === "ready" && collection && !collection.failedDocuments && collection.chunkCount > 0 &&
+    collection.embeddedChunks === collection.chunkCount;
   return <section className="knowledge-preview" aria-label="Предпросмотр документа" tabIndex={-1} ref={panel} aria-busy={loading}>
-    <header><div><h2>{document?.name ?? "Предпросмотр документа"}</h2><p>Извлечённый текст для проверки источника</p></div>
-      <button type="button" className="button button--secondary" onClick={onClose}>Закрыть предпросмотр</button></header>
+    <header>
+      <div>
+        <h2>{document?.name ?? "Предпросмотр документа"}</h2>
+        {document && <p>{document.collectionName ?? "Документ коллекции"}</p>}
+      </div>
+      <div className="knowledge-preview__actions">
+        {origin ? (
+          <a className="button button--secondary" href={formatAppRoute("runs", origin)}>
+            <Icon name="back" size={16} />Вернуться к запуску
+          </a>
+        ) : !wrongProject && ready && collection && onRun ? (
+          <button type="button" className="button button--primary" onClick={() => onRun(collection.id)}>
+            <Icon name="play" size={16} />Задать вопрос по коллекции
+          </button>
+        ) : null}
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть предпросмотр" title="Закрыть предпросмотр">
+          <Icon name="close" size={18} />
+        </button>
+      </div>
+    </header>
     {wrongProject ? <p role="alert">Источник относится к проекту «{requestedProjectId}». Выберите этот проект в верхней панели.</p> : null}
     {loading && !document ? <p role="status">Загружаем документ…</p> : null}
     {error ? <p role="alert">{error}</p> : null}
     {unavailable ? <button type="button" className="button button--secondary" onClick={() => void reload()}>Обновить предпросмотр</button> : null}
     {document && !wrongProject ? <>
+      {!origin && onRun && (document.status === "indexing" || document.status === "pending") && (
+        <p role="status">{collection?.embeddingWorkers === 0 ? "Для индексации нужен узел с моделью поиска." : "Индексируем документ. После завершения можно будет задать вопрос."}</p>
+      )}
       <KnowledgeExtractionCoverage key={`${document.id}:${document.extraction?.revision}`} document={document} canReview={canReview} stale={unavailable || loading} onReviewed={async () => {
         await reload();
         await onReviewed?.();
       }} />
       <KnowledgePreviewContent key={`${document.id}:${document.updatedAt}:${chunkId}:${pageNumber}`} document={document} chunkId={chunkId} expectedSha256={expectedSha256} pageNumber={pageNumber} />
-      <p className="knowledge-preview__hash">SHA-256 текста: <code>{document.contentSha256}</code>{document.originalSha256 ? <><br />SHA-256 файла: <code>{document.originalSha256}</code></> : null}</p>
+      <details className="knowledge-preview__hash">
+        <summary>Контрольные суммы</summary>
+        <p>SHA-256 текста <code>{document.contentSha256}</code></p>
+        {document.originalSha256 && <p>SHA-256 файла <code>{document.originalSha256}</code></p>}
+      </details>
       {document.hasOriginal ? <button className="button button--secondary" type="button" disabled={downloading} onClick={() => void download()}>{downloading ? "Скачиваем…" : "Скачать исходный файл"}</button> : null}
     </> : null}
   </section>;

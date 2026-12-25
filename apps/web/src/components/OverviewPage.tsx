@@ -1,156 +1,388 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 
-import type { Agent, ComputeNode, Overview, Run, RunStatus, ViewId } from "../types";
-import { Icon } from "./Icon";
 import { ReportPublication } from "./ReportPublication";
+import { agentAvailability, defaultAgent } from "../agentAvailability";
+import { approvalIdentity } from "../approvalInbox";
+import { canAccessView, type workspaceCapabilities } from "../navigation";
+import { quickRunRequest, type RunPreset } from "../newRunFlow";
+import type { Agent, AgatRole, CreateRunRequest, Overview, Run, RunStatus, ViewId } from "../types";
+import { Icon, type IconName } from "./Icon";
 
 const statusCopy: Record<RunStatus, string> = {
   queued: "В очереди",
-  running: "Выполняется",
+  running: "В работе",
   waiting_approval: "Ждёт решения",
-  waiting_external: "Ждёт signal",
+  waiting_external: "Ждёт события",
   compensating: "Компенсация",
   completed: "Завершён",
   failed: "Ошибка",
-  cancelled: "Отклонён",
+  cancelled: "Отменён",
 };
 
-function time(value: string): string {
-  return new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(value));
+const clock = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const day = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" });
+
+function shortTime(value: string) {
+  const date = new Date(value);
+  return date.toDateString() === new Date().toDateString() ? clock.format(date) : day.format(date);
 }
 
-function isAgentReady(agent: Agent, agentsById: Map<string, Agent>, nodes: ComputeNode[]): boolean {
-  const memberIds = agent.runtimeConfig.profile === "specialist_team_v1"
-    ? agent.runtimeConfig.specialistAgentIds
-    : [];
-  const requiredModels = [
-    agent.model,
-    ...memberIds.map((id) => agentsById.get(id)?.model ?? null),
-  ].filter((model): model is string => Boolean(model));
-  return nodes.some((node) => {
-    const modelCompatible = node.models.length === 0
-      || requiredModels.every((model) => node.models.includes(model));
-    const profileCompatible = agent.runtime !== "langgraph"
-      || node.agentRuntimeProfiles.includes(agent.runtimeConfig.profile);
-    return node.status === "online"
-      && modelCompatible
-      && profileCompatible
-      && node.agentRuntimes.includes(agent.runtime);
-  });
-}
-
-function RunSnapshot({ run, onOpen }: { run: Run; onOpen: (runId: string) => void }) {
-  const completed = run.stages.filter((stage) => stage.status === "completed").length;
-  const percent = run.stages.length === 0 ? 0 : Math.round((completed / run.stages.length) * 100);
-  return (
-    <button className="snapshot-row" type="button" onClick={() => onOpen(run.id)}>
-      <span className={`snapshot-row__marker snapshot-row__marker--${run.status}`} />
-      <span className="snapshot-row__main">
-        <strong>{run.name}</strong>
-        <small>{run.stages.map((stage) => stage.agent.name).join(" → ")}</small>
-      </span>
-      <span className={`run-status run-status--${run.status}`}>{statusCopy[run.status]}</span>
-      <span className="snapshot-row__progress"><i style={{ width: `${percent}%` }} /></span>
-      <Icon name="chevron" size={16} />
-    </button>
-  );
+function agentIcon(id: string): IconName {
+  if (id === "analyst") return "analytics";
+  if (id === "editor") return "pencil";
+  return "bot";
 }
 
 interface OverviewPageProps {
   overview: Overview;
-  onCreateRun?: () => void;
-  canViewAgents: boolean;
-  canViewNodes: boolean;
+  roles: AgatRole[];
+  access: ReturnType<typeof workspaceCapabilities>;
+  busy: boolean;
+  error: string | null;
+  draft: RunPreset;
+  onDraft: (draft: RunPreset) => void;
+  onCreateRun: (request: CreateRunRequest) => void;
+  onConfigure: (preset: RunPreset) => void;
   onNavigate: (view: ViewId) => void;
   onOpenRun: (runId: string) => void;
+  onOpenApproval: (runId: string, approvalId: string) => void;
 }
 
-export function OverviewPage({ overview, onCreateRun, onNavigate, onOpenRun, canViewAgents, canViewNodes }: OverviewPageProps) {
-  const activeRuns = overview.runs
-    .filter((run) => ["queued", "running", "waiting_approval"].includes(run.status))
-    .slice(0, 6);
-  const recentEvents = overview.events.slice(-7).reverse();
-  const agentsById = useMemo(
-    () => new Map(overview.agents.map((agent) => [agent.id, agent])),
-    [overview.agents],
+function RecentRun({ run, onOpen }: { run: Run; onOpen: () => void }) {
+  const agents = run.stages.map((stage) => stage.agent.name).join(" → ");
+  const icon = run.process
+    ? "workflow"
+    : run.stages.length > 1
+      ? "layers"
+      : run.stages[0]?.agent.id === "analyst"
+        ? "analytics"
+        : "document";
+  return (
+    <button className={`recent-run recent-run--${run.status}`} type="button" onClick={onOpen}>
+      <span className="task-symbol">
+        <Icon name={icon} size={21} />
+      </span>
+      <span className="task-copy">
+        <strong title={run.name}>{run.name}</strong>
+        <small>{run.process?.name ?? (agents || "Нет этапов")}</small>
+      </span>
+      <span className="recent-run__state">{statusCopy[run.status]}</span>
+      <time dateTime={run.createdAt} title={new Date(run.createdAt).toLocaleString("ru-RU")}>
+        {shortTime(run.createdAt)}
+      </time>
+    </button>
   );
+}
+
+function Metric({
+  label,
+  value,
+  icon,
+  onClick,
+  warning = false,
+}: {
+  label: string;
+  value: number | string;
+  icon: IconName;
+  onClick?: () => void;
+  warning?: boolean;
+}) {
+  const className = `overview-stat${warning ? " is-waiting" : ""}`;
+  const content = (
+    <>
+      <Icon name={icon} size={25} />
+      <span>
+        {label}
+        <strong>{value}</strong>
+      </span>
+    </>
+  );
+  return onClick ? (
+    <button type="button" className={className} onClick={onClick}>
+      {content}
+    </button>
+  ) : (
+    <div className={className}>{content}</div>
+  );
+}
+
+export function OverviewPage({
+  overview,
+  roles,
+  access,
+  busy,
+  error,
+  draft,
+  onDraft,
+  onCreateRun,
+  onConfigure,
+  onNavigate,
+  onOpenRun,
+  onOpenApproval,
+}: OverviewPageProps) {
+  const { agents, runs, nodes, counts } = overview;
+  const { canCreateRuns, canDesign } = access;
+  const canSeeNodes = canAccessView("nodes", roles);
+  const availability = useMemo(() => agentAvailability(agents, nodes, overview.modelConnections), [agents, nodes, overview.modelConnections]);
+  const agentId = draft.agentIds?.[0] ?? defaultAgent(agents, availability)?.id ?? "";
+  const input = draft.input ?? "";
+  const task = useRef<HTMLTextAreaElement>(null);
+  const agent = agents.find((item) => item.id === agentId);
+  const ready = agent && availability.get(agent.id);
+  const canSubmit = !busy && agent && input.trim().length > 0 && input.trim().length <= 100_000;
+
+  function selectAgent(next: Agent) {
+    onDraft({ input, agentIds: [next.id] });
+    task.current?.focus({ preventScroll: true });
+    task.current?.scrollIntoView({ block: "nearest" });
+  }
+
+  function launch() {
+    if (canSubmit && agent) onCreateRun(quickRunRequest(agent, input));
+    else task.current?.focus();
+  }
+
+  function openRun(run: Run) {
+    const approval = overview.approvals.find((entry) => entry.runId === run.id);
+    if (approval) onOpenApproval(run.id, approvalIdentity(approval));
+    else onOpenRun(run.id);
+  }
 
   return (
-    <main className="main-column section-page" id="overview">
-      <div className="page-title page-title--section">
-        <div><h1>Центр управления</h1><p>Живое состояние очереди, агентов и локальных вычислительных узлов</p></div>
-        {onCreateRun && <button className="button button--primary page-title__action" type="button" onClick={onCreateRun}>
-          <Icon name="play" size={17} />Новый запуск
-        </button>}
+    <main className="main-column overview-page" id="overview">
+      <div className="overview-heading">
+        <h1>Обзор</h1>
+        <span>
+          <i className="status-dot status-dot--online" />
+          Обновлено в {clock.format(new Date(overview.generatedAt))}
+        </span>
       </div>
-
-      <div className="live-source">
-        <span><i />LIVE</span>
-        <p>Данные из coordinator и heartbeat воркеров</p>
-        <time className="mono">снимок {time(overview.generatedAt)}</time>
-      </div>
-
-      <section className="overview-kpis" aria-label="Ключевые показатели">
-        <article><span>Выполняются</span><strong>{overview.counts.activeRuns}</strong><small>{overview.scheduler.activeLeases} активных этапов</small></article>
-        <article><span>В очереди</span><strong>{overview.counts.queued}</strong><small>{overview.counts.waitingApprovals} ждут решения</small></article>
-        <article><span>Агенты готовы</span><strong>{overview.counts.readyAgents}<em>/{overview.counts.agents}</em></strong><small>есть совместимый online-узел</small></article>
-        <article><span>Вычислительный контур</span><strong>{overview.counts.onlineNodes}<em>/{overview.counts.nodes}</em></strong><small>{overview.counts.models} моделей онлайн</small></article>
-      </section>
 
       {overview.project && overview.reportExampleEventId!==undefined && <ReportPublication
         key={JSON.stringify([overview.project.id,overview.reportExampleEventId,overview.localAccess?.subject,overview.oidcAccess?.subject])}
         projectId={overview.project.id} eventId={overview.reportExampleEventId} />}
 
-      <div className="overview-board">
-        <section className="overview-panel overview-panel--wide">
-          <header><div><h2>Активная очередь</h2><p>Реальные запуски в SQLite coordinator</p></div><button type="button" onClick={() => onNavigate("runs")}>Все запуски <Icon name="chevron" size={15} /></button></header>
-          <div className="snapshot-list">
-            {activeRuns.length > 0
-              ? activeRuns.map((run) => <RunSnapshot run={run} onOpen={onOpenRun} key={run.id} />)
-              : <div className="panel-empty"><Icon name="check" size={22} /><span>Очередь свободна</span>{onCreateRun && <button type="button" onClick={onCreateRun}>Создать запуск</button>}</div>}
+      {canCreateRuns && (
+        <form
+          className="quick-task"
+          onSubmit={(event) => {
+            event.preventDefault();
+            launch();
+          }}
+        >
+          <textarea
+            ref={task}
+            rows={3}
+            value={input}
+            aria-label="Задача и входные данные"
+            placeholder="Что нужно сделать?"
+            required
+            disabled={busy}
+            onChange={(event) => onDraft({ input: event.target.value, agentIds: agent ? [agent.id] : undefined })}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                if (!event.repeat) launch();
+              }
+            }}
+          />
+          <div className="quick-task__toolbar">
+            <div className="quick-task__options">
+              <label className="quick-task__agent">
+                <Icon name={agentIcon(agentId)} size={21} />
+                <select
+                  aria-label="Агент для задачи"
+                  value={agent ? agentId : ""}
+                  disabled={busy || !agents.length}
+                  onChange={(event) => onDraft({ input, agentIds: [event.target.value] })}
+                >
+                  {!agent && (
+                    <option value="" disabled>
+                      Выберите агента
+                    </option>
+                  )}
+                  {agents.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+                <Icon name="down" size={16} />
+              </label>
+              <button
+                type="button"
+                className="quick-task__settings"
+                disabled={busy}
+                onClick={() => onConfigure({ input, agentIds: agent ? [agent.id] : undefined })}
+              >
+                <Icon name="sliders" />
+                Настройки
+              </button>
+            </div>
+            <div className="quick-task__submit">
+              <span title="Перед выполнением задачи потребуется решение оператора">
+                <Icon name="shield" />С согласованием
+              </span>
+              <button
+                className="button button--primary"
+                type="submit"
+                aria-keyshortcuts="Meta+Enter Control+Enter"
+                title="Запустить задачу (Ctrl или ⌘ + Enter)"
+                disabled={!canSubmit}
+              >
+                <Icon name="play" size={18} />
+                {busy ? "Создаём…" : "Запустить"}
+              </button>
+            </div>
           </div>
+          {!ready && (
+            <p className="quick-task__notice" role="status">
+              <Icon name="warning" size={18} />
+              {agent
+                ? "Нет подходящего узла. После согласования задача останется в очереди."
+                : "Выберите доступного агента."}
+              {agent && canSeeNodes && (
+                <button type="button" onClick={() => onNavigate("nodes")}>
+                  К узлам
+                </button>
+              )}
+              {!agent && canDesign && (
+                <button type="button" onClick={() => onNavigate("agents")}>
+                  К агентам
+                </button>
+              )}
+            </p>
+          )}
+          {input.trim().length > 100_000 && (
+            <p className="quick-task__notice" role="alert">
+              Сократите задачу до 100 000 символов.
+            </p>
+          )}
+          {error && (
+            <p className="quick-task__notice" role="alert">
+              {error}
+            </p>
+          )}
+        </form>
+      )}
+
+      <section className="overview-stats" aria-label="Состояние проекта">
+        <Metric
+          label="В работе"
+          value={counts.activeRuns}
+          icon="runs"
+          onClick={() => {
+            window.location.hash = "#runs?status=running";
+          }}
+        />
+        <Metric
+          label="В очереди"
+          value={counts.queued}
+          icon="layers"
+          onClick={() => {
+            window.location.hash = "#runs?status=queued";
+          }}
+        />
+        <Metric
+          label="На согласовании"
+          value={overview.approvals.length}
+          icon="shield"
+          warning={overview.approvals.length > 0}
+          onClick={() => onNavigate("approvals")}
+        />
+        <Metric
+          label="Узлы онлайн"
+          value={`${counts.onlineNodes}/${counts.nodes}`}
+          icon="workflow"
+          onClick={canSeeNodes ? () => onNavigate("nodes") : undefined}
+        />
+      </section>
+
+      <div className="overview-lists">
+        <section className="overview-list" aria-labelledby="recent-title">
+          <header>
+            <h2 id="recent-title">Последние запуски</h2>
+            <button type="button" onClick={() => onNavigate("runs")}>
+              Все запуски <Icon name="chevron" size={15} />
+            </button>
+          </header>
+          {runs.length ? (
+            runs.slice(0, 5).map((run) => <RecentRun key={run.id} run={run} onOpen={() => openRun(run)} />)
+          ) : (
+            <div className="overview-empty">
+              <Icon name="list" size={28} />
+              <strong>Запусков пока нет</strong>
+              <p>Здесь появятся задачи проекта и их результаты.</p>
+            </div>
+          )}
         </section>
 
-        <section className="overview-panel">
-          <header><div><h2>Готовность агентов</h2><p>Модель и runtime сопоставлены с online-узлом</p></div>{canViewAgents && <button type="button" onClick={() => onNavigate("agents")}>Управлять <Icon name="chevron" size={15} /></button>}</header>
-          <div className="readiness-list">
-            {overview.agents.slice(0, 6).map((agent) => {
-              const ready = isAgentReady(agent, agentsById, overview.nodes);
-              return (
-                <div key={agent.id}>
-                  <span className={`status-dot status-dot--${ready ? "online" : "waiting"}`} />
-                  <span><strong>{agent.name}</strong><small className="mono">{agent.model ?? "Автовыбор"} · {agent.runtimeConfig.profile}</small></span>
-                  <em>{ready ? "Готов" : "Нет узла"}</em>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        <section className="overview-panel overview-panel--events">
-          <header><div><h2>Последние события</h2><p>SSE-журнал без имитации состояния</p></div><span className="live-indicator"><i />SSE</span></header>
-          <div className="overview-events mono">
-            {recentEvents.length > 0 ? recentEvents.map((event) => (
-              <div key={event.id}>
-                <time>{time(event.createdAt)}</time>
-                <span className={`event-level event-level--${event.level}`}>{event.level.toUpperCase()}</span>
-                <p>{event.message}</p>
+        <section className="overview-list" aria-labelledby="team-title">
+          <header>
+            <h2 id="team-title">Агенты</h2>
+            {canDesign && (
+              <button type="button" onClick={() => onNavigate("agents")}>
+                Все агенты <Icon name="chevron" size={15} />
+              </button>
+            )}
+          </header>
+          {agents.slice(0, 4).map((item) => {
+            const online = Boolean(availability.get(item.id));
+            return (
+              <div className="overview-agent" key={item.id}>
+                <span className="task-symbol">
+                  <Icon name={agentIcon(item.id)} size={22} />
+                </span>
+                <span className="task-copy">
+                  <strong>{item.name}</strong>
+                  <small title={item.role}>{item.role}</small>
+                  {!online && <small className="overview-agent__waiting">Ожидает узла</small>}
+                </span>
+                {canCreateRuns && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled={busy}
+                    title={`Поставить задачу · ${item.name}`}
+                    aria-label={`Поставить задачу агенту ${item.name}`}
+                    onClick={() => selectAgent(item)}
+                  >
+                    <Icon name="runs" />
+                  </button>
+                )}
               </div>
-            )) : <p className="panel-empty-copy">Событий пока нет — они появятся после подключения узла или создания запуска.</p>}
-          </div>
-        </section>
-
-        <section className="overview-panel overview-panel--infra">
-          <header><div><h2>Инфраструктура</h2><p>Что coordinator видит прямо сейчас</p></div>{canViewNodes && <button type="button" onClick={() => onNavigate("nodes")}>Узлы <Icon name="chevron" size={15} /></button>}</header>
-          <dl className="infra-list">
-            <div><dt>Online / всего узлов</dt><dd>{overview.counts.onlineNodes} / {overview.counts.nodes}</dd></div>
-            <div><dt>Модели online / всего</dt><dd>{overview.counts.models} / {overview.counts.totalModels}</dd></div>
-            <div><dt>Политика очереди</dt><dd>{overview.scheduler.mode}</dd></div>
-            <div><dt>Всего запусков</dt><dd>{overview.counts.totalRuns}</dd></div>
-          </dl>
-          {overview.counts.nodes === 0 ? <p className="infra-warning"><Icon name="warning" size={17} />Нет подключённых workers. Запуски останутся в очереди.</p> : null}
+            );
+          })}
+          {!agents.length && (
+            <div className="overview-empty">
+              <strong>В проекте пока нет агентов</strong>
+            </div>
+          )}
         </section>
       </div>
+
+      <details className="overview-log">
+        <summary>
+          Последние события
+          <Icon name="down" size={17} />
+        </summary>
+        {overview.events.length === 0 && <p>Событий пока нет.</p>}
+        {overview.events
+          .slice(-10)
+          .reverse()
+          .map((event) => (
+            <div key={event.id} className={`overview-event overview-event--${event.level}`}>
+              <time dateTime={event.createdAt}>{shortTime(event.createdAt)}</time>
+              {event.runId && runs.some((run) => run.id === event.runId) ? (
+                <button type="button" onClick={() => onOpenRun(event.runId!)}>
+                  {event.message} <Icon name="chevron" size={14} />
+                </button>
+              ) : (
+                <span>{event.message}</span>
+              )}
+            </div>
+          ))}
+      </details>
     </main>
   );
 }

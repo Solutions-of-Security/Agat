@@ -8,6 +8,7 @@ import { Icon } from "./Icon";
 import { PublishedFormPicker } from "./PublishedFormPicker";
 import { RunDetail } from "./RunDetail";
 import { runDetailsKey } from "../runProgress";
+import { filterRuns, type RunQueueFilter } from "../runQueueFilters";
 import { RunQueue } from "./RunQueue";
 import { WebhookReceiptDialog } from "./WebhookReceiptLookup";
 
@@ -19,12 +20,12 @@ const ChatDialog = lazy(() => import("./ChatDialog").then(module => ({ default: 
 interface RunsPageProps {
   projectId?: string;
   projectPicker?: React.ReactNode;
+  filter: RunQueueFilter;
+  onFilter: (filter: RunQueueFilter) => void;
   mode: "runs" | "approvals";
   roles: AgatRole[];
   overview: Overview;
-  selectedRun: Run | null;
   selectedRunId: string | null;
-  approval: Approval | null;
   busy: boolean;
   detailOpen: boolean;
   onCreate: () => void;
@@ -115,12 +116,12 @@ function useLinkedRun(id: string | null, projectId: string, listed: Run | null) 
 export function RunsPage({
   projectId = "default",
   projectPicker,
+  filter,
+  onFilter,
   mode,
   roles,
   overview,
-  selectedRun,
   selectedRunId,
-  approval,
   busy,
   detailOpen,
   onCreate,
@@ -139,7 +140,9 @@ export function RunsPage({
   onReplay,
 }: RunsPageProps) {
   const { canCreateRuns, canCancelRuns, canDecideApprovals, canManageScheduler, canReplayRuns } = access;
-  const approvalRunIds = overview.approvals.map((item) => item.runId);
+  const runs = useMemo(() => filterRuns(overview.runs, filter), [overview.runs, filter]);
+  const selectedRun = runs.find((run) => run.id === selectedRunId)
+    ?? (detailOpen ? overview.runs.find((run) => run.id === selectedRunId) : runs[0]) ?? null;
   const [report, setReport] = useState<{ projectId: string; pack: ProcessPackInstallation } | null>(null);
   const [setup, setSetup] = useState<string | null>(null);
   const canStart = canCreateRuns && onReportRun;
@@ -158,6 +161,8 @@ export function RunsPage({
       && item.publishedForm && typeof item.publishedForm.name === "string" && typeof item.publishedForm.title === "string")
     : undefined;
   const linked = useLinkedRun(missingId, projectId, detailOpen && mode === "runs" ? selectedRun : null);
+  const currentRun = selectedRun ?? linked.run ?? null;
+  const approval = overview.approvals.find((item) => item.runId === currentRun?.id) ?? null;
   const [lookup, setLookup] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const chatAvailable = mode === "runs" && overview.deployment?.capabilities.some(item => item.operation === "chat" && item.available);
@@ -212,20 +217,21 @@ export function RunsPage({
       </Suspense>}
       <div className={`runs-master-detail${detailOpen ? " is-detail-open" : ""}`}>
         <RunQueue
-          runs={overview.runs}
-          selectedRunId={selectedRunId}
-          mode={mode === "approvals" ? "approvals" : "all"}
-          approvalRunIds={approvalRunIds}
+          runs={runs}
+          total={overview.runs.length}
+          selectedRunId={currentRun?.id ?? null}
+          filter={filter}
+          onFilter={onFilter}
           onSelect={onSelect}
         />
         {missingId && !linked.run ? (
-          <section className="run-detail run-link-status" id="active-run">
-            <p role={linked.error ? "alert" : "status"}>{linked.error ?? "Загружаем запуск…"}</p>
+          <section id="active-run" className="run-detail run-link-status run-lookup">
+            <p role={linked.error ? "alert" : "status"}>{linked.error ?? "Загружаем запуск…"}{linked.error && linked.unavailable && " Проверьте ссылку и выбранный проект."}</p>
             {linked.error && <button className="button button--primary" type="button" disabled={linked.pending} onClick={linked.retry}>Повторить</button>}
             {linked.unavailable && !linked.pending && projectPicker}
             <button className="button button--secondary" type="button" onClick={onBack}>Все запуски</button>
           </section>
-        ) : <RunDetail
+        ) : currentRun && <RunDetail
           visible={!mobile || detailOpen}
           subscriptionsEnabled={canCreateRuns && (overview.hasRunSubscriptions === true ||
             !!overview.deployment?.capabilities.some(item => item.operation === "callbacks" && item.available))}
@@ -239,7 +245,7 @@ export function RunsPage({
           canSaveReportFacts={canCreateRuns && canSaveReportFacts}
           canPrepareEval={access.canDesign}
           canReviewWorkspace={access.canReviewWorkspace === true}
-          run={selectedRun ?? linked.run ?? null}
+          run={currentRun}
           events={overview.events as AgatEvent[]}
           schedulerMode={overview.scheduler.mode}
           approval={approval}

@@ -141,6 +141,11 @@ test("pending запись имеет приоритет над промежут
   assert.equal(buildApprovalInboxItems({ ...expired, events: [event, final] })[0]?.status, "approved");
 });
 
+test("срок рядом с подписью поля не повторяет название", () => {
+  assert.equal(formatApprovalDeadline(null, now), "Не задан");
+  assert.equal(formatApprovalDeadline(new Date(now - 60_000).toISOString(), now), "Истёк");
+});
+
 test("risk, type, deadline и state filters комбинируются", () => {
   const items = buildApprovalInboxItems({ approvals: [stageApproval, mcpApproval], runs: [run], events: [], generatedAt: new Date(now).toISOString() });
   const filtered = filterApprovalInboxItems(items, {

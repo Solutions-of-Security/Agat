@@ -19,6 +19,8 @@ test("insert sanitizer, configure input and output, preview, publish and produce
   const read = async () => (await (await request.get(`/api/v1/processes/${process.id}`)).json());
   const readNode = async () => (await read()).draftGraph.nodes.find(node => node.type === "data_sanitization");
   await page.goto(`/#processes?processId=${process.id}`);
+  // Phones open the list first. This scenario verifies insertion on the graph itself.
+  await page.getByRole("button", { name: "Граф", exact: true }).click();
   await expect(page.getByRole("button", { name: "Вставить шаг в соединение", exact: true })).toHaveCount(2);
   await page.getByRole("button", { name: "Вставить шаг в соединение", exact: true }).nth(1).click();
   const picker = page.getByRole("dialog", { name: "Добавление шага" });

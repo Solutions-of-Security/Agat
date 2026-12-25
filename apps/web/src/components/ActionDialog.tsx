@@ -88,13 +88,6 @@ function ActionDialog({
   useModalFocus(open, dialogRef, onCancel);
 
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  useEffect(() => {
     setValue(active?.request.input?.defaultValue ?? "");
     setValidationError(null);
   }, [active?.id, active?.request.input?.defaultValue]);

@@ -24,6 +24,8 @@ interface ApprovalPanelProps {
   canDecide: boolean;
   variant?: "full" | "compact";
   onBack?: () => void;
+  onNext?: () => void;
+  onOpenRun?: () => void;
   onDecision: (item: ApprovalInboxItem, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
 }
 
@@ -43,7 +45,7 @@ const statusCopy = {
   rejected: "Отклонено",
 } as const;
 
-export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, run, sources, events, busy, canDecide, variant = "full", onBack, onDecision }: ApprovalPanelProps) {
+export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, run, sources, events, busy, canDecide, variant = "full", onBack, onNext, onOpenRun, onDecision }: ApprovalPanelProps) {
   const commentId = useId();
   const reasonId = useId();
   const pauseId = useId();
@@ -147,7 +149,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
       <section className={`approval-detail approval-detail--empty approval-detail--${variant}`} aria-label="Согласование">
         {missingTarget ? (
           <div>
-            <h2>Согласование недоступно</h2>
+            <h2>Запрос недоступен</h2>
             <p>В текущем проекте нет этого запроса в списке последних согласований. Проверьте журнал решений.</p>
             {projectPicker}
             <button className="button button--secondary" type="button" onClick={onBack}>Все согласования</button>
@@ -252,19 +254,15 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
           </span>
           <span className={`approval-state approval-state--${item.status}`}>{statusCopy[item.status]}</span>
         </div>
-        <h2 id="approval-detail-title" tabIndex={-1}>{item.action}</h2>
-        <p>{item.kindLabel} · запуск «{item.runName}»</p>
+        <h2 id="approval-detail-title" tabIndex={-1}>{approval.kind === "mcp_tool" || approval.mode === "input" ? item.action
+          : resolved ? item.runName : variant === "compact" ? "Продолжить выполнение?" : `Продолжить «${item.runName}»?`}</h2>
+        <p>{item.kindLabel} · {item.requester}{approval.kind === "mcp_tool" && ` · ${item.runName}`}</p>
       </header>
 
-      {shareable && (
-        <CopyProjectLink kind="approval" expiresAt={localDeadline} path={approvalRequestRoute({projectId, runId: approval.runId, requestId: item.id})} />
-      )}
       {variant === "full" ? (
         <dl className="approval-context" aria-label="Контекст согласования">
-          <div><dt>Запросил</dt><dd>{item.requester}</dd></div>
-          <div><dt>Затронет</dt><dd>{item.target}</dd></div>
-          <div><dt>Риск</dt><dd>{item.riskLabel}</dd></div>
-          <div><dt>Ожидает</dt><dd>{formatApprovalWait(item.requestedAt, now)}</dd></div>
+          {approval.kind === "mcp_tool" && <div><dt>Затронет</dt><dd>{item.target}</dd></div>}
+          {resolved ? <div><dt>Запрос от</dt><dd>{formatDate(item.requestedAt)}</dd></div> : <div><dt>Ожидает</dt><dd>{formatApprovalWait(item.requestedAt, now)}</dd></div>}
           <div><dt>Срок</dt><dd>{formatApprovalDeadline(item.expiresAt, now)}</dd></div>
         </dl>
       ) : null}
@@ -276,7 +274,7 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
           <p>{item.effect}</p>
         </section>
         <section>
-          <h3>Почему это риск</h3>
+          <h3>Что важно учесть</h3>
           <p>{item.riskReason}</p>
         </section>
         {approval.kind === "stage" && approval.input ? (
@@ -301,16 +299,16 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
           </summary>
           <div className="approval-technical__body">
             <section>
-              <h3>Redacted arguments</h3>
+              <h3>Параметры со скрытыми данными</h3>
               <pre>{JSON.stringify(approval.arguments, null, 2)}</pre>
             </section>
             <section>
-              <h3>Preview diff</h3>
+              <h3>Ожидаемые изменения</h3>
               <pre>{approval.previewDiff.length ? JSON.stringify(approval.previewDiff, null, 2) : "Изменения не заявлены"}</pre>
             </section>
             <dl>
-              <div><dt>Policy reason</dt><dd>{approval.policyReason}</dd></div>
-              <div><dt>Policy</dt><dd>v{approval.policyVersion} · {approval.policyRuleId ?? "default rule"}</dd></div>
+              <div><dt>Основание</dt><dd>{approval.policyReason}</dd></div>
+              <div><dt>Политика</dt><dd>v{approval.policyVersion} · {approval.policyRuleId ?? "правило по умолчанию"}</dd></div>
               <div><dt>SHA-256</dt><dd className="mono">{approval.policySha256}</dd></div>
               <div><dt>Подтверждения</dt><dd>{approval.approvalCount}/{approval.requiredApprovals}{approval.approvers.length ? ` · ${approval.approvers.join(", ")}` : ""}</dd></div>
             </dl>
@@ -327,6 +325,10 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
             {item.decisionComment ? <p>Комментарий: {item.decisionComment}</p> : null}
             {item.decidedAt ? <time dateTime={item.decidedAt}>{formatDate(item.decidedAt)}</time> : null}
             {approval.kind === "stage" && approval.form ? <ProcessFormFields form={approval.form} values={item.formData ?? {}} disabled onChange={() => {}} /> : null}
+            <div className="approval-resolution__actions">
+              {onOpenRun && <button className="button button--secondary" type="button" onClick={onOpenRun}>Открыть запуск</button>}
+              {onNext && <button className="button button--primary" type="button" onClick={onNext}>Следующий запрос <Icon name="chevron" size={16} /></button>}
+            </div>
           </div>
         </div>
       ) : submittedDecision?.id === item.id ? (
@@ -415,6 +417,9 @@ export function ApprovalPanel({ item, projectId, missingTarget, projectPicker, r
         </div>
       )}
 
+      {shareable && (
+        <CopyProjectLink kind="approval" expiresAt={localDeadline} path={approvalRequestRoute({projectId, runId: approval.runId, requestId: item.id})} />
+      )}
       {variant === "full" ? (
         <section className="approval-audit-section" aria-labelledby="approval-audit-title">
           <h3 id="approval-audit-title">История решения</h3>

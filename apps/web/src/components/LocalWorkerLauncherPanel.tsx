@@ -21,9 +21,10 @@ interface LocalWorkerLauncherPanelProps {
   nodes: ComputeNode[];
   knownModels: string[];
   canManage: boolean;
+  active: boolean;
 }
 
-export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: LocalWorkerLauncherPanelProps) {
+export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage, active }: LocalWorkerLauncherPanelProps) {
   const [snapshot, setSnapshot] = useState<LocalWorkerLauncherSnapshot | null>(null);
   const [name, setName] = useState("");
   const [model, setModel] = useState("");
@@ -48,19 +49,20 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
       }
     } catch (requestError) {
       if (requestError instanceof DOMException && requestError.name === "AbortError") return;
-      setError(requestError instanceof Error ? requestError.message : "Не удалось получить состояние launcher");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось проверить локальные узлы");
     }
   }, [fallbackModel]);
 
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     void refresh(controller.signal);
-    const interval = window.setInterval(() => void refresh(), 5_000);
+    const interval = window.setInterval(() => { if (!document.hidden) void refresh(controller.signal); }, 5_000);
     return () => {
       controller.abort();
       window.clearInterval(interval);
     };
-  }, [refresh]);
+  }, [active, refresh]);
 
   const modelOptions = useMemo(() => {
     const discovered = snapshot?.models.map((item) => item.name) ?? [];
@@ -77,7 +79,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
       setName("");
       await refresh();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось запустить workers");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось запустить узлы");
     } finally {
       setBusyKey(null);
     }
@@ -93,7 +95,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
       else await api.stopLocalWorkerPool(pool.id);
       await refresh();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось изменить worker-пул");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось изменить пул узлов");
     } finally {
       setBusyKey(null);
     }
@@ -108,7 +110,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
       setConfirmDeleteId(null);
       await refresh();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось удалить worker-пул");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось удалить пул узлов");
     } finally {
       setBusyKey(null);
     }
@@ -123,20 +125,20 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
         <div className="local-launcher__icon"><Icon name="terminal" size={22} /></div>
         <div>
           <span className="eyebrow">DOCKER DESKTOP · LOCAL K8S</span>
-          <h2 id="local-launcher-title">{canManage ? "Запустить локальные workers" : "Локальные пулы"}</h2>
-          <p>Каждый worker регистрируется отдельно, но использует выбранную локальную модель. Общий планировщик всё равно может исполнять задачи последовательно.</p>
+          <h2 id="local-launcher-title">{canManage ? "Запустить локальные узлы" : "Локальные узлы"}</h2>
+          <p>Узлы одного пула используют общую модель. Планировщик может выполнять задачи последовательно.</p>
         </div>
         <span className={`readiness readiness--${available ? "ready" : "blocked"}`}>
-          <i />{snapshot ? available ? "Launcher готов" : "Недоступен" : "Проверяем"}
+          <i />{snapshot ? available ? "Готов к запуску" : "Недоступен" : "Проверяем"}
         </span>
       </header>
 
       {!canManage ? <p className="muted">Пулы доступны только для чтения.</p> : snapshot && !snapshot.available ? (
         <div className="local-launcher__unavailable">
           <Icon name="warning" size={20} />
-          <div><strong>Запуск из интерфейса недоступен</strong><p>{snapshot.reason}</p></div>
+          <div><strong>Запуск из интерфейса недоступен</strong><p>{snapshot.reason === "Локальный launcher выключен в конфигурации coordinator" ? "Локальный запуск отключён в настройках координатора." : snapshot.reason}</p></div>
         </div>
-      ) : (
+      ) : canManage && snapshot && (
         <form className="local-launcher__form" onSubmit={(event) => void launch(event)}>
           <label className="field local-launcher__model">
             <span>Модель</span>
@@ -156,25 +158,25 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
               : "Можно выбрать обнаруженную модель или ввести точное имя вручную"}</small>
           </label>
           <label className="field">
-            <span>Workers</span>
+            <span>Узлы</span>
             <input type="number" min={1} max={maxWorkers} value={workers} onChange={(event) => setWorkers(Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 1)} required />
             <small>От 1 до {maxWorkers} отдельных экземпляров</small>
           </label>
           <label className="field">
-            <span>Слотов на worker</span>
+            <span>Мест на узле</span>
             <input type="number" min={1} max={8} value={concurrency} onChange={(event) => setConcurrency(Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 1)} required />
             <small>Для одной локальной модели обычно 1</small>
           </label>
           <label className="field local-launcher__name">
             <span>Название пула · необязательно</span>
-            <input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder={`${model || "Модель"} · локальные workers`} />
+            <input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} placeholder={`${model || "Модель"} · локальные узлы`} />
           </label>
           <label className="local-launcher__check">
             <input type="checkbox" checked={webEnabled} onChange={(event) => setWebEnabled(event.target.checked)} />
-            <span><strong>Web-инструменты</strong><small>Подключить web_search и web_fetch через локальный SearXNG</small></span>
+            <span><strong>Поиск в интернете</strong><small>Подключить web_search и web_fetch через локальный SearXNG</small></span>
           </label>
           <button className="button button--primary local-launcher__submit" type="submit" disabled={!snapshot?.available || busyKey !== null || !model.trim()}>
-            <Icon name="play" size={16} />{busyKey === "launch" ? "Запускаем…" : `Запустить ${workers} ${workers === 1 ? "worker" : "workers"}`}
+            <Icon name="play" size={16} />{busyKey === "launch" ? "Запускаем…" : `Запустить ${workers} ${workers === 1 ? "узел" : workers < 5 ? "узла" : "узлов"}`}
           </button>
         </form>
       )}
@@ -185,7 +187,7 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
       {error ? <p className="local-launcher__error" role="alert">{error}</p> : null}
 
       {snapshot?.pools.length ? (
-        <div className="local-pools" aria-label="Локальные worker-пулы">
+        <div className="local-pools" aria-label="Локальные пулы узлов">
           <div className="local-pools__title"><span>Управляемые пулы</span><strong>{snapshot.pools.length}</strong></div>
           {snapshot.pools.map((pool) => {
             const poolNodes = nodes.filter((node) => node.labels.pool === pool.id);
@@ -198,8 +200,8 @@ export function LocalWorkerLauncherPanel({ nodes, knownModels, canManage }: Loca
                   <code>{pool.model}</code>
                 </div>
                 <dl>
-                  <div><dt>Kubernetes</dt><dd>{pool.readyWorkers} / {pool.workers} ready</dd></div>
-                  <div><dt>Heartbeat</dt><dd>{onlineNodes} / {pool.workers} online</dd></div>
+                  <div><dt>Kubernetes</dt><dd>{pool.readyWorkers} / {pool.workers} готовы</dd></div>
+                  <div><dt>На связи</dt><dd>{onlineNodes} / {pool.workers} онлайн</dd></div>
                   <div><dt>Параллельность</dt><dd>{pool.workers} × {pool.concurrency}</dd></div>
                 </dl>
                 <div className="local-pool__workers">

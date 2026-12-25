@@ -43,7 +43,7 @@ test("suspend notifications independently, retaining endpoint configuration and 
     await page.keyboard.press("Escape");
     await expect(button(page,title)).toBeFocused();
     await expect(button(page,"Invoke")).toBeEnabled();
-    await expect(button(page,"Outbound peer")).toBeEnabled();
+    await expect(button(page,"Подключить внешнего")).toBeEnabled();
     await expect(entry).toContainText("Уведомления запрещены в проекте");
     expect(await allowed()).toBe(false);
     await expect(page.getByText(/Приём подписок и отправка/)).toBeVisible();
@@ -54,9 +54,9 @@ test("suspend notifications independently, retaining endpoint configuration and 
       })).toBe(true);
     }
     await page.screenshot({path:info.outputPath("push-denied.png"),animations:"disabled"});
-    await button(entry,"Настроить endpoint").click();
-    const editor = page.getByRole("dialog",{name:"Настройка A2A endpoint"});
-    const option = editor.getByRole("checkbox",{name:/Уведомления о статусе/});
+    await button(entry,"Настроить подключение").click();
+    const editor = page.getByRole("dialog",{name:"Настройки входящих задач"});
+    const option = editor.getByRole("checkbox",{name:/Push-уведомления/});
     await expect(option).toBeChecked();
     await expect(editor).toContainText("Запрещены в проекте");
     await button(editor,"Сохранить").click();
@@ -109,7 +109,7 @@ test("an old snapshot cannot undo a confirmed notification veto or grant access 
     await page.reload();
     await expect(page.getByText("Не удалось подтвердить проект A2A")).toBeVisible();
     await expect(page.getByText("Сверка статусов")).toHaveCount(0);
-    await expect(button(page,"Outbound peer")).toBeDisabled();
+    await expect(button(page,"Подключить внешнего")).toBeDisabled();
   });
 });
 
@@ -141,7 +141,7 @@ for (const role of ["admin","operator"]) test("notification permission actions r
     await page.goto(origin);
     await login(key.token);
     await page.goto(origin+"/#a2a");
-    await expect(page.getByRole("heading",{name:"A2A adapter",exact:true})).toBeVisible();
+    await expect(page.getByRole("heading",{name:"Обмен A2A",exact:true})).toBeVisible();
     if (role==="admin") {
       const box=await open(page);
       await expect(box).toContainText("Доступно только чтение");
@@ -169,7 +169,7 @@ test("local identities keep inbound delivery offline even when the adapter and p
     await page.goto(origin+"/#a2a");
     await expect(page.locator(".a2a-endpoint__notice")).toContainText("В профиле local");
     await expect(page.getByText("Уведомления разрешены для новых подписок")).toHaveCount(0);
-    await button(page,"Настроить endpoint").click();
+    await button(page,"Настроить подключение").click();
     await expect(page.getByRole("dialog")).toContainText("В профиле local уведомления недоступны");
     await expect(page.getByRole("dialog")).toContainText("Приём задач недоступен. Настройка сохранится.");
     for (const url of ["/api/v1/a2a",path]) {
@@ -192,6 +192,6 @@ test("a forbidden refresh discards notification confirmation and the previous re
     await expect(box).toHaveCount(0);
     await expect(page.locator(".a2a-endpoint__notice")).toHaveCount(0);
     await expect(button(page,title)).toHaveCount(0);
-    await expect(button(page,"Outbound peer")).toBeDisabled();
+    await expect(button(page,"Подключить внешнего")).toBeDisabled();
   });
 });

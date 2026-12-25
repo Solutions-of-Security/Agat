@@ -27,6 +27,7 @@ interface ApprovalsPageProps {
   busy: boolean;
   onSelect: (item: ApprovalInboxItem) => void;
   onBack: () => void;
+  onOpenRun: (runId: string) => void;
   onDecision: (approval: Approval, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
 }
 
@@ -61,6 +62,7 @@ export function ApprovalsPage({
   busy,
   onSelect,
   onBack,
+  onOpenRun,
   onDecision,
 }: ApprovalsPageProps) {
   const main = useRef<HTMLElement>(null);
@@ -97,12 +99,17 @@ export function ApprovalsPage({
   }
   useEffect(clearTarget, [detailOpen, historyOpen, projectId, selectedApprovalId]);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const items = useMemo(() => buildApprovalInboxItems({
-    approvals: overview.approvals,
-    runs: overview.runs,
-    events: overview.events,
-    generatedAt: overview.generatedAt,
-  }), [overview.approvals, overview.events, overview.generatedAt, overview.runs]);
+  const queueTitleRef = useRef<HTMLHeadingElement>(null);
+  const items = useMemo(
+    () =>
+      buildApprovalInboxItems({
+        approvals: overview.approvals,
+        runs: overview.runs,
+        events: overview.events,
+        generatedAt: overview.generatedAt,
+      }),
+    [overview.approvals, overview.events, overview.generatedAt, overview.runs],
+  );
   const filtered = useMemo(() => filterApprovalInboxItems(items, filters), [filters, items]);
   // A link identifies a request, even if the queue filter excludes it after a decision.
   // Never silently substitute an actionable neighbour for a missing or stale request.
@@ -121,6 +128,7 @@ export function ApprovalsPage({
       ?? filtered[0]
       ?? null;
   const pending = items.filter((item) => item.status === "pending");
+  const nextPending = items.find((item) => item.status === "pending" && item.id !== selected?.id);
   const highRisk = pending.filter((item) => item.riskTier === "high" || item.riskTier === "critical").length;
   const withoutDeadline = pending.filter((item) => !item.expiresAt).length;
   const filtersChanged = JSON.stringify(filters) !== JSON.stringify(defaultFilters);
@@ -133,6 +141,12 @@ export function ApprovalsPage({
     }
     clearTarget();
     setFilters(next);
+  }
+
+  function clearFilters() {
+    changeQueue(defaultFilters);
+    setFiltersOpen(false);
+    queueTitleRef.current?.focus();
   }
 
   function updateFilter<Key extends keyof ApprovalInboxFilters>(key: Key, value: ApprovalInboxFilters[Key]) {
@@ -167,69 +181,147 @@ export function ApprovalsPage({
       <div className="page-title page-title--section approvals-page__title">
         <div>
           <h1>Согласования</h1>
-          <p>Решения, которые ждут оператора</p>
         </div>
+        <button
+          type="button"
+          className="button button--secondary"
+          aria-pressed={filters.state === "resolved"}
+          onClick={() =>
+            changeQueue({ ...defaultFilters, state: filters.state === "resolved" ? "pending" : "resolved" })
+          }
+        >
+          <Icon name="clock" size={18} />
+          Решённые · {items.length - pending.length}
+        </button>
         <a className="button button--secondary" href={approvalHistoryRoute}>
           <Icon name="clock" size={16} />Журнал решений
         </a>
       </div>
 
       <section className="approval-summary" aria-label="Сводка согласований">
-        <div><span>Требуют решения</span><strong>{pending.length}</strong></div>
-        <div><span>Высокий риск</span><strong className={highRisk ? "is-danger" : ""}>{highRisk}</strong></div>
-        <div><span>Без срока</span><strong>{withoutDeadline}</strong></div>
-        <p><Icon name="shield" size={16} />Проект: <strong>{overview.project?.name ?? "Текущий проект"}</strong></p>
-        <button className="approval-filters__mobile-toggle" type="button" aria-expanded={filtersOpen} onClick={() => setFiltersOpen((open) => !open)}>
-          <Icon name="search" size={16} />{filtersOpen ? "Скрыть фильтры" : "Фильтры"}
+        <button
+          type="button"
+          aria-pressed={filters.state === "pending" && filters.risk === "all" && filters.deadline === "all"}
+          onClick={() => changeQueue(defaultFilters)}
+        >
+          <span>Ждут решения</span>
+          <strong>{pending.length}</strong>
+        </button>
+        <button
+          type="button"
+          aria-pressed={filters.risk === "high"}
+          onClick={() =>
+            changeQueue({
+              ...defaultFilters,
+              risk: filters.risk === "high" ? "all" : "high",
+            })
+          }
+        >
+          <span>Высокий риск</span>
+          <strong className={highRisk ? "is-danger" : ""}>{highRisk}</strong>
+        </button>
+        <button
+          type="button"
+          aria-pressed={filters.deadline === "none"}
+          onClick={() =>
+            changeQueue({
+              ...defaultFilters,
+              deadline: filters.deadline === "none" ? "all" : "none",
+            })
+          }
+        >
+          <span>Без срока</span>
+          <strong>{withoutDeadline}</strong>
+        </button>
+        <button
+          className="approval-filters__mobile-toggle"
+          type="button"
+          aria-expanded={filtersOpen}
+          aria-controls="approval-filters"
+          onClick={() => setFiltersOpen((open) => !open)}
+        >
+          <Icon name="search" size={16} />
+          {filtersOpen ? "Скрыть фильтры" : filtersChanged ? "Изменить фильтры" : "Фильтры"}
         </button>
       </section>
 
-      <section className={`approval-filters${filtersOpen ? " is-open" : ""}`} aria-label="Фильтры согласований">
+      <section id="approval-filters" className={`approval-filters${filtersOpen ? " is-open" : ""}`} aria-label="Фильтры согласований">
         <label className="approval-filter approval-filter--search">
           <span>Поиск</span>
-          <span className="approval-filter__control"><Icon name="search" size={16} /><input type="search" placeholder="Действие, агент или запуск" value={filters.search} onChange={(event) => updateFilter("search", event.target.value)} /></span>
+          <span className="approval-filter__control">
+            <Icon name="search" size={16} />
+            <input
+              type="search"
+              placeholder="Действие, агент или запуск"
+              value={filters.search}
+              onChange={(event) => updateFilter("search", event.target.value)}
+            />
+          </span>
         </label>
         <label className="approval-filter">
           <span>Риск</span>
-          <select value={filters.risk} onChange={(event) => updateFilter("risk", event.target.value as ApprovalInboxFilters["risk"])}>
-            <option value="all">Любой</option>
-            <option value="high">Высокий</option>
-            <option value="standard">Стандартный</option>
+          <select
+            value={filters.risk}
+            onChange={(event) => updateFilter("risk", event.target.value as ApprovalInboxFilters["risk"])}
+          >
+            <option value="all">Любой риск</option>
+            <option value="high">Высокий и выше</option>
+            <option value="standard">Ниже высокого</option>
           </select>
         </label>
         <label className="approval-filter">
           <span>Тип</span>
-          <select value={filters.kind} onChange={(event) => updateFilter("kind", event.target.value as ApprovalInboxFilters["kind"])}>
-            <option value="all">Любой</option>
+          <select
+            value={filters.kind}
+            onChange={(event) => updateFilter("kind", event.target.value as ApprovalInboxFilters["kind"])}
+          >
+            <option value="all">Любой тип</option>
             <option value="mcp_tool">MCP-вызов</option>
             <option value="stage">Этап процесса</option>
           </select>
         </label>
         <label className="approval-filter">
           <span>Срок</span>
-          <select value={filters.deadline} onChange={(event) => updateFilter("deadline", event.target.value as ApprovalInboxFilters["deadline"])}>
-            <option value="all">Любой</option>
+          <select
+            value={filters.deadline}
+            onChange={(event) => updateFilter("deadline", event.target.value as ApprovalInboxFilters["deadline"])}
+          >
+            <option value="all">Любой срок</option>
             <option value="soon">До 15 минут</option>
-            <option value="later">Позже 15 минут</option>
-            <option value="none">Не задан</option>
+            <option value="later">Более 15 минут</option>
+            <option value="none">Без срока</option>
           </select>
         </label>
         <label className="approval-filter">
           <span>Состояние</span>
-          <select value={filters.state} onChange={(event) => updateFilter("state", event.target.value as ApprovalInboxFilters["state"])}>
+          <select
+            value={filters.state}
+            onChange={(event) => updateFilter("state", event.target.value as ApprovalInboxFilters["state"])}
+          >
             <option value="pending">Ожидают</option>
             <option value="resolved">Решены</option>
-            <option value="all">Все</option>
+            <option value="all">Все статусы</option>
           </select>
         </label>
-        {filtersChanged ? <button className="approval-filters__reset" type="button" onClick={() => changeQueue(defaultFilters)}>Сбросить</button> : null}
+        {filtersChanged ? (
+          <button className="approval-filters__reset" type="button" onClick={clearFilters}>
+            Сбросить
+          </button>
+        ) : null}
       </section>
 
       <div className={`approvals-master-detail${detailOpen ? " is-detail-open" : ""}`}>
         <section className="approval-queue" aria-labelledby="approval-queue-title">
           <header>
-            <div><h2 id="approval-queue-title">Очередь согласований</h2><p>{filtered.length} из {items.length}</p></div>
-            <span>Риск → срок</span>
+            <div>
+              <h2 id="approval-queue-title" ref={queueTitleRef} tabIndex={-1}>
+                {filters.state === "resolved" ? "История решений" : "Очередь согласований"}
+              </h2>
+              <p role="status">
+                {filtered.length} из {items.length}
+              </p>
+            </div>
+            {filters.state === "pending" && <span>Риск → срок</span>}
           </header>
           {filtered.length ? (
             <ol>
@@ -243,21 +335,37 @@ export function ApprovalsPage({
                     onClick={() => onSelect(item)}
                   >
                     <span className="approval-queue__topline">
-                      <strong>{item.action}</strong>
-                      <span className={`approval-risk approval-risk--${item.riskTier}`}><i aria-hidden="true" />{item.riskLabel}</span>
+                      <strong>{item.approval.kind === "stage" ? item.runName : item.action}</strong>
+                      <span className={`approval-risk approval-risk--${item.riskTier}`}>
+                        <i aria-hidden="true" />
+                        {item.riskLabel}
+                      </span>
                     </span>
-                    <span className="approval-queue__source">{item.runName} · {item.requester}</span>
-                    <span className="approval-queue__meta"><span>{item.kindLabel}</span><span>{item.status === "pending" ? `Ждёт ${formatApprovalWait(item.requestedAt)}` : statusLabel(item)}</span></span>
+                    <span className="approval-queue__source">
+                      {item.requester}
+                      {item.approval.kind === "mcp_tool" && ` · ${item.runName}`}
+                    </span>
+                    <span className="approval-queue__meta">
+                      <span>{item.kindLabel}</span>
+                      <span>
+                        {item.status === "pending" ? `Ждёт ${formatApprovalWait(item.requestedAt)}`
+                          : statusLabel(item)}
+                      </span>
+                    </span>
                   </button>
                 </li>
               ))}
             </ol>
           ) : (
             <div className="approval-queue__empty">
-              <Icon name="check" size={25} />
-              <strong>Ничего не найдено</strong>
-              <p>Измените фильтры или вернитесь к ожидающим запросам.</p>
-              {filtersChanged ? <button className="button button--secondary" type="button" onClick={() => changeQueue(defaultFilters)}>Сбросить фильтры</button> : null}
+              <Icon name={filtersChanged ? "search" : "check"} size={25} />
+              <strong>{!filtersChanged ? "Все запросы разобраны" : "Нет подходящих запросов"}</strong>
+              <p>{filtersChanged ? "Попробуйте изменить фильтры." : "Здесь появятся новые запросы на согласование."}</p>
+              {filtersChanged ? (
+                <button className="button button--secondary" type="button" onClick={clearFilters}>
+                  Сбросить фильтры
+                </button>
+              ) : null}
             </div>
           )}
         </section>
@@ -281,6 +389,8 @@ export function ApprovalsPage({
           events={overview.events}
           busy={busy}
           canDecide={canDecideApprovals}
+          onOpenRun={selected ? () => onOpenRun(selected.approval.runId) : undefined}
+          onNext={nextPending ? () => onSelect(nextPending) : undefined}
           onBack={() => { clearTarget(); onBack(); }}
           onDecision={decide}
         />}
