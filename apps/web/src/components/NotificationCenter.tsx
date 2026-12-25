@@ -84,27 +84,28 @@ export function NotificationCenter({ notifications, projectId, onOpen, onOpenApp
       <button
         className="icon-button topbar__notifications"
         type="button"
-        aria-label={unreadCount > 0 ? `Уведомления: ${unreadCount} непрочитанных` : "Открыть уведомления"}
+        aria-label={unreadCount > 0 ? `Уведомления, непрочитанных — ${unreadCount}` : "Открыть уведомления"}
         aria-expanded={open}
-        aria-controls="notification-drawer"
+        aria-controls={open ? "notification-drawer" : undefined}
+        aria-haspopup="dialog"
         title="Уведомления"
         onClick={() => setOpen(true)}
       >
         <Icon name="bell" size={20} />
         {unreadCount > 0 ? <span className="notification-count">{unreadCount}</span> : null}
       </button>
-      <span className="sr-only" role="status" aria-live="polite">{unreadCount > 0 ? `${unreadCount} непрочитанных уведомлений` : "Новых уведомлений нет"}</span>
+      <span className="sr-only" role="status" aria-live="polite">{unreadCount > 0 ? `Непрочитанных уведомлений — ${unreadCount}` : "Новых уведомлений нет"}</span>
 
       {open ? createPortal((
         <div className="notification-layer">
           <button className="notification-backdrop" type="button" tabIndex={-1} aria-label="Закрыть уведомления" onClick={() => setOpen(false)} />
           <ModalLayer className="notification-drawer" id="notification-drawer" labelledBy="notification-title" onClose={() => setOpen(false)}>
-            <header>
-              <div><h2 id="notification-title">Уведомления</h2><p>{unreadCount > 0 ? `${unreadCount} требуют просмотра` : "Новых уведомлений нет"}</p></div>
+            <header role="presentation">
+              <div><h2 id="notification-title">Уведомления</h2><p>{unreadCount > 0 ? `Непрочитанных — ${unreadCount}` : "Новых уведомлений нет"}</p></div>
               <button className="icon-button" type="button" data-autofocus aria-label="Закрыть уведомления" onClick={() => setOpen(false)}><Icon name="close" size={20} /></button>
             </header>
             <div className="notification-drawer__toolbar">
-              <span>{notifications.length} последних событий</span>
+              <span>Всего событий — {notifications.length}</span>
               <button type="button" disabled={unreadCount === 0} onClick={markAllRead}>Прочитать всё</button>
             </div>
             <div className="notification-list">
@@ -127,7 +128,7 @@ export function NotificationCenter({ notifications, projectId, onOpen, onOpenApp
                 </button>
               ))}
             </div>
-            <footer>
+            <footer role="presentation">
               <button type="button" onClick={() => { setOpen(false); onOpenApprovals(); }}>Все согласования<Icon name="chevron" size={16} /></button>
             </footer>
           </ModalLayer>

@@ -82,6 +82,7 @@ for (let attempt = 0; attempt < 120; attempt++) {
 }
 if (!healthy) { console.error("Smoke coordinator did not become healthy"); await stop(1); }
 start("python3", ["workers/agat_worker.py", "--coordinator", url,
+  "--embedding-models", "smoke-embedding",
   "--enrollment-token", enrollmentToken, "--name", "browser-smoke", "--models", "smoke-model",
   "--model-discovery", "off", "--credentials", path.join(directory, "worker.json"),
   "--poll-interval", "0.2", "--no-web", "--dry-run"], environment);

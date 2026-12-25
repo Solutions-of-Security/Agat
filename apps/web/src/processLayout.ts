@@ -1,30 +1,87 @@
-import type { ProcessGraph, ProcessGraphEdge, ProcessGraphNode } from "./types";
+import type { ProcessBranch, ProcessGraph, ProcessGraphEdge, ProcessGraphNode } from "./types";
 
 type XYPosition = { x: number; y: number };
 
-export function autoLayout(graph: ProcessGraph): ProcessGraph {
-  if (graph.nodes.length === 0) return graph;
+export const branchLabels: Record<ProcessBranch, string> = {
+  default: "",
+  true: "Да",
+  false: "Нет",
+  repeat: "Повтор",
+  exit: "Выход",
+};
+
+// Only forward branches determine the order. Delay joins until every reachable
+// branch has arrived, and keep incomplete or cyclic drafts editable.
+export function planProcessSteps(graph: ProcessGraph) {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const outgoing = new Map<string, ProcessGraphEdge[]>();
   for (const edge of graph.edges) {
-    if (edge.branch === "repeat") continue;
-    outgoing.set(edge.source, [...(outgoing.get(edge.source) ?? []), edge]);
+    if (!byId.has(edge.source) || !byId.has(edge.target)) continue;
+    const items = outgoing.get(edge.source) ?? [];
+    items.push(edge);
+    outgoing.set(edge.source, items);
   }
-  const start = graph.nodes.find((node) => node.type === "start") ?? graph.nodes[0]!;
-  const levels = new Map<string, number>([[start.id, 0]]);
-  const queue = [start.id];
-  while (queue.length > 0) {
-    const source = queue.shift()!;
-    const nextLevel = (levels.get(source) ?? 0) + 1;
-    for (const edge of outgoing.get(source) ?? []) {
-      if (levels.has(edge.target)) continue;
-      levels.set(edge.target, nextLevel);
-      queue.push(edge.target);
+  const start = graph.nodes.find((node) => node.type === "start");
+  const reachable = new Set(start ? [start.id] : []);
+  const incoming = new Map<string, number>();
+  for (const id of reachable) {
+    for (const edge of outgoing.get(id) ?? []) {
+      if (edge.branch === "repeat" || edge.target === start?.id) continue;
+      reachable.add(edge.target);
+      incoming.set(edge.target, (incoming.get(edge.target) ?? 0) + 1);
     }
   }
-  let fallbackLevel = Math.max(0, ...levels.values()) + 1;
-  for (const node of graph.nodes) {
-    if (!levels.has(node.id)) levels.set(node.id, fallbackLevel++);
+  const queue = start ? [start.id] : [];
+  const levels = new Map<string, number>(start ? [[start.id, 0]] : []);
+  for (const id of queue) {
+    const depth = levels.get(id) ?? 0;
+    for (const edge of outgoing.get(id) ?? []) {
+      if (edge.branch === "repeat" || edge.target === start?.id) continue;
+      const count = (incoming.get(edge.target) ?? 0) - 1;
+      incoming.set(edge.target, count);
+      levels.set(edge.target, Math.max(depth + 1, levels.get(edge.target) ?? 0));
+      if (count === 0) queue.push(edge.target);
+    }
   }
+  let last = Math.max(0, ...levels.values());
+  const ordered = new Set(queue);
+  for (const node of graph.nodes) {
+    if (!ordered.has(node.id) && reachable.has(node.id)) {
+      ordered.add(node.id);
+      levels.set(node.id, ++last);
+    }
+  }
+  for (const node of graph.nodes) {
+    if (ordered.has(node.id)) continue;
+    levels.set(node.id, ++last);
+    ordered.add(node.id);
+  }
+  return { ordered: Array.from(ordered, (id) => byId.get(id)!), levels, outgoing, reachable };
+}
+
+// Offer a connected step without silently choosing a conditional or loop branch.
+export function insertionPoints(graph: ProcessGraph, selectedId: string | null) {
+  const { ordered, outgoing, reachable } = planProcessSteps(graph);
+  const titles = new Map(ordered.map((node, i) => [node.id, `${i + 1}. ${node.name}`]));
+  const choices = ordered.flatMap((node) => (outgoing.get(node.id) ?? []).map((edge) => {
+    const branch = branchLabels[edge.branch];
+    return { id: edge.id, label: `${titles.get(node.id)}${branch ? " · " + branch : ""} → ${titles.get(edge.target)}` };
+  }));
+  const singleNext = (id?: string | null) => {
+    const edges = id && outgoing.get(id);
+    return edges && edges.length === 1 && edges[0]?.branch === "default" ? edges[0].id : null;
+  };
+  const ends = ordered.filter((node) => node.type === "end" && reachable.has(node.id));
+  const last = ends.length === 1 ? graph.edges.filter((edge) => edge.target === ends[0]?.id && reachable.has(edge.source)) : [];
+  const beforeEnd = last.length === 1 && last[0]?.branch === "default" ? last[0].id : null;
+  const first = ordered.find((node) => node.type === "start");
+  const suggested = singleNext(selectedId) ?? beforeEnd ?? singleNext(first?.id);
+  return { choices, suggested };
+}
+
+export function autoLayout(graph: ProcessGraph): ProcessGraph {
+  if (!graph.nodes.length) return graph;
+  const { levels } = planProcessSteps(graph);
   const byLevel = new Map<number, ProcessGraphNode[]>();
   for (const node of graph.nodes) {
     const level = levels.get(node.id) ?? 0;

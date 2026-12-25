@@ -8,6 +8,10 @@ import { initializeAuth } from "./lib/auth";
 import "@xyflow/react/dist/style.css";
 import "./styles.css";
 import "./workspace.css";
+import "./workspace-shell.css";
+import "./components/overview.css";
+import "./components/operations.css";
+import "./components/administration.css";
 
 const root = createRoot(document.getElementById("root")!);
 

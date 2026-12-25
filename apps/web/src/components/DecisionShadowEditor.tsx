@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { decisionKindLabels, decisionShadowDraft, decisionShadowFormResult, defaultDecisionOptions,
   type DecisionKind, type DecisionOptionDraft } from "../decisionShadowForm";
@@ -32,10 +32,6 @@ function DecisionShadowDialog({ value, onApply, onClose }: {
   const [submitted, setSubmitted] = useState(false);
   const issues = submitted ? decisionShadowFormResult(draft).issues : [];
   useModalFocus(true, dialog, onClose);
-  useEffect(() => {
-    const element = dialog.current!; element.showModal();
-    return () => element.close();
-  }, []);
 
   function updateOption(index: number, patch: Partial<DecisionOptionDraft>) {
     setDraft(current => ({ ...current, options: current.options.map((option, position) => position === index ? { ...option, ...patch } : option) }));

@@ -7,8 +7,8 @@ const scope = { kind: "mcp", serverNamespaces: ["crm"], toolPatterns: ["find_*"]
 
 async function open(page, origin, name) {
   await page.goto(origin + "/#tools");
-  await page.getByRole("button", { name: "Credentials", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Реквизиты", exact: true });
+  await page.getByRole("button", { name: "Секреты", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Секреты проекта", exact: true });
   await expect(dialog).toBeVisible();
   if (name) await dialog.getByRole("button", { name: new RegExp("^" + name) }).click();
   return dialog;
@@ -47,7 +47,7 @@ test.describe("credential expiry", () => {
       expect(response.status()).toBe(200);
       expect(response.request().postDataJSON()).toMatchObject({ expectedUpdatedAt: before.updatedAt, scope });
       expect(await response.text()).not.toContain("fixture-");
-      await expect(dialog).toBeHidden();
+      await expect(dialog.getByRole("status")).toContainText("Секрет сохранён");
       const [saved] = store.listCredentials();
       expect(saved.updatedAt).not.toBe(before.updatedAt);
       expect(saved.scope).toEqual(scope);
@@ -60,7 +60,7 @@ test.describe("credential expiry", () => {
       await dialog.getByLabel("Название").fill(key.name);
       await dialog.getByRole("combobox", { name: "Тип", exact: true }).selectOption("api_key");
       await dialog.getByRole("combobox", { name: "Область действия" }).selectOption("mcp");
-      await dialog.getByLabel(/Пространства имён/).fill("crm");
+      await dialog.getByLabel(/Префиксы MCP/).fill("crm");
       await dialog.getByLabel("Секрет", { exact: true }).fill("fixture-new");
       const expiry = dialog.locator('input[type="datetime-local"]');
       await expiry.fill("2091-03-11T02:35");
@@ -73,7 +73,7 @@ test.describe("credential expiry", () => {
       const posts = [];
       page.on("request", r => { if (r.method() === "POST" && r.url().endsWith("/credentials")) posts.push(r.postDataJSON()); });
       await save.evaluate(button => { button.click(); button.click(); });
-      await expect(dialog).toBeHidden();
+      await expect(dialog.getByRole("status")).toContainText("Секрет сохранён");
       expect(posts).toHaveLength(1);
       expect(posts[0]).not.toHaveProperty("expectedUpdatedAt");
       expect(store.listCredentials()[0].scope.expiresAt).toBe("2091-03-11T07:35:00.000Z");
@@ -110,7 +110,7 @@ test("a concurrent credential edit requires a fresh review and an empty secret f
     await expect(replace).toBeDisabled();
     await secret.fill("fixture-current");
     await replace.click();
-    await expect(dialog).toBeHidden();
+    await expect(dialog.getByRole("status")).toContainText("Секрет сохранён");
     expect(versions).toEqual([before.updatedAt, latest.updatedAt]);
     expect(store.listCredentials()[0].scope).toEqual(freshScope);
   });
@@ -131,7 +131,7 @@ test("repair requires an explicit HTTP header, complete constraints and renewed 
     await fits(dialog);
     await page.screenshot({ path: info.outputPath("credential-repair.png"), scale: "css" });
     await dialog.getByLabel("Новое значение").fill("fixture-renewed");
-    await dialog.getByLabel(/Пространства имён/).fill("crm");
+    await dialog.getByLabel(/Префиксы MCP/).fill("crm");
     await dialog.getByLabel("Шаблоны инструментов").fill("find_*");
     await dialog.getByLabel("read", { exact: true }).check();
     const confirm = dialog.getByLabel(/Я проверил/);
@@ -142,7 +142,7 @@ test("repair requires an explicit HTTP header, complete constraints and renewed 
     await expect(confirm).not.toBeChecked();
     await confirm.check();
     await repair.click();
-    await expect(dialog).toBeHidden();
+    await expect(dialog.getByRole("status")).toContainText("Секрет сохранён");
     expect(store.listCredentials()[0]).toMatchObject({ scope: { ...scope, expiresAt: null } });
     expect(store.listCredentials()[0].invalidScope).toBeUndefined();
   });
@@ -184,7 +184,7 @@ test("only an explicit read may prompt the administrator or retry after 401", as
     expect(writes).toEqual(["fixture-expired"]);
     expect(store.listCredentials()).toHaveLength(0);
     await create("fixture-current");
-    await expect(dialog).toBeHidden();
+    await expect(dialog.getByRole("status")).toContainText("Секрет сохранён");
     expect(writes).toEqual(["fixture-expired", "fixture-current"]);
     expect(store.listCredentials()).toHaveLength(1);
   }, { adminToken });

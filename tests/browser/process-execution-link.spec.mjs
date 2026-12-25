@@ -186,7 +186,7 @@ routedTest("a late create response cannot replace an explicit handoff after clos
   const target = base + path(instance.processId, instance.id);
   const repeat = row(page, instance.id).getByRole("button", {name: "Безопасно повторить экземпляр"});
   try {
-    await dialog.getByLabel("Источник процесса").selectOption("basic");
+    await dialog.getByRole("group", {name: "Источник процесса"}).getByRole("button", {name: "Базовая схема"}).click();
     await dialog.getByLabel("Название", {exact: true}).fill("Позднее создание");
     await dialog.getByRole("button", {name: "Создать процесс", exact: true}).click();
     await expect.poll(() => store.listProcesses().some(item => item.name === "Позднее создание")).toBe(true);

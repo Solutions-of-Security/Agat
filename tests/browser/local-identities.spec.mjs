@@ -152,8 +152,8 @@ test("local identity login, access management, restart and logout on desktop/mob
     });
     await login(designToken);
     await page.goto(origin + "/#evals");
-    await expect(page.getByText("В этом сеансе нет права на запуск экспериментов.")).toBeVisible();
-    await expect(page.getByRole("button",{name:"Новый эксперимент",exact:true}).first()).toBeDisabled();
+    await expect(page.getByText("В этом сеансе нет права на запуск проверок.")).toBeVisible();
+    await expect(page.getByRole("button",{name:"Новая проверка",exact:true})).toHaveCount(0);
     await page.goto(origin + "/#processes?processId=" + job.id + "&tab=executions");
     await expect(page.getByRole("button", {name: "Безопасно повторить экземпляр"})).toBeDisabled();
     await expect(page.getByRole("button", {name: "Открыть запуск", exact: true})).toBeEnabled();
@@ -211,7 +211,7 @@ test("local identity login, access management, restart and logout on desktop/mob
     await expect(cancelGroup).toHaveCount(0);
     await expect(page.locator("#run-replay-reason")).toHaveText("Для повтора нужно право запуска задач в этом проекте.");
     await page.getByText("Технические детали", {exact: true}).click();
-    await page.getByText("Replay / Eval", {exact: false}).first().click();
+    await page.getByText("Повторы и оценка", {exact: false}).first().click();
     await expect(page.locator(".replay-card")).toContainText("Для повтора нужно право запуска задач в этом проекте.");
     await expect(page.getByText(/При повторе цепочки агентам доступны только инструменты MCP для чтения/)).toBeVisible();
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(openedAt);

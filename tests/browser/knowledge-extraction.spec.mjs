@@ -25,7 +25,7 @@ test("PDF extraction needs an explicit review of the current revision before ind
   const form = article.locator("form.knowledge-ingest");
   await form.locator('input[type="file"]').setInputFiles({ name: "Mixed-pages.pdf", mimeType: "application/pdf", buffer: bytes });
   const uploaded = page.waitForResponse(result => result.url().endsWith(`/collections/${collection.id}/documents/upload`) && result.request().method() === "POST");
-  await form.getByRole("button", { name: "Загрузить и разобрать" }).click();
+  await form.getByRole("button", { name: "Загрузить и индексировать" }).click();
   const document = await (await uploaded).json();
   expect(document.status).toBe("review_required");
   const preview = page.getByRole("region", { name: "Предпросмотр документа", exact: true });
@@ -69,7 +69,7 @@ test("PDF extraction needs an explicit review of the current revision before ind
   const duplicateForm = article.locator("form.knowledge-ingest");
   await duplicateForm.locator('input[type="file"]').setInputFiles({ name: "Renamed-copy.pdf", mimeType: "application/pdf", buffer: bytes });
   const duplicateResponse = page.waitForResponse(result => result.url().endsWith(`/collections/${collection.id}/documents/upload`) && result.request().method() === "POST");
-  await duplicateForm.getByRole("button", { name: "Загрузить и разобрать" }).click();
+  await duplicateForm.getByRole("button", { name: "Загрузить и индексировать" }).click();
   const existingResponse = await duplicateResponse;
   expect(existingResponse.status()).toBe(200);
   const existing = await existingResponse.json();

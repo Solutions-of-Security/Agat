@@ -7,6 +7,7 @@ import { Icon } from "./Icon";
 
 interface SidebarProps {
   activeView: ViewId;
+  pendingCount: number;
   health: { label: string; status: "online" | "waiting" | "offline" };
   roles: AgatRole[];
   onNavigate: (view: ViewId) => void;
@@ -16,10 +17,11 @@ interface SidebarLinkProps {
   activeView: ViewId;
   item: NavigationItem;
   nested?: boolean;
+  pendingCount?: number;
   onNavigate: (view: ViewId) => void;
 }
 
-function SidebarLink({ activeView, item, nested = false, onNavigate }: SidebarLinkProps) {
+function SidebarLink({ activeView, item, nested = false, pendingCount = 0, onNavigate }: SidebarLinkProps) {
   const active = activeView === item.id;
   return (
     <button
@@ -30,11 +32,14 @@ function SidebarLink({ activeView, item, nested = false, onNavigate }: SidebarLi
     >
       <Icon name={item.icon} size={nested ? 18 : 20} />
       <span>{item.label}</span>
+      {item.id === "approvals" && pendingCount > 0 ? (
+        <span className="pending-count" aria-label={`Ожидают решения · ${pendingCount}`}>{pendingCount}</span>
+      ) : null}
     </button>
   );
 }
 
-export function Sidebar({ activeView, health, roles, onNavigate }: SidebarProps) {
+export function Sidebar({ activeView, pendingCount, health, roles, onNavigate }: SidebarProps) {
   const primaryItems = useMemo(() => getPrimaryNavigation(roles), [roles]);
   const groups = useMemo(() => getNavigationGroups(roles), [roles]);
   const [expanded, setExpanded] = useState<Record<"creation" | "administration", boolean>>({
@@ -53,7 +58,7 @@ export function Sidebar({ activeView, health, roles, onNavigate }: SidebarProps)
       <nav className="sidebar__nav" aria-label="Основная навигация">
         <div className="sidebar__primary">
           {primaryItems.map((item) => (
-            <SidebarLink activeView={activeView} item={item} onNavigate={onNavigate} key={item.id} />
+            <SidebarLink activeView={activeView} item={item} pendingCount={pendingCount} onNavigate={onNavigate} key={item.id} />
           ))}
         </div>
 
@@ -90,8 +95,6 @@ export function Sidebar({ activeView, health, roles, onNavigate }: SidebarProps)
       </nav>
       <div className="sidebar__footer">
         <div className="health-line"><span className={`status-dot status-dot--${health.status}`} />Контур {health.label}</div>
-        <p>АГАТ · локальный контур</p>
-        <span className="version">v1.7.0</span>
       </div>
     </aside>
   );

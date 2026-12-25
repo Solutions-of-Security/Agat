@@ -130,9 +130,12 @@ routedTest("a fresh overview may withdraw a personal grant after a link was disp
     await expect(open(page)).toBeVisible();
     let deny = false;
     const outage = Promise.withResolvers();
+    // Keep an SSE response from removing the retry control between focus and click.
+    const retry = Promise.withResolvers();
     await page.route("**/overview", async route => {
       await outage.promise;
       if (!deny) return route.fulfill({status: 503, json: {error: "Сбой обновления"}});
+      await retry.promise;
       const response = await route.fetch();
       const overview = await response.json();
       overview.localAccess.scopes = ["read"];
@@ -147,7 +150,11 @@ routedTest("a fresh overview may withdraw a personal grant after a link was disp
     await expect(card(page).getByRole("alert")).toContainText("Не удалось проверить запрос");
     await expect(card(page)).not.toContainText("Заявка на согласование");
     deny = true;
-    await card(page).getByRole("button", {name: "Проверить снова"}).click();
+    try {
+      await card(page).getByRole("button", {name: "Проверить снова"}).click();
+    } finally {
+      retry.resolve();
+    }
     await unavailable(page);
     await expect(page).toHaveURL(href);
     expect(target.request().stageId).toBe(target.stageId);

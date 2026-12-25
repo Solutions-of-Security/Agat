@@ -1389,7 +1389,7 @@ test("a Telegram run link opens only in the project explicitly chosen by an auth
     await expect(region.locator(".run-detail__header")).toContainText(id);
     await access.selectOption("other", { force: true });
     await expect(page).toHaveURL(/#runs$/);
-    await expect(region).not.toContainText(id);
+    await expect(page.locator("main#runs")).not.toContainText(id);
     page.off("request", record);
 
     store.createProject({ id: "third", name: "Архив" });
@@ -1510,7 +1510,7 @@ test("a Telegram approval link survives login and checks the chosen project with
     const detail = page.locator(".approval-detail");
     const choose = detail.getByLabel("Проверить ссылку в другом проекте");
     await expect(choose).toHaveValue("");
-    await expect(detail).toContainText("Согласование недоступно");
+    await expect(detail).toContainText("Запрос недоступен");
     await expect(choose).toBeFocused();
     await expect(page.locator("body")).not.toContainText("chat__first");
     await expect(access).toHaveValue("other");
@@ -1552,7 +1552,7 @@ test("a Telegram approval link survives login and checks the chosen project with
     expect(state(first.callId)).toBe("rejected");
     expect(state(second.callId)).toBe("waiting_approval");
     await page.goto(origin + "/#approvals/" + randomUUID());
-    await expect(detail).toContainText("Согласование недоступно");
+    await expect(detail).toContainText("Запрос недоступен");
     await expect(detail.locator("form.approval-decision")).toHaveCount(0);
     await page.goto(link);
     await expect(detail.getByRole("heading", { name: "Выберите согласование запуска" })).toBeVisible();

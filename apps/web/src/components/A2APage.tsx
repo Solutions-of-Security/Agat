@@ -393,10 +393,12 @@ function A2ARegistry({
 
   const seenCreateRequest = useRef(0);
   useEffect(() => {
-    if (seenCreateRequest.current === createRequest || !canDesign) return;
+    if (!snapshot || !canDesign || !createRequest || seenCreateRequest.current === createRequest) return;
     seenCreateRequest.current = createRequest;
-    setEditor({ endpointId: null, form: emptyForm(agents[0]) });
-  }, [agents, canDesign, createRequest]);
+    const agent = agents.find(item => !snapshot.endpoints.some(ep => ep.agentId === item.id));
+    if (agent) setEditor({ endpointId: null, form: emptyForm(agent) });
+    else setError("Нет свободных агентов. Создайте агента или измените существующее подключение.");
+  }, [agents, canDesign, createRequest, snapshot]);
 
   async function mutate(key: string, action: () => Promise<unknown>) {
     const epoch = session.current;
@@ -418,7 +420,7 @@ function A2ARegistry({
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editor) return;
+    if (!editor || !canDesign || busyKey || agentTaken || skillTaken) return;
     try {
       if (editor.endpointId) {
         await mutate("save", () => api.updateA2AEndpoint(editor.endpointId!, payload(editor.form)));
@@ -570,34 +572,79 @@ function A2ARegistry({
     setEditor({ ...editor, form: { ...editor.form, knowledgeCollectionIds: next } });
   }
 
+  function selectAgent(id: string) {
+    if (!editor || editor.endpointId) return;
+    const previous = agents.find((item) => item.id === editor.form.agentId);
+    const next = agents.find((item) => item.id === id);
+    if (!next) return;
+    const form = editor.form;
+    setEditor({
+      ...editor,
+      form: {
+        ...form,
+        agentId: next.id,
+        name: form.name === previous?.name ? next.name : form.name,
+        description: form.description === previous?.role ? next.role : form.description,
+        skillName: form.skillName === previous?.name ? next.name : form.skillName,
+        skillDescription: form.skillDescription === previous?.role ? next.role : form.skillDescription,
+      },
+    });
+  }
+
   const counts = snapshot?.counts;
+  const configured = new Set(snapshot?.endpoints.map((endpoint) => endpoint.agentId));
+  const availableAgents = agents.filter((agent) => !configured.has(agent.id));
+  const formAgents = editor?.endpointId ? agents : availableAgents;
+  const agentTaken = !!editor && !editor.endpointId && configured.has(editor.form.agentId);
+  const skillTaken =
+    !!editor &&
+    !!editor.form.skillId.trim() &&
+    !!snapshot?.endpoints.some(
+      (endpoint) => endpoint.id !== editor.endpointId && endpoint.skillId === editor.form.skillId.trim(),
+    );
+  const closeEditor = () => {
+    if (!busyKey) {
+      setEditor(null);
+      setError(null);
+    }
+  };
   return (
-    <main className="main-column section-page a2a-page" id="a2a">
+    <main className="main-column section-page a2a-page admin-page" id="a2a">
       <div className="page-title page-title--section a2a-page__title">
         <div>
-          <h1>A2A adapter</h1>
-          <p>Приём задач и вызовы внешних агентов по протоколу A2A 1.0</p>
+          <h1>Обмен A2A</h1>
+          <p>Принимайте задачи для своих агентов и подключайте внешних исполнителей.</p>
         </div>
         <div className="a2a-page__actions">
           {canReadConnections && outbound && <TransferPermissionButton channel="agent" minimumRevision={access.minimum}
             onChanged={canManageConnections ? load : undefined} onObserved={observe}/>}
           {canReadConnections && snapshot && <TransferPermissionButton channel="push" minimumRevision={pushAccess.minimum}
             onChanged={canManageConnections ? load : undefined} onObserved={observePush}/>}
-          <button className="button button--secondary" type="button" disabled={!canDesign || !direct}
-            onClick={() => { setFormRevision(access.minimum); setRemoteEditor(emptyRemoteForm()); }}>
-            <Icon name="network" size={16} />Outbound peer
-          </button>
-          <button className="button button--primary page-title__action page-title__action--always" type="button" disabled={!canDesign || agents.length === 0} onClick={() => setEditor({ endpointId: null, form: emptyForm(agents[0]) })}>
-            <Icon name="plus" size={17} />Endpoint
-          </button>
+          {canDesign && <button className="button button--secondary" type="button" disabled={!direct}
+            onClick={() => { setError(null); setFormRevision(access.minimum); setRemoteEditor(emptyRemoteForm()); }}>
+            <Icon name="network" size={16} />Подключить внешнего
+          </button>}
+            {canDesign && snapshot && availableAgents.length > 0 && (
+              <button
+                className="button button--primary"
+                type="button"
+                onClick={() => {
+                  setEditor({ endpointId: null, form: emptyForm(availableAgents[0]) });
+                  setError(null);
+                }}
+              >
+                <Icon name="plus" size={17} />
+                Настроить своего
+              </button>
+            )}
         </div>
       </div>
 
-      <section className="a2a-summary" aria-label="Состояние A2A adapter">
-        <div><strong>{counts?.enabledEndpoints ?? 0}/{counts?.endpoints ?? 0}</strong><span>endpoint включены</span></div>
-        <div><strong>{counts?.activeTasks ?? 0}</strong><span>активных tasks</span></div>
+      <section className="a2a-summary" aria-label="Состояние A2A">
+        <div><strong>{counts?.enabledEndpoints ?? 0}/{counts?.endpoints ?? 0}</strong><span>своих включено</span></div>
+        <div><strong>{counts?.activeTasks ?? 0}</strong><span>активных задач</span></div>
         <div><strong>{counts?.completedTasks ?? 0}</strong><span>завершено</span></div>
-        <div><strong>{outbound?.counts.enabledRemotes ?? 0}/{outbound?.counts.remotes ?? 0}</strong><span>outbound peers</span></div>
+        <div><strong>{outbound?.counts.enabledRemotes ?? 0}/{outbound?.counts.remotes ?? 0}</strong><span>внешних включено</span></div>
       </section>
 
       {snapshot?.ingress === "local" ? <p className="a2a-banner a2a-banner--warning">
@@ -615,44 +662,134 @@ function A2ARegistry({
           : "Пока разрешение проекта не подтверждено, регистрация и отправка недоступны."}
       </p>}
       <p className="a2a-banner"><Icon name="shield" size={18} /><span><strong>Boundary policy:</strong> project scope · encrypted peer/push secrets · OIDC token exchange без persistence · SSE/push opt-in · inline raw files bounded, URL files не скачиваются</span></p>
-      {error ? <button className="connection-toast a2a-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
+      {error && !editor && !remoteEditor && !invokeRemote && !secret ? <button className="connection-toast a2a-page__error" type="button" onClick={() => setError(null)}>{error}</button> : null}
 
       {!snapshot ? (
-        <section className="large-empty-state large-empty-state--compact"><span className="boot-mark" /><h2>Читаем A2A registry</h2></section>
+        !error && (
+          <section className="large-empty-state large-empty-state--compact">
+            <span className="boot-mark" />
+            <h2>Загружаем подключения</h2>
+          </section>
+        )
       ) : snapshot.endpoints.length === 0 ? (
-        <section className="large-empty-state large-empty-state--compact">
-          <Icon name="network" size={34} />
-          <h2>Опубликованных агентов пока нет</h2>
-          <p>Создайте project-scoped endpoint, выберите один агент и knowledge snapshots. Token будет показан ровно один раз.</p>
-          {canDesign ? <button className="button button--primary" type="button" onClick={() => setEditor({ endpointId: null, form: emptyForm(agents[0]) })}><Icon name="plus" size={16} />Создать endpoint</button> : null}
+        <section className="a2a-remotes">
+          <header>
+            <h2>Свои агенты</h2>
+          </header>
+          <p className="a2a-tasks__empty">
+            {canDesign
+              ? agents.length
+                ? "Выберите своего агента, проверьте публичное описание и получите токен. Он появится только один раз."
+                : "Сначала создайте агента для входящих задач."
+              : "Приём задач для агентов проекта пока не настроен."}
+          </p>
+          {canDesign && !agents.length && (
+            <a className="button button--secondary" href="#agents">
+              Перейти к агентам
+            </a>
+          )}
         </section>
       ) : (
-        <section className="a2a-endpoints" aria-label="A2A endpoints">
+        <section className="a2a-endpoints" aria-label="Свои агенты">
+          <h2>Свои агенты</h2>
+          {canDesign && !availableAgents.length && (
+            <p>
+              Все агенты проекта уже подключены. Измените существующее подключение или{" "}
+              <a href="#agents">создайте агента</a>.
+            </p>
+          )}
           {snapshot.endpoints.map((endpoint) => (
             <article className={`a2a-endpoint${endpoint.enabled ? "" : " is-disabled"}`} key={endpoint.id}>
               <header>
-                <span className="a2a-endpoint__icon"><Icon name="network" size={21} /></span>
+                <span className="a2a-endpoint__icon">
+                  <Icon name="network" size={21} />
+                </span>
                 <div>
-                  <h2>{endpoint.name}<code>{endpoint.skillId}</code></h2>
+                  <h2>
+                    {endpoint.name}
+                    <code>{endpoint.skillId}</code>
+                  </h2>
                   <p>{endpoint.description}</p>
                 </div>
-                <span className={`a2a-live${endpoint.enabled && snapshot.ingress === "active" ? " is-online" : ""}`}><i />
-                  {!endpoint.enabled ? "выключена" : snapshot.ingress === "active" ? "доступна" : "настроена"}
+                <span className={`a2a-live${endpoint.enabled && snapshot.ingress === "active" ? " is-online" : ""}`}>
+                  <i />
+                  {endpoint.enabled ? (snapshot.ingress === "active" ? "Доступен" : "Приём выключен") : "Выключен"}
                 </span>
                 <div className="a2a-endpoint__actions">
-                  <button className="button button--secondary" type="button" onClick={() => void copyValue(`card:${endpoint.id}`, endpoint.agentCardUrl ?? "")} disabled={!endpoint.agentCardUrl}><Icon name={copied === `card:${endpoint.id}` ? "check" : "publish"} size={14} />{copied === `card:${endpoint.id}` ? "Скопировано" : "Agent Card"}</button>
-                  {canDesign ? <button className="icon-button" type="button" aria-label="Настроить endpoint" title="Настроить" onClick={() => setEditor({ endpointId: endpoint.id, form: endpointForm(endpoint) })}><Icon name="menu" size={16} /></button> : null}
-                  {canDesign ? <button className="icon-button" type="button" aria-label="Удалить endpoint" title="Удалить" disabled={busyKey === `delete:${endpoint.id}` || endpoint.activeTasks > 0} onClick={() => void remove(endpoint)}><Icon name="trash" size={15} /></button> : null}
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    onClick={() => void copyValue(`card:${endpoint.id}`, endpoint.agentCardUrl ?? "")}
+                    disabled={!endpoint.agentCardUrl}
+                  >
+                    <Icon name={copied === `card:${endpoint.id}` ? "check" : "publish"} size={14} />
+                    {copied === `card:${endpoint.id}` ? "Скопировано" : "Скопировать адрес карточки"}
+                  </button>
+                  {canDesign ? (
+                    <button
+                      className="icon-button"
+                      type="button"
+                      aria-label="Настроить подключение"
+                      title="Настроить"
+                      onClick={() => {
+                        setError(null);
+                        setEditor({ endpointId: endpoint.id, form: endpointForm(endpoint) });
+                      }}
+                    >
+                      <Icon name="menu" size={16} />
+                    </button>
+                  ) : null}
+                  {canDesign ? (
+                    <button
+                      className="icon-button"
+                      type="button"
+                      aria-label="Удалить подключение"
+                      title="Удалить"
+                      disabled={busyKey === `delete:${endpoint.id}` || endpoint.activeTasks > 0}
+                      onClick={() => void remove(endpoint)}
+                    >
+                      <Icon name="trash" size={15} />
+                    </button>
+                  ) : null}
                 </div>
               </header>
               <dl className="a2a-endpoint__meta">
-                <div><dt>Агент</dt><dd>{endpoint.agentName}</dd></div>
-                <div><dt>Input</dt><dd>{endpoint.inputModes.join(" · ")}</dd></div>
-                <div><dt>Output</dt><dd>{endpoint.outputModes.join(" · ")}</dd></div>
-                <div><dt>Capabilities</dt><dd>{endpoint.streamingEnabled ? "SSE" : "poll"}{endpoint.fileArtifactsEnabled ? " · files" : ""}</dd></div>
-                <div><dt>Policy</dt><dd>{endpoint.approvalRequired ? "operator approval" : `priority ${endpoint.priority}`}</dd></div>
-                <div><dt>Tasks</dt><dd>{endpoint.activeTasks} active · {endpoint.totalTasks} total</dd></div>
-                <div><dt>Token</dt><dd>••••••{endpoint.tokenSuffix} · {shortDate(endpoint.tokenRotatedAt)}</dd></div>
+                <div>
+                  <dt>Агент</dt>
+                  <dd>{endpoint.agentName}</dd>
+                </div>
+                <div>
+                  <dt>На входе</dt>
+                  <dd>{endpoint.inputModes.join(" · ")}</dd>
+                </div>
+                <div>
+                  <dt>На выходе</dt>
+                  <dd>{endpoint.outputModes.join(" · ")}</dd>
+                </div>
+                <div>
+                  <dt>Возможности</dt>
+                  <dd>
+                    {endpoint.streamingEnabled ? "SSE" : "poll"}
+                    {endpoint.pushNotificationsEnabled ? " · push" : ""}
+                    {endpoint.fileArtifactsEnabled ? " · файлы" : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Правила</dt>
+                  <dd>{endpoint.approvalRequired ? "Согласование" : `Приоритет ${endpoint.priority}`}</dd>
+                </div>
+                <div>
+                  <dt>Задачи</dt>
+                  <dd>
+                    {endpoint.activeTasks} в работе · всего {endpoint.totalTasks}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Токен</dt>
+                  <dd>
+                    ••••••{endpoint.tokenSuffix} · {shortDate(endpoint.tokenRotatedAt)}
+                  </dd>
+                </div>
               </dl>
               <p className="a2a-endpoint__notice">
                 <Icon name="shield" size={15}/>{endpoint.pushNotificationsEnabled
@@ -661,8 +798,23 @@ function A2ARegistry({
               </p>
               <footer>
                 <code title={endpoint.interfaceUrl}>{endpoint.interfaceUrl}</code>
-                <span>max {endpoint.maxInputCharacters.toLocaleString("ru-RU")} chars · {endpoint.maxActiveTasks} tasks{endpoint.fileArtifactsEnabled ? ` · ${endpoint.maxFiles}×${Math.round(endpoint.maxFileBytes / 1_000)} KB` : ""}</span>
-                {canDesign ? <button type="button" disabled={busyKey === `rotate:${endpoint.id}`} onClick={() => void rotate(endpoint)}><Icon name="repeat" size={13} />Rotate token</button> : null}
+                <span>
+                  До {endpoint.maxInputCharacters.toLocaleString("ru-RU")} знаков · одновременно задач до{" "}
+                  {endpoint.maxActiveTasks}
+                  {endpoint.fileArtifactsEnabled
+                    ? ` · ${endpoint.maxFiles}×${Math.round(endpoint.maxFileBytes / 1_000)} KB`
+                    : ""}
+                </span>
+                {canDesign ? (
+                  <button
+                    type="button"
+                    disabled={busyKey === `rotate:${endpoint.id}`}
+                    onClick={() => void rotate(endpoint)}
+                  >
+                    <Icon name="repeat" size={13} />
+                    Заменить токен
+                  </button>
+                ) : null}
               </footer>
             </article>
           ))}
@@ -732,41 +884,404 @@ function A2ARegistry({
         </div> : <p className="a2a-tasks__empty">В этом проекте пока нет исходящих вызовов.</p>}
       </section>
 
-      {editor ? <ModalLayer className="eval-modal" labelledBy="a2a-editor-title" onClose={() => setEditor(null)}>
-        <div className="eval-modal__surface a2a-editor">
-          <header><div><h2 id="a2a-editor-title">{editor.endpointId ? "Настройка A2A endpoint" : "Новый A2A endpoint"}</h2><p>Один агент, фиксированный boundary и project-scoped token</p></div><button className="icon-button" type="button" aria-label="Закрыть" onClick={() => setEditor(null)}><Icon name="close" /></button></header>
-          <form className="eval-form" onSubmit={save}>
-            <div className="eval-form__grid">
-              <label className="field"><span>Агент</span><select required disabled={Boolean(editor.endpointId)} value={editor.form.agentId} onChange={(event) => { const agent = agents.find((item) => item.id === event.target.value); setEditor({ ...editor, form: { ...editor.form, agentId: event.target.value, name: agent?.name ?? editor.form.name, description: agent?.role ?? editor.form.description, skillName: agent?.name ?? editor.form.skillName, skillDescription: agent?.role ?? editor.form.skillDescription } }); }}>{agents.map((agent) => <option value={agent.id} key={agent.id}>{agent.name} · {agent.runtime}</option>)}</select></label>
-              <label className="field"><span>Endpoint version</span><input required maxLength={64} pattern="[0-9]+\.[0-9]+\.[0-9]+.*" value={editor.form.version} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, version: event.target.value } })} /></label>
-            </div>
-            <label className="field"><span>Название</span><input required maxLength={120} autoFocus value={editor.form.name} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, name: event.target.value } })} /></label>
-            <label className="field"><span>Публичное описание</span><textarea required maxLength={2_000} rows={3} value={editor.form.description} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, description: event.target.value } })} /></label>
-            <section className="eval-form-section"><header><div><strong>Agent skill</strong><small>Видно внешнему A2A client в Agent Card</small></div></header>
-              <div className="eval-form__grid"><label className="field"><span>Skill name</span><input required maxLength={120} value={editor.form.skillName} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, skillName: event.target.value } })} /></label><label className="field"><span>Skill ID</span><input maxLength={64} pattern="[a-z0-9][a-z0-9._-]*" placeholder="создастся автоматически" value={editor.form.skillId} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, skillId: event.target.value.toLowerCase() } })} /></label></div>
-              <label className="field"><span>Skill description</span><textarea required maxLength={2_000} rows={2} value={editor.form.skillDescription} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, skillDescription: event.target.value } })} /></label>
-              <label className="field"><span>Tags через запятую</span><input required maxLength={600} value={editor.form.tags} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, tags: event.target.value } })} /></label>
-              <label className="field"><span>Examples, по одному на строку</span><textarea maxLength={4_000} rows={3} value={editor.form.examples} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, examples: event.target.value } })} /></label>
-            </section>
-            <section className="eval-form-section"><header><div><strong>Boundary</strong><small>Разрешённые inline payloads, bounded files и локальные knowledge snapshots</small></div></header>
-              <div className="a2a-checks"><label><input type="checkbox" checked={editor.form.inputModes.includes("text/plain")} onChange={(event) => updateMode("text/plain", event.target.checked)} /><span><strong>text/plain</strong><small>Обычный текст</small></span></label><label><input type="checkbox" checked={editor.form.inputModes.includes("application/json")} onChange={(event) => updateMode("application/json", event.target.checked)} /><span><strong>application/json</strong><small>Inline data part</small></span></label></div>
-              <div className="eval-form__grid"><label className="field"><span>File input MIME через запятую</span><input disabled={!editor.form.fileArtifactsEnabled} placeholder="image/png, application/pdf" value={editor.form.fileInputModes} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, fileInputModes: event.target.value } })} /></label><label className="field"><span>File output MIME через запятую</span><input disabled={!editor.form.fileArtifactsEnabled} placeholder="image/png, application/pdf" value={editor.form.fileOutputModes} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, fileOutputModes: event.target.value } })} /></label></div>
-              <div className="a2a-collections"><span>Knowledge collections</span>{collections.length ? collections.map((collection) => <label key={collection.id}><input type="checkbox" checked={editor.form.knowledgeCollectionIds.includes(collection.id)} onChange={(event) => updateCollection(collection.id, event.target.checked)} /><span><strong>{collection.name}</strong><small>{collection.readyDocuments}/{collection.documentCount} docs ready</small></span></label>) : <small>Коллекций в проекте нет</small>}</div>
-            </section>
-            <div className="a2a-policy-grid"><label className="field"><span>Priority</span><input type="number" min={0} max={100} value={editor.form.priority} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, priority: Number(event.target.value) } })} /></label><label className="field"><span>Max input chars</span><input type="number" min={1_000} max={100_000} value={editor.form.maxInputCharacters} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxInputCharacters: Number(event.target.value) } })} /></label><label className="field"><span>Max active tasks</span><input type="number" min={1} max={100} value={editor.form.maxActiveTasks} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxActiveTasks: Number(event.target.value) } })} /></label><label className="field"><span>Max file bytes</span><input type="number" min={1_024} max={2_000_000} disabled={!editor.form.fileArtifactsEnabled} value={editor.form.maxFileBytes} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxFileBytes: Number(event.target.value) } })} /></label><label className="field"><span>Max files</span><input type="number" min={1} max={8} disabled={!editor.form.fileArtifactsEnabled} value={editor.form.maxFiles} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, maxFiles: Number(event.target.value) } })} /></label></div>
-            <div className="a2a-checks">
-              <label><input type="checkbox" checked={editor.form.streamingEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, streamingEnabled: event.target.checked } })} /><span><strong>SSE streaming</strong><small>message:stream и task subscribe</small></span></label>
-              <label><input type="checkbox" checked={editor.form.pushNotificationsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, pushNotificationsEnabled: event.target.checked } })} /><span><strong>Уведомления о статусе</strong>
-                <small>{pushEditorHelp(snapshot,pushAccess.enabled)}</small></span></label>
-              <label><input type="checkbox" checked={editor.form.fileArtifactsEnabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, fileArtifactsEnabled: event.target.checked } })} /><span><strong>Inline file artifacts</strong><small>Raw base64; URL parts запрещены</small></span></label>
-              <label><input type="checkbox" checked={editor.form.approvalRequired} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, approvalRequired: event.target.checked } })} /><span><strong>Operator approval</strong><small>Task вернётся как AUTH_REQUIRED</small></span></label>
-              <label><input type="checkbox" checked={editor.form.enabled} onChange={(event) => setEditor({ ...editor, form: { ...editor.form, enabled: event.target.checked } })} /><span><strong>Endpoint enabled</strong><small>{snapshot?.ingress === "active" ? "Публиковать карточку и принимать задачи" : "Приём задач недоступен. Настройка сохранится."}</small></span></label>
-            </div>
-            {error ? <p className="form-error" role="alert">{error}</p> : null}
-            <div className="dialog-actions"><button className="button button--secondary" type="button" onClick={() => setEditor(null)}>Отмена</button><button className="button button--primary" type="submit" disabled={busyKey === "save" || !editor.form.agentId}>{busyKey === "save" ? "Сохраняем…" : editor.endpointId ? "Сохранить" : "Создать и выдать token"}</button></div>
-          </form>
-        </div>
-      </ModalLayer> : null}
+      {editor && canDesign ? (
+        <ModalLayer className="eval-modal" labelledBy="a2a-editor-title" onClose={closeEditor}>
+          <div className="eval-modal__surface a2a-editor">
+            <header>
+              <div>
+                <h2 id="a2a-editor-title">
+                  {editor.endpointId ? "Настройки входящих задач" : "Приём задач для своего агента"}
+                </h2>
+                <p>Проверьте публичные сведения. Токен доступа будет показан только один раз.</p>
+              </div>
+              <button className="icon-button" type="button" aria-label="Закрыть" onClick={closeEditor}>
+                <Icon name="close" />
+              </button>
+            </header>
+            <form
+              className="eval-form"
+              onSubmit={save}
+              onInvalid={(event) => {
+                const group = (event.target as HTMLElement).closest("details");
+                if (group) group.open = true;
+              }}
+            >
+              <div className="eval-form__grid">
+                <label className="field">
+                  <span>Агент</span>
+                  <select
+                    required
+                    disabled={Boolean(editor.endpointId)}
+                    value={editor.form.agentId}
+                    onChange={(event) => selectAgent(event.target.value)}
+                  >
+                    {formAgents.map((agent) => (
+                      <option value={agent.id} key={agent.id}>
+                        {agent.name} · {agent.runtime === "single" ? "Один агент" : "LangGraph"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>Версия подключения</span>
+                  <input
+                    required
+                    maxLength={64}
+                    pattern="[0-9]+\.[0-9]+\.[0-9]+.*"
+                    value={editor.form.version}
+                    onChange={(event) =>
+                      setEditor({ ...editor, form: { ...editor.form, version: event.target.value } })
+                    }
+                  />
+                </label>
+              </div>
+              <label className="field">
+                <span>Название</span>
+                <input
+                  required
+                  maxLength={120}
+                  data-autofocus
+                  value={editor.form.name}
+                  onChange={(event) => setEditor({ ...editor, form: { ...editor.form, name: event.target.value } })}
+                />
+              </label>
+              <label className="field">
+                <span>Публичное описание</span>
+                <textarea
+                  required
+                  maxLength={2_000}
+                  rows={3}
+                  value={editor.form.description}
+                  onChange={(event) =>
+                    setEditor({ ...editor, form: { ...editor.form, description: event.target.value } })
+                  }
+                />
+              </label>
+              <div className="a2a-checks">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={editor.form.enabled}
+                    onChange={(event) =>
+                      setEditor({ ...editor, form: { ...editor.form, enabled: event.target.checked } })
+                    }
+                  />
+                  <span>
+                    <strong>Включить подключение</strong>
+                    <small>{snapshot?.ingress === "active" ? "Публиковать карточку и принимать задачи" : "Приём задач недоступен. Настройка сохранится."}</small>
+                  </span>
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={editor.form.approvalRequired}
+                    onChange={(event) =>
+                      setEditor({ ...editor, form: { ...editor.form, approvalRequired: event.target.checked } })
+                    }
+                  />
+                  <span>
+                    <strong>Согласование с оператором</strong>
+                    <small>Задача будет ждать разрешения</small>
+                  </span>
+                </label>
+              </div>
+              <details className="eval-form-section a2a-advanced">
+                <summary>Публичная карточка и примеры</summary>
+                <p>Внешним клиентам доступны название, описание и примеры навыка.</p>
+                <div className="eval-form__grid">
+                  <label className="field">
+                    <span>Название навыка</span>
+                    <input
+                      required
+                      maxLength={120}
+                      value={editor.form.skillName}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, skillName: event.target.value } })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Идентификатор навыка</span>
+                    <input
+                      maxLength={64}
+                      pattern="[a-z0-9][a-z0-9._-]*"
+                      placeholder="создастся автоматически"
+                      value={editor.form.skillId}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, skillId: event.target.value.toLowerCase() } })
+                      }
+                    />
+                  </label>
+                </div>
+                <label className="field">
+                  <span>Описание навыка</span>
+                  <textarea
+                    required
+                    maxLength={2_000}
+                    rows={2}
+                    value={editor.form.skillDescription}
+                    onChange={(event) =>
+                      setEditor({ ...editor, form: { ...editor.form, skillDescription: event.target.value } })
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>Метки через запятую</span>
+                  <input
+                    required
+                    maxLength={600}
+                    value={editor.form.tags}
+                    onChange={(event) => setEditor({ ...editor, form: { ...editor.form, tags: event.target.value } })}
+                  />
+                </label>
+                <label className="field">
+                  <span>Примеры по одному на строку</span>
+                  <textarea
+                    maxLength={4_000}
+                    rows={3}
+                    value={editor.form.examples}
+                    onChange={(event) =>
+                      setEditor({ ...editor, form: { ...editor.form, examples: event.target.value } })
+                    }
+                  />
+                </label>
+              </details>
+              <details
+                className="eval-form-section a2a-advanced"
+                open={
+                  !!editor.endpointId ||
+                  editor.form.knowledgeCollectionIds.length > 0 ||
+                  editor.form.fileArtifactsEnabled
+                }
+              >
+                <summary>
+                  Данные, файлы и уведомления
+                  {editor.form.knowledgeCollectionIds.length
+                    ? ` · коллекций ${editor.form.knowledgeCollectionIds.length}`
+                    : ""}
+                </summary>
+                <div className="a2a-checks">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={editor.form.streamingEnabled}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, streamingEnabled: event.target.checked } })
+                      }
+                    />
+                    <span>
+                      <strong>Потоковая передача SSE</strong>
+                      <small>Подписка на ответы и события задач</small>
+                    </span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={editor.form.pushNotificationsEnabled}
+                      onChange={(event) =>
+                        setEditor({
+                          ...editor,
+                          form: { ...editor.form, pushNotificationsEnabled: event.target.checked },
+                        })
+                      }
+                    />
+                    <span>
+                      <strong>Push-уведомления</strong>
+                      <small>{pushEditorHelp(snapshot,pushAccess.enabled)}</small>
+                    </span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={editor.form.fileArtifactsEnabled}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, fileArtifactsEnabled: event.target.checked } })
+                      }
+                    />
+                    <span>
+                      <strong>Вложения</strong>
+                      <small>Данные base64, без внешних ссылок</small>
+                    </span>
+                  </label>
+                </div>
+                <div className="a2a-checks">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={editor.form.inputModes.includes("text/plain")}
+                      onChange={(event) => updateMode("text/plain", event.target.checked)}
+                    />
+                    <span>
+                      <strong>text/plain</strong>
+                      <small>Обычный текст</small>
+                    </span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={editor.form.inputModes.includes("application/json")}
+                      onChange={(event) => updateMode("application/json", event.target.checked)}
+                    />
+                    <span>
+                      <strong>application/json</strong>
+                      <small>Встроенные данные</small>
+                    </span>
+                  </label>
+                </div>
+                {editor.form.fileArtifactsEnabled && (
+                  <div className="eval-form__grid">
+                    <label className="field">
+                      <span>Входные форматы MIME через запятую</span>
+                      <input
+                        disabled={!editor.form.fileArtifactsEnabled}
+                        placeholder="image/png, application/pdf"
+                        value={editor.form.fileInputModes}
+                        onChange={(event) =>
+                          setEditor({ ...editor, form: { ...editor.form, fileInputModes: event.target.value } })
+                        }
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Выходные форматы MIME через запятую</span>
+                      <input
+                        disabled={!editor.form.fileArtifactsEnabled}
+                        placeholder="image/png, application/pdf"
+                        value={editor.form.fileOutputModes}
+                        onChange={(event) =>
+                          setEditor({ ...editor, form: { ...editor.form, fileOutputModes: event.target.value } })
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+                <div className="a2a-collections">
+                  <span>Коллекции знаний</span>
+                  {collections.length ? (
+                    collections.map((collection) => (
+                      <label key={collection.id}>
+                        <input
+                          type="checkbox"
+                          checked={editor.form.knowledgeCollectionIds.includes(collection.id)}
+                          onChange={(event) => updateCollection(collection.id, event.target.checked)}
+                        />
+                        <span>
+                          <strong>{collection.name}</strong>
+                          <small>
+                            {collection.readyDocuments}/{collection.documentCount} документов готовы
+                          </small>
+                        </span>
+                      </label>
+                    ))
+                  ) : (
+                    <small>Коллекций в проекте нет</small>
+                  )}
+                </div>
+              </details>
+              <details className="eval-form-section a2a-advanced">
+                <summary>Приоритет и лимиты</summary>
+                <div className="a2a-policy-grid">
+                  <label className="field">
+                    <span>Приоритет</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={editor.form.priority}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, priority: Number(event.target.value) } })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Лимит символов</span>
+                    <input
+                      type="number"
+                      min={1_000}
+                      max={100_000}
+                      value={editor.form.maxInputCharacters}
+                      onChange={(event) =>
+                        setEditor({
+                          ...editor,
+                          form: { ...editor.form, maxInputCharacters: Number(event.target.value) },
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Лимит активных задач</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={editor.form.maxActiveTasks}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, maxActiveTasks: Number(event.target.value) } })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Размер файла, байт</span>
+                    <input
+                      type="number"
+                      min={1_024}
+                      max={2_000_000}
+                      disabled={!editor.form.fileArtifactsEnabled}
+                      value={editor.form.maxFileBytes}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, maxFileBytes: Number(event.target.value) } })
+                      }
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Лимит файлов</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={8}
+                      disabled={!editor.form.fileArtifactsEnabled}
+                      value={editor.form.maxFiles}
+                      onChange={(event) =>
+                        setEditor({ ...editor, form: { ...editor.form, maxFiles: Number(event.target.value) } })
+                      }
+                    />
+                  </label>
+                </div>
+              </details>
+              {agentTaken && (
+                <p className="form-error" role="alert">
+                  Для этого агента уже создано подключение. Выберите другого агента.
+                </p>
+              )}
+              {skillTaken && (
+                <p className="form-error" role="alert">
+                  Идентификатор навыка уже занят. Измените его в публичной карточке или очистите поле для
+                  автоматического выбора.
+                </p>
+              )}
+              {!snapshot?.enabled && (
+                <p className="a2a-form-note">Настройки сохранятся. Приём внешних задач пока выключен.</p>
+              )}
+              {error ? (
+                <p className="form-error" role="alert">
+                  {error}
+                </p>
+              ) : null}
+              <div className="dialog-actions">
+                <button className="button button--secondary" type="button" onClick={closeEditor}>
+                  Отмена
+                </button>
+                <button
+                  className="button button--primary"
+                  type="submit"
+                  disabled={busyKey === "save" || agentTaken || skillTaken || !editor.form.agentId}
+                >
+                  {busyKey === "save" ? "Сохраняем…" : editor.endpointId ? "Сохранить" : "Создать и выдать токен"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </ModalLayer>
+      ) : null}
 
       {remoteEditor && canDesign ? <ModalLayer className="eval-modal" labelledBy="a2a-remote-editor-title" onClose={closeRegistration}>
         <div className="eval-modal__surface a2a-editor a2a-remote-editor">
@@ -809,9 +1324,43 @@ function A2ARegistry({
         onRecorded={() => { void load(); void onChanged().catch(() => {}); }}
       />}
 
-      {secret ? <ModalLayer className="eval-modal" labelledBy="a2a-secret-title" onClose={() => setSecret(null)}>
-        <div className="eval-modal__surface a2a-secret"><header><div><h2 id="a2a-secret-title">Сохраните bearer token</h2><p>После закрытия АГАТ больше не покажет его целиком</p></div><Icon name="shield" size={23} /></header><div><p>Передайте token только доверенному A2A client по защищённому каналу. В базе хранится SHA-256 hash.</p><textarea readOnly rows={3} value={secret.accessToken} aria-label="Новый A2A bearer token" /><button className="button button--primary" type="button" onClick={() => void copyValue("secret", secret.accessToken)}><Icon name={copied === "secret" ? "check" : "publish"} size={16} />{copied === "secret" ? "Token скопирован" : "Скопировать token"}</button></div><footer><button className="button button--secondary" type="button" onClick={() => setSecret(null)}>Я сохранил token</button></footer></div>
-      </ModalLayer> : null}
+      {secret ? (
+        <ModalLayer className="eval-modal" labelledBy="a2a-secret-title" onClose={() => setSecret(null)}>
+          <div className="eval-modal__surface a2a-secret">
+            <header>
+              <div>
+                <h2 id="a2a-secret-title">Сохраните токен доступа</h2>
+                <p>После закрытия АГАТ больше не покажет его целиком</p>
+              </div>
+              <Icon name="shield" size={23} />
+            </header>
+            <div>
+              <p>Передавайте токен только доверенному клиенту A2A по защищённому каналу.</p>
+              {error && <p role="alert">{error}</p>}
+              <textarea
+                readOnly
+                onFocus={(event) => event.currentTarget.select()}
+                rows={3}
+                value={secret.accessToken}
+                aria-label="Новый токен A2A"
+              />
+              <button
+                className="button button--primary"
+                type="button"
+                onClick={() => void copyValue("secret", secret.accessToken)}
+              >
+                <Icon name={copied === "secret" ? "check" : "publish"} size={16} />
+                {copied === "secret" ? "Токен скопирован" : "Скопировать токен"}
+              </button>
+            </div>
+            <footer>
+              <button className="button button--secondary" type="button" onClick={() => setSecret(null)}>
+                Токен сохранён
+              </button>
+            </footer>
+          </div>
+        </ModalLayer>
+      ) : null}
     </main>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   AgatEvent,
@@ -58,7 +58,7 @@ interface ProcessInspectorProps {
   currentProcessId: string | null;
   processNodes: ProcessGraphNode[];
   processEdges?: ProcessGraphEdge[];
-  onConnectBranch?: (nodeId: string, branch: ProcessBranch, targetId: string) => void;
+  onConnectBranch?: (nodeId: string, branch: ProcessBranch, targetId: string, connected?: boolean) => void;
   execution: ProcessNodeExecutionDetails | null;
   executionLoading: boolean;
   defaultInput: string;
@@ -120,7 +120,7 @@ function ParametersTab({
   currentProcessId: string | null;
   processNodes: ProcessGraphNode[];
   processEdges?: ProcessGraphEdge[];
-  onConnectBranch?: (nodeId: string, branch: ProcessBranch, targetId: string) => void;
+  onConnectBranch?: (nodeId: string, branch: ProcessBranch, targetId: string, connected?: boolean) => void;
   onManageCredentials?: () => void;
   onChange: (node: ProcessGraphNode) => void;
 }) {
@@ -133,6 +133,9 @@ function ParametersTab({
   const assignedAgent = agents.find((agent) => agent.id === node.config.agentId);
   const protectedStart = node.type === "start" && (processNodes.some(item => item.type === "data_classification")
     || processes.find(item => item.id === currentProcessId)?.draftGraph.dataPolicy === "sensitive-v1");
+  const destinations = processNodes.filter((candidate) => candidate.id !== node.id && candidate.type !== "start");
+  const nextBranches: ProcessBranch[] = node.type === "condition" ? ["true", "false"]
+    : node.type === "end" || node.type === "loop" || node.type === "parallel_fork" ? [] : ["default"];
 
   function updateConfig(config: ProcessGraphNode["config"]) {
     onChange({ ...node, config });
@@ -460,12 +463,12 @@ function ParametersTab({
       ) : null}
 
       {node.type === "parallel_fork" ? (
-        <div className="process-loop-warning"><Icon name="network" size={18} /><span>Соедините fork минимум с двумя ветками default.</span></div>
+        <div className="process-loop-warning"><Icon name="network" size={18} /><span>Выберите минимум две ветки для одновременного выполнения.</span></div>
       ) : null}
 
       {node.type === "parallel_join" ? (
         <label className="field">
-          <span>Парный fork gateway</span>
+          <span>Начало параллельных веток</span>
           <select value={node.config.forkId ?? ""} onChange={(event) => updateConfig({ ...node.config, forkId: event.target.value })}>
             <option value="" disabled>Выберите начало веток</option>
             {processNodes.filter((candidate) => candidate.type === "parallel_fork").map((candidate) => (
@@ -509,13 +512,36 @@ function ParametersTab({
             </select>
           </label>
           <label className="field">
-            <span>Вход subprocess</span>
+            <span>Входные данные вложенного процесса</span>
             <textarea rows={6} value={node.config.subprocessInputTemplate ?? "{{ lastOutput }}"} maxLength={100_000} onChange={(event) => updateConfig({ ...node.config, subprocessInputTemplate: event.target.value })} />
           </label>
           {node.config.subprocessVersion ? <div className="process-loop-warning"><Icon name="shield" size={18} /><span>При публикации закреплена версия v{node.config.subprocessVersion}.</span></div> : null}
           <ExpressionHelp />
         </>
       ) : null}
+      {onConnectBranch && node.type === "parallel_fork" && <fieldset className="process-links">
+        <legend>Начальные шаги веток</legend>
+        {destinations.map((candidate) => (
+          <label className="approval-toggle" key={candidate.id}>
+            <input type="checkbox"
+              checked={processEdges.some((edge) => edge.source === node.id && edge.target === candidate.id)}
+              onChange={(event) => onConnectBranch(node.id, "default", candidate.id, event.target.checked)} />
+            <span>{candidate.name}</span>
+          </label>
+        ))}
+      </fieldset>}
+      {onConnectBranch && nextBranches.length > 0 && <div className="process-links">
+        {nextBranches.map((branch) => (
+          <label key={branch} className="field">
+            <span>{branch === "default" ? "Следующий шаг" : branch === "true" ? "Если да" : "Если нет"}</span>
+            <select value={processEdges.find((edge) => edge.source === node.id && edge.branch === branch)?.target ?? ""}
+              onChange={(event) => onConnectBranch(node.id, branch, event.target.value)}>
+              <option value="">Без перехода</option>
+              {destinations.map((candidate) => <option value={candidate.id} key={candidate.id}>{candidate.name}</option>)}
+            </select>
+          </label>
+        ))}
+      </div>}
     </div>
   );
 }
@@ -632,12 +658,25 @@ export function ProcessInspector({
   onOpenRun,
   onManageCredentials,
 }: ProcessInspectorProps) {
+  const heading = useRef<HTMLHeadingElement>(null);
   const [tab, setTab] = useState<InspectorTab>("parameters");
   const [testInput, setTestInput] = useState(defaultInput);
 
   useEffect(() => {
     setTab("parameters");
     setTestInput(defaultInput);
+    if (!node) return;
+    const opener = document.activeElement;
+    heading.current?.focus({ preventScroll: true });
+    if (heading.current) {
+      const body = heading.current.closest(".process-inspector")?.querySelector(".process-inspector__body");
+      if (body) body.scrollTop = 0;
+    }
+    return () => {
+      if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+      }
+    };
   }, [node?.id]);
 
   useEffect(() => {
@@ -656,10 +695,10 @@ export function ProcessInspector({
   ];
 
   return (
-    <aside className={`process-inspector process-inspector--${node.type}`}>
+    <aside className={`process-inspector process-inspector--${node.type}`} role="region" aria-label="Настройки шага">
       <header>
         <div>
-          <h2>{node.name || "Без названия"}</h2>
+          <h2 ref={heading} tabIndex={-1}>{node.name || "Без названия"}</h2>
           <p>{nodeTypeLabel(node)}</p>
         </div>
         <div className="process-inspector__head-actions">
@@ -748,7 +787,7 @@ export function ProcessInspector({
       </div>
 
       <footer className="process-inspector__footer">
-        <button className="process-delete-step" type="button" disabled={!canDesign} onClick={() => onDelete(node.id)} title="Удалить шаг">
+        <button className="process-delete-step" type="button" aria-label="Удалить шаг" disabled={!canDesign} onClick={() => onDelete(node.id)} title="Удалить шаг">
           <Icon name="trash" size={16} />
         </button>
         <div>

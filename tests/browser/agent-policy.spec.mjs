@@ -23,7 +23,7 @@ test("the project can suspend direct agents independently and preserve local act
     await page.goto(origin+"/#a2a");
     await expect(button(page,"Invoke")).toBeEnabled();
     await expect(button(page,title)).toBeVisible();
-    for (const name of [title,"Outbound peer","Endpoint"]) {
+    for (const name of [title,"Подключить внешнего","Настроить своего"]) {
       expect(await button(page,name).evaluate(node=>{
         const bounds=node.getBoundingClientRect();
         const range=document.createRange();
@@ -34,7 +34,7 @@ test("the project can suspend direct agents independently and preserve local act
       })).toBe(true);
     }
     const top = locator => locator.evaluate(node => node.getBoundingClientRect().top);
-    expect(Math.abs(await top(button(page,"Endpoint")) - await top(button(page,"Outbound peer")))).toBeLessThan(2);
+    expect(Math.abs(await top(button(page,"Настроить своего")) - await top(button(page,"Подключить внешнего")))).toBeLessThan(2);
     const box = await open(page);
     await expect(box).toContainText("Проект default");
     await expect(box).toContainText("Передача разрешена");
@@ -56,7 +56,7 @@ test("the project can suspend direct agents independently and preserve local act
     await page.keyboard.press("Escape");
     await expect(button(page,title)).toBeFocused();
     await expect(button(page,"Invoke")).toBeDisabled();
-    await expect(button(page,"Outbound peer")).toBeDisabled();
+    await expect(button(page,"Подключить внешнего")).toBeDisabled();
     await expect(button(page,"Выключить peer")).toBeEnabled();
     await expect(page.getByText(/В проекте запрещены прямые обращения/)).toBeVisible();
     await page.screenshot({path:info.outputPath("direct-denied.png"),animations:"disabled"});
@@ -66,7 +66,7 @@ test("the project can suspend direct agents independently and preserve local act
     await expect(box).toContainText("Версия 2");
     await page.keyboard.press("Escape");
     await expect(button(page,"Invoke")).toBeEnabled();
-    await expect(button(page,"Outbound peer")).toBeEnabled();
+    await expect(button(page,"Подключить внешнего")).toBeEnabled();
     expect(writes).toEqual([[origin+path,{enabled:false,revision:0}],[origin+path,{enabled:true,revision:1}]]);
     expect(store.modelConnections.transferPolicy("default")).toEqual({enabled:true,configurable:true,revision:0});
     expect(store.listRecentA2AOutboundTasks()).toHaveLength(0);
@@ -95,7 +95,7 @@ test("a stale message form cannot dispatch after a revoke and re-enable between 
   });
 });
 
-for (const action of ["Invoke","Outbound peer"]) test("an open "+action+" form becomes obsolete on refresh",async ({page,request}) => {
+for (const action of ["Invoke","Подключить внешнего"]) test("an open "+action+" form becomes obsolete on refresh",async ({page,request}) => {
   await withRemote(async ({origin}) => {
     await page.clock.install();
     await page.goto(origin+"/#a2a");
@@ -146,7 +146,7 @@ test("a response for another channel or project cannot enable direct operations"
     });
     await page.goto(origin+"/#a2a");
     await expect(page.getByText("Не удалось подтвердить проект A2A")).toBeVisible();
-    await expect(button(page,"Outbound peer")).toBeDisabled();
+    await expect(button(page,"Подключить внешнего")).toBeDisabled();
     await expect(button(page,"Invoke")).toHaveCount(0);
     await expect(button(page,title)).toHaveCount(0);
 
@@ -173,7 +173,7 @@ for (const role of ["admin","operator"]) test("direct permission actions respect
     await page.goto(origin);
     await login(key.token);
     await page.goto(origin+"/#a2a");
-    await expect(page.getByRole("heading",{name:"A2A adapter",exact:true})).toBeVisible();
+    await expect(page.getByRole("heading",{name:"Обмен A2A",exact:true})).toBeVisible();
     if (role==="admin") {
       const box=await open(page);
       await expect(box).toContainText("Доступно только чтение");
@@ -189,7 +189,7 @@ for (const role of ["admin","operator"]) test("direct permission actions respect
 test("the server checks a registration version before contacting the card provider",async ({page,request}) => {
   await withRemote(async ({origin,store}) => {
     await page.goto(origin+"/#a2a");
-    await button(page,"Outbound peer").click();
+    await button(page,"Подключить внешнего").click();
     const dialog=page.getByRole("dialog");
     await dialog.getByPlaceholder(/peer.example/).first().fill("https://card.invalid/test");
     await change(request,origin,false,0);
@@ -216,7 +216,7 @@ test("a delayed registration stays with its dialog and a lost result cannot be r
       await route.fulfill({status:201,json:{id:"unconfirmed",projectId:"other"}});
     });
     await page.goto(origin+"/#a2a");
-    await button(page,"Outbound peer").click();
+    await button(page,"Подключить внешнего").click();
     const box=page.getByRole("dialog");
     const field=box.getByPlaceholder(/peer.example/).first();
     await field.fill("https://card.invalid/test");
@@ -237,7 +237,7 @@ test("a delayed registration stays with its dialog and a lost result cannot be r
     await expect(button(box,"Отмена")).toBeFocused();
     await expect(button(box,"Discover и сохранить")).toBeDisabled();
     await button(box,"Отмена").click();
-    await button(page,"Outbound peer").click();
+    await button(page,"Подключить внешнего").click();
     await expect(field).toHaveValue("");
     expect(attempts).toBe(1);
   });

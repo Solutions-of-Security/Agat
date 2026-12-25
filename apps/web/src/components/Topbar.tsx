@@ -1,73 +1,102 @@
+import { workspaceCapabilities } from "../navigation";
+import { useEffect, useRef } from "react";
+import type { Command } from "../workspaceSearch";
+import { WorkspaceSearch } from "./WorkspaceSearch";
 import { getRoleLabel } from "../navigation";
 import type { AppNotification } from "../notifications";
-import type { AuthUser, ProjectSummary } from "../types";
+import type { AuthUser, Overview, ProjectSummary } from "../types";
 import { Brand } from "./Brand";
 import { Icon } from "./Icon";
 import { NotificationCenter } from "./NotificationCenter";
 
-export type PrimaryAction = "run" | "agent" | "process" | "mcp" | "a2a" | null;
-
 interface TopbarProps {
   notifications: AppNotification[];
-  primaryAction: PrimaryAction;
-  onPrimary: () => void;
+  overview: Overview;
+  onCommand: (command: Command) => void;
   onNotification: (notification: AppNotification) => void;
   onApprovals: () => void;
   user: AuthUser | null;
   projects: ProjectSummary[];
   activeProjectId: string;
+  busy: boolean;
   onProjectChange: (projectId: string) => void;
   onCreateProject: () => void;
   onLogout: () => void;
   onManageAccess?: () => void;
 }
 
-const actionCopy: Record<Exclude<PrimaryAction, null>, string> = {
-  run: "Новый запуск",
-  agent: "Новый агент",
-  process: "Новый процесс",
-  mcp: "MCP-сервер",
-  a2a: "A2A endpoint",
-};
-
 export function Topbar({
   notifications,
-  primaryAction,
-  onPrimary,
+  overview,
+  onCommand,
   onNotification,
   onApprovals,
   user,
   projects,
   activeProjectId,
+  busy,
   onProjectChange,
   onCreateProject,
   onLogout,
   onManageAccess,
 }: TopbarProps) {
-  const canCreateProject = Boolean(user?.roles.includes("admin") && (user.authenticationMode !== "local" || user.globalProjectAccess && user.scopes?.includes("admin")));
+  const access = workspaceCapabilities(user);
+  const canCreateProject = access.canManageGlobal;
+  const profile = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    function closeOutside(event: Event) {
+      if (profile.current?.open && !profile.current.contains(event.target as Node)) profile.current.open = false;
+    }
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("focusin", closeOutside);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("focusin", closeOutside);
+    };
+  }, []);
   const initials = (user?.username || "A").slice(0, 1).toLocaleUpperCase("ru");
 
   return (
     <header className="topbar">
-      <div className="topbar__mobile-brand"><Brand /></div>
-      <div className="topbar__project">
-        <Icon name="layers" size={17} />
-        <select aria-label="Активный проект" value={activeProjectId} onChange={(event) => onProjectChange(event.target.value)}>
-          {projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
-        </select>
-        {canCreateProject ? (
-          <button className="icon-button" type="button" aria-label="Создать проект" title="Создать проект" onClick={onCreateProject}>
-            <Icon name="plus" size={16} />
-          </button>
-        ) : null}
+      <div className="topbar__mobile-brand">
+        <Brand />
       </div>
-
-      {primaryAction ? (
-        <button className="button button--primary topbar__create" type="button" onClick={onPrimary}>
-          <Icon name={primaryAction === "run" ? "play" : "plus"} size={17} />
-          {actionCopy[primaryAction]}
+      <div className="topbar__project">
+        <Icon name="layers" size={19} />
+        <select
+          aria-label="Активный проект"
+          disabled={busy}
+          value={activeProjectId}
+          onChange={(event) => onProjectChange(event.target.value)}
+        >
+          {projects.map((project) => (
+            <option value={project.id} key={project.id}>
+              {project.name}
+            </option>
+          ))}
+        </select>
+        <Icon name="down" size={17} />
+      </div>
+      {canCreateProject ? (
+        <button
+          className="icon-button project-add"
+          type="button"
+          aria-label="Создать проект"
+          disabled={busy}
+          title="Создать проект"
+          onClick={onCreateProject}
+        >
+          <Icon name="plus" size={16} />
         </button>
-      ) : <span className="topbar__spacer" />}
+      ) : null}
+      <WorkspaceSearch
+        overview={overview}
+        otherProjects={busy ? [] : projects.filter((p) => p.id !== activeProjectId)}
+        roles={user?.roles ?? []}
+        access={access}
+        onChoose={onCommand}
+        key={activeProjectId}
+      />
 
       <div className="topbar__tools" aria-label="Служебные действия">
         <NotificationCenter
@@ -77,9 +106,20 @@ export function Topbar({
           onOpenApprovals={onApprovals}
           key={activeProjectId}
         />
-        <details className="profile-menu">
+        <details
+          className="profile-menu"
+          ref={profile}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.currentTarget.open = false;
+              profile.current?.querySelector("summary")?.focus();
+            }
+          }}
+        >
           <summary aria-label="Открыть меню профиля">
-            <span className="avatar" aria-hidden="true">{initials}</span>
+            <span className="avatar" aria-hidden="true">
+              {initials}
+            </span>
             <Icon name="down" size={15} />
           </summary>
           <div className="profile-menu__popover">
@@ -88,9 +128,27 @@ export function Topbar({
               <span>{user?.email ?? getRoleLabel(user?.roles ?? [])}</span>
               {user?.email ? <small>{getRoleLabel(user.roles)}</small> : null}
             </div>
-            {onManageAccess ? <button type="button" onClick={onManageAccess}><Icon name="shield" size={17} />Пользователи и доступ</button> : null}
+            {canCreateProject ? (
+              <button
+                type="button"
+                className="profile-menu__project"
+                disabled={busy}
+                onClick={() => {
+                  if (profile.current) profile.current.open = false;
+                  onCreateProject();
+                }}
+              >
+                <Icon name="plus" size={17} />
+                Создать проект
+              </button>
+            ) : null}
+            {onManageAccess && <button type="button" onClick={() => {
+              if (profile.current) profile.current.open = false;
+              onManageAccess();
+            }}><Icon name="shield" size={17} />Пользователи и доступ</button>}
             <button type="button" onClick={onLogout}>
-              <Icon name="back" size={17} />Выйти
+              <Icon name="back" size={17} />
+              Выйти
             </button>
           </div>
         </details>

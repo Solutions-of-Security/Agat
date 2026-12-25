@@ -1,3 +1,4 @@
+import { matchesSearch, searchTerms } from "../searchText";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
 import type {
@@ -11,6 +12,7 @@ import { ModelPermissionButton } from "./ModelTransferPermission";
 import { ModelConnectionsPanel } from "./ModelConnectionsPanel";
 import { ModelDataPolicies } from "./ModelDataPolicies";
 import { Icon } from "./Icon";
+import { InventoryFilters } from "./InventoryFilters";
 import { useRecoveryTarget, useRecoveryFocus } from "../hooks/useRecoveryTarget";
 
 interface ModelProfileLocation {
@@ -50,10 +52,18 @@ interface ModelsPageProps {
   onSavePolicy: (policy: ModelRouterPolicy) => Promise<void>;
 }
 
+const strategyNames = {
+  balanced: "Баланс",
+  performance: "Скорость",
+  efficiency: "Экономия ресурсов",
+} as const;
+
+type ModelStatus = "all" | "online" | "offline";
+
 const strategyCopy = {
-  balanced: "Минимальная модель после SLA-фильтров",
-  performance: "Максимальный наблюдаемый throughput",
-  efficiency: "Минимальная энергия и footprint",
+  balanced: "Самая компактная модель, которая проходит фильтры",
+  performance: "Максимальная измеренная скорость",
+  efficiency: "Минимальное потребление энергии и памяти",
 } as const;
 
 function maxKnown(values: Array<number | undefined>): number | null {
@@ -74,14 +84,14 @@ function compactNumber(value: number | null, suffix = ""): string {
 function ModelRouterPolicyCard({
   value,
   stats,
-  canEdit,
   busy,
+  canEdit,
   onSave,
 }: {
   value: ModelRouterPolicy;
   stats: Omit<ModelsPageProps["modelRouter"], "policy">;
-  canEdit: boolean;
   busy: boolean;
+  canEdit: boolean;
   onSave: (policy: ModelRouterPolicy) => Promise<void>;
 }) {
   const [draft, setDraft] = useState(value);
@@ -99,77 +109,78 @@ function ModelRouterPolicyCard({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!canEdit) return;
+    if (!canEdit || busy || !dirty) return;
     setError(null);
     try {
       await onSave(draft);
       setDirty(false);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить policy");
+      setError(requestError instanceof Error ? requestError.message : "Не удалось сохранить правила");
     }
   }
 
   return (
     <form className="model-router-card" onSubmit={(event) => void submit(event)}>
-      <fieldset className="model-router-controls" disabled={!canEdit} aria-label="Настройки выбора модели">
       <div className="model-router-card__head">
         <span className="model-router-card__icon"><Icon name="layers" size={20} /></span>
         <div>
-          <h2>Model Router</h2>
-          <p>{strategyCopy[draft.strategy]}. Решение и сигналы сохраняются в trace каждого stage.</p>
+          <h2>Правила выбора модели</h2>
+          <p>{strategyCopy[draft.strategy]}. Причины выбора доступны в деталях каждого этапа.</p>
         </div>
         <label className="router-switch">
-          <input
+          <input disabled={!canEdit || busy}
             type="checkbox"
             checked={draft.enabled}
             onChange={(event) => update("enabled", event.target.checked)}
           />
-          <span>{draft.enabled ? "Активен" : "Выключен"}</span>
+          <span>{draft.enabled ? "Включены" : "Выключены"}</span>
         </label>
       </div>
 
       <div className="model-router-fields">
         <label>
           <span>Стратегия</span>
-          <select value={draft.strategy} onChange={(event) => update("strategy", event.target.value as ModelRouterPolicy["strategy"])}>
-            <option value="balanced">Balanced</option>
-            <option value="performance">Performance</option>
-            <option value="efficiency">Efficiency</option>
+          <select disabled={!canEdit || busy} value={draft.strategy} onChange={(event) => update("strategy", event.target.value as ModelRouterPolicy["strategy"])}>
+            {Object.entries(strategyNames).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
           </select>
         </label>
         <label>
-          <span>Мин. контекст</span>
-          <input type="number" min="0" max="2000000" step="1024" value={draft.minContextTokens} onChange={(event) => update("minContextTokens", Number(event.target.value))} />
+          <span>Мин. контекст, токенов</span>
+          <input disabled={!canEdit || busy} type="number" min="0" max="2000000" step="1" value={draft.minContextTokens} onChange={(event) => update("minContextTokens", Number(event.target.value))} />
         </label>
         <label>
-          <span>Мин. quality, 0–100</span>
-          <input type="number" min="0" max="100" value={draft.minQualityScore} onChange={(event) => update("minQualityScore", Number(event.target.value))} />
+          <span>Мин. качество, 0–100</span>
+          <input disabled={!canEdit || busy} type="number" min="0" max="100" value={draft.minQualityScore} onChange={(event) => update("minQualityScore", Number(event.target.value))} />
         </label>
         <label>
           <span>Батарея не ниже, %</span>
-          <input type="number" min="0" max="100" value={draft.minBatteryPercent} onChange={(event) => update("minBatteryPercent", Number(event.target.value))} />
+          <input disabled={!canEdit || busy} type="number" min="0" max="100" value={draft.minBatteryPercent} onChange={(event) => update("minBatteryPercent", Number(event.target.value))} />
         </label>
         <label>
           <span>Температура не выше, °C</span>
-          <input type="number" min="0" max="150" value={draft.maxTemperatureC} onChange={(event) => update("maxTemperatureC", Number(event.target.value))} />
+          <input disabled={!canEdit || busy} type="number" min="0" max="150" value={draft.maxTemperatureC} onChange={(event) => update("maxTemperatureC", Number(event.target.value))} />
         </label>
         <label className="router-unknown-policy">
-          <input type="checkbox" checked={draft.allowUnknownProfiles} onChange={(event) => update("allowUnknownProfiles", event.target.checked)} />
-          <span>Разрешать legacy workers с неполным профилем</span>
+          <input disabled={!canEdit || busy} type="checkbox" checked={draft.allowUnknownProfiles} onChange={(event) => update("allowUnknownProfiles", event.target.checked)} />
+          <span>Разрешать узлы с неполным профилем</span>
         </label>
       </div>
 
-      </fieldset>
       <footer>
         <div>
           <span>{stats.profiledModels} профилей</span>
-          <span>{stats.benchmarkedModels} с benchmark</span>
+          <span>С замерами · {stats.benchmarkedModels}</span>
           <span>{stats.lastBenchmarkAt ? `последний ${new Date(stats.lastBenchmarkAt).toLocaleString("ru-RU")}` : "наблюдений пока нет"}</span>
         </div>
-        {error ? <p>{error}</p> : null}
-        {canEdit ? <button className="button button--primary" type="submit" disabled={busy || !dirty}>
-          {busy ? "Сохраняем…" : "Сохранить policy"}
-        </button> : <p>Настройки выбора модели доступны только для чтения.</p>}
+        {error ? <p role="alert">{error}</p> : null}
+        {canEdit && dirty && <button className="button button--secondary" type="button" disabled={busy} onClick={() => {
+          setDraft(value);
+          setDirty(false);
+          setError(null);
+        }}>Отменить</button>}
+        {canEdit && <button className="button button--primary" type="submit" disabled={busy || !dirty}>
+          {busy ? "Сохраняем…" : "Сохранить правила"}
+        </button>}
       </footer>
     </form>
   );
@@ -177,10 +188,17 @@ function ModelRouterPolicyCard({
 
 export function ModelsPage({ canReadConnections, canManageConnections, models, nodes, agents, modelRouter, busy, onSavePolicy, canManageDataPolicy, onChanged }: ModelsPageProps) {
   const recovery = useRecoveryTarget();
-  useRecoveryFocus(recovery.get("model") ? `model-${recovery.get("model")}` : recovery.get("section") === "policy" ? "model-router-policy" : null, nodes);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState<ModelStatus>("all");
+  const [showPolicy, setShowPolicy] = useState(recovery.get("section") === "policy");
+  useEffect(() => {
+    if (recovery.get("section") === "policy") setShowPolicy(true);
+    if (recovery.has("model")) { setQuery(""); setStatus("all"); }
+  }, [recovery]);
+  useRecoveryFocus(recovery.get("model") ? `model-${recovery.get("model")}` : recovery.get("section") === "policy" && showPolicy ? "model-router-policy" : null, nodes);
   const recoveryNode = nodes.find((node) => node.id === recovery.get("nodeId"));
   const inventory = useMemo<ModelInventory[]>(() => {
-    const names = new Set(models);
+    const names = new Set([...models, ...nodes.flatMap((node) => node.models)]);
     agents.forEach((agent) => {
       if (agent.model) names.add(agent.model);
     });
@@ -209,13 +227,33 @@ export function ModelsPage({ canReadConnections, canManageConnections, models, n
       });
   }, [agents, models, nodes]);
   const autoAgents = agents.filter((agent) => agent.model === null);
+  const search = searchTerms(query);
+  const online = inventory.filter((model) => model.onlineNodes.length > 0).length;
+  const visible = inventory.filter((model) =>
+    (status === "all" || (model.onlineNodes.length > 0) === (status === "online")) &&
+    matchesSearch([model.name, ...model.nodes.map((node) => node.name), ...model.agents.map((agent) => agent.name),
+      ...model.capabilities].join(" "), search),
+  );
 
   return (
-    <main className="main-column section-page" id="models">
+    <main className="main-column section-page admin-page" id="models">
       <div className="page-title page-title--section">
-        <div><h1>Модели</h1><p>Подключайте провайдеров и выбирайте правила распределения задач между узлами.</p></div>
+        <div>
+          <h1>Модели</h1>
+          <p>{modelRouter.policy.enabled ? `Автовыбор · ${strategyNames[modelRouter.policy.strategy]}` : "Автовыбор отключён"}</p>
+        </div>
+        <div className="admin-actions">
+          <button type="button" className="button button--secondary" onClick={() => {
+            const title = document.getElementById("data-policy-title");
+            title?.focus({ preventScroll: true });
+            title?.scrollIntoView({ block: "start" });
+          }}><Icon name="shield" size={16} />Допуски к данным</button>
+          <button type="button" className="button button--secondary" aria-controls="model-router-policy"
+            aria-expanded={showPolicy} onClick={() => setShowPolicy(!showPolicy)}>
+            <Icon name={showPolicy ? "close" : "sliders"} size={16} />{showPolicy ? "Скрыть правила" : "Правила выбора"}
+          </button>
+        </div>
       </div>
-
       {canManageConnections
         ? <ModelConnectionsPanel onChanged={onChanged} canReadConnections={!!canReadConnections} />
         : canReadConnections && <section className="data-model-policies" aria-labelledby="connection-read-title">
@@ -223,50 +261,47 @@ export function ModelsPage({ canReadConnections, canManageConnections, models, n
             <div className="directory-actions"><ConnectionDirectoryButton/><ModelPermissionButton/></div>
           </div>
         </section>}
-      <div className="live-source live-source--models">
-        <span><i />ROUTER</span>
-        <p>Узлы сообщают о доступных моделях. Скорость измеряется по выполненным задачам.</p>
-        <strong>{inventory.filter((model) => model.onlineNodes.length > 0).length} online</strong>
-      </div>
-
-      {recoveryNode && recovery.get("model") ? <p>Для сценария добавьте модель <strong>{recovery.get("model")}</strong> на worker <strong>{recoveryNode.name}</strong>, сохранив остальные модели команды.</p> : null}
-      <section id="model-router-policy" tabIndex={-1}><ModelRouterPolicyCard
-        value={modelRouter.policy}
-        stats={modelRouter}
-        busy={busy}
-        canEdit={canManageDataPolicy}
-        onSave={onSavePolicy}
-      /></section>
-
-      <ModelDataPolicies nodes={nodes} canManage={canManageDataPolicy} onChanged={onChanged} />
-
+      {recoveryNode && recovery.get("model") ? <p className="admin-hint">Добавьте модель <strong>{recovery.get("model")}</strong> на узел <strong>{recoveryNode.name}</strong>. Сохраните остальные модели команды.</p> : null}
+      <section id="model-router-policy" hidden={!showPolicy} tabIndex={-1}>
+        <ModelRouterPolicyCard value={modelRouter.policy} stats={modelRouter} busy={busy} canEdit={canManageDataPolicy} onSave={onSavePolicy} />
+      </section>
+      {inventory.length > 0 && (
+        <InventoryFilters<ModelStatus> label="Фильтры моделей" placeholder="Модель, узел или агент" query={query}
+          onQuery={setQuery} active={status} onFilter={setStatus} visible={visible.length} total={inventory.length}
+          filters={[
+            { id: "all", label: "Все", count: inventory.length },
+            { id: "online", label: "На связи", count: online },
+            { id: "offline", label: "Недоступны", count: inventory.length - online },
+          ]} />
+      )}
       {inventory.length === 0 ? (
         <section className="large-empty-state">
           <Icon name="models" size={31} />
           <h2>Модели пока не обнаружены</h2>
-          <p>Подключите worker — router получит hardware/model profile и начнёт накапливать benchmark по реальным запускам.</p>
+          <p>Подключите узел с моделью. После первых запусков появятся замеры скорости.</p>
+          <a className="button button--secondary" href="#nodes">Перейти к узлам</a>
         </section>
       ) : (
         <section className="model-grid" aria-label="Инвентарь моделей">
-          {inventory.map((model) => {
+          {visible.map((model) => {
             const available = model.onlineNodes.length > 0;
             return (
               <article id={`model-${model.name}`} tabIndex={-1} className={`model-card${available ? "" : " model-card--unavailable"}`} key={model.name}>
                 <header>
                   <div className="model-icon"><Icon name="models" size={21} /></div>
-                  <div><h2 className="mono">{model.name}</h2><p>{available ? "Участвует в policy routing" : "Нет online-узла с этой моделью"}</p></div>
-                  <span className={`readiness readiness--${available ? "ready" : "blocked"}`}><i />{available ? "Online" : "Недоступна"}</span>
+                  <div><h2 className="mono">{model.name}</h2><p>{available ? "Есть узлы с этой моделью" : "Нет подключённых узлов с этой моделью"}</p></div>
+                  <span className={`readiness readiness--${available ? "ready" : "blocked"}`}><i />{available ? "На связи" : "Недоступна"}</span>
                 </header>
                 <dl className="model-card__metrics">
-                  <div><dt>Throughput</dt><dd>{compactNumber(model.maxTokensPerSecond, " ток/с")}</dd></div>
+                  <div><dt>Скорость</dt><dd>{compactNumber(model.maxTokensPerSecond, " ток/с")}</dd></div>
                   <div><dt>Контекст</dt><dd>{compactNumber(model.maxContext)}</dd></div>
-                  <div><dt>Quality</dt><dd>{model.maxQuality ?? "—"}</dd></div>
-                  <div><dt>Энергия</dt><dd>{compactNumber(model.minJoulesPer1kTokens, " J/1k")}</dd></div>
+                  <div><dt>Качество</dt><dd>{model.maxQuality ?? "—"}</dd></div>
+                  <div><dt>Энергия</dt><dd>{compactNumber(model.minJoulesPer1kTokens, " Дж/тыс.")}</dd></div>
                 </dl>
                 <div className="model-capabilities">
                   {model.capabilities.length
                     ? model.capabilities.map((capability) => <code key={capability}>{capability}</code>)
-                    : <em>capabilities неизвестны</em>}
+                    : <em>Возможности не указаны</em>}
                 </div>
                 <div className="model-card__links">
                   <span>Узлы</span>
@@ -278,19 +313,19 @@ export function ModelsPage({ canReadConnections, canManageConnections, models, n
                           RAM {compactNumber(node.memoryMb, " MiB")} · VRAM {node.vramMb ? compactNumber(node.vramMb, " MiB") : "—"}
                           {profile.parameterSize ? ` · ${profile.parameterSize}` : ""}
                           {profile.quantization ? ` · ${profile.quantization}` : ""}
-                          {profile.benchmark ? ` · ${profile.benchmark.samples} sample(s)` : " · без benchmark"}
+                          {profile.benchmark ? ` · замеров · ${profile.benchmark.samples}` : " · без замеров"}
                         </small>
                       </p>
-                    )) : <p>{model.nodes.length ? model.nodes.map((node) => node.name).join(", ") : "Worker не объявляет модель"}</p>}
+                    )) : <p>{model.nodes.length ? model.nodes.map((node) => node.name).join(", ") : "Модель не заявлена узлом"}</p>}
                   </div>
                 </div>
                 <div className="model-card__links">
                   <span>Агенты</span>
-                  <p>{model.agents.length ? model.agents.map((agent) => agent.name).join(", ") : "Не закреплена — доступна для автовыбора"}</p>
+                  <p>{model.agents.length ? model.agents.map((agent) => agent.name).join(", ") : "Нет закреплённых агентов"}</p>
                 </div>
                 <footer className="model-card__footer">
-                  <span>{model.onlineNodes.length}/{model.nodes.length} узлов online</span>
-                  <span>{model.capacity} свободных слотов</span>
+                  <span>Узлы на связи · {model.onlineNodes.length} из {model.nodes.length}</span>
+                  <span>Свободно мест · {model.capacity}</span>
                 </footer>
               </article>
             );
@@ -300,9 +335,10 @@ export function ModelsPage({ canReadConnections, canManageConnections, models, n
 
       <section className="auto-model-band">
         <Icon name="layers" size={22} />
-        <div><h2>Автовыбор модели</h2><p>{autoAgents.length} агентов проходят SLA-фильтры и затем ранжируются по стратегии {modelRouter.policy.strategy}.</p></div>
+        <div><h2>Автовыбор модели</h2><p>Агенты без закреплённой модели · {autoAgents.length}. {modelRouter.policy.enabled ? strategyCopy[modelRouter.policy.strategy] : "Правила выбора выключены"}.</p></div>
         <div>{autoAgents.slice(0, 8).map((agent) => <span key={agent.id}>{agent.name}</span>)}</div>
       </section>
+      <ModelDataPolicies nodes={nodes} canManage={canManageDataPolicy} onChanged={onChanged} />
     </main>
   );
 }

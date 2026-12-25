@@ -106,16 +106,28 @@ function formatDuration(milliseconds: number | null) {
   return `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} с`;
 }
 
-function formatRunDuration(run: Run) {
-  const start = new Date(run.startedAt ?? run.createdAt).getTime();
-  const end = run.completedAt ? new Date(run.completedAt).getTime() : Date.now();
-  const totalSeconds = Math.max(0, Math.floor((end - start) / 1_000));
+function formatRunDuration(milliseconds: number) {
+  if (milliseconds < 10_000) return `${(milliseconds / 1000).toFixed(1).replace(".", ",")} сек`;
+  const totalSeconds = Math.floor(milliseconds / 1_000);
   if (totalSeconds < 60) return `${totalSeconds} сек`;
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   if (minutes < 60) return `${minutes} мин${seconds ? ` ${seconds} сек` : ""}`;
   const hours = Math.floor(minutes / 60);
   return `${hours} ч ${minutes % 60} мин`;
+}
+
+function RunDuration({ run }: { run: Run }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (run.completedAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [run.completedAt]);
+  const elapsed = (run.completedAt ? Date.parse(run.completedAt) : now) - Date.parse(run.createdAt);
+  return <dd title="С момента создания, включая очередь и согласование">
+    {Number.isFinite(elapsed) ? formatRunDuration(Math.max(0, elapsed)) : "—"}
+  </dd>;
 }
 
 function formatRunDate(value: string | null) {
@@ -321,9 +333,9 @@ function InputOutputPanel({ run, sources, download, reportCopy, interim, fileOut
             <span>{stage.position + 1}. {stage.agent.name} · output</span>
             <small>{stage.output ? `${stage.output.length} символов` : stageLabel(stage.status, stopped)}</small>
           </div>
-          {stage.output ? <KnowledgeLinkedOutput text={stage.output} sources={sourcesThrough(run, stage.position, sources)} />
+          {stage.output ? <KnowledgeLinkedOutput runId={run.id} text={stage.output} sources={sourcesThrough(run, stage.position, sources)} />
             : <p>{stopped || stage.status === "completed" ? "Ответа нет." : "Результат этапа ещё не сформирован."}</p>}
-          <KnowledgeSources sources={sources.filter(source => source.stageId === stage.id)} stages={run.stages}
+          <KnowledgeSources runId={run.id} sources={sources.filter(source => source.stageId === stage.id)} stages={run.stages}
             history={stage.status !== "completed" || stage.attempt > 1} />
         </section>
       ))}
@@ -653,6 +665,12 @@ export function RunDetail({
   const [traceError, setTraceError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<"idle" | "done" | "failed">("idle");
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = window.setTimeout(() => setCopyState("idle"), copyState === "done" ? 2500 : 7000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
   const [outputView, setOutputView] = useState<"source" | "formatted">("source");
   const [opened, setOpened] = useState<{ project: string; run: string; stage: string; attempt: number } | null>(null);
   const [officeFiles, setOfficeFiles] = useState<{ runId: string; artifacts: Artifact[]; error: string | null } | null>(null);
@@ -721,6 +739,7 @@ export function RunDetail({
   }, [runId, runUpdatedAt, sourceRetry]);
 
   useEffect(() => {
+    setCopyState("idle");
     setActiveTab("trace");
     setTechnicalOpen(false);
     setConfirmCancel(false);
@@ -785,7 +804,7 @@ export function RunDetail({
     { id: "trace", label: <><Icon name="terminal" size={15} />Ход и логи <span>{traceEvents.length}</span></> },
     { id: "io", label: <><Icon name="list" size={15} />Вход и результат</> },
     { id: "artifacts", label: <><Icon name="box" size={15} />Артефакты <span>{trace?.artifacts.length ?? 0}</span></> },
-    { id: "evaluation", label: <><Icon name="repeat" size={15} />Replay / Eval <span>{trace?.comparison?.runs.length ?? 0}</span></> },
+    { id: "evaluation", label: <><Icon name="repeat" size={15} />Повторы и оценка <span>{trace?.comparison?.runs.length ?? 0}</span></> },
   ];
   const relevantApproval = detailedRun.process ? pendingRunApproval(detailedRun, approval)
     : approval?.runId === run.id ? approval : null;
@@ -978,6 +997,15 @@ export function RunDetail({
     }
   }
 
+  async function copyResult(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("done");
+    } catch {
+      setCopyState("failed");
+    }
+  }
+
   function openResult() {
     const resultPanel = document.getElementById("run-result");
     if (resultPanel) selectOutput(outputView);
@@ -1002,6 +1030,22 @@ export function RunDetail({
       {detailedRun.dataPolicy ? <RequestDataSummary policy={detailedRun.dataPolicy}
         routing={[...detailedRun.stages].reverse().find(stage => stage.routing?.dataPolicy)?.routing} /> : null}
 
+      {relevantApproval ? (
+        <div className="run-primary-approval" ref={approvalRegion} role="region" tabIndex={-1} aria-label="Запрос на решение">
+          <ApprovalPanel projectId={projectId}
+            key={relevantApprovalItem?.id}
+            item={relevantApprovalItem}
+            run={detailedRun}
+            sources={sources}
+            events={traceEvents}
+            busy={busy}
+            canDecide={canDecideApproval}
+            variant="compact"
+            onDecision={(item, decision) => onApproval(item.approval, decision)}
+          />
+        </div>
+      ) : null}
+
       <section className={`run-summary run-summary--${detailedRun.status}`} aria-label="Текущее состояние запуска">
         <div className="run-summary__state">
           <span className="run-summary__icon"><Icon name={statusIcon} size={25} /></span>
@@ -1020,8 +1064,8 @@ export function RunDetail({
             <dd>{stageName}</dd>
           </div>
           <div>
-            <dt>Длительность</dt>
-            <dd>{formatRunDuration(detailedRun)}</dd>
+            <dt>С момента создания</dt>
+            <RunDuration key={detailedRun.id} run={detailedRun} />
           </div>
           <div>
             <dt>{detailedRun.process ? "Завершено из созданных" : "Прогресс"}</dt>
@@ -1109,36 +1153,6 @@ export function RunDetail({
         </>
       ) : null}
 
-      {relevantApproval ? (
-        <div className="run-primary-approval" ref={approvalRegion} role="region" tabIndex={-1} aria-label="Запрос на решение">
-          <ApprovalPanel projectId={projectId}
-            key={relevantApprovalItem?.id}
-            item={relevantApprovalItem}
-            run={detailedRun}
-            sources={sources}
-            events={traceEvents}
-            busy={busy}
-            canDecide={canDecideApproval}
-            variant="compact"
-            onDecision={(item, decision) => onApproval(item.approval, decision)}
-          />
-        </div>
-      ) : null}
-
-      <ol className="stage-rail" aria-label="Этапы запуска">
-        {detailedRun.stages.map((stage) => (
-          <li className={`stage stage--${stage.status}`} key={stage.id}>
-            <span className="stage__marker">
-              {stage.status === "completed" ? <Icon name="check" size={17} /> : <span />}
-            </span>
-            <div className="stage__copy">
-              <strong>{stageTitleWithAgent(stage)}</strong>
-              <span>{stageLabel(stage.status, terminal)}</span>
-            </div>
-          </li>
-        ))}
-      </ol>
-
       <section className={`run-result${latestError && detailedRun.status === "failed" ? " run-result--error" : ""}`} id="run-result" tabIndex={-1} aria-labelledby="run-result-title">
         <header>
           <div>
@@ -1148,8 +1162,15 @@ export function RunDetail({
               ? (result ? "Сохранён ответ предыдущего этапа. Итог не создан." : "Итог не создан.")
               : result ? "Последний сохранённый ответ" : "Появится после завершения первого этапа")}</p>
           </div>
-          {!reportCopy && !checkingArtifact ? download : null}
+            <div className="run-result__actions">
+              {result && !fileOutput && <button className="button button--secondary" type="button" onClick={() => void copyResult(result)}>
+                <Icon name={copyState === "done" ? "check" : "copy"} size={16} />
+                <span aria-live="polite">{copyState === "done" ? "Скопировано" : "Скопировать"}</span>
+              </button>}
+              {!reportCopy && !checkingArtifact ? download : null}
+            </div>
         </header>
+        {copyState === "failed" && <p className="run-result__error" role="alert">Браузер запретил копирование. Выделите текст вручную или скачайте результат.</p>}
         {awaitingResult && processResult.failed && <p role="alert">
           Не удалось загрузить итог процесса. Ответы отдельных этапов доступны в журнале.{" "}
           <button className="button button--secondary" type="button" onClick={processResult.retry}>Повторить загрузку результата</button>
@@ -1176,18 +1197,32 @@ export function RunDetail({
           </div>
           {outputView === "formatted" ? <ReportFormatBoundary key={run.id} text={result} sources={outputSources}>
             <Suspense fallback={<p role="status">Готовим форматированный результат…</p>}>
-              <ReportMarkdown text={result} sources={outputSources} />
+              <ReportMarkdown runId={run.id} text={result} sources={outputSources} />
               {markOpening}
             </Suspense>
-          </ReportFormatBoundary> : <><KnowledgeLinkedOutput text={result} sources={outputSources} />{markOpening}</>}
+          </ReportFormatBoundary> : <><KnowledgeLinkedOutput runId={run.id} text={result} sources={outputSources} />{markOpening}</>}
         </> : draft || awaitingResult || emptyFinal || (terminal && detailedRun.status !== "completed") ? null : <div className="run-result__empty"><Icon name="box" size={25} /><span>Результат пока не сформирован.</span></div>}
         {sourceLoading ? <p role="status">Загружаем источники…</p> : null}
         {sourceState?.runId === run.id && sourceState.error ? <p role="alert">Источники недоступны: {sourceState.error} <button type="button" onClick={() => setSourceRetry((value) => value + 1)}>Повторить загрузку источников</button></p> : null}
         {sanitized && sources.length > 0
           ? <p>После очистки исходные фрагменты доступны отдельно в технических деталях на вкладке «Вход и результат».</p>
-          : <KnowledgeSources sources={sources} stages={detailedRun.stages}
+          : <KnowledgeSources runId={run.id} sources={sources} stages={detailedRun.stages}
               history={detailedRun.status !== "completed" || detailedRun.stages.some(stage => stage.attempt > 1)} />}
       </section>
+
+      <ol className="stage-rail" aria-label="Этапы запуска">
+        {detailedRun.stages.map((stage) => (
+          <li className={`stage stage--${stage.status}`} key={stage.id}>
+            <span className="stage__marker">
+              {stage.status === "completed" ? <Icon name="check" size={17} /> : <span />}
+            </span>
+            <div className="stage__copy">
+              <strong>{stageTitleWithAgent(stage)}</strong>
+              <span>{stageLabel(stage.status, terminal)}</span>
+            </div>
+          </li>
+        ))}
+      </ol>
 
       <details
         className="run-technical"
@@ -1202,6 +1237,7 @@ export function RunDetail({
           <span><strong>Технические детали</strong><small>Трассировка, входы, артефакты и политика</small></span>
           <Icon name="chevron" size={17} />
         </summary>
+        <p className="run-technical__id">ID запуска <code>{detailedRun.id}</code></p>
         <div className={`detail-grid detail-grid--trace${canManageScheduler ? "" : " detail-grid--single"}`}>
           <div className="run-workspace">
             <AccessibleTabList
