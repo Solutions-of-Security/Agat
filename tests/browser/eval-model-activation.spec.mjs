@@ -14,7 +14,10 @@ async function chooseRecord(page, list, name) {
   const option = select.locator("option").filter({ hasText: name });
   const id = await option.getAttribute("value");
   if (await select.inputValue() !== id) await select.selectOption(id);
-  else if (list === ".evals-list") await panel.getByRole("button", { name: "Обновить проверку" }).click();
+  else if (list === ".evals-list") {
+    // A failed refresh replaces the list with a retry button.
+    return panel.getByRole("button", { name: "Обновить проверку" }).click();
+  }
   await expect(select).toHaveValue(id);
 }
 

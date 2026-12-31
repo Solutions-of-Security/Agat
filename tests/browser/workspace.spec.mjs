@@ -420,6 +420,7 @@ test("a linked run outside the latest page can be opened and retried without act
   await expect(detail.getByRole("alert")).toBeVisible();
   await expect(button(page, "Разрешить продолжение")).toHaveCount(0);
   await expect(page).toHaveURL(/#runs\/missing-link$/);
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 async function openNewProcess(page) {
