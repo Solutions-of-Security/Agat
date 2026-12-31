@@ -206,8 +206,16 @@ test("failed indexing explains the existing wait, stops new queues and allows re
   const reindex = page.waitForResponse(response => response.url().endsWith("/documents/" + doc.id + "/reindex"));
   await page.getByRole("button", {name: "Переиндексировать Source", exact: true}).click();
   expect((await reindex).ok()).toBe(true);
+  // Opening the report with a stale overview would invalidate its readiness check.
+  const indexed = page.waitForResponse(async response => {
+    if (!response.url().endsWith("/api/v1/overview") || !response.ok()) return false;
+    const { knowledge } = await response.json();
+    return knowledge.collections.some(item =>
+      item.id === collection.id && item.readyDocuments === 1 && item.pendingJobs === 0);
+  });
   const next = store.leaseKnowledgeEmbedding(worker.id);
   store.completeKnowledgeEmbedding(worker.id, next.leaseId, next.chunks.map(chunk => ({chunkId: chunk.id, embedding: [1, 0]})));
+  await indexed;
   await openReport();
   await expect(panel.getByText("Блокирующих причин сейчас нет.")).toBeVisible();
   await expect(panel.getByText("Передать вопрос администратору")).toHaveCount(0);
