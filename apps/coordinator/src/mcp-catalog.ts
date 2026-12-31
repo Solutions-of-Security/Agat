@@ -192,7 +192,7 @@ const indirectSchemas = [
   "unevaluatedItems", "propertyNames", "oneOf", "anyOf", "allOf", "not", "if", "then", "else",
 ];
 const schemaMaps = ["patternProperties", "dependentSchemas", "$defs", "definitions"];
-const headerTypes = new Set(["string", "integer", "number", "boolean"]);
+const headerTypes = new Set(["string", "integer", "boolean"]);
 const headerToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export function checkHttpParameterHeaders(inputSchema: unknown): void {
